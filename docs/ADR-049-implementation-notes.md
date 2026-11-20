@@ -9847,3 +9847,88 @@ primary and not on the old.
 With `[swarm] enabled = false`: none (the gate gives the permit, the install
 scripts filter by role as before; the templates gain one comment line). With
 it on: every job is installed on every node at the next install.
+
+## Package S4b, fix round
+
+The one review of S4b, the fault proxy and the S4/S5 fix round (2 high, 5
+medium, 7 low; one of eight mutations not caught). Every finding was
+confirmed against the code; all are fixed.
+
+### The record of a forwarded request (F1, F6)
+
+The request id is written in the same shared database and the same
+transaction as the command's effect. The daemon starts the forwarded
+command with `NUCLEUS_FORWARD_ID` and `NUCLEUS_FORWARD_COMMAND` in its
+environment; every writable connection that process opens to a shared
+database (`db::gated`, after the role check) creates the table
+`swarm_forwarded_requests (id, command, at_wall, outcome)` if it is missing
+and a temporary trigger per table and operation that inserts the id with
+each write. The id therefore exists exactly where the effect exists: on the
+primary that ran it and, after the clone, on every node; a command that
+wrote nothing leaves no record. After the run the daemon stores the outcome
+on those rows and removes rows older than `forward_keep`.
+
+| Family | Where the id is stored |
+|---|---|
+| reminders | `reminders.db` (the reminder's row; a condition recorded in the per-machine `reminder-commands.db` stays on the machine that ran it) |
+| tasks | `tasks.db` (the task's row; the worker process starts after the commit) |
+| work, events | `work.db` |
+| intake | `intake.db` |
+| skills, agents | `skill_learner.db` (accept, revert and the knowledge decisions also write files) |
+| models | `models.db` |
+
+On a request the primary first answers "in-progress" when the same id runs
+in its daemon now (an in-process set, nothing stored); then, when the id is
+recorded in one of its shared databases, it answers with the stored outcome
+(or, when the daemon stopped between the effect and the outcome, that the
+request ran earlier and its output was not kept); otherwise it runs it. The
+run is a task of its own: a closed connection does not stop it, and its
+outcome is stored whether or not the caller still waits. The runner is
+started in its own process group and the group is killed at the limit.
+
+Commands whose effect is not one transaction in one store: `tasks start`
+(the row, then the worker process; a row whose worker never started is
+marked interrupted by the sweep after 3 minutes and reported, and a resend
+finds the row and starts nothing), `skills suggestions accept`, `skills
+revert`, `agents knowledge accept|edit|accept-auto` (the row, then the
+files; a resend finds the row), `reminders add --condition` (the condition
+in the per-machine store).
+
+A takeover between the effect and the answer leaves two states: the new
+primary has the row (through the clone) and answers from it, or it does not
+and runs the command. **For package S10:** two rows with the same request
+id in `swarm_forwarded_requests` are one request: keep one (the id is the
+table's key in every shared database).
+
+### The rest of the findings
+
+| Finding | Fix | Test (fails without the fix) |
+|---|---|---|
+| F1 | the record beside the effect (above) | `swarm::tests::s4b::the_new_primary_answers_from_the_cloned_row`; `nucleus/tests/forward_it.rs` (the id beside the reminder; a second primary with a copy answers from it, still one reminder) |
+| F2 | the receiver signs a receipt with its reporter key (`swarm_proto::wire::CloneReceipt`: database, content hash, term, installed or the refusal) and keeps it in `memory/swarm.db` (`receipts`, migration 4); the sender reads it over the signed route `POST /v1/swarm/clone/receipt` after the tool exits 0 and renames its candidate only on an installed receipt for that hash, signed with the peer's key from the decider's list | `swarm::clone::tests::a_refusal_after_the_tool_leaves_the_kept_file`, `swarm::receive::tests::the_sender_accepts_only_an_installed_signed_receipt` |
+| F3 | `[swarm] act_max` (default 40 s, the same key and default as package S3) is the maximum of an ordinary act and of a forwarded command; refused at load unless `act_max + send_margin < promise_for`; `nucleus swarm status` warns when the stored answer's validity does not exceed `act_max + send_margin + report_every`; `forward_timeout` is removed | `swarm::tests::s4b::the_act_maximum_fits_an_answer`; `forward_it.rs` runs every forwarded family with the default settings and a 60 s answer |
+| F4 | a replica is never in write-ahead-log mode: when a node stores an answer that does not let it write (a demotion, or the first answer of a worker), under the role lock, each shared database in that mode is checkpointed and put in `journal_mode = DELETE` (`state::leave_wal`); one that another process still has open is tried again at every later answer, and until then its clones are refused by name. A returning node is converted too (the conversion folds the log into the file; no row is lost). S4's read-only open is `SQLITE_OPEN_READONLY`, which creates no `-wal` or `-shm`. The final step needs no access to the old file: a regular file in rollback mode, no log with content beside it, then the rename; readers that have the old file open finish on it | `swarm::receive::tests::a_clone_installs_while_a_reader_reads`, `a_stale_log_beside_the_replica_refuses_the_clone`, and the H2 stop-point test |
+| F5 | every hand-out of a writable pool connection records the mark of the current term (`state::admit_write`, which reads the mark file each time; the lock only to write it); the WhatsApp package records it through its one role function before the first write of each term (`nucleus swarm mark`) and refuses the write when it cannot | `swarm::tests::fix_round::f5_a_pool_reused_across_terms_records_each_term`; `restore_gate.test.ts` |
+| F6 | the run in its own task, the runner's process group killed at the limit, no stored "in progress" state | `swarm::tests::s4b::a_closed_connection_keeps_the_run_and_its_outcome` |
+| F7 | the operator's own sessions are not sandboxed by Nucleus and count as his terminal: they forward. A session Nucleus starts on a worker is a task placed by the primary (or another Nucleus session); by Rule 13 it may not start, cancel or send, so it forwards nothing: refused on the worker before any connection, and on the primary | `nucleus/tests/caller_it.rs::on_a_worker_the_operators_session_forwards_and_a_nucleus_session_does_not` (a fake operator `claude` and a fake task worker), `swarm::tests::s4b::who_forwards_from_a_worker` |
+
+Low findings: L1 the signer broker signs a forward only when the stated
+caller is what the requesting process's tree shows
+(`forward::statement_matches_origin`); L2 the running token is bound to the
+stated caller's hash; L3 a stopped or failed run says the command may have
+had its effect and names the list command to check; L4 the final step
+refuses a link or another file type in the replica's place; L5 the cut
+scenario's byte-stream side writes what arrived and reports success, so
+only the receiver's content hash refuses; L6 a forwarded command has no
+session id and runs in the primary's workspace (it loses provenance or
+fails closed; no change); L7 a resend while the run lasts answers
+"in-progress" (`a_resend_while_the_first_run_lasts_does_not_run_again`;
+the mutation "a running id runs again" fails it).
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. With it on: `act_max` replaces
+`forward_timeout`; `memory/swarm.db` migration 4; shared databases gain the
+table `swarm_forwarded_requests` at the first forwarded write; replicas are
+put in rollback-journal mode at the first answer that does not let the node
+write; both nodes need this build (the clone receipt and its route).

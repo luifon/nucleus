@@ -39,7 +39,9 @@ fn primary() -> tempfile::TempDir {
         instance_kind: InstanceKind::Live,
         primary: Some("homelab".into()),
         term: 3,
-        validity_ms: 600_000,
+        // The decider's default validity (review F3: every forwarded family
+        // runs with the default settings).
+        validity_ms: 60_000,
         list_version: "v".into(),
         nodes: vec![NodeKey { name: "homelab".into(), public_key: "k".into() }],
         as_of_wall: 0,
@@ -60,8 +62,8 @@ fn primary() -> tempfile::TempDir {
     d
 }
 
-fn runner() -> ProcessRunner {
-    ProcessRunner { exe: PathBuf::from(env!("CARGO_BIN_EXE_nucleus")) }
+fn runner() -> std::sync::Arc<dyn forward::Runner> {
+    std::sync::Arc::new(ProcessRunner { exe: PathBuf::from(env!("CARGO_BIN_EXE_nucleus")) })
 }
 
 fn caller(role: StatedRole, in_session: bool) -> ForwardedCaller {
@@ -85,7 +87,7 @@ async fn run(ws: &Path, n: u8, command: Command, args: &[&str], stdin: Option<&s
         caller: who,
         term: 3,
     };
-    match forward::serve(ws, "mac", r, &runner()).await {
+    match forward::serve(ws, "mac", r, runner()).await {
         Served::Ok(a) => (a.outcome, a.repeated),
         other => panic!("{other:?}"),
     }
@@ -119,6 +121,25 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         let (o2, repeated) = run(&ws, 1, Command::RemindersAdd, &add, None, terminal()).await;
         assert!(repeated && o2 == o, "the stored outcome");
         assert_eq!(count(&ws.join("memory/reminders.db"), "SELECT COUNT(*) FROM reminders WHERE body = 's4b check'").await, 1, "one reminder");
+        // The request id is beside the reminder, with the outcome (review F1).
+        let q = format!("SELECT COUNT(*) FROM {} WHERE id = '{}' AND command = 'reminders-add' AND outcome IS NOT NULL", forward::REQUEST_TABLE, id(1));
+        assert_eq!(count(&ws.join("memory/reminders.db"), &q).await, 1);
+        // Another primary that received this file by the clone answers the
+        // resend from the row and adds nothing.
+        let d2 = primary();
+        let ws2 = d2.path().canonicalize().unwrap();
+        {
+            // A clone carries a consistent state: fold the log first.
+            use sqlx::{ConnectOptions, Connection};
+            use std::str::FromStr;
+            let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", ws.join("memory/reminders.db").display())).unwrap().connect().await.unwrap();
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut c).await.unwrap();
+            c.close().await.unwrap();
+        }
+        std::fs::copy(ws.join("memory/reminders.db"), ws2.join("memory/reminders.db")).unwrap();
+        let (o3, repeated) = run(&ws2, 1, Command::RemindersAdd, &add, None, terminal()).await;
+        assert!(repeated && o3 == o, "the outcome from the cloned row");
+        assert_eq!(count(&ws2.join("memory/reminders.db"), "SELECT COUNT(*) FROM reminders WHERE body = 's4b check'").await, 1, "still one reminder");
         // A condition set by a session is refused on the primary too.
         let cond = ["--at", "2030-01-01T10:00:00-03:00", "--body", "x", "--channels", "whatsapp-dm", "--condition", "true"];
         let (o, _) = run(&ws, 2, Command::RemindersAdd, &cond, None, caller(StatedRole::Operator, true)).await;
@@ -128,14 +149,27 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         let (o, _) = run(&ws, 3, Command::EventsEmit, &["--source", "homelab", "--id", "e1", "--title", "disk", "--body", "-"], Some("disk at 91%"), terminal()).await;
         assert_eq!(o.code, 0, "{o:?}");
         assert_eq!(count(&ws.join("memory/work.db"), "SELECT COUNT(*) FROM events WHERE body = 'disk at 91%'").await, 1);
-        // tasks: a worker task's statement is a worker task on the primary.
-        let (o, _) = run(&ws, 4, Command::TasksStart, &["--title", "t", "--brief", "b", "--origin", "discord-home"], None, caller(StatedRole::Worker { task_id: Some("t1".into()) }, true)).await;
+        // tasks: a worker task's statement is refused before it runs (Rule
+        // 13, review F7); an operator session's cancel of an unknown task
+        // runs there and gets the tasks CLI's own answer.
+        let r = Request { id: id(4), command: Command::TasksStart, args: ["--title", "t", "--brief", "b", "--origin", "discord-home"].iter().map(|s| s.to_string()).collect(), stdin: None, caller: caller(StatedRole::Worker { task_id: Some("t1".into()) }, true), term: 3 };
+        match forward::serve(&ws, "mac", r, runner()).await {
+            Served::Refused(why) => assert!(why.contains("Rule 13"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let (o, _) = run(&ws, 10, Command::TasksCancel, &["no-such-task"], None, caller(StatedRole::Operator, true)).await;
         assert_ne!(o.code, 0);
-        assert!(o.stderr.contains("background task workers cannot use the tasks CLI"), "{}", o.stderr);
-        // work: another Nucleus session may not use it.
-        let (o, _) = run(&ws, 5, Command::WorkCancel, &["999"], None, caller(StatedRole::Session { kind: "agent".into() }, true)).await;
+        assert!(!o.stderr.contains("refused on the primary"), "it ran: {}", o.stderr);
+        // work: another Nucleus session's statement is refused before it
+        // runs (review F7); the operator's terminal reaches the work CLI.
+        let r = Request { id: id(5), command: Command::WorkCancel, args: vec!["999".into()], stdin: None, caller: caller(StatedRole::Session { kind: "agent".into() }, true), term: 3 };
+        match forward::serve(&ws, "mac", r, runner()).await {
+            Served::Refused(why) => assert!(why.contains("Rule 13"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let (o, _) = run(&ws, 11, Command::WorkCancel, &["999"], None, terminal()).await;
         assert_ne!(o.code, 0);
-        assert!(o.stderr.contains("this Nucleus session (agent) cannot use the work CLI"), "{}", o.stderr);
+        assert!(!o.stderr.contains("refused on the primary"), "it ran: {}", o.stderr);
         // intake: only the operator at his own terminal, not his session.
         let (o, _) = run(&ws, 6, Command::IntakeWords, &["--words", "x"], None, caller(StatedRole::Operator, true)).await;
         assert_ne!(o.code, 0);

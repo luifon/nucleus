@@ -342,6 +342,41 @@ impl Parsed {
     }
 }
 
+/// The stated roles that never forward (fix round of S4b, F7): no WhatsApp
+/// chat session runs on a worker, and a session Nucleus starts on a worker
+/// is a task the primary placed there (or another Nucleus session), which by
+/// Rule 13 may not start, cancel or send: it forwards nothing. The
+/// operator's own sessions (not sandboxed by Nucleus, his terminal) and
+/// detached processes (the node's jobs) forward.
+pub fn not_forwarded_role(role: &StatedRole) -> Option<&'static str> {
+    match role {
+        StatedRole::Chat { .. } | StatedRole::UnscopedChat => Some("a WhatsApp chat session does not run on a worker; its commands are not forwarded"),
+        StatedRole::Worker { .. } | StatedRole::Session { .. } => {
+            Some("a session Nucleus started on a worker is a task placed by the primary; it may not start, cancel or send (Rule 13), so it forwards nothing")
+        }
+        StatedRole::Operator | StatedRole::Detached => None,
+    }
+}
+
+/// The signer broker's check of a forward request (review L1): the stated
+/// caller must be what the requesting process's tree shows (the operator's
+/// terminal, his own session, or a detached process); a Nucleus session or
+/// a tree that cannot be read signs nothing.
+pub fn statement_matches_origin(origin: &crate::proc_tree::Origin, stated: &ForwardedCaller) -> std::result::Result<(), String> {
+    use crate::proc_tree::Origin;
+    let ok = match origin {
+        Origin::Terminal => stated.role == StatedRole::Operator && !stated.in_session,
+        Origin::OperatorSession { .. } => stated.role == StatedRole::Operator && stated.in_session,
+        Origin::Detached => stated.role == StatedRole::Detached,
+        Origin::Nucleus(_) | Origin::Unknown(_) => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("the stated caller {:?} (in a session: {}) is not what the requesting process's tree shows", stated.role, stated.in_session))
+    }
+}
+
 /// Check a forwarded command's arguments and caller, on the worker and
 /// again on the primary. `Ok(true)` when standard input carries data.
 pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result::Result<bool, String> {
@@ -352,11 +387,8 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
     if p.rest.is_none() {
         return Err("an option before the subcommand is not forwarded; give the options after it".into());
     }
-    match caller.role {
-        StatedRole::Chat { .. } | StatedRole::UnscopedChat => {
-            return Err("a WhatsApp chat session does not run on a worker; its commands are not forwarded".into());
-        }
-        _ => {}
+    if let Some(why) = not_forwarded_role(&caller.role) {
+        return Err(why.into());
     }
     if p.raw("workspace_root").is_some() {
         return Err("--workspace-root names a folder of this machine; a forwarded command runs in the primary's workspace".into());
@@ -490,83 +522,195 @@ pub fn parse_not_primary(msg: &str) -> Option<Option<String>> {
     Some((name != "-" && super::clone::valid_peer(name)).then(|| name.to_string()))
 }
 
-// ── the primary's record of requests (memory/swarm.db) ──────────────────
+// ── the record of a forwarded request, with its effect ──────────────────
+//
+// Fix round of S4b (F1, F6). The request id is written in the same shared
+// database and the same transaction as the command's effect: a forwarded
+// command's process carries `NUCLEUS_FORWARD_ID`, and every writable
+// connection it opens to a shared database (`crate::db`) gets temporary
+// triggers on every table of that database that insert the id into
+// [`REQUEST_TABLE`] in the transaction of each write. So the id exists
+// exactly where the effect exists: on the primary that ran it, and on
+// every node after the clone; a request that never wrote leaves no record.
+// After the command ends, the daemon stores its outcome on those rows.
 
-/// How a request id stands on the primary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Begun {
-    /// First time: recorded as running.
-    New,
-    /// Done before: the stored outcome.
-    Done(Outcome),
-    /// Recorded as running (now, or by a run that ended without an outcome).
-    Running,
-    /// The id is recorded for another sender or another request.
-    Mismatch,
+/// The table of forwarded request ids in each shared database (created by
+/// the first forwarded write to that database; package S10's rule: two rows
+/// with the same id are one request, keep one).
+pub const REQUEST_TABLE: &str = "swarm_forwarded_requests";
+/// A forwarded command's request id, in its process's environment.
+pub const ENV_FORWARD_ID: &str = "NUCLEUS_FORWARD_ID";
+/// The forwarded command's name ([`Command`]'s serialized form).
+pub const ENV_FORWARD_COMMAND: &str = "NUCLEUS_FORWARD_COMMAND";
+
+/// The forwarded request id of this process, when it is a forwarded
+/// command's process (`crate::db` asks it at each write connection).
+pub fn forwarded_id() -> Option<(String, String)> {
+    let id = std::env::var(ENV_FORWARD_ID).ok().filter(|i| valid_id(i))?;
+    let cmd = std::env::var(ENV_FORWARD_COMMAND).ok().filter(|c| !c.is_empty() && c.chars().all(|x| x.is_ascii_lowercase() || x == '-'))?;
+    Some((id, cmd))
 }
 
-async fn begin(ws: &Path, r: &Request, from: &str, token: &str, keep: Duration) -> Result<Begun> {
+/// On a writable connection of a forwarded command's process: create the
+/// request table and a temporary trigger per table and operation that
+/// records the id with the write.
+pub(crate) async fn record_writes(conn: &mut sqlx::SqliteConnection, id: &str, command: &str) -> sqlx::Result<()> {
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS main.{REQUEST_TABLE} (id TEXT PRIMARY KEY, command TEXT NOT NULL, at_wall INTEGER NOT NULL, outcome TEXT)"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ?1 AND sql NOT LIKE 'CREATE VIRTUAL%'",
+    )
+    .bind(REQUEST_TABLE)
+    .fetch_all(&mut *conn)
+    .await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    for t in tables {
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            sqlx::query(&format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS swarm_fwd_{t}_{op} AFTER {op} ON main.\"{t}\" BEGIN \
+                 INSERT OR IGNORE INTO {REQUEST_TABLE} (id, command, at_wall) VALUES ('{id}', '{command}', {now}); END",
+                op = op.to_lowercase()
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Where request `id` is recorded on this node: the command and the outcome
+/// (None while none was stored) from the first shared database that has it.
+pub async fn recorded(ws: &Path, id: &str) -> Option<(String, Option<Outcome>)> {
+    for db in super::shared::shared_names() {
+        let path = ws.join("memory").join(db);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(pool) = crate::db::open_read_only(&path).await else { continue };
+        let row: Option<(String, Option<String>)> = sqlx::query_as(&format!("SELECT command, outcome FROM {REQUEST_TABLE} WHERE id = ?1"))
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+        pool.close().await;
+        if let Some((command, outcome)) = row {
+            return Some((command, outcome.and_then(|o| serde_json::from_str(&o).ok())));
+        }
+    }
+    None
+}
+
+/// Store the outcome on every row of request `id` (each shared database its
+/// command wrote), and remove rows older than `keep`.
+async fn store_outcome(ws: &Path, id: &str, o: &Outcome, keep: Duration) {
+    let text = serde_json::to_string(o).unwrap_or_default();
+    let before = chrono::Utc::now().timestamp_millis() - keep.as_millis() as i64;
+    for db in super::shared::shared_names() {
+        let path = ws.join("memory").join(db);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(pool) = crate::db::open(&path).await else { continue };
+        let has: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1")
+            .bind(REQUEST_TABLE)
+            .fetch_one(&pool)
+            .await
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if has {
+            let _ = sqlx::query(&format!("UPDATE {REQUEST_TABLE} SET outcome = ?2 WHERE id = ?1")).bind(id).bind(&text).execute(&pool).await;
+            let _ = sqlx::query(&format!("DELETE FROM {REQUEST_TABLE} WHERE at_wall < ?1")).bind(before).execute(&pool).await;
+        }
+        pool.close().await;
+    }
+}
+
+/// The outcome answered for a request whose effect is recorded but whose
+/// output was not kept (the daemon stopped between the effect and the
+/// outcome).
+pub fn effect_only_outcome() -> Outcome {
+    Outcome {
+        code: 0,
+        stdout: String::new(),
+        stderr: "nucleus: the primary ran this request earlier (its effect is recorded); its output was not kept\n".into(),
+        cut: false,
+    }
+}
+
+// ── the running request's token (memory/swarm.db, per machine) ──────────
+
+/// Record the token of a request that starts running, bound to its stated
+/// caller (review L2): the caller check of the forwarded process accepts
+/// the statement only while this row exists, with this token and caller,
+/// and for at most the act's limit plus a minute.
+async fn begin_token(ws: &Path, r: &Request, from: &str, token: &str) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let now = chrono::Utc::now().timestamp_millis();
-    sqlx::query("DELETE FROM forwarded WHERE at_wall < ?1").bind(now - keep.as_millis() as i64).execute(&pool).await?;
-    let req_hash = sha256_hex(&serde_json::to_vec(&(r.command, &r.args, &r.stdin, &r.caller))?);
-    let inserted = sqlx::query(
+    sqlx::query("DELETE FROM forwarded WHERE at_wall < ?1").bind(now - 3_600_000).execute(&pool).await?;
+    sqlx::query(
         "INSERT INTO forwarded (id, node, request_sha256, token_sha256, state, outcome, at_wall)
-         VALUES (?1, ?2, ?3, ?4, 'running', NULL, ?5) ON CONFLICT(id) DO NOTHING",
+         VALUES (?1, ?2, ?3, ?4, 'running', NULL, ?5)
+         ON CONFLICT(id) DO UPDATE SET node = excluded.node, request_sha256 = excluded.request_sha256,
+            token_sha256 = excluded.token_sha256, state = 'running', at_wall = excluded.at_wall",
     )
     .bind(&r.id)
     .bind(from)
-    .bind(&req_hash)
+    .bind(caller_hash(&r.caller))
     .bind(sha256_hex(token.as_bytes()))
     .bind(now)
     .execute(&pool)
-    .await?
-    .rows_affected();
-    let out = if inserted == 1 {
-        Begun::New
-    } else {
-        let row: (String, String, String, Option<String>) =
-            sqlx::query_as("SELECT node, request_sha256, state, outcome FROM forwarded WHERE id = ?1").bind(&r.id).fetch_one(&pool).await?;
-        if row.0 != from || row.1 != req_hash {
-            Begun::Mismatch
-        } else if row.2 == "done" {
-            Begun::Done(serde_json::from_str(row.3.as_deref().unwrap_or("")).context("a stored outcome")?)
-        } else {
-            Begun::Running
-        }
-    };
-    pool.close().await;
-    Ok(out)
-}
-
-async fn finish(ws: &Path, id: &str, o: &Outcome) -> Result<()> {
-    let pool = super::store::open(ws).await?;
-    sqlx::query("UPDATE forwarded SET state = 'done', outcome = ?2 WHERE id = ?1")
-        .bind(id)
-        .bind(serde_json::to_string(o)?)
-        .execute(&pool)
-        .await?;
+    .await?;
     pool.close().await;
     Ok(())
 }
 
-/// Whether `token` is the token of request `id` while it runs (the caller
-/// check of a forwarded command's process, [`crate::caller`]).
-pub async fn token_ok(ws: &Path, id: &str, token: &str) -> bool {
+async fn end_token(ws: &Path, id: &str) {
+    if let Ok(pool) = super::store::open(ws).await {
+        let _ = sqlx::query("DELETE FROM forwarded WHERE id = ?1").bind(id).execute(&pool).await;
+        pool.close().await;
+    }
+}
+
+fn caller_hash(c: &ForwardedCaller) -> String {
+    sha256_hex(&serde_json::to_vec(c).unwrap_or_default())
+}
+
+/// Whether `token` is the token of request `id` while it runs, for exactly
+/// this stated caller (the caller check of a forwarded command's process,
+/// [`crate::caller`]).
+pub async fn token_ok(ws: &Path, id: &str, token: &str, caller: &ForwardedCaller) -> bool {
     let path = ws.join(super::store::DB_PATH);
     if !valid_id(id) || !path.exists() {
         return false;
     }
     let Ok(pool) = crate::db::open_read_only(&path).await else { return false };
-    let hit: Option<i64> = sqlx::query_scalar("SELECT 1 FROM forwarded WHERE id = ?1 AND token_sha256 = ?2 AND state = 'running'")
-        .bind(id)
-        .bind(sha256_hex(token.as_bytes()))
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
+    let since = chrono::Utc::now().timestamp_millis() - 3_600_000;
+    let hit: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM forwarded WHERE id = ?1 AND token_sha256 = ?2 AND request_sha256 = ?3 AND state = 'running' AND at_wall >= ?4")
+            .bind(id)
+            .bind(sha256_hex(token.as_bytes()))
+            .bind(caller_hash(caller))
+            .bind(since)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
     pool.close().await;
     hit.is_some()
+}
+
+/// Request ids running in this daemon process (a resend while the first
+/// run lasts answers "in-progress"; nothing about it is stored).
+fn running() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>> = std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 // ── the primary ──────────────────────────────────────────────────────────
@@ -592,23 +736,36 @@ impl Runner for ProcessRunner {
         for v in crate::proc_tree::SESSION_VARS {
             cmd.env_remove(v);
         }
+        // Its own process group: at the limit the group (the runner and the
+        // command it started) is killed (review F6).
         cmd.env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_FORWARDED)
             .env(crate::proc_tree::ENV_FORWARDED, serde_json::to_string(statement)?)
             .env("NUCLEUS_WORKSPACE_ROOT", ws)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
         let mut child = cmd.spawn().with_context(|| format!("starting {}", self.exe.display()))?;
+        let group = child.id().map(|p| p as i32);
         let mut stdin = child.stdin.take().context("the job's standard input")?;
         stdin.write_all(&serde_json::to_vec(job)?).await?;
         drop(stdin);
         // The job ends its command at its own limit; this one covers a job
         // that does not.
         let limit = Duration::from_millis(job.limit_ms) + Duration::from_secs(10);
-        let out = tokio::time::timeout(limit, child.wait_with_output())
-            .await
-            .map_err(|_| anyhow::anyhow!("the forwarded command did not end within {} s", limit.as_secs()))??;
+        let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
+            Ok(o) => o?,
+            Err(_) => {
+                if let Some(g) = group {
+                    // SAFETY: killpg with the group id of the child we started.
+                    unsafe {
+                        libc::killpg(g, libc::SIGKILL);
+                    }
+                }
+                bail!("the forwarded command did not end within {} s and was stopped; it may have had its effect", limit.as_secs());
+            }
+        };
         if !out.status.success() {
             bail!("the forwarded command's runner failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(2000).collect::<String>());
         }
@@ -633,7 +790,7 @@ impl Served {
         match self {
             Served::Ok(_) => (200, String::new()),
             Served::NotPrimary { primary, why } => (409, not_primary_text(primary.as_deref(), why)),
-            Served::InProgress => (409, format!("{IN_PROGRESS}: this request runs on the primary or ended without an outcome; it is not run again")),
+            Served::InProgress => (409, format!("{IN_PROGRESS}: this request runs on the primary now; it is not run twice")),
             Served::Refused(why) => (403, why.clone()),
         }
     }
@@ -642,7 +799,7 @@ impl Served {
 /// The primary's half of the route: `from` is the authenticated sender.
 /// Refuses unless this node may write the shared databases (S4's rule) and
 /// has a permit for the command's time limit; then runs the request once.
-pub async fn serve(ws: &Path, from: &str, r: Request, runner: &dyn Runner) -> Served {
+pub async fn serve(ws: &Path, from: &str, r: Request, runner: std::sync::Arc<dyn Runner>) -> Served {
     let local = match super::role::Local::load(ws) {
         Ok(l) => l,
         Err(e) => return Served::Refused(format!("the [swarm] settings cannot be read: {e:#}")),
@@ -656,8 +813,8 @@ pub async fn serve(ws: &Path, from: &str, r: Request, runner: &dyn Runner) -> Se
     if r.caller.node != from {
         return Served::Refused(format!("the request states node {} but comes from {from}", r.caller.node));
     }
-    if matches!(r.caller.role, StatedRole::Chat { .. } | StatedRole::UnscopedChat) {
-        return Served::Refused("a WhatsApp chat session does not run on a worker; its commands are not forwarded".into());
+    if let Some(why) = not_forwarded_role(&r.caller.role) {
+        return Served::Refused(why.into());
     }
     let Ok(timing) = local.cfg.timing() else { return Served::Refused("the [swarm] timing cannot be read".into()) };
     if let Err(n) = super::role::shared_writes_with(ws, &local) {
@@ -667,31 +824,63 @@ pub async fn serve(ws: &Path, from: &str, r: Request, runner: &dyn Runner) -> Se
     if r.term > highest {
         return Served::NotPrimary { primary: None, why: format!("the worker has seen term {}, newer than this node's {highest}", r.term) };
     }
-    let action = super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max: timing.forward_timeout };
+    let action = super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max: timing.act_max };
     if let Err(refusal) = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &action) {
         return Served::NotPrimary { primary: None, why: format!("this node has no permit: {}", refusal.text()) };
     }
+    let key = (ws.to_path_buf(), r.id.clone());
+    // A resend while the first run lasts (review L7).
+    if running().lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return Served::InProgress;
+    }
+    // The record beside the effect (review F1): a request whose effect is
+    // recorded on this node is answered from it, whoever ran it.
+    if let Some((command, outcome)) = recorded(ws, &r.id).await {
+        let want = serde_json::to_value(r.command).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        if command != want {
+            return Served::Refused("the request id is recorded for another request".into());
+        }
+        return Served::Ok(Answer { outcome: outcome.unwrap_or_else(effect_only_outcome), repeated: true, primary: local.node });
+    }
+    if !running().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+        return Served::InProgress;
+    }
     let token = match crate::approvals::random_hex(16) {
         Ok(t) => t,
-        Err(e) => return Served::Refused(format!("{e:#}")),
+        Err(e) => {
+            running().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            return Served::Refused(format!("{e:#}"));
+        }
     };
-    match begin(ws, &r, from, &token, timing.forward_keep).await {
-        Ok(Begun::New) => {}
-        Ok(Begun::Done(outcome)) => return Served::Ok(Answer { outcome, repeated: true, primary: local.node }),
-        Ok(Begun::Running) => return Served::InProgress,
-        Ok(Begun::Mismatch) => return Served::Refused("the request id is recorded for another request".into()),
-        Err(e) => return Served::Refused(format!("the request record cannot be written: {e:#}")),
+    if let Err(e) = begin_token(ws, &r, from, &token).await {
+        running().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        return Served::Refused(format!("the request's token cannot be recorded: {e:#}"));
     }
-    let job = Job { command: r.command, args: r.args.clone(), stdin: r.stdin.clone(), limit_ms: timing.forward_timeout.as_millis() as u64 };
+    let job = Job { command: r.command, args: r.args.clone(), stdin: r.stdin.clone(), limit_ms: timing.act_max.as_millis() as u64 };
     let statement = RunStatement { id: r.id.clone(), token, caller: r.caller.clone() };
-    let outcome = match runner.run(ws, &job, &statement).await {
-        Ok(o) => o,
-        Err(e) => Outcome { code: 70, stdout: String::new(), stderr: format!("nucleus: {e:#}\n"), cut: false },
-    };
-    if let Err(e) = finish(ws, &r.id, &outcome).await {
-        tracing::warn!(id = %r.id, err = %format!("{e:#}"), "swarm forward: the outcome could not be stored");
+    // The run does not depend on the connection (review F6): it runs in its
+    // own task, which stores the outcome on the request's rows and ends the
+    // token whether or not the caller still waits.
+    let (ws2, id, keep) = (ws.to_path_buf(), r.id.clone(), timing.forward_keep);
+    let task = tokio::spawn(async move {
+        let outcome = match runner.run(&ws2, &job, &statement).await {
+            Ok(o) => o,
+            Err(e) => Outcome {
+                code: 70,
+                stdout: String::new(),
+                stderr: format!("nucleus: {e:#}\nnucleus: the command may have had its effect; check with the family's list command before running it again\n"),
+                cut: false,
+            },
+        };
+        store_outcome(&ws2, &id, &outcome, keep).await;
+        end_token(&ws2, &id).await;
+        running().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        outcome
+    });
+    match task.await {
+        Ok(outcome) => Served::Ok(Answer { outcome, repeated: false, primary: local.node }),
+        Err(e) => Served::Refused(format!("the forwarded run ended without an outcome: {e}")),
     }
-    Served::Ok(Answer { outcome, repeated: false, primary: local.node })
 }
 
 /// Text of at most [`MAX_OUTPUT_BYTES`], cut at a character boundary.
@@ -728,7 +917,11 @@ pub async fn run_job(ws: &Path, exe: &Path, tree: fn(&str) -> Option<clap::Comma
             Ok(wants_stdin) if wants_stdin != job.stdin.is_some() => refuse("standard input does not match the arguments".into()),
             Ok(_) => {
                 let mut cmd = tokio::process::Command::new(exe);
+                let command_name = serde_json::to_value(job.command).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                // The request id goes with the command's writes (review F1).
                 cmd.args(job.command.argv(&job.args))
+                    .env(ENV_FORWARD_ID, &statement.id)
+                    .env(ENV_FORWARD_COMMAND, command_name)
                     .current_dir(ws)
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
@@ -750,7 +943,10 @@ pub async fn run_job(ws: &Path, exe: &Path, tree: fn(&str) -> Option<clap::Comma
                     Err(_) => Outcome {
                         code: 124,
                         stdout: String::new(),
-                        stderr: format!("nucleus: the command did not end within {} s on the primary and was stopped\n", job.limit_ms / 1000),
+                        stderr: format!(
+                            "nucleus: the command did not end within {} s on the primary and was stopped; it may have had its effect: check with the family's list command (for example `reminders list`, `tasks list`) before running it again\n",
+                            job.limit_ms / 1000
+                        ),
                         cut: false,
                     },
                 }
@@ -939,7 +1135,7 @@ pub async fn at_start(ws: &Path, family: &str, args: &[String], tree: Option<cla
             let primary = named_primary(ws)?;
             let settings = crate::config::Settings::load().map_err(|e| ForwardError::NoPrimary(format!("settings: {e:#}")))?;
             let clients = crate::node::client::clients(&settings).map_err(|e| ForwardError::Unreachable { primary: primary.clone(), why: format!("{e:#}") })?;
-            let limit = settings.swarm.timing().map(|t| t.forward_timeout).unwrap_or(Duration::from_secs(60));
+            let limit = settings.swarm.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
             let a = send(&r, &primary, &clients, limit).await?;
             print_outcome(&a.outcome);
             Ok(Some(a.outcome.code))

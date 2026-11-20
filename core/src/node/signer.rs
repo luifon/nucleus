@@ -189,6 +189,8 @@ pub enum Route {
     SwarmPromise,
     /// ADR-049 S5: the data clone's stream to a worker.
     SwarmClone,
+    /// ADR-049 S5, fix round of S4b F2: the receiver's signed result.
+    SwarmCloneReceipt,
     /// ADR-049 S4b: a worker's command forwarded to the primary.
     SwarmForward,
 }
@@ -258,6 +260,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("POST", "/v1/sessions") => return Some(Route::Spawn),
         ("POST", "/v1/swarm/promise") => return Some(Route::SwarmPromise),
         ("POST", "/v1/swarm/clone") => return Some(Route::SwarmClone),
+        ("POST", "/v1/swarm/clone/receipt") => return Some(Route::SwarmCloneReceipt),
         ("POST", crate::swarm::forward::ROUTE) => return Some(Route::SwarmForward),
         _ => {}
     }
@@ -374,6 +377,13 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
     // receiver's checks are the safety half (it refuses a sender that is not
     // the primary it knows, a lower term, and while it holds a permit);
     // package S7 adds the broker's own refusal while this node is not primary.
+    if matches!(route, Route::SwarmCloneReceipt) {
+        let r: crate::swarm::receive::ReceiptRequest = serde_json::from_str(&req.body).context("the receipt request is not one")?;
+        if crate::swarm::shared::shared_name(&r.db).is_none() || !crate::swarm::receive::valid_sha256(&r.sha256) {
+            bail!("the receipt request names no shared database and content hash");
+        }
+        return Ok(());
+    }
     if matches!(route, Route::SwarmClone) {
         let r: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
         if crate::swarm::shared::shared_name(&r.db).is_none() {
@@ -586,6 +596,13 @@ impl BrokerPolicy {
             decide_clone(&r, req, facts.as_ref(), chrono::Utc::now(), self.clone_collect_window)?;
         } else {
             decide(&r, req, pid, facts.as_ref())?;
+        }
+        // ADR-049 S4b fix round, review L1: a forward request states the
+        // caller its process's tree shows.
+        if matches!(r, Route::SwarmForward) {
+            let fr: crate::swarm::forward::Request = serde_json::from_str(&req.body).context("the forwarded command is not one")?;
+            let origin = tokio::task::spawn_blocking(move || crate::proc_tree::origin_of(pid)).await?;
+            crate::swarm::forward::statement_matches_origin(&origin, &fr.caller).map_err(anyhow::Error::msg)?;
         }
         // ADR-049 S5 fix round M2: a clone request only for the candidate
         // the sender job recorded, with the file still holding that hash.

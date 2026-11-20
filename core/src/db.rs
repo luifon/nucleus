@@ -84,8 +84,11 @@ fn gated(path: &Path, writes_shared: bool) -> Result<SqlitePoolOptions> {
     // when it may: the next write after a role change fails at once with
     // SQLite's read-only error (an error from this hook would make the pool
     // retry until its acquire timeout).
+    // Fix round of S4b, F5: a hand-out that may write also records the
+    // durable mark "wrote as primary in this term" (`swarm::state`), so a
+    // pool reused across terms marks each term it writes in.
     let role = move |root: PathBuf| async move {
-        match crate::swarm::role::shared_writes(&root) {
+        match crate::swarm::state::admit_write(&root) {
             Ok(()) => "OFF",
             Err(np) => {
                 tracing::warn!(root = %root.display(), why = %np, "db: shared database writes refused on this node");
@@ -103,6 +106,13 @@ fn gated(path: &Path, writes_shared: bool) -> Result<SqlitePoolOptions> {
                 if writes_shared {
                     let mode = role(root).await;
                     sqlx::query(&format!("PRAGMA query_only = {mode}")).execute(&mut *conn).await?;
+                    // Fix round of S4b, F1: a forwarded command's writes
+                    // carry its request id in the same transaction.
+                    if mode == "OFF" {
+                        if let Some((id, command)) = crate::swarm::forward::forwarded_id() {
+                            crate::swarm::forward::record_writes(conn, &id, &command).await?;
+                        }
+                    }
                 }
                 Ok(())
             })

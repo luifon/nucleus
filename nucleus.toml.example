@@ -838,11 +838,12 @@ rsync_sha256 = ""
 clone_every = "10s"
 clone_timeout = "30s"
 receive_timeout = "25s"
-# Commands on a worker (package S4b): a writing command of a listed family is
-# forwarded to the primary's node daemon and runs there within
-# forward_timeout; the primary keeps each request's id with its outcome for
-# forward_keep, so a repeated request gets the stored outcome.
-forward_timeout = "60s"
+# The maximum duration of an ordinary act: a permit for one act is taken for
+# act_max (with send_margin it must fit in an answer's validity and in
+# promise_for). Commands on a worker (package S4b) are forwarded to the
+# primary and run there within act_max; the record of each request is kept
+# beside its effect for forward_keep.
+act_max = "40s"
 forward_keep = "24h"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this

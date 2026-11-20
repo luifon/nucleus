@@ -139,8 +139,34 @@ function readRole(workspaceRoot: string, name: string): string | null {
   }
   if (!Array.isArray(w.shared)) return "the role file has no shared list";
   if (!w.shared.includes(name)) return null;
-  if (w.writable === true) return null;
+  if (w.writable === true) return recordMark(workspaceRoot, w.term);
   return `this node is a worker; the primary is ${typeof w.primary === "string" ? w.primary : "nobody"} (term ${String(w.term ?? "?")}): shared databases are read-only here`;
+}
+
+const markedTerms = new Set<string>();
+
+/** Fix round of S4b, F5: before the first write of a term, record the
+ *  durable mark "wrote as primary in this term" through the Rust side
+ *  (`nucleus swarm mark`, under the role lock); a mark that cannot be
+ *  recorded refuses the write. Once per term per process. */
+function recordMark(workspaceRoot: string, term: unknown): string | null {
+  const key = `${workspaceRoot}\0${String(term)}`;
+  if (markedTerms.has(key)) return null;
+  const bin = ["target/release/nucleus", "target/debug/nucleus"].map((p) => path.join(workspaceRoot, p)).find((p) => fs.existsSync(p));
+  if (!bin) return "no nucleus binary is built to record the write mark";
+  try {
+    execFileSync(bin, ["swarm", "mark"], {
+      cwd: workspaceRoot,
+      env: { ...process.env, NUCLEUS_WORKSPACE_ROOT: workspaceRoot },
+      stdio: ["ignore", "ignore", "pipe"],
+      timeout: 15_000,
+    });
+  } catch (e) {
+    const err = e as { stderr?: Buffer | string };
+    return `the write mark could not be recorded (${String(err.stderr ?? "").trim() || "nucleus swarm mark failed"})`;
+  }
+  markedTerms.add(key);
+  return null;
 }
 
 /** ADR-049 S4 fix round H4: the one check of every write to a database

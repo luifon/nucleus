@@ -290,12 +290,15 @@ impl nucleus_core::swarm::receive::ReplicaSide for OverProxy {
                         s.shutdown().await
                     });
                     let (mut sock, _) = self.listener.accept().await?;
+                    // As the real tool's replica side: whatever arrived is
+                    // written and the side reports success, so only the
+                    // receiver's content hash refuses a cut transfer
+                    // (review L5).
                     let mut len = [0u8; 8];
-                    sock.read_exact(&mut len).await?;
+                    let _ = sock.read_exact(&mut len).await;
                     let mut body = Vec::new();
-                    sock.read_to_end(&mut body).await?;
+                    let _ = sock.read_to_end(&mut body).await;
                     let _ = send.await;
-                    anyhow::ensure!(body.len() as u64 == u64::from_be_bytes(len), "the transfer was cut at {} of {} bytes", body.len(), u64::from_be_bytes(len));
                     std::fs::write(&staging, body)?;
                     Ok(())
                 }
@@ -355,6 +358,8 @@ async fn a_clone_transfer_cut_at_random_points() {
         let local = Local::load(ws).unwrap();
         let replica = ws.join("memory/tasks.db");
         make_db(&replica, 10).await;
+        // A worker's replicas are in rollback-journal mode (fix round of S4b, F4).
+        assert!(nucleus_core::swarm::state::leave_wal(ws).is_empty());
         let origin = ws.join("origin.db");
         make_db(&origin, 5_000).await;
         let size = std::fs::metadata(&origin).unwrap().len();

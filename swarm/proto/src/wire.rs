@@ -53,6 +53,8 @@ pub enum Kind {
     PromiseRequest,
     /// The other node's answer.
     PromiseReply,
+    /// A clone receiver's result (package S5, fix round of S4b F2).
+    CloneReceipt,
 }
 
 /// The signature domain of `kind` for `instance`.
@@ -71,6 +73,8 @@ pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
         (Kind::PromiseRequest, Test) => "nucleus-swarm-promise-test-v1",
         (Kind::PromiseReply, Live) => "nucleus-swarm-promise-reply-v1",
         (Kind::PromiseReply, Test) => "nucleus-swarm-promise-reply-test-v1",
+        (Kind::CloneReceipt, Live) => "nucleus-swarm-clone-receipt-v1",
+        (Kind::CloneReceipt, Test) => "nucleus-swarm-clone-receipt-test-v1",
     }
 }
 
@@ -472,6 +476,34 @@ pub struct PromiseReply {
 
 impl Message for PromiseReply {
     const KIND: Kind = Kind::PromiseReply;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// A clone receiver's result, signed with its reporter key: the database,
+/// the content hash of the file it installed (or would have), its term, and
+/// whether its final step installed it or refused with the named reason.
+/// The sender keeps its candidate as "what the peer has" only on an
+/// installed receipt for that hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneReceipt {
+    /// The receiving node.
+    pub node: String,
+    /// The sending node.
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    pub db: String,
+    pub sha256: String,
+    pub term: u64,
+    pub installed: bool,
+    pub refusal: Option<String>,
+    pub at_wall: i64,
+}
+
+impl Message for CloneReceipt {
+    const KIND: Kind = Kind::CloneReceipt;
     fn instance_kind(&self) -> InstanceKind {
         self.instance_kind
     }

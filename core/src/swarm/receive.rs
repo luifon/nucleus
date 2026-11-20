@@ -285,39 +285,29 @@ async fn install(
     replica: &Path,
     stops: &dyn super::state::Stops,
 ) -> Result<()> {
-    use sqlx::{ConnectOptions, Connection};
-    use std::str::FromStr;
     let _role = super::state::role_lock(ws)?;
     crate::restore_gate::admit_db(replica)?;
     check(ws, local, clock, inc.db, inc.sender, inc.term).map_err(|r| anyhow::anyhow!(r.text()))?;
     if clock.now().saturating_sub(started) > inc.limit {
         bail!("clone-refused: the receive outlived its time limit of {} s", inc.limit.as_secs());
     }
-    // Empty the old replica's write-ahead log into it and make it a
-    // rollback-journal database, then hold it exclusively: no log of the
-    // old file can be applied to the new one. A log that cannot be emptied
-    // refuses the clone and keeps the old replica.
-    let mut held = None;
-    if replica.exists() {
-        let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", replica.display()))?
-            .create_if_missing(false)
-            .busy_timeout(Duration::from_secs(2))
-            .connect()
-            .await
-            .context("opening the old replica to empty its log")?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut conn).await.context("checkpointing the old replica")?;
-        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE").fetch_one(&mut conn).await?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            bail!("clone-refused: the old replica stays in journal mode {mode} (another process holds it)");
+    // The old replica is in rollback-journal mode (fix round of S4b, F4:
+    // a node that is not the writer converts its replicas once, when it
+    // stores such an answer); the rename needs no access to the old file,
+    // and readers that have it open finish on it. A replica still in
+    // write-ahead-log mode, a link in its place, or a log with content
+    // beside it refuses the clone and keeps the old replica.
+    match std::fs::symlink_metadata(replica) {
+        Ok(m) if !m.file_type().is_file() => bail!("clone-refused: memory/{} is not a regular file", inc.db),
+        Ok(_) if super::state::in_wal_mode(replica) => {
+            bail!("clone-refused: memory/{} is still in write-ahead-log mode (another process has it open); it is converted at the next answer", inc.db)
         }
-        sqlx::query("BEGIN EXCLUSIVE").execute(&mut conn).await.context("locking the old replica")?;
-        held = Some(conn);
+        _ => {}
     }
     for suffix in ["-wal", "-shm"] {
         let p = PathBuf::from(format!("{}{suffix}", replica.display()));
         match std::fs::symlink_metadata(&p) {
             Ok(m) if m.is_file() && m.len() == 0 => std::fs::remove_file(&p)?,
-            Ok(m) if m.is_file() && suffix == "-shm" => std::fs::remove_file(&p)?,
             Ok(_) => bail!("clone-refused: {} has content or is not a file", p.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -327,9 +317,6 @@ async fn install(
     rustix::fs::renameat(staging_dir, name, memory, inc.db).context("renaming the staging file over the replica")?;
     rustix::fs::fsync(memory).ok();
     stops.at(super::state::Step::Renamed)?;
-    if let Some(conn) = held {
-        conn.close().await.ok();
-    }
     Ok(())
 }
 
@@ -462,6 +449,53 @@ mod pump_tests {
         .await
         .expect("the child did not see the end of its input");
     }
+}
+
+// ── the receipt (fix round of S4b, F2) ─────────────────────────────────────
+
+/// Sign and record this node's result for one transfer: installed, or the
+/// named refusal. Signed with the reporter key (`[swarm] key_file`), whose
+/// public key the decider's list carries.
+pub async fn record_receipt(ws: &Path, local: &Local, sender: &str, db: &str, sha256: &str, term: u64, refusal: Option<String>) -> Result<()> {
+    let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg).context("the reporter key signs the receipt")?;
+    let r = swarm_proto::wire::CloneReceipt {
+        node: local.node.clone(),
+        to: sender.to_string(),
+        instance_kind: local.instance,
+        db: db.to_string(),
+        sha256: sha256.to_string(),
+        term,
+        installed: refusal.is_none(),
+        refusal: refusal.map(|t| t.chars().take(500).collect()),
+        at_wall: chrono::Utc::now().timestamp_millis(),
+    };
+    let signed = serde_json::to_string(&swarm_proto::wire::seal(&key, &r))?;
+    super::store::record_receipt(ws, sender, db, sha256, &signed).await
+}
+
+/// The sender's check of a receipt: signed by `peer`'s key from this node's
+/// stored answer (`role::verified`'s node list), for this node, this
+/// database and this hash, and installed. `Err` names why not.
+pub fn confirmed(local: &Local, stored: &role::StoredAnswer, peer: &str, db: &str, sha256: &str, signed: &swarm_proto::wire::Signed) -> std::result::Result<(), String> {
+    let a = role::verified(local, stored).map_err(|e| e.why)?;
+    let key = a.nodes.iter().find(|n| n.name == peer).map(|n| n.public_key.clone()).ok_or_else(|| format!("{peer} is not in the decider's list"))?;
+    let r: swarm_proto::wire::CloneReceipt = swarm_proto::wire::open(&key, local.instance, signed).map_err(|e| format!("the receipt: {e}"))?;
+    if r.node != peer || r.to != local.node || r.db != db || r.sha256 != sha256 {
+        return Err("the receipt is for another transfer".into());
+    }
+    match (r.installed, r.refusal) {
+        (true, _) => Ok(()),
+        (false, Some(why)) => Err(format!("the receiver refused: {why}")),
+        (false, None) => Err("the receiver did not install it".into()),
+    }
+}
+
+/// The receipt request (`POST /v1/swarm/clone/receipt`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptRequest {
+    pub db: String,
+    pub sha256: String,
 }
 
 // ── the daemon's side (`POST /v1/swarm/clone`) ──────────────────────────────
@@ -631,6 +665,8 @@ mod tests {
             let w = Worker { dir, k, local, clock: swarm_proto::clock::FakeClock::new(Duration::from_secs(1000), 1_800_000_000_000) };
             w.answer(Some("node-p"), 3);
             make_db(&w.replica(), 10).await;
+            // A worker's replicas are in rollback-journal mode (F4).
+            assert!(super::super::state::leave_wal(w.ws()).is_empty());
             w
         }
         fn ws(&self) -> &Path {
@@ -784,6 +820,9 @@ mod tests {
             let sha = content_sha256(&source).unwrap();
             for step in [Step::Staged, Step::Transferred, Step::Checked, Step::LogEmptied, Step::Renamed] {
                 plant_logged_replica(&replica).await;
+                // A worker's replica is converted once (fix round of S4b, F4).
+                assert!(super::super::state::leave_wal(w.ws()).is_empty());
+                assert!(!super::super::state::in_wal_mode(&replica));
                 let e = w.receive_with(&Fake { source: source.clone(), cut: None, fail: false }, &sha, &StopAt(step)).await.unwrap_err();
                 assert!(super::super::state::is_crash(&e), "{e:#}");
                 let n = rows_rw(&replica).await;
@@ -797,6 +836,128 @@ mod tests {
         })
         .await
         .expect("time limit");
+    }
+
+    /// H2 with F4: a stale non-empty log beside a converted replica refuses
+    /// the clone (never applied to the new file); the replica is unchanged.
+    /// Without the log check of the final step this test fails.
+    #[tokio::test]
+    async fn a_stale_log_beside_the_replica_refuses_the_clone() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let w = Worker::new().await;
+            let replica = w.replica();
+            plant_logged_replica(&replica).await;
+            let log = std::fs::read(format!("{}-wal", replica.display())).unwrap();
+            assert!(super::super::state::leave_wal(w.ws()).is_empty());
+            std::fs::write(format!("{}-wal", replica.display()), &log).unwrap();
+            let before = std::fs::read(&replica).unwrap();
+            let source = w.ws().join("origin.db");
+            make_db(&source, 500).await;
+            let sha = content_sha256(&source).unwrap();
+            let e = w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap_err();
+            assert!(format!("{e:#}").contains("has content"), "{e:#}");
+            assert_eq!(std::fs::read(&replica).unwrap(), before);
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// F4: a clone installs while a reader holds the old replica open in a
+    /// read transaction; the reader finishes on the old state, a new open
+    /// sees the new one. A replica in write-ahead-log mode is converted once
+    /// no other process has it open (tried again until then).
+    #[tokio::test]
+    async fn a_clone_installs_while_a_reader_reads() {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let w = Worker::new().await;
+            let replica = w.replica();
+            plant_logged_replica(&replica).await;
+            // A reader in write-ahead-log mode keeps the conversion waiting.
+            let mut wal_reader = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", replica.display())).unwrap().connect().await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&mut wal_reader).await.unwrap();
+            assert_eq!(n, 310);
+            assert_eq!(super::super::state::leave_wal(w.ws()), vec!["tasks.db"], "not converted while it is open");
+            wal_reader.close().await.unwrap();
+            assert!(super::super::state::leave_wal(w.ws()).is_empty());
+            assert_eq!(rows(&replica).await, 310, "every row kept");
+            // A reader of the converted replica, inside a read transaction.
+            let mut reader = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", replica.display())).unwrap().read_only(true).connect().await.unwrap();
+            sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&mut reader).await.unwrap();
+            assert_eq!(n, 310);
+            let source = w.ws().join("origin.db");
+            make_db(&source, 500).await;
+            let sha = content_sha256(&source).unwrap();
+            w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&mut reader).await.unwrap();
+            assert_eq!(n, 310, "the reader finishes on the old state");
+            sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
+            reader.close().await.unwrap();
+            assert_eq!(rows(&replica).await, 500, "a new open sees the new state");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// F2: the sender accepts only an installed receipt signed by the peer's
+    /// key from its stored answer, for this transfer.
+    #[test]
+    fn the_sender_accepts_only_an_installed_signed_receipt() {
+        use swarm_proto::clock::Clock;
+        let gen = || swarm_proto::keys::SigningKey::from_pkcs8(&swarm_proto::keys::SigningKey::generate().unwrap()).unwrap();
+        let (kd, kpeer, kother) = (gen(), gen(), gen());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("nucleus.toml"),
+            format!("[swarm]\nenabled = true\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n[nodes]\nname = \"node-p\"\n[instance]\ntest = true\n", kd.public_key_b64()),
+        )
+        .unwrap();
+        let local = Local::load(dir.path()).unwrap();
+        let clock = swarm_proto::clock::SystemClock;
+        let a = swarm_proto::wire::Answer {
+            to: "node-p".into(),
+            seq: 1,
+            instance_kind: swarm_proto::wire::InstanceKind::Test,
+            primary: Some("node-p".into()),
+            term: 3,
+            validity_ms: 60_000,
+            list_version: "v".into(),
+            nodes: vec![swarm_proto::wire::NodeKey { name: "node-w".into(), public_key: kpeer.public_key_b64() }],
+            as_of_wall: 0,
+            note: None,
+        };
+        let stored = role::StoredAnswer {
+            format: role::ANSWER_FORMAT,
+            answer: swarm_proto::wire::seal(&kd, &a),
+            sent_at_boot_ms: clock.now().as_millis() as u64,
+            boot_id: clock.boot_id().unwrap(),
+            sent_at_wall: clock.wall_ms(),
+            received_at_wall: clock.wall_ms(),
+            highest_term: 3,
+            named_since_boot_ms: None,
+            named_term: Some(3),
+        };
+        let sha = "a".repeat(64);
+        let receipt = |installed: bool, refusal: Option<&str>| swarm_proto::wire::CloneReceipt {
+            node: "node-w".into(),
+            to: "node-p".into(),
+            instance_kind: swarm_proto::wire::InstanceKind::Test,
+            db: "tasks.db".into(),
+            sha256: sha.clone(),
+            term: 3,
+            installed,
+            refusal: refusal.map(String::from),
+            at_wall: 0,
+        };
+        let ok = swarm_proto::wire::seal(&kpeer, &receipt(true, None));
+        assert_eq!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, &ok), Ok(()));
+        assert!(confirmed(&local, &stored, "node-w", "work.db", &sha, &ok).is_err(), "another database");
+        let refused = swarm_proto::wire::seal(&kpeer, &receipt(false, Some("clone-refused: holds a permit")));
+        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, &refused).unwrap_err().contains("holds a permit"));
+        let forged = swarm_proto::wire::seal(&kother, &receipt(true, None));
+        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, &forged).is_err(), "another key");
     }
 
     /// H3: an answer stored between the end of the transfer and the rename

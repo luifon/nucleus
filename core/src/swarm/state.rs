@@ -139,9 +139,6 @@ fn answer_term(local: &Local, s: &StoredAnswer) -> Option<u64> {
 /// databases (S4's rule), after the durable mark for the current term is
 /// recorded under the role lock. With `[swarm]` off: `Ok` with no mark.
 pub fn admit_write(ws: &Path) -> std::result::Result<(), NotPrimary> {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static MARKED: OnceLock<Mutex<HashSet<(std::path::PathBuf, u64)>>> = OnceLock::new();
     let np = |why: String| NotPrimary { primary: None, why };
     let local = match role::local_for(ws) {
         Ok(None) => return Ok(()),
@@ -150,8 +147,9 @@ pub fn admit_write(ws: &Path) -> std::result::Result<(), NotPrimary> {
     };
     role::shared_writes_with(ws, &local)?;
     let term = role::load(ws).ok().flatten().and_then(|s| answer_term(&local, &s)).ok_or_else(|| np("the stored answer cannot be read".into()))?;
-    let marked = MARKED.get_or_init(|| Mutex::new(HashSet::new()));
-    if marked.lock().unwrap_or_else(|e| e.into_inner()).contains(&(ws.to_path_buf(), term)) {
+    // The mark is read from its file at every call (a cleared mark is
+    // written again by every process, review F5); the lock only to write.
+    if wrote(ws).map(|w| w.terms.contains(&term)).unwrap_or(false) {
         return Ok(());
     }
     let _lock = role_lock(ws).map_err(|e| np(format!("{e:#}")))?;
@@ -163,7 +161,6 @@ pub fn admit_write(ws: &Path) -> std::result::Result<(), NotPrimary> {
         w.terms.push(term);
         role::write_private(&ws.join(WROTE_FILE), &serde_json::to_vec(&w).unwrap_or_default()).map_err(|e| np(format!("the write mark cannot be recorded: {e:#}")))?;
     }
-    marked.lock().unwrap_or_else(|e| e.into_inner()).insert((ws.to_path_buf(), term));
     Ok(())
 }
 
@@ -240,7 +237,66 @@ pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn 
     stop.at(Step::ReturningStored)?;
     role::store(ws, s)?;
     stop.at(Step::AnswerStored)?;
-    write_writes(ws, local, Some(s))
+    write_writes(ws, local, Some(s))?;
+    // Fix round of S4b, F4: a node that may not write the shared databases
+    // keeps no replica in write-ahead-log mode (each is folded and put in
+    // rollback-journal mode once; one still open elsewhere is tried again at
+    // the next answer). A returning node keeps every row: the conversion
+    // folds the log into the file.
+    if role::writes_with_stored(local, s).is_err() {
+        for db in leave_wal(ws) {
+            tracing::info!(db, "swarm: a replica stays in write-ahead-log mode while another process has it open; tried again at the next answer");
+        }
+    }
+    Ok(())
+}
+
+/// Whether the database file at `path` is in write-ahead-log mode (header
+/// bytes 18 and 19 are 2).
+pub fn in_wal_mode(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 20];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).map(|_| head[18] == 2 && head[19] == 2).unwrap_or(false)
+}
+
+/// Fold the log of every shared database in write-ahead-log mode into its
+/// file and put it in rollback-journal mode (fix round of S4b, F4). Returns
+/// the ones that could not be converted (another process has them open).
+pub fn leave_wal(ws: &Path) -> Vec<&'static str> {
+    let mut left = Vec::new();
+    for db in super::shared::shared_names() {
+        let path = ws.join("memory").join(db);
+        if !in_wal_mode(&path) {
+            continue;
+        }
+        let ok = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+                rt.block_on(async {
+                    use sqlx::{ConnectOptions, Connection};
+                    use std::str::FromStr;
+                    let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+                        .ok()?
+                        .create_if_missing(false)
+                        .busy_timeout(std::time::Duration::from_millis(200))
+                        .connect()
+                        .await
+                        .ok()?;
+                    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut c).await.ok()?;
+                    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE").fetch_one(&mut c).await.ok()?;
+                    c.close().await.ok();
+                    mode.eq_ignore_ascii_case("delete").then_some(())
+                })
+            })
+            .join()
+            .ok()
+            .flatten()
+        });
+        if ok.is_none() {
+            left.push(db);
+        }
+    }
+    left
 }
 
 /// The status line of the returning state (`nucleus swarm status`).

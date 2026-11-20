@@ -214,7 +214,7 @@ pub(crate) async fn caller_for(workspace_root: &Path, origin: &Origin, env_sessi
             let Some(s) = stated else {
                 return unknown("a forwarded command without a readable caller statement");
             };
-            if !crate::swarm::forward::token_ok(workspace_root, &s.id, &s.token).await {
+            if !crate::swarm::forward::token_ok(workspace_root, &s.id, &s.token, &s.caller).await {
                 return unknown("a forwarded command whose request is not running on this node");
             }
             let f = s.caller;

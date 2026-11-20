@@ -66,6 +66,12 @@ pub enum Cmd {
     /// and clear the returning state (fix round H1; refused on a live
     /// instance, where only package S10's return clears it).
     DiscardLocal,
+    /// Record the durable mark "wrote as primary in this term" for a writer
+    /// outside Rust (the WhatsApp package, once per term): exit 0 when this
+    /// node may write the shared databases and the mark is recorded, 75
+    /// with the reason otherwise (fix round of S4b, F5).
+    #[command(hide = true)]
+    Mark,
     /// Exit 0 when `[swarm] enabled = true`, 1 when it is off, 2 when the
     /// settings cannot be read (ADR-049 S6: the install scripts' branch).
     Enabled,
@@ -123,9 +129,19 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             crate::swarm::clone::check_version(&pin).await?;
             let limit = local.cfg.timing()?.receive_timeout;
             let inc = receive::Incoming { db: name, sender: &sender, term, sha256: &sha256, limit };
-            receive::receive(ws, &local, &clock, &inc, &receive::ToolReplica { pin }, &crate::swarm::state::NoStop).await?;
+            let r = receive::receive(ws, &local, &clock, &inc, &receive::ToolReplica { pin }, &crate::swarm::state::NoStop).await;
+            // Fix round of S4b, F2: the signed result the sender reads.
+            receive::record_receipt(ws, &local, &sender, name, &sha256, term, r.as_ref().err().map(|e| format!("{e:#}"))).await?;
+            r?;
             crate::swarm::store::record(ws, &sender, name, "received", term, Some(&sha256)).await
         }
+        Cmd::Mark => match crate::swarm::state::admit_write(ws) {
+            Ok(()) => Ok(()),
+            Err(np) => {
+                eprintln!("{np}");
+                std::process::exit(75);
+            }
+        },
         Cmd::Enabled => match Local::load(ws) {
             Ok(l) if l.cfg.enabled => {
                 println!("swarm: on");
@@ -208,6 +224,19 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
         Role::NotPrimary { primary, term, why } => {
             let who = primary.map(|p| format!("primary {p}")).unwrap_or_else(|| "no usable primary".into());
             out.push_str(&format!("role: not primary ({who})\nterm: {term}\nvalidity: none ({})\n", why.text()));
+        }
+    }
+    // Fix round of S4b, F3: an answer whose validity cannot cover an act.
+    if let (Some(s), Ok(t)) = (&stored, local.cfg.timing()) {
+        if let Ok(a) = role::verified(&local, s) {
+            let needed = t.act_max + t.send_margin + t.report_every;
+            if Duration::from_millis(a.validity_ms) <= needed {
+                out.push_str(&format!(
+                    "warning: the decider's validity ({} s) does not exceed act_max + send_margin + report_every ({} s): no act gets a permit\n",
+                    a.validity_ms / 1000,
+                    needed.as_secs()
+                ));
+            }
         }
     }
     if let Some(line) = crate::swarm::state::returning_line(ws) {
@@ -330,7 +359,7 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
         }
         let permit = LivePermit(ws.to_path_buf());
         if let (Some(pin), Ok(_)) = (tool.clone(), permit.permit(limit)) {
-            let transfer = ToolTransfer { pin, ws: ws.to_path_buf() };
+            let transfer = ToolTransfer { pin, ws: ws.to_path_buf(), clients: crate::node::client::clients(settings).unwrap_or_default() };
             let mut sender = Sender { ws: ws.to_path_buf(), transfer: &transfer, permit: &permit, limit, last: std::mem::take(&mut last) };
             let peers = clone::workers(ws, &local, &configured);
             for o in sender.cycle(&peers).await {

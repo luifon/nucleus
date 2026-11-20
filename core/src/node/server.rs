@@ -1244,6 +1244,30 @@ async fn swarm_clone(State(state): State<Arc<NodeState>>, axum::Extension(Caller
         .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response"))
 }
 
+/// ADR-049 S5, fix round of S4b F2: the signed result of the caller's last
+/// transfer of a database with a content hash (null when none is recorded).
+async fn swarm_clone_receipt(
+    State(state): State<Arc<NodeState>>,
+    axum::Extension(CallerName(caller)): axum::Extension<CallerName>,
+    body: axum::body::Bytes,
+) -> Response {
+    use crate::swarm::receive::{valid_sha256, ReceiptRequest};
+    let Ok(r) = serde_json::from_slice::<ReceiptRequest>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "not a receipt request");
+    };
+    if crate::swarm::shared::shared_name(&r.db).is_none() || !valid_sha256(&r.sha256) {
+        return err(StatusCode::BAD_REQUEST, "not a shared database and a content hash");
+    }
+    match crate::swarm::store::receipt(&state.workspace_root, &caller, &r.db, &r.sha256).await {
+        Ok(Some(text)) => match serde_json::from_str::<crate::swarm::wire::Signed>(&text) {
+            Ok(s) => Json(serde_json::json!({ "signed": s })).into_response(),
+            Err(e) => internal(e.into()),
+        },
+        Ok(None) => Json(serde_json::json!({ "signed": null })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
 /// ADR-049 S4b: a worker's command, run here when this node is the primary
 /// (S4's rule and a permit), once per request id (`swarm::forward::serve`).
 /// The sender is the authenticated caller.
@@ -1257,7 +1281,7 @@ async fn swarm_forward(
         return err(StatusCode::BAD_REQUEST, "not a forwarded command");
     };
     let (id, command) = (r.id.clone(), r.command);
-    let served = serve(&state.workspace_root, &caller, r, state.forward_runner.as_ref()).await;
+    let served = serve(&state.workspace_root, &caller, r, state.forward_runner.clone()).await;
     tracing::info!(caller = %caller, id = %id, command = ?command, status = served.status_text().0, "node: forwarded command");
     match served {
         Served::Ok(a) => Json(a).into_response(),
@@ -1869,6 +1893,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/clones/{id}/run", post(super::clones::run).get(super::clones::run_status))
         .route("/v1/clones/{id}", axum::routing::delete(super::clones::delete))
         .route("/v1/swarm/clone", post(swarm_clone))
+        .route("/v1/swarm/clone/receipt", post(swarm_clone_receipt))
         .route(crate::swarm::forward::ROUTE, post(swarm_forward))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))

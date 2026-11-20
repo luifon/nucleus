@@ -140,12 +140,17 @@ pub trait Transfer: Send + Sync {
     /// Sync `<dir>/<db>` (the candidate) with content hash `sha256` to
     /// `peer` within `limit`.
     async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()>;
+    /// The peer's signed receipt that it installed `db` with `sha256`
+    /// (fix round of S4b, F2); `Err` names why not (a refusal, no receipt).
+    async fn confirm(&self, peer: &str, db: &str, sha256: &str) -> Result<()>;
 }
 
 /// The pinned tool and the transport program.
 pub struct ToolTransfer {
     pub pin: crate::work::tools::Pin,
     pub ws: PathBuf,
+    /// The peers' node clients, for the receipts.
+    pub clients: Vec<crate::node::client::NodeClient>,
 }
 
 /// Write the transport script `memory/swarm/bin/nucleus-swarm-transport`
@@ -214,6 +219,14 @@ impl Transfer for ToolTransfer {
             .env(ENV_SHA, sha256)
             .env("NUCLEUS_WORKSPACE_ROOT", &self.ws);
         run_limited(cmd, limit, "the clone transfer").await
+    }
+
+    async fn confirm(&self, peer: &str, db: &str, sha256: &str) -> Result<()> {
+        let client = self.clients.iter().find(|c| c.node() == peer).with_context(|| format!("{peer} is not in [nodes] peers"))?;
+        let signed = client.clone_receipt(db, sha256).await?.with_context(|| format!("{peer} recorded no receipt for this transfer"))?;
+        let local = super::role::Local::load(&self.ws)?;
+        let stored = super::role::load(&self.ws).map_err(anyhow::Error::msg)?.context("no stored answer")?;
+        super::receive::confirmed(&local, &stored, peer, db, sha256, &signed).map_err(anyhow::Error::msg)
     }
 }
 
@@ -284,7 +297,13 @@ impl<'a> Sender<'a> {
                         return out;
                     }
                 };
-                match self.transfer.send(peer, db, &cand_dir, permit.term(), &sha, self.limit).await {
+                let sent = match self.transfer.send(peer, db, &cand_dir, permit.term(), &sha, self.limit).await {
+                    // Only the receiver's installed receipt makes the
+                    // candidate what the peer has (fix round of S4b, F2).
+                    Ok(()) => self.transfer.confirm(peer, db, &sha).await,
+                    Err(e) => Err(e),
+                };
+                match sent {
                     Ok(()) => {
                         // The peer has it: the candidate becomes the kept file.
                         if let Err(e) = std::fs::rename(&candidate, kept_dir.join(db)) {
@@ -372,6 +391,8 @@ mod tests {
         remote: PathBuf,
         sends: Mutex<Vec<(String, String, u64)>>,
         fail: Mutex<bool>,
+        /// The receiver's final step refuses after the tool exited 0.
+        refuse: Mutex<Option<String>>,
     }
 
     #[async_trait::async_trait]
@@ -391,6 +412,12 @@ mod tests {
             std::fs::copy(dir.join(db), to.join(db))?;
             self.sends.lock().unwrap().push((peer.into(), db.into(), term));
             Ok(())
+        }
+        async fn confirm(&self, _peer: &str, _db: &str, _sha256: &str) -> Result<()> {
+            match self.refuse.lock().unwrap().clone() {
+                Some(why) => bail!("the receiver refused: {why}"),
+                None => Ok(()),
+            }
         }
     }
 
@@ -428,7 +455,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let remote = d.path().join("remote");
-        (d, Files { remote, sends: Mutex::new(vec![]), fail: Mutex::new(false) })
+        (d, Files { remote, sends: Mutex::new(vec![]), fail: Mutex::new(false), refuse: Mutex::new(None) })
     }
 
     /// Changed databases are sent with the permit's term and the kept file
@@ -558,6 +585,35 @@ mod tests {
         assert_ne!(fingerprint(&db).unwrap(), fp);
     }
 
+    /// Fix round of S4b, F2: the tool exited 0 and the receiver's final step
+    /// refused: the kept file stays what the peer has.
+    #[tokio::test]
+    async fn a_refusal_after_the_tool_leaves_the_kept_file() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (d, files) = setup();
+            let ws = d.path().join("ws");
+            std::fs::create_dir_all(ws.join("memory")).unwrap();
+            let db = ws.join("memory/tasks.db");
+            make_db(&db, 1).await;
+            let kept = ws.join(SENT_DIR).join("node-b/tasks.db");
+            let permits = Counted { left: Mutex::new(10), asked: Mutex::new(vec![]) };
+            let mut s = Sender { ws: ws.clone(), transfer: &files, permit: &permits, limit: Duration::from_secs(30), last: HashMap::new() };
+            let peers = vec!["node-b".to_string()];
+            assert!(matches!(s.cycle(&peers).await.as_slice(), [Outcome::Sent { .. }]));
+            let sent = std::fs::read(&kept).unwrap();
+            make_db(&db, 5).await;
+            *files.refuse.lock().unwrap() = Some("clone-refused: this node holds a permit in term 4".into());
+            match s.cycle(&peers).await.as_slice() {
+                [Outcome::Failed { why, .. }] => assert!(why.contains("holds a permit"), "{why}"),
+                o => panic!("{o:?}"),
+            }
+            assert_eq!(std::fs::read(&kept).unwrap(), sent, "the kept file is what the peer installed");
+            assert_eq!(files.sends.lock().unwrap().len(), 2, "the tool ran");
+        })
+        .await
+        .expect("time limit");
+    }
+
     #[test]
     fn the_release_date_and_the_peer_name() {
         assert_eq!(release_date("2026-10-16 14:45:20 555e07ef"), Some("2026-10-16"));
@@ -648,7 +704,7 @@ mod tests {
             }
             let pin = crate::work::tools::Pin::new(&real).unwrap();
             assert!(check_version(&pin).await.unwrap().as_str() >= MIN_RELEASE);
-            let t = ToolTransfer { pin, ws: ws.clone() };
+            let t = ToolTransfer { pin, ws: ws.clone(), clients: vec![] };
             let kept_dir = ws.join(SENT_DIR).join("node-b");
             t.copy_local(&origin, &kept_dir.join("tasks.db"), Duration::from_secs(20)).await.unwrap();
             fold_log(&kept_dir.join("tasks.db")).await.unwrap();

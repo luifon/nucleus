@@ -60,7 +60,61 @@ crate::migrate::Migration {
         )",
     ),
 },
+// Fix round of S4b, F2: the receiver's signed result per transfer (sender,
+// database, content hash), which the sender reads before it keeps its
+// candidate as what the peer has.
+crate::migrate::Migration {
+    version: 4,
+    name: "adr049-s4b-fix-receipts",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE receipts (
+            sender  TEXT NOT NULL,
+            db      TEXT NOT NULL,
+            sha256  TEXT NOT NULL,
+            signed  TEXT NOT NULL,
+            at_wall INTEGER NOT NULL,
+            PRIMARY KEY (sender, db, sha256)
+        )",
+    ),
+},
 ];
+
+/// Record the receiver's signed result for one transfer (the latest per
+/// sender, database and hash); receipts older than a day are removed.
+pub async fn record_receipt(ws: &Path, sender: &str, db: &str, sha256: &str, signed: &str) -> Result<()> {
+    let pool = open(ws).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query("DELETE FROM receipts WHERE at_wall < ?1").bind(now - 86_400_000).execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO receipts (sender, db, sha256, signed, at_wall) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(sender, db, sha256) DO UPDATE SET signed = excluded.signed, at_wall = excluded.at_wall",
+    )
+    .bind(sender)
+    .bind(db)
+    .bind(sha256)
+    .bind(signed)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+    Ok(())
+}
+
+/// The signed result recorded for `sender`'s transfer of `db` with `sha256`.
+pub async fn receipt(ws: &Path, sender: &str, db: &str, sha256: &str) -> Result<Option<String>> {
+    if !ws.join(DB_PATH).exists() {
+        return Ok(None);
+    }
+    let pool = crate::db::open_read_only(&ws.join(DB_PATH)).await?;
+    let r: Option<String> = sqlx::query_scalar("SELECT signed FROM receipts WHERE sender = ?1 AND db = ?2 AND sha256 = ?3")
+        .bind(sender)
+        .bind(db)
+        .bind(sha256)
+        .fetch_optional(&pool)
+        .await?;
+    pool.close().await;
+    Ok(r)
+}
 
 /// Record the candidate of `db` for `peer` (the sender job, before it asks
 /// for the clone request's signature).

@@ -308,6 +308,18 @@ impl NodeClient {
         resp.upgrade().await.with_context(|| format!("taking over the connection to node {}", self.peer.name))
     }
 
+    /// ADR-049 S5, fix round of S4b F2: this node's signed result for our
+    /// transfer of `db` with `sha256` (None when it recorded none).
+    pub async fn clone_receipt(&self, db: &str, sha256: &str) -> Result<Option<crate::swarm::wire::Signed>> {
+        #[derive(serde::Deserialize)]
+        struct Back {
+            signed: Option<crate::swarm::wire::Signed>,
+        }
+        let r = crate::swarm::receive::ReceiptRequest { db: db.to_string(), sha256: sha256.to_string() };
+        let back: Option<Back> = self.call(reqwest::Method::POST, "/v1/swarm/clone/receipt", Some(serde_json::to_value(&r)?), Duration::from_secs(15)).await?;
+        Ok(back.and_then(|b| b.signed))
+    }
+
     /// ADR-049 S4b: forward a worker's command to this node (the primary).
     pub async fn forward(&self, r: &crate::swarm::forward::Request, timeout: Duration) -> Result<crate::swarm::forward::Answer> {
         self.call(reqwest::Method::POST, crate::swarm::forward::ROUTE, Some(serde_json::to_value(r)?), timeout)

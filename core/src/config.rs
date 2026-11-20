@@ -3082,12 +3082,13 @@ pub struct SwarmConfig {
     /// (checked at load).
     #[serde(default = "d_swarm_receive_timeout")]
     pub receive_timeout: String,
-    /// Package S4b: the time limit of one command a worker forwards to the
-    /// primary (the primary's permit must cover it).
-    #[serde(default = "d_swarm_forward_timeout")]
-    pub forward_timeout: String,
-    /// Package S4b: how long the primary keeps a forwarded request's id
-    /// with its outcome, so a repeated id gets the stored outcome.
+    /// The maximum duration of an ordinary act (a permit for one act is
+    /// taken for this long): a command a worker forwards (S4b) and, with
+    /// package S3, each send. Defined identically by S3.
+    #[serde(default = "d_swarm_act_max")]
+    pub act_max: String,
+    /// Package S4b: how long the record of a forwarded request (its id with
+    /// its outcome, beside the command's effect) is kept.
     #[serde(default = "d_swarm_forward_keep")]
     pub forward_keep: String,
     /// Package S2b: during a decider outage the primary continues while
@@ -3189,8 +3190,8 @@ fn d_swarm_clone_timeout() -> String {
 fn d_swarm_receive_timeout() -> String {
     "25s".into()
 }
-fn d_swarm_forward_timeout() -> String {
-    "60s".into()
+fn d_swarm_act_max() -> String {
+    "40s".into()
 }
 fn d_swarm_forward_keep() -> String {
     "24h".into()
@@ -3222,7 +3223,7 @@ pub struct SwarmTiming {
     pub clone_every: std::time::Duration,
     pub clone_timeout: std::time::Duration,
     pub receive_timeout: std::time::Duration,
-    pub forward_timeout: std::time::Duration,
+    pub act_max: std::time::Duration,
     pub forward_keep: std::time::Duration,
 }
 
@@ -3264,7 +3265,7 @@ impl SwarmConfig {
             clone_every: parse_duration(&self.clone_every).context("clone_every")?,
             clone_timeout: parse_duration(&self.clone_timeout).context("clone_timeout")?,
             receive_timeout: parse_duration(&self.receive_timeout).context("receive_timeout")?,
-            forward_timeout: parse_duration(&self.forward_timeout).context("forward_timeout")?,
+            act_max: parse_duration(&self.act_max).context("act_max")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
         })
     }
@@ -3321,8 +3322,11 @@ impl SwarmConfig {
                  (a receive must end before the sender's permit for the transfer; fix round H3)"
             );
         }
-        if t.forward_timeout.is_zero() || t.forward_keep < t.forward_timeout * 10 {
-            bail!("forward_timeout must be more than 0, and forward_keep at least ten times forward_timeout");
+        if t.act_max.is_zero() || t.act_max + t.send_margin >= t.promise_for {
+            bail!("act_max must be more than 0, and act_max + send_margin shorter than promise_for (an act could never get a permit)");
+        }
+        if t.forward_keep < t.act_max * 10 {
+            bail!("forward_keep must be at least ten times act_max");
         }
         if !swarm_proto::keys::valid_public_key(&self.decider_key) {
             bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");

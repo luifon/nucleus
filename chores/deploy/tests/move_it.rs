@@ -1470,6 +1470,7 @@ fn r3_a_retired_node_refuses_every_moved_database() {
         ("core/src/swarm/receive.rs", "admit_db"),          // ADR-049 S5: the clone receiver opens its staging file and, in the final step, the old replica, each after the restore gate admitted the replica
         ("core/src/swarm/clone.rs", "fold_log"),            // ADR-049 S5 fix round: the sender folds the log of its own candidate copy under memory/swarm/sent
         ("core/src/swarm/store.rs", "read_only(true)"),     // ADR-049 S5 fix round M2: the signer broker reads the candidate record read-only
+        ("core/src/swarm/state.rs", "leave_wal"),           // ADR-049 S4b fix round F4: a worker puts its replicas in rollback-journal mode, under the role lock
     ];
     let pat = ["SqliteConnectOptions", "Connection::open", "SqliteConnection::connect", "SqlitePool::connect"];
     for f in rust_sources(&repo) {

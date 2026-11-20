@@ -977,18 +977,41 @@ mod s4b {
         role::store(ws, &s).unwrap();
     }
 
-    /// Records each job and its statement; answers with the job's words.
+    /// Records each job and its statement, writes its effect into the
+    /// shared `reminders.db` with the request id in the same transaction (as
+    /// a forwarded command's writes do), and answers with the job's words.
+    /// With `hold`, it waits for the test before it ends.
     #[derive(Default)]
     struct Recorder {
         runs: Mutex<Vec<(Job, RunStatement, bool)>>,
+        hold: Option<Arc<tokio::sync::Notify>>,
+        slow: Option<Duration>,
+    }
+
+    pub(super) async fn effect(ws: &Path, id: &str, command: &str) {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", ws.join("memory/reminders.db").display())).unwrap().create_if_missing(true).connect().await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS effect (x TEXT)").execute(&mut c).await.unwrap();
+        forward::record_writes(&mut c, id, command).await.unwrap();
+        sqlx::query("INSERT INTO effect VALUES ('done')").execute(&mut c).await.unwrap();
+        c.close().await.unwrap();
     }
 
     #[async_trait::async_trait]
     impl Runner for Recorder {
         async fn run(&self, ws: &Path, job: &Job, st: &RunStatement) -> anyhow::Result<Outcome> {
             // While it runs, the statement's token is valid; afterwards not.
-            let valid = forward::token_ok(ws, &st.id, &st.token).await;
+            let valid = forward::token_ok(ws, &st.id, &st.token, &st.caller).await;
             self.runs.lock().unwrap().push((job.clone(), st.clone(), valid));
+            if let Some(h) = &self.hold {
+                h.notified().await;
+            }
+            let command = serde_json::to_value(job.command).unwrap().as_str().unwrap().to_string();
+            effect(ws, &st.id, &command).await;
+            if let Some(d) = self.slow {
+                tokio::time::sleep(d).await;
+            }
             Ok(Outcome { code: 3, stdout: format!("ran {}\n", job.command.argv(&job.args).join(" ")), stderr: "note\n".into(), cut: false })
         }
     }
@@ -1058,9 +1081,15 @@ mod s4b {
             assert_eq!(job.command, forward::Command::RemindersCancel);
             assert_eq!(st.caller, operator("mac"));
             assert!(valid, "the token is valid while the request runs");
-            assert!(!forward::token_ok(p.primary.path(), ID, &st.token).await, "and not after");
+            assert!(!forward::token_ok(p.primary.path(), ID, &st.token, &st.caller).await, "and not after");
+            // The id's row is beside the effect, in the shared database.
+            let pool = crate::db::open_read_only(&p.primary.path().join("memory/reminders.db")).await.unwrap();
+            let (cmd, outcome): (String, Option<String>) = sqlx::query_as(&format!("SELECT command, outcome FROM {} WHERE id = ?1", forward::REQUEST_TABLE)).bind(ID).fetch_one(&pool).await.unwrap();
+            pool.close().await;
+            assert_eq!(cmd, "reminders-cancel");
+            assert!(outcome.unwrap().contains("ran reminders cancel 7"));
             let mut other = request(ID, operator("mac"));
-            other.args = vec!["8".into()];
+            other.command = forward::Command::RemindersPause;
             match forward::send(&other, "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err() {
                 ForwardError::PrimaryRefused { why, .. } => assert!(why.contains("another request"), "{why}"),
                 e => panic!("{e}"),
@@ -1092,9 +1121,15 @@ mod s4b {
             let why = refused(forward::send(&request("XYZ", operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err());
             assert!(why.contains("32 lowercase hex"), "{why}");
             assert!(p.rec.runs.lock().unwrap().is_empty(), "nothing ran");
+            // A worker task's statement: refused (Rule 13, review F7).
             let worker = ForwardedCaller { role: StatedRole::Worker { task_id: Some("t1".into()) }, in_session: true, ..operator("mac") };
-            forward::send(&request(ID, worker.clone()), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap();
-            assert_eq!(p.rec.runs.lock().unwrap()[0].1.caller, worker, "exactly the stated kind");
+            let why = refused(forward::send(&request(ID, worker), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err());
+            assert!(why.contains("Rule 13"), "{why}");
+            assert!(p.rec.runs.lock().unwrap().is_empty(), "nothing ran");
+            // A detached process's statement reaches the run as exactly that.
+            let detached = ForwardedCaller { role: StatedRole::Detached, ..operator("mac") };
+            forward::send(&request(ID, detached.clone()), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap();
+            assert_eq!(p.rec.runs.lock().unwrap()[0].1.caller, detached, "exactly the stated kind");
         })
         .await
         .expect("time limit");
@@ -1274,6 +1309,132 @@ mod s4b {
         })
         .await
         .expect("time limit");
+    }
+
+    /// A primary with a given runner.
+    async fn pair_with(rec: Arc<Recorder>) -> Pair {
+        let (k, _) = key();
+        let primary = ws_of("homelab", true, &k.public_key_b64());
+        answer_now(primary.path(), &k, "homelab", Some("homelab"), 3);
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, _host) = test_node_cfg(dir.path(), primary.path(), &signer, 2, false, |_| {});
+        let addr = start(state.with_forward_runner(rec.clone())).await;
+        let c = client(addr, signer, "homelab.example-tailnet.ts.net", "mac");
+        Pair { primary, _dir: dir, k, rec, c }
+    }
+
+    /// Review L7: a resend while the first run lasts answers "in-progress"
+    /// and does not run the command again (the mutation "a running id runs
+    /// again" fails this test).
+    #[tokio::test]
+    async fn a_resend_while_the_first_run_lasts_does_not_run_again() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let hold = Arc::new(tokio::sync::Notify::new());
+            let p = pair_with(Arc::new(Recorder { hold: Some(hold.clone()), ..Default::default() })).await;
+            let c1 = p.c.clone();
+            let first = tokio::spawn(async move { c1.forward(&request(ID, operator("mac")), LIMIT).await });
+            while p.rec.runs.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            match forward::send(&request(ID, operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err() {
+                ForwardError::InProgress(n) => assert_eq!(n, "homelab"),
+                e => panic!("{e}"),
+            }
+            hold.notify_one();
+            first.await.unwrap().unwrap();
+            assert_eq!(p.rec.runs.lock().unwrap().len(), 1, "run once");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Review F6: the caller's connection closes during the run; the run
+    /// completes and stores its outcome beside the effect; the resend gets
+    /// that outcome without a second run.
+    #[tokio::test]
+    async fn a_closed_connection_keeps_the_run_and_its_outcome() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let p = pair_with(Arc::new(Recorder { slow: Some(Duration::from_secs(2)), ..Default::default() })).await;
+            assert!(p.c.forward(&request(ID, operator("mac")), Duration::from_millis(500)).await.is_err(), "the caller gives up");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let a = p.c.forward(&request(ID, operator("mac")), LIMIT).await.unwrap();
+            assert!(a.repeated, "the stored outcome");
+            assert_eq!(a.outcome.stdout, "ran reminders cancel 7\n");
+            assert_eq!(p.rec.runs.lock().unwrap().len(), 1, "run once");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Review F1: the old primary ran the request (its effect and id are in
+    /// its reminders.db); the new primary received that file by the clone
+    /// and answers the resend from the row, without running it.
+    #[tokio::test]
+    async fn the_new_primary_answers_from_the_cloned_row() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let old = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(old.path().join("memory")).unwrap();
+            effect(old.path(), ID, "reminders-cancel").await;
+            let p = pair().await;
+            std::fs::copy(old.path().join("memory/reminders.db"), p.primary.path().join("memory/reminders.db")).unwrap();
+            let a = forward::send(&request(ID, operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap();
+            assert!(a.repeated);
+            assert!(a.outcome.stderr.contains("ran this request earlier"), "{:?}", a.outcome);
+            assert!(p.rec.runs.lock().unwrap().is_empty(), "not run again");
+            // A write that is rolled back leaves no row.
+            use sqlx::{ConnectOptions, Connection};
+            use std::str::FromStr;
+            let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", old.path().join("memory/reminders.db").display())).unwrap().connect().await.unwrap();
+            let other = "ffffffffffffffffffffffffffffffff";
+            forward::record_writes(&mut c, other, "reminders-add").await.unwrap();
+            sqlx::query("BEGIN").execute(&mut c).await.unwrap();
+            sqlx::query("INSERT INTO effect VALUES ('x')").execute(&mut c).await.unwrap();
+            sqlx::query("ROLLBACK").execute(&mut c).await.unwrap();
+            c.close().await.unwrap();
+            assert!(forward::recorded(old.path(), other).await.is_none(), "no record without the effect");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Review F3: the default act maximum fits a 60 s answer; a maximum that
+    /// can never get a permit is refused at load.
+    #[test]
+    fn the_act_maximum_fits_an_answer() {
+        let t = crate::config::SwarmConfig::default().timing().unwrap();
+        assert!(t.act_max + t.send_margin < Duration::from_secs(60), "a forwarded command gets a permit from a 60 s answer");
+        let cfg: crate::config::SwarmConfig = toml::from_str("act_max = \"60s\"\ndecider_key = \"x\"").unwrap();
+        let e = cfg.validate().unwrap_err();
+        assert!(format!("{e:#}").contains("act_max"), "{e:#}");
+    }
+
+    /// Review F7: the operator's terminal and sessions and detached
+    /// processes forward; a session Nucleus started on a worker does not.
+    #[test]
+    fn who_forwards_from_a_worker() {
+        assert!(forward::not_forwarded_role(&StatedRole::Operator).is_none());
+        assert!(forward::not_forwarded_role(&StatedRole::Detached).is_none());
+        assert!(forward::not_forwarded_role(&StatedRole::Worker { task_id: None }).unwrap().contains("Rule 13"));
+        assert!(forward::not_forwarded_role(&StatedRole::Session { kind: "agent".into() }).is_some());
+        assert!(forward::not_forwarded_role(&StatedRole::UnscopedChat).is_some());
+    }
+
+    /// Review L1: the broker signs a forward only when the statement is what
+    /// the requesting process's tree shows.
+    #[test]
+    fn the_statement_must_match_the_process_tree() {
+        use crate::proc_tree::Origin;
+        let op = operator("mac");
+        let session = ForwardedCaller { in_session: true, ..operator("mac") };
+        let detached = ForwardedCaller { role: StatedRole::Detached, ..operator("mac") };
+        assert!(forward::statement_matches_origin(&Origin::Terminal, &op).is_ok());
+        assert!(forward::statement_matches_origin(&Origin::Terminal, &session).is_err());
+        assert!(forward::statement_matches_origin(&Origin::OperatorSession { session_id: None }, &session).is_ok());
+        assert!(forward::statement_matches_origin(&Origin::OperatorSession { session_id: None }, &op).is_err(), "a session may not state the terminal");
+        assert!(forward::statement_matches_origin(&Origin::Detached, &detached).is_ok());
+        assert!(forward::statement_matches_origin(&Origin::Detached, &op).is_err(), "a detached process may not state the operator");
+        assert!(forward::statement_matches_origin(&Origin::Unknown("x".into()), &op).is_err());
     }
 
     /// Every subcommand of the core families is in the table (the
@@ -1456,6 +1617,29 @@ mod fix_round {
             let e = sqlx::query("INSERT INTO t VALUES (2)").execute(&pool).await.unwrap_err();
             assert!(e.to_string().contains("readonly"), "{e}");
             pool.close().await;
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Fix round of S4b, F5: a pool opened as primary in term 3 and used
+    /// again after a promotion in term 5 records the mark of term 5 at its
+    /// hand-out; at the next demotion the node is returning.
+    #[tokio::test]
+    async fn f5_a_pool_reused_across_terms_records_each_term() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let f = fx();
+            let ws = f.ws.path();
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-a"), 3, Some(3))).unwrap();
+            let pool = crate::db::open(&ws.join("memory/tasks.db")).await.unwrap();
+            sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
+            assert_eq!(state::wrote(ws).unwrap().terms, vec![3]);
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-a"), 5, Some(5))).unwrap();
+            sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await.unwrap();
+            assert_eq!(state::wrote(ws).unwrap().terms, vec![3, 5], "the term-5 write is marked");
+            pool.close().await;
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-b"), 6, Some(5))).unwrap();
+            assert_eq!(state::returning(ws).unwrap().unwrap().wrote_terms, vec![3, 5]);
         })
         .await
         .expect("time limit");
