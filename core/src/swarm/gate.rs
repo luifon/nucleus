@@ -202,6 +202,12 @@ impl Permit {
     }
 }
 
+/// Permits built for unit tests of callers (tests only; production permits
+/// come only from [`permit`]).
+#[cfg(test)]
+#[path = "gate_permit_for_tests.rs"]
+pub(crate) mod test_support;
+
 /// Why no permit was given (code-owned texts, [`Refusal::text`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {

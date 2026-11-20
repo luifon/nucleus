@@ -9668,3 +9668,64 @@ satisfy `receive_timeout + send_margin <= clone_timeout` (new default 25 s);
 `wrote.json`, `returning.json`, `writes.json`, `staging/`); the clone
 request and `nucleus swarm receive` carry the content hash, so both nodes
 need this build.
+
+## The join of S4, S4b, S5, the fault proxy and their fix round with the main branch
+
+Branch `luifon/swarm-s6`, from the main branch at its C6 fix round; the
+five commits cherry-picked in order, then one commit for the join.
+
+### Which function each call site uses
+
+There are two readings of the stored answer, each in one function:
+`gate::evaluate` (the validity-based one, inside every permit: `gate::permit`,
+`gate::permit_with`, `gate::control_permit`; it reads the promise of S2b and
+gives the outage permit) and `role::verified` (the validity-independent one:
+signature, this node, the highest term). No other code opens the answer.
+
+| Call site | Function |
+|---|---|
+| S4's rule: `db::admit_as`, the pool hook, `swarm::forward` (worker side), `nucleus swarm writes`, the role file, the rollback's `left_to_clone` | `role::shared_writes` → `role::writes_with_stored` → `role::verified` (independent of validity on purpose) |
+| The write mark (`state::admit_write`), the returning state and the role file (`state::store_answer`, `write_writes`) | `role::writes_with_stored` / `role::verified` |
+| The clone receiver's "this node holds a permit" (`receive::check`) | `gate::permit_with` (reads the promise; a node on the outage path holds a permit and refuses clones) |
+| The receiver's "names the sender, highest term" (`receive::check`) | `role::verified` |
+| The clone sender (`clone::LivePermit`) and the transport | `gate::permit` (`CloneTransfer`) |
+| The sender's peer list (`clone::workers`) | `role::verified` (the answer's node list) |
+| S4b's route on the primary (`forward::serve`) | `role::shared_writes_with` (S4's rule) and `gate::permit_with` (`ForwardedCommand`) |
+| The decider status display | `gate::role_for_display` (the main branch's) |
+
+`role::role` and `role::is_primary` are gone (the main branch removed them);
+nothing of S4–S5 used them after the join.
+
+### One lock
+
+`memory/swarm/role.lock` (`state::role_lock`) is held by every writer of
+the swarm's state: the answer (`state::store_answer`, the reporter's only
+path, including the promotion and entering "returning"), the promise of S2b
+(`promise::store`), the outage path's state (`outage::save`), the write mark
+(`state::admit_write`), the returning state's clearing (`discard-local`)
+and the receiver's final step. No holder takes it twice (each takes it for
+one step and releases it).
+
+### The stores the join brings
+
+| Store | Kind | Reason |
+|---|---|---|
+| `memory/models.db` | shared | the table of models (C6): written by the daily `models check` control job and the recommendation channel of a reminder fire on the primary, read by the dashboard |
+| `memory/usage.db` | per machine | built by `usage refresh` from this machine's own session transcripts and logs; its limit readings are about the account, but each is written on the machine where the session ran, and a shared copy would be read-only on a worker and lose the readings of its sessions. The usage guard on the primary reads the primary's readings (its own sessions'); a worker's readings stay on the worker |
+| `memory/skill_learner.db` (migrations 12–15 of C8/C4/C5) | shared | the suggestions, the knowledge reviews and the skill-use record are decided on the primary |
+| `memory/swarm/*` (answer, promise, outage, reporter, beats, role.lock, wrote, returning, writes, staging, sent, base, bin) | per machine, not databases | this node's own takeover state; in the sandbox's deny list |
+| the decider's state and key files | not in a workspace | on the decider's machine only |
+
+### S4b and the main branch's commands
+
+Added to the table: `models show|fallback|record|due|recommendation show`
+local; `models recommendation dismiss` and `agents knowledge accept-auto`
+forwarded; `agents auto on|off` removed (the main branch removed them); `models check` refused
+(the `models-check` control job); `skills uses` local; `skills record-use`
+refused (the skill-use hook runs in every tool call of a session; a worker
+does not record its sessions' skill use until a later package decides it).
+`usage` (including `usage limits --forget-period`) and `swarm` write only
+per-machine state and are not families; `intake latest` and `services`
+were already in the table. The tests that walk every family's command tree
+pass. The dashboard's operator gate concerns the dashboard's own routes; the
+routes of S4b and S5 are node daemon routes and do not change.

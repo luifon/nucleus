@@ -50,6 +50,10 @@ pub const STORES: &[Store] = &[
     shared("memory/gmail.db"),
     shared("memory/intake.db"),
     shared("memory/jobs.db"),
+    // The table of models (package C6): written by the daily models check
+    // and the recommendation channel of a reminder fire, read by the
+    // dashboard; control-plane state.
+    shared("memory/models.db"),
     shared("memory/news.db"),
     shared("memory/reminders.db"),
     shared("memory/services.db"),
@@ -66,7 +70,10 @@ pub const STORES: &[Store] = &[
     machine("memory/machine_state.db", "this machine's job watermarks (backup, vault sync)"),
     machine("memory/session_index.db", "the index of this machine's own session transcripts"),
     machine("memory/swarm.db", "this node's own record of the clones it sent and received (package S5)"),
-    machine("memory/usage.db", "built from this machine's own session transcripts and logs (ADR-034)"),
+    machine(
+        "memory/usage.db",
+        "built from this machine's own session transcripts and logs (ADR-034); its limit readings are about the account but written where the session ran, and a shared copy would refuse a worker's readings",
+    ),
     machine("memory/vault_index.db", "built from this machine's copy of the vault"),
     machine("memory/vault_sync.db", "this machine's vault sync ledger and conflicts"),
 ];

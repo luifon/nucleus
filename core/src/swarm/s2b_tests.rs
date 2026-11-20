@@ -72,6 +72,7 @@ pub(super) fn store_answer(n: &Node, kd: &SigningKey, primary: Option<&str>, ter
         received_at_wall: n.clock.wall_ms(),
         highest_term: term,
         named_since_boot_ms: None,
+        named_term: None,
     };
     role::store(n.ws.path(), &s).unwrap();
 }

@@ -67,19 +67,14 @@ pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str
     }
     let name = super::shared::shared_name(db).ok_or(Refusal::NotShared)?;
     if let Ok(p) = gate::permit_with(ws, local, clock, &Action { kind: ActionKind::StatusProbe, max: Duration::ZERO }) {
-        return Err(Refusal::HoldsPermit { term: p.term });
+        return Err(Refusal::HoldsPermit { term: p.term() });
     }
     if !matches!(super::state::returning(ws), Ok(None)) {
         return Err(Refusal::Returning);
     }
     let stored = role::load(ws).ok().flatten().ok_or(Refusal::NoAnswer)?;
-    if !swarm_proto::keys::valid_public_key(&local.cfg.decider_key) {
-        return Err(Refusal::NoAnswer);
-    }
-    let a = swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &stored.answer).map_err(|_| Refusal::NoAnswer)?;
-    if a.to != local.node {
-        return Err(Refusal::NoAnswer);
-    }
+    // The one validity-independent reading of the answer (`role::verified`).
+    let a = role::verified(local, &stored).map_err(|_| Refusal::NoAnswer)?;
     if a.primary.as_deref() != Some(sender) {
         return Err(Refusal::NotThePrimary { sender: sender.to_string(), primary: a.primary });
     }
@@ -667,6 +662,7 @@ mod tests {
                 received_at_wall: self.clock.wall_ms(),
                 highest_term: term,
                 named_term: (primary == Some("node-w")).then_some(term),
+                named_since_boot_ms: None,
             };
             role::store(self.ws(), &s).unwrap();
         }

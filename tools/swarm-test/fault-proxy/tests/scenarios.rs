@@ -14,7 +14,7 @@ use nucleus_core::swarm::gate::{self, Action, ActionKind, Refusal};
 use nucleus_core::swarm::report::{Http, Reporter, Round};
 use nucleus_core::swarm::role::{self, Local};
 use swarm_fault_proxy::{set_mode, start, Allowed, Mode, Proxy};
-use swarm_proto::clock::SystemClock;
+use swarm_proto::clock::{Clock, SystemClock};
 use swarm_proto::keys::SigningKey;
 
 const VALIDITY: Duration = Duration::from_secs(4);
@@ -26,6 +26,25 @@ fn key() -> (SigningKey, Vec<u8>) {
 
 fn act() -> Action {
     Action { kind: ActionKind::StatusProbe, max: Duration::from_secs(1) }
+}
+
+/// The system clocks with the sleep-counting clock moved forward by an
+/// offset set after the decider started: the decider holds every answer
+/// for its bound after a start (review S1-02), and the scenarios need real
+/// time to pass on it after that.
+#[derive(Clone, Default)]
+struct Shifted(Arc<std::sync::atomic::AtomicU64>);
+
+impl swarm_proto::clock::Clock for Shifted {
+    fn now(&self) -> Duration {
+        SystemClock.now() + Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn boot_id(&self) -> Option<String> {
+        SystemClock.boot_id()
+    }
+    fn wall_ms(&self) -> i64 {
+        SystemClock.wall_ms()
+    }
 }
 
 /// The decider (test kind) on a loopback port, for `node-a` then `node-b`.
@@ -42,7 +61,9 @@ async fn decider(dir: &Path, ka: &SigningKey, kb: &SigningKey) -> (SocketAddr, S
     );
     let cfg = nucleus_decider::config::Config::parse(&text).unwrap();
     nucleus_decider::state::init(&cfg.state_file, &cfg.list, 0, 0).unwrap();
-    let d = Arc::new(nucleus_decider::server::Decider::new(cfg, SigningKey::from_pkcs8(&kd_der).unwrap(), Arc::new(SystemClock)));
+    let clock = Shifted::default();
+    let d = Arc::new(nucleus_decider::server::Decider::new(cfg, SigningKey::from_pkcs8(&kd_der).unwrap(), Arc::new(clock.clone())));
+    clock.0.store((nucleus_decider::rule::MAX_VALIDITY + Duration::from_secs(3)).as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, nucleus_decider::server::router(d)).await.unwrap() });
@@ -90,7 +111,7 @@ impl Node {
     async fn round(&self) -> Round {
         let clock = SystemClock;
         let key = SigningKey::from_pkcs8(&self.der).unwrap();
-        let mut r = Reporter { ws: self.ws.path().into(), local: self.local.clone(), key, clock: &clock, transport: &self.http, named_since: None };
+        let mut r = Reporter { ws: self.ws.path().into(), local: self.local.clone(), key, clock: &clock, transport: &self.http };
         r.round(true).await.unwrap()
     }
 
@@ -172,7 +193,7 @@ async fn the_decider_unreachable_from_all() {
         a.set(Mode::Drop);
         b.set(Mode::OneWay(swarm_fault_proxy::Dir::Up));
         settle().await;
-        assert!(a.permit().is_ok(), "the primary acts while its validity lasts");
+        assert!(a.permit().is_ok(), "the primary acts while its validity lasts: {:?}", a.permit());
         while sent.elapsed() < VALIDITY + Duration::from_secs(2) {
             assert!(matches!(a.round().await, Round::Failed(_)));
             assert!(matches!(b.round().await, Round::Failed(_)), "the reports reach the decider, the answers do not come back");
@@ -328,6 +349,7 @@ async fn a_clone_transfer_cut_at_random_points() {
                 received_at_wall: clock.wall_ms(),
                 highest_term: 3,
                 named_term: None,
+                named_since_boot_ms: None,
             };
             role::store(ws, &s).unwrap();
         }

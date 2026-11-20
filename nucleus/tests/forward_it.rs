@@ -54,6 +54,7 @@ fn primary() -> tempfile::TempDir {
         received_at_wall: clock.wall_ms(),
         highest_term: 3,
         named_term: Some(3),
+        named_since_boot_ms: None,
     };
     nucleus_core::swarm::role::store(&ws, &stored).unwrap();
     d

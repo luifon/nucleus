@@ -894,8 +894,11 @@ fn s5_the_receiver_refuses_each_case() {
     assert_eq!(c("../tasks.db", "node-b", 4), Err(R::NotShared));
     assert_eq!(c("tasks.db", "node-c", 4), Err(R::NotThePrimary { sender: "node-c".into(), primary: Some("node-b".into()) }));
     // A receiver that gets a lower term than the highest it has seen.
-    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 3, InstanceKind::Test), &f.clock, 6, Some(3));
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 6, 3, InstanceKind::Test), &f.clock, 6, Some(3));
     assert_eq!(c("tasks.db", "node-b", 5), Err(R::LowerTerm { term: 5, highest: 6 }));
+    // A stored answer older than the highest term seen is no usable answer.
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 3, InstanceKind::Test), &f.clock, 6, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 6), Err(R::NoAnswer));
     // The old primary of a lower term, after the takeover.
     store_named(ws, &f.k, &answer("node-a", Some("node-b"), 7, 4, InstanceKind::Test), &f.clock, 7, Some(3));
     assert_eq!(c("tasks.db", "node-b", 6), Err(R::LowerTerm { term: 6, highest: 7 }));
@@ -969,6 +972,7 @@ mod s4b {
             received_at_wall: clock.wall_ms(),
             highest_term: term,
             named_term: (primary == Some(to)).then_some(term),
+            named_since_boot_ms: None,
         };
         role::store(ws, &s).unwrap();
     }
@@ -1286,12 +1290,12 @@ mod s4b {
             ("agents", crate::cmd::agents::command_tree()),
             ("events", crate::cmd::events::command_tree()),
             ("services", crate::cmd::services::command_tree()),
+            ("models", crate::cmd::models::command_tree()),
         ];
         for (family, tree) in trees {
             let leaves = forward::leaves(&tree);
-            for path in &leaves {
-                assert!(forward::entry(family, path).is_some(), "`{family} {}` is neither forwarded, local nor refused on a worker", path.join(" "));
-            }
+            let missing: Vec<String> = leaves.iter().filter(|p| forward::entry(family, p).is_none()).map(|p| format!("`{family} {}`", p.join(" "))).collect();
+            assert!(missing.is_empty(), "neither forwarded, local nor refused on a worker: {}", missing.join(", "));
             for e in forward::TABLE.iter().filter(|e| e.family == family) {
                 let p: Vec<String> = e.path.iter().map(|s| s.to_string()).collect();
                 assert!(leaves.contains(&p), "the table names `{family} {}`, which does not exist", p.join(" "));
@@ -1323,6 +1327,7 @@ mod fix_round {
             received_at_wall: f.clock.wall_ms(),
             highest_term: term,
             named_term: named,
+            named_since_boot_ms: None,
         }
     }
 

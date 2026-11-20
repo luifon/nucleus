@@ -208,6 +208,23 @@ pub fn shared_writes_with(ws: &Path, local: &Local) -> std::result::Result<(), N
 /// lock's holders apply to an answer before and after storing it.
 pub fn writes_with_stored(local: &Local, stored: &StoredAnswer) -> std::result::Result<(), NotPrimary> {
     let no = |why: &str| NotPrimary { primary: None, why: why.to_string() };
+    let a = verified(local, stored)?;
+    match a.primary.as_deref() {
+        Some(p) if p == local.node => Ok(()),
+        Some(p) => Err(NotPrimary { primary: Some(p.to_string()), why: format!("the decider names {p} in term {}", a.term) }),
+        None if stored.named_term == Some(a.term) => Ok(()),
+        None => Err(no("the decider names nobody, and this node was not named in that term")),
+    }
+}
+
+/// The stored answer as the validity-independent rules read it (S4's
+/// rule, the clone receiver, the returning state, the role file, the clone
+/// sender's peer list): its signature verifies with the decider's key for
+/// this instance kind, it is for this node, and its term is the highest seen.
+/// The one such reading; the validity-based one is `gate::evaluate` (every
+/// permit).
+pub fn verified(local: &Local, stored: &StoredAnswer) -> std::result::Result<swarm_proto::wire::Answer, NotPrimary> {
+    let no = |why: &str| NotPrimary { primary: None, why: why.to_string() };
     if !swarm_proto::keys::valid_public_key(&local.cfg.decider_key) {
         return Err(no("[swarm] decider_key is not set to the decider's public key"));
     }
@@ -220,12 +237,7 @@ pub fn writes_with_stored(local: &Local, stored: &StoredAnswer) -> std::result::
     if a.term < stored.highest_term {
         return Err(no("the stored answer's term is lower than the highest term seen"));
     }
-    match a.primary.as_deref() {
-        Some(p) if p == local.node => Ok(()),
-        Some(p) => Err(NotPrimary { primary: Some(p.to_string()), why: format!("the decider names {p} in term {}", a.term) }),
-        None if stored.named_term == Some(a.term) => Ok(()),
-        None => Err(no("the decider names nobody, and this node was not named in that term")),
-    }
+    Ok(a)
 }
 
 /// Whether a settings text that cannot be parsed has `enabled = true` in a

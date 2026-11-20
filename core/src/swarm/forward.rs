@@ -91,10 +91,10 @@ pub enum Command {
     AgentsKnowledgeReject,
     AgentsKnowledgeEdit,
     AgentsKnowledgeSuggest,
-    AgentsAutoOn,
-    AgentsAutoOff,
     AgentsReviewDecide,
     EventsEmit,
+    ModelsRecommendationDismiss,
+    AgentsKnowledgeAcceptAuto,
 }
 
 /// How one subcommand runs on a worker.
@@ -180,19 +180,24 @@ pub const TABLE: &[Entry] = &[
     fwd("skills", &["suggestions", "edit"], Command::SkillsEdit),
     fwd("skills", &["suggest"], Command::SkillsSuggest),
     fwd("skills", &["revert"], Command::SkillsRevert),
+    local("skills", &["uses"]),
+    refused(
+        "skills",
+        &["record-use"],
+        "the skill-use hook runs in every tool call of a session; a worker does not record its sessions' skill use until a later package decides it (a forward per tool call would make each call wait on the network)",
+    ),
     local("agents", &["list"]),
     local("agents", &["knowledge", "list"]),
     local("agents", &["knowledge", "show"]),
     fwd("agents", &["knowledge", "accept"], Command::AgentsKnowledgeAccept),
     fwd("agents", &["knowledge", "reject"], Command::AgentsKnowledgeReject),
+    fwd("agents", &["knowledge", "accept-auto"], Command::AgentsKnowledgeAcceptAuto),
     fwd("agents", &["knowledge", "edit"], Command::AgentsKnowledgeEdit),
     fwd("agents", &["knowledge", "suggest"], Command::AgentsKnowledgeSuggest),
     refused("agents", &["knowledge", "draft"], CHECKOUT),
     refused("agents", &["knowledge", "size-review"], CHECKOUT),
     refused("agents", &["reviews"], CONTROL_JOB),
     local("agents", &["auto", "list"]),
-    fwd("agents", &["auto", "on"], Command::AgentsAutoOn),
-    fwd("agents", &["auto", "off"], Command::AgentsAutoOff),
     refused("agents", &["auto", "run"], CONTROL_JOB),
     refused("agents", &["auto", "digest"], CONTROL_JOB),
     local("agents", &["track-record"]),
@@ -207,6 +212,14 @@ pub const TABLE: &[Entry] = &[
     local("events", &["list"]),
     refused("services", &["check"], CONTROL_JOB),
     local("services", &["show"]),
+    // The join with C6: the table of models (`memory/models.db`, shared).
+    local("models", &["show"]),
+    local("models", &["fallback"]),
+    refused("models", &["check"], CONTROL_JOB),
+    local("models", &["record"]),
+    local("models", &["due"]),
+    local("models", &["recommendation", "show"]),
+    fwd("models", &["recommendation", "dismiss"], Command::ModelsRecommendationDismiss),
 ];
 
 /// The families of [`TABLE`], each with the shared database its reading
@@ -220,6 +233,7 @@ pub const FAMILIES: &[(&str, &str)] = &[
     ("agents", "skill_learner.db"),
     ("events", "work.db"),
     ("services", "services.db"),
+    ("models", "models.db"),
 ];
 
 pub fn is_family(name: &str) -> bool {

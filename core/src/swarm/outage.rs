@@ -132,6 +132,9 @@ pub fn load(ws: &Path) -> OutageState {
 pub fn save(ws: &Path, s: &OutageState) -> Result<()> {
     let mut s = s.clone();
     s.format = OUTAGE_FORMAT;
+    // The join of S4/S5 with S2b: one lock for every writer of the swarm's
+    // state (`swarm::state::role_lock`).
+    let _lock = super::state::role_lock(ws)?;
     role::write_private(&ws.join(super::OUTAGE_FILE), &serde_json::to_vec(&s)?)
 }
 

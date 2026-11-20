@@ -118,16 +118,6 @@ pub fn valid_peer(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !name.starts_with('.')
 }
 
-/// The two tool runs of one transfer. Production: [`ToolTransfer`].
-#[async_trait::async_trait]
-pub trait Transfer: Send + Sync {
-    /// Copy `origin` into `kept` (local to local).
-    async fn copy_local(&self, origin: &Path, kept: &Path, limit: Duration) -> Result<()>;
-    /// Sync `<dir>/<db>` (the candidate) with content hash `sha256` to
-    /// `peer` within `limit`.
-    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()>;
-}
-
 /// The permit, taken immediately before each transfer.
 pub trait PermitSource: Send + Sync {
     fn permit(&self, max: Duration) -> std::result::Result<Permit, Refusal>;
@@ -140,6 +130,16 @@ impl PermitSource for LivePermit {
     fn permit(&self, max: Duration) -> std::result::Result<Permit, Refusal> {
         gate::permit(&self.0, &Action { kind: ActionKind::CloneTransfer, max })
     }
+}
+
+/// The two tool runs of one transfer. Production: [`ToolTransfer`].
+#[async_trait::async_trait]
+pub trait Transfer: Send + Sync {
+    /// Copy `origin` into `kept` (local to local).
+    async fn copy_local(&self, origin: &Path, kept: &Path, limit: Duration) -> Result<()>;
+    /// Sync `<dir>/<db>` (the candidate) with content hash `sha256` to
+    /// `peer` within `limit`.
+    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()>;
 }
 
 /// The pinned tool and the transport program.
@@ -284,7 +284,7 @@ impl<'a> Sender<'a> {
                         return out;
                     }
                 };
-                match self.transfer.send(peer, db, &cand_dir, permit.term, &sha, self.limit).await {
+                match self.transfer.send(peer, db, &cand_dir, permit.term(), &sha, self.limit).await {
                     Ok(()) => {
                         // The peer has it: the candidate becomes the kept file.
                         if let Err(e) = std::fs::rename(&candidate, kept_dir.join(db)) {
@@ -293,10 +293,10 @@ impl<'a> Sender<'a> {
                         }
                         remove_db_files(&candidate);
                         self.last.insert((peer.clone(), db), fp.clone());
-                        if let Err(e) = super::store::record(&self.ws, peer, db, "sent", permit.term, Some(&fp)).await {
+                        if let Err(e) = super::store::record(&self.ws, peer, db, "sent", permit.term(), Some(&fp)).await {
                             tracing::warn!(err = %format!("{e:#}"), "swarm clone: the sent clone was not recorded");
                         }
-                        out.push(Outcome::Sent { peer: peer.clone(), db, term: permit.term });
+                        out.push(Outcome::Sent { peer: peer.clone(), db, term: permit.term() });
                     }
                     Err(e) => {
                         remove_db_files(&candidate);
@@ -339,7 +339,7 @@ async fn fold_log(candidate: &Path) -> Result<()> {
 /// than this one, that `[nodes] peers` can reach.
 pub fn workers(ws: &Path, local: &super::role::Local, configured: &[String]) -> Vec<String> {
     let Ok(Some(stored)) = super::role::load(ws) else { return Vec::new() };
-    let Ok(a) = swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &stored.answer) else { return Vec::new() };
+    let Ok(a) = super::role::verified(local, &stored) else { return Vec::new() };
     a.nodes.iter().map(|n| n.name.clone()).filter(|n| *n != local.node && configured.contains(n)).collect()
 }
 
@@ -420,7 +420,7 @@ mod tests {
                 return Err(Refusal::Expired { term: 7 });
             }
             *l -= 1;
-            Ok(Permit { kind: ActionKind::CloneTransfer, term: 7, deadline: Some(max) })
+            Ok(gate::test_support::test_permit(ActionKind::CloneTransfer, 7, Some(max)))
         }
     }
 

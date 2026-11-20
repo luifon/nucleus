@@ -71,6 +71,8 @@ fn load(ws: &Path) -> std::result::Result<Option<PromiseRecord>, ()> {
 
 /// Store `p` (A8: flushed before anything else happens).
 pub fn store(ws: &Path, p: &PromiseRecord) -> Result<()> {
+    // One lock for every writer of the swarm's state (`swarm::state`).
+    let _lock = super::state::role_lock(ws)?;
     role::write_private(&ws.join(super::PROMISE_FILE), &serde_json::to_vec(p)?)
 }
 

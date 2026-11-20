@@ -330,6 +330,7 @@ fn family_tree(name: &str) -> Option<clap::Command> {
         "agents" => nucleus_core::cmd::agents::command_tree(),
         "events" => nucleus_core::cmd::events::command_tree(),
         "services" => nucleus_core::cmd::services::command_tree(),
+        "models" => nucleus_core::cmd::models::command_tree(),
         _ => return None,
     })
 }
@@ -380,9 +381,8 @@ mod forward_table_tests {
         for (family, _) in FAMILIES {
             let tree = super::family_tree(family).expect("a parser for every family");
             let paths = leaves(&tree);
-            for p in &paths {
-                assert!(entry(family, p).is_some(), "`{family} {}` is neither forwarded, local nor refused on a worker", p.join(" "));
-            }
+            let missing: Vec<String> = paths.iter().filter(|p| entry(family, p).is_none()).map(|p| format!("`{family} {}`", p.join(" "))).collect();
+            assert!(missing.is_empty(), "neither forwarded, local nor refused on a worker: {}", missing.join(", "));
             for e in TABLE.iter().filter(|e| e.family == *family) {
                 let p: Vec<String> = e.path.iter().map(|s| s.to_string()).collect();
                 assert!(paths.contains(&p), "the table names `{family} {}`, which does not exist", p.join(" "));

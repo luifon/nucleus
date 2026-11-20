@@ -131,7 +131,7 @@ pub fn wrote(ws: &Path) -> Result<Wrote> {
 
 /// The term of the stored answer, when its signature verifies for this node.
 fn answer_term(local: &Local, s: &StoredAnswer) -> Option<u64> {
-    swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &s.answer).ok().map(|a| a.term)
+    role::verified(local, s).ok().map(|a| a.term)
 }
 
 /// The admission of a write open of a shared database (called by
@@ -203,7 +203,7 @@ pub struct Writes {
 
 fn write_writes(ws: &Path, local: &Local, s: Option<&StoredAnswer>) -> Result<()> {
     let prev: Option<Writes> = read_json(&ws.join(WRITES_FILE)).ok().flatten();
-    let opened = s.and_then(|s| swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &s.answer).ok());
+    let opened = s.and_then(|s| role::verified(local, s).ok());
     let w = Writes {
         epoch: prev.map(|p| p.epoch + 1).unwrap_or(1),
         writable: s.is_some_and(|s| role::writes_with_stored(local, s).is_ok()),
