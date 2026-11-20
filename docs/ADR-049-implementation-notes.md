@@ -6258,3 +6258,160 @@ cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_
   variables only through `[agents] codex_env`.
 - tasks.db migration 13 runs at the first start.
 - Nodes must run this build for windowless runs (the broker route).
+
+# The takeover half
+
+Plan: the takeover plan (packages S1 to S14, S2b, S4b) with the
+coordinator's rulings and the settled open facts. Every timing value is a
+setting; no wall-clock time decides safety; every package's tests inject
+faults; everything runs on test instances only.
+
+## Package S1: the decider
+
+The decider names the primary from the nodes' signed reports (§2.2). It is
+its own binary `nucleus-decider` in the crate `decider/` (decision D-S1.1), a
+system unit under its own unprivileged user, on a loopback port behind the
+public machine's reverse proxy. Nothing is installed by this package:
+`tools/decider/install.sh` prints its steps (a test runs the dry run; `--apply`
+needs root and is never run by a test), and a test decider is started by tests
+in-process or by the operator by hand.
+
+### Crates and dependencies
+
+The wire types, the signatures and the clock are in a small crate
+`swarm/proto` (`swarm-proto`), which both nucleus-core and the decider use;
+`core/src/swarm/wire.rs` re-exports it. The plan put the wire types in
+`core/src/swarm/wire.rs`; a decider that used them from there would depend on
+nucleus-core.
+
+| Crate | Dependency | Why |
+| --- | --- | --- |
+| swarm-proto | serde, serde_json | the wire types are JSON |
+| | ring | Ed25519 signatures and key generation, as the node protocol |
+| | base64 | keys and signatures as text |
+| | sha2 | the list version |
+| | libc | `clock_gettime` of the sleep-counting clock, the macOS boot id sysctl |
+| nucleus-decider | swarm-proto | the wire types, keys, clock |
+| | axum, tokio | the HTTP server |
+| | serde, serde_json, toml | the settings file and the state file |
+
+No database module, no session code, no settings loader of the workspace
+(`decider/tests/tools.rs` refuses nucleus-core, sqlx, reqwest and reminders
+in both manifests). nucleus-core's `parse_duration` is now
+`swarm_proto::duration::parse` (one grammar for both settings files).
+
+### The messages
+
+Every message is an envelope `{body, sig}`: `body` is the message's exact
+JSON text, `sig` the Ed25519 signature of `<domain>\n<body>`. Domains:
+`nucleus-swarm-report-v1`, `nucleus-swarm-answer-v1`,
+`nucleus-swarm-history-v1`, `nucleus-swarm-history-answer-v1`, each with a
+`-test-v1` form for a test instance. The body also names the instance kind,
+checked after the signature. A test node's report does not verify at a live
+decider, a live decider's answer does not verify at a test node, and a report
+cannot be taken for an answer.
+
+- Report: node, instance kind, `seq` (increasing), `sent_at_wall`,
+  self-check (internet, disk, jobs, ticks, whatsapp: ok / failed / not
+  checked), state (working, may be primary, code-owned reasons), the highest
+  term seen, the list version of the last answer, the clone's last transfer
+  times.
+- Answer: `to` (the reporting node), `seq` (of the report it answers),
+  instance kind, the primary or nobody, the term, `validity_ms`, the newest
+  list's version and its nodes with their public keys (while a list change
+  waits, the nodes of both lists, so that package S2b asks every node that
+  could be named), the decider's wall clock (display only), and a
+  code-owned note when it names nobody.
+- History: `POST /v1/history` with a signed request (node, instance kind,
+  wall time, `since_term`); the answer lists the changes (term, primary,
+  wall time, change). The plan said `GET /v1/history?since=` with a signed
+  request; a signed body is the same check with one envelope format.
+
+### The rule
+
+`decider/src/rule.rs` `decide(stored, live, seen, configured list, now,
+timing) -> Decision`, a pure function. Inputs: the stored state (term,
+primary, withdrawn, the list in effect), what this process knows (its start
+time, the time of its last answer that named the primary to the primary), the
+reports seen by this process (last receipt, working, may be primary, list
+version, start of the unbroken working run), the configured list, the
+sleep-counting clock, and the settings `validity` (60 s, D-S1.2),
+`takeover_after` (2 min, at least validity + grace), `stable_for` (30 min),
+`stable_gap` (15 s, new: a gap between two reports longer than this breaks a
+working run, so one missed report restarts the stable period), `grace`
+(2 s).
+
+- A node works when its last report is younger than `takeover_after` and says
+  working. The desired node is the highest working node that may be primary,
+  or, when none may, the highest working node (coordinator ruling: "not
+  allowed" is a preference).
+- A higher node replaces a working primary only after `stable_for` of
+  unbroken working reports. A primary that does not work, or that may not be
+  primary while an allowed node works, loses the job.
+- A new term only when the clock reads at least T + validity + grace, T being
+  the last answer that named the primary to itself, or this process's start
+  when it has sent none. Until then the answers name nobody ("withdrawn",
+  note `handover_waiting` or `restart_waiting`); a withdrawn primary that
+  works again before another is named is named again under its term.
+- A9: a changed list takes effect only after the last-named primary reported
+  the new list's version (or at once before the first term).
+
+### Storage (assumption A3)
+
+The state file (JSON, format 1, mode 0600) holds the term, the primary,
+withdrawn, the list in effect (names and public keys), T (boot-clock time,
+boot id, wall time), each node's last accepted report number and the last
+1000 changes. Every accepted report is applied and the new state is written
+to a temporary file, flushed, renamed over the state file and the folder
+flushed; only then is the answer signed and sent. When the write fails no
+answer is sent. After a restart the decider names no node other than the
+stored primary until validity + grace from its start, on its sleep-counting
+clock (the start is at least as late as the stored T). A state file that is
+missing, damaged or of a newer format makes the decider answer "nobody" with
+the reason and write nothing, until the operator restores the file or runs
+`init` (which never replaces a file; `--term-floor` after a lost file). The
+plan named a SQLite file `decider.db`; one JSON file written whole needs no
+database code in the decider.
+
+Contents of the state file and the logs: node names from the decider's own
+settings, public keys, terms, report numbers, times, the reason words. The
+logs (standard error, the journal) have one line per change of what is named
+and one line per refused request with its reason word; no addresses and no
+request bodies. Reports stay in memory. So whoever controls the public
+machine can make the decider name two primaries or none, and finds no
+operator data there.
+
+### Request limits
+
+Body at most `max_body_bytes` (8 KiB, the router's limit). Then, in order: a
+known node (configured list or list in effect), the signature with that
+node's key under the decider's instance kind, the wall-clock window
+`replay_window` (60 s either way), a report number above the node's last
+accepted one (kept in the state file, so a replay across a restart is
+refused too), and the node's rate `max_reports_per_minute` (60, counted after
+the signature so nobody else can use a node's allowance). A refused request
+changes nothing. Answers are signed by the decider's key (`key_file`, created
+by `nucleus-decider keygen` as the decider's user).
+
+### Tests
+
+The rule over a scripted table on a fake clock (`decider/src/rule.rs`):
+none reporting, one, all; a silent primary (takeover after `takeover_after`,
+never before the hold); a primary that reports "not working"; "not allowed"
+while an allowed node works and when it is the only one; the stable period and
+one missed report; a restart at several points, a restart with a dead primary,
+and a restart at every 5 s point of a full takeover-and-return run with a
+forward clock jump, checked against the safety property (no term's first
+answer to its primary within validity + grace of the previous primary's last
+one); a forward jump of the decider's clock (its machine slept), short and
+long; the list rule. Through the request handling with signed fake reporters
+(`decider/src/server/tests.rs`): acceptance cases (1) to (5) in-process; bad
+signature, unknown node, the other instance kind both ways, malformed;
+replays, the time window, a flood; missing, damaged and newer state files; a
+state write that fails (no answer); the history route; a list change through
+the decider; the routes and the body limit. Two mutation runs (no hold; no
+restart hold) each made 8 and 4 of these tests fail.
+
+### Changes for a live instance
+
+None. Nothing is installed; no Nucleus job or command changes.

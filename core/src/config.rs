@@ -758,21 +758,10 @@ pub fn physical_path(path: &Path) -> PathBuf {
     cur
 }
 
-/// `<n>s`, `<n>m` or `<n>h`, n > 0.
+/// `<n>s`, `<n>m` or `<n>h`, n > 0 (the grammar the decider's settings use
+/// too, `swarm_proto::duration`).
 pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
-    let t = text.trim();
-    let (num, unit) = t.split_at(t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len()));
-    let n: u64 = num.parse().with_context(|| format!("{text:?} is not <n>s, <n>m or <n>h"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        _ => bail!("{text:?} is not <n>s, <n>m or <n>h"),
-    };
-    if secs == 0 {
-        bail!("{text:?} must be longer than zero");
-    }
-    Ok(std::time::Duration::from_secs(secs))
+    swarm_proto::duration::parse(text).map_err(anyhow::Error::msg)
 }
 
 fn default_generations_dir() -> String {

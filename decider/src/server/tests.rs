@@ -1,0 +1,349 @@
+//! The decider through its request handling, with signed fake reporters and
+//! a fake clock (package S1's acceptance cases, run in-process).
+
+use super::*;
+use swarm_proto::clock::FakeClock;
+use swarm_proto::wire::{Change, Check, CloneInfo, InstanceKind, NodeState, SelfCheck};
+
+const S: Duration = Duration::from_secs(1);
+const WALL0: i64 = 1_800_000_000_000;
+
+struct Node {
+    name: &'static str,
+    der: Vec<u8>,
+    key: SigningKey,
+    seq: std::cell::Cell<u64>,
+    kind: InstanceKind,
+}
+
+impl Node {
+    fn new(name: &'static str) -> Node {
+        let der = SigningKey::generate().unwrap();
+        Node { name, key: SigningKey::from_pkcs8(&der).unwrap(), der, seq: Default::default(), kind: InstanceKind::Test }
+    }
+    /// The same node and key, reporting as another instance kind.
+    fn as_kind(&self, kind: InstanceKind) -> Node {
+        Node { name: self.name, key: SigningKey::from_pkcs8(&self.der).unwrap(), der: self.der.clone(), seq: self.seq.clone(), kind }
+    }
+    fn report(&self, clock: &FakeClock, working: bool) -> Signed {
+        self.seq.set(self.seq.get() + 1);
+        self.report_with(clock, working, self.seq.get(), None)
+    }
+    fn report_with(&self, clock: &FakeClock, working: bool, seq: u64, list_version: Option<String>) -> Signed {
+        let ok = Check::Ok;
+        let r = Report {
+            node: self.name.into(),
+            instance_kind: self.kind,
+            seq,
+            sent_at_wall: clock.wall_ms(),
+            self_check: SelfCheck { internet: ok, disk: ok, jobs: ok, ticks: Check::NotChecked, whatsapp: Check::NotChecked },
+            state: NodeState { working, may_be_primary: true, why: vec![] },
+            term_seen: 0,
+            list_version,
+            clone: CloneInfo::default(),
+        };
+        wire::seal(&self.key, &r)
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    cfg: Config,
+    decider_key_der: Vec<u8>,
+    decider_public: String,
+    clock: FakeClock,
+    a: Node,
+    b: Node,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (Node::new("node-a"), Node::new("node-b"));
+    let text = format!(
+        "instance = \"test\"\nstate_file = \"{}\"\nkey_file = \"{}\"\norder = [\"node-a\", \"node-b\"]\nmax_reports_per_minute = 30\n\
+         [[node]]\nname = \"node-a\"\npublic_key = \"{}\"\n[[node]]\nname = \"node-b\"\npublic_key = \"{}\"\n",
+        dir.path().join("state.json").display(),
+        dir.path().join("decider.key").display(),
+        a.key.public_key_b64(),
+        b.key.public_key_b64()
+    );
+    let cfg = Config::parse(&text).unwrap();
+    state::init(&cfg.state_file, &cfg.list, 0, WALL0).unwrap();
+    let der = SigningKey::generate().unwrap();
+    let decider_public = SigningKey::from_pkcs8(&der).unwrap().public_key_b64();
+    Fixture { _dir: dir, cfg, decider_key_der: der, decider_public, clock: FakeClock::new(1000 * S, WALL0), a, b }
+}
+
+impl Fixture {
+    fn start(&self) -> Decider {
+        Decider::new(self.cfg.clone(), SigningKey::from_pkcs8(&self.decider_key_der).unwrap(), Arc::new(self.clock.clone()))
+    }
+    fn answer(&self, signed: &Signed) -> Answer {
+        wire::open::<Answer>(&self.decider_public, InstanceKind::Test, signed).expect("the answer verifies with the decider's key")
+    }
+    fn state_bytes(&self) -> Vec<u8> {
+        std::fs::read(&self.cfg.state_file).unwrap_or_default()
+    }
+    /// Both nodes report every 5 s for `secs`; returns the last answers.
+    fn run(&mut self, d: &Decider, secs: u64, a: Option<bool>, b: Option<bool>) -> (Option<Answer>, Option<Answer>) {
+        let mut last = (None, None);
+        for _ in 0..secs / 5 {
+            if let Some(w) = a {
+                last.0 = Some(self.answer(&d.report(&self.a.report(&self.clock, w)).unwrap()));
+            }
+            if let Some(w) = b {
+                last.1 = Some(self.answer(&d.report(&self.b.report(&self.clock, w)).unwrap()));
+            }
+            self.clock.advance(5 * S);
+        }
+        last
+    }
+}
+
+/// Acceptance (1) to (3): A first; A silent: B after the hold and
+/// takeover_after; A back: B for the stable period, then A with term 3.
+#[test]
+fn two_reporters_take_over_and_return() {
+    let mut f = fixture();
+    let d = f.start();
+    let a1 = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((a1.primary.as_deref(), a1.term, a1.to.as_str(), a1.seq), (Some("node-a"), 1, "node-a", 1));
+    assert_eq!(a1.validity_ms, 60_000);
+    assert_eq!(a1.list_version, wire::list_version(&f.cfg.list));
+    let b1 = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+    assert_eq!((b1.primary.as_deref(), b1.term), (Some("node-a"), 1));
+    f.clock.advance(5 * S);
+    f.run(&d, 60, Some(true), Some(true));
+    // A stops reporting. Its last answer was 5 s ago.
+    let last_a = f.clock.now() - 5 * S;
+    let mut first_b = None;
+    for _ in 0..40 {
+        let ans = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+        if ans.primary.as_deref() == Some("node-b") && first_b.is_none() {
+            first_b = Some((f.clock.now(), ans.term));
+        }
+        f.clock.advance(5 * S);
+    }
+    let (at, term) = first_b.expect("B is named");
+    assert_eq!(term, 2);
+    assert!(at >= last_a + 62 * S && at >= last_a + 120 * S && at <= last_a + 125 * S, "{:?}", at - last_a);
+    // A reports working again: B stays for the stable period.
+    let (a_ans, _) = f.run(&d, 1795, Some(true), Some(true));
+    assert_eq!(a_ans.unwrap().primary.as_deref(), Some("node-b"));
+    let (_, b_ans) = f.run(&d, 100, Some(true), Some(true));
+    let b_ans = b_ans.unwrap();
+    assert_eq!((b_ans.primary.as_deref(), b_ans.term), (Some("node-a"), 3), "B's answers say primary A, term 3");
+    // The history has the changes in order.
+    let Load::Ok(s) = state::load(&f.cfg.state_file) else { panic!() };
+    let changes: Vec<Change> = s.history.iter().map(|h| h.change).collect();
+    // A silent for takeover_after (longer than the hold): B takes over at
+    // once; the return withdraws B first, then names A after the hold.
+    assert_eq!(changes, [Change::Init, Change::First, Change::Takeover, Change::Withdrawn, Change::Return]);
+}
+
+/// Acceptance (4): refused requests change nothing.
+#[test]
+fn bad_signatures_unknown_nodes_and_the_other_instance_kind_are_refused_without_a_change() {
+    let f = fixture();
+    let d = f.start();
+    let before = f.state_bytes();
+    // A signature by another key.
+    let impostor = Node::new("node-a");
+    assert_eq!(d.report(&impostor.report(&f.clock, true)).unwrap_err(), Refusal::Signature);
+    // An unknown node.
+    let x = Node::new("node-x");
+    assert_eq!(d.report(&x.report(&f.clock, true)).unwrap_err(), Refusal::UnknownNode);
+    // A live report to this test decider, by node-a's own key: signed under
+    // the live domain.
+    let a_live = f.a.as_kind(InstanceKind::Live);
+    assert_eq!(d.report(&a_live.report(&f.clock, true)).unwrap_err(), Refusal::Signature, "the live domain does not verify at a test decider");
+    // Garbage.
+    assert_eq!(d.report(&Signed { body: "{}".into(), sig: "x".into() }).unwrap_err(), Refusal::Malformed);
+    assert_eq!(f.state_bytes(), before, "no state change");
+    // A correct report still works afterwards.
+    assert_eq!(f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap()).primary.as_deref(), Some("node-a"));
+}
+
+#[test]
+fn a_live_decider_refuses_a_test_report() {
+    let f = fixture();
+    let mut cfg = f.cfg.clone();
+    cfg.instance = InstanceKind::Live;
+    let d = Decider::new(cfg, SigningKey::from_pkcs8(&f.decider_key_der).unwrap(), Arc::new(f.clock.clone()));
+    let before = f.state_bytes();
+    assert_eq!(d.report(&f.a.report(&f.clock, true)).unwrap_err(), Refusal::Signature);
+    // The same node reporting as live is accepted, and the answer is signed
+    // under the live domain only.
+    let ans = d.report(&f.a.as_kind(InstanceKind::Live).report(&f.clock, true)).unwrap();
+    assert!(wire::open::<Answer>(&f.decider_public, InstanceKind::Test, &ans).is_err());
+    assert_eq!(wire::open::<Answer>(&f.decider_public, InstanceKind::Live, &ans).unwrap().primary.as_deref(), Some("node-a"));
+    assert_ne!(f.state_bytes(), before);
+}
+
+#[test]
+fn replays_old_reports_and_floods_are_refused() {
+    let f = fixture();
+    let d = f.start();
+    let r1 = f.a.report(&f.clock, true);
+    d.report(&r1).unwrap();
+    let before = f.state_bytes();
+    assert_eq!(d.report(&r1).unwrap_err(), Refusal::Replay, "the same report again");
+    // A report whose wall clock is outside the window, either way.
+    for delta in [-61_000, 61_000] {
+        let node_clock = FakeClock::new(f.clock.now(), f.clock.wall_ms() + delta);
+        assert_eq!(d.report(&f.a.report(&node_clock, true)).unwrap_err(), Refusal::OutsideWindow);
+    }
+    assert_eq!(f.state_bytes(), before);
+    // A flood: 30 per minute; the 30 first in the same instant pass, then
+    // refusals; a minute later it passes again.
+    let mut refused = 0;
+    for _ in 0..40 {
+        if d.report(&f.b.report(&f.clock, true)) == Err(Refusal::RateLimited) {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 10);
+    f.clock.advance(60 * S);
+    assert!(d.report(&f.b.report(&f.clock, true)).is_ok());
+    // The replay check survives a restart: the last number is stored.
+    let d2 = f.start();
+    assert_eq!(d2.report(&r1).unwrap_err(), Refusal::Replay);
+}
+
+/// Acceptance (5) and A3 through the state file: a restart while A is
+/// primary names A at once or nobody, and B only after validity + grace.
+#[test]
+fn a_restart_names_the_stored_primary_or_nobody_until_the_hold_passed() {
+    let mut f = fixture();
+    let d = f.start();
+    f.run(&d, 30, Some(true), Some(true));
+    let Load::Ok(s) = state::load(&f.cfg.state_file) else { panic!() };
+    assert_eq!((s.term, s.primary.as_deref()), (1, Some("node-a")));
+    let t = s.last_answer_to_primary.clone().expect("T is stored");
+    assert_eq!(t.boot_ms, (f.clock.now() - 5 * S).as_millis() as u64);
+    drop(d);
+    f.clock.advance(3 * S);
+    let d = f.start();
+    // B first: nobody.
+    let b = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+    assert_eq!((b.primary, b.note), (None, Some(Note::RestartWaiting)));
+    // A: named again at once.
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((a.primary.as_deref(), a.term), (Some("node-a"), 1));
+    // Restart again, A dead: B only after validity + grace from the start.
+    drop(d);
+    let start = f.clock.now();
+    let d = f.start();
+    let mut first_b = None;
+    for _ in 0..30 {
+        let ans = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+        if ans.primary.as_deref() == Some("node-b") {
+            first_b = Some(f.clock.now());
+            break;
+        }
+        f.clock.advance(5 * S);
+    }
+    let at = first_b.unwrap();
+    // This process never saw A, so A is not working; the hold from the start
+    // decides.
+    assert!(at >= start + 62 * S && at <= start + 67 * S, "{:?}", at - start);
+}
+
+#[test]
+fn a_missing_damaged_or_newer_state_names_nobody_and_writes_nothing() {
+    for (content, note) in [(None, Note::StateMissing), (Some("{"), Note::StateDamaged), (Some(r#"{"format":9}"#), Note::StateNewer)] {
+        let f = fixture();
+        match content {
+            None => std::fs::remove_file(&f.cfg.state_file).unwrap(),
+            Some(c) => std::fs::write(&f.cfg.state_file, c).unwrap(),
+        }
+        let before = f.state_bytes();
+        let d = f.start();
+        let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+        assert_eq!((a.primary, a.term, a.note), (None, 0, Some(note)));
+        assert_eq!(f.state_bytes(), before);
+    }
+}
+
+/// A3: when the state cannot be stored, no answer is sent.
+#[test]
+fn no_answer_is_sent_when_the_state_cannot_be_stored() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let d = f.start();
+    let dir = f.cfg.state_file.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let res = d.report(&f.a.report(&f.clock, true));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(res.unwrap_err(), Refusal::StateWrite);
+    let Load::Ok(s) = state::load(&f.cfg.state_file) else { panic!() };
+    assert_eq!((s.term, s.primary), (0, None));
+    // The next report, with the folder writable again, names A with term 1.
+    assert_eq!(f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap()).term, 1);
+}
+
+#[test]
+fn the_history_is_read_with_a_signed_request() {
+    let mut f = fixture();
+    let d = f.start();
+    f.run(&d, 10, Some(true), None);
+    let q = HistoryRequest { node: "node-b".into(), instance_kind: InstanceKind::Test, sent_at_wall: f.clock.wall_ms(), since_term: 1 };
+    let ans: HistoryAnswer = wire::open(&f.decider_public, InstanceKind::Test, &d.history(&wire::seal(&f.b.key, &q)).unwrap()).unwrap();
+    assert_eq!(ans.entries.iter().map(|e| (e.term, e.change)).collect::<Vec<_>>(), [(1, Change::First)]);
+    let forged = wire::seal(&f.a.key, &q);
+    assert_eq!(d.history(&forged).unwrap_err(), Refusal::Signature);
+}
+
+/// A9 through the decider: the answers carry the new list (and the old
+/// nodes) while the change waits for the primary's report of the version.
+#[test]
+fn a_list_change_is_announced_and_applied_after_the_primarys_report() {
+    let mut f = fixture();
+    let d = f.start();
+    f.run(&d, 10, Some(true), Some(true));
+    drop(d);
+    // The operator removes node-b and adds node-c.
+    let c = Node::new("node-c");
+    let mut cfg = f.cfg.clone();
+    cfg.list = vec![f.cfg.list[0].clone(), NodeKey { name: "node-c".into(), public_key: c.key.public_key_b64() }];
+    let new_version = wire::list_version(&cfg.list);
+    let d = Decider::new(cfg.clone(), SigningKey::from_pkcs8(&f.decider_key_der).unwrap(), Arc::new(f.clock.clone()));
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!(a.list_version, new_version);
+    assert_eq!(a.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["node-a", "node-c", "node-b"]);
+    // node-b (only in the list in effect) is still heard.
+    assert!(d.report(&f.b.report(&f.clock, true)).is_ok());
+    let Load::Ok(s) = state::load(&cfg.state_file) else { panic!() };
+    assert_eq!(s.list, f.cfg.list, "not applied yet");
+    let n = f.a.seq.get() + 1;
+    f.a.seq.set(n + 1);
+    d.report(&f.a.report_with(&f.clock, true, n, Some(new_version.clone()))).unwrap();
+    let a = f.answer(&d.report(&f.a.report_with(&f.clock, true, n + 1, Some(new_version))).unwrap());
+    let Load::Ok(s) = state::load(&cfg.state_file) else { panic!() };
+    assert_eq!(s.list, cfg.list, "applied");
+    assert_eq!(a.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["node-a", "node-c"]);
+    assert!(d.report(&c.report(&f.clock, true)).is_ok());
+    assert_eq!(d.report(&f.b.report(&f.clock, true)).unwrap_err(), Refusal::UnknownNode, "node-b is gone");
+}
+
+#[tokio::test]
+async fn the_routes_limit_the_body_and_answer_signed_reports() {
+    use tower::ServiceExt;
+    let f = fixture();
+    let d = Arc::new(f.start());
+    let app = router(d.clone());
+    let req = |body: String| axum::http::Request::post("/v1/report").header("content-type", "application/json").body(axum::body::Body::from(body)).unwrap();
+    let big = format!("{{\"body\":\"{}\",\"sig\":\"x\"}}", "a".repeat(9000));
+    assert_eq!(app.clone().oneshot(req(big)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let ok = serde_json::to_string(&f.a.report(&f.clock, true)).unwrap();
+    let res = app.clone().oneshot(req(ok)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+    let signed: Signed = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(f.answer(&signed).primary.as_deref(), Some("node-a"));
+    let x = Node::new("node-x");
+    let res = app.clone().oneshot(req(serde_json::to_string(&x.report(&f.clock, true)).unwrap())).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let health = app.oneshot(axum::http::Request::get("/v1/health").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+}

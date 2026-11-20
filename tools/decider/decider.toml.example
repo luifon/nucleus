@@ -1,0 +1,61 @@
+# The decider's settings (ADR-049 §2.2, package S1). On the public machine the
+# real file is /etc/nucleus-decider/decider.toml, owned by root and readable
+# by the decider's user (tools/decider/install.sh). Names and keys below are
+# invented placeholders.
+
+# "test" for the test swarm's decider, "live" for the live one. Answers are
+# signed under this kind; a node of the other kind refuses them, and this
+# decider refuses that node's reports.
+instance = "test"
+
+# A live decider listens on loopback only, behind the reverse proxy that
+# terminates HTTPS. A test decider may listen on a private address.
+listen = "127.0.0.1:7390"
+
+state_file = "/var/lib/nucleus-decider/state.json"
+# Created by `nucleus-decider keygen` as the decider's user, mode 0600.
+key_file = "/var/lib/nucleus-decider/decider.key"
+
+# The ordered list of nodes that can be primary (§2.1: "The operator keeps
+# one ordered list"), first is preferred. A change takes effect only after the
+# node last named primary has reported the new list's version (A9).
+order = ["node-one", "node-two"]
+
+# Timing (durations: <n>s, <n>m or <n>h). All on the decider's
+# sleep-counting clock.
+#
+# How long an answer may be used, from the moment the node sent its report
+# (decision D-S1.2).
+validity = "60s"
+# A node whose last report is older than this is not working; at least
+# validity + grace.
+takeover_after = "2m"
+# A higher node replaces a working primary after this long of unbroken
+# "working" reports.
+stable_for = "30m"
+# A gap between two reports of a node longer than this breaks that run.
+stable_gap = "15s"
+# Added to validity before another node is named (covers clock-rate
+# differences, assumption A1).
+grace = "2s"
+# Package S13: after this long without a primary the decider's message goes
+# out. Read but not used before S13.
+no_primary_after = "10m"
+
+# Request limits.
+# A signed request whose wall-clock time differs from the decider's by more
+# than this is refused (replay window).
+replay_window = "60s"
+# Accepted reports per node per minute (a node reports every 5 s).
+max_reports_per_minute = 60
+# Largest request body.
+max_body_bytes = 8192
+
+# Each node's reporter public key (`nucleus swarm pubkey` on that node).
+[[node]]
+name = "node-one"
+public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+[[node]]
+name = "node-two"
+public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="

@@ -1,0 +1,30 @@
+[package]
+name = "nucleus-decider"
+description = "The decider of the takeover half (ADR-049 §2.2): names the primary from the nodes' signed reports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nucleus-decider"
+path = "src/main.rs"
+
+# Every dependency with its reason (package S1). No nucleus-core: the decider
+# runs on the public machine and carries no database, session or settings
+# code of the workspace (decision D-S1.1).
+[dependencies]
+# The wire types, signatures and the sleep-counting clock shared with the nodes.
+swarm-proto = { path = "../swarm/proto" }
+# The HTTP server on a loopback port behind the reverse proxy.
+axum = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal"] }
+# The settings file and the state file.
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+# Requests through the router without a socket.
+tower = { workspace = true }

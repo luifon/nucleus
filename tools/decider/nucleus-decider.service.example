@@ -1,0 +1,37 @@
+# The decider as a systemd system unit (ADR-049 package S1, decision D-S1.1),
+# installed at /etc/systemd/system/nucleus-decider.service by
+# tools/decider/install.sh --apply. It runs as its own unprivileged system
+# user and listens on loopback behind the reverse proxy.
+[Unit]
+Description=Nucleus decider (ADR-049 takeover)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nucleus-decider
+Group=nucleus-decider
+ExecStart=/usr/local/bin/nucleus-decider serve --config /etc/nucleus-decider/decider.toml
+Restart=always
+RestartSec=2
+# The state file is written with a flush before every answer; give a stop
+# time to finish one.
+TimeoutStopSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/nucleus-decider
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

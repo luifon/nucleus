@@ -1,0 +1,426 @@
+//! What a node sends to the decider and what the decider answers (ADR-049
+//! §2.2), and the signed envelope both travel in.
+//!
+//! Every message is a [`Signed`] envelope: `body` is the message's exact
+//! JSON text and `sig` the Ed25519 signature of `<domain>\n<body>`. The
+//! domain names the message kind and the instance kind, so a test node's
+//! report never verifies at a live decider, a live decider's answer never
+//! verifies at a test node, and a report can never be taken for an answer
+//! (the rule of the node protocol, `nucleus-node-v1-test`). The body also
+//! carries the instance kind, checked after the signature.
+//!
+//! Nothing here is operator data: node names (from the decider's own
+//! settings and `[nodes] name`), public keys, terms, times, booleans and
+//! code-owned reason words.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::keys::{self, SigningKey};
+
+/// A live or a test instance (`[instance] test`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstanceKind {
+    Live,
+    Test,
+}
+
+impl InstanceKind {
+    pub fn of(test: bool) -> Self {
+        if test {
+            Self::Test
+        } else {
+            Self::Live
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Test => "test",
+        }
+    }
+}
+
+/// The message kinds, each with its own signature domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Report,
+    Answer,
+    HistoryRequest,
+    HistoryAnswer,
+}
+
+/// The signature domain of `kind` for `instance`.
+pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
+    use InstanceKind::*;
+    match (kind, instance) {
+        (Kind::Report, Live) => "nucleus-swarm-report-v1",
+        (Kind::Report, Test) => "nucleus-swarm-report-test-v1",
+        (Kind::Answer, Live) => "nucleus-swarm-answer-v1",
+        (Kind::Answer, Test) => "nucleus-swarm-answer-test-v1",
+        (Kind::HistoryRequest, Live) => "nucleus-swarm-history-v1",
+        (Kind::HistoryRequest, Test) => "nucleus-swarm-history-test-v1",
+        (Kind::HistoryAnswer, Live) => "nucleus-swarm-history-answer-v1",
+        (Kind::HistoryAnswer, Test) => "nucleus-swarm-history-answer-test-v1",
+    }
+}
+
+/// A signed message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signed {
+    /// The message's JSON text, exactly as signed.
+    pub body: String,
+    /// Base64 Ed25519 signature of `<domain>\n<body>`.
+    pub sig: String,
+}
+
+/// Why a signed message was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The signature does not verify for this kind and instance kind.
+    Signature,
+    /// The body is not the expected message.
+    Body,
+    /// The body names another instance kind than its signature domain.
+    InstanceKind,
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Signature => "the signature does not verify",
+            Self::Body => "the message is not well formed",
+            Self::InstanceKind => "the message names another instance kind",
+        })
+    }
+}
+
+fn message(kind: Kind, instance: InstanceKind, body: &str) -> Vec<u8> {
+    format!("{}\n{body}", domain(kind, instance)).into_bytes()
+}
+
+/// A message that names its instance kind.
+pub trait Message: Serialize + DeserializeOwned {
+    const KIND: Kind;
+    fn instance_kind(&self) -> InstanceKind;
+}
+
+/// Sign `value` with `key`.
+pub fn seal<M: Message>(key: &SigningKey, value: &M) -> Signed {
+    let body = serde_json::to_string(value).expect("a wire message serializes");
+    let sig = key.sign(&message(M::KIND, value.instance_kind(), &body));
+    Signed { body, sig }
+}
+
+/// Verify `signed` with `public_key` as a message of `instance` kind and
+/// parse it.
+pub fn open<M: Message>(public_key: &str, instance: InstanceKind, signed: &Signed) -> Result<M, OpenError> {
+    if !keys::verify(public_key, &message(M::KIND, instance, &signed.body), &signed.sig) {
+        return Err(OpenError::Signature);
+    }
+    let m: M = serde_json::from_str(&signed.body).map_err(|_| OpenError::Body)?;
+    if m.instance_kind() != instance {
+        return Err(OpenError::InstanceKind);
+    }
+    Ok(m)
+}
+
+/// Read a message's body without verifying it: only to find which node
+/// claims to have sent it, so that the right key can verify it.
+pub fn claimed_node(signed: &Signed) -> Option<String> {
+    #[derive(Deserialize)]
+    struct N {
+        node: String,
+    }
+    serde_json::from_str::<N>(&signed.body).ok().map(|n| n.node)
+}
+
+/// The result of one self-check item (decision D-S2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Check {
+    Ok,
+    Failed,
+    /// Not checked in this node's role (a worker runs no ticks and keeps
+    /// its WhatsApp device disconnected).
+    NotChecked,
+}
+
+/// A node's self-check (ADR-049 §2.2: "internet, WhatsApp connected, the
+/// ticks run"; decision D-S2.1 adds the disk and the node's own jobs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfCheck {
+    pub internet: Check,
+    pub disk: Check,
+    pub jobs: Check,
+    pub ticks: Check,
+    pub whatsapp: Check,
+}
+
+/// A code-owned reason in a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    NoInternet,
+    DiskLow,
+    JobsNotRunning,
+    TicksNotRunning,
+    WhatsAppDown,
+    /// The node is reconciling its data after a return (package S10).
+    Reconciling,
+}
+
+/// A node's state (§2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeState {
+    pub working: bool,
+    pub may_be_primary: bool,
+    pub why: Vec<Reason>,
+}
+
+/// The data clone's last transfers (package S5), wall-clock milliseconds,
+/// for the dashboard only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneInfo {
+    pub last_sent_wall: Option<i64>,
+    pub last_received_wall: Option<i64>,
+}
+
+/// A node's report about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub node: String,
+    pub instance_kind: InstanceKind,
+    /// Increases with every report of this node (the replay check).
+    pub seq: u64,
+    /// The node's wall clock at sending (the replay window only).
+    pub sent_at_wall: i64,
+    pub self_check: SelfCheck,
+    pub state: NodeState,
+    /// The highest term this node has seen in a stored answer.
+    pub term_seen: u64,
+    /// The list version of the node's last answer (assumption A9).
+    pub list_version: Option<String>,
+    pub clone: CloneInfo,
+}
+
+impl Message for Report {
+    const KIND: Kind = Kind::Report;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// A node of the ordered list with its public key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeKey {
+    pub name: String,
+    pub public_key: String,
+}
+
+/// The version of an ordered list: the first 16 hex digits of the SHA-256
+/// of its `name public_key` lines in order.
+pub fn list_version(nodes: &[NodeKey]) -> String {
+    let mut h = Sha256::new();
+    for n in nodes {
+        h.update(n.name.as_bytes());
+        h.update(b" ");
+        h.update(n.public_key.trim().as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Why an answer names nobody, or names the primary while a change waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Note {
+    /// No node is working.
+    NoWorkingNode,
+    /// The primary lost the job; the next is named after the old primary's
+    /// validity and the grace have passed.
+    HandoverWaiting,
+    /// The decider restarted; it names no other node until the validity and
+    /// the grace have passed since its start (assumption A3).
+    RestartWaiting,
+    /// The decider's state file is missing.
+    StateMissing,
+    /// The decider's state file cannot be read.
+    StateDamaged,
+    /// The decider's state file was written by a newer version.
+    StateNewer,
+}
+
+impl Note {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NoWorkingNode => "no node of the list is working",
+            Self::HandoverWaiting => "the primary lost the job; the next is named after its validity and the grace",
+            Self::RestartWaiting => "the decider restarted; it names no other node until the validity and the grace have passed",
+            Self::StateMissing => "the decider's state file is missing; it names nobody until the operator restores it or runs init",
+            Self::StateDamaged => "the decider's state file cannot be read; it names nobody",
+            Self::StateNewer => "the decider's state file is from a newer version; it names nobody",
+        }
+    }
+}
+
+/// The decider's answer to one report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    /// The node whose report this answers.
+    pub to: String,
+    /// The `seq` of the report this answers.
+    pub seq: u64,
+    pub instance_kind: InstanceKind,
+    /// The primary, or nobody.
+    pub primary: Option<String>,
+    pub term: u64,
+    /// How long, from the moment the node SENT its report, the answer may
+    /// be used (§6: measured on the node's own sleep-counting clock).
+    pub validity_ms: u64,
+    /// The newest list's version and its nodes with their keys; while a
+    /// list change waits (A9), the nodes of both lists.
+    pub list_version: String,
+    pub nodes: Vec<NodeKey>,
+    /// The decider's wall clock, for display only.
+    pub as_of_wall: i64,
+    pub note: Option<Note>,
+}
+
+impl Message for Answer {
+    const KIND: Kind = Kind::Answer;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// A node's request for the decider's term history (for the dashboard,
+/// package S13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryRequest {
+    pub node: String,
+    pub instance_kind: InstanceKind,
+    pub sent_at_wall: i64,
+    /// Entries with a term at or above this one.
+    pub since_term: u64,
+}
+
+impl Message for HistoryRequest {
+    const KIND: Kind = Kind::HistoryRequest;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// Why the decider changed what it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    /// The first primary.
+    First,
+    /// The primary stopped reporting "working"; another node took over.
+    Takeover,
+    /// A higher node of the list worked for the stable period and got the
+    /// job back.
+    Return,
+    /// The primary reported "not allowed to be primary" and an allowed node
+    /// works.
+    NotAllowed,
+    /// The primary lost the job; the decider names nobody until the next
+    /// may be named.
+    Withdrawn,
+    /// The withdrawn primary works again before another was named.
+    Reinstated,
+    /// A changed node list took effect.
+    ListApplied,
+    /// The operator created the state file.
+    Init,
+}
+
+/// One entry of the decider's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub term: u64,
+    pub primary: Option<String>,
+    pub at_wall: i64,
+    pub change: Change,
+}
+
+/// The decider's answer to a history request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryAnswer {
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    pub entries: Vec<HistoryEntry>,
+    pub as_of_wall: i64,
+}
+
+impl Message for HistoryAnswer {
+    const KIND: Kind = Kind::HistoryAnswer;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> SigningKey {
+        SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap()
+    }
+
+    fn report(kind: InstanceKind) -> Report {
+        let ok = Check::Ok;
+        Report {
+            node: "node-a".into(),
+            instance_kind: kind,
+            seq: 1,
+            sent_at_wall: 1,
+            self_check: SelfCheck { internet: ok, disk: ok, jobs: ok, ticks: Check::NotChecked, whatsapp: Check::NotChecked },
+            state: NodeState { working: true, may_be_primary: true, why: vec![] },
+            term_seen: 0,
+            list_version: None,
+            clone: CloneInfo::default(),
+        }
+    }
+
+    #[test]
+    fn a_signature_binds_the_kind_and_the_instance_kind() {
+        let k = key();
+        let pk = k.public_key_b64();
+        let s = seal(&k, &report(InstanceKind::Test));
+        assert_eq!(open::<Report>(&pk, InstanceKind::Test, &s).unwrap().node, "node-a");
+        assert_eq!(open::<Report>(&pk, InstanceKind::Live, &s).unwrap_err(), OpenError::Signature);
+        assert_eq!(open::<Answer>(&pk, InstanceKind::Test, &s).unwrap_err(), OpenError::Signature, "a report is not an answer");
+        // A changed body does not verify.
+        let mut forged = s.clone();
+        forged.body = forged.body.replace("\"working\":true", "\"working\":false");
+        assert_eq!(open::<Report>(&pk, InstanceKind::Test, &forged).unwrap_err(), OpenError::Signature);
+        // Another key does not verify.
+        assert_eq!(open::<Report>(&key().public_key_b64(), InstanceKind::Test, &s).unwrap_err(), OpenError::Signature);
+        assert_eq!(claimed_node(&s).as_deref(), Some("node-a"));
+    }
+
+    #[test]
+    fn a_body_that_names_another_instance_kind_is_refused() {
+        // Signed under the test domain, body says live.
+        let k = key();
+        let body = serde_json::to_string(&report(InstanceKind::Live)).unwrap();
+        let sig = k.sign(&message(Kind::Report, InstanceKind::Test, &body));
+        let s = Signed { body, sig };
+        assert_eq!(open::<Report>(&k.public_key_b64(), InstanceKind::Test, &s).unwrap_err(), OpenError::InstanceKind);
+    }
+
+    #[test]
+    fn the_list_version_follows_names_keys_and_order() {
+        let a = NodeKey { name: "a".into(), public_key: "K1".into() };
+        let b = NodeKey { name: "b".into(), public_key: "K2".into() };
+        let v = list_version(&[a.clone(), b.clone()]);
+        assert_eq!(v.len(), 16);
+        assert_ne!(v, list_version(&[b.clone(), a.clone()]));
+        assert_ne!(v, list_version(&[a.clone(), NodeKey { public_key: "K3".into(), ..b }]));
+        assert_eq!(v, list_version(&[a, NodeKey { name: "b".into(), public_key: " K2 ".into() }]));
+    }
+}

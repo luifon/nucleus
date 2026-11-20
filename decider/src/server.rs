@@ -1,0 +1,293 @@
+//! The decider's request handling and HTTP routes.
+//!
+//! `POST /v1/report`: a node's signed report; the answer is the decider's
+//! signed [`Answer`]. `POST /v1/history`: a node's signed request for the
+//! term history. `GET /v1/health`: the word `ok` (for the reverse proxy and
+//! the operator; no state).
+//!
+//! Every report is checked in this order, and a refused one changes nothing:
+//! the body size (`max_body_bytes`), the envelope, the claimed node (in the
+//! list in effect or the configured list), the signature with that node's
+//! key under this decider's instance kind, the wall-clock window
+//! (`replay_window`), the report number (above the last accepted one of
+//! that node, kept in the state file), the node's rate (`max_reports_per_minute`,
+//! counted after the signature so that nobody else can use a node's
+//! allowance). An accepted report is applied to the rule; the new state is
+//! stored and flushed; only then is the answer signed and sent (A3). When the
+//! state cannot be stored, no answer is sent.
+//!
+//! Logs (standard error, read by the service manager): a line per change of
+//! the term or of whom answers name, and a line per refused request with the
+//! refusal's code-owned word. Requests' addresses and bodies are not logged.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use swarm_proto::clock::Clock;
+use swarm_proto::keys::SigningKey;
+use swarm_proto::wire::{self, Answer, HistoryAnswer, HistoryEntry, HistoryRequest, NodeKey, Note, OpenError, Report, Signed};
+
+use crate::config::Config;
+use crate::rule::{self, Live, Seen, Stored};
+use crate::state::{self, Load, Stamp, StateFile, HISTORY_MAX};
+
+/// Why a request was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Malformed,
+    UnknownNode,
+    Signature,
+    InstanceKind,
+    OutsideWindow,
+    Replay,
+    RateLimited,
+    StateWrite,
+}
+
+impl Refusal {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::UnknownNode => "unknown-node",
+            Self::Signature => "bad-signature",
+            Self::InstanceKind => "other-instance-kind",
+            Self::OutsideWindow => "outside-time-window",
+            Self::Replay => "replayed",
+            Self::RateLimited => "rate-limited",
+            Self::StateWrite => "state-not-stored",
+        }
+    }
+    fn status(self) -> StatusCode {
+        match self {
+            Self::Malformed => StatusCode::BAD_REQUEST,
+            Self::UnknownNode | Self::Signature | Self::InstanceKind => StatusCode::FORBIDDEN,
+            Self::OutsideWindow | Self::Replay => StatusCode::CONFLICT,
+            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::StateWrite => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.status(), self.word()).into_response()
+    }
+}
+
+/// A per-node allowance: `per_minute` reports, refilled continuously.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    at: Duration,
+}
+
+struct Inner {
+    /// The stored state, or why there is none.
+    state: Result<StateFile, Note>,
+    live: Live,
+    seen: BTreeMap<String, Seen>,
+    buckets: HashMap<String, Bucket>,
+}
+
+/// The decider.
+pub struct Decider {
+    cfg: Config,
+    key: SigningKey,
+    clock: Arc<dyn Clock>,
+    inner: Mutex<Inner>,
+}
+
+impl Decider {
+    /// A decider over the state file of `cfg`, read now. A state file that
+    /// is missing, damaged or newer leaves the decider naming nobody.
+    pub fn new(cfg: Config, key: SigningKey, clock: Arc<dyn Clock>) -> Decider {
+        let loaded = state::load(&cfg.state_file);
+        let state = match loaded {
+            Load::Ok(s) => Ok(s),
+            other => {
+                let note = other.note().expect("a failed load has a note");
+                eprintln!("decider: {}", note.text());
+                Err(note)
+            }
+        };
+        let live = Live { started_at: clock.now(), last_answer_to_primary: None };
+        Decider { cfg, key, clock, inner: Mutex::new(Inner { state, live, seen: BTreeMap::new(), buckets: HashMap::new() }) }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// The key that verifies `node`'s messages: from the configured list,
+    /// or from the list in effect while a change waits.
+    fn key_of(&self, inner: &Inner, node: &str) -> Option<String> {
+        let applied: &[NodeKey] = inner.state.as_ref().map(|s| s.list.as_slice()).unwrap_or(&[]);
+        self.cfg.list.iter().chain(applied).find(|k| k.name == node).map(|k| k.public_key.clone())
+    }
+
+    fn open<M: wire::Message>(&self, inner: &Inner, signed: &Signed) -> Result<M, Refusal> {
+        let node = wire::claimed_node(signed).ok_or(Refusal::Malformed)?;
+        let key = self.key_of(inner, &node).ok_or(Refusal::UnknownNode)?;
+        wire::open::<M>(&key, self.cfg.instance, signed).map_err(|e| match e {
+            OpenError::Signature => Refusal::Signature,
+            OpenError::Body => Refusal::Malformed,
+            OpenError::InstanceKind => Refusal::InstanceKind,
+        })
+    }
+
+    fn in_window(&self, sent_at_wall: i64) -> Result<(), Refusal> {
+        let skew = (self.clock.wall_ms() - sent_at_wall).unsigned_abs();
+        if skew > self.cfg.replay_window.as_millis() as u64 {
+            return Err(Refusal::OutsideWindow);
+        }
+        Ok(())
+    }
+
+    fn take_token(&self, inner: &mut Inner, node: &str, now: Duration) -> Result<(), Refusal> {
+        let per_minute = f64::from(self.cfg.max_reports_per_minute);
+        let b = inner.buckets.entry(node.to_string()).or_insert(Bucket { tokens: per_minute, at: now });
+        let refill = now.saturating_sub(b.at).as_secs_f64() * per_minute / 60.0;
+        b.tokens = (b.tokens + refill).min(per_minute);
+        b.at = now;
+        if b.tokens < 1.0 {
+            return Err(Refusal::RateLimited);
+        }
+        b.tokens -= 1.0;
+        Ok(())
+    }
+
+    /// Handle one report.
+    pub fn report(&self, signed: &Signed) -> Result<Signed, Refusal> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        let r: Report = self.open(inner, signed)?;
+        self.in_window(r.sent_at_wall)?;
+        if let Ok(s) = &inner.state {
+            if s.seqs.get(&r.node).is_some_and(|last| r.seq <= *last) {
+                return Err(Refusal::Replay);
+            }
+        }
+        let now = self.clock.now();
+        self.take_token(inner, &r.node, now)?;
+        let seen = rule::observe(inner.seen.get(&r.node), r.state.working, r.state.may_be_primary, r.list_version.clone(), now, &self.cfg.timing);
+        inner.seen.insert(r.node.clone(), seen);
+
+        let Ok(current) = &inner.state else {
+            // No usable state: name nobody, store nothing.
+            let note = inner.state.as_ref().err().copied();
+            return Ok(self.answer(&r, None, 0, note, &[]));
+        };
+        let stored = Stored { term: current.term, primary: current.primary.clone(), withdrawn: current.withdrawn, list: current.list.clone() };
+        let d = rule::decide(&stored, &inner.live, &inner.seen, &self.cfg.list, now, &self.cfg.timing);
+        let mut next = current.clone();
+        next.term = d.stored.term;
+        next.primary = d.stored.primary.clone();
+        next.withdrawn = d.stored.withdrawn;
+        next.list = d.stored.list.clone();
+        next.seqs.insert(r.node.clone(), r.seq);
+        let wall = self.clock.wall_ms();
+        for c in &d.changes {
+            next.history.push(HistoryEntry { term: next.term, primary: d.names.clone(), at_wall: wall, change: *c });
+        }
+        if next.history.len() > HISTORY_MAX {
+            let cut = next.history.len() - HISTORY_MAX;
+            next.history.drain(..cut);
+        }
+        let names_reporter = d.names.as_deref() == Some(r.node.as_str());
+        if names_reporter {
+            next.last_answer_to_primary = Some(Stamp { boot_id: self.clock.boot_id(), boot_ms: now.as_millis() as u64, wall_ms: wall });
+        }
+        // A3: stored and flushed before the answer is sent.
+        if let Err(e) = state::store(&self.cfg.state_file, &next) {
+            eprintln!("decider: the state could not be stored ({e}); no answer sent");
+            return Err(Refusal::StateWrite);
+        }
+        for c in &d.changes {
+            eprintln!("decider: term {} names {} ({c:?})", next.term, next.primary.as_deref().filter(|_| d.names.is_some()).unwrap_or("nobody"));
+        }
+        if names_reporter {
+            inner.live.last_answer_to_primary = Some(now);
+        }
+        let applied = next.list.clone();
+        let term = next.term;
+        inner.state = Ok(next);
+        Ok(self.answer(&r, d.names, term, d.note, &applied))
+    }
+
+    fn answer(&self, r: &Report, primary: Option<String>, term: u64, note: Option<Note>, applied: &[NodeKey]) -> Signed {
+        // The newest list, and while a change waits the nodes of both (a node
+        // that continues on promises asks every node that could be named,
+        // package S2b).
+        let mut nodes = self.cfg.list.clone();
+        for k in applied {
+            if !nodes.iter().any(|n| n.name == k.name) {
+                nodes.push(k.clone());
+            }
+        }
+        let a = Answer {
+            to: r.node.clone(),
+            seq: r.seq,
+            instance_kind: self.cfg.instance,
+            primary,
+            term,
+            validity_ms: self.cfg.timing.validity.as_millis() as u64,
+            list_version: wire::list_version(&self.cfg.list),
+            nodes,
+            as_of_wall: self.clock.wall_ms(),
+            note,
+        };
+        wire::seal(&self.key, &a)
+    }
+
+    /// Handle one history request.
+    pub fn history(&self, signed: &Signed) -> Result<Signed, Refusal> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        let q: HistoryRequest = self.open(inner, signed)?;
+        self.in_window(q.sent_at_wall)?;
+        let now = self.clock.now();
+        self.take_token(inner, &q.node, now)?;
+        let entries = match &inner.state {
+            Ok(s) => s.history.iter().filter(|e| e.term >= q.since_term).cloned().collect(),
+            Err(_) => vec![],
+        };
+        let a = HistoryAnswer { to: q.node, instance_kind: self.cfg.instance, entries, as_of_wall: self.clock.wall_ms() };
+        Ok(wire::seal(&self.key, &a))
+    }
+}
+
+async fn report_route(State(d): State<Arc<Decider>>, Json(signed): Json<Signed>) -> Result<Json<Signed>, Refusal> {
+    let res = tokio::task::spawn_blocking(move || d.report(&signed)).await.map_err(|_| Refusal::StateWrite)?;
+    if let Err(r) = &res {
+        eprintln!("decider: report refused: {}", r.word());
+    }
+    res.map(Json)
+}
+
+async fn history_route(State(d): State<Arc<Decider>>, Json(signed): Json<Signed>) -> Result<Json<Signed>, Refusal> {
+    let res = tokio::task::spawn_blocking(move || d.history(&signed)).await.map_err(|_| Refusal::StateWrite)?;
+    if let Err(r) = &res {
+        eprintln!("decider: history request refused: {}", r.word());
+    }
+    res.map(Json)
+}
+
+/// The routes, with the body limit.
+pub fn router(d: Arc<Decider>) -> Router {
+    let limit = d.cfg.max_body_bytes;
+    Router::new()
+        .route("/v1/report", post(report_route))
+        .route("/v1/history", post(history_route))
+        .route("/v1/health", get(|| async { "ok" }))
+        .layer(DefaultBodyLimit::max(limit))
+        .with_state(d)
+}
+
+#[cfg(test)]
+mod tests;
