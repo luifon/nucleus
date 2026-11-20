@@ -400,6 +400,8 @@ impl Protected {
             // sandbox on or off.
             ws.join(crate::sandbox::REMINDER_COMMANDS_DB_PATH),
         ];
+        // Review C10R-2: the whole .git folder of the private tree.
+        no_write.push(crate::skills::private_dir(ws).join(".git"));
         if cfg.seal != SealState::Sealed {
             no_write.push(ws.join("nucleus.toml"));
             no_write.push(ws.join(".env"));

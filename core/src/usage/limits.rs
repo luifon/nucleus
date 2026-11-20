@@ -398,9 +398,9 @@ pub struct IngestStats {
 /// A reading's reset time belongs to the established period when it is
 /// within this many seconds of the period's (ADR-049 C5 fix round).
 pub const PERIOD_TOLERANCE_SECS: i64 = 600;
-/// After the established reset has passed, a reading whose reset lies this
-/// far after the old one establishes the new period.
-pub const NEW_PERIOD_AFTER: (i64, i64) = (6 * 86_400, 8 * 86_400);
+/// The next period's reset: the old reset plus exactly seven days (review
+/// C5R-1), within [`PERIOD_TOLERANCE_SECS`].
+pub const WEEK_SECS: i64 = 7 * 86_400;
 
 /// Where one reading went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,9 +419,12 @@ pub enum Placed {
 /// C5-2): the period is established, not taken from each reading. No
 /// period yet: this reading establishes it. A reset within
 /// [`PERIOD_TOLERANCE_SECS`] of the period's: stored. Once the period's
-/// reset has passed (`now`), a reading whose reset lies between 6 and 8 days
-/// after the old one establishes the new period. Any other reset: ignored
-/// and counted.
+/// reset has passed (`now`), a reading whose reset is the old one plus
+/// exactly seven days (within [`PERIOD_TOLERANCE_SECS`]; review C5R-1: a
+/// forged reading cannot move the next period) establishes the new period.
+/// Any other reset: ignored and counted, and the time the ignoring started is
+/// kept (`first_ignored_at`, cleared by a reading of the period) for the
+/// guard's "period unclear" state (review C5R-2).
 pub async fn record_reading(tx: &mut sqlx::SqliteConnection, r: &Reading, now: DateTime<Utc>) -> Result<Placed> {
     let period: Option<i64> =
         sqlx::query_scalar("SELECT resets_at FROM limit_periods WHERE provider = ?1").bind(&r.provider).fetch_optional(&mut *tx).await?;
@@ -429,16 +432,23 @@ pub async fn record_reading(tx: &mut sqlx::SqliteConnection, r: &Reading, now: D
     let establish = match period {
         None => true,
         Some(p) if (reset - p).abs() <= PERIOD_TOLERANCE_SECS => false,
-        Some(p) if p <= now.timestamp() && reset - p >= NEW_PERIOD_AFTER.0 - PERIOD_TOLERANCE_SECS && reset - p <= NEW_PERIOD_AFTER.1 + PERIOD_TOLERANCE_SECS => true,
+        Some(p) if p <= now.timestamp() && (reset - (p + WEEK_SECS)).abs() <= PERIOD_TOLERANCE_SECS => true,
         Some(_) => {
-            sqlx::query("UPDATE limit_periods SET ignored = ignored + 1 WHERE provider = ?1").bind(&r.provider).execute(&mut *tx).await?;
+            sqlx::query("UPDATE limit_periods SET ignored = ignored + 1, first_ignored_at = COALESCE(first_ignored_at, ?2) WHERE provider = ?1")
+                .bind(&r.provider)
+                .bind(&r.read_at)
+                .execute(&mut *tx)
+                .await?;
             return Ok(Placed::Ignored);
         }
     };
+    if !establish {
+        sqlx::query("UPDATE limit_periods SET first_ignored_at = NULL WHERE provider = ?1").bind(&r.provider).execute(&mut *tx).await?;
+    }
     if establish {
         sqlx::query(
             "INSERT INTO limit_periods (provider, resets_at, established_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(provider) DO UPDATE SET resets_at = excluded.resets_at, established_at = excluded.established_at, ignored = 0",
+             ON CONFLICT(provider) DO UPDATE SET resets_at = excluded.resets_at, established_at = excluded.established_at, ignored = 0, first_ignored_at = NULL",
         )
         .bind(&r.provider)
         .bind(reset)
@@ -626,6 +636,17 @@ pub async fn current(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> R
         top.five_hour_resets_at = fh_at;
     }
     Ok(Some(top))
+}
+
+/// Since when valid readings have been ignored for another reset time with
+/// no reading of the established period in between (review C5R-2).
+pub async fn first_ignored_at(pool: &SqlitePool, provider: &str) -> Result<Option<DateTime<Utc>>> {
+    if !table_exists(pool, "limit_periods").await? {
+        return Ok(None);
+    }
+    let v: Option<Option<String>> =
+        sqlx::query_scalar("SELECT first_ignored_at FROM limit_periods WHERE provider = ?1").bind(provider).fetch_optional(pool).await?;
+    Ok(v.flatten().and_then(|s| DateTime::parse_from_rfc3339(&s).ok()).map(|t| t.with_timezone(&Utc)))
 }
 
 /// `nucleus usage limits --forget-period`: remove the stored readings whose

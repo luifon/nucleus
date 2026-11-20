@@ -123,10 +123,19 @@ pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|k| !k.is_empty() && !allowed_key(k)).map(str::to_string).collect())
 }
 
+/// A test's injection point between the check and the command (review
+/// C10R-2).
+#[cfg(test)]
+pub(crate) static AFTER_CHECK: std::sync::Mutex<Option<fn(&Path)>> = std::sync::Mutex::new(None);
+
 fn git(repo: &Path) -> Result<Command> {
     let pin = crate::work::tools::git_pin()?;
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
     check_repository(repo)?;
+    #[cfg(test)]
+    if let Some(f) = *AFTER_CHECK.lock().unwrap() {
+        f(repo);
+    }
     let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
@@ -134,6 +143,11 @@ fn git(repo: &Path) -> Result<Command> {
             cmd.env_remove(k);
         }
     }
+    // Review C10R-2: the verified folders given explicitly, so a
+    // `commondir` file or a redirect created after the check is not read
+    // (git takes the common directory from GIT_COMMON_DIR before the file).
+    let dot = repo.join(".git");
+    cmd.env("GIT_DIR", &dot).env("GIT_COMMON_DIR", &dot).env("GIT_WORK_TREE", repo).env("GIT_INDEX_FILE", dot.join("index"));
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -261,6 +275,49 @@ pub fn init_for_test(repo: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The injection for the C10R-2 test: only in a repository that holds
+    /// `.inject` (other tests run git in parallel).
+    fn inject_commondir(repo: &Path) {
+        if !repo.join(".inject").exists() {
+            return;
+        }
+        let elsewhere = repo.join(".elsewhere");
+        let ok = std::process::Command::new("cp").arg("-R").arg(repo.join(".git")).arg(&elsewhere).status().unwrap().success();
+        assert!(ok);
+        let mut cfg = std::fs::read_to_string(elsewhere.join("config")).unwrap();
+        cfg.push_str(&format!("[filter \"x\"]\n\tclean = touch {} && cat\n", repo.join("ran").display()));
+        std::fs::write(elsewhere.join("config"), cfg).unwrap();
+        std::fs::write(repo.join(".git/commondir"), "../.elsewhere\n").unwrap();
+    }
+
+    /// Review C10R-2: a `commondir` file (pointing at a configuration with a
+    /// filter program) created between the check and the git command is not
+    /// read: the command names the verified folders in its environment.
+    #[test]
+    fn a_commondir_written_after_the_check_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        init_for_test(d.path());
+        std::fs::create_dir_all(d.path().join("agents")).unwrap();
+        std::fs::write(d.path().join("agents/a.md"), "a").unwrap();
+        std::fs::write(d.path().join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(d.path().join(".inject"), "").unwrap();
+        *AFTER_CHECK.lock().unwrap() = Some(inject_commondir);
+        let r = commit_paths(d.path(), &["agents"], "test");
+        assert!(d.path().join(".git/commondir").exists(), "the injection ran");
+        assert!(!d.path().join("ran").exists(), "the filter program of the other configuration did not run: {r:?}");
+    }
+
+    /// Mutation M6: a `worktrees` folder in the private repository is
+    /// refused before git runs.
+    #[test]
+    fn a_worktrees_folder_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        init_for_test(d.path());
+        std::fs::create_dir_all(d.path().join(".git/worktrees/x")).unwrap();
+        let e = check_repository(d.path()).unwrap_err();
+        assert!(format!("{e:#}").starts_with("private-git-worktrees:"), "{e:#}");
+    }
 
     #[test]
     fn commits_only_the_named_paths() {

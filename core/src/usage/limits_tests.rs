@@ -362,3 +362,64 @@ fn the_operators_command_runs_in_the_sessions_folder() {
     let out = run_operator_command_in("pwd -P", b"{}", StdDuration::from_secs(2), Some(&here)).unwrap();
     assert_eq!(out.trim(), here.to_string_lossy());
 }
+
+/// Store `used` with reset `reset` read at `read`, as `usage refresh` does.
+async fn place(pool: &SqlitePool, used: f64, reset: i64, read: DateTime<Utc>, now: DateTime<Utc>) -> Placed {
+    let mut c = pool.acquire().await.unwrap();
+    record_reading(&mut c, &reading_of(used, reset, read), now).await.unwrap()
+}
+
+/// Review C5R-1 and mutation M3: the next period is the old reset plus
+/// exactly seven days. A forged reading with a reset 8 (or 6) days later and
+/// share 0 is ignored after the reset; the real reading establishes the
+/// period and the guard reads its share. Before the old reset passes, even a
+/// reading at exactly seven days later is ignored.
+#[tokio::test]
+async fn only_the_old_reset_plus_seven_days_starts_the_next_period() {
+    limited(async {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::usage::open(d.path()).await.unwrap();
+        let t0 = at("2026-11-20T10:00:00Z");
+        let p = t0.timestamp() + 3600; // the week resets in an hour
+        assert_eq!(place(&pool, 50.0, p, t0, t0).await, Placed::Established);
+        // M3: before the reset, a reading of the next week is ignored.
+        assert_eq!(place(&pool, 1.0, p + WEEK_SECS, t0, t0).await, Placed::Ignored);
+        let after = t0 + chrono::Duration::hours(2);
+        for forged in [p + 8 * 86_400, p + 6 * 86_400, p + WEEK_SECS + 601] {
+            assert_eq!(place(&pool, 0.0, forged, after, after).await, Placed::Ignored, "{}", forged - p);
+        }
+        assert_eq!(place(&pool, 60.0, p + WEEK_SECS + 300, after, after).await, Placed::Established);
+        let cur = current(&pool, PROVIDER_CLAUDE, after).await.unwrap().unwrap();
+        assert_eq!(cur.used_percent, 60.0, "the real reading's share");
+    })
+    .await;
+}
+
+/// Review C5R-2: readings of another reset time ignored for longer than the
+/// reading age limit give "period unclear"; a reading of the period clears
+/// the start of the ignoring; `--forget-period` ends it.
+#[tokio::test]
+async fn readings_ignored_for_an_hour_make_the_period_unclear() {
+    limited(async {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::usage::open(d.path()).await.unwrap();
+        let now = chrono::Utc::now();
+        let p = now.timestamp() + 4 * 86_400;
+        let t0 = now - chrono::Duration::minutes(90);
+        assert_eq!(place(&pool, 20.0, p, t0, t0).await, Placed::Established);
+        let moved = p - 2 * 86_400; // the vendor moved the reset
+        assert_eq!(place(&pool, 30.0, moved, t0 + chrono::Duration::minutes(1), now).await, Placed::Ignored);
+        assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().timestamp(), (t0 + chrono::Duration::minutes(1)).timestamp());
+        let (_, v) = crate::usage::guard::verdict_at(d.path(), now).await.unwrap();
+        assert!(matches!(v, crate::usage::guard::Verdict::PeriodUnclear { minutes } if minutes >= 60), "{v:?}");
+        assert!(v.holds() && v.text().contains("nucleus usage limits --forget-period"), "{}", v.text());
+        // A reading of the established period clears it.
+        assert_eq!(place(&pool, 25.0, p + 100, now, now).await, Placed::Stored);
+        assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap(), None);
+        // Ignored again, then the operator's --forget-period ends it.
+        assert_eq!(place(&pool, 30.0, moved, t0, now).await, Placed::Ignored);
+        forget_period(&pool, PROVIDER_CLAUDE, now).await.unwrap();
+        assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap(), None);
+    })
+    .await;
+}

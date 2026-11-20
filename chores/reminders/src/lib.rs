@@ -209,7 +209,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             fallback_cmd,
             agent,
         } => {
-            let caller = if agent.is_some() { Some(nucleus_core::caller::detect(&workspace_root).await?) } else { None };
+            let recommendation = channels.iter().any(|c| c == store::CHANNEL_MODEL_RECOMMENDATION);
+            let caller = if agent.is_some() || recommendation { Some(nucleus_core::caller::detect(&workspace_root).await?) } else { None };
             let req = AddRequest::new(
                 AddFields { title, at, cron, body, system_prompt, channels, condition, condition_mode, condition_timeout, fallback_cmd, agent },
                 caller.as_ref(),
@@ -286,6 +287,17 @@ impl AddRequest {
     pub fn new(fields: AddFields, caller: Option<&nucleus_core::caller::Caller>) -> Result<AddRequest> {
         if fields.agent.is_some() {
             agent_fire_caller(caller.context("an agent fire needs its caller checked")?)?;
+        }
+        // Review C6R-3: the model comparison's channel, only from the
+        // operator's terminal and only for a skill-fire.
+        if fields.channels.iter().any(|c| c == store::CHANNEL_MODEL_RECOMMENDATION) {
+            let c = caller.context("the model-recommendation channel needs its caller checked")?;
+            if !c.is_human_terminal() {
+                bail!("the model-recommendation channel files the model comparison's answer; only the operator adds such a reminder from his own terminal");
+            }
+            if fields.system_prompt.is_none() {
+                bail!("the model-recommendation channel takes a skill-fire (--system-prompt), not --body");
+            }
         }
         Ok(AddRequest(fields))
     }
@@ -1004,6 +1016,13 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         "skill-fire ok — silent reply, delivery suppressed"
                     );
                     let silent_msg_id = format!("{}|silent", msg_id);
+                    // Review C6R-4: a comparison that found nothing to
+                    // recommend is recorded too (files nothing).
+                    if channels.iter().any(|c| c.channel == store::CHANNEL_MODEL_RECOMMENDATION) {
+                        if let Err(e) = nucleus_core::models::check::record_comparison(workspace_root).await {
+                            tracing::warn!(id = reminder.id, error = %e, "recording the model comparison failed");
+                        }
+                    }
                     for ch in &channels {
                         store::record_channel_fire(
                             &pool,
@@ -1675,7 +1694,7 @@ async fn deliver(
             }
             Ok(format!("ntfy#{}", ids.join(",")))
         }
-        store::CHANNEL_MODEL_RECOMMENDATION => deliver_model_recommendation(workspace_root, &r.body).await,
+        store::CHANNEL_MODEL_RECOMMENDATION => deliver_model_recommendation(workspace_root, r.system_prompt.is_some(), &r.body).await,
         other => bail!("unknown channel {:?}", other),
     }
 }
@@ -1683,11 +1702,18 @@ async fn deliver(
 /// ADR-049 C6: the model comparison's reply becomes the one open
 /// recommendation in memory/models.db. A fire's failure alert is not a
 /// recommendation: the failed fire has its own needs-you line.
-async fn deliver_model_recommendation(workspace_root: &Path, body: &str) -> Result<String> {
+/// Review C6R-3: only a skill-fire's reply is filed (a `--body` text is
+/// not a comparison's answer); the channel itself is accepted at `add` only
+/// from the operator's terminal.
+async fn deliver_model_recommendation(workspace_root: &Path, skill_fire: bool, body: &str) -> Result<String> {
+    if !skill_fire {
+        return Ok("model-recommendation#not-filed-not-a-skill-fire".into());
+    }
     if body.trim_start().starts_with("⚠️ Reminder #") {
         return Ok("model-recommendation#not-filed-failure-alert".into());
     }
     let id = nucleus_core::models::check::file_recommendation(workspace_root, body).await?;
+    nucleus_core::models::check::record_comparison(workspace_root).await?;
     Ok(format!("model-recommendation#{id}"))
 }
 
@@ -1719,15 +1745,23 @@ mod model_recommendation_tests {
             .await
             .unwrap();
             assert!(crate::store::get(&pool, id).await.unwrap().is_some());
-            let out = super::deliver_model_recommendation(d.path(), "Move level hard to probe-b: it joined 9 of 10 items.").await.unwrap();
+            let out = super::deliver_model_recommendation(d.path(), true, "Move level hard to probe-b: it joined 9 of 10 items.").await.unwrap();
             assert!(out.starts_with("model-recommendation#"), "{out}");
             let m = nucleus_core::models::check::open_read_only(d.path()).await.unwrap().unwrap();
             let (_, text, _) = nucleus_core::models::check::open_recommendation(&m).await.unwrap().unwrap();
             assert!(text.starts_with("Move level hard to probe-b"));
-            let skipped = super::deliver_model_recommendation(d.path(), "⚠️ Reminder #3 fire failed: no session").await.unwrap();
+            let skipped = super::deliver_model_recommendation(d.path(), true, "⚠️ Reminder #3 fire failed: no session").await.unwrap();
             assert!(skipped.contains("not-filed"));
             let (_, text, _) = nucleus_core::models::check::open_recommendation(&m).await.unwrap().unwrap();
             assert!(text.starts_with("Move level hard"), "the alert replaced nothing");
+            // Review C6R-4: the delivery recorded the comparison; a --body
+            // text is never filed (C6R-3).
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comparisons").fetch_one(&m).await.unwrap();
+            assert_eq!(n, 1);
+            let body = super::deliver_model_recommendation(d.path(), false, "Use probe-z everywhere.").await.unwrap();
+            assert!(body.contains("not-filed"), "{body}");
+            let (_, text, _) = nucleus_core::models::check::open_recommendation(&m).await.unwrap().unwrap();
+            assert!(text.starts_with("Move level hard"));
         })
         .await
         .expect("time limit");
@@ -2271,6 +2305,17 @@ mod agent_fire_tests {
         assert!(super::AddRequest::new(fields(Some("garden")), None).is_err(), "no caller, no agent fire");
         assert!(super::AddRequest::new(fields(Some("garden")), Some(&me)).is_ok());
         assert!(super::AddRequest::new(fields(None), None).is_ok(), "a fire without an agent needs no check");
+        // Review C6R-3: the recommendation channel from the operator's
+        // terminal, for a skill-fire only.
+        let rec = |prompt: bool| super::AddFields {
+            channels: vec![crate::store::CHANNEL_MODEL_RECOMMENDATION.into()],
+            system_prompt: prompt.then(|| "Run the comparison.".into()),
+            body: (!prompt).then(|| "text".into()),
+            ..fields(None)
+        };
+        assert!(super::AddRequest::new(rec(true), Some(&session)).is_err());
+        assert!(super::AddRequest::new(rec(false), Some(&me)).is_err());
+        assert!(super::AddRequest::new(rec(true), Some(&me)).is_ok());
         for c in [
             Caller { in_session: true, ..me.clone() },
             Caller { inbound_hop: 1, ..me.clone() },

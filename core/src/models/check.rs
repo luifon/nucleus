@@ -289,13 +289,23 @@ pub struct ProviderRead {
     pub new_models: Vec<String>,
 }
 
+/// A model id not seen for this many days is removed (review C6R-2).
+pub const MODEL_KEEP_DAYS: i64 = 90;
+/// `provider_models.new`: first seen in a read after an earlier successful
+/// one; it becomes new (1) only when the next read shows it again.
+const NEW_CANDIDATE: i64 = 2;
+
 /// Store `ids` as the list of `provider` read at `now`; returns the ids
-/// marked new (first seen, and the provider had an earlier successful read).
+/// marked new. Review C6R-2: an id is new only when it was first seen after
+/// an earlier successful read and the next successful read (the following
+/// day's) shows it again; ids not seen for [`MODEL_KEEP_DAYS`] days are
+/// removed.
 pub async fn store_list(pool: &SqlitePool, provider: &str, ids: &[String], now: &str) -> Result<Vec<String>> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let had_ok: Option<Option<String>> =
         sqlx::query_scalar("SELECT last_ok_at FROM provider_reads WHERE provider = ?1").bind(provider).fetch_optional(&mut *tx).await?;
-    let earlier = had_ok.flatten().is_some();
+    let previous = had_ok.flatten();
+    let earlier = previous.is_some();
     let mut new = Vec::new();
     for id in ids {
         let inserted = sqlx::query(
@@ -305,16 +315,27 @@ pub async fn store_list(pool: &SqlitePool, provider: &str, ids: &[String], now: 
         .bind(provider)
         .bind(id)
         .bind(now)
-        .bind(earlier as i64)
+        .bind(if earlier { NEW_CANDIDATE } else { 0 })
         .execute(&mut *tx)
         .await?
         .rows_affected()
             == 1;
-        if inserted {
-            if earlier {
+        if !inserted {
+            // Seen again in the read after the one that first showed it: new.
+            let promoted = sqlx::query(
+                "UPDATE provider_models SET new = 1 WHERE provider = ?1 AND model = ?2 AND new = ?3 AND first_seen = ?4",
+            )
+            .bind(provider)
+            .bind(id)
+            .bind(NEW_CANDIDATE)
+            .bind(previous.as_deref().unwrap_or(""))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            if promoted {
                 new.push(id.clone());
             }
-        } else {
             sqlx::query("UPDATE provider_models SET last_seen = ?3 WHERE provider = ?1 AND model = ?2")
                 .bind(provider)
                 .bind(id)
@@ -322,6 +343,18 @@ pub async fn store_list(pool: &SqlitePool, provider: &str, ids: &[String], now: 
                 .execute(&mut *tx)
                 .await?;
         }
+    }
+    // A candidate the next read did not show again is not new.
+    sqlx::query("UPDATE provider_models SET new = 0 WHERE provider = ?1 AND new = ?2 AND last_seen <> ?3 AND first_seen <> ?3")
+        .bind(provider)
+        .bind(NEW_CANDIDATE)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    // Ids not seen for MODEL_KEEP_DAYS days are removed.
+    if let Ok(t) = DateTime::parse_from_rfc3339(now) {
+        let cutoff = (t.with_timezone(&Utc) - chrono::Duration::days(MODEL_KEEP_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("DELETE FROM provider_models WHERE provider = ?1 AND last_seen < ?2").bind(provider).bind(&cutoff).execute(&mut *tx).await?;
     }
     set_read(&mut tx, provider, now, "ok", "read", ids.len()).await?;
     tx.commit().await?;
@@ -385,10 +418,15 @@ pub async fn check(workspace_root: &Path, table: &super::ModelsConfig, test: boo
     Ok(out)
 }
 
-/// The stored lists: provider → ids (newest first seen last).
+/// The stored lists: provider → the ids its latest successful read showed
+/// (review C6R-2: a retired model is not listed), newest first seen last.
 pub async fn lists(pool: &SqlitePool) -> Result<BTreeMap<String, Vec<String>>> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM provider_models ORDER BY provider, first_seen, model").fetch_all(pool).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT m.provider, m.model FROM provider_models m JOIN provider_reads r ON r.provider = m.provider
+          WHERE m.last_seen = r.last_ok_at ORDER BY m.provider, m.first_seen, m.model",
+    )
+    .fetch_all(pool)
+    .await?;
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (p, m) in rows {
         out.entry(p).or_default().push(m);
@@ -478,15 +516,21 @@ pub async fn start_comparison(pool: &SqlitePool, now: DateTime<Utc>) -> Result<(
     Ok(())
 }
 
+/// At most one comparison caused by new models per this many days (review
+/// C6R-2).
+pub const NEW_MODEL_COMPARISON_DAYS: i64 = 7;
+
 /// Whether a comparison is due: none started in `now`'s month (in
-/// `tz`), or a provider added a model since the last one.
+/// `tz`), or a provider added a model since the last one and the last one
+/// started more than [`NEW_MODEL_COMPARISON_DAYS`] days ago.
 pub async fn due(pool: &SqlitePool, now: DateTime<Utc>, tz: chrono_tz::Tz) -> Result<bool> {
+    let last: Option<String> = sqlx::query_scalar("SELECT MAX(started_at) FROM comparisons").fetch_one(pool).await?;
+    let last = last.and_then(|l| DateTime::parse_from_rfc3339(&l).ok());
     let new: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM provider_models WHERE new = 1").fetch_one(pool).await?;
-    if new > 0 {
+    if new > 0 && last.is_none_or(|l| now - l.with_timezone(&Utc) > chrono::Duration::days(NEW_MODEL_COMPARISON_DAYS)) {
         return Ok(true);
     }
-    let last: Option<String> = sqlx::query_scalar("SELECT MAX(started_at) FROM comparisons").fetch_one(pool).await?;
-    let Some(last) = last.and_then(|l| DateTime::parse_from_rfc3339(&l).ok()) else { return Ok(true) };
+    let Some(last) = last else { return Ok(true) };
     let a = last.with_timezone(&tz);
     let b = now.with_timezone(&tz);
     use chrono::Datelike;
@@ -525,6 +569,17 @@ pub async fn open_recommendation(pool: &SqlitePool) -> Result<Option<(i64, Strin
 /// File `text` as the one open recommendation (the comparison's reply,
 /// cut at [`MAX_RECOMMENDATION_CHARS`]); an earlier open one is closed as
 /// replaced. Returns the id.
+/// Record that a comparison ran and clear the new-model marks (review
+/// C6R-4: only the recommendation channel's delivery of a skill-fire's
+/// reply calls this, not `models record --for-comparison`, which any
+/// session can run).
+pub async fn record_comparison(workspace_root: &Path) -> Result<()> {
+    let pool = open(workspace_root).await?;
+    let r = start_comparison(&pool, Utc::now()).await;
+    pool.close().await;
+    r
+}
+
 pub async fn file_recommendation(workspace_root: &Path, text: &str) -> Result<i64> {
     let text: String = text.trim().chars().take(MAX_RECOMMENDATION_CHARS).collect();
     if text.is_empty() {
@@ -588,9 +643,15 @@ pub fn pins_due(table: &super::ModelsConfig, today: NaiveDate) -> Vec<PinDue> {
 /// days before `now`: (level, days on the fallback).
 pub async fn levels_on_fallback(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<(&'static str, i64)>> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        // Review C6R-1: only choices whose task actually started on their
+        // model count (not one refused as unavailable or on a node, nor one
+        // whose model has not answered yet).
         "SELECT l.level,
                 (SELECT MIN(c.chosen_at) FROM level_choices c WHERE c.level = l.level AND c.position >= 1
-                    AND c.id > COALESCE((SELECT MAX(z.id) FROM level_choices z WHERE z.level = l.level AND z.position = 0), 0))
+                    AND (c.outcome IS NULL OR c.outcome NOT IN ('unavailable', 'on_node'))
+                    AND c.id > COALESCE((SELECT MAX(z.id) FROM level_choices z WHERE z.level = l.level AND z.position = 0
+                        AND (z.outcome IS NULL OR z.outcome NOT IN ('unavailable', 'on_node'))
+                        AND (z.answered_model IS NOT NULL OR z.outcome IN ('done', 'ended'))), 0))
            FROM (SELECT DISTINCT level FROM level_choices) l",
     )
     .fetch_all(pool)

@@ -112,7 +112,7 @@ pub const AGENTIC_DENIED_ROOT_NAMES: &[&str] = &[
 /// configuration). Every other entry is denied; `.claude` (the private
 /// skills and settings, which sessions and reminder commands run) is
 /// denied whether or not it exists.
-pub const AGENTIC_PRIVATE_WRITE: &[&str] = &["agents", ".git"];
+pub const AGENTIC_PRIVATE_WRITE: &[&str] = &["agents"];
 
 /// The write lists a session gets, by what the session does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -730,8 +730,13 @@ impl Sandbox {
         // write into: the operator's git commands run them unsandboxed.
         let mut repos = vec![ws.clone(), crate::skills::private_dir(ws)];
         repos.extend(paths.vault.iter().cloned());
+        let private = crate::skills::private_dir(ws);
         for r in repos {
-            if r.join(".git").is_dir() {
+            if r == private {
+                // Review C10R-2: the whole .git of the private tree (Nucleus
+                // runs git there with the operator's rights).
+                deny.push(r.join(".git"));
+            } else if r.join(".git").is_dir() {
                 deny.push(r.join(".git/hooks"));
                 deny.push(r.join(".git/config"));
             }

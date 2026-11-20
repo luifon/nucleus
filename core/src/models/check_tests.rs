@@ -119,15 +119,18 @@ async fn the_daily_read_stores_a_local_list_and_marks_a_new_model_once() {
         let req = fake.hits.lock().unwrap()[0].to_lowercase();
         assert!(req.contains(&format!("user-agent: {CLIENT_NAME}")) && !req.contains("authorization") && !req.contains("cookie"), "{req}");
         fake.serve("/models.txt", "probe-a\nprobe-b\nprobe-c\n");
+        // Review C6R-2: new only when two consecutive daily reads show it.
         let r = check(d.path(), &t, true, now + chrono::Duration::days(1)).await.unwrap();
-        assert_eq!(r[0].new_models, ["probe-c"]);
+        assert!(r[0].new_models.is_empty(), "seen once: not new yet");
         let r = check(d.path(), &t, true, now + chrono::Duration::days(2)).await.unwrap();
+        assert_eq!(r[0].new_models, ["probe-c"]);
+        let r = check(d.path(), &t, true, now + chrono::Duration::days(3)).await.unwrap();
         assert!(r[0].new_models.is_empty(), "marked once");
         let pool = open(d.path()).await.unwrap();
         assert_eq!(lists(&pool).await.unwrap()["probe"], ["probe-a", "probe-b", "probe-c"]);
         let (first, last): (String, String) =
             sqlx::query_as("SELECT first_seen, last_seen FROM provider_models WHERE model = 'probe-a'").fetch_one(&pool).await.unwrap();
-        assert!(first < last, "first seen on day 0, last seen on day 2");
+        assert!(first < last, "first seen on day 0, last seen on day 3");
         assert!(due(&pool, now, chrono_tz::UTC).await.unwrap(), "a new model makes the comparison due");
         start_comparison(&pool, now).await.unwrap();
         assert!(!due(&pool, now, chrono_tz::UTC).await.unwrap());
@@ -157,6 +160,17 @@ async fn the_reader_refuses_outside_hosts_plain_http_and_large_bodies() {
         fake.set("/same", format!("HTTP/1.1 302 Found\r\nLocation: {}/list\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", fake.url));
         fake.serve("/list", "probe-a\n");
         assert_eq!(fetch(&format!("{}/same", fake.url), true).await.unwrap(), "probe-a\n", "a redirect on the same host is followed");
+        // Mutation M5: at most three redirects are followed; a redirect
+        // loop on the same host stops.
+        let hop = |from: &str, to: &str| fake.set(from, format!("HTTP/1.1 302 Found\r\nLocation: {}{to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", fake.url));
+        hop("/h1", "/h2");
+        hop("/h2", "/h3");
+        hop("/h3", "/list");
+        assert_eq!(fetch(&format!("{}/h1", fake.url), true).await.unwrap(), "probe-a\n", "three redirects are followed");
+        hop("/h0", "/h1");
+        assert!(fetch(&format!("{}/h0", fake.url), true).await.is_err(), "a fourth redirect is not followed");
+        hop("/loop", "/loop");
+        assert!(fetch(&format!("{}/loop", fake.url), true).await.is_err(), "a redirect loop stops");
     })
     .await
 }
@@ -272,12 +286,17 @@ async fn a_level_on_its_fallback_for_more_than_seven_days_and_back() {
         run(&pool, 1, None).await;
         let now = chrono::Utc::now();
         let ago = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(20), None).await;
+        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(20), Some("done")).await;
         choice(&pool, 1, None, "builder", "hard", "m-small", 1, &ago(8), None).await;
         choice(&pool, 1, None, "builder", "hard", "m-small", 1, &ago(1), None).await;
         choice(&pool, 1, None, "builder", "simple", "m-small", 1, &ago(3), None).await;
         assert_eq!(levels_on_fallback(&pool, now).await.unwrap(), vec![("hard", 8)], "simple: only 3 days");
+        // Review C6R-1: a first-entry choice refused as unavailable, or not
+        // started yet, does not end the line; one that ran does.
+        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(0), Some("unavailable")).await;
         choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(0), None).await;
+        assert_eq!(levels_on_fallback(&pool, now).await.unwrap(), vec![("hard", 8)]);
+        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(0), Some("done")).await;
         assert!(levels_on_fallback(&pool, now).await.unwrap().is_empty());
         pool.close().await;
     })
@@ -391,13 +410,46 @@ use = [{ provider = "probe" }]
         assert!(!rec[0].text.contains("probe-b"), "the line never carries the model's text");
         // The conditions end: the lines go.
         let pool = crate::work::store::open(d.path()).await.unwrap();
-        choice(&pool, 1, None, "builder", "simple", "m-large", 0, &crate::timestamp::now(), None).await;
+        // A first-entry choice whose task ran on its model (C6R-1).
+        choice(&pool, 1, None, "builder", "simple", "m-large", 0, &crate::timestamp::now(), Some("done")).await;
         pool.close().await;
         let pool = open(d.path()).await.unwrap();
         dismiss_recommendation(&pool).await.unwrap();
         pool.close().await;
         let list = collect(&sources, &crate::secret_filter::CredentialRules::default()).await;
         assert!(list.lines.iter().all(|l| l.kind == Kind::ModelPin), "{:?}", list.lines);
+    })
+    .await
+}
+
+
+/// Review C6R-2: a model the provider no longer lists leaves the
+/// comparison's input at once and the store after 90 days; an id seen only
+/// once is never new; at most one new-model comparison per 7 days.
+#[tokio::test]
+async fn retired_and_one_day_ids_are_not_current_and_new_models_cause_one_comparison_a_week() {
+    limited(async {
+        let d = ws();
+        let pool = open(d.path()).await.unwrap();
+        let day = |n: i64| (chrono::Utc::now() + chrono::Duration::days(n)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        store_list(&pool, "probe", &ids(&["a", "b"]), &day(0)).await.unwrap();
+        store_list(&pool, "probe", &ids(&["a", "x1"]), &day(1)).await.unwrap(); // b retired, x1 once
+        assert_eq!(lists(&pool).await.unwrap()["probe"], ["a", "x1"]);
+        let new = store_list(&pool, "probe", &ids(&["a", "x2"]), &day(2)).await.unwrap();
+        assert!(new.is_empty(), "x1 seen on one day only, x2 not yet twice");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM provider_models WHERE new = 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0);
+        store_list(&pool, "probe", &ids(&["a"]), &day(95)).await.unwrap();
+        let kept: Vec<String> = sqlx::query_scalar("SELECT model FROM provider_models ORDER BY model").fetch_all(&pool).await.unwrap();
+        assert_eq!(kept, ["a"], "not seen for 90 days: removed");
+        // New models cause at most one comparison per 7 days.
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+        start_comparison(&pool, at("2027-03-02T10:00:00Z")).await.unwrap();
+        sqlx::query("UPDATE provider_models SET new = 1").execute(&pool).await.unwrap();
+        let tz = chrono_tz::UTC;
+        assert!(!due(&pool, at("2027-03-05T10:00:00Z"), tz).await.unwrap(), "a new model, 3 days after the last comparison: not yet");
+        assert!(due(&pool, at("2027-03-10T10:00:00Z"), tz).await.unwrap(), "8 days after: due");
     })
     .await
 }

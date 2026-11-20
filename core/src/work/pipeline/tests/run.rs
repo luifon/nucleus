@@ -2561,12 +2561,15 @@ async fn usage_lines(f: &Fixture) -> usize {
 
 /// The established period ends (its reset passes): the period and its
 /// readings move to a reset a minute ago.
-async fn period_ends(f: &Fixture) {
+/// Ends the period; returns the reset of the next week (C5R-1: the old
+/// reset plus exactly 7 days).
+async fn period_ends(f: &Fixture) -> i64 {
     let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
     let past = chrono::Utc::now().timestamp() - 60;
     sqlx::query("UPDATE limit_readings SET resets_at = ?1").bind(past).execute(&pool).await.unwrap();
     sqlx::query("UPDATE limit_periods SET resets_at = ?1").bind(past).execute(&pool).await.unwrap();
     pool.close().await;
+    past + crate::usage::limits::WEEK_SECS
 }
 
 /// Over the allowed share, a builder on the guarded provider waits: the
@@ -2594,8 +2597,8 @@ async fn a_builder_waits_over_the_share_and_starts_after_a_lower_reading_of_the_
         assert_eq!(items(&f).await[0].state, "ready");
         // The period ends; the new period's reading is 20% (30% allowed at
         // the start of the week).
-        period_ends(&f).await;
-        super::usage_reading(&f.ctx.ws, 20.0, 167).await;
+        let next = period_ends(&f).await;
+        super::usage_reading_at(&f.ctx.ws, 20.0, next, chrono::Utc::now()).await;
         tick(&f).await;
         assert_eq!(items(&f).await[0].state, "building");
         assert_eq!(task_count(&f, "work-build").await, 1);
@@ -2621,10 +2624,10 @@ async fn a_run_already_going_keeps_its_reviewer_over_the_share() {
         tick(&f).await;
         assert_eq!(states(&items(&f).await), [("a", "joined"), ("b", "ready")], "the next builder waits");
         // Its builder may take the run's guarded provider only below the share.
-        period_ends(&f).await;
-        super::usage_reading(&f.ctx.ws, 10.0, 160).await;
+        let next = period_ends(&f).await;
+        super::usage_reading_at(&f.ctx.ws, 10.0, next, chrono::Utc::now()).await;
         tick(&f).await;
-        super::usage_reading(&f.ctx.ws, 99.0, 160).await;
+        super::usage_reading_at(&f.ctx.ws, 99.0, next, chrono::Utc::now()).await;
         build(&f, "b", TaskStatus::Done).await;
         tick(&f).await;
         tick(&f).await;
@@ -2780,6 +2783,53 @@ async fn a_run_that_stops_waiting_keeps_no_usage_wait() {
         assert!(store::usage_wait(&f.ctx.db, 1).await.unwrap().is_some());
         cancel(&f.ctx, 1, "cli").await.unwrap();
         assert_eq!(store::usage_wait(&f.ctx.db, 1).await.unwrap(), None);
+    })
+    .await
+    .expect("time limit");
+}
+
+/// Review C6 round, mutation M1: a reading file the status line wrote and no
+/// refresh stored yet is read before the guard decides; the builder starts
+/// on it without a probe.
+#[tokio::test]
+async fn a_reading_file_not_yet_stored_is_read_before_the_guard_decides() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let f = fixture().await;
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        sqlx::query("DELETE FROM limit_readings").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM limit_periods").execute(&pool).await.unwrap();
+        pool.close().await;
+        let now = chrono::Utc::now();
+        let r = crate::usage::limits::reading_of(10.0, now.timestamp() + 144 * 3600, now);
+        crate::usage::limits::write_reading(&f.ctx.ws, &r, now).unwrap();
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "building");
+        assert_eq!(f.probe.calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no probe was needed");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// Review C5R-2 at the dispatch: with the period unclear, builders on the
+/// guarded provider wait, no probe runs, and the wait names the command.
+#[tokio::test]
+async fn a_period_unclear_holds_builders_without_a_probe_and_names_the_command() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        let old = (chrono::Utc::now() - chrono::Duration::minutes(90)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE limit_periods SET first_ignored_at = ?1").bind(&old).execute(&pool).await.unwrap();
+        pool.close().await;
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "ready");
+        assert_eq!(f.probe.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let w = store::usage_wait(&f.ctx.db, 1).await.unwrap().expect("the run waits");
+        assert!(w.text.contains("--forget-period"), "{}", w.text);
+        assert_eq!(w.cause.as_deref(), Some("period-unclear"));
     })
     .await
     .expect("time limit");

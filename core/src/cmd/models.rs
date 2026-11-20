@@ -42,7 +42,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// The monthly comparison's input: the stored lists (ids inside a
-        /// data fence) and the record; records that a comparison started.
+        /// data fence) and the record. Records nothing: the comparison is
+        /// recorded when its reply is delivered.
         #[arg(long)]
         for_comparison: bool,
     },
@@ -108,9 +109,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 None => Default::default(),
             };
             if for_comparison {
-                let pool = crate::models::check::open(&ws).await?;
-                crate::models::check::start_comparison(&pool, chrono::Utc::now()).await?;
-                pool.close().await;
+                // Review C6R-4: printing the input records nothing; the
+                // fire's delivery records the comparison.
                 print!("{}", crate::models::check::comparison_input(&lists, &record));
                 return Ok(());
             }

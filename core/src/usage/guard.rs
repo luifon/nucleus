@@ -187,6 +187,9 @@ pub enum ProbeCause {
     LimitMessage,
     NoRateLimits,
     SessionFailed,
+    /// Readings name another reset time than the established week (review
+    /// C5R-2): the guard's state "period unclear".
+    PeriodUnclear,
 }
 
 impl ProbeCause {
@@ -196,6 +199,7 @@ impl ProbeCause {
             Self::LimitMessage => "limit-message",
             Self::NoRateLimits => "no-rate-limits",
             Self::SessionFailed => "session-failed",
+            Self::PeriodUnclear => "period-unclear",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -204,6 +208,7 @@ impl ProbeCause {
             "limit-message" => Self::LimitMessage,
             "no-rate-limits" => Self::NoRateLimits,
             "session-failed" => Self::SessionFailed,
+            "period-unclear" => Self::PeriodUnclear,
             _ => return None,
         })
     }
@@ -213,6 +218,9 @@ impl ProbeCause {
             Self::LimitMessage => "the program answered with a usage limit message",
             Self::NoRateLimits => "the program reported no rate limits after its reply",
             Self::SessionFailed => "the probe session did not start or did not reply",
+            Self::PeriodUnclear => {
+                "the limit's reset time changed: readings name another reset time than the established week; run `nucleus usage limits --forget-period` from the operator's terminal"
+            }
         }
     }
     /// From the probe's outcome when no reading came.
@@ -243,6 +251,11 @@ pub enum Verdict {
     /// No recent reading (ruling D5.2), and why the last usage probe gave
     /// none when it was tried after the newest reading.
     Unknown { age_minutes: Option<i64>, cause: Option<ProbeCause> },
+    /// Valid readings have named another reset time for longer than the
+    /// reading age limit and no reading of the established period came
+    /// (review C5R-2): counts as no reading; no probe runs; the operator
+    /// ends it with `nucleus usage limits --forget-period`.
+    PeriodUnclear { minutes: i64 },
 }
 
 impl Verdict {
@@ -254,6 +267,9 @@ impl Verdict {
     /// pipeline's log show.
     pub fn text(&self) -> String {
         match self {
+            Verdict::PeriodUnclear { minutes } => format!(
+                "waiting for usage: the limit's reset time changed (readings have named another reset time for {minutes} min); run `nucleus usage limits --forget-period` from the operator's terminal"
+            ),
             Verdict::Open { used, allowed } => format!("weekly usage {used:.0}% of {allowed:.0}% allowed now"),
             Verdict::Over { used, allowed, age_minutes } => {
                 format!("waiting for usage: {used:.0}% used, {allowed:.0}% allowed now (reading {age_minutes} min old)")
@@ -326,6 +342,18 @@ pub async fn verdict_at(root: &Path, now: DateTime<Utc>) -> anyhow::Result<(Guar
     let mut v = verdict(&cfg, &r, now);
     if let Verdict::Unknown { cause, .. } = &mut v {
         *cause = failed_probe_after(root, current.as_ref()).await?;
+    }
+    // Review C5R-2: readings ignored for another reset time for longer than
+    // the reading age limit.
+    if let Some(pool) = super::open_read_only(root).await? {
+        let since = super::limits::first_ignored_at(&pool, super::limits::PROVIDER_CLAUDE).await;
+        pool.close().await;
+        if let Some(since) = since? {
+            let minutes = (now - since).num_minutes();
+            if minutes >= cfg.max_reading_age_minutes as i64 {
+                v = Verdict::PeriodUnclear { minutes };
+            }
+        }
     }
     Ok((cfg, v))
 }
@@ -413,9 +441,13 @@ pub enum ProbeRun {
 /// Start one usage probe unless one started within
 /// `probe_interval_minutes` or one runs now (a lock): run it, store the
 /// readings it produced (`usage::ingest_limits`), and record the outcome.
-pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, probe: &dyn UsageProbe, now: DateTime<Utc>) -> anyhow::Result<ProbeRun> {
+/// The longest a guard that is over waits between two probes (review
+/// C5R-2: at most one probe per hour while the share is over).
+pub const OVER_PROBE_INTERVAL_MINUTES: u64 = 60;
+
+pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, interval_minutes: u64, probe: &dyn UsageProbe, now: DateTime<Utc>) -> anyhow::Result<ProbeRun> {
     let pool = super::open(root).await?;
-    let since = (now - chrono::Duration::minutes(cfg.probe_interval_minutes as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let since = (now - chrono::Duration::minutes(interval_minutes.max(cfg.probe_interval_minutes) as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let recent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guard_probes WHERE started_at > ?1").bind(&since).fetch_one(&pool).await?;
     if recent > 0 {
         pool.close().await;
@@ -424,6 +456,13 @@ pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, probe: &dyn UsageProbe
     let lock_path = root.join(PROBE_LOCK);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
     if lock.try_lock().is_err() {
+        pool.close().await;
+        return Ok(ProbeRun::Skipped);
+    }
+    // Review C5R-3: counted again under the lock (another process may have
+    // probed between the count and the lock).
+    let recent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guard_probes WHERE started_at > ?1").bind(&since).fetch_one(&pool).await?;
+    if recent > 0 {
         pool.close().await;
         return Ok(ProbeRun::Skipped);
     }
@@ -621,5 +660,48 @@ mod tests {
         let g = guard_at(d.path()).unwrap();
         assert_eq!((g.max_reading_age_minutes, g.points.len()), (30, 4), "the default points");
         assert!(guard_at(&d.path().join("missing")).unwrap() == GuardConfig::default());
+    }
+}
+
+#[cfg(test)]
+mod probe_lock_tests {
+    use super::*;
+
+    /// A probe that takes a while, counting its runs.
+    struct Slow(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl UsageProbe for Slow {
+        async fn probe(&self) -> std::result::Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok("ok".into())
+        }
+    }
+
+    /// Review C5R-3 and mutation M2: two processes that want a probe at the
+    /// same moment run one; a held lock runs none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_probes_at_once_run_one() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("memory")).unwrap();
+            let cfg = GuardConfig::default();
+            let probe = Slow(Default::default());
+            let now = Utc::now();
+            let (a, b) = tokio::join!(probe_if_due(d.path(), &cfg, 15, &probe, now), probe_if_due(d.path(), &cfg, 15, &probe, now));
+            let ran = [a.unwrap(), b.unwrap()].iter().filter(|r| matches!(r, ProbeRun::Ran(_))).count();
+            assert_eq!((ran, probe.0.load(std::sync::atomic::Ordering::SeqCst)), (1, 1));
+            // A lock held by another process: no probe.
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(d.path().join(PROBE_LOCK)).unwrap();
+            lock.try_lock().unwrap();
+            let later = now + chrono::Duration::minutes(20);
+            assert!(matches!(probe_if_due(d.path(), &cfg, 15, &probe, later).await.unwrap(), ProbeRun::Skipped));
+            drop(lock);
+            // Over: at most one probe per hour.
+            assert!(matches!(probe_if_due(d.path(), &cfg, OVER_PROBE_INTERVAL_MINUTES, &probe, later).await.unwrap(), ProbeRun::Skipped), "20 min after the last");
+        })
+        .await
+        .unwrap();
     }
 }

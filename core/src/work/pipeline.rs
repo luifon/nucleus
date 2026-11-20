@@ -2757,6 +2757,7 @@ pub(super) async fn choose_session(
             tracing::info!(run = run_id, level, why, "work: the usage guard holds the session");
             let cause = match &facts.guard {
                 Some(crate::usage::guard::Verdict::Unknown { cause, .. }) => cause.map(|c| c.as_str()),
+                Some(crate::usage::guard::Verdict::PeriodUnclear { .. }) => Some(crate::usage::guard::ProbeCause::PeriodUnclear.as_str()),
                 _ => None,
             };
             store::set_usage_wait(&ctx.db, run_id, &why, cause).await?;
@@ -2813,12 +2814,20 @@ pub(super) async fn session_guard(
         tracing::warn!(err = %format!("{e:#}"), "work: the limit readings were not stored before the guard's decision");
     }
     let (cfg, mut v) = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?;
-    if matches!(v, crate::usage::guard::Verdict::Unknown { .. }) {
-        if role == store::ChoiceRole::Lead && !store::has_lead_choice(&ctx.db, run_id).await? {
-            return Ok(None);
-        }
+    // Review C5R-2: a probe when there is no reading (at most one per
+    // probe interval) or the share is over (at most one per hour); none while
+    // the period is unclear.
+    let probe_every = match v {
+        crate::usage::guard::Verdict::Unknown { .. } => Some(cfg.probe_interval_minutes),
+        crate::usage::guard::Verdict::Over { .. } => Some(crate::usage::guard::OVER_PROBE_INTERVAL_MINUTES),
+        _ => None,
+    };
+    if matches!(v, crate::usage::guard::Verdict::Unknown { .. }) && role == store::ChoiceRole::Lead && !store::has_lead_choice(&ctx.db, run_id).await? {
+        return Ok(None);
+    }
+    if let Some(every) = probe_every {
         if crate::models::level_has_guarded(table, level) {
-            match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
+            match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, every, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
                 Ok(crate::usage::guard::ProbeRun::Ran(_)) => v = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?.1,
                 Ok(crate::usage::guard::ProbeRun::Skipped) => {}
                 Err(e) => tracing::warn!(err = %format!("{e:#}"), "work: the usage probe failed"),

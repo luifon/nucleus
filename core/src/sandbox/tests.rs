@@ -66,7 +66,8 @@ fn each_profile_gets_its_own_allow_list() {
 
     // Review M7: the explicit list of the private tree, not all of it.
     let a = sb.lists(WriteProfile::Agentic).allow_write;
-    let agentic = [s(&f.ws.join("memory")), s(&f.ws.join(".nucleus/agents")), s(&f.ws.join(".nucleus/.git")), s(&f.vault), s(&f.tier2)];
+    // Review C10R-2: the private tree's .git is not writable by sessions.
+    let agentic = [s(&f.ws.join("memory")), s(&f.ws.join(".nucleus/agents")), s(&f.vault), s(&f.tier2)];
     assert_eq!(a, agentic.to_vec(), "agentic: the explicit Nucleus state list only");
 
     let c = sb.lists(WriteProfile::Code).allow_write;
@@ -115,7 +116,8 @@ fn git_hooks_and_config_of_writable_repositories_are_denied() {
     std::fs::create_dir_all(f.ws.join(".git")).unwrap();
     std::fs::create_dir_all(f.ws.join(".nucleus/.git")).unwrap();
     let d = sandbox(&f, SandboxConfig::default()).lists(WriteProfile::Agentic).deny_write;
-    for e in [f.ws.join(".git/hooks"), f.ws.join(".git/config"), f.ws.join(".nucleus/.git/hooks"), f.ws.join(".nucleus/.git/config")] {
+    // Review C10R-2: the whole .git of the private tree.
+    for e in [f.ws.join(".git/hooks"), f.ws.join(".git/config"), f.ws.join(".nucleus/.git")] {
         assert!(d.contains(&s(&e)), "{} in {d:?}", e.display());
     }
     assert!(!d.iter().any(|e| e.starts_with(&s(&f.vault))), "the vault has no .git here: {d:?}");

@@ -250,6 +250,14 @@ Migration {
             cause       TEXT
         )",
     ),
+},
+// ADR-049 C6 fix round (review C5R-2): when valid readings started being
+// ignored for another reset time (cleared by a reading of the established
+// period); after the reading age limit the guard's state is "period unclear".
+Migration {
+    version: 4,
+    name: "adr049-limit-period-first-ignored",
+    step: crate::migrate::Step::Sql("ALTER TABLE limit_periods ADD COLUMN first_ignored_at TEXT"),
 }];
 
 /// This database and its migrations (ADR-043).

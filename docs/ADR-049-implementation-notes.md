@@ -8275,3 +8275,104 @@ of this round.
 
 With `[swarm] enabled = false`: none. A deployed decider: a first start (or
 one after `init`) names nobody for 302 s.
+
+## Package C6, fix round
+
+The review of C6 and the C5 fix round (2 high, 4 medium, 4 low, six
+surviving mutations). Each high and medium finding has a test that fails
+without its fix (one build with all six fixes reverted: the seven tests
+failed).
+
+### The findings
+
+- **C5R-1 (high), the next week.** `usage::limits::record_reading` accepts
+  a reading of a new period only when its reset is the old reset plus
+  exactly 7 days (`WEEK_SECS`), within `PERIOD_TOLERANCE_SECS` (600 s), and
+  only after the old reset has passed. Any other reset is ignored and
+  counted. Test: `only_the_old_reset_plus_seven_days_starts_the_next_period`
+  (resets 6 days, 8 days and 7 days + 601 s are ignored; the real reading
+  establishes the week; mutation M3, a next-week reading before the reset,
+  is ignored).
+- **C5R-2 (medium), period unclear.** `limit_periods.first_ignored_at`
+  (usage.db migration 4) records when valid readings started to be ignored;
+  a reading of the established period clears it. When it is older than
+  `max_reading_age_minutes` (60), the guard's verdict is `PeriodUnclear`,
+  which counts as no reading (D5.2). Test:
+  `readings_ignored_for_an_hour_make_the_period_unclear`; the dispatch test
+  `a_period_unclear_holds_builders_without_a_probe_and_names_the_command`.
+- **C10R-1 (high), exact occurrences.** `skill_learner::line_check` collects
+  every form (`` !`…` `` with its command, a `` ```! `` block, an `@path`
+  import) with its complete content and its line. It refuses
+  (`FormChanged`) when the multiset of occurrences differs or a line that
+  holds one changes, and (`FenceChanged`) when a fence delimiter line
+  changes in any file that has a fence. Fence lines are compared untrimmed
+  (C10R-3). Test: `a_form_replaced_by_another_of_the_same_kind_is_refused`
+  (the reviewer's three cases); M4 by the NBSP and indented fence tests.
+- **C10R-2 (medium), the private repository's git folder.** Every git
+  command on `.nucleus/` runs with `GIT_DIR` and `GIT_COMMON_DIR` set to the
+  verified `.git`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`, and every other
+  `GIT_*` variable removed, so a `commondir` file or a redirect created
+  after `check_repository` is not read. The session sandbox denies writes
+  to the whole `.nucleus/.git` (it left `AGENTIC_PRIVATE_WRITE`; Nucleus
+  commits there itself), and the approvals hook's protected list holds it.
+  Test: `a_commondir_written_after_the_check_is_not_read` (a test-only
+  injection point between the check and the command writes a `commondir`
+  that names a configuration with a filter program; the program does not
+  run). M6: `a_worktrees_folder_is_refused`.
+- **C6R-1 (medium), first entry.** `levels_on_fallback` counts a
+  first-position choice as "the level ran on its first entry" only when its
+  task started on that model (`outcome` not `unavailable` or `on_node`,
+  and the model answered or the task ended); refused or not yet started
+  choices count neither way. Test:
+  `a_level_on_its_fallback_for_more_than_seven_days_and_back`.
+- **C6R-2 (medium), the model lists.** An id not seen for 90 days
+  (`MODEL_KEEP_DAYS`) is removed; `lists()` (the comparison's input) holds
+  only ids of each provider's latest successful read; an id is new only
+  when two consecutive successful reads show it (`new = 2` marks a
+  candidate first seen in a read after an earlier one); new models make a
+  comparison due at most once per 7 days (`NEW_MODEL_COMPARISON_DAYS`).
+  Tests: `retired_and_one_day_ids_are_not_current_and_new_models_cause_one_comparison_a_week`,
+  `the_daily_read_stores_a_local_list_and_marks_a_new_model_once`.
+
+Lows:
+
+- C6R-3: the `model-recommendation` channel is accepted at `reminders add`
+  only from the operator's terminal and only with `--system-prompt`; at
+  delivery a reminder without a system prompt files nothing.
+- C6R-4: `nucleus models record --for-comparison` only prints the input.
+  The comparison is recorded (and the new marks cleared) when the channel
+  delivers the fire's reply, also for a `HEARTBEAT_OK` reply, which files
+  nothing.
+- C5R-3: `probe_if_due` counts recent probes again after it takes the lock
+  (M2: `two_probes_at_once_run_one`).
+- C10R-3: untrimmed fence lines (above).
+- M1: `a_reading_file_not_yet_stored_is_read_before_the_guard_decides`.
+  M5: the reader follows at most three redirects on the same host, a loop
+  stops (`the_reader_refuses_outside_hosts_plain_http_and_large_bodies`).
+
+### The guard's states
+
+| State | Builders and leads on the guarded provider | Probe |
+| --- | --- | --- |
+| open (share under the allowance) | start | none |
+| over (share at or over the allowance) | wait | at most one per hour (`OVER_PROBE_INTERVAL_MINUTES`) |
+| no reading (none, too old, or unreadable) | wait | one per `probe_interval_minutes` |
+| period unclear | wait | none |
+
+The reviewer of a running run is not guarded. Period unclear gives one
+needs-you line that names `nucleus usage limits --forget-period`.
+
+A session can cause "period unclear" by writing forged reading files with
+another reset time: work on the guarded provider then waits, and nothing
+opens. The operator ends it with `nucleus usage limits --forget-period`
+from his terminal; the next valid reading establishes the week again.
+
+### Changes for a live instance
+
+- usage.db migration 4 runs at the next open.
+- A Nucleus session can no longer write `.nucleus/.git`; the sandbox
+  settings are written again at the next session start.
+- A `model-recommendation` reminder added from a session, or with `--body`,
+  is refused at add; an existing one with `--body` files nothing.
+- Existing `provider_models` rows with `new = 1` stay new; ids last seen
+  more than 90 days ago are removed at the next daily read.
