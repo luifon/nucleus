@@ -17,6 +17,7 @@ members = [
     "tools/hooks/delete-guard",
     "swarm/proto",
     "decider",
+    "tools/swarm-test/fault-proxy",
 ]
 
 [workspace.package]

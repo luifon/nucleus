@@ -1,0 +1,30 @@
+[package]
+name = "swarm-fault-proxy"
+description = "Test tool of ADR-049 package S14: a TCP proxy per node with pass, drop, delay, one direction only and cut-after"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fault-proxy"
+path = "src/main.rs"
+
+# Its own crate, never a dependency of the `nucleus` binary: a test tool
+# carries no product code, and the product carries no fault injection.
+[dependencies]
+# The listener, the connections and the control file.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "fs", "sync"] }
+# The [instance] table of the workspace's nucleus.toml.
+toml = { workspace = true }
+
+[dev-dependencies]
+# The scenarios run the real decider, reporters, gate and clone receiver.
+nucleus-core = { workspace = true }
+nucleus-decider = { path = "../../../decider" }
+swarm-proto = { path = "../../../swarm/proto" }
+axum = { workspace = true }
+tempfile = "3"
+sqlx = { workspace = true }
+async-trait = "0.1"
+anyhow = { workspace = true }

@@ -9509,3 +9509,79 @@ returns at once). With it on: the two new settings `forward_timeout` and
 `forward_keep` (defaults in `nucleus.toml.example`), `memory/swarm.db`
 migration 2 on the primary, and the node daemon must run on the primary
 (it does for ADR-047). No job, no template and no new listener.
+
+## Package S14, first part: the fault proxy
+
+Only the fault proxy and the first scenarios now; the other scenarios come
+with the packages they need (the role switch, WhatsApp, the return of a
+node), the runbook last.
+
+### The tool
+
+`tools/swarm-test/fault-proxy`: its own small crate (`swarm-fault-proxy`,
+library plus the `fault-proxy` binary), a member of the workspace and never
+a dependency of `nucleus`. A test tool carries no product code, and the
+product binary carries no fault injection; a separate crate also keeps its
+dependencies (tokio, toml) apart from the scenarios' (core, the decider).
+
+`fault-proxy --listen 127.0.0.1:<port> --upstream <addr>:<port> --control
+<folder> (--workspace <root> | --unit-test)`. It listens on a loopback
+address only (a non-loopback `--listen` is refused) and forwards each
+connection to the upstream (the decider; later a fake WhatsApp endpoint or
+the peer's node daemon). It refuses to start unless the workspace's
+`nucleus.toml` has `[instance] test = true`, or `--unit-test` is given.
+After binding it writes the port to `<folder>/fault-proxy.port`.
+
+The control is one file in the test's own folder, `fault-proxy.mode` (one
+line, written whole through a rename; absent: `pass`; unreadable: `drop`),
+read every 20 ms and applied to every chunk of every connection, open or
+new:
+
+| Line | Effect |
+|---|---|
+| `pass` | bytes go both ways |
+| `drop` | bytes are read and discarded both ways; a new connection is held without an upstream connection, so the client ends at its own time limit (a removed network) |
+| `delay <ms>` | each chunk is forwarded after `<ms>` |
+| `one-way up` / `one-way down` | only the client→upstream (`up`) or upstream→client (`down`) bytes go |
+| `cut-after <bytes>` | a connection forwards that many bytes in total and is then closed on both sides (an addition to the plan's four commands: a transfer cut at a chosen byte) |
+
+### The first scenarios (`tests/scenarios.rs`)
+
+Real decider (test kind, in-process, validity 4 s, grace 1 s, takeover
+after 6 s), two nodes' real reporters (send margin 1 s, request time limit
+1 s), each reaching the decider through its own proxy; every test has a
+time limit.
+
+- The decider unreachable from one node (`drop` on node-a's proxy): every
+  round of node-a fails; node-a has no permit once 4 s have passed since its
+  last answer (refusal `Expired`); node-b's rounds all succeed, its permit
+  follows its answer at each round, and it is named in term 2 after the
+  takeover time. With `pass` again node-a stores the answer naming node-b.
+- The decider unreachable from all (`drop` on node-a's proxy, `one-way up`
+  on node-b's: its reports arrive, the answers do not come back): the
+  primary keeps its permit while its validity lasts and has none after;
+  node-b never has one and stores no answer.
+- A clone transfer cut by the proxy at random byte offsets (`cut-after`,
+  three fixed and seven random offsets, the seed printed; a fresh listener
+  and proxy per attempt): every cut run of `swarm::receive::receive` ends
+  within 10 s and the replica is the complete older state or the complete
+  new state, never a mix; no staging file is left; a run with `pass` gives
+  the origin's rows. With `NUCLEUS_TEST_SQLITE3_RSYNC` the transfer is the
+  real `sqlite3_rsync` (the origin's transport script connects to the
+  proxy with `nc`, the replica side serves the connection); without it the
+  origin file's bytes are streamed through the proxy with their length
+  first, and every cut run fails with the older state kept.
+
+What the scenario found in S5:
+
+- `receive::pump` called `shutdown` on the child's standard input, which
+  for a pipe only flushes; the pipe closed only when `pump` returned, so
+  after a cut connection the replica side waited for more input until the
+  receiver's time limit (60 s on the daemon). `pump` now drops the writer
+  when the connection ends (test `pump_tests`); the cut runs end in under
+  100 ms.
+- The real tool's replica side exits with status 0 when its input ends
+  early (at a cut after 0 bytes and at every cut offset tried): the replica
+  stays the older state, but `receive` returns success, so the cut transfer
+  counts as a completed clone. For the fix round of S4 and S5: a receive
+  counts as completed only when the sender confirms it.

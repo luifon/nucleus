@@ -252,8 +252,11 @@ pub fn transport_db(words: &[String]) -> Result<&'static str> {
 }
 
 /// Copy bytes both ways between `a` and the pair (`r`, `w`) until both
-/// sides close.
-pub async fn pump<A, R, W>(a: A, mut r: R, mut w: W) -> std::io::Result<()>
+/// sides close. `w` is dropped as soon as `a` ends: for a child's standard
+/// input `shutdown` only flushes, and the pipe closes only when the writer
+/// is dropped, so a connection cut mid-transfer ends the child at once
+/// instead of at its time limit (found by package S14's fault proxy).
+pub async fn pump<A, R, W>(a: A, mut r: R, w: W) -> std::io::Result<()>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncRead + Unpin,
@@ -261,9 +264,12 @@ where
 {
     use tokio::io::AsyncWriteExt;
     let (mut ar, mut aw) = tokio::io::split(a);
-    let up = async {
-        tokio::io::copy(&mut ar, &mut w).await?;
-        w.shutdown().await
+    let up = async move {
+        let mut w = w;
+        let copied = tokio::io::copy(&mut ar, &mut w).await;
+        let closed = w.shutdown().await;
+        drop(w);
+        copied.and(closed)
     };
     let down = async {
         tokio::io::copy(&mut r, &mut aw).await?;
@@ -271,6 +277,30 @@ where
     };
     let (x, y) = tokio::join!(up, down);
     x.and(y)
+}
+
+#[cfg(test)]
+mod pump_tests {
+    /// A child that reads its input to the end: when the connection ends,
+    /// the child ends at once (its input pipe is closed).
+    #[tokio::test]
+    async fn the_child_input_closes_when_the_connection_ends() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (mine, theirs) = tokio::io::duplex(1024);
+            let mut child = tokio::process::Command::new("/bin/cat")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+            drop(mine);
+            super::pump(theirs, stdout, stdin).await.unwrap();
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .expect("the child did not see the end of its input");
+    }
 }
 
 // ── the daemon's side (`POST /v1/swarm/clone`) ──────────────────────────────
