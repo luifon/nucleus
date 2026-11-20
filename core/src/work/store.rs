@@ -3459,6 +3459,14 @@ pub async fn has_lead_choice(pool: &SqlitePool, run_id: i64) -> Result<bool> {
 /// transaction: an event of the returning node is added unless the primary
 /// has one with the same source and id (the store's own deduplication).
 pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    // ADR-049 S11: a decision of the agent or the operator about a run's
+    // rows is applied exactly (the store's CHECK constraints apply).
+    if rule == crate::swarm::rules::Rule::Exact {
+        let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+        let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|_| Ok(())).await;
+        pool.close().await;
+        return r;
+    }
     if rec.table != "events" {
         return Err(format!("work.db:{} takes no records", rec.table));
     }

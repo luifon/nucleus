@@ -989,3 +989,26 @@ impl Source for ModelTable {
         Ok(out)
     }
 }
+
+/// ADR-049 S11: the records of a node's return held on this node (the
+/// primary) that wait for the operator: one entry per return, whatever the
+/// number of records or of agent runs.
+pub struct SwarmReturns {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for SwarmReturns {
+    fn name(&self) -> &'static str {
+        "node returns"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        let mut out = Vec::new();
+        for (node, opened_at, records) in crate::swarm::agent::waiting_returns(&self.workspace_root).await? {
+            let since = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(opened_at).map(|t| t.to_rfc3339()).unwrap_or_default();
+            out.push(Entry::new(Pending::SwarmReturn { records }).with_source_text(node).since(since));
+        }
+        Ok(out)
+    }
+}

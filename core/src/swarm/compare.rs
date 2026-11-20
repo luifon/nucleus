@@ -161,6 +161,30 @@ pub async fn compare(base: &Path, current: &Path) -> Result<Vec<Diff>> {
     Ok(out)
 }
 
+/// Package S11: each table's depth in its foreign keys (0: it names no
+/// other table; a child is one more than its deepest parent), so records of
+/// a parent are applied before its children's (a parent's new id is known
+/// when a child names it).
+pub async fn depths(path: &Path) -> Result<BTreeMap<String, i64>> {
+    let mut conn = open_ro(path).await?;
+    let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for t in tables(&mut conn).await? {
+        let ps: Vec<String> = sqlx::query_scalar(&format!("SELECT \"table\" FROM pragma_foreign_key_list('{t}')")).fetch_all(&mut conn).await.unwrap_or_default();
+        parents.insert(t, ps.into_iter().filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).collect());
+    }
+    conn.close().await.ok();
+    fn depth(t: &str, parents: &BTreeMap<String, Vec<String>>, seen: &mut Vec<String>) -> i64 {
+        if seen.iter().any(|s| s == t) || seen.len() > 8 {
+            return 0;
+        }
+        seen.push(t.to_string());
+        let d = parents.get(t).map(|ps| ps.iter().filter(|p| *p != t).map(|p| 1 + depth(p, parents, seen)).max().unwrap_or(0)).unwrap_or(0);
+        seen.pop();
+        d
+    }
+    Ok(parents.keys().map(|t| (t.clone(), depth(t, &parents, &mut Vec::new()))).collect())
+}
+
 /// A JSON cell back to a value to bind: a number, text, a blob, or NULL.
 pub fn bind_value<'q>(q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, v: &Value) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     match v {

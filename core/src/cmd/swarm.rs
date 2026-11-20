@@ -88,6 +88,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: CloneCmd,
     },
+    /// The records of nodes' returns held on this node (the primary) for
+    /// the operator (package S11).
+    Return {
+        #[command(subcommand)]
+        cmd: ReturnCmd,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -97,6 +103,37 @@ pub enum CloneCmd {
     Run,
     /// The clones this node sent and received, and the pinned tool.
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ReturnCmd {
+    /// The records that wait for your decision, with their options.
+    List,
+    /// Decide one record (your terminal only): `insert-as-new`,
+    /// `keep-primary` or `apply-update`, as the list offers it.
+    Decide { record: String, action: String },
+}
+
+/// `nucleus swarm return list`: plain text; a row's values are printed as
+/// JSON text, never interpreted.
+async fn return_list(ws: &Path) -> Result<()> {
+    let open = crate::swarm::agent::open_records(ws).await?;
+    if open.is_empty() {
+        println!("No record of a node's return waits for you.");
+        return Ok(());
+    }
+    for r in open {
+        println!("record {}  from {}  {}:{}  ({})", r.id, r.node, r.db, r.table, r.op);
+        if let Some(why) = &r.why {
+            println!("  why: {why}");
+        }
+        println!("  the returning node's row: {}", serde_json::to_string(&r.returning_after).unwrap_or_default());
+        println!("  this node's row now:      {}", serde_json::to_string(&r.primary_now).unwrap_or_default());
+        for a in r.options {
+            println!("  - {}: {}", a.word(), a.meaning());
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
@@ -122,6 +159,19 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 
 pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
     match cmd {
+        Cmd::Return { cmd: ReturnCmd::List } => return_list(ws).await,
+        Cmd::Return { cmd: ReturnCmd::Decide { record, action } } => {
+            // The operator's terminal only (not a session, a worker or a
+            // job): a decision changes the primary's rows.
+            let caller = crate::caller::detect(ws).await?;
+            if !(caller.role == crate::caller::Role::Operator && caller.is_human_terminal()) {
+                anyhow::bail!("swarm return decide runs only in the operator's own terminal (caller: {:?})", caller.role);
+            }
+            let a = crate::swarm::agent::Action::parse(&action).with_context(|| format!("{action} is not an action (insert-as-new, keep-primary, apply-update)"))?;
+            crate::swarm::agent::decide(ws, &record, a).await?;
+            println!("record {record}: {} applied", a.word());
+            Ok(())
+        }
         Cmd::Status => {
             print!("{}", status_text(ws, &swarm_proto::clock::SystemClock));
             Ok(())

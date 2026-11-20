@@ -803,12 +803,22 @@ mod tests;
 /// ADR-049 S10: apply a returning node's change record to the record of
 /// skill use in one transaction (uses on both nodes are kept).
 pub async fn apply_change(workspace_root: &std::path::Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
-    if rec.table != "skill_uses" {
+    // ADR-049 S11: the tables with a rule that sends, and decisions
+    // (`Rule::Exact`) about the tables the agent decides.
+    let by_rule = ["skill_uses", "suggestions", "knowledge_suggestions", "agent_review_items", "agent_corrections", "review_runs", "trusted_files"];
+    let by_decision = ["suggestions", "knowledge_suggestions", "agent_review_items", "auto_edits", "auto_reviews"];
+    let ok = if rule == crate::swarm::rules::Rule::Exact { by_decision.contains(&rec.table.as_str()) } else { by_rule.contains(&rec.table.as_str()) };
+    if !ok {
         return Err(format!("skill_learner.db:{} takes no records", rec.table));
     }
     let pool = super::open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
-    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|row| {
-        crate::swarm::changes::check_state(row, "tree", &["personal", "repo"])
+    let skill_uses = rec.table == "skill_uses";
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &move |row| {
+        if skill_uses {
+            crate::swarm::changes::check_state(row, "tree", &["personal", "repo"])
+        } else {
+            Ok(())
+        }
     })
     .await;
     pool.close().await;

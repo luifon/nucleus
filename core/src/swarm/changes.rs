@@ -65,13 +65,20 @@ pub struct ChangeRecord {
     pub key: Map<String, Value>,
     pub before: Option<Map<String, Value>>,
     pub after: Option<Map<String, Value>>,
+    /// Package S11: the record is for the agent (its table's rule is
+    /// "agent", a changed row of a "kept, else agent" table, or a
+    /// difference from the primary's copy when no base is certain). The
+    /// primary also decides it by the table's rule; this mark can only send
+    /// a record to the agent, never past it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_agent: bool,
 }
 
 impl ChangeRecord {
     fn from_diff(db: &str, d: &compare::Diff) -> ChangeRecord {
         let text = serde_json::to_string(&(db, &d.table, d.op, &d.key, &d.after)).unwrap_or_default();
         let id: String = Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();
-        ChangeRecord { id, db: db.to_string(), table: d.table.clone(), op: d.op, key: d.key.clone(), before: d.before.clone(), after: d.after.clone() }
+        ChangeRecord { id, db: db.to_string(), table: d.table.clone(), op: d.op, key: d.key.clone(), before: d.before.clone(), after: d.after.clone(), for_agent: false }
     }
 }
 
@@ -125,6 +132,11 @@ pub fn wants_copy(ws: &Path, db: &str) -> bool {
 
 /// The state of a record on the returning node.
 pub const OPEN: &str = "open";
+/// The primary's answer to a record it holds for the agent or the operator
+/// (package S11).
+pub const HELD: &str = "held";
+/// How often a held record is asked again by default (`[swarm] held_every`).
+pub const HELD_EVERY_MS: i64 = 30_000;
 pub const WAITING: &str = "waiting";
 pub const CLOSED: &str = "closed";
 
@@ -193,22 +205,22 @@ pub async fn compute(ws: &Path, primary: &str) -> Result<()> {
         if !matches!(base, Base::None) {
             let _ = std::fs::remove_file(ws.join(NEED_COPY_DIR).join(db));
         }
+        let depth = if diffs.is_empty() { Default::default() } else { compare::depths(&current).await.unwrap_or_default() };
         for d in &diffs {
-            let rec = ChangeRecord::from_diff(db, d);
-            let rule = rules::rule_of(db, &d.table).map(|r| r.rule).unwrap_or(Rule::Agent);
-            let (state, reason) = if !certain {
-                (WAITING, Some("no certain base: a difference from the primary's copy; for the agent or the operator".to_string()))
-            } else {
-                match rule {
-                    Rule::Agent => (WAITING, Some("the table is marked agent (package S11)".into())),
-                    Rule::PrimaryWins => (CLOSED, Some("primary wins: not sent".into())),
-                    Rule::BothKept if d.op != Op::Insert => (CLOSED, Some("kept from both: an update or delete is not sent".into())),
-                    _ => (OPEN, None),
-                }
+            let mut rec = ChangeRecord::from_diff(db, d);
+            let table_rule = rules::rule_of(db, &d.table).map(|r| r.rule).unwrap_or(Rule::Agent);
+            // Package S11: with no certain base every difference is two
+            // versions of one row, for the agent.
+            let rule = if certain { table_rule.for_op(d.op) } else { Rule::Agent };
+            rec.for_agent = rule == Rule::Agent;
+            let (state, reason) = match rule {
+                Rule::PrimaryWins => (CLOSED, Some("primary wins: not sent".to_string())),
+                Rule::BothKept | Rule::KeptBy(_) if d.op != Op::Insert => (CLOSED, Some("kept from both: an update or delete is not sent".to_string())),
+                _ => (OPEN, None),
             };
             sqlx::query(
-                "INSERT INTO change_records (id, db, tbl, op, record, rule, state, reason, at_wall)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO change_records (id, db, tbl, op, record, rule, state, reason, at_wall, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO NOTHING",
             )
             .bind(&rec.id)
             .bind(db)
@@ -219,6 +231,7 @@ pub async fn compute(ws: &Path, primary: &str) -> Result<()> {
             .bind(state)
             .bind(reason)
             .bind(chrono::Utc::now().timestamp_millis())
+            .bind(depth.get(&d.table).copied().unwrap_or(0))
             .execute(&pool)
             .await?;
         }
@@ -237,7 +250,8 @@ pub async fn compute(ws: &Path, primary: &str) -> Result<()> {
 }
 
 /// The counts of the records (and of databases waiting for the primary's
-/// copy, counted as waiting).
+/// copy, counted as waiting). A record held on the primary for the agent or
+/// the operator is waiting.
 pub async fn counts(ws: &Path) -> swarm_proto::wire::ReconcileCounts {
     let mut c = swarm_proto::wire::ReconcileCounts::default();
     if !ws.join(super::store::DB_PATH).exists() {
@@ -335,11 +349,19 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
     let rate = local.cfg.reconcile_rate.max(1);
     let pool = super::store::open(ws).await?;
     let retry_before = chrono::Utc::now().timestamp_millis() - 600_000;
+    // Package S11: a record held for the agent or the operator is asked
+    // again every HELD_EVERY until the primary answers with its decision.
+    let held_every = local.cfg.timing().map(|t| t.held_every.as_millis() as i64).unwrap_or(HELD_EVERY_MS);
+    let held_before = chrono::Utc::now().timestamp_millis() - held_every;
     let open: Vec<String> = sqlx::query_scalar(
-        "SELECT record FROM change_records WHERE state = 'open' AND (attempted_at IS NULL OR attempted_at < ?1) ORDER BY at_wall, id LIMIT ?2",
+        "SELECT record FROM change_records
+          WHERE (state = 'open' AND (attempted_at IS NULL OR attempted_at < ?1))
+             OR (state = 'waiting' AND rule = 'agent' AND (attempted_at IS NULL OR attempted_at < ?3))
+          ORDER BY ord, at_wall, id LIMIT ?2",
     )
     .bind(retry_before)
     .bind(max as i64)
+    .bind(held_before)
     .fetch_all(&pool)
     .await?;
     let mut sent = 0;
@@ -379,6 +401,14 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
                 if let Some((old, new)) = &ans.new_id {
                     rewrite_references(ws, &pool, &rec, old, new).await?;
                 }
+            }
+            HELD => {
+                sqlx::query("UPDATE change_records SET state = 'waiting', reason = ?2, attempted_at = ?3 WHERE id = ?1")
+                    .bind(&rec.id)
+                    .bind(format!("held on {primary} for the agent and the operator"))
+                    .bind(chrono::Utc::now().timestamp_millis())
+                    .execute(&pool)
+                    .await?;
             }
             _ => {
                 sqlx::query("UPDATE change_records SET reason = ?2, attempted_at = ?3 WHERE id = ?1")
@@ -543,6 +573,12 @@ pub fn register(a: std::sync::Arc<dyn Applier>) {
     r.push(a);
 }
 
+/// Package S11: a decision of the agent or the operator (or its inverse)
+/// applied exactly through the owning module's write function.
+pub async fn apply_record_exact(ws: &Path, rec: &ChangeRecord) -> std::result::Result<Applied, String> {
+    apply_record(ws, rec, Rule::Exact).await
+}
+
 async fn apply_record(ws: &Path, rec: &ChangeRecord, rule: Rule) -> std::result::Result<Applied, String> {
     if rec.table == super::forward::REQUEST_TABLE {
         return super::forward::apply_request_row(ws, rec, rule).await;
@@ -558,6 +594,8 @@ async fn apply_record(ws: &Path, rec: &ChangeRecord, rule: Rule) -> std::result:
         "work.db" => crate::work::store::apply_change(ws, rec, rule).await,
         "models.db" => crate::models::check::apply_change(ws, rec, rule).await,
         "skill_learner.db" => crate::skill_learner::uses::apply_change(ws, rec, rule).await,
+        "jobs.db" | "documents.db" => crate::whatsapp_queue::apply_package_change(ws, rec, rule).await,
+        "intake.db" => crate::intake::store::apply_change(ws, rec, rule).await,
         other => Err(format!("no write function applies records of {other}")),
     }
 }
@@ -583,10 +621,20 @@ pub async fn serve(ws: &Path, from: &str, rec: ChangeRecord) -> std::result::Res
     if !super::forward::valid_id(&rec.id) || super::shared::shared_name(&rec.db).is_none() {
         return Err((403, "not a change record of a shared database".into()));
     }
-    let Some(rule) = rules::rule_of(&rec.db, &rec.table).map(|r| r.rule).filter(|r| r.sends()) else {
+    let Some(table_rule) = rules::rule_of(&rec.db, &rec.table).map(|r| r.rule).filter(|r| r.sends()) else {
         return Err((403, format!("{}:{} takes no records (its rule does not send)", rec.db, rec.table)));
     };
-    let (outcome, reason, new_id) = if super::forward::recorded(ws, &rec.id).await.is_some() {
+    let rule = table_rule.for_op(rec.op);
+    let (outcome, reason, new_id) = if rec.for_agent || rule == Rule::Agent {
+        // Package S11: held until the agent or the operator decided it and
+        // the decision was applied.
+        match super::agent::hold(ws, from, &rec).await {
+            Ok(super::agent::Held::Waiting) => (HELD, None, None),
+            Ok(super::agent::Held::Applied { new_id }) => ("applied", None, new_id),
+            Ok(super::agent::Held::KeptPrimary) => ("already", None, None),
+            Err(e) => return Err((500, format!("the record could not be held: {e:#}"))),
+        }
+    } else if super::forward::recorded(ws, &rec.id).await.is_some() {
         ("already", None, None)
     } else {
         match apply_record(ws, &rec, rule).await {
@@ -602,7 +650,7 @@ pub async fn serve(ws: &Path, from: &str, rec: ChangeRecord) -> std::result::Res
         to: from.to_string(),
         instance_kind: local.instance,
         record: rec.id.clone(),
-        outcome: outcome.into(),
+        outcome: outcome.to_string(),
         reason,
         new_id,
     };
@@ -626,6 +674,13 @@ pub async fn apply_with(
     if !rec.table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err("not a table name".into());
     }
+    // Package S11: a record's own rule; "kept by the primary key" is
+    // "both kept".
+    let rule = match rule.for_op(rec.op) {
+        Rule::KeptBy(cols) if cols.is_empty() => Rule::BothKept,
+        Rule::Agent => return Err("a record for the agent is applied only as a decision".into()),
+        r => r,
+    };
     let mut conn = pool.acquire().await.map_err(err)?;
     super::forward::record_writes(&mut conn, &rec.id, "swarm-change").await.map_err(err)?;
     let cols: Vec<(String, String, i64)> = sqlx::query_as(&format!("SELECT name, type, pk FROM pragma_table_info('{}')", rec.table))
@@ -648,6 +703,69 @@ pub async fn apply_with(
         let by: Map<String, Value> = if rec.key.contains_key("rowid") { rec.after.clone().or(rec.before.clone()).unwrap_or_default() } else { rec.key.clone() };
         let by: Vec<(String, Value)> = by.into_iter().filter(|(k, _)| names.contains(&k.as_str())).collect();
         let existing = select_row(&mut conn, &rec.table, &by).await.map_err(err)?;
+        let after = rec.after.clone().unwrap_or_default();
+        // Package S11: the natural key, and the exact application of a
+        // decision.
+        if let Rule::KeptBy(cols) = rule {
+            if rec.op != Op::Insert {
+                return Ok(Applied::Already);
+            }
+            let natural: Vec<(String, Value)> = cols.iter().map(|c| (c.to_string(), after.get(*c).cloned().unwrap_or(Value::Null))).collect();
+            if select_row(&mut conn, &rec.table, &natural).await.map_err(err)?.is_some() {
+                return Ok(Applied::Already);
+            }
+            return match existing {
+                None => {
+                    insert_row(&mut conn, &rec.table, &after, &names, None).await.map_err(err)?;
+                    Ok(Applied::Applied)
+                }
+                Some(_) if int_pk => {
+                    let skip = pk[0].0.clone();
+                    let new = insert_row(&mut conn, &rec.table, &after, &names, Some(&skip)).await.map_err(err)?;
+                    Ok(Applied::NewId { old: after.get(&skip).map(value_text).unwrap_or_default(), new: new.to_string() })
+                }
+                Some(_) => Ok(Applied::Already),
+            };
+        }
+        if let Rule::LaterState(Order::Settled { column, open }) = rule {
+            let is_open = |m: &Map<String, Value>| m.get(column).and_then(|v| v.as_str()).is_some_and(|v| open.contains(&v));
+            return match (rec.op, existing) {
+                (Op::Delete, _) => Ok(Applied::Already),
+                (_, None) => {
+                    insert_row(&mut conn, &rec.table, &after, &names, None).await.map_err(err)?;
+                    Ok(Applied::Applied)
+                }
+                (_, Some(row)) if is_open(&row) && !is_open(&after) => {
+                    update_row(&mut conn, &rec.table, &after, &names, &by).await.map_err(err)?;
+                    Ok(Applied::Applied)
+                }
+                (_, Some(_)) => Ok(Applied::Already),
+            };
+        }
+        if rule == Rule::Exact {
+            return match (rec.op, existing) {
+                (Op::Insert, None) => {
+                    insert_row(&mut conn, &rec.table, &after, &names, None).await.map_err(err)?;
+                    Ok(Applied::Applied)
+                }
+                (Op::Insert, Some(_)) => Err("the row's key is taken on this node".into()),
+                (Op::Update, Some(_)) => {
+                    update_row(&mut conn, &rec.table, &after, &names, &by).await.map_err(err)?;
+                    Ok(Applied::Applied)
+                }
+                (Op::Delete, Some(_)) => {
+                    let (w, vals) = where_clause(&by);
+                    let sql = format!("DELETE FROM \"{}\" WHERE {w}", rec.table);
+                    let mut q = sqlx::query(&sql);
+                    for v in &vals {
+                        q = compare::bind_value(q, v);
+                    }
+                    q.execute(&mut *conn).await.map_err(err)?;
+                    Ok(Applied::Applied)
+                }
+                (_, None) => Err("this node has no row with the key".into()),
+            };
+        }
         match (rule, rec.op, existing) {
             (Rule::BothKept, Op::Insert, None) | (Rule::LaterState(_), Op::Insert | Op::Update, None) | (Rule::ReturningWins, Op::Insert | Op::Update, None) => {
                 insert_row(&mut conn, &rec.table, rec.after.as_ref().unwrap_or(&Map::new()), &names, None).await.map_err(err)?;

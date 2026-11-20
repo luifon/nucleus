@@ -135,3 +135,34 @@ pub async fn bump_junk_hit(pool: &SqlitePool, email: &str) -> Result<i64> {
     .await?;
     Ok(n)
 }
+
+/// ADR-049 S11: the write function of gmail.db for a returning node's change
+/// records (registered by the binary): the union of the kill list (a sender
+/// is the key). Applying changes rows only.
+pub struct ChangeApplier;
+
+#[async_trait::async_trait]
+impl nucleus_core::swarm::changes::Applier for ChangeApplier {
+    fn db(&self) -> &'static str {
+        "gmail.db"
+    }
+
+    async fn apply(
+        &self,
+        ws: &Path,
+        rec: &nucleus_core::swarm::changes::ChangeRecord,
+        rule: nucleus_core::swarm::rules::Rule,
+    ) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
+        if rec.table != "killlist_senders" {
+            return Err(format!("gmail.db:{} takes no records", rec.table));
+        }
+        let pool = open(&ws.join("memory/gmail.db")).await.map_err(|e| format!("{e:#}"))?;
+        let r = nucleus_core::swarm::changes::apply_with(&pool, rec, rule, &|row| match row.get("email").and_then(|v| v.as_str()) {
+            Some(e) if e.contains('@') => Ok(()),
+            _ => Err("a kill-list row names no sender address".into()),
+        })
+        .await;
+        pool.close().await;
+        r
+    }
+}

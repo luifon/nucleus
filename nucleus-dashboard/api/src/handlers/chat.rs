@@ -675,3 +675,39 @@ mod tests {
         assert_eq!(bg.snapshot("c").0, None);
     }
 }
+
+/// ADR-049 S11: the write function of chat.db for a returning node's change
+/// records (registered by the binary). Both nodes' chats and messages are
+/// kept; a chat only the returning node has is added without its Claude
+/// session (that session's transcript is on the returning node), so the
+/// next message starts a new session. Applying changes rows only.
+pub struct ChatChangeApplier;
+
+#[async_trait::async_trait]
+impl nucleus_core::swarm::changes::Applier for ChatChangeApplier {
+    fn db(&self) -> &'static str {
+        "chat.db"
+    }
+
+    async fn apply(
+        &self,
+        ws: &std::path::Path,
+        rec: &nucleus_core::swarm::changes::ChangeRecord,
+        rule: nucleus_core::swarm::rules::Rule,
+    ) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
+        if !matches!(rec.table.as_str(), "obsidian_chats" | "obsidian_messages") {
+            return Err(format!("chat.db:{} takes no records", rec.table));
+        }
+        let mut rec = rec.clone();
+        if rec.table == "obsidian_chats" {
+            if let Some(a) = rec.after.as_mut() {
+                a.insert("claude_session_id".into(), serde_json::Value::Null);
+            }
+        }
+        let pool = nucleus_core::db::open(&ws.join("memory/chat.db")).await.map_err(|e| format!("{e:#}"))?;
+        nucleus_core::migrate::migrate(&pool, &SCHEMA).await.map_err(|e| format!("{e:#}"))?;
+        let r = nucleus_core::swarm::changes::apply_with(&pool, &rec, rule, &|_| Ok(())).await;
+        pool.close().await;
+        r
+    }
+}

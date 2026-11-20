@@ -168,7 +168,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
     let k: Map<String, Value> = serde_json::from_value(key).unwrap();
     let a: Option<Map<String, Value>> = after.map(|v| serde_json::from_value(v).unwrap());
     let id: String = format!("{:032x}", rand_u128());
-    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a }
+    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false }
 }
 
 fn rand_u128() -> u128 {

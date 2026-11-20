@@ -108,6 +108,8 @@ async fn run_main() -> Result<()> {
     // for a returning node's change records (the node daemon applies them).
     nucleus_core::swarm::changes::register(std::sync::Arc::new(reminders::store::ChangeApplier));
     nucleus_core::swarm::changes::register(std::sync::Arc::new(news_fetcher::store::ChangeApplier));
+    nucleus_core::swarm::changes::register(std::sync::Arc::new(nucleus_dashboard::ChatChangeApplier));
+    nucleus_core::swarm::changes::register(std::sync::Arc::new(gmail::ChangeApplier));
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
         print!("{USAGE}");

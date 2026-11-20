@@ -992,6 +992,70 @@ mod tests {
     }
 }
 
+/// ADR-049 S11: a row of the returning node's bot process that was not
+/// final when that process stopped arrives in the final state the bot gives
+/// it at a restart (`turn_store.sweepInterrupted`, `jobs.sweepOrphans`, the
+/// plan and classification expiry), so the primary's bot does not act on it
+/// (no "interrupted" note, no expiry note): applying a record sends nothing.
+fn settle(rec: &mut crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) {
+    use serde_json::Value;
+    if rule == crate::swarm::rules::Rule::Exact {
+        return;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let Some(a) = rec.after.as_mut() else { return };
+    let status = a.get("status").and_then(|v| v.as_str()).map(String::from);
+    let set = |a: &mut serde_json::Map<String, Value>, k: &str, v: &str| {
+        a.insert(k.into(), Value::from(v));
+    };
+    match (rec.db.as_str(), rec.table.as_str(), status.as_deref()) {
+        ("whatsapp.db", "chat_turns", Some("running")) => {
+            set(a, "status", "interrupted");
+            set(a, "error", "the node that ran the turn returned");
+            if a.contains_key("ended_at") {
+                set(a, "ended_at", &now);
+            }
+        }
+        ("whatsapp.db", "chat_inbound", Some("received" | "typed" | "consumed")) => {
+            set(a, "status", "interrupted");
+            set(a, "error", "the node that received the message returned");
+        }
+        ("whatsapp.db", "pending_plans", Some("pending")) => {
+            set(a, "status", "expired");
+            set(a, "resolved_at", &now);
+            set(a, "resolution", "the node that asked returned");
+        }
+        ("whatsapp.db", "pending_classifications", Some("pending")) => set(a, "status", "expired"),
+        ("jobs.db", "jobs", Some("running")) => {
+            set(a, "status", "orphaned");
+            set(a, "finished_at", &now);
+            set(a, "error", "the node that ran the job returned");
+        }
+        _ => {}
+    }
+}
+
+/// ADR-049 S11: apply a returning node's record to the WhatsApp package's
+/// other stores: document jobs (`jobs.db`, settled as above) and the
+/// document library (`documents.db`, an agent table: decisions only).
+pub async fn apply_package_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    let mut rec = rec.clone();
+    match (rec.db.as_str(), rec.table.as_str()) {
+        ("jobs.db", "jobs") => settle(&mut rec, rule),
+        ("documents.db", "documents") if rule == crate::swarm::rules::Rule::Exact => {}
+        ("documents.db", "doc_audit") => {}
+        (db, t) => return Err(format!("{db}:{t} takes no records here")),
+    }
+    let path = workspace_root.join("memory").join(&rec.db);
+    if !path.exists() {
+        return Err(format!("{} does not exist on this node", rec.db));
+    }
+    let pool = crate::db::open(&path).await.map_err(|e| format!("{e:#}"))?;
+    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &|_| Ok(())).await;
+    pool.close().await;
+    r
+}
+
 /// ADR-049 S10: apply a returning node's change record to whatsapp.db in
 /// one transaction. `outbound_queue`: a sent row stays sent; a row of the
 /// returning node whose send is unknown (pending, or claimed with no
@@ -1001,6 +1065,7 @@ mod tests {
 /// and sent message ids and the verified operator mappings are the union.
 pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
     let mut rec = rec.clone();
+    settle(&mut rec, rule);
     if rec.table == "outbound_queue" {
         if let Some(after) = rec.after.as_mut() {
             let sent = after.get("status").and_then(|v| v.as_str()) == Some("sent");

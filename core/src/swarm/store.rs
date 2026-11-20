@@ -134,6 +134,53 @@ crate::migrate::Migration {
     name: "adr049-s6fix-receipt-nonce",
     step: crate::migrate::Step::Sql("ALTER TABLE receipts ADD COLUMN nonce TEXT"),
 },
+// Package S11: the order of a return's records (parents first), and on the
+// primary the records held for the agent and the operator, one row per
+// return of a node, and the agent's runs.
+crate::migrate::Migration {
+    version: 7,
+    name: "adr049-s11-agent",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE change_records ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE returns (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            node      TEXT NOT NULL,
+            opened_at INTEGER NOT NULL,
+            closed_at INTEGER
+        );
+        CREATE TABLE held_records (
+            id         TEXT PRIMARY KEY,
+            return_id  INTEGER NOT NULL REFERENCES returns(id),
+            node       TEXT NOT NULL,
+            db         TEXT NOT NULL,
+            tbl        TEXT NOT NULL,
+            op         TEXT NOT NULL,
+            record     TEXT NOT NULL,
+            state      TEXT NOT NULL CHECK (state IN ('pending', 'in_run', 'operator', 'decided', 'applied')),
+            run_id     INTEGER,
+            action     TEXT,
+            decided_by TEXT CHECK (decided_by IN ('agent', 'operator')),
+            evidence   TEXT,
+            forward    TEXT,
+            inverse    TEXT,
+            new_id     TEXT,
+            error      TEXT,
+            at_wall    INTEGER NOT NULL,
+            decided_at INTEGER,
+            applied_at INTEGER
+        );
+        CREATE TABLE agent_runs (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            return_id  INTEGER NOT NULL REFERENCES returns(id),
+            task_id    TEXT NOT NULL,
+            state      TEXT NOT NULL CHECK (state IN ('running', 'done', 'refused', 'failed')),
+            records    TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at   INTEGER,
+            why        TEXT
+        )",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

@@ -1905,6 +1905,7 @@ mod s10_tests {
             key: serde_json::from_value(json!({ "id": id })).unwrap(),
             before: None,
             after: Some(serde_json::from_value(after).unwrap()),
+            for_agent: false,
         }
     }
 

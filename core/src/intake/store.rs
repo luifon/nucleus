@@ -431,3 +431,21 @@ pub async fn recent(pool: &SqlitePool, limit: i64) -> Result<Vec<(Arrival, Optio
     }
     Ok(out)
 }
+
+/// ADR-049 S11: a decision of the agent or the operator about an arrival or
+/// its assignment of a returning node, applied exactly (the store's CHECK
+/// constraints and unique keys apply). Only decisions: both tables are
+/// decided by the agent.
+pub async fn apply_change(
+    workspace_root: &Path,
+    rec: &crate::swarm::changes::ChangeRecord,
+    rule: crate::swarm::rules::Rule,
+) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    if rule != crate::swarm::rules::Rule::Exact || !matches!(rec.table.as_str(), "arrivals" | "assignments") {
+        return Err(format!("intake.db:{} takes decisions only", rec.table));
+    }
+    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|_| Ok(())).await;
+    pool.close().await;
+    r
+}

@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 sqlx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+async-trait = { workspace = true }
 
 [dev-dependencies]
 # ADR-049 S6: the per-unit permit tests use the gate's test helpers.

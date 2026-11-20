@@ -3094,6 +3094,14 @@ pub struct SwarmConfig {
     /// most (the primary serves during a reconciliation).
     #[serde(default = "d_swarm_reconcile_rate")]
     pub reconcile_rate: u32,
+    /// Package S11: agent runs per return of a node at most; then every
+    /// record left waits for the operator.
+    #[serde(default = "d_swarm_reconcile_agent_runs")]
+    pub reconcile_agent_runs: u32,
+    /// Package S11: how often a returning node asks again about a record
+    /// the primary holds for the agent or the operator.
+    #[serde(default = "d_swarm_held_every")]
+    pub held_every: String,
     /// Package S10: how long the files moved aside at the end of a return
     /// are kept (`memory/swarm/returned/`).
     #[serde(default = "d_swarm_keep_returned")]
@@ -3211,6 +3219,12 @@ fn d_swarm_receive_timeout() -> String {
 fn d_swarm_reconcile_rate() -> u32 {
     5
 }
+fn d_swarm_reconcile_agent_runs() -> u32 {
+    2
+}
+fn d_swarm_held_every() -> String {
+    "30s".into()
+}
 fn d_swarm_keep_returned() -> String {
     "168h".into()
 }
@@ -3253,6 +3267,7 @@ pub struct SwarmTiming {
     pub keep_returned: std::time::Duration,
     pub role_watch_every: std::time::Duration,
     pub demote_wait: std::time::Duration,
+    pub held_every: std::time::Duration,
     pub forward_keep: std::time::Duration,
 }
 
@@ -3297,6 +3312,7 @@ impl SwarmConfig {
             keep_returned: parse_duration(&self.keep_returned).context("keep_returned")?,
             role_watch_every: parse_duration(&self.role_watch_every).context("role_watch_every")?,
             demote_wait: parse_duration(&self.demote_wait).context("demote_wait")?,
+            held_every: parse_duration(&self.held_every).context("held_every")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
         })
     }

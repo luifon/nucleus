@@ -854,6 +854,10 @@ keep_returned = "168h"
 # dashboard links to the primary's.
 role_watch_every = "2s"
 demote_wait = "2m"
+# Package S11: agent runs per return at most (records no rule covers);
+# after them every record left waits for the operator.
+reconcile_agent_runs = 2
+held_every = "30s"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

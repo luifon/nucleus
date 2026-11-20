@@ -213,6 +213,9 @@ pub enum ActionKind {
     /// A control tick: intake, the work tick (review S2-01; its maximum is
     /// `[swarm] control_tick_max`).
     ControlTick,
+    /// Package S11: an agent run's task start and the decisions it applies
+    /// on the primary.
+    ReconcileTask,
 }
 
 /// An outward action: its kind and its hard time limit.

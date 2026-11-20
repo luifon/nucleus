@@ -74,6 +74,9 @@ pub enum Kind {
     ModelPin,
     /// ADR-049 C6: a level that has run on its fallback for more than 7 days.
     ModelFallback,
+    /// ADR-049 S11: records of a node's return that wait for the operator
+    /// (one line per return).
+    SwarmReturn,
 }
 
 impl Kind {
@@ -95,6 +98,7 @@ impl Kind {
             Kind::Model => "model",
             Kind::ModelPin => "model pin",
             Kind::ModelFallback => "model fallback",
+            Kind::SwarmReturn => "node return",
         }
     }
 }
@@ -221,6 +225,10 @@ pub enum Pending {
     /// ADR-049 C11 (review C11-04): intake arrival `id` whose start failed
     /// three times.
     IntakeFailed { id: i64 },
+    /// ADR-049 S11: `records` records of one return of a node wait for the
+    /// operator's decision (one line per return, not per record or per
+    /// agent run). The node's name is the entry's source text.
+    SwarmReturn { records: i64 },
 }
 
 /// A line's code-written parts.
@@ -261,6 +269,7 @@ impl Pending {
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
             Pending::ModelPin { .. } => Kind::ModelPin,
             Pending::ModelFallback { .. } => Kind::ModelFallback,
+            Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::ModelRecommendation { .. } => Kind::Model,
             Pending::UnlistedModel { .. } => Kind::Model,
             Pending::IntakeFailed { .. } => Kind::WorkItem,
@@ -479,6 +488,15 @@ impl Pending {
                 format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
+            Pending::SwarmReturn { records } => Written {
+                numbered: false,
+                ..w(
+                    records,
+                    format!("{} of a node's return wait for your decision; the node stays returning until they are decided", plural(records, "record", "records")),
+                    "decide them: nucleus swarm return list, then nucleus swarm return decide <record> <action> on the primary".into(),
+                    "/needs-you".into(),
+                )
+            },
             Pending::IntakeFailed { id } => w(
                 id,
                 "intake could not start this work".into(),
@@ -692,6 +710,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::ModelTable { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::SwarmReturns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -722,6 +741,7 @@ mod tests {
                 "vault conflicts",
                 "off-site backup",
                 "model table",
+                "node returns",
                 "job applications"
             ]
         );

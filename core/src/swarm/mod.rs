@@ -49,6 +49,7 @@ pub fn check_takeover_here(enabled: bool, test_instance: bool) -> anyhow::Result
 pub mod rules;
 pub mod compare;
 pub mod changes;
+pub mod agent;
 pub mod control_jobs;
 pub mod state;
 pub mod switch;
@@ -87,3 +88,6 @@ mod sim_tests;
 #[cfg(test)]
 #[path = "s10/tests.rs"]
 mod s10_tests;
+#[cfg(test)]
+#[path = "s11/tests.rs"]
+mod s11_tests;

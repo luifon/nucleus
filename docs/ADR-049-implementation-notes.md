@@ -10037,36 +10037,36 @@ message and fires no reminder.
 | whatsapp.db | `seen_messages` | both kept | the union: a message seen on either node is seen |
 | whatsapp.db | `sent_messages` | both kept | the union of sent message ids |
 | whatsapp.db | `session_inbox` | primary wins | messages typed into the old primary's sessions, which ended |
-| whatsapp.db | `chat_turns` | agent | turns of the old primary's chat sessions; S11 decides |
+| whatsapp.db | `chat_turns` | settled state wins (open: running) | turns of the old primary's chat sessions, history of both nodes; a running turn arrives ended (its session ended) |
 | whatsapp.db | `chat_state` | primary wins | this node's own view, rebuilt from the primary's clone |
 | whatsapp.db | `chat_sessions` | primary wins | the old primary's live sessions, which ended |
-| whatsapp.db | `chat_inbound` | agent | inbound chat rows; S11 decides |
+| whatsapp.db | `chat_inbound` | settled state wins (open: received, typed, consumed) | messages received on either node, history of both; an unanswered one arrives interrupted, as the bot marks it at a restart, with no note |
 | whatsapp.db | `chat_background` | primary wins | background state of the old primary's sessions |
 | whatsapp.db | `connection_events` | primary wins | the old primary's own connection log |
 | whatsapp.db | `task_scopes` | primary wins | scope tokens of the old primary's sessions, revoked with them |
 | whatsapp.db | `operator_lid_verified` | both kept | a verified mapping on either node stays verified |
-| whatsapp.db | `work_inbound` | agent | operator messages to the pipeline; S11 decides |
+| whatsapp.db | `work_inbound` | both kept, by chat_id, wa_msg_id | an append-only log of the operator's pipeline messages: one message is one row |
 | whatsapp.db | `work_chat_block` | primary wins | derived from other rows or from outside data; the primary computes its own |
-| whatsapp.db | `pending_plans` | agent | pending brain-dump plans; S11 decides |
-| whatsapp.db | `pending_classifications` | agent | pending classifications; S11 decides |
+| whatsapp.db | `pending_plans` | settled state wins (open: pending) | a plan the operator was asked about on the returning node arrives expired (his answer reaches the primary as a new message); a resolved plan wins over a pending one |
+| whatsapp.db | `pending_classifications` | settled state wins (open: pending) | as pending_plans |
 | agent_messages.db | `agent_messages` | both kept | messages of both nodes |
-| chat.db | `obsidian_chats` | agent | dashboard chats; S11 decides |
-| chat.db | `obsidian_messages` | agent | dashboard chat messages; S11 decides |
+| chat.db | `obsidian_chats` | both kept | a chat only the returning node has is added without its Claude session (that session is on the returning node); the primary's chat row stays |
+| chat.db | `obsidian_messages` | both kept | an append-only log of chat messages |
 | chore_state.db | `daily_sessions` | primary wins | daily session continuity of the old primary's chores |
 | chore_state.db | `watermarks` | primary wins | a chore's progress mark; the primary's own runs set it |
 | discord.db | `channel_sessions` | primary wins | the old primary's Discord sessions |
-| documents.db | `documents` | agent | the document library; S11 decides |
+| documents.db | `documents` | agent | a row names a file stored only on the node that received it; whether and how the file reaches the primary needs a judgment |
 | documents.db | `doc_audit` | both kept | the audit of both nodes |
-| gmail.db | `killlist_senders` | agent | the operator's mail decisions; S11 decides |
+| gmail.db | `killlist_senders` | both kept | the union of the kill list (a sender is the key); a removal on the returning node is not sent |
 | gmail.db | `sender_hits` | primary wins | derived from other rows or from outside data; the primary computes its own |
 | gmail.db | `watermark` | primary wins | the mail pass's progress mark |
-| intake.db | `arrivals` | agent | intake arrivals; S11 decides |
-| intake.db | `assignments` | agent | intake assignments; S11 decides |
-| jobs.db | `jobs` | agent | document jobs; S11 decides |
+| intake.db | `arrivals` | agent | an arrival that started work on the returning node may have started it on the primary too, or not yet: whether to start it, and which start stands, is a judgment |
+| intake.db | `assignments` | agent | decided with its arrival (it names the arrival by its integer id) |
+| jobs.db | `jobs` | settled state wins (open: running) | document jobs of both nodes; a running job arrives orphaned, as the bot marks it at a restart |
 | models.db | `provider_models` | primary wins | provider lists; the primary's next daily read refreshes them |
 | models.db | `provider_reads` | primary wins | the primary's own reads |
 | models.db | `comparisons` | both kept | comparisons that ran on either node |
-| models.db | `recommendations` | agent | a recommendation and its dismissal; S11 decides |
+| models.db | `recommendations` | primary wins | derived from the comparisons, which are kept from both; the primary's next monthly comparison files it again |
 | news.db | `sources` | primary wins | derived from other rows or from outside data; the primary computes its own |
 | news.db | `items` | primary wins | fetched items; the primary's own fetches |
 | news.db | `briefs` | primary wins | briefs built by the primary's runs |
@@ -10074,19 +10074,19 @@ message and fires no reminder.
 | news.db | `opens` | both kept | the operator's opens on either node |
 | news.db | `votes` | both kept | the operator's votes on either node |
 | services.db | `service_state` | primary wins | the watch's current state; the primary's next check sets it |
-| services.db | `outages` | agent | outages and their alerts; S11 decides |
-| services.db | `notices` | agent | notices sent or held; S11 decides |
+| services.db | `outages` | primary wins | the watch's view, rebuilt by the primary's next checks |
+| services.db | `notices` | primary wins | notices of the primary's own outages (a notice the returning node sent may be sent again, ADR §2.4) |
 | chat.db | `venue_turns` | primary wins | turn records of the old primary's own venue sessions |
 | discord.db | `venue_turns` | primary wins | turn records of the old primary's own venue sessions |
-| skill_learner.db | `suggestions` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `knowledge_suggestions` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `agent_review_items` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `agent_corrections` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `auto_edits` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `auto_reviews` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `knowledge_reviews` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `review_runs` | agent | the operator's decisions about suggestions and knowledge; S11 decides |
-| skill_learner.db | `trusted_files` | agent | the operator's records of checked files; S11 decides |
+| skill_learner.db | `suggestions` | both kept, a changed row to the agent | a suggestion waiting for the operator: one only the returning node filed is added; a status the operator changed on the returning node (accepted, rejected) is two versions of one row, for the agent |
+| skill_learner.db | `knowledge_suggestions` | both kept, a changed row to the agent | a suggestion waiting for the operator: one only the returning node filed is added; a status the operator changed on the returning node (accepted, rejected) is two versions of one row, for the agent |
+| skill_learner.db | `agent_review_items` | both kept by month, profile, a changed row to the agent | a monthly review item waiting for the operator (one per month and profile); a decision made on the returning node is for the agent |
+| skill_learner.db | `agent_corrections` | both kept, by profile, session_id, quote | an append-only log of corrections |
+| skill_learner.db | `auto_edits` | agent | an automatic change applied to a file on the returning node only; carrying it, or its revert, to the primary needs a judgment |
+| skill_learner.db | `auto_reviews` | agent | names a suggestion of either kind by its integer id with no declared reference; decided with its automatic change |
+| skill_learner.db | `knowledge_reviews` | primary wins | the review positions in the primary's own work log; the returning node reviewed its own copy (its suggestions are kept) |
+| skill_learner.db | `review_runs` | both kept | an append-only log of transcript reviews; each node reviewed its own transcripts |
+| skill_learner.db | `trusted_files` | both kept | a path only the returning node recorded is added; for a path both have, the primary's record stays (a record for other content fails the check, which is safe) |
 | skill_learner.db | `skill_uses` | both kept | the record of skill use on either node |
 | skill_learner.db | `skill_use_unknown` | primary wins | derived from other rows or from outside data; the primary computes its own |
 | skill_learner.db | `reviewed_sessions` | primary wins | the learner's progress over the primary's own transcripts |
@@ -10100,22 +10100,22 @@ message and fires no reminder.
 | skill_learner.db | `work_log` | primary wins | the learner's own run log |
 | skill_learner.db | `store_meta` | primary wins | the store's own settings rows |
 | work.db | `events` | both kept | events of both nodes (the store deduplicates by source and id) |
-| work.db | `runs` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `run_transitions` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `run_messages` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `run_comments` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `run_reviews` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `run_tasks` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `items` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `item_transitions` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `item_deps` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `plan_versions` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `confirmations` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `inbound_commands` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `choice_waits` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `join_intents` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `rejoin_intents` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
-| work.db | `level_choices` | agent | work pipeline state with transitions of its own (ADR-036); S11 decides |
+| work.db | `runs` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `run_transitions` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `run_messages` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `run_comments` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `run_reviews` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `run_tasks` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `items` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `item_transitions` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `item_deps` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `plan_versions` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `confirmations` | primary wins | a confirmation expires in 15 minutes; the operator is asked again |
+| work.db | `inbound_commands` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `choice_waits` | primary wins | a wait of the primary's own runs, rebuilt by its work tick |
+| work.db | `join_intents` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `rejoin_intents` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
+| work.db | `level_choices` | agent | a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by the agent, then the operator |
 | work.db | `collaborators` | primary wins | read from GitHub by the primary |
 | work.db | `unlisted_models` | primary wins | derived from other rows or from outside data; the primary computes its own |
 | work.db | `migrated_tasks` | primary wins | a migration's own bookkeeping |
@@ -10123,6 +10123,8 @@ message and fires no reminder.
 | vault_check.db | `check_runs` | primary wins | the primary's own checks |
 | vault_check.db | `check_findings` | primary wins | derived from other rows or from outside data; the primary computes its own |
 | vault_check.db | `scheduled_claims` | primary wins | a schedule claim of the old primary |
+
+(The table as package S11 left it: S11 gave a rule to 21 of the 40 tables S10 marked "agent"; see "Package S11".)
 
 In every shared database: `schema_migrations`, the migration attempts table
 and `sqlite_sequence` are "primary wins" (both nodes run the same build's
@@ -10673,3 +10675,168 @@ every machine and does nothing; the distiller runs as before; the receipt
 store's migration 6 runs only where the swarm store is opened. A live
 instance with `[swarm] enabled = true` no longer loads (the interlock).
 Both nodes need this build for the clone nonce.
+
+## Package S11: reconciliation by an agent
+
+The records no rule covers are decided on the primary by an agent, then by
+the operator once (`core/src/swarm/agent.rs`, ruling D-S11.1). The dashboard
+part is not on this branch (below: what the join adds).
+
+### Fewer tables for the agent: 40 before, 19 after
+
+The design gives the agent "the rows no rule covers"; the operator is asked
+only what needs him. 21 of S10's 40 "agent" tables got a rule (three new
+rule kinds: "both kept, by a natural key"; "both kept, a changed row to the
+agent"; "settled state wins", with the owning module inserting an open row
+of the returning node in the final state its bot gives it at a restart, so
+applying sends nothing):
+
+- settled state wins: `chat_turns`, `chat_inbound`, `pending_plans`,
+  `pending_classifications` (whatsapp.db), `jobs` (jobs.db);
+- both kept, by a natural key: `work_inbound` (chat, message id),
+  `agent_corrections` (profile, session, quote);
+- both kept: `obsidian_chats` (added without its Claude session),
+  `obsidian_messages`, `killlist_senders`, `review_runs`, `trusted_files`;
+- primary wins: `recommendations`, `outages`, `notices`,
+  `knowledge_reviews`, `confirmations`, `choice_waits`;
+- both kept, a changed row to the agent: `suggestions`,
+  `knowledge_suggestions`, `agent_review_items` (a new row is kept; a status
+  the operator changed on the returning node is two versions of one row).
+
+The 19 that stay "agent", each because two versions of one row need a
+judgment: `documents` (the row names a file stored only on the node that
+received it); `arrivals` and `assignments` (an arrival may have started
+work on both nodes, or on neither yet); `auto_edits` (an automatic change to
+a file on the returning node only) and `auto_reviews` (names its change's
+suggestion of either kind by an undeclared integer id); and the work
+pipeline's run family, decided as a whole per run: `runs`, `items`,
+`run_transitions`, `run_messages`, `run_comments`, `run_reviews`,
+`run_tasks`, `item_transitions`, `item_deps`, `plan_versions`,
+`inbound_commands`, `join_intents`, `rejoin_intents`, `level_choices` (each
+names a run or item by an integer id that collides between nodes; a child
+row decided apart from its run could attach to another run; which node's
+progress stands, and whether a branch or comment it published is kept, is a
+judgment). The rules table of "Package S10" shows the current rules.
+
+### The flow
+
+1. The returning node sends an agent record over S10's route marked
+   `for_agent` (the table's rule, a changed row of a "kept, else agent"
+   table, or any difference when no base is certain; the mark can only send
+   a record to the agent, never past a rule). The primary keeps it in
+   `memory/swarm.db` (`held_records`, one `returns` row per return of a
+   node; migration 7) and answers `held`; the returning node keeps it
+   waiting and asks again every `[swarm] held_every` (default 30 s) until
+   the answer is `applied` (with the D-S10.1 mapping) or `already` (the
+   primary's row was kept). It stays returning until its last record is
+   closed; the primary serves throughout.
+2. On the primary, after every stored answer, `agent::step` (the reporter)
+   takes a permit (`gate::permit_with`, `ActionKind::ReconcileTask`, the
+   ordinary act maximum) and, per open return, reads its running run or
+   starts the next with the pending records: at most `[swarm]
+   reconcile_agent_runs` runs per return (default 2).
+3. The run is an ADR-033 task (`agent::TaskRunner`): level `hard` through
+   the table of models and the usage guard (`models::table_at`,
+   `usage::ingest_limits`, `usage::guard::verdict_at`, `models::choose(…,
+   "hard", …)`; held or used up: it starts at a later step and does not
+   count), created with `tasks::create_dispatched` (origin and requester
+   `pipeline`, the choice in its links, kind `swarm-reconcile`) with the
+   read-only profile in the empty folder `memory/swarm/agent-work`, launched
+   with `tasks::launch_worker`. One session per run.
+4. The brief (`agent::brief`): code-owned text (what the records are, the
+   data rules of `briefs::data_rules_text`, the four actions with their
+   code-owned meanings, the exact answer format), then per record the code
+   parts only (record id, table, database, the rule's reason as the table's
+   kind, the change, the offered actions) and one `briefs::Fence` block with
+   the returning node's row before and after and the primary's row now.
+   Nothing of a row is outside the fence.
+5. The answer (`agent::parse_answer`): `{"decisions": [{"record", "action"}]}`
+   (a fenced code block accepted) with no other keys at either level, one
+   decision per record of the run, each an action offered for that record.
+   Anything else refuses the whole answer; the run's records then wait for
+   the operator. A run that ends without an answer does the same. Nothing of
+   the answer is applied but the actions, and nothing of it is rendered.
+6. Each decision: the options are computed again from the primary's row at
+   that moment; the decision, its evidence (the record, the primary's row at
+   the decision, who decided, the agent's task) and the inverse are stored
+   first; then the action is applied through the owning module's write
+   function (`changes::apply_record_exact`, `Rule::Exact`) in one
+   transaction with the record's id. A failed application gives the record
+   to the operator with the error.
+7. "ask operator", a refused or failed run, the last run used up, or a
+   failed application: the record waits for the operator. One needs-you item
+   per return (`needs_you::sources::SwarmReturns`, `Pending::SwarmReturn {
+   records }`, the node's name as source text), whatever the number of
+   records or runs. He decides with `nucleus swarm return list` and
+   `nucleus swarm return decide <record> <action>` on the primary, from his
+   own terminal only (the caller check: `Role::Operator` and a human
+   terminal). "ask operator" is not his action.
+
+### The actions and their inverses
+
+| Action | Offered when | Applies | Inverse (stored before) |
+|---|---|---|---|
+| `keep-primary` | always | nothing | nothing |
+| `insert-as-new` | an insert or update whose key is free here; or a taken single integer key (then under the next free id, the mapping in the answer) | insert of the returning node's row | delete of that row |
+| `apply-update` | an insert or update of a key this node has, with other values | update of this node's row to the returning node's version | update back to this node's row as it was |
+| `ask-operator` | the agent only | nothing; the operator decides | nothing |
+
+A delete of the returning node is offered only `keep-primary` (and to the
+agent `ask-operator`); a table keyed by the rowid only `keep-primary`.
+`agent::undo` applies a stored inverse and gives the record back to the
+operator. No action sends, fires or starts anything: each changes the one
+row only (tested for each action: no outbound row, no task).
+
+### What the join adds for the dashboard
+
+The library functions the page calls are here: `agent::open_records`
+(the records waiting for the operator with their code-built options, the
+returning node's row and this node's row as data), `agent::decide`,
+`agent::undo`. The join adds, with the main branch's route registration and
+access classes:
+
+- a read-level route `GET /swarm/api/returns`: `agent::open_records`;
+- act-level routes `POST /swarm/api/returns/decide` (`{record, action}`,
+  `agent::decide`) and `POST /swarm/api/returns/undo` (`{record}`,
+  `agent::undo`), behind the operator gate of every act route;
+- the page `/swarm/returns`: a decision board of the code-built options per
+  record (the P12 pattern), the rows shown as literal text, never markup;
+  the needs-you line's route points to it (`/needs-you` on this branch);
+- the generated wire types of `OpenRecord` and `Action` (ts-rs), and the
+  history of decisions with their evidence from `held_records`.
+
+The agent's task start takes the permit of this branch
+(`gate::permit_with`); with the send gate of the main branch the join puts
+the task start behind that gate's task-start check as every task start on
+the primary.
+
+### Tests
+
+`core/src/swarm/s11/tests.rs` (each with a time limit):
+`the_brief_has_no_row_text_outside_the_fence`, `each_refusal_of_the_answer`,
+`each_action_and_its_inverse` (applied, undone, rows equal; no message, no
+task), `one_needs_you_item_for_many_records` (eight records over two runs:
+one item; nothing without a permit), `the_run_limit`,
+`the_rules_that_replace_the_agent`, and
+`a_return_decided_by_the_agent_and_the_operator`: two workspaces, the
+primary's node daemon, a fake session; one record applied by the agent, one
+"ask operator" record decided by the operator, both closed on the returning
+node, the return ends and the node may be primary after the next clone.
+The operator's terminal check is the caller check every operator command
+uses; it has no test of its own here.
+
+### Decisions beyond the plan and the rulings
+
+- The new rule kinds, and the settled insert done by the owning module.
+- A record waits in `held` on the primary and is asked again every
+  `[swarm] held_every`; the primary never sends to the returning node.
+- The options are computed again when a decision is applied, so the stored
+  inverse matches the row at that moment.
+- A return's records are sent parents first (`change_records.ord`, the
+  depth in the file's foreign keys).
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. With it on: `memory/swarm.db`
+migration 7; the settings `reconcile_agent_runs` and `held_every`; both
+nodes need this build.

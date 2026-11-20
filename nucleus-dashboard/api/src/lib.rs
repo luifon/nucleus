@@ -10,6 +10,8 @@
 //! ServeDir at the root.
 
 mod handlers;
+/// ADR-049 S11: chat.db's write function for a returning node's records.
+pub use handlers::chat::ChatChangeApplier;
 pub mod route_policy;
 
 /// chat.db and its migrations (ADR-043).
