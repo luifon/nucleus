@@ -1,0 +1,942 @@
+//! Commands on a worker (ADR-049 package S4b, ruling D-S4.1).
+//!
+//! On a worker the shared databases are read-only replicas (package S4). A
+//! command of a family that writes them runs one of three ways, decided by
+//! [`TABLE`] for every subcommand of every family:
+//!
+//! - **local**: it only reads; it runs here on the replica and says on
+//!   standard error, in one code-owned line, that the data is a replica and
+//!   when its last clone completed;
+//! - **forwarded**: it is sent to the primary's node daemon as a typed
+//!   [`Request`] (a [`Command`] from a closed list, the argument words after
+//!   the subcommand, standard input as data, the caller this worker
+//!   detected) and runs there; its output and exit status come back;
+//! - **refused**: it only makes sense on the machine that runs the control
+//!   plane (a control job, a confirmation typed on that machine's terminal,
+//!   a file of this machine); it stops with the reason.
+//!
+//! The caller. The worker decides it with the same code as every command
+//! ([`crate::caller::detect`], from the process tree) and states it in the
+//! request ([`ForwardedCaller`]). The primary runs the command in a process
+//! whose caller is exactly that statement (a [`crate::proc_tree::SESSION_FORWARDED`]
+//! ancestor, `forwarded_from` set), never its own daemon's process tree, so
+//! every existing check of the command applies the primary's rules to the
+//! stated kind and scope: the primary grants no more than the request states
+//! and no more than its own rule allows for that kind. Which kinds exist on a
+//! worker: the operator's terminal and his own coding sessions, task workers
+//! a node daemon runs, other Nucleus sessions of that machine, and detached
+//! processes (its jobs). No WhatsApp chat session runs on a worker (the
+//! WhatsApp bot is a control job), so a chat role is never forwarded.
+//!
+//! Exactly once. Every request carries a random id; the primary stores it
+//! with the outcome for `[swarm] forward_keep` and answers a repeated id with
+//! the stored outcome, so a retry after a lost answer adds nothing.
+//!
+//! Nothing is queued. With no usable answer, or a primary that cannot be
+//! reached, the command fails with a named error: a queued operator command
+//! that ran minutes later, after he had done the same another way, would act
+//! twice.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::caller::{ForwardedCaller, StatedRole};
+
+/// The node daemon's route.
+pub const ROUTE: &str = "/v1/swarm/forward";
+/// The hidden `nucleus` command the daemon starts for one forwarded command.
+pub const RUN_COMMAND: &str = "swarm-forwarded";
+/// Bounds of a request (the daemon's body limit is larger).
+pub const MAX_ARGS: usize = 64;
+pub const MAX_ARG_BYTES: usize = 16 * 1024;
+pub const MAX_STDIN_BYTES: usize = 160 * 1024;
+/// Each of standard output and standard error returned, at most.
+pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// The code-owned line appended to output cut at [`MAX_OUTPUT_BYTES`].
+pub const CUT_NOTE: &str = "[nucleus: the output was cut at 64 KiB on the primary]";
+
+const NOT_PRIMARY: &str = "not-primary";
+const IN_PROGRESS: &str = "in-progress";
+
+/// Every forwarded subcommand (a closed list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Command {
+    RemindersAdd,
+    RemindersSetCondition,
+    RemindersSetFallback,
+    RemindersSetTitle,
+    RemindersCancel,
+    RemindersPause,
+    RemindersResume,
+    TasksStart,
+    TasksCancel,
+    WorkStart,
+    WorkReply,
+    WorkApprovePlan,
+    WorkCancel,
+    WorkRetry,
+    WorkRelease,
+    IntakeWords,
+    SkillsSuggest,
+    SkillsRevert,
+    SkillsAccept,
+    SkillsReject,
+    SkillsEdit,
+    AgentsKnowledgeAccept,
+    AgentsKnowledgeReject,
+    AgentsKnowledgeEdit,
+    AgentsKnowledgeSuggest,
+    AgentsAutoOn,
+    AgentsAutoOff,
+    AgentsReviewDecide,
+    EventsEmit,
+}
+
+/// How one subcommand runs on a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// It only reads: runs here on the replica.
+    Local,
+    Forward(Command),
+    /// Stays refused on a worker, with the reason.
+    Refused(&'static str),
+}
+
+/// One subcommand: its family, its path of subcommand names (empty for the
+/// family itself, `intake --words`) and its class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub family: &'static str,
+    pub path: &'static [&'static str],
+    pub class: Class,
+}
+
+const fn local(family: &'static str, path: &'static [&'static str]) -> Entry {
+    Entry { family, path, class: Class::Local }
+}
+const fn fwd(family: &'static str, path: &'static [&'static str], c: Command) -> Entry {
+    Entry { family, path, class: Class::Forward(c) }
+}
+const fn refused(family: &'static str, path: &'static [&'static str], why: &'static str) -> Entry {
+    Entry { family, path, class: Class::Refused(why) }
+}
+
+const CONTROL_JOB: &str = "a control job of the primary's machine (package S6 decides where control jobs run)";
+const OWN_FILE: &str = "records the SHA-256 of a file on the machine that runs the agents; run it on the primary";
+const CHECKOUT: &str = "works on a checkout of this machine and its knowledge files; run it on the primary";
+
+/// Every subcommand of every family that writes a shared database. A test
+/// walks each family's command tree and fails on a subcommand not listed.
+pub const TABLE: &[Entry] = &[
+    fwd("reminders", &["add"], Command::RemindersAdd),
+    refused(
+        "reminders",
+        &["authorize"],
+        "records commands under this machine's approvals key after a confirmation typed on its terminal (ADR-041 M7); run it on the primary",
+    ),
+    fwd("reminders", &["set-condition"], Command::RemindersSetCondition),
+    fwd("reminders", &["set-fallback-cmd"], Command::RemindersSetFallback),
+    fwd("reminders", &["set-title"], Command::RemindersSetTitle),
+    local("reminders", &["list"]),
+    local("reminders", &["show"]),
+    fwd("reminders", &["cancel"], Command::RemindersCancel),
+    fwd("reminders", &["pause"], Command::RemindersPause),
+    fwd("reminders", &["resume"], Command::RemindersResume),
+    local("reminders", &["history"]),
+    refused("reminders", &["due"], CONTROL_JOB),
+    fwd("tasks", &["start"], Command::TasksStart),
+    local("tasks", &["list"]),
+    local("tasks", &["status"]),
+    local("tasks", &["output"]),
+    fwd("tasks", &["cancel"], Command::TasksCancel),
+    refused("tasks", &["sweep"], "checks the task processes of the control plane's own machine; a control job (package S6)"),
+    refused("tasks", &["run"], "internal: the worker `tasks start` launches runs it"),
+    refused("work", &["tick"], CONTROL_JOB),
+    fwd("work", &["start"], Command::WorkStart),
+    local("work", &["list"]),
+    local("work", &["show"]),
+    fwd("work", &["reply"], Command::WorkReply),
+    fwd("work", &["approve-plan"], Command::WorkApprovePlan),
+    fwd("work", &["cancel"], Command::WorkCancel),
+    refused(
+        "work",
+        &["interpret-latest"],
+        "reads the current turn of the WhatsApp DM chat session, which runs only on the primary",
+    ),
+    fwd("work", &["retry"], Command::WorkRetry),
+    fwd("work", &["release"], Command::WorkRelease),
+    fwd("intake", &[], Command::IntakeWords),
+    local("intake", &["show"]),
+    local("intake", &["latest"]),
+    local("skills", &["suggestions", "list"]),
+    local("skills", &["suggestions", "show"]),
+    fwd("skills", &["suggestions", "accept"], Command::SkillsAccept),
+    fwd("skills", &["suggestions", "reject"], Command::SkillsReject),
+    fwd("skills", &["suggestions", "edit"], Command::SkillsEdit),
+    fwd("skills", &["suggest"], Command::SkillsSuggest),
+    fwd("skills", &["revert"], Command::SkillsRevert),
+    local("agents", &["list"]),
+    local("agents", &["knowledge", "list"]),
+    local("agents", &["knowledge", "show"]),
+    fwd("agents", &["knowledge", "accept"], Command::AgentsKnowledgeAccept),
+    fwd("agents", &["knowledge", "reject"], Command::AgentsKnowledgeReject),
+    fwd("agents", &["knowledge", "edit"], Command::AgentsKnowledgeEdit),
+    fwd("agents", &["knowledge", "suggest"], Command::AgentsKnowledgeSuggest),
+    refused("agents", &["knowledge", "draft"], CHECKOUT),
+    refused("agents", &["knowledge", "size-review"], CHECKOUT),
+    refused("agents", &["reviews"], CONTROL_JOB),
+    local("agents", &["auto", "list"]),
+    fwd("agents", &["auto", "on"], Command::AgentsAutoOn),
+    fwd("agents", &["auto", "off"], Command::AgentsAutoOff),
+    refused("agents", &["auto", "run"], CONTROL_JOB),
+    refused("agents", &["auto", "digest"], CONTROL_JOB),
+    local("agents", &["track-record"]),
+    refused("agents", &["review", "run"], CONTROL_JOB),
+    local("agents", &["review", "list"]),
+    fwd("agents", &["review", "decide"], Command::AgentsReviewDecide),
+    refused("agents", &["trust", "knowledge"], OWN_FILE),
+    refused("agents", &["trust", "registry"], OWN_FILE),
+    refused("agents", &["trust", "reviewer"], OWN_FILE),
+    local("agents", &["trust", "list"]),
+    fwd("events", &["emit"], Command::EventsEmit),
+    local("events", &["list"]),
+    refused("services", &["check"], CONTROL_JOB),
+    local("services", &["show"]),
+];
+
+/// The families of [`TABLE`], each with the shared database its reading
+/// subcommands show (named in the replica line).
+pub const FAMILIES: &[(&str, &str)] = &[
+    ("reminders", "reminders.db"),
+    ("tasks", "tasks.db"),
+    ("work", "work.db"),
+    ("intake", "intake.db"),
+    ("skills", "skill_learner.db"),
+    ("agents", "skill_learner.db"),
+    ("events", "work.db"),
+    ("services", "services.db"),
+];
+
+pub fn is_family(name: &str) -> bool {
+    FAMILIES.iter().any(|(f, _)| *f == name)
+}
+
+/// The entry of `family` at `path`.
+pub fn entry(family: &str, path: &[String]) -> Option<&'static Entry> {
+    TABLE.iter().find(|e| e.family == family && e.path.len() == path.len() && e.path.iter().zip(path).all(|(a, b)| a == b))
+}
+
+impl Command {
+    /// Its entry in [`TABLE`].
+    pub fn entry(self) -> &'static Entry {
+        TABLE.iter().find(|e| e.class == Class::Forward(self)).expect("every command is in the table")
+    }
+
+    /// The arguments whose value `-` reads standard input.
+    fn stdin_args(self) -> &'static [&'static str] {
+        match self {
+            Command::TasksStart => &["brief"],
+            Command::WorkStart => &["goal"],
+            Command::WorkReply => &["text"],
+            Command::IntakeWords => &["words"],
+            Command::SkillsSuggest => &["file", "edits"],
+            Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
+            Command::EventsEmit => &["body"],
+            _ => &[],
+        }
+    }
+
+    /// Arguments that name a file of the calling machine unless they are `-`.
+    fn file_args(self) -> &'static [&'static str] {
+        match self {
+            Command::SkillsSuggest => &["file", "edits"],
+            Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
+            _ => &[],
+        }
+    }
+
+    /// The command line words of this command on the primary: the family,
+    /// the path, then the request's argument words.
+    pub fn argv(self, args: &[String]) -> Vec<String> {
+        let e = self.entry();
+        std::iter::once(e.family.to_string()).chain(e.path.iter().map(|s| s.to_string())).chain(args.iter().cloned()).collect()
+    }
+}
+
+// ── parsing with the command's own parser ───────────────────────────────
+
+/// Every subcommand path of a family's parser: a command without
+/// subcommands, or one whose subcommand is optional (`intake --words`).
+pub fn leaves(tree: &clap::Command) -> Vec<Vec<String>> {
+    fn walk(c: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        let subs: Vec<&clap::Command> = c.get_subcommands().filter(|s| s.get_name() != "help").collect();
+        if subs.is_empty() || !c.is_subcommand_required_set() {
+            out.push(path.clone());
+        }
+        for s in subs {
+            path.push(s.get_name().to_string());
+            walk(s, path, out);
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    let mut tree = tree.clone();
+    tree.build();
+    walk(&tree, &mut Vec::new(), &mut out);
+    out
+}
+
+/// A command line parsed by its family's own parser.
+pub struct Parsed {
+    pub path: Vec<String>,
+    /// The argument words after the path; `None` when an option comes
+    /// before a subcommand name.
+    pub rest: Option<Vec<String>>,
+    levels: Vec<clap::ArgMatches>,
+}
+
+/// Parse `family args…` with `tree` (the family's clap command).
+pub fn parse(tree: clap::Command, family: &str, args: &[String]) -> std::result::Result<Parsed, clap::Error> {
+    let m = tree.try_get_matches_from(std::iter::once(family.to_string()).chain(args.iter().cloned()))?;
+    let mut levels = vec![m.clone()];
+    let mut path = Vec::new();
+    let mut cur = m;
+    while let Some((name, sub)) = cur.subcommand() {
+        path.push(name.to_string());
+        let sub = sub.clone();
+        levels.push(sub.clone());
+        cur = sub;
+    }
+    // The words after the subcommand names, which must come first (an
+    // option before a subcommand is a global option of this machine).
+    let n = path.len();
+    let rest = (args.len() >= n && args[..n] == path[..]).then(|| args[n..].to_vec());
+    Ok(Parsed { path, rest, levels })
+}
+
+impl Parsed {
+    /// The raw values of argument `id` at any level.
+    fn raw(&self, id: &str) -> Option<Vec<String>> {
+        self.levels.iter().rev().find_map(|m| {
+            m.try_get_raw(id).ok().flatten().map(|v| v.map(|o| o.to_string_lossy().into_owned()).collect())
+        })
+    }
+}
+
+/// Check a forwarded command's arguments and caller, on the worker and
+/// again on the primary. `Ok(true)` when standard input carries data.
+pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result::Result<bool, String> {
+    let e = cmd.entry();
+    if p.path.iter().map(String::as_str).ne(e.path.iter().copied()) {
+        return Err(format!("the request is not `{}`", cmd.argv(&[]).join(" ")));
+    }
+    if p.rest.is_none() {
+        return Err("an option before the subcommand is not forwarded; give the options after it".into());
+    }
+    match caller.role {
+        StatedRole::Chat { .. } | StatedRole::UnscopedChat => {
+            return Err("a WhatsApp chat session does not run on a worker; its commands are not forwarded".into());
+        }
+        _ => {}
+    }
+    if p.raw("workspace_root").is_some() {
+        return Err("--workspace-root names a folder of this machine; a forwarded command runs in the primary's workspace".into());
+    }
+    if p.raw("brief_file").is_some() {
+        return Err("--brief-file names a file of this machine; give the brief on standard input with `--brief -`".into());
+    }
+    for id in cmd.file_args() {
+        if let Some(v) = p.raw(id) {
+            if v.iter().any(|x| x != "-") {
+                return Err(format!("--{id} names a file of this machine; give it on standard input with `--{id} -`"));
+            }
+        }
+    }
+    // A command a session sets waits for an ADR-040 approval, which belongs
+    // to the session's own machine: only the operator's terminal sets one
+    // from a worker (it records at once, as on the primary).
+    let sets_command = match cmd {
+        Command::RemindersSetCondition | Command::RemindersSetFallback => true,
+        Command::RemindersAdd => p.raw("condition").is_some() || p.raw("fallback_cmd").is_some(),
+        _ => false,
+    };
+    let human_terminal = caller.role == StatedRole::Operator && !caller.in_session && caller.inbound_hop == 0;
+    if sets_command && !human_terminal {
+        return Err(
+            "a condition or fallback command set by a session waits for an approval on the session's own machine; from a worker only the operator's terminal sets one"
+                .into(),
+        );
+    }
+    let dashes = cmd.stdin_args().iter().filter(|id| p.raw(id).is_some_and(|v| v.iter().any(|x| x == "-"))).count();
+    if dashes > 1 {
+        return Err("only one argument may read standard input".into());
+    }
+    Ok(dashes == 1)
+}
+
+// ── the wire ─────────────────────────────────────────────────────────────
+
+/// The signed body of a forwarded command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// 32 lowercase hex characters, random per command.
+    pub id: String,
+    pub command: Command,
+    /// The argument words after the subcommand (never a command line).
+    pub args: Vec<String>,
+    /// Standard input, when an argument is `-`.
+    pub stdin: Option<String>,
+    pub caller: ForwardedCaller,
+    /// The highest term the worker has seen.
+    pub term: u64,
+}
+
+/// What the command did on the primary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    /// The output was cut at [`MAX_OUTPUT_BYTES`].
+    pub cut: bool,
+}
+
+/// The primary's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    pub outcome: Outcome,
+    /// The id was seen before: this is the stored outcome.
+    pub repeated: bool,
+    /// The node that ran it.
+    pub primary: String,
+}
+
+/// The caller statement a forwarded command's process starts with
+/// ([`crate::proc_tree::ENV_FORWARDED`]): the request id and a one-time
+/// token whose hash the primary stored with the running request, and the
+/// stated caller with its node set to the authenticated sender.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunStatement {
+    pub id: String,
+    pub token: String,
+    pub caller: ForwardedCaller,
+}
+
+/// The job given on standard input to [`RUN_COMMAND`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    pub command: Command,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+    pub limit_ms: u64,
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Bounds of a request: id, argument count and sizes, no NUL, stdin size.
+pub fn bounded(r: &Request) -> std::result::Result<(), String> {
+    if !valid_id(&r.id) {
+        return Err("the request id is not 32 lowercase hex characters".into());
+    }
+    if r.args.len() > MAX_ARGS || r.args.iter().any(|a| a.len() > MAX_ARG_BYTES || a.contains('\0')) {
+        return Err(format!("at most {MAX_ARGS} arguments of at most {MAX_ARG_BYTES} bytes, without NUL"));
+    }
+    if r.stdin.as_ref().is_some_and(|s| s.len() > MAX_STDIN_BYTES || s.contains('\0')) {
+        return Err(format!("standard input is at most {MAX_STDIN_BYTES} bytes, without NUL"));
+    }
+    Ok(())
+}
+
+/// The refusal text of a node that is not the primary: `not-primary
+/// primary=<name>|- : <why>`; the worker reads the name to retry once.
+pub fn not_primary_text(primary: Option<&str>, why: &str) -> String {
+    format!("{NOT_PRIMARY} primary={} : {why}", primary.unwrap_or("-"))
+}
+
+/// The primary named in a [`not_primary_text`]: `Some(None)` names nobody.
+pub fn parse_not_primary(msg: &str) -> Option<Option<String>> {
+    let rest = msg.strip_prefix(NOT_PRIMARY)?.strip_prefix(" primary=")?;
+    let name = rest.split(' ').next()?;
+    Some((name != "-" && super::clone::valid_peer(name)).then(|| name.to_string()))
+}
+
+// ── the primary's record of requests (memory/swarm.db) ──────────────────
+
+/// How a request id stands on the primary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Begun {
+    /// First time: recorded as running.
+    New,
+    /// Done before: the stored outcome.
+    Done(Outcome),
+    /// Recorded as running (now, or by a run that ended without an outcome).
+    Running,
+    /// The id is recorded for another sender or another request.
+    Mismatch,
+}
+
+async fn begin(ws: &Path, r: &Request, from: &str, token: &str, keep: Duration) -> Result<Begun> {
+    let pool = super::store::open(ws).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query("DELETE FROM forwarded WHERE at_wall < ?1").bind(now - keep.as_millis() as i64).execute(&pool).await?;
+    let req_hash = sha256_hex(&serde_json::to_vec(&(r.command, &r.args, &r.stdin, &r.caller))?);
+    let inserted = sqlx::query(
+        "INSERT INTO forwarded (id, node, request_sha256, token_sha256, state, outcome, at_wall)
+         VALUES (?1, ?2, ?3, ?4, 'running', NULL, ?5) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(&r.id)
+    .bind(from)
+    .bind(&req_hash)
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(now)
+    .execute(&pool)
+    .await?
+    .rows_affected();
+    let out = if inserted == 1 {
+        Begun::New
+    } else {
+        let row: (String, String, String, Option<String>) =
+            sqlx::query_as("SELECT node, request_sha256, state, outcome FROM forwarded WHERE id = ?1").bind(&r.id).fetch_one(&pool).await?;
+        if row.0 != from || row.1 != req_hash {
+            Begun::Mismatch
+        } else if row.2 == "done" {
+            Begun::Done(serde_json::from_str(row.3.as_deref().unwrap_or("")).context("a stored outcome")?)
+        } else {
+            Begun::Running
+        }
+    };
+    pool.close().await;
+    Ok(out)
+}
+
+async fn finish(ws: &Path, id: &str, o: &Outcome) -> Result<()> {
+    let pool = super::store::open(ws).await?;
+    sqlx::query("UPDATE forwarded SET state = 'done', outcome = ?2 WHERE id = ?1")
+        .bind(id)
+        .bind(serde_json::to_string(o)?)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    Ok(())
+}
+
+/// Whether `token` is the token of request `id` while it runs (the caller
+/// check of a forwarded command's process, [`crate::caller`]).
+pub async fn token_ok(ws: &Path, id: &str, token: &str) -> bool {
+    let path = ws.join(super::store::DB_PATH);
+    if !valid_id(id) || !path.exists() {
+        return false;
+    }
+    let Ok(pool) = crate::db::open_read_only(&path).await else { return false };
+    let hit: Option<i64> = sqlx::query_scalar("SELECT 1 FROM forwarded WHERE id = ?1 AND token_sha256 = ?2 AND state = 'running'")
+        .bind(id)
+        .bind(sha256_hex(token.as_bytes()))
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+    pool.close().await;
+    hit.is_some()
+}
+
+// ── the primary ──────────────────────────────────────────────────────────
+
+/// Runs one forwarded command on the primary.
+#[async_trait::async_trait]
+pub trait Runner: Send + Sync {
+    async fn run(&self, ws: &Path, job: &Job, statement: &RunStatement) -> Result<Outcome>;
+}
+
+/// The daemon's runner: `<exe> swarm-forwarded` in the workspace, with the
+/// statement in its start environment and the job on standard input.
+pub struct ProcessRunner {
+    pub exe: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Runner for ProcessRunner {
+    async fn run(&self, ws: &Path, job: &Job, statement: &RunStatement) -> Result<Outcome> {
+        use tokio::io::AsyncWriteExt;
+        let mut cmd = tokio::process::Command::new(&self.exe);
+        cmd.arg(RUN_COMMAND).current_dir(ws);
+        for v in crate::proc_tree::SESSION_VARS {
+            cmd.env_remove(v);
+        }
+        cmd.env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_FORWARDED)
+            .env(crate::proc_tree::ENV_FORWARDED, serde_json::to_string(statement)?)
+            .env("NUCLEUS_WORKSPACE_ROOT", ws)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().with_context(|| format!("starting {}", self.exe.display()))?;
+        let mut stdin = child.stdin.take().context("the job's standard input")?;
+        stdin.write_all(&serde_json::to_vec(job)?).await?;
+        drop(stdin);
+        // The job ends its command at its own limit; this one covers a job
+        // that does not.
+        let limit = Duration::from_millis(job.limit_ms) + Duration::from_secs(10);
+        let out = tokio::time::timeout(limit, child.wait_with_output())
+            .await
+            .map_err(|_| anyhow::anyhow!("the forwarded command did not end within {} s", limit.as_secs()))??;
+        if !out.status.success() {
+            bail!("the forwarded command's runner failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(2000).collect::<String>());
+        }
+        serde_json::from_slice(&out.stdout).context("the forwarded command's runner answered no outcome")
+    }
+}
+
+/// What the route answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Served {
+    Ok(Answer),
+    /// 409: this node is not the primary now ([`not_primary_text`]).
+    NotPrimary { primary: Option<String>, why: String },
+    /// 409: the id is recorded as running.
+    InProgress,
+    /// 403: refused with the reason.
+    Refused(String),
+}
+
+impl Served {
+    pub fn status_text(&self) -> (u16, String) {
+        match self {
+            Served::Ok(_) => (200, String::new()),
+            Served::NotPrimary { primary, why } => (409, not_primary_text(primary.as_deref(), why)),
+            Served::InProgress => (409, format!("{IN_PROGRESS}: this request runs on the primary or ended without an outcome; it is not run again")),
+            Served::Refused(why) => (403, why.clone()),
+        }
+    }
+}
+
+/// The primary's half of the route: `from` is the authenticated sender.
+/// Refuses unless this node may write the shared databases (S4's rule) and
+/// has a permit for the command's time limit; then runs the request once.
+pub async fn serve(ws: &Path, from: &str, r: Request, runner: &dyn Runner) -> Served {
+    let local = match super::role::Local::load(ws) {
+        Ok(l) => l,
+        Err(e) => return Served::Refused(format!("the [swarm] settings cannot be read: {e:#}")),
+    };
+    if !local.cfg.enabled {
+        return Served::Refused("swarm-off: [swarm] enabled = false on this node; nothing is forwarded".into());
+    }
+    if let Err(why) = bounded(&r) {
+        return Served::Refused(why);
+    }
+    if r.caller.node != from {
+        return Served::Refused(format!("the request states node {} but comes from {from}", r.caller.node));
+    }
+    if matches!(r.caller.role, StatedRole::Chat { .. } | StatedRole::UnscopedChat) {
+        return Served::Refused("a WhatsApp chat session does not run on a worker; its commands are not forwarded".into());
+    }
+    let Ok(timing) = local.cfg.timing() else { return Served::Refused("the [swarm] timing cannot be read".into()) };
+    if let Err(n) = super::role::shared_writes_with(ws, &local) {
+        return Served::NotPrimary { primary: n.primary, why: n.why };
+    }
+    let highest = super::role::load(ws).ok().flatten().map(|a| a.highest_term).unwrap_or(0);
+    if r.term > highest {
+        return Served::NotPrimary { primary: None, why: format!("the worker has seen term {}, newer than this node's {highest}", r.term) };
+    }
+    let action = super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max: timing.forward_timeout };
+    if let Err(refusal) = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &action) {
+        return Served::NotPrimary { primary: None, why: format!("this node has no permit: {}", refusal.text()) };
+    }
+    let token = match crate::approvals::random_hex(16) {
+        Ok(t) => t,
+        Err(e) => return Served::Refused(format!("{e:#}")),
+    };
+    match begin(ws, &r, from, &token, timing.forward_keep).await {
+        Ok(Begun::New) => {}
+        Ok(Begun::Done(outcome)) => return Served::Ok(Answer { outcome, repeated: true, primary: local.node }),
+        Ok(Begun::Running) => return Served::InProgress,
+        Ok(Begun::Mismatch) => return Served::Refused("the request id is recorded for another request".into()),
+        Err(e) => return Served::Refused(format!("the request record cannot be written: {e:#}")),
+    }
+    let job = Job { command: r.command, args: r.args.clone(), stdin: r.stdin.clone(), limit_ms: timing.forward_timeout.as_millis() as u64 };
+    let statement = RunStatement { id: r.id.clone(), token, caller: r.caller.clone() };
+    let outcome = match runner.run(ws, &job, &statement).await {
+        Ok(o) => o,
+        Err(e) => Outcome { code: 70, stdout: String::new(), stderr: format!("nucleus: {e:#}\n"), cut: false },
+    };
+    if let Err(e) = finish(ws, &r.id, &outcome).await {
+        tracing::warn!(id = %r.id, err = %format!("{e:#}"), "swarm forward: the outcome could not be stored");
+    }
+    Served::Ok(Answer { outcome, repeated: false, primary: local.node })
+}
+
+/// Text of at most [`MAX_OUTPUT_BYTES`], cut at a character boundary.
+fn bounded_text(b: &[u8]) -> (String, bool) {
+    let s = String::from_utf8_lossy(b);
+    if s.len() <= MAX_OUTPUT_BYTES {
+        return (s.into_owned(), false);
+    }
+    let mut end = MAX_OUTPUT_BYTES;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}\n{CUT_NOTE}\n", &s[..end]), true)
+}
+
+/// [`RUN_COMMAND`]: read the job, check it with the family's own parser and
+/// the caller statement, run `<exe> <family> <path…> <args…>` (an argument
+/// list, no shell) with the data on its standard input, and print the
+/// [`Outcome`] as JSON. `tree` gives each family's parser.
+pub async fn run_job(ws: &Path, exe: &Path, tree: fn(&str) -> Option<clap::Command>) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut raw = Vec::new();
+    tokio::io::stdin().take((MAX_STDIN_BYTES + MAX_ARGS * MAX_ARG_BYTES + 4096) as u64 * 2).read_to_end(&mut raw).await?;
+    let job: Job = serde_json::from_slice(&raw).context("the job")?;
+    let statement: RunStatement =
+        serde_json::from_str(&std::env::var(crate::proc_tree::ENV_FORWARDED).context("the caller statement")?).context("the caller statement")?;
+    let refuse = |why: String| Outcome { code: 2, stdout: String::new(), stderr: format!("nucleus: refused on the primary: {why}\n"), cut: false };
+    let e = job.command.entry();
+    let outcome = match tree(e.family).map(|t| parse(t, e.family, &job.command.argv(&job.args)[1..])) {
+        None => refuse(format!("{} has no parser here", e.family)),
+        Some(Err(err)) => refuse(err.to_string()),
+        Some(Ok(p)) => match check(job.command, &p, &statement.caller) {
+            Err(why) => refuse(why),
+            Ok(wants_stdin) if wants_stdin != job.stdin.is_some() => refuse("standard input does not match the arguments".into()),
+            Ok(_) => {
+                let mut cmd = tokio::process::Command::new(exe);
+                cmd.args(job.command.argv(&job.args))
+                    .current_dir(ws)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                let mut child = cmd.spawn().context("starting the command")?;
+                let mut si = child.stdin.take().context("standard input")?;
+                if let Some(data) = &job.stdin {
+                    si.write_all(data.as_bytes()).await?;
+                }
+                drop(si);
+                match tokio::time::timeout(Duration::from_millis(job.limit_ms), child.wait_with_output()).await {
+                    Ok(out) => {
+                        let out = out?;
+                        let (stdout, c1) = bounded_text(&out.stdout);
+                        let (stderr, c2) = bounded_text(&out.stderr);
+                        Outcome { code: out.status.code().unwrap_or(1), stdout, stderr, cut: c1 || c2 }
+                    }
+                    Err(_) => Outcome {
+                        code: 124,
+                        stdout: String::new(),
+                        stderr: format!("nucleus: the command did not end within {} s on the primary and was stopped\n", job.limit_ms / 1000),
+                        cut: false,
+                    },
+                }
+            }
+        },
+    };
+    let mut o = tokio::io::stdout();
+    o.write_all(&serde_json::to_vec(&outcome)?).await?;
+    o.flush().await?;
+    Ok(())
+}
+
+// ── the worker ───────────────────────────────────────────────────────────
+
+/// Why a command did not run on a worker (named errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardError {
+    /// The subcommand stays refused on a worker.
+    Refused { command: String, why: String },
+    /// The arguments or the caller cannot be forwarded.
+    NotForwardable { command: String, why: String },
+    /// The caller could not be decided.
+    UnknownCaller(String),
+    /// No usable stored answer names a primary.
+    NoPrimary(String),
+    /// The primary is not in `[nodes] peers`.
+    NotAPeer(String),
+    /// The primary did not answer.
+    Unreachable { primary: String, why: String },
+    /// The node asked (and the one it named) is not the primary.
+    NotPrimary { asked: String, why: String },
+    /// The request is recorded as running on the primary.
+    InProgress(String),
+    /// The primary refused the request.
+    PrimaryRefused { primary: String, why: String },
+    /// A forwarded command's own process is never forwarded again.
+    Chained,
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { command, why } => write!(f, "forward-refused: `{command}` does not run on a worker: {why}"),
+            Self::NotForwardable { command, why } => write!(f, "forward-refused: `{command}` cannot be forwarded to the primary: {why}"),
+            Self::UnknownCaller(why) => write!(f, "forward-refused: the caller cannot be decided ({why})"),
+            Self::NoPrimary(why) => write!(f, "forward-no-primary: no usable answer names a primary ({why}); the command did not run and nothing was queued"),
+            Self::NotAPeer(p) => write!(f, "forward-no-primary: the primary {p} is not in [nodes] peers; the command did not run and nothing was queued"),
+            Self::Unreachable { primary, why } => {
+                write!(f, "forward-unreachable: the primary {primary} cannot be reached ({why}); the command did not run and nothing was queued")
+            }
+            Self::NotPrimary { asked, why } => write!(f, "forward-not-primary: {asked} is not the primary ({why}); the command did not run"),
+            Self::InProgress(p) => write!(f, "forward-in-progress: {p} runs this request or ended it without an outcome; it is not run again"),
+            Self::PrimaryRefused { primary, why } => write!(f, "forward-refused: the primary {primary} refused the command: {why}"),
+            Self::Chained => write!(f, "forward-refused: this node is not the primary and a forwarded command is not forwarded again"),
+        }
+    }
+}
+
+impl std::error::Error for ForwardError {}
+
+/// What a command does at start on this node.
+#[derive(Debug)]
+pub enum Start {
+    /// Runs here as usual.
+    Run,
+    /// Runs here on the replica; the line is printed on standard error.
+    Replica(String),
+    /// Forward it.
+    Forward(Box<Request>),
+}
+
+/// Decide at start. `tree` is the family's parser (`None`: not a family).
+/// Runs on every node; with `[swarm]` off, or on the node that may write
+/// the shared databases, every command runs as usual.
+pub async fn decide(ws: &Path, family: &str, args: &[String], tree: Option<clap::Command>) -> std::result::Result<Start, ForwardError> {
+    let Some(tree) = tree.filter(|_| is_family(family)) else { return Ok(Start::Run) };
+    let primary = match super::role::shared_writes(ws) {
+        Ok(()) => return Ok(Start::Run),
+        Err(n) => n,
+    };
+    // Help, a wrong argument: the family's own parser prints it.
+    let Ok(p) = parse(tree, family, args) else { return Ok(Start::Run) };
+    let Some(e) = entry(family, &p.path) else {
+        return Err(ForwardError::Refused { command: format!("{family} {}", p.path.join(" ")), why: "it is not in the list of commands on a worker".into() });
+    };
+    let name = || std::iter::once(family.to_string()).chain(p.path.iter().cloned()).collect::<Vec<_>>().join(" ");
+    match e.class {
+        Class::Local => Ok(Start::Replica(replica_line(ws, family, primary.primary.as_deref()).await)),
+        Class::Refused(why) => Err(ForwardError::Refused { command: name(), why: why.into() }),
+        Class::Forward(cmd) => {
+            if std::env::var(crate::proc_tree::ENV_SESSION).ok().as_deref() == Some(crate::proc_tree::SESSION_FORWARDED) {
+                return Err(ForwardError::Chained);
+            }
+            let local = super::role::Local::load(ws).map_err(|e| ForwardError::NoPrimary(format!("{e:#}")))?;
+            let caller = crate::caller::detect(ws).await.map_err(|e| ForwardError::UnknownCaller(format!("{e:#}")))?;
+            let stated = ForwardedCaller::of(&caller, &local.node).ok_or_else(|| match &caller.role {
+                crate::caller::Role::Unknown(why) => ForwardError::UnknownCaller(why.clone()),
+                _ => ForwardError::UnknownCaller("unknown".into()),
+            })?;
+            let wants_stdin = check(cmd, &p, &stated).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
+            let stdin = if wants_stdin { Some(read_stdin().map_err(|why| ForwardError::NotForwardable { command: name(), why })?) } else { None };
+            let term = super::role::load(ws).ok().flatten().map(|a| a.highest_term).unwrap_or(0);
+            let id = crate::approvals::random_hex(16).map_err(|e| ForwardError::NotForwardable { command: name(), why: format!("{e:#}") })?;
+            let r = Request { id, command: cmd, args: p.rest.clone().unwrap_or_default(), stdin, caller: stated, term };
+            bounded(&r).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
+            Ok(Start::Forward(Box::new(r)))
+        }
+    }
+}
+
+fn read_stdin() -> std::result::Result<String, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin().take(MAX_STDIN_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| format!("reading standard input: {e}"))?;
+    if buf.len() > MAX_STDIN_BYTES {
+        return Err(format!("standard input is larger than {MAX_STDIN_BYTES} bytes"));
+    }
+    String::from_utf8(buf).map_err(|_| "standard input is not UTF-8 text".to_string())
+}
+
+/// The replica line of a reading command on a worker.
+pub async fn replica_line(ws: &Path, family: &str, primary: Option<&str>) -> String {
+    let db = FAMILIES.iter().find(|(f, _)| *f == family).map(|(_, d)| *d).unwrap_or("the shared databases");
+    let last = super::store::list(ws)
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().filter(|c| c.direction == "received" && c.db == db).map(|c| c.at_wall).max());
+    let when = match last.and_then(chrono::DateTime::from_timestamp_millis) {
+        Some(t) => format!("its last clone completed at {}", t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S %:z")),
+        None => "no clone of it has completed yet".into(),
+    };
+    let from = primary.map(|p| format!(" of the primary {p}")).unwrap_or_default();
+    format!("nucleus: this node is a worker; {db} here is a replica{from}: {when}")
+}
+
+/// The primary named by this worker's stored answer.
+pub fn named_primary(ws: &Path) -> std::result::Result<String, ForwardError> {
+    match super::role::shared_writes(ws) {
+        Ok(()) => Err(ForwardError::NoPrimary("this node may write the shared databases itself".into())),
+        Err(n) => n.primary.ok_or(ForwardError::NoPrimary(n.why)),
+    }
+}
+
+/// Send `r` to `primary`, with `clients` by node name. A refusal that
+/// names another primary is retried there once; a request that got no
+/// answer is sent again once with the same id (the primary runs it once).
+pub async fn send(r: &Request, primary: &str, clients: &[crate::node::client::NodeClient], limit: Duration) -> std::result::Result<Answer, ForwardError> {
+    use crate::node::client::NodeAnswered;
+    let mut target = primary.to_string();
+    let (mut moved, mut resent) = (false, false);
+    loop {
+        let client = clients.iter().find(|c| c.node() == target).ok_or_else(|| ForwardError::NotAPeer(target.clone()))?;
+        match client.forward(r, limit + Duration::from_secs(15)).await {
+            Ok(a) => return Ok(a),
+            Err(e) => match e.downcast_ref::<NodeAnswered>() {
+                Some(n) if n.status == 409 && n.message.starts_with(IN_PROGRESS) => return Err(ForwardError::InProgress(target)),
+                Some(n) if n.status == 409 => match parse_not_primary(&n.message) {
+                    Some(Some(other)) if !moved && other != target => {
+                        moved = true;
+                        target = other;
+                    }
+                    _ => return Err(ForwardError::NotPrimary { asked: target, why: n.message.clone() }),
+                },
+                Some(n) => return Err(ForwardError::PrimaryRefused { primary: target, why: n.message.clone() }),
+                None if !resent => {
+                    resent = true;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                None => return Err(ForwardError::Unreachable { primary: target, why: format!("{e:#}") }),
+            },
+        }
+    }
+}
+
+/// At the start of `nucleus <family> <args…>`: run as usual, run on the
+/// replica with the replica line, or forward and return the exit status to
+/// use. The one call site is `nucleus/src/main.rs`.
+pub async fn at_start(ws: &Path, family: &str, args: &[String], tree: Option<clap::Command>) -> std::result::Result<Option<i32>, ForwardError> {
+    match decide(ws, family, args, tree).await? {
+        Start::Run => Ok(None),
+        Start::Replica(line) => {
+            eprintln!("{line}");
+            Ok(None)
+        }
+        Start::Forward(r) => {
+            let primary = named_primary(ws)?;
+            let settings = crate::config::Settings::load().map_err(|e| ForwardError::NoPrimary(format!("settings: {e:#}")))?;
+            let clients = crate::node::client::clients(&settings).map_err(|e| ForwardError::Unreachable { primary: primary.clone(), why: format!("{e:#}") })?;
+            let limit = settings.swarm.timing().map(|t| t.forward_timeout).unwrap_or(Duration::from_secs(60));
+            let a = send(&r, &primary, &clients, limit).await?;
+            print_outcome(&a.outcome);
+            Ok(Some(a.outcome.code))
+        }
+    }
+}
+
+/// The command's own output, as text; nothing else of it is read.
+pub fn print_outcome(o: &Outcome) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(o.stdout.as_bytes());
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().write_all(o.stderr.as_bytes());
+}

@@ -2,7 +2,8 @@
 //! its clones, sent and received ("Each node keeps the file of its last
 //! completed clone, sent or received": the files are under
 //! `memory/swarm/sent/<peer>/` and the replicas themselves; this database
-//! records when and in which term). Per machine, never cloned.
+//! records when and in which term). Per machine, never cloned. Package S4b
+//! adds the primary's record of forwarded commands (`forwarded`).
 
 use std::path::Path;
 
@@ -11,7 +12,8 @@ use sqlx::SqlitePool;
 
 pub const DB_PATH: &str = "memory/swarm.db";
 
-pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+crate::migrate::Migration {
     version: 1,
     name: "adr049-s5-clones",
     step: crate::migrate::Step::Sql(
@@ -25,7 +27,25 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration
             PRIMARY KEY (peer, db, direction)
         )",
     ),
-}];
+},
+// Package S4b: the primary's record of the commands workers forwarded,
+// each id kept with its outcome for `[swarm] forward_keep`.
+crate::migrate::Migration {
+    version: 2,
+    name: "adr049-s4b-forwarded",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE forwarded (
+            id             TEXT PRIMARY KEY,
+            node           TEXT NOT NULL,
+            request_sha256 TEXT NOT NULL,
+            token_sha256   TEXT NOT NULL,
+            state          TEXT NOT NULL CHECK (state IN ('running', 'done')),
+            outcome        TEXT,
+            at_wall        INTEGER NOT NULL
+        )",
+    ),
+},
+];
 
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };

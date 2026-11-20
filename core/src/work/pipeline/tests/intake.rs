@@ -696,7 +696,7 @@ fn the_transcript_preview_is_guarded_and_bounded() {
 #[test]
 fn intake_latest_has_two_callers_and_no_text() {
     use crate::caller::{Caller, Role};
-    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None };
     assert_eq!(crate::cmd::intake::latest_caller(&me).unwrap(), None);
     let dm = Caller { role: Role::Chat { origin: "whatsapp-dm".into(), chat: "chat".into() }, in_session: true, ..me.clone() };
     assert_eq!(crate::cmd::intake::latest_caller(&dm).unwrap().as_deref(), Some("chat"));

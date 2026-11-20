@@ -275,8 +275,7 @@ mod tests {
             worker: Some("ab".into()),
             session_id: None,
             automation: None,
-            node: None,
-        });
+            node: None, forwarded: None });
         let op_session = Origin::OperatorSession { session_id: None };
         assert!(authorize(&Origin::Terminal, &Cmd::Serve).is_ok());
         assert!(authorize(&Origin::Detached, &Cmd::Serve).is_ok());

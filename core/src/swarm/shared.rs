@@ -3,8 +3,8 @@
 //!
 //! - **shared**: the primary writes it; package S5 clones it to every
 //!   worker every few seconds; on a worker it opens read-only
-//!   (`crate::db`, [`super::role::shared_writes`]) and a command that writes
-//!   it is refused at start ([`refuse_writing_command`]).
+//!   (`crate::db`, [`super::role::shared_writes`]); a command that writes
+//!   it is forwarded to the primary or refused ([`super::forward`]).
 //! - **per machine**: every node writes its own; never cloned, never made
 //!   read-only by the role. Each has a written reason.
 //!
@@ -104,58 +104,6 @@ pub fn shared_name(name: &str) -> Option<&'static str> {
     shared_names().find(|n| *n == name)
 }
 
-// ── commands that write a shared database (ruling D-S4.1) ────────────────
-
-/// The command families that write a shared database, each with the
-/// subcommands that only read (allowed on a worker). Every other
-/// subcommand of a listed family writes and is refused on a worker. A
-/// command not listed here writes no shared database, or is a control job's
-/// command (package S6 gates those).
-pub const WRITING_FAMILIES: &[(&str, &[&str])] = &[
-    ("reminders", &["list", "show", "history"]),
-    ("tasks", &["list", "status", "output"]),
-    ("work", &["list", "show"]),
-    ("intake", &["show", "latest"]),
-    ("skills", &[]),
-    ("agents", &["list"]),
-    ("events", &["list"]),
-    ("services", &["show"]),
-];
-
-/// Whether `nucleus <name> <args…>` writes a shared database (ruling
-/// D-S4.1). Subcommands are the first argument that does not start with
-/// `-`; `skills suggestions list|show` and `agents knowledge list|show`
-/// read.
-pub fn writes_shared(name: &str, args: &[String]) -> bool {
-    let Some((_, reads)) = WRITING_FAMILIES.iter().find(|(f, _)| *f == name) else { return false };
-    let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
-    let Some(first) = words.first() else { return false };
-    if matches!(*first, "help" | "--help") {
-        return false;
-    }
-    if reads.contains(first) {
-        return false;
-    }
-    // A nested read: `skills suggestions list`, `agents knowledge show`.
-    if let Some(second) = words.get(1) {
-        if matches!(*second, "list" | "show" | "status" | "history") {
-            return false;
-        }
-    }
-    true
-}
-
-/// The one refusal of a writing command on a worker (ruling D-S4.1).
-/// Package S4b replaces this function's body with a forward of the command
-/// to the primary; its callers stay. `Ok(())` when this node may write the
-/// shared databases or the command writes none.
-pub fn refuse_writing_command(ws: &Path, name: &str, args: &[String]) -> Result<(), super::role::NotPrimary> {
-    if !writes_shared(name, args) {
-        return Ok(());
-    }
-    super::role::shared_writes(ws)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,17 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn writing_commands_are_told_from_reading_ones() {
-        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(writes_shared("reminders", &a(&["add", "--at", "now"])));
-        assert!(!writes_shared("reminders", &a(&["list"])));
-        assert!(!writes_shared("reminders", &a(&["show", "4"])));
-        assert!(writes_shared("tasks", &a(&["start", "--title", "x"])));
-        assert!(!writes_shared("tasks", &a(&["list"])));
-        assert!(writes_shared("skills", &a(&["suggestions", "accept", "3"])));
-        assert!(!writes_shared("skills", &a(&["suggestions", "list"])));
-        assert!(!writes_shared("swarm", &a(&["status"])));
-        assert!(!writes_shared("reminders", &[]));
+    fn kinds_and_names() {
         assert_eq!(kind_of(Path::new("/x/memory/reminders.db")), Some(Kind::Shared));
         assert!(matches!(kind_of(Path::new("/x/memory/approvals.db")), Some(Kind::Machine(_))));
         assert_eq!(kind_of(Path::new("/x/other/reminders.db")), None);

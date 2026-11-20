@@ -837,6 +837,12 @@ rsync_sha256 = ""
 clone_every = "10s"
 clone_timeout = "30s"
 receive_timeout = "60s"
+# Commands on a worker (package S4b): a writing command of a listed family is
+# forwarded to the primary's node daemon and runs there within
+# forward_timeout; the primary keeps each request's id with its outcome for
+# forward_keep, so a repeated request gets the stored outcome.
+forward_timeout = "60s"
+forward_keep = "24h"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

@@ -3080,6 +3080,14 @@ pub struct SwarmConfig {
     /// the time to check and rename).
     #[serde(default = "d_swarm_receive_timeout")]
     pub receive_timeout: String,
+    /// Package S4b: the time limit of one command a worker forwards to the
+    /// primary (the primary's permit must cover it).
+    #[serde(default = "d_swarm_forward_timeout")]
+    pub forward_timeout: String,
+    /// Package S4b: how long the primary keeps a forwarded request's id
+    /// with its outcome, so a repeated id gets the stored outcome.
+    #[serde(default = "d_swarm_forward_keep")]
+    pub forward_keep: String,
     /// Package S2b: during a decider outage the primary continues while
     /// every other node of the list promises to take no permit. False: the
     /// strict case only.
@@ -3179,6 +3187,12 @@ fn d_swarm_clone_timeout() -> String {
 fn d_swarm_receive_timeout() -> String {
     "60s".into()
 }
+fn d_swarm_forward_timeout() -> String {
+    "60s".into()
+}
+fn d_swarm_forward_keep() -> String {
+    "24h".into()
+}
 
 impl Default for SwarmConfig {
     fn default() -> Self {
@@ -3206,6 +3220,8 @@ pub struct SwarmTiming {
     pub clone_every: std::time::Duration,
     pub clone_timeout: std::time::Duration,
     pub receive_timeout: std::time::Duration,
+    pub forward_timeout: std::time::Duration,
+    pub forward_keep: std::time::Duration,
 }
 
 impl SwarmTiming {
@@ -3246,6 +3262,8 @@ impl SwarmConfig {
             clone_every: parse_duration(&self.clone_every).context("clone_every")?,
             clone_timeout: parse_duration(&self.clone_timeout).context("clone_timeout")?,
             receive_timeout: parse_duration(&self.receive_timeout).context("receive_timeout")?,
+            forward_timeout: parse_duration(&self.forward_timeout).context("forward_timeout")?,
+            forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
         })
     }
 
@@ -3297,6 +3315,9 @@ impl SwarmConfig {
         }
         if t.clone_timeout.is_zero() || t.clone_every.is_zero() || t.receive_timeout <= t.clone_timeout {
             bail!("clone_every and clone_timeout must be more than 0, and receive_timeout longer than clone_timeout");
+        }
+        if t.forward_timeout.is_zero() || t.forward_keep < t.forward_timeout * 10 {
+            bail!("forward_timeout must be more than 0, and forward_keep at least ten times forward_timeout");
         }
         if !swarm_proto::keys::valid_public_key(&self.decider_key) {
             bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");

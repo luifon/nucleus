@@ -71,6 +71,10 @@ pub const ENV_AUTOMATION: &str = "NUCLEUS_AUTOMATION";
 /// control plane: the node's name. Its approval requests go to the control
 /// plane through the daemon, never to this machine's store (ADR-040).
 pub const ENV_NODE_WORKER: &str = "NUCLEUS_NODE_WORKER";
+/// ADR-049 S4b: the session kind of a command a node daemon runs for a
+/// worker (`nucleus swarm forwarded`), and the caller statement it carries.
+pub const SESSION_FORWARDED: &str = "forwarded";
+pub const ENV_FORWARDED: &str = "NUCLEUS_FORWARDED_CALLER";
 
 /// The variables that identify a Nucleus session. A process Nucleus starts
 /// outside a session (the detached task worker, a tmux server) must not
@@ -83,6 +87,7 @@ pub const SESSION_VARS: &[&str] = &[
     crate::caller::ENV_CLAUDE_SESSION,
     ENV_AUTOMATION,
     ENV_NODE_WORKER,
+    ENV_FORWARDED,
 ];
 
 /// One process of the tree, as the classifier needs it.
@@ -135,6 +140,9 @@ pub struct NucleusSession {
     /// [`ENV_NODE_WORKER`] of the session's start environment: the node
     /// daemon that runs this worker for a control plane.
     pub node: Option<String>,
+    /// [`ENV_FORWARDED`] of the start environment: the caller statement of
+    /// a forwarded command (ADR-049 S4b), with [`SESSION_FORWARDED`].
+    pub forwarded: Option<String>,
 }
 
 impl NucleusSession {
@@ -183,6 +191,7 @@ fn nucleus_of(node: &Node, env: &BTreeMap<String, String>) -> Option<NucleusSess
         session_id: node.session_id.clone(),
         automation: nonempty(env, ENV_AUTOMATION),
         node: nonempty(env, ENV_NODE_WORKER),
+        forwarded: nonempty(env, ENV_FORWARDED),
     })
 }
 

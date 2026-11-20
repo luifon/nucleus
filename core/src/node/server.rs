@@ -559,6 +559,7 @@ pub struct NodeState {
     pub(super) run_slots: Arc<tokio::sync::Semaphore>,
     /// The data clone's receiving side (ADR-049 S5, `POST /v1/swarm/clone`).
     clone_receiver: Arc<dyn crate::swarm::receive::CloneReceiver>,
+    forward_runner: Arc<dyn crate::swarm::forward::Runner>,
 }
 
 /// One approval ask a hook waits on.
@@ -689,10 +690,20 @@ impl NodeState {
             runs: std::sync::Mutex::new(HashMap::new()),
             run_slots: Arc::new(tokio::sync::Semaphore::new(max_runs)),
             clone_receiver: Arc::new(crate::swarm::receive::ProcessReceiver),
+            forward_runner: Arc::new(crate::swarm::forward::ProcessRunner {
+                exe: std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("nucleus")),
+            }),
         })
     }
 
     /// The clone route's receiver (tests: a fake).
+    /// ADR-049 S4b: the runner of forwarded commands (tests give their own).
+    pub fn with_forward_runner(self: Arc<Self>, r: Arc<dyn crate::swarm::forward::Runner>) -> Arc<Self> {
+        let mut s = Arc::try_unwrap(self).ok().expect("with_forward_runner before the state is shared");
+        s.forward_runner = r;
+        Arc::new(s)
+    }
+
     pub fn with_clone_receiver(self: Arc<Self>, r: Arc<dyn crate::swarm::receive::CloneReceiver>) -> Arc<Self> {
         let mut s = Arc::try_unwrap(self).ok().expect("with_clone_receiver before the state is shared");
         s.clone_receiver = r;
@@ -1231,6 +1242,30 @@ async fn swarm_clone(State(state): State<Arc<NodeState>>, axum::Extension(Caller
         .header(axum::http::header::UPGRADE, UPGRADE_PROTOCOL)
         .body(axum::body::Body::empty())
         .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response"))
+}
+
+/// ADR-049 S4b: a worker's command, run here when this node is the primary
+/// (S4's rule and a permit), once per request id (`swarm::forward::serve`).
+/// The sender is the authenticated caller.
+async fn swarm_forward(
+    State(state): State<Arc<NodeState>>,
+    axum::Extension(CallerName(caller)): axum::Extension<CallerName>,
+    body: axum::body::Bytes,
+) -> Response {
+    use crate::swarm::forward::{serve, Request, Served};
+    let Ok(r) = serde_json::from_slice::<Request>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "not a forwarded command");
+    };
+    let (id, command) = (r.id.clone(), r.command);
+    let served = serve(&state.workspace_root, &caller, r, state.forward_runner.as_ref()).await;
+    tracing::info!(caller = %caller, id = %id, command = ?command, status = served.status_text().0, "node: forwarded command");
+    match served {
+        Served::Ok(a) => Json(a).into_response(),
+        other => {
+            let (code, text) = other.status_text();
+            err(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), text)
+        }
+    }
 }
 
 pub(super) fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -1834,6 +1869,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/clones/{id}/run", post(super::clones::run).get(super::clones::run_status))
         .route("/v1/clones/{id}", axum::routing::delete(super::clones::delete))
         .route("/v1/swarm/clone", post(swarm_clone))
+        .route(crate::swarm::forward::ROUTE, post(swarm_forward))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -2570,8 +2606,7 @@ pub(crate) mod tests {
             worker: Some(TASK.into()),
             session_id: Some(sid.into()),
             automation: None,
-            node: node.map(str::to_string),
-        })
+            node: node.map(str::to_string), forwarded: None })
     }
 
     #[test]

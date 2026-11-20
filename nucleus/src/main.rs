@@ -187,14 +187,26 @@ async fn run_main() -> Result<()> {
         }
         return Err(e);
     }
-    // ADR-049 S4 (ruling D-S4.1): on a worker, a command that writes a
-    // shared database is refused at start with the primary's name. One
-    // function; package S4b replaces it with a forward to the primary.
-    {
+    // ADR-049 S4b (ruling D-S4.1): on a worker, a command of a family that
+    // writes a shared database runs on the replica (reading), is forwarded
+    // to the primary (its output and exit status come back), or stays
+    // refused with its reason (core/src/swarm/forward.rs, TABLE).
+    if nucleus_core::swarm::forward::is_family(&name) {
         let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        for root in &roots {
-            nucleus_core::swarm::shared::refuse_writing_command(root, &name, &args).map_err(anyhow::Error::new)?;
+        // The workspace the command itself uses; settings that cannot be
+        // read leave the command to report it.
+        if let Some(root) = nucleus_core::config::Settings::load().ok().and_then(|s| s.workspace_root().ok()) {
+            if let Some(code) = nucleus_core::swarm::forward::at_start(&root, &name, &args, family_tree(&name)).await.map_err(anyhow::Error::new)? {
+                std::process::exit(code);
+            }
         }
+    }
+    // ADR-049 S4b: one forwarded command on the primary, started by the node
+    // daemon with the caller statement in its environment (hidden).
+    if name == nucleus_core::swarm::forward::RUN_COMMAND {
+        nucleus_core::init_tracing_stderr();
+        let ws = nucleus_core::config::Settings::load()?.workspace_root()?;
+        return nucleus_core::swarm::forward::run_job(&ws, &std::env::current_exe()?, family_tree).await;
     }
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
@@ -306,6 +318,22 @@ async fn run_main() -> Result<()> {
     }
 }
 
+/// The parser of each family a worker forwards or runs on the replica
+/// (ADR-049 S4b).
+fn family_tree(name: &str) -> Option<clap::Command> {
+    Some(match name {
+        "reminders" => reminders::command_tree(),
+        "tasks" => nucleus_core::cmd::tasks::command_tree(),
+        "work" => nucleus_core::cmd::work::command_tree(),
+        "intake" => nucleus_core::cmd::intake::command_tree(),
+        "skills" => nucleus_core::cmd::skills::command_tree(),
+        "agents" => nucleus_core::cmd::agents::command_tree(),
+        "events" => nucleus_core::cmd::events::command_tree(),
+        "services" => nucleus_core::cmd::services::command_tree(),
+        _ => return None,
+    })
+}
+
 /// The subcommand of `nucleus deploy …`, past its global options (`--root
 /// <dir>` or `--root=<dir>`, review N-L5): `deploy --root X move …` is a
 /// move as much as `deploy move --root X …`.
@@ -339,5 +367,26 @@ mod deploy_gate_tests {
         assert_eq!(deploy_subcommand(&v(&["--root=/w", "move"])).as_deref(), Some("move"));
         assert_eq!(deploy_subcommand(&v(&["--root", "/w", "units", "write"])).as_deref(), Some("units"));
         assert_eq!(deploy_subcommand(&v(&["--root"])), None);
+    }
+}
+
+#[cfg(test)]
+mod forward_table_tests {
+    /// ADR-049 S4b: every subcommand of every family a worker forwards or
+    /// runs on the replica is in the table (core has no reminders parser).
+    #[test]
+    fn every_subcommand_of_every_family_is_forwarded_local_or_refused() {
+        use nucleus_core::swarm::forward::{entry, leaves, FAMILIES, TABLE};
+        for (family, _) in FAMILIES {
+            let tree = super::family_tree(family).expect("a parser for every family");
+            let paths = leaves(&tree);
+            for p in &paths {
+                assert!(entry(family, p).is_some(), "`{family} {}` is neither forwarded, local nor refused on a worker", p.join(" "));
+            }
+            for e in TABLE.iter().filter(|e| e.family == *family) {
+                let p: Vec<String> = e.path.iter().map(|s| s.to_string()).collect();
+                assert!(paths.contains(&p), "the table names `{family} {}`, which does not exist", p.join(" "));
+            }
+        }
     }
 }

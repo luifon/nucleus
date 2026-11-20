@@ -525,7 +525,7 @@ mod tests {
     }
 
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false, forwarded_from: None }
     }
 
     fn start() -> Cmd {
@@ -628,4 +628,10 @@ mod pipeline_task_tests {
         assert!(super::refuse_pipeline_task(Some("cli"), "general").is_ok());
         assert!(super::refuse_pipeline_task(None, "report").is_ok());
     }
+}
+
+/// The command tree of this family (ADR-049 S4b: every subcommand is
+/// forwarded, run on the replica, or refused on a worker; a test checks it).
+pub fn command_tree() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
 }

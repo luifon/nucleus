@@ -347,7 +347,10 @@ Other subcommands:
 
 Delivery is once-per-minute by the `reminders-tick` job (`tools/jobs.toml`:
 a launchd plist on the Mac, a systemd timer on Linux), on the machine that
-runs the control plane (ADR-047); a node refuses `reminders`. A reminder due at 16:45:00 fires somewhere in
+runs the control plane (ADR-047); a node refuses `reminders`. With `[swarm]`
+on (ADR-049 S4b), on a worker `reminders add|cancel|pause|resume|set-title`
+are forwarded to the primary and run there, or fail with a named
+`forward-…` error; `list|show|history` read the local replica. A reminder due at 16:45:00 fires somewhere in
 [16:45:00, 16:45:59]. **Fire-late policy:** if `next_fire_at` is in
 the past (laptop closed, missed minute, whatever) the next tick fires
 it anyway — one delivery, then advance to the next future match.
@@ -568,7 +571,10 @@ by a JSON array of edits (`{"old": …, "new": …}` or
 `{"append_to_section": "<heading line>", "new": …}`; use this for a large
 skill). `--kind create` without `--base` for a missing skill. It follows the
 rule above: from a pipeline worker or a turn that read an agent message it
-waits for the operator.
+waits for the operator. With `[swarm]` on (ADR-049 S4b), on a worker `skills suggest`,
+`skills revert` and `skills suggestions accept|reject|edit` are forwarded
+to the primary or fail with a named `forward-…` error; give file contents
+on standard input (`--file -`), since a path names this machine's file.
 
 When invoking `/skill-creator create`, **name the destination path in
 the prompt** rather than letting the model infer it. Example:
@@ -643,6 +649,9 @@ JSON-parsed numbers.
   `[nodes] enabled` (ADR-047) a task the operator starts may be placed with
   `--host <node>` or `--requires <key>` (`app:Mail`, `needs:mac`, …); a
   chat session cannot pass them, and its tasks stay on the control plane.
+  With `[swarm]` on (ADR-049 S4b), on a worker `tasks start|cancel` are
+  forwarded to the primary under the caller this machine detects, or fail
+  with a named `forward-…` error; nothing is queued.
 - The tasks CLI, `session-send` and the WhatsApp send scripts decide what a
   caller may do from the process tree: the start environment of the
   outermost ancestor that carries `NUCLEUS_SESSION` (`core/src/caller.rs`,
@@ -745,7 +754,11 @@ JSON-parsed numbers.
   and the block. Other `WHATSAPP_ALLOWED_DM_JIDS` entries are contacts the
   bot chats with, never the operator.
   The terminal keeps explicit commands; the dashboard has its board and
-  explicit routes too (see the dashboard bullet below).
+  explicit routes too (see the dashboard bullet below). With `[swarm]` on
+  (ADR-049 S4b), on a worker `work start|reply|approve-plan|cancel|retry|release`
+  and `nucleus intake --words` are forwarded to the primary or fail with a
+  named `forward-…` error; `work interpret-latest` and `work tick` are
+  refused there.
   A `#n` message, a quote of a pipeline message or an answer within 15
   minutes of a DM question goes straight to the interpreter; any other DM
   message goes to the DM chat session, which gets a code-built block of

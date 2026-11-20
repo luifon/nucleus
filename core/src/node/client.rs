@@ -308,6 +308,13 @@ impl NodeClient {
         resp.upgrade().await.with_context(|| format!("taking over the connection to node {}", self.peer.name))
     }
 
+    /// ADR-049 S4b: forward a worker's command to this node (the primary).
+    pub async fn forward(&self, r: &crate::swarm::forward::Request, timeout: Duration) -> Result<crate::swarm::forward::Answer> {
+        self.call(reqwest::Method::POST, crate::swarm::forward::ROUTE, Some(serde_json::to_value(r)?), timeout)
+            .await?
+            .with_context(|| format!("node {} answered no outcome", self.peer.name))
+    }
+
     async fn call_some<T: DeserializeOwned>(
         &self,
         method: reqwest::Method,

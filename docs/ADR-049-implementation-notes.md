@@ -9140,10 +9140,10 @@ start with `NotPrimary` ("this node is a worker; the primary is <name>"),
 except its reading subcommands (`reminders list|show|history`, `tasks
 list|status|output`, `work list|show`, `intake show|latest`, `events list`,
 `services show`, and any `<family> <noun> list|show|status|history`). One
-function and one error type; package S4b replaces the body with a forward
-to the primary. The control jobs' commands (`reminders due`, `work tick`,
-`services check`) are refused the same way on a worker until package S6
-makes them exit 0.
+function and one error type; package S4b replaced it with
+`swarm::forward::at_start` (see "Package S4b: commands on a worker"). The
+control jobs' commands (`reminders due`, `work tick`, `services check`) are
+refused the same way on a worker until package S6 makes them exit 0.
 
 ### Tests
 
@@ -9331,3 +9331,181 @@ then run (1)–(4) and record the times here.
 
 With `[swarm] enabled = false`: none. The new job `swarm-clone` is installed
 on every role and stays idle; `memory/swarm.db` is created only by a clone.
+
+## Package S4b: commands on a worker
+
+Ruling D-S4.1 gives S4b one line; the coordinator's brief of this package
+is its specification. After the live move the operator's terminal and
+coding sessions run on a machine that is a worker, and CLAUDE.md tells his
+sessions to run `nucleus reminders add`, `tasks start`, `work …`, `intake
+--words` and `skills suggestions …` directly. S4 refused all of them there.
+
+### What runs where
+
+`core/src/swarm/forward.rs` `TABLE` lists every subcommand of every family
+that writes a shared database, each with one class. A test in the nucleus
+crate (`forward_table_tests`, which has every family's parser) walks each
+family's command tree and fails on a subcommand that is not listed or a
+listed one that does not exist; a core test does the same for the core
+families.
+
+| Family | Forwarded to the primary | Local, on the replica | Refused on a worker (reason) |
+|---|---|---|---|
+| reminders | add, set-condition, set-fallback-cmd, set-title, cancel, pause, resume | list, show, history | authorize (records commands under this machine's approvals key after a confirmation typed on its terminal); due (control job, S6) |
+| tasks | start, cancel | list, status, output | sweep (checks the control plane's own task processes; control job, S6); run (internal) |
+| work | start, reply, approve-plan, cancel, retry, release | list, show | tick (control job, S6); interpret-latest (reads the WhatsApp DM chat session's current turn, which runs only on the primary) |
+| intake | `--words` | show, latest | — |
+| skills | suggest, revert, suggestions accept, reject, edit | suggestions list, show | — |
+| agents | knowledge accept, reject, edit, suggest; auto on, off; review decide | list, knowledge list, show, auto list, track-record, review list, trust list | knowledge draft, size-review (a checkout of this machine); reviews, auto run, auto digest, review run (control jobs, S6); trust knowledge, registry, reviewer (record the SHA-256 of a file on the machine that runs the agents) |
+| events | emit | list | — |
+| services | — | show | check (control job, S6) |
+
+A reading subcommand prints one code-owned line on standard error, then
+runs as usual: "nucleus: this node is a worker; <db> here is a replica of
+the primary <name>: its last clone completed at <local time>" (or "no clone
+of it has completed yet"), from the worker's own `memory/swarm.db`.
+
+### The request
+
+`Request` (signed JSON): a random id (32 hex), the `Command` (a closed enum,
+one value per forwarded subcommand), the argument words after the
+subcommand (never a command line), standard input as text when an argument
+is `-`, the stated caller, and the highest term the worker has seen.
+Arguments are parsed on the worker by the family's own parser (the clap
+tree), checked by `forward::check`, and parsed and checked again on the
+primary before the command's own parser runs a third time. The check
+refuses: `--workspace-root` and `--brief-file` (a folder or file of the
+calling machine), `--file`/`--edits` with a path (give `-` and the content
+on standard input), an option before the subcommand, a chat role, more than
+one argument reading standard input, and (see below) a session setting a
+reminder command. Bounds: 64 arguments of 16 KiB, standard input 160 KiB
+(the daemon's body limit is 256 KiB); each command keeps its own limits.
+
+### The caller: kind and scope
+
+The worker decides the caller with `caller::detect` (the process tree, as
+for every command) and states it (`ForwardedCaller`: role, in-session, hop,
+agent; `Unknown` is never forwarded). On the primary the daemon starts
+`nucleus swarm-forwarded` with `NUCLEUS_SESSION=forwarded` and
+`NUCLEUS_FORWARDED_CALLER` (the request id, a one-time token, the
+statement) in its start environment and the job on standard input; that
+process checks the job and runs `nucleus <family> <path…> <args…>` as an
+argument list. In the command, `caller::caller_for` sees the forwarded
+ancestor and returns exactly the statement with `forwarded_from = <node>`
+(the new caller kind), never the daemon's own process tree (a daemon
+started from a terminal is not the operator for what it runs). The
+statement counts only while `memory/swarm.db` holds its request as running
+with that token's hash, as a chat scope counts only while whatsapp.db holds
+its token; otherwise the caller is unknown. The command's own environment
+can only restrict (`NUCLEUS_TASK_WORKER` makes it a worker task).
+
+So every existing check of the command applies the primary's rules to the
+stated kind and scope: a worker task's `tasks start` is refused by the
+tasks CLI there, an operator session's `intake --words` is refused by
+intake's terminal-only rule, another Nucleus session's `work cancel` by the
+work CLI. The primary grants no more than the request states and no more
+than its own rule allows. The kinds that exist on a worker: the operator's
+terminal and his own coding sessions, task workers the node daemon runs,
+other Nucleus sessions of that machine, and detached processes (its jobs).
+No WhatsApp chat session runs on a worker (the bot is a control job), so a
+chat role is refused on both sides.
+
+One extra rule: a reminder condition or fallback command set by a session
+waits for an ADR-040 approval on the session's own machine (the request is
+routed through that machine's process tree), so from a worker only the
+operator's terminal sets one (`reminders add --condition|--fallback-cmd`,
+`set-condition`, `set-fallback-cmd`); it records at once, as on the
+primary.
+
+### On the primary: the route
+
+`POST /v1/swarm/forward` on the node daemon: the signed node protocol, the
+instance-kind rule, the in-flight and body limits of every route. The
+signer broker signs it with no task when the body is a bounded request
+stating its own node. `swarm::forward::serve` refuses, in order: `[swarm]`
+off (403 `swarm-off`); a request out of bounds, stating another node than
+the authenticated sender, or with a chat role (403); this node may not
+write the shared databases by S4's rule (409 `not-primary primary=<name the
+answer names>`); the worker has seen a newer term than this node (409); no
+permit for `forward_timeout` (409, `primary=-`). A worker that gets a 409
+naming another node retries there once.
+
+### Exactly once
+
+Every request carries a random id. `memory/swarm.db` table `forwarded`
+(migration 2) records id, sender, a hash of the request, the token's hash,
+running/done and the outcome; `INSERT … ON CONFLICT DO NOTHING` decides the
+first. A repeated id from the same sender for the same request gets the
+stored outcome (`repeated: true`) without a second run; while it runs, or
+when a run ended without an outcome, the answer is 409 `in-progress` and it
+is not run again; the same id for another request is refused. Rows are kept
+for `[swarm] forward_keep` (default 24 h, at least ten times
+`forward_timeout`, default 60 s). The worker sends a request that got no
+answer once more with the same id, so a lost answer does not add a second
+reminder or start a second task. The record is per machine: after a change
+of primary a retry reaches a node without the row (the command's effects,
+in the shared databases, reach it with the next clone).
+
+### Nothing is queued
+
+With no usable answer naming a primary, a primary that is not in `[nodes]
+peers`, or one that does not answer, the command fails with a named error
+(`forward-no-primary`, `forward-unreachable`, `forward-not-primary`,
+`forward-in-progress`, `forward-refused`) and runs nowhere. A queued
+operator command that ran minutes later, after he had done the same another
+way, would act twice. A forwarded command's own process is never forwarded
+again.
+
+### Output
+
+The command's standard output and standard error, each up to 64 KiB (cut
+with a code-owned note), and its exit status, as text. The worker prints
+them and exits with that status; it parses nothing else.
+
+### The residual (trust)
+
+A worker that is compromised can sign requests for every forwarded command
+with the operator's kind (its signing key, through its broker, states any
+caller): reminders add/set-condition/set-fallback-cmd/set-title/cancel/
+pause/resume, tasks start/cancel, work start/reply/approve-plan/cancel/
+retry/release, intake `--words`, skills suggest/revert/suggestions
+accept/reject/edit, agents knowledge accept/reject/edit/suggest, auto
+on/off, review decide, events emit. Before the move this machine (the Mac)
+is the primary: everything it runs there today (these commands as the
+operator's terminal, every other command, the databases themselves) is
+already in reach of a compromised Mac. After the move it is in reach of
+these listed commands on the primary, not of the refused ones, the control
+jobs, the primary's files or its approvals key. A reminder condition from a
+forwarded terminal statement runs on the primary without an approval: the
+largest single item of the list.
+
+### Tests
+
+Core (`swarm::tests::s4b`, a test daemon `homelab` and the worker `mac`'s
+signed client on localhost, a recording runner): one run per id and the
+stored outcome for a repeated id, the token valid only while it runs, the
+same id for another request refused; the stated caller cannot be raised
+(another node, a chat role, a bad id refused before anything runs; a worker
+task's statement reaches the runner as a worker task); the forwarded
+process's caller in the process (the statement with `forwarded_from`; a
+forged token or no statement: unknown); the primary changed between the
+answer and the request (a newer term; an answer naming another node: the
+retry at that node); an unreachable primary; `[swarm]` off on both sides;
+what a worker refuses before sending; the table against the core parsers.
+The nucleus crate (`tests/forward_it.rs`, the real binary): one command of
+every forwarded family through `serve` → `nucleus swarm-forwarded` →
+`nucleus <family> …` under the stated caller detected from the real
+process tree: reminders add (and the repeated id), a session's condition
+refused, events emit with the body on standard input, tasks start as a
+worker task (refused by the tasks CLI), work cancel as another session
+(refused by the work CLI), intake from an operator session (refused by
+intake), skills and agents decisions answered by their own code, and a job
+the primary's parser refuses. Every test has a time limit.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none (no node is a worker; `at_start`
+returns at once). With it on: the two new settings `forward_timeout` and
+`forward_keep` (defaults in `nucleus.toml.example`), `memory/swarm.db`
+migration 2 on the primary, and the node daemon must run on the primary
+(it does for ADR-047). No job, no template and no new listener.

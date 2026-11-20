@@ -125,8 +125,7 @@ fn only_the_node_daemon_may_serve_the_socket() {
         worker: Some(TASK.into()),
         session_id: Some(SID.into()),
         automation: None,
-        node: Some("homelab".into()),
-    });
+        node: Some("homelab".into()), forwarded: None });
     assert!(check_daemon_origin(&worker).is_err(), "a listener the worker started");
 }
 

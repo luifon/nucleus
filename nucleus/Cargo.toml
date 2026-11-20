@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 nucleus-core = { workspace = true }
 reminders = { workspace = true }
+clap = { version = "4", features = ["derive"] }
 distiller = { path = "../chores/distiller" }
 skill-gap-learner = { path = "../chores/skill-gap-learner" }
 vault-check = { path = "../chores/vault-check" }
@@ -30,3 +31,4 @@ anyhow = { workspace = true }
 sqlx = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
+swarm-proto = { path = "../swarm/proto" }

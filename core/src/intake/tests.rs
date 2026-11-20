@@ -200,7 +200,7 @@ async fn the_intake_link_is_reserved_for_intakes_start() {
 #[test]
 fn intake_and_alerts_need_the_operators_terminal() {
     use crate::caller::{Caller, Role};
-    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None };
     assert!(crate::cmd::intake::check_operator(&me).is_ok());
     assert!(me.may_start_alert());
     for c in [

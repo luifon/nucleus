@@ -768,7 +768,8 @@ async fn s4_with_the_swarm_off_every_database_is_writable() {
         sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await.unwrap();
         pool.close().await;
         crate::db::admit(&db).await.unwrap();
-        assert!(super::shared::refuse_writing_command(ws.path(), "reminders", &["add".into()]).is_ok());
+        let start = super::forward::decide(ws.path(), "tasks", &["cancel".into(), "x".into()], Some(crate::cmd::tasks::command_tree())).await.unwrap();
+        assert!(matches!(start, super::forward::Start::Run), "{start:?}");
     })
     .await
     .expect("time limit");
@@ -814,10 +815,15 @@ async fn s4_each_database_kind_on_a_worker_and_a_primary() {
         let mp = crate::db::open(&machine).await.unwrap();
         sqlx::query("INSERT INTO m VALUES (1)").execute(&mp).await.unwrap();
         mp.close().await;
-        // The command refusal (ruling D-S4.1).
-        let e = super::shared::refuse_writing_command(ws, "reminders", &["add".into(), "--at".into(), "now".into()]).unwrap_err();
-        assert_eq!(e.primary.as_deref(), Some("node-b"));
-        assert!(super::shared::refuse_writing_command(ws, "reminders", &["list".into()]).is_ok());
+        // Commands on a worker (ruling D-S4.1, package S4b): a refused one
+        // names its reason, a reading one runs on the replica.
+        let tree = || Some(crate::cmd::tasks::command_tree());
+        let e = super::forward::decide(ws, "tasks", &["sweep".into()], tree()).await.unwrap_err();
+        assert!(e.to_string().starts_with("forward-refused: `tasks sweep`"), "{e}");
+        match super::forward::decide(ws, "tasks", &["list".into()], tree()).await.unwrap() {
+            super::forward::Start::Replica(line) => assert!(line.contains("tasks.db here is a replica of the primary node-b"), "{line}"),
+            other => panic!("{other:?}"),
+        }
         // Back to primary in term 5: writable again.
         store_named(ws, &f.k, &answer("node-a", Some("node-a"), 5, 3, InstanceKind::Test), &f.clock, 5, Some(5));
         let pool = crate::db::open(&shared).await.unwrap();
@@ -918,4 +924,382 @@ fn s5_a_worker_that_becomes_primary_refuses_the_old_primary() {
     // the lower term.
     f.clock.advance(120 * S);
     assert_eq!(check(ws, &f.local, &f.clock, "work.db", "node-b", 4), Err(R::NotThePrimary { sender: "node-b".into(), primary: Some("node-a".into()) }));
+}
+
+// ── package S4b: commands on a worker ───────────────────────────────────────
+
+mod s4b {
+    use super::*;
+    use crate::caller::{ForwardedCaller, StatedRole};
+    use crate::node::client::tests::{client, start};
+    use crate::node::server::tests::test_node_cfg;
+    use crate::node::sign::Signer;
+    use crate::swarm::forward::{self, Answer, ForwardError, Job, Outcome, Request, RunStatement, Runner};
+    use std::sync::{Arc, Mutex};
+
+    /// A workspace of node `name` (a live instance, like the test daemon).
+    fn ws_of(name: &str, enabled: bool, decider_key: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        std::fs::write(
+            d.path().join("nucleus.toml"),
+            format!(
+                "[swarm]\nenabled = {enabled}\ndecider_key = \"{decider_key}\"\ninternet_probe = \"127.0.0.1:9\"\nkey_file = \"{}\"\n[nodes]\nname = \"{name}\"\n",
+                d.path().join("report.key").display()
+            ),
+        )
+        .unwrap();
+        d
+    }
+
+    /// Store an answer to `to` naming `primary`, sent now on this machine's
+    /// clocks (the primary's permit is checked on them).
+    fn answer_now(ws: &Path, k: &SigningKey, to: &str, primary: Option<&str>, term: u64) {
+        let clock = swarm_proto::clock::SystemClock;
+        let mut a = answer(to, primary, term, term, InstanceKind::Live);
+        a.validity_ms = 600_000;
+        let s = StoredAnswer {
+            format: role::ANSWER_FORMAT,
+            answer: wire::seal(k, &a),
+            sent_at_boot_ms: clock.now().as_millis() as u64,
+            boot_id: clock.boot_id().unwrap(),
+            sent_at_wall: clock.wall_ms(),
+            received_at_wall: clock.wall_ms(),
+            highest_term: term,
+            named_term: (primary == Some(to)).then_some(term),
+        };
+        role::store(ws, &s).unwrap();
+    }
+
+    /// Records each job and its statement; answers with the job's words.
+    #[derive(Default)]
+    struct Recorder {
+        runs: Mutex<Vec<(Job, RunStatement, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runner for Recorder {
+        async fn run(&self, ws: &Path, job: &Job, st: &RunStatement) -> anyhow::Result<Outcome> {
+            // While it runs, the statement's token is valid; afterwards not.
+            let valid = forward::token_ok(ws, &st.id, &st.token).await;
+            self.runs.lock().unwrap().push((job.clone(), st.clone(), valid));
+            Ok(Outcome { code: 3, stdout: format!("ran {}\n", job.command.argv(&job.args).join(" ")), stderr: "note\n".into(), cut: false })
+        }
+    }
+
+    fn operator(node: &str) -> ForwardedCaller {
+        ForwardedCaller { node: node.into(), role: StatedRole::Operator, in_session: false, inbound_hop: 0, agent: None }
+    }
+
+    fn request(id: &str, caller: ForwardedCaller) -> Request {
+        Request {
+            id: id.into(),
+            command: forward::Command::RemindersCancel,
+            args: vec!["7".into()],
+            stdin: None,
+            caller,
+            term: 3,
+        }
+    }
+
+    struct Pair {
+        primary: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+        k: SigningKey,
+        rec: Arc<Recorder>,
+        c: crate::node::client::NodeClient,
+    }
+
+    /// A primary `homelab` (a test daemon on localhost) and the worker
+    /// `mac`'s client of it.
+    async fn pair() -> Pair {
+        let (k, _) = key();
+        let primary = ws_of("homelab", true, &k.public_key_b64());
+        answer_now(primary.path(), &k, "homelab", Some("homelab"), 3);
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, _host) = test_node_cfg(dir.path(), primary.path(), &signer, 2, false, |_| {});
+        let rec = Arc::new(Recorder::default());
+        let addr = start(state.with_forward_runner(rec.clone())).await;
+        let c = client(addr, signer, "homelab.example-tailnet.ts.net", "mac");
+        Pair { primary, _dir: dir, k, rec, c }
+    }
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// The route runs a request once, with the authenticated sender's
+    /// statement and a token valid only while it runs; a repeated id gets
+    /// the stored outcome without a second run; the same id for another
+    /// request is refused.
+    #[tokio::test]
+    async fn a_request_runs_once_and_a_repeated_id_gets_the_stored_outcome() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let p = pair().await;
+            let a: Answer = forward::send(&request(ID, operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap();
+            assert_eq!(a.outcome.code, 3);
+            assert_eq!(a.outcome.stdout, "ran reminders cancel 7\n");
+            assert!(!a.repeated);
+            assert_eq!(a.primary, "homelab");
+            let again = forward::send(&request(ID, operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap();
+            assert!(again.repeated, "the stored outcome");
+            assert_eq!(again.outcome, a.outcome);
+            let (job, st, valid) = {
+                let runs = p.rec.runs.lock().unwrap();
+                assert_eq!(runs.len(), 1, "run once");
+                runs[0].clone()
+            };
+            assert_eq!(job.command, forward::Command::RemindersCancel);
+            assert_eq!(st.caller, operator("mac"));
+            assert!(valid, "the token is valid while the request runs");
+            assert!(!forward::token_ok(p.primary.path(), ID, &st.token).await, "and not after");
+            let mut other = request(ID, operator("mac"));
+            other.args = vec!["8".into()];
+            match forward::send(&other, "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err() {
+                ForwardError::PrimaryRefused { why, .. } => assert!(why.contains("another request"), "{why}"),
+                e => panic!("{e}"),
+            }
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// The stated caller is bounded: a statement for another node, a chat
+    /// role and a malformed id are refused before anything runs; a worker
+    /// task's statement reaches the runner as a worker task (the command's
+    /// own check on the primary refuses what a worker task may not do).
+    #[tokio::test]
+    async fn the_stated_caller_cannot_be_raised() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let p = pair().await;
+            let refused = |e: ForwardError| match e {
+                ForwardError::PrimaryRefused { why, .. } => why,
+                e => panic!("{e}"),
+            };
+            // Another node's statement: refused by the signer broker's rule
+            // (here: the daemon's own check of the sender).
+            let why = refused(forward::send(&request(ID, operator("node-c")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err());
+            assert!(why.contains("states node node-c but comes from mac"), "{why}");
+            let chat = ForwardedCaller { role: StatedRole::Chat { origin: "whatsapp-dm".into(), chat: "c".into() }, ..operator("mac") };
+            let why = refused(forward::send(&request(ID, chat), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err());
+            assert!(why.contains("chat session does not run on a worker"), "{why}");
+            let why = refused(forward::send(&request("XYZ", operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err());
+            assert!(why.contains("32 lowercase hex"), "{why}");
+            assert!(p.rec.runs.lock().unwrap().is_empty(), "nothing ran");
+            let worker = ForwardedCaller { role: StatedRole::Worker { task_id: Some("t1".into()) }, in_session: true, ..operator("mac") };
+            forward::send(&request(ID, worker.clone()), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap();
+            assert_eq!(p.rec.runs.lock().unwrap()[0].1.caller, worker, "exactly the stated kind");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// The forwarded process's caller is the statement while the primary's
+    /// record holds it, an unknown caller otherwise, and never the daemon's
+    /// own process tree; the command's own environment only restricts.
+    #[tokio::test]
+    async fn the_forwarded_caller_kind_in_the_process() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            use crate::caller::Role;
+            use crate::proc_tree::{NucleusSession, Origin, SESSION_FORWARDED};
+            let p = pair().await;
+            // A running request with a known token, through the route's
+            // record: a runner that checks the caller in the middle.
+            struct Probe(Mutex<Vec<crate::caller::Caller>>);
+            #[async_trait::async_trait]
+            impl Runner for Probe {
+                async fn run(&self, ws: &Path, _job: &Job, st: &RunStatement) -> anyhow::Result<Outcome> {
+                    let origin = |s: Option<String>| {
+                        Origin::Nucleus(NucleusSession {
+                            pid: 1,
+                            kind: SESSION_FORWARDED.into(),
+                            agent: None,
+                            scope: None,
+                            worker: None,
+                            session_id: None,
+                            automation: None,
+                            node: None,
+                            forwarded: s,
+                        })
+                    };
+                    let good = serde_json::to_string(st).unwrap();
+                    let mut forged = st.clone();
+                    forged.token = "0".repeat(32);
+                    let mut out = vec![crate::caller::caller_for(ws, &origin(Some(good)), None).await];
+                    out.push(crate::caller::caller_for(ws, &origin(Some(serde_json::to_string(&forged).unwrap())), None).await);
+                    out.push(crate::caller::caller_for(ws, &origin(None), None).await);
+                    self.0.lock().unwrap().extend(out);
+                    Ok(Outcome { code: 0, stdout: String::new(), stderr: String::new(), cut: false })
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+            let (state, _host) = test_node_cfg(dir.path(), p.primary.path(), &signer, 2, false, |_| {});
+            let probe = Arc::new(Probe(Mutex::new(vec![])));
+            let addr = start(state.with_forward_runner(probe.clone())).await;
+            let c = client(addr, signer, "homelab.example-tailnet.ts.net", "mac");
+            let session = ForwardedCaller { in_session: true, inbound_hop: 1, ..operator("mac") };
+            forward::send(&request(ID, session), "homelab", &[c], LIMIT).await.unwrap();
+            let seen = probe.0.lock().unwrap().clone();
+            assert_eq!(seen[0].role, Role::Operator);
+            assert!(seen[0].in_session && seen[0].inbound_hop == 1 && !seen[0].is_human_terminal(), "the stated scope, not more");
+            assert_eq!(seen[0].forwarded_from.as_deref(), Some("mac"));
+            assert!(matches!(seen[1].role, Role::Unknown(_)), "a forged token: {:?}", seen[1].role);
+            assert!(matches!(seen[2].role, Role::Unknown(_)), "no statement: {:?}", seen[2].role);
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// A node that is not the primary refuses and names the primary its
+    /// answer names; the worker retries there once (here: not a peer, the
+    /// named error). A worker that saw a newer term than the primary's is
+    /// refused too (the primary changed between the worker's answer and
+    /// the request). Without a permit (the answer expired): refused.
+    #[tokio::test]
+    async fn the_primary_changed_between_the_answer_and_the_request() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let p = pair().await;
+            let mut newer = request(ID, operator("mac"));
+            newer.term = 4;
+            match forward::send(&newer, "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err() {
+                ForwardError::NotPrimary { asked, why } => {
+                    assert_eq!(asked, "homelab");
+                    assert!(why.contains("primary=- : the worker has seen term 4"), "{why}");
+                }
+                e => panic!("{e}"),
+            }
+            answer_now(p.primary.path(), &p.k, "homelab", Some("node-c"), 4);
+            let mut r = request(ID, operator("mac"));
+            r.term = 4;
+            match forward::send(&r, "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err() {
+                ForwardError::NotAPeer(n) => assert_eq!(n, "node-c", "retried at the named primary"),
+                e => panic!("{e}"),
+            }
+            assert!(p.rec.runs.lock().unwrap().is_empty(), "nothing ran");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// An unreachable primary: the named error after one resend with the
+    /// same id; nothing is queued (no record on the worker).
+    #[tokio::test]
+    async fn an_unreachable_primary_is_a_named_error() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+            let c = client(addr, signer, "homelab.example-tailnet.ts.net", "mac");
+            let e = forward::send(&request(ID, operator("mac")), "homelab", &[c], Duration::from_secs(2)).await.unwrap_err();
+            assert!(matches!(e, ForwardError::Unreachable { .. }), "{e}");
+            assert!(e.to_string().starts_with("forward-unreachable: the primary homelab cannot be reached"), "{e}");
+            assert!(e.to_string().contains("nothing was queued"));
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// `[swarm]` off on the node asked: refused, nothing runs; on a worker
+    /// with `[swarm]` off every command runs as usual.
+    #[tokio::test]
+    async fn with_the_swarm_off_nothing_is_forwarded() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let p = pair().await;
+            let toml = std::fs::read_to_string(p.primary.path().join("nucleus.toml")).unwrap().replace("enabled = true", "enabled = false");
+            std::fs::write(p.primary.path().join("nucleus.toml"), toml).unwrap();
+            match forward::send(&request(ID, operator("mac")), "homelab", std::slice::from_ref(&p.c), LIMIT).await.unwrap_err() {
+                ForwardError::PrimaryRefused { why, .. } => assert!(why.starts_with("swarm-off"), "{why}"),
+                e => panic!("{e}"),
+            }
+            assert!(p.rec.runs.lock().unwrap().is_empty());
+            let w = ws_of("mac", false, "");
+            let tree = || Some(crate::cmd::tasks::command_tree());
+            for args in [vec!["start", "--title", "x", "--brief", "y"], vec!["sweep"], vec!["list"]] {
+                let args: Vec<String> = args.into_iter().map(String::from).collect();
+                assert!(matches!(forward::decide(w.path(), "tasks", &args, tree()).await.unwrap(), forward::Start::Run));
+            }
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// On a worker: a non-listed command path is refused by name; the
+    /// arguments that name this machine's files or folders, a chat role and
+    /// a session setting a reminder condition are not forwarded.
+    #[tokio::test]
+    async fn what_a_worker_refuses_before_sending() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (k, _) = key();
+            let w = ws_of("mac", true, &k.public_key_b64());
+            answer_now(w.path(), &k, "mac", Some("homelab"), 3);
+            let tasks = || Some(crate::cmd::tasks::command_tree());
+            let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            // Refused subcommands, by name.
+            let e = forward::decide(w.path(), "tasks", &a(&["run", "x"]), tasks()).await.unwrap_err();
+            assert!(e.to_string().contains("`tasks run` does not run on a worker: internal"), "{e}");
+            // A reading one: the replica line names the primary.
+            match forward::decide(w.path(), "tasks", &a(&["status", "x"]), tasks()).await.unwrap() {
+                forward::Start::Replica(l) => assert!(l.contains("replica of the primary homelab: no clone of it has completed yet"), "{l}"),
+                o => panic!("{o:?}"),
+            }
+            // Help and parse errors: the command prints them itself.
+            assert!(matches!(forward::decide(w.path(), "tasks", &a(&["--help"]), tasks()).await.unwrap(), forward::Start::Run));
+            // The argument checks, with the family's parser.
+            let parse = |args: &[&str]| forward::parse(crate::cmd::tasks::command_tree(), "tasks", &a(args)).unwrap();
+            let op = operator("mac");
+            let e = forward::check(forward::Command::TasksStart, &parse(&["start", "--title", "t", "--brief-file", "/x"]), &op).unwrap_err();
+            assert!(e.contains("--brief-file names a file of this machine"), "{e}");
+            let e = forward::check(forward::Command::TasksStart, &parse(&["start", "--title", "t", "--brief", "b", "--workspace-root", "/x"]), &op).unwrap_err();
+            assert!(e.contains("--workspace-root"), "{e}");
+            let e = forward::check(forward::Command::TasksStart, &parse(&["--workspace-root", "/x", "start", "--title", "t", "--brief", "b"]), &op).unwrap_err();
+            assert!(e.contains("option before the subcommand") || e.contains("--workspace-root"), "{e}");
+            assert_eq!(forward::check(forward::Command::TasksStart, &parse(&["start", "--title", "t", "--brief", "-"]), &op), Ok(true));
+            assert_eq!(forward::check(forward::Command::TasksStart, &parse(&["start", "--title", "t", "--brief", "b"]), &op), Ok(false));
+            let e = forward::check(forward::Command::TasksCancel, &parse(&["start", "--title", "t", "--brief", "b"]), &op).unwrap_err();
+            assert!(e.contains("is not `tasks cancel`"), "{e}");
+            let chat = ForwardedCaller { role: StatedRole::UnscopedChat, ..operator("mac") };
+            assert!(forward::check(forward::Command::TasksCancel, &parse(&["cancel", "x"]), &chat).is_err());
+            let skills = |args: &[&str]| forward::parse(crate::cmd::skills::command_tree(), "skills", &a(args)).unwrap();
+            let e = forward::check(forward::Command::SkillsEdit, &skills(&["suggestions", "edit", "3", "--file", "/tmp/x"]), &op).unwrap_err();
+            assert!(e.contains("--file names a file of this machine"), "{e}");
+            assert_eq!(forward::check(forward::Command::SkillsEdit, &skills(&["suggestions", "edit", "3", "--file", "-"]), &op), Ok(true));
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Every subcommand of the core families is in the table (the
+    /// reminders family is checked in the nucleus crate, which has its
+    /// parser), every table entry exists, and each forwarded command has
+    /// one entry.
+    #[test]
+    fn every_core_subcommand_is_forwarded_local_or_refused() {
+        let trees = [
+            ("tasks", crate::cmd::tasks::command_tree()),
+            ("work", crate::cmd::work::command_tree()),
+            ("intake", crate::cmd::intake::command_tree()),
+            ("skills", crate::cmd::skills::command_tree()),
+            ("agents", crate::cmd::agents::command_tree()),
+            ("events", crate::cmd::events::command_tree()),
+            ("services", crate::cmd::services::command_tree()),
+        ];
+        for (family, tree) in trees {
+            let leaves = forward::leaves(&tree);
+            for path in &leaves {
+                assert!(forward::entry(family, path).is_some(), "`{family} {}` is neither forwarded, local nor refused on a worker", path.join(" "));
+            }
+            for e in forward::TABLE.iter().filter(|e| e.family == family) {
+                let p: Vec<String> = e.path.iter().map(|s| s.to_string()).collect();
+                assert!(leaves.contains(&p), "the table names `{family} {}`, which does not exist", p.join(" "));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for e in forward::TABLE {
+            if let forward::Class::Forward(c) = e.class {
+                assert!(seen.insert(c), "{c:?} twice");
+            }
+        }
+    }
 }

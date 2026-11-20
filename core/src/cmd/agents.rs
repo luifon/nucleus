@@ -393,7 +393,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role, in_session: bool) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session }
+        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session, forwarded_from: None }
     }
 
     #[test]
@@ -426,4 +426,10 @@ mod tests {
         let reacting = Caller { inbound_hop: 1, ..caller(Role::Operator, false) };
         assert!(may_file_for(&reacting, None, None, &p).is_err());
     }
+}
+
+/// The command tree of this family (ADR-049 S4b: every subcommand is
+/// forwarded, run on the replica, or refused on a worker; a test checks it).
+pub fn command_tree() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
 }

@@ -154,3 +154,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         (None, None) => bail!("give --words <text> (or - for stdin), or a subcommand (show, latest)"),
     }
 }
+
+/// The command tree of this family (ADR-049 S4b: every subcommand is
+/// forwarded, run on the replica, or refused on a worker; a test checks it).
+pub fn command_tree() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}

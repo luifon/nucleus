@@ -2332,7 +2332,7 @@ mod agent_fire_tests {
     #[test]
     fn only_the_operators_terminal_adds_an_agent_fire() {
         use nucleus_core::caller::{Caller, Role};
-        let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+        let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None };
         assert!(super::agent_fire_caller(&me).is_ok());
         // Review B-02: the request `add` takes is built only with the check.
         let fields = |agent: Option<&str>| super::AddFields {
@@ -2966,4 +2966,10 @@ mod start_failure_alert_tests {
         let other = anyhow::anyhow!("{}", "y".repeat(300));
         assert_eq!(fire_failure_reason(&other), truncate(&"y".repeat(300), 200));
     }
+}
+
+/// The command tree of this family (ADR-049 S4b: every subcommand is
+/// forwarded, run on the replica, or refused on a worker; a test checks it).
+pub fn command_tree() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
 }

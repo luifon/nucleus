@@ -1976,6 +1976,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "backup",
+ "clap",
  "delete-guard",
  "deploy",
  "discord",
@@ -1989,6 +1990,7 @@ dependencies = [
  "serde_json",
  "skill-gap-learner",
  "sqlx",
+ "swarm-proto",
  "tempfile",
  "tokio",
  "vault-check",

@@ -189,6 +189,8 @@ pub enum Route {
     SwarmPromise,
     /// ADR-049 S5: the data clone's stream to a worker.
     SwarmClone,
+    /// ADR-049 S4b: a worker's command forwarded to the primary.
+    SwarmForward,
 }
 
 impl Route {
@@ -256,6 +258,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("POST", "/v1/sessions") => return Some(Route::Spawn),
         ("POST", "/v1/swarm/promise") => return Some(Route::SwarmPromise),
         ("POST", "/v1/swarm/clone") => return Some(Route::SwarmClone),
+        ("POST", crate::swarm::forward::ROUTE) => return Some(Route::SwarmForward),
         _ => {}
     }
     let rest = path.strip_prefix("/v1/sessions/")?;
@@ -365,6 +368,18 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
         let r: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
         if crate::swarm::shared::shared_name(&r.db).is_none() {
             bail!("{} is not a shared database", r.db);
+        }
+        return Ok(());
+    }
+    // ADR-049 S4b: a forwarded command names no task; it is a request of
+    // the listed form, within its bounds. Who may forward it was decided by
+    // the caller check of the command on this worker; the primary applies
+    // its own rules again to the stated caller.
+    if matches!(route, Route::SwarmForward) {
+        let r: crate::swarm::forward::Request = serde_json::from_str(&req.body).context("the forwarded command is not one")?;
+        crate::swarm::forward::bounded(&r).map_err(|why| anyhow::anyhow!(why))?;
+        if r.caller.node != req.caller {
+            bail!("the forwarded command states another node");
         }
         return Ok(());
     }

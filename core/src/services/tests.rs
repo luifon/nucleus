@@ -145,7 +145,7 @@ async fn an_outage_opens_after_failures_ends_after_passes_and_has_one_notice() {
 #[test]
 fn no_caller_may_start_work_with_an_alert_but_the_operators_terminal() {
     use crate::caller::{Caller, Role};
-    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None };
     std::env::set_var("NUCLEUS_JOB", JOB);
     for c in [Caller { role: Role::Detached, ..me.clone() }, Caller { in_session: true, ..me.clone() }, Caller { role: Role::Worker { task_id: None }, ..me.clone() }] {
         assert!(!c.may_start_alert(), "{:?}", c.role);

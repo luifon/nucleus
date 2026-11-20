@@ -106,6 +106,8 @@ pub enum ActionKind {
     SessionPrompt,
     /// A request to the login broker (from the workspace-side client).
     BrokerRequest,
+    /// Package S4b: a command a worker forwarded, run on the primary.
+    ForwardedCommand,
     /// `nucleus swarm status`'s question "would an action get a permit".
     StatusProbe,
     /// A control tick: intake, the work tick (review S2-01; its maximum is

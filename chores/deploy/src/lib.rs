@@ -695,8 +695,7 @@ mod tests {
             worker: None,
             session_id: None,
             automation: None,
-            node: None,
-        });
+            node: None, forwarded: None });
         let op = Origin::OperatorSession { session_id: None };
         assert!(authorize(&nucleus, false, &cmd(&["units", "check"])).is_ok());
         assert!(authorize(&nucleus, false, &cmd(&["move", "status"])).is_ok());

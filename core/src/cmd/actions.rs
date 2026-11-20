@@ -126,7 +126,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session: false }
+        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None }
     }
 
     const OWN: &str = "5511900000001@s.whatsapp.net";

@@ -544,7 +544,7 @@ mod tests {
     }
 
     fn session(role: Role, agent: Option<&str>) -> caller::Caller {
-        caller::Caller { role, agent: agent.map(str::to_string), session_id: None, inbound_hop: 0, in_session: true }
+        caller::Caller { role, agent: agent.map(str::to_string), session_id: None, inbound_hop: 0, in_session: true, forwarded_from: None }
     }
 
     /// A temp workspace with a registry that owns the WhatsApp sessions.

@@ -575,7 +575,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false, forwarded_from: None }
     }
 
     #[tokio::test]
@@ -674,4 +674,10 @@ mod tests {
         assert_eq!(item_number("#12").unwrap(), 12);
         assert!(item_number("x").is_err());
     }
+}
+
+/// The command tree of this family (ADR-049 S4b: every subcommand is
+/// forwarded, run on the replica, or refused on a worker; a test checks it).
+pub fn command_tree() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
 }
