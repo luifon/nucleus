@@ -118,6 +118,12 @@ pub fn check_in(all: &[&Schema], schema: &Schema) -> Result<()> {
 pub async fn migrate(pool: &SqlitePool, schema: &Schema) -> Result<usize> {
     check_registered(schema)?;
     fence_pool(pool, schema).await?;
+    // ADR-049 S4: a shared database on a worker is opened query-only; its
+    // schema is the primary's, which the clone brings (nothing to migrate).
+    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only").fetch_one(pool).await.unwrap_or(0);
+    if query_only != 0 {
+        return Ok(0);
+    }
     migrate_steps(pool, schema.migrations).await
 }
 

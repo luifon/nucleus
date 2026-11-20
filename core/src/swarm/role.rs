@@ -53,6 +53,12 @@ pub struct StoredAnswer {
     /// "named for" survives a reporter restart).
     #[serde(default)]
     pub named_since_boot_ms: Option<u64>,
+    /// The latest term in which a stored answer named this node as primary
+    /// (package S4: a demoted primary keeps writing its own copy of the
+    /// shared databases in that term, [`shared_writes`]). Absent in files
+    /// written before S4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_term: Option<u64>,
 }
 
 /// Read the stored answer: Ok(None) when there is none.
@@ -139,4 +145,95 @@ pub enum Role {
     /// The stored answer names another node or nobody, or has expired, or
     /// cannot be used; `primary` as the answer says, when it is usable.
     NotPrimary { primary: Option<String>, term: u64, why: super::gate::Refusal },
+}
+
+// ── shared databases on a worker (package S4) ──────────────────────────────
+
+/// A shared database may not be written on this node (package S4): the
+/// node is not the primary of the highest term it has seen. The one error
+/// type of the refusal; package S4b replaces the command refusal with a
+/// forward to `primary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotPrimary {
+    /// The primary the stored answer names, when it names one.
+    pub primary: Option<String>,
+    /// Code-owned words: why this node is not the writer.
+    pub why: String,
+}
+
+impl std::fmt::Display for NotPrimary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.primary {
+            Some(p) => write!(f, "this node is a worker; the primary is {p}: shared databases are read-only here, run the command there"),
+            None => write!(f, "this node is not the primary ({}): shared databases are read-only here", self.why),
+        }
+    }
+}
+
+impl std::error::Error for NotPrimary {}
+
+/// Whether this node may write the shared databases (package S4). The rule,
+/// in one sentence: with `[swarm]` on, a node writes the shared databases
+/// only while the decider's last stored answer (signature checked, for this
+/// node, of the highest term it has seen) names this node, or names nobody
+/// in a term in which this node was named; in every other case (another
+/// node named, nobody named in a term this node was not named in, no
+/// answer, an answer that cannot be read or verified) they are read-only.
+/// The answer's validity does not take part: a primary whose validity ended
+/// without a newer answer (the strict case) keeps writing its own copy, the
+/// differences package S10 finds at its return; its sends are refused by the
+/// permit (S3) and nothing it writes reaches another node (S5's sender
+/// needs a permit). With `[swarm]` off: always allowed.
+pub fn shared_writes(ws: &Path) -> std::result::Result<(), NotPrimary> {
+    let local = match local_cached(ws) {
+        Ok(None) => return Ok(()),
+        Ok(Some(l)) => l,
+        Err(e) => return Err(NotPrimary { primary: None, why: format!("the [swarm] settings cannot be read: {e}") }),
+    };
+    shared_writes_with(ws, &local)
+}
+
+/// [`shared_writes`] with given settings (`[swarm]` on).
+pub fn shared_writes_with(ws: &Path, local: &Local) -> std::result::Result<(), NotPrimary> {
+    let no = |why: &str| NotPrimary { primary: None, why: why.to_string() };
+    let stored = match load(ws) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err(no("no answer from the decider has been stored")),
+        Err(_) => return Err(no("the stored answer cannot be read")),
+    };
+    if !swarm_proto::keys::valid_public_key(&local.cfg.decider_key) {
+        return Err(no("[swarm] decider_key is not set to the decider's public key"));
+    }
+    let Ok(a) = swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &stored.answer) else {
+        return Err(no("the stored answer's signature does not verify with the decider's key"));
+    };
+    if a.to != local.node {
+        return Err(no("the stored answer is for another node"));
+    }
+    if a.term < stored.highest_term {
+        return Err(no("the stored answer's term is lower than the highest term seen"));
+    }
+    match a.primary.as_deref() {
+        Some(p) if p == local.node => Ok(()),
+        Some(p) => Err(NotPrimary { primary: Some(p.to_string()), why: format!("the decider names {p} in term {}", a.term) }),
+        None if stored.named_term == Some(a.term) => Ok(()),
+        None => Err(no("the decider names nobody, and this node was not named in that term")),
+    }
+}
+
+/// The swarm settings of the workspace at `ws`, read once per process
+/// (`None`: the swarm is off). A process reads its settings at start; a
+/// change takes effect at its next start, as every other setting.
+fn local_cached(ws: &Path) -> Result<Option<Local>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Option<Local>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(ws) {
+        return Ok(v.clone());
+    }
+    let l = Local::load(ws)?;
+    let v = l.cfg.enabled.then_some(l);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(ws.to_path_buf(), v.clone());
+    Ok(v)
 }

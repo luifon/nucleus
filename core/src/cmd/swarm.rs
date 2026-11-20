@@ -34,6 +34,12 @@ pub enum Cmd {
     /// the WhatsApp bot's gate reads it (Node.js has no clock that counts
     /// sleep on macOS).
     Clock,
+    /// Whether this node may write the database `DB` (a file name under
+    /// `memory/`, package S4): exit 0 when it may, 75 with the reason when
+    /// it is a shared database on a node that is not its writer, 2 for a
+    /// name not in the list. The WhatsApp package asks this before it opens
+    /// a database while the swarm folder exists.
+    Writes { db: String },
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
@@ -57,6 +63,26 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
         }
         Cmd::Report => report::run(ws).await,
         Cmd::Clock => unreachable!("handled before the settings load"),
+        Cmd::Writes { db } => {
+            let Some(store) = crate::swarm::shared::store(&format!("memory/{db}")) else {
+                eprintln!("{db} is not a database of the shared list (core/src/swarm/shared.rs)");
+                std::process::exit(2);
+            };
+            if store.kind != crate::swarm::shared::Kind::Shared {
+                println!("{db}: per machine, writable");
+                return Ok(());
+            }
+            match crate::swarm::role::shared_writes(ws) {
+                Ok(()) => {
+                    println!("{db}: writable on this node");
+                    Ok(())
+                }
+                Err(np) => {
+                    eprintln!("{np}");
+                    std::process::exit(75);
+                }
+            }
+        }
         Cmd::Keygen => {
             let local = Local::load(ws)?;
             let public = swarm_proto::keys::SigningKey::create_file(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;

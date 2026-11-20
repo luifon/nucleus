@@ -187,6 +187,15 @@ async fn run_main() -> Result<()> {
         }
         return Err(e);
     }
+    // ADR-049 S4 (ruling D-S4.1): on a worker, a command that writes a
+    // shared database is refused at start with the primary's name. One
+    // function; package S4b replaces it with a forward to the primary.
+    {
+        let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+        for root in &roots {
+            nucleus_core::swarm::shared::refuse_writing_command(root, &name, &args).map_err(anyhow::Error::new)?;
+        }
+    }
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.

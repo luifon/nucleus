@@ -9056,3 +9056,111 @@ short unlock, by the handler's own check (test
 - The documents page shows previews only after the short unlock.
 - A pipeline repository seen first by a sandboxed session gets its binding
   stored at the next load by the dashboard, a tick or the terminal.
+## Package S4: shared databases on a worker
+
+§2.3's role switch for writes and §2.4: a worker's copy of a shared
+database is overwritten by the clone, so it is not written there.
+
+### The list
+
+`core/src/swarm/shared.rs` `STORES`: every database of the workspace with
+its kind. A test in `nucleus/src/schemas.rs` fails when a registered store
+has no kind, and one in `shared.rs` when a database path named by the
+WhatsApp package has none.
+
+- **shared** (the primary writes them; package S5 clones them; read-only
+  on a worker): `agent_messages.db`, `chat.db`, `chore_state.db`,
+  `discord.db`, `documents.db`, `gmail.db`, `intake.db`, `jobs.db`,
+  `news.db`, `reminders.db`, `services.db`, `skill_learner.db`, `tasks.db`,
+  `vault_check.db`, `whatsapp.db`, `work.db`.
+- **per machine** (each node writes its own; never cloned), with the reason
+  in the list: `approvals.db` and `reminder-commands.db` (MACs under this
+  machine's approvals key, ruling D-S5.3), `backup_offsite.db`,
+  `broker_waits.db` (the login broker of each machine), `machine_state.db`,
+  `session_index.db`, `usage.db` (built from this machine's own transcripts,
+  ADR-034), `vault_index.db`, `vault_sync.db`.
+
+When the capacity join is taken in, the main builder classifies the stores
+it adds or changes there: `models.db` (package C6: the providers' model
+lists; written by the daily job on the primary: shared), `usage.db` (package
+C5 stores the weekly limit readings there and the guard reads them on the
+primary: the kind above is per machine; with C5 it should be decided again),
+and `skill_learner.db` (shared here; its migrations 12 to 15 come with the
+join).
+
+### The rule, in one sentence
+
+With `[swarm]` on, a node writes the shared databases only while the
+decider's last stored answer (signature checked, for this node, of the
+highest term the node has seen) names this node, or names nobody in a term
+in which this node was named; in every other case (another node named,
+nobody named in a term this node was not named in, no answer, an answer
+that cannot be read or verified) they are read-only (`swarm::role::
+shared_writes`). The answer's validity takes no part. So a primary whose
+validity ended without a newer answer (the strict case: it reaches no
+decider) is not a primary for any outward action (the permit, S3) but keeps
+writing its own copy of the shared databases: its running task workers'
+rows (ruling D-S7.3), the operator's commands on it; these are the
+differences package S10 finds at its return, and none reaches another node
+(S5's sender needs a permit). Refused for it: nothing in the databases;
+every send and every clone (no permit). A node that receives an answer
+naming another node becomes a worker at once, whatever its validity.
+`memory/swarm/answer.json` gets `named_term` (the latest term in which a
+stored answer named this node; the reporter keeps it), read only for the
+"names nobody" case; the primary field it is compared with is signed.
+
+### Where the check sits
+
+`crate::db::admit_as` (`db::open`, `db::open_read_only`, `db::admit`), in
+the fixed order: the restore and install gate, the schema fence, then the
+role (`swarm::role::shared_writes` for a shared database). `db::open` on a
+node that may not write opens the shared database read-only and query-only
+(reads work; every write fails; `migrate::migrate` skips its steps, the
+schema comes with the clone); `db::admit` for a module with its own
+connection returns `NotPrimary`. A pool opened writable checks the role at
+every connection hand-out (`db::gated`) and sets `PRAGMA query_only` on a
+role change, so the next write of a process admitted while primary fails at
+once with SQLite's read-only error and a log line naming the reason (an
+error from the hook would make the pool retry until its acquire timeout).
+The swarm settings are read once per process and workspace; the stored
+answer at every check. The WhatsApp package's `openGatedDb` asks the same
+rule (`nucleus swarm writes <db>`: exit 0, 75 with the text, 2 for a name
+not in the list) before it opens a database, only when `memory/swarm`
+exists (the reporter creates it only with the swarm on); a missing binary
+or a failed answer refuses. A refused open exits 75 with the text naming
+the primary.
+
+### The command refusal (ruling D-S4.1)
+
+`swarm::shared::refuse_writing_command`, called in `nucleus/src/main.rs`
+after the restore gate and the instance gate: on a node that may not write,
+a command of a family that writes a shared database (`reminders`, `tasks`,
+`work`, `intake`, `skills`, `agents`, `events`, `services`) is refused at
+start with `NotPrimary` ("this node is a worker; the primary is <name>"),
+except its reading subcommands (`reminders list|show|history`, `tasks
+list|status|output`, `work list|show`, `intake show|latest`, `events list`,
+`services show`, and any `<family> <noun> list|show|status|history`). One
+function and one error type; package S4b replaces the body with a forward
+to the primary. The control jobs' commands (`reminders due`, `work tick`,
+`services check`) are refused the same way on a worker until package S6
+makes them exit 0.
+
+### Tests
+
+The rule over its cases (no answer; named and expired; nobody in the named
+term; nobody in a later term; another node; a lower term; another node's
+answer; another key; the other instance kind; a `named_term` that cannot
+override a signed primary); every database kind on a worker and a primary
+(read-only reads and failed writes on the shared one, a writable per-machine
+one, `admit` refused with `NotPrimary`); a role change between two
+transactions of one pool; back to primary; a registered store's own open
+and migrate on a worker; the reporter's `named_term`; the swarm off with a
+stored answer naming another node (everything writable); the command table;
+the list covers every registered store and every WhatsApp database; the
+WhatsApp open with no swarm folder, with no binary, with a worker and with a
+writer.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. Every open reads the swarm settings
+once per process and workspace; with the swarm off the stored answer is never read.

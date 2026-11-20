@@ -85,6 +85,19 @@ mod tests {
         assert_eq!(dbs.len(), ALL.len(), "a database is listed twice");
     }
 
+    /// ADR-049 S4: every registered store has a kind in the shared list
+    /// (`core/src/swarm/shared.rs`): shared, or per machine with a reason.
+    #[test]
+    fn every_registered_store_is_shared_or_per_machine() {
+        for s in ALL {
+            assert!(
+                nucleus_core::swarm::shared::store(s.db).is_some(),
+                "{} is registered but has no kind in core/src/swarm/shared.rs (shared, or per machine with a reason)",
+                s.db
+            );
+        }
+    }
+
     /// The stores open their databases through the registered schema: the
     /// production open functions, run against a temporary root with the
     /// registry checked, leave each ledger at the registered versions.

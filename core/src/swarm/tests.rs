@@ -59,6 +59,7 @@ fn store(ws: &Path, k: &SigningKey, a: &Answer, clock: &FakeClock, highest: u64)
         received_at_wall: clock.wall_ms(),
         highest_term: highest,
         named_since_boot_ms: None,
+        named_term: None,
     };
     role::store(ws, &s).unwrap();
 }
@@ -691,4 +692,173 @@ fn the_loader_bounds_the_promise_its_grace_and_the_probe() {
     assert!(ok("promise_for = \"300s\"\npromise_grace = \"1s\"\n").is_ok());
     assert!(ok("promise_for = \"300s\"\npromise_grace = \"2s\"\n").is_ok());
     assert!(ok("promise_probe_timeout = \"5s\"\n").unwrap_err().contains("promise_probe_timeout must be shorter than promise_every"));
+}
+
+// ── package S4: shared databases on a worker ────────────────────────────────
+
+fn store_named(ws: &Path, k: &SigningKey, a: &Answer, clock: &FakeClock, highest: u64, named: Option<u64>) {
+    let s = StoredAnswer {
+        format: role::ANSWER_FORMAT,
+        answer: wire::seal(k, a),
+        sent_at_boot_ms: clock.now().as_millis() as u64,
+        boot_id: clock.boot_id().unwrap(),
+        sent_at_wall: clock.wall_ms(),
+        received_at_wall: clock.wall_ms(),
+        highest_term: highest,
+        named_term: named,
+        named_since_boot_ms: None,
+    };
+    role::store(ws, &s).unwrap();
+}
+
+/// The one-sentence rule over its cases (with `[swarm]` on): the answer's
+/// validity does not take part; the term and the named node do.
+#[test]
+fn s4_the_shared_write_rule_over_its_cases() {
+    let f = fx();
+    let ws = f.ws.path();
+    let w = || role::shared_writes_with(ws, &f.local);
+    assert!(w().unwrap_err().why.contains("no answer"), "no answer: read-only");
+    // Named in term 3: writes, also after the validity ended (the strict
+    // case: a demoted primary keeps its own copy).
+    store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
+    assert!(w().is_ok());
+    f.clock.advance(600 * S);
+    assert!(w().is_ok(), "expired, still the writer of its own copy");
+    // The decider names nobody in the same term (it waits to hand over).
+    store_named(ws, &f.k, &answer("node-a", None, 3, 2, InstanceKind::Test), &f.clock, 3, Some(3));
+    assert!(w().is_ok());
+    // Nobody in a later term, another node: read-only, naming it.
+    store_named(ws, &f.k, &answer("node-a", None, 4, 3, InstanceKind::Test), &f.clock, 4, Some(3));
+    assert!(w().is_err());
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 4, InstanceKind::Test), &f.clock, 4, Some(3));
+    let e = w().unwrap_err();
+    assert_eq!(e.primary.as_deref(), Some("node-b"));
+    assert!(e.to_string().contains("the primary is node-b"), "{e}");
+    // An answer of a lower term than the highest seen, for another node,
+    // signed by another key, or of the other instance kind: read-only.
+    store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 5, InstanceKind::Test), &f.clock, 5, Some(3));
+    assert!(w().is_err(), "lower term");
+    store_named(ws, &f.k, &answer("node-b", Some("node-a"), 6, 6, InstanceKind::Test), &f.clock, 6, Some(6));
+    assert!(w().is_err(), "for another node");
+    let (other, _) = key();
+    store_named(ws, &other, &answer("node-a", Some("node-a"), 7, 7, InstanceKind::Test), &f.clock, 7, Some(7));
+    assert!(w().is_err(), "another key");
+    store_named(ws, &f.k, &answer("node-a", Some("node-a"), 7, 7, InstanceKind::Live), &f.clock, 7, Some(7));
+    assert!(w().is_err(), "a live answer at a test node");
+    // A forged named_term cannot make a node named by the decider another's
+    // writer: the primary field is signed.
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 8, 8, InstanceKind::Test), &f.clock, 8, Some(8));
+    assert!(w().is_err());
+}
+
+/// With `[swarm]` off nothing changes: a stored answer naming another node
+/// is not read, every database opens writable.
+#[tokio::test]
+async fn s4_with_the_swarm_off_every_database_is_writable() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (k, _) = key();
+        let ws = workspace(false, true, &k.public_key_b64());
+        let clock = FakeClock::new(1000 * S, 1_800_000_000_000);
+        store_named(ws.path(), &k, &answer("node-a", Some("node-b"), 4, 1, InstanceKind::Test), &clock, 4, None);
+        assert!(role::shared_writes(ws.path()).is_ok());
+        let db = ws.path().join("memory/reminders.db");
+        let pool = crate::db::open(&db).await.unwrap();
+        sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await.unwrap();
+        pool.close().await;
+        crate::db::admit(&db).await.unwrap();
+        assert!(super::shared::refuse_writing_command(ws.path(), "reminders", &["add".into()]).is_ok());
+    })
+    .await
+    .expect("time limit");
+}
+
+/// On a worker: a shared database opens read-only (reads work, writes
+/// fail), a direct admission is refused with NotPrimary, a per-machine
+/// database stays writable, the writing command is refused with the
+/// primary's name; a pool opened while primary is refused at its next
+/// transaction after the role changed.
+#[tokio::test]
+async fn s4_each_database_kind_on_a_worker_and_a_primary() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let f = fx();
+        let ws = f.ws.path();
+        store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
+        let shared = ws.join("memory/reminders.db");
+        let machine = ws.join("memory/approvals.db");
+        // Primary: both writable.
+        let pool = crate::db::open(&shared).await.unwrap();
+        sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await.unwrap();
+        let mp = crate::db::open(&machine).await.unwrap();
+        sqlx::query("CREATE TABLE m (x INTEGER)").execute(&mp).await.unwrap();
+        mp.close().await;
+        // The role changes: the decider names node-b in term 4.
+        store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 2, InstanceKind::Test), &f.clock, 4, Some(3));
+        let e = sqlx::query("INSERT INTO t VALUES (2)").execute(&pool).await.unwrap_err();
+        assert!(e.to_string().contains("readonly"), "the next write is refused: {e}");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 1, "reads go on");
+        pool.close().await;
+        // A new open: read-only.
+        let ro = crate::db::open(&shared).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&ro).await.unwrap();
+        assert_eq!(n, 1);
+        assert!(sqlx::query("INSERT INTO t VALUES (3)").execute(&ro).await.is_err(), "a write on the replica fails");
+        ro.close().await;
+        let e = crate::db::admit(&shared).await.unwrap_err();
+        assert!(e.downcast_ref::<role::NotPrimary>().is_some(), "{e:#}");
+        crate::db::open_read_only(&shared).await.unwrap().close().await;
+        // Per machine: writable.
+        let mp = crate::db::open(&machine).await.unwrap();
+        sqlx::query("INSERT INTO m VALUES (1)").execute(&mp).await.unwrap();
+        mp.close().await;
+        // The command refusal (ruling D-S4.1).
+        let e = super::shared::refuse_writing_command(ws, "reminders", &["add".into(), "--at".into(), "now".into()]).unwrap_err();
+        assert_eq!(e.primary.as_deref(), Some("node-b"));
+        assert!(super::shared::refuse_writing_command(ws, "reminders", &["list".into()]).is_ok());
+        // Back to primary in term 5: writable again.
+        store_named(ws, &f.k, &answer("node-a", Some("node-a"), 5, 3, InstanceKind::Test), &f.clock, 5, Some(5));
+        let pool = crate::db::open(&shared).await.unwrap();
+        sqlx::query("INSERT INTO t VALUES (4)").execute(&pool).await.unwrap();
+        pool.close().await;
+    })
+    .await
+    .expect("time limit");
+}
+
+/// A registered store opens read-only on a worker through its own open and
+/// migrate: the migration steps are skipped, its rows read.
+#[tokio::test]
+async fn s4_a_store_open_reads_its_replica_on_a_worker() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let f = fx();
+        let ws = f.ws.path();
+        store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
+        let pool = crate::tasks::open(ws).await.unwrap();
+        pool.close().await;
+        store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 2, InstanceKind::Test), &f.clock, 4, Some(3));
+        let pool = crate::tasks::open(ws).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0);
+        pool.close().await;
+    })
+    .await
+    .expect("time limit");
+}
+
+/// The reporter records the latest term in which this node was named and
+/// keeps it while later answers name nobody.
+#[tokio::test]
+async fn s4_the_reporter_records_the_named_term() {
+    let f = fx();
+    reporter(&f, &FakeDecider { term: 3, ..fake(&f) }).round(true).await.unwrap();
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_term, Some(3));
+    reporter(&f, &FakeDecider { term: 3, primary: None, ..fake(&f) }).round(true).await.unwrap();
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_term, Some(3));
+    assert!(role::shared_writes_with(f.ws.path(), &f.local).is_ok());
+    reporter(&f, &FakeDecider { term: 4, primary: Some("node-b"), ..fake(&f) }).round(true).await.unwrap();
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_term, Some(3));
+    assert!(role::shared_writes_with(f.ws.path(), &f.local).is_err());
 }

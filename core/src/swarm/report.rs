@@ -261,6 +261,8 @@ impl Reporter<'_> {
             received_at_wall: self.clock.wall_ms(),
             highest_term: highest.max(a.term),
             named_since_boot_ms,
+            // Package S4: the latest term in which this node was named.
+            named_term: if a.primary.as_deref() == Some(self.local.node.as_str()) { Some(a.term) } else { prev.and_then(|p| p.named_term) },
         };
         // Review S2b-05: the term is compared again with the answer stored
         // NOW, under the answer file's lock, and the store happens under the

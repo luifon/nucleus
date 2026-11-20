@@ -14,27 +14,107 @@ use std::str::FromStr;
 /// database with its own connection calls it first (the deploy test
 /// `r3_a_retired_node_refuses_every_moved_database` lists every such
 /// module with its reason).
+///
+/// ADR-049 S4: then the role. A module that writes through its own
+/// connection is refused on a node that may not write a shared database
+/// (`swarm::role::NotPrimary`).
 pub async fn admit(path: &Path) -> Result<()> {
+    match admit_as(path, Mode::Write).await? {
+        Admitted::Writable => Ok(()),
+        Admitted::ReadOnly(np) => Err(anyhow::Error::new(np)),
+    }
+}
+
+/// How a database is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Write,
+    Read,
+}
+
+/// What the admission allows.
+#[derive(Debug)]
+pub enum Admitted {
+    Writable,
+    /// A shared database on a node that may not write it (ADR-049 S4): it
+    /// opens read-only.
+    ReadOnly(crate::swarm::role::NotPrimary),
+}
+
+/// The admission, in its fixed order (ADR-049 S4 "Must not change"): the
+/// restore and install gate, the schema fence, then the role. The role
+/// check is the one place that decides whether a shared database may be
+/// written on this node (`swarm::role::shared_writes`); a per-machine
+/// database and every database with `[swarm]` off are writable as before.
+pub async fn admit_as(path: &Path, mode: Mode) -> Result<Admitted> {
     crate::restore_gate::admit_db(path)?;
-    crate::migrate::fence_file(path).await
+    crate::migrate::fence_file(path).await?;
+    Ok(match (mode, role_refusal(path)) {
+        (Mode::Write, Some(np)) => Admitted::ReadOnly(np),
+        _ => Admitted::Writable,
+    })
+}
+
+/// Why the shared database at `path` may not be written here, or `None`
+/// (not shared, outside a workspace, or this node may write it).
+fn role_refusal(path: &Path) -> Option<crate::swarm::role::NotPrimary> {
+    if !crate::swarm::shared::is_shared(path) {
+        return None;
+    }
+    let root = crate::restore_gate::root_of_db(path)?;
+    crate::swarm::role::shared_writes(&root).err()
 }
 
 /// Pool options that admit every connection through the restore gate
 /// (ADR-043 §4, `crate::restore_gate`): a new connection and every idle one
 /// handed out again check that no restore holds the database's root, so a
 /// process admitted before a restore stops writing when the gate closes.
-fn gated(path: &Path) -> Result<SqlitePoolOptions> {
+///
+/// ADR-049 S4: a pool that may write a shared database also checks the
+/// role at every hand-out, so a process admitted as a writer while primary
+/// is refused at its next transaction after the role changed.
+fn gated(path: &Path, writes_shared: bool) -> Result<SqlitePoolOptions> {
     let Some(root) = crate::restore_gate::root_of_db(path) else { return Ok(SqlitePoolOptions::new()) };
     let check = move |root: &PathBuf| crate::restore_gate::admit(root).map_err(|e| sqlx::Error::Protocol(format!("{e:#}")));
+    // ADR-049 S4: a connection of a pool that writes a shared database is
+    // made query-only while this node may not write it, and writable again
+    // when it may: the next write after a role change fails at once with
+    // SQLite's read-only error (an error from this hook would make the pool
+    // retry until its acquire timeout).
+    let role = move |root: PathBuf| async move {
+        match crate::swarm::role::shared_writes(&root) {
+            Ok(()) => "OFF",
+            Err(np) => {
+                tracing::warn!(root = %root.display(), why = %np, "db: shared database writes refused on this node");
+                "ON"
+            }
+        }
+    };
     let (r1, r2) = (root.clone(), root);
     Ok(SqlitePoolOptions::new()
-        .after_connect(move |_, _| {
+        .after_connect(move |conn, _| {
             let r = check(&r1);
-            Box::pin(async move { r })
+            let root = r1.clone();
+            Box::pin(async move {
+                r?;
+                if writes_shared {
+                    let mode = role(root).await;
+                    sqlx::query(&format!("PRAGMA query_only = {mode}")).execute(&mut *conn).await?;
+                }
+                Ok(())
+            })
         })
-        .before_acquire(move |_, _| {
-            let r = check(&r2).map(|()| true);
-            Box::pin(async move { r })
+        .before_acquire(move |conn, _| {
+            let r = check(&r2);
+            let root = r2.clone();
+            Box::pin(async move {
+                r?;
+                if writes_shared {
+                    let mode = role(root).await;
+                    sqlx::query(&format!("PRAGMA query_only = {mode}")).execute(&mut *conn).await?;
+                }
+                Ok(true)
+            })
         }))
 }
 
@@ -49,17 +129,24 @@ fn gated(path: &Path) -> Result<SqlitePoolOptions> {
 /// the TS bot drains it; the dashboard reads everyone's DBs). SQLite's
 /// default is fail-fast on a held write lock — 5s of retry absorbs any
 /// realistic cross-process contention at this scale (ADR-020).
+///
+/// ADR-049 S4: on a node that may not write a shared database
+/// ([`admit_as`]), a shared database opens read-only (and query-only):
+/// reads work, every write fails, and `migrate::migrate` skips its steps.
 pub async fn open(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    admit(path).await?;
+    if let Admitted::ReadOnly(np) = admit_as(path, Mode::Write).await? {
+        tracing::debug!(db = %path.display(), why = %np, "db: a shared database opens read-only on this node");
+        return connect_read_only(path, true).await;
+    }
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = gated(path)?.connect_with(opts).await?;
+    let pool = gated(path, crate::swarm::shared::is_shared(path))?.connect_with(opts).await?;
     Ok(pool)
 }
 
@@ -69,11 +156,18 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
 /// empty foreign-owned DB and mask "not initialized". WAL reads from the
 /// same user work; busy_timeout absorbs the owner's writes.
 pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
-    admit(path).await?;
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+    admit_as(path, Mode::Read).await?;
+    connect_read_only(path, false).await
+}
+
+async fn connect_read_only(path: &Path, query_only: bool) -> Result<SqlitePool> {
+    let mut opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .read_only(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = gated(path)?.connect_with(opts).await?;
+    if query_only {
+        opts = opts.pragma("query_only", "ON");
+    }
+    let pool = gated(path, false)?.connect_with(opts).await?;
     Ok(pool)
 }
 

@@ -21,6 +21,7 @@ pub(crate) mod outward_sites;
 pub mod promise;
 pub mod report;
 pub mod role;
+pub mod shared;
 pub mod wire;
 
 /// Per-machine state of the takeover half (never cloned; not writable by
