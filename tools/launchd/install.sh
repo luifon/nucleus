@@ -88,10 +88,21 @@ case "$ROLE" in
   *) echo "NUCLEUS_MACHINE_ROLE must be control or node, got '$ROLE'" >&2; exit 2 ;;
 esac
 
+# ADR-049 S6 (ruling D-S6.1): with [swarm] enabled every job of
+# tools/jobs.toml is installed and started on every node of the list,
+# whatever NUCLEUS_MACHINE_ROLE says; a control job acts only on the primary
+# (the role gate at the start of its command), and the move records' standby
+# path is not read. Off, or settings that cannot be read: as before.
+SWARM_ON=0
+if [ -x "$NUCLEUS_BIN" ] && NUCLEUS_WORKSPACE_ROOT="$WORKSPACE_ROOT" "$NUCLEUS_BIN" swarm enabled >/dev/null 2>&1; then
+  SWARM_ON=1
+fi
+
 # Does the template at $1 belong on this machine? Templates name their roles
 # on a `nucleus-roles:` line (tools/jobs.toml); one without the line, or no
 # role set, belongs everywhere.
 for_this_role() {
+  [ "$SWARM_ON" = 1 ] && return 0
   [ -z "$ROLE" ] && return 0
   local roles
   roles="$(sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1)"
@@ -290,7 +301,9 @@ loaded_control_jobs() {
 # Control-only jobs are installed with role control and with no role set
 # (every job, review M-B): both read the live state.
 STANDBY=0
-if [ "$ROLE" != node ]; then
+if [ "$SWARM_ON" = 1 ]; then
+  echo "swarm: on; every job is installed and started on this node (a control job acts only on the primary)"
+elif [ "$ROLE" != node ]; then
   control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
   case "$CONTROL_STATE" in
     live) ;;

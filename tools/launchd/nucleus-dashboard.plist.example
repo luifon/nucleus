@@ -3,6 +3,7 @@
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
   nucleus-roles: control
+  nucleus-swarm: every-node
   Nucleus dashboard and API
 -->
 <plist version="1.0">

@@ -147,6 +147,32 @@ pub enum Role {
     NotPrimary { primary: Option<String>, term: u64, why: super::gate::Refusal },
 }
 
+// ── the role gate of the control jobs (package S6) ─────────────────────────
+
+/// Whether `nucleus <name> <args…>` is the command of a control job that
+/// starts, runs and ends (`super::control_jobs::CONTROL_JOB_COMMANDS`,
+/// generated from `tools/jobs.toml`): the job's words are a prefix of the
+/// command line.
+pub fn control_job_command(name: &str, args: &[String]) -> Option<&'static [&'static str]> {
+    super::control_jobs::CONTROL_JOB_COMMANDS.iter().copied().find(|words| {
+        words.first() == Some(&name) && words.len() <= args.len() + 1 && words[1..].iter().zip(args).all(|(w, a)| w == a)
+    })
+}
+
+/// The role gate (ADR-049 S6, ruling D-S6.1): at the start of a control
+/// job's command, the log line to print when this node holds no control
+/// permit (`gate::control_permit`, which reads the answer's validity and
+/// the promise); `None` when the command runs (not a control job's command,
+/// `[swarm]` off, or a permit). The caller exits 0 after the line and
+/// writes nothing.
+pub fn control_job_gate(ws: &Path, name: &str, args: &[String]) -> Option<String> {
+    let words = control_job_command(name, args)?;
+    match super::gate::control_permit(ws) {
+        Ok(_) => None,
+        Err(r) => Some(format!("worker: not run ({}): {}", words.join(" "), r.text())),
+    }
+}
+
 // ── shared databases on a worker (package S4) ──────────────────────────────
 
 /// A shared database may not be written on this node (package S4): the

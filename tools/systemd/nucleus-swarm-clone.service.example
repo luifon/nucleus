@@ -1,5 +1,6 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
 # nucleus-roles: control node
+# nucleus-swarm: every-node
 # Nucleus data clone sender (ADR-049 S5)
 #
 # ADR-049 package S5: `nucleus swarm clone run`, resident on every node of the

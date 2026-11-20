@@ -114,6 +114,11 @@ if [ "$1 $2 $3" = "deploy move live" ]; then
     *) echo "Error: the move records cannot be read" >&2; exit "$FAKE_LIVE" ;;
   esac
 fi
+# ADR-049 S6: `swarm enabled` answers by $FAKE_SWARM (on: exit 0).
+if [ "$1 $2" = "swarm enabled" ]; then
+  [ "${FAKE_SWARM:-off}" = on ] && { echo "swarm: on"; exit 0; }
+  echo "swarm: off"; exit 1
+fi
 if [ "$1 $2" = "vault-sync stignore" ]; then
   printf '// BEGIN nucleus vault-sync\n(?i)passwords\n// END nucleus vault-sync\n' >> "$FAKE_VAULT/.stignore"
 fi
@@ -135,7 +140,7 @@ run() {
   case "$script" in "$REAL_REPO"/*) echo "ABORT: $script is in the real checkout" >&2; exit 99 ;; esac
   OUT="$(env -i HOME="$H" PATH="$B:/usr/bin:/bin" TMPDIR="$BOX" \
     FAKE_LOG="$L" FAKE_STATE="$S" FAKE_VAULT="$H/vault" FAKE_LINGER="${FAKE_LINGER:-yes}" \
-    FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" FAKE_DISABLED="${FAKE_DISABLED:-}" \
+    FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_SWARM="${FAKE_SWARM:-off}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" FAKE_DISABLED="${FAKE_DISABLED:-}" \
     NUCLEUS_BIN="$B/nucleus" NUCLEUS_USER_RUNTIME_BASE="$BOX/run-user" FAKE_BUS_DIR="${FAKE_BUS_DIR:-}" \
     NUCLEUS_TEST_REAL_BIN="${NUCLEUS_TEST_REAL_BIN:-}" NUCLEUS_FAKE_SYSROOT="$BOX/sys" \
     XDG_CONFIG_HOME="$H/.config" NUCLEUS_TZ=Etc/UTC ${EXTRA_ENV:-} \
@@ -324,6 +329,44 @@ assert_contains "$OUT" "FAIL  caddy.service — inactive"
 run tools/systemd/check.sh --alert
 assert_eq "$RC" 0
 assert_matches "$OUT" '^\{"context":"homelab services: .*nucleus-whatsapp.*\}$'
+
+# ── ADR-049 S6: [swarm] enabled ────────────────────────────────────────────
+test_case "systemd install with the swarm on: role node gets every job, the control plane state is not read"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=node\n' > "$R/.env"
+export FAKE_SWARM=on FAKE_LIVE=7   # a state that cannot be read: not asked
+run tools/systemd/install.sh
+assert_eq "$RC" 0
+assert_contains "$OUT" "swarm: on; every job is installed and started on this node"
+for u in nucleus-discord.service nucleus-whatsapp.service nucleus-reminders-tick.timer nucleus-node.service nucleus-backup.timer nucleus-swarm-clone.service; do
+  [ -f "$H/$UNITS/$u" ] || fail_test "$u missing with the swarm on"
+done
+assert_contains "$(logf systemctl)" "--user enable nucleus-reminders-tick.timer"
+assert_contains "$(logf systemctl)" "--user restart nucleus-discord.service"
+assert_not_contains "$(logf nucleus)" "deploy move live"
+assert_contains "$(cat "$H/$UNITS/nucleus-reminders-tick.service")" "nucleus-swarm: control"
+assert_contains "$(cat "$H/$UNITS/nucleus-backup.service")" "nucleus-swarm: every-node"
+unset FAKE_SWARM FAKE_LIVE
+
+test_case "launchd install with the swarm on: role control on a standby machine loads every job"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+export FAKE_SWARM=on FAKE_LIVE=3
+run tools/launchd/install.sh --dry-run
+assert_eq "$RC" 0
+assert_contains "$OUT" "swarm: on"
+assert_not_contains "$OUT" "standby"
+assert_contains "$OUT" "would install dev.nucleus.node"
+assert_contains "$OUT" "would install dev.nucleus.whatsapp"
+unset FAKE_SWARM FAKE_LIVE
+
+test_case "systemd install with the swarm off: the role filter as before"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+run tools/systemd/install.sh
+assert_eq "$RC" 0
+assert_not_contains "$OUT" "swarm: on"
+[ -f "$H/$UNITS/nucleus-node.service" ] && fail_test "the node daemon is a node job with the swarm off"
 
 # ── launchd role filter ────────────────────────────────────────────────────
 test_case "launchd install, role node: node jobs only; installed control plists removed"

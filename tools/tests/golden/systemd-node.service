@@ -1,5 +1,6 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
 # nucleus-roles: node
+# nucleus-swarm: every-node
 # Nucleus node daemon (ADR-047)
 #
 # ADR-047 node daemon: `nucleus node serve` on this machine's tailnet address.

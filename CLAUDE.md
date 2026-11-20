@@ -112,7 +112,9 @@ templates are generated from `tools/jobs.toml`: edit a job there, run
 `tools/launchd/*.plist.example` or generated `tools/systemd/nucleus-*`
 template by hand (`cargo test -p deploy` fails on drift). Each machine's
 `NUCLEUS_MACHINE_ROLE` (`control` / `node`) decides which jobs its install
-script installs.
+script installs. Every job also names `swarm = "control" | "every-node"`;
+with `[swarm]` on every job is installed on every node and a control job's
+command exits 0 at once on a node without a control permit (ADR-049 S6).
 
 `USER` and `LOGNAME`: launchd and systemd set `USER` for their jobs; a
 process started by hand from an environment without it does not have it.

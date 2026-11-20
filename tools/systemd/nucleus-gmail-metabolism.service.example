@@ -1,5 +1,6 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
 # nucleus-roles: control
+# nucleus-swarm: control
 # Nucleus inbox sweep
 #
 # Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:

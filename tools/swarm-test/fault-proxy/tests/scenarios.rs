@@ -326,7 +326,6 @@ async fn a_clone_transfer_cut_at_random_points() {
         )
         .unwrap();
         {
-            use swarm_proto::clock::Clock;
             let clock = SystemClock;
             let a = swarm_proto::wire::Answer {
                 to: "node-w".into(),

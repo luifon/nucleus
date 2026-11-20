@@ -3,6 +3,7 @@
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
   nucleus-roles: control
+  nucleus-swarm: control
   Nucleus service watch (ADR-049 C13)
 
   ADR-049 C13 service watch: `nucleus services check` once a minute. Checks

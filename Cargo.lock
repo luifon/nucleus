@@ -1975,6 +1975,7 @@ name = "nucleus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "backup",
  "clap",
  "delete-guard",
@@ -1986,10 +1987,12 @@ dependencies = [
  "news-fetcher",
  "nucleus-core",
  "nucleus-dashboard",
+ "nucleus-decider",
  "reminders",
  "serde_json",
  "skill-gap-learner",
  "sqlx",
+ "swarm-fault-proxy",
  "swarm-proto",
  "tempfile",
  "tokio",

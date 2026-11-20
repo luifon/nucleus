@@ -22,6 +22,7 @@ pub mod promise;
 pub mod report;
 pub mod role;
 pub mod shared;
+pub mod control_jobs;
 pub mod state;
 pub mod store;
 pub mod clone;

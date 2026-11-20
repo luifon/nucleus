@@ -66,6 +66,9 @@ pub enum Cmd {
     /// and clear the returning state (fix round H1; refused on a live
     /// instance, where only package S10's return clears it).
     DiscardLocal,
+    /// Exit 0 when `[swarm] enabled = true`, 1 when it is off, 2 when the
+    /// settings cannot be read (ADR-049 S6: the install scripts' branch).
+    Enabled,
     /// The data clone (package S5).
     Clone {
         #[command(subcommand)]
@@ -123,6 +126,20 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             receive::receive(ws, &local, &clock, &inc, &receive::ToolReplica { pin }, &crate::swarm::state::NoStop).await?;
             crate::swarm::store::record(ws, &sender, name, "received", term, Some(&sha256)).await
         }
+        Cmd::Enabled => match Local::load(ws) {
+            Ok(l) if l.cfg.enabled => {
+                println!("swarm: on");
+                Ok(())
+            }
+            Ok(_) => {
+                println!("swarm: off");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("swarm: the settings cannot be read ({e:#})");
+                std::process::exit(2);
+            }
+        },
         Cmd::DiscardLocal => {
             let local = Local::load(ws)?;
             crate::swarm::state::discard_local(ws, &local)?;

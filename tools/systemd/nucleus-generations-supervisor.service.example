@@ -1,5 +1,6 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
 # nucleus-roles: control node
+# nucleus-swarm: every-node
 # Nucleus update window supervisor (ADR-043)
 #
 # ADR-043 window supervisor. The install starts the supervisor itself; this

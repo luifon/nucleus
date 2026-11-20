@@ -26,6 +26,15 @@
 # role set, every job with a template for the platform is installed (the
 # single-machine layout).
 #
+# swarm (ADR-049 S6, required): the job's kind in a swarm (ruling D-S6.1:
+# with [swarm] enabled every job is installed and started on every node).
+#   control     acts only on the primary: a job that starts, runs and ends
+#               runs `{bin} <command>`, and that command exits 0 at once with
+#               one log line on a node without a control permit (generated
+#               into core/src/swarm/control_jobs.rs); a resident control job
+#               (the bots) is package S7's.
+#   every-node  runs on every node as it does today.
+#
 # schedule: exactly one of
 #   keep_alive = true                 always running (launchd KeepAlive,
 #                                     systemd Restart=always)
@@ -53,6 +62,7 @@
 name = "discord"
 description = "Nucleus Discord bot"
 roles = ["control"]
+swarm = "control"
 command = ["{bin}", "discord"]
 claude = true
 keep_alive = true
@@ -63,6 +73,7 @@ log = "discord.log"
 name = "whatsapp"
 description = "Nucleus WhatsApp bot"
 roles = ["control"]
+swarm = "control"
 notes = """
 Run through a login shell so the node version manager's PATH is set up;
 exec npm so the service manager tracks the right pid. Update the node path
@@ -80,6 +91,7 @@ log = "whatsapp.log"
 name = "nucleus-dashboard"
 description = "Nucleus dashboard and API"
 roles = ["control"]
+swarm = "every-node"
 command = ["{bin}", "dashboard"]
 claude = true
 workspace_env = true
@@ -92,6 +104,7 @@ log = "nucleus-dashboard.log"
 name = "reminders-tick"
 description = "Nucleus reminders tick (ADR-006)"
 roles = ["control"]
+swarm = "control"
 command = ["{bin}", "reminders", "due"]
 notes = """
 Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
@@ -104,6 +117,7 @@ log = "reminders.log"
 name = "work-tick"
 description = "Nucleus issue pipeline tick (ADR-036)"
 roles = ["control"]
+swarm = "control"
 notes = """
 ADR-036 issue pipeline driver: `nucleus work tick` once a minute. It polls
 each configured repo when its poll interval has passed, reads operator
@@ -119,6 +133,7 @@ log = "work.log"
 name = "services-check"
 description = "Nucleus service watch (ADR-049 C13)"
 roles = ["control"]
+swarm = "control"
 notes = """
 ADR-049 C13 service watch: `nucleus services check` once a minute. Checks
 the services listed in the private registry ([[service]]), emits one alert
@@ -132,6 +147,7 @@ log = "services.log"
 name = "distiller"
 description = "Nucleus daily diary distillation"
 roles = ["control"]
+swarm = "control"
 notes = """
 ADR-016: consolidated single daily pass (was distiller-hourly +
 distiller-weekly). One invocation extracts diary candidates, judges them
@@ -145,6 +161,7 @@ log = "distiller.log"
 name = "skill-gap-learner"
 description = "Nucleus skill-gap learner (ADR-017)"
 roles = ["control"]
+swarm = "control"
 notes = """
 ADR-017: the periodic arm. `learn` proposes missing skills across all agent
 diaries, then curates (stale/archive + consolidate). The on-the-fly arm runs
@@ -158,6 +175,7 @@ log = "skill-gap-learner.log"
 name = "gmail-metabolism"
 description = "Nucleus inbox sweep"
 roles = ["control"]
+swarm = "control"
 command = ["{bin}", "gmail-metabolism"]
 claude = true
 interval = 3600
@@ -167,6 +185,7 @@ log = "gmail-metabolism.log"
 name = "news-fetcher"
 description = "Nucleus news fetcher (ADR-031)"
 roles = ["control"]
+swarm = "control"
 notes = """
 Two runs a day (ADR-031). The widget shows a rolling 24h window, so the
 evening run refreshes it without discarding the morning's. On the control
@@ -181,6 +200,7 @@ log = "news-fetcher.log"
 name = "vault-check"
 description = "Nucleus weekly vault check (ADR-035)"
 roles = ["control"]
+swarm = "control"
 notes = """
 ADR-035: the weekly vault check. The service manager wakes it hourly; the
 command itself decides whether the [vault_check] cron in nucleus.toml
@@ -195,6 +215,7 @@ log = "vault-check.log"
 name = "backup"
 description = "Nucleus daily encrypted backup (ADR-039)"
 roles = ["control", "node"]
+swarm = "every-node"
 notes = """
 ADR-039: the daily encrypted backup. The service manager wakes it every 15
 minutes (at :00, :15, :30, :45); the command itself decides whether the
@@ -210,6 +231,7 @@ log = "backup.log"
 name = "bot-restart"
 description = "Nucleus daily recycle of the resident bots"
 roles = ["control"]
+swarm = "every-node"
 notes = """
 Daily recycle of the resident bots at 04:00 local. Resident workers
 accumulate in-process state (wedged handlers, stale session-pool entries,
@@ -227,6 +249,7 @@ log = "bot-restart.log"
 name = "generations-supervisor"
 description = "Nucleus update window supervisor (ADR-043)"
 roles = ["control", "node"]
+swarm = "every-node"
 notes = """
 ADR-043 window supervisor. The install starts the supervisor itself; this
 job starts it again every minute and at load, so an open check window, and
@@ -252,6 +275,7 @@ log = "generations-supervisor.log"
 name = "vault-sync"
 description = "Nucleus vault sync gate, monitor and resolver (ADR-047 §5)"
 roles = ["control", "node"]
+swarm = "every-node"
 notes = """
 ADR-047 §5: `nucleus vault-sync run`, the sync gate and the monitor on every
 machine; on the primary (the homelab) also the conflict resolver and the
@@ -268,6 +292,7 @@ log = "vault-sync.log"
 name = "swarm-report"
 description = "Nucleus swarm reporter (ADR-049 S2)"
 roles = ["control", "node"]
+swarm = "every-node"
 notes = """
 ADR-049 package S2: `nucleus swarm report`, resident on every node of the
 swarm's ordered list. Every [swarm] report_every it checks this node (the
@@ -286,6 +311,7 @@ log = "swarm-report.log"
 name = "swarm-clone"
 description = "Nucleus data clone sender (ADR-049 S5)"
 roles = ["control", "node"]
+swarm = "every-node"
 notes = """
 ADR-049 package S5: `nucleus swarm clone run`, resident on every node of the
 swarm's ordered list. While this node holds a permit (it is the primary) it
@@ -303,6 +329,7 @@ log = "swarm-clone.log"
 name = "node"
 description = "Nucleus node daemon (ADR-047)"
 roles = ["node"]
+swarm = "every-node"
 notes = """
 ADR-047 node daemon: `nucleus node serve` on this machine's tailnet address.
 The daemon's remote workers run as the same user as the daemon, so that user
@@ -333,6 +360,7 @@ log = "node.log"
 name = "models-check"
 description = "Nucleus daily read of the providers' model lists (ADR-049 C6)"
 roles = ["control"]
+swarm = "control"
 notes = """
 ADR-049 §4.2: each provider's model list is read once a day from the source
 its [models] entry names (model_list); a provider without one is recorded as

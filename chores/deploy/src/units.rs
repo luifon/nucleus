@@ -17,6 +17,12 @@ pub const MANIFEST: &str = "tools/jobs.toml";
 pub const GENERATED: &str = "GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.";
 /// The header line that names a job's roles (read by the install scripts).
 pub const ROLES_TAG: &str = "nucleus-roles:";
+/// ADR-049 S6: the template line naming the job's kind in a swarm.
+pub const SWARM_TAG: &str = "nucleus-swarm:";
+/// ADR-049 S6: the kinds of `swarm = "…"` (ruling D-S6.1: every job is
+/// installed and started on every node; a control job acts only on the
+/// primary).
+pub const SWARM_KINDS: &[&str] = &["control", "every-node"];
 
 /// The workspace root inside the templates: the checkout the install script
 /// runs from, substituted by tools/launchd/install.sh and
@@ -30,6 +36,9 @@ const LINUX_PATH: &str = "__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr
 pub const ROLES: &[&str] = &["control", "node"];
 /// The generated node allow list of the restore gate (review r4 M3).
 pub const NODE_JOBS_RS: &str = "core/src/restore_gate_node_jobs.rs";
+/// ADR-049 S6: the generated list of the control jobs' commands (the role
+/// gate at the start of every command a control job runs).
+pub const CONTROL_JOBS_RS: &str = "core/src/swarm/control_jobs.rs";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +59,10 @@ pub struct Job {
     pub name: String,
     pub description: String,
     pub roles: Vec<String>,
+    /// ADR-049 S6: `control` (acts only on the primary) or `every-node`.
+    /// Required: the generator refuses a job without it.
+    #[serde(default)]
+    pub swarm: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
@@ -180,7 +193,12 @@ impl Job {
     }
 
     fn header_lines(&self) -> Vec<String> {
-        let mut out = vec![GENERATED.to_string(), format!("{ROLES_TAG} {}", self.roles.join(" ")), self.description.clone()];
+        let mut out = vec![
+            GENERATED.to_string(),
+            format!("{ROLES_TAG} {}", self.roles.join(" ")),
+            format!("{SWARM_TAG} {}", self.swarm.as_deref().unwrap_or("")),
+            self.description.clone(),
+        ];
         if let Some(n) = &self.notes {
             out.push(String::new());
             out.extend(n.trim().lines().map(|l| l.trim_end().to_string()));
@@ -215,6 +233,11 @@ impl Manifest {
             if !seen.insert(j.unit()) {
                 bail!("job {}: two jobs map to the unit {}", j.name, j.unit());
             }
+            match j.swarm.as_deref() {
+                Some(k) if SWARM_KINDS.contains(&k) => {}
+                Some(k) => bail!("job {}: swarm = {k:?}; give one of {:?} (ADR-049 S6)", j.name, SWARM_KINDS),
+                None => bail!("job {}: give swarm = \"control\" or \"every-node\" (ADR-049 S6: whether it acts only on the primary)", j.name),
+            }
             if j.roles.is_empty() || j.roles.iter().any(|r| !ROLES.contains(&r.as_str())) {
                 bail!("job {}: roles must be a non-empty list of {:?}", j.name, ROLES);
             }
@@ -240,6 +263,11 @@ impl Manifest {
                 if g.is_empty() || !g.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
                     bail!("job {}: gate is a command name (lower-case letters and `-`)", j.name);
                 }
+            }
+            // ADR-049 S6: the role gate covers a control job only when it
+            // runs the binary directly.
+            if j.swarm.as_deref() == Some("control") && !j.keep_alive && !j.command.as_deref().is_some_and(|c| c.len() > 1 && c[0] == "{bin}") {
+                bail!("job {}: a control job that starts, runs and ends runs `{{bin}} <command>` (the role gate is at the start of that command)", j.name);
             }
             if j.roles.iter().any(|r| r == "node") && j.gate_command().is_none() {
                 bail!("job {}: a node job names the nucleus command it runs (`gate = \"<command>\"`), for the retired node's allow list", j.name);
@@ -274,10 +302,43 @@ impl Manifest {
         )
     }
 
+    /// ADR-049 S6: the command words (after the binary) of every control job
+    /// that starts, runs and ends (an interval or a calendar job, not a
+    /// resident one: resident processes are package S7's), sorted. A control
+    /// job that does not run the `nucleus` binary directly is refused by
+    /// [`Manifest::validate`]'s rule below.
+    pub fn control_job_commands(&self) -> Vec<Vec<String>> {
+        let mut v: Vec<Vec<String>> = self
+            .job
+            .iter()
+            .filter(|j| j.swarm.as_deref() == Some("control") && !j.keep_alive)
+            .filter_map(|j| match j.command.as_deref() {
+                Some([bin, rest @ ..]) if bin == "{bin}" && !rest.is_empty() => Some(rest.to_vec()),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `core/src/swarm/control_jobs.rs`: the role gate's list (ADR-049 S6).
+    pub fn control_jobs_rs(&self) -> String {
+        let list = self
+            .control_job_commands()
+            .iter()
+            .map(|c| format!("&[{}]", c.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "// {GENERATED}\n\n/// The command words (after `nucleus`) of every control job that starts,\n/// runs and ends, from `tools/jobs.toml` (`swarm = \"control\"`, not\n/// `keep_alive`): the role gate at the start of each (ADR-049 S6).\npub const CONTROL_JOB_COMMANDS: &[&[&str]] = &[{list}];\n"
+        )
+    }
+
     /// Every generated template: path relative to the workspace root → text.
     pub fn render_all(&self) -> Result<BTreeMap<PathBuf, String>> {
         let mut out = BTreeMap::new();
         out.insert(PathBuf::from(NODE_JOBS_RS), self.node_jobs_rs());
+        out.insert(PathBuf::from(CONTROL_JOBS_RS), self.control_jobs_rs());
         for j in &self.job {
             if j.launchd {
                 out.insert(PathBuf::from(format!("tools/launchd/{}.plist.example", j.name)), plist(j)?);
@@ -540,6 +601,31 @@ pub fn write(root: &Path, m: &Manifest) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
+    /// ADR-049 S6: the generator refuses a job without `swarm`, with an
+    /// unknown kind, and a control job that starts, runs and ends without
+    /// running the binary directly; the generated list equals the
+    /// manifest's control jobs.
+    #[test]
+    fn the_swarm_key_is_required_and_the_control_list_is_generated() {
+        let job = |extra: &str| format!("[[job]]\nname = \"x\"\ndescription = \"d\"\nroles = [\"control\"]\n{extra}\nlog = \"x.log\"\ninterval = 60\n");
+        let e = Manifest::parse(&job("command = [\"{bin}\", \"x\"]")).unwrap_err();
+        assert!(format!("{e:#}").contains("give swarm = \"control\" or \"every-node\""), "{e:#}");
+        let e = Manifest::parse(&job("swarm = \"primary\"\ncommand = [\"{bin}\", \"x\"]")).unwrap_err();
+        assert!(format!("{e:#}").contains("swarm = \"primary\""), "{e:#}");
+        let e = Manifest::parse(&job("swarm = \"control\"\nshell = \"exec true\"")).unwrap_err();
+        assert!(format!("{e:#}").contains("a control job that starts, runs and ends runs"), "{e:#}");
+        let m = Manifest::parse(&job("swarm = \"control\"\ncommand = [\"{bin}\", \"x\", \"run\"]")).unwrap();
+        assert_eq!(m.control_job_commands(), vec![vec!["x".to_string(), "run".to_string()]]);
+        assert!(m.control_jobs_rs().contains("&[\"x\", \"run\"]"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let real = Manifest::load(&root).unwrap();
+        let listed: Vec<Vec<String>> = real.job.iter().filter(|j| j.swarm.as_deref() == Some("control") && !j.keep_alive).map(|j| j.command.clone().unwrap()[1..].to_vec()).collect();
+        let mut listed = listed;
+        listed.sort();
+        assert_eq!(real.control_job_commands(), listed);
+        assert!(real.job.iter().all(|j| j.swarm.is_some()));
+    }
+
     fn repo() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
     }
@@ -592,6 +678,7 @@ mod tests {
 name = "tick"
 description = "A tick"
 roles = ["control"]
+swarm = "every-node"
 command = ["{bin}", "reminders", "due"]
 interval = 60
 log = "tick.log"
@@ -600,6 +687,7 @@ log = "tick.log"
 name = "bot"
 description = "A bot"
 roles = ["control", "node"]
+swarm = "every-node"
 gate = "bot"
 shell = "cd {root}/x && exec npm start"
 claude = true
@@ -612,6 +700,7 @@ log = "bot.log"
 name = "daily"
 description = "Daily"
 roles = ["node"]
+swarm = "every-node"
 gate = "daily"
 command = ["/bin/sh", "-c", "a=\"$HOME\"; echo 100%"]
 calendar = [{ hour = 4, minute = 30 }, { minute = 15 }]
@@ -659,20 +748,20 @@ log = "daily.log"
     #[test]
     fn refuses_bad_entries() {
         let bad = |extra: &str| Manifest::parse(&format!("[[job]]\nname = \"x\"\ndescription = \"d\"\nlog = \"x.log\"\n{extra}")).is_err();
-        assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]"), "no schedule");
-        assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60\nkeep_alive = true"), "two schedules");
-        assert!(bad("roles = [\"laptop\"]\ncommand = [\"a\"]\ninterval = 60"), "unknown role");
-        assert!(bad("roles = []\ncommand = [\"a\"]\ninterval = 60"), "no role");
-        assert!(bad("roles = [\"control\"]\ninterval = 60"), "no command");
-        assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]\nshell = \"b\"\ninterval = 60"), "both");
-        assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
-        assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
-        assert!(!bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60"));
+        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]"), "no schedule");
+        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nkeep_alive = true"), "two schedules");
+        assert!(bad("roles = [\"laptop\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"), "unknown role");
+        assert!(bad("roles = []\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"), "no role");
+        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ninterval = 60"), "no command");
+        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\nshell = \"b\"\ninterval = 60"), "both");
+        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
+        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
+        assert!(!bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"));
         // Review r4 M3: a node job names its gate command.
-        assert!(bad("roles = [\"node\"]\nshell = \"a\"\ninterval = 60"), "a node job without a gate");
-        assert!(bad("roles = [\"node\"]\ncommand = [\"{bin}\", \"x\"]\ninterval = 60\ngate = \"Bad Name\""), "a bad gate");
-        assert!(!bad("roles = [\"node\"]\nshell = \"a\"\ninterval = 60\ngate = \"a\""));
-        assert!(!bad("roles = [\"node\"]\ncommand = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"));
+        assert!(bad("roles = [\"node\"]\nswarm = \"every-node\"\nshell = \"a\"\ninterval = 60"), "a node job without a gate");
+        assert!(bad("roles = [\"node\"]\nswarm = \"every-node\"\ncommand = [\"{bin}\", \"x\"]\ninterval = 60\ngate = \"Bad Name\""), "a bad gate");
+        assert!(!bad("roles = [\"node\"]\nswarm = \"every-node\"\nshell = \"a\"\ninterval = 60\ngate = \"a\""));
+        assert!(!bad("roles = [\"node\"]\nswarm = \"every-node\"\ncommand = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"));
     }
 
     #[test]

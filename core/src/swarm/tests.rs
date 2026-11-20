@@ -1501,3 +1501,78 @@ mod fix_round {
         pool.close().await;
     }
 }
+
+// ── package S6: the role gate of the control jobs ──────────────────────────
+
+mod s6 {
+    use super::*;
+
+    fn ws_named(enabled: bool, k: &SigningKey) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        std::fs::write(
+            d.path().join("nucleus.toml"),
+            format!("[swarm]\nenabled = {enabled}\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n[nodes]\nname = \"node-w\"\n", k.public_key_b64()),
+        )
+        .unwrap();
+        d
+    }
+
+    fn answer_now(ws: &Path, k: &SigningKey, primary: Option<&str>, term: u64) {
+        let clock = swarm_proto::clock::SystemClock;
+        let mut a = answer("node-w", primary, term, term, InstanceKind::Live);
+        a.validity_ms = 120_000;
+        role::store(
+            ws,
+            &StoredAnswer {
+                format: role::ANSWER_FORMAT,
+                answer: wire::seal(k, &a),
+                sent_at_boot_ms: clock.now().as_millis() as u64,
+                boot_id: clock.boot_id().unwrap(),
+                sent_at_wall: clock.wall_ms(),
+                received_at_wall: clock.wall_ms(),
+                highest_term: term,
+                named_since_boot_ms: None,
+                named_term: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The generated list's commands match by their words; other commands
+    /// and other subcommands of the same families do not.
+    #[test]
+    fn the_control_commands_are_matched_by_their_words() {
+        assert_eq!(role::control_job_command("reminders", &a(&["due"])), Some(&["reminders", "due"][..]));
+        assert_eq!(role::control_job_command("vault-check", &a(&["--scheduled"])), Some(&["vault-check", "--scheduled"][..]));
+        assert_eq!(role::control_job_command("distiller", &[]), Some(&["distiller"][..]));
+        assert_eq!(role::control_job_command("reminders", &a(&["list"])), None);
+        assert_eq!(role::control_job_command("vault-check", &[]), None, "the operator's own vault check is not the job's");
+        assert_eq!(role::control_job_command("swarm", &a(&["report"])), None, "an every-node job");
+        assert!(super::super::control_jobs::CONTROL_JOB_COMMANDS.contains(&&["work", "tick"][..]));
+    }
+
+    /// With `[swarm]` off the gate is inert; on a worker it gives the line;
+    /// on the primary (a control permit) the command runs.
+    #[test]
+    fn the_gate_is_inert_with_the_swarm_off_and_refuses_on_a_worker() {
+        let (k, _) = key();
+        let off = ws_named(false, &k);
+        answer_now(off.path(), &k, Some("node-p"), 3);
+        assert_eq!(role::control_job_gate(off.path(), "reminders", &a(&["due"])), None);
+        let w = ws_named(true, &k);
+        answer_now(w.path(), &k, Some("node-p"), 3);
+        let line = role::control_job_gate(w.path(), "reminders", &a(&["due"])).unwrap();
+        assert!(line.starts_with("worker: not run (reminders due): the decider names node-p"), "{line}");
+        assert_eq!(role::control_job_gate(w.path(), "reminders", &a(&["list"])), None, "not a control job's command");
+        answer_now(w.path(), &k, Some("node-w"), 4);
+        assert_eq!(role::control_job_gate(w.path(), "reminders", &a(&["due"])), None, "the primary runs it");
+        // No answer at all: no permit.
+        let none = ws_named(true, &k);
+        assert!(role::control_job_gate(none.path(), "work", &a(&["tick"])).is_some());
+    }
+}

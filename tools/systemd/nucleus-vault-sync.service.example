@@ -1,5 +1,6 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
 # nucleus-roles: control node
+# nucleus-swarm: every-node
 # Nucleus vault sync gate, monitor and resolver (ADR-047 §5)
 #
 # ADR-047 §5: `nucleus vault-sync run`, the sync gate and the monitor on every

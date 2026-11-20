@@ -176,6 +176,20 @@ async fn run_main() -> Result<()> {
         }
         return Err(e);
     }
+    // ADR-049 S6 (ruling D-S6.1): a control job's command on a node without
+    // a control permit exits 0 at once with one log line and writes nothing
+    // (every control job is installed and started on every node).
+    {
+        let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+        if nucleus_core::swarm::role::control_job_command(&name, &args).is_some() {
+            if let Some(root) = nucleus_core::config::Settings::load().ok().and_then(|s| s.workspace_root().ok()) {
+                if let Some(line) = nucleus_core::swarm::role::control_job_gate(&root, &name, &args) {
+                    eprintln!("{line}");
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
     // ADR-049 §6 step 2: every command but a few read-only ones resolves its
     // workspace root here; a mix of a test and a live root is refused, and in
     // a test instance the command runs only when `nucleus instance check`

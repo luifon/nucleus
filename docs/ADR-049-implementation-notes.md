@@ -9729,3 +9729,121 @@ per-machine state and are not families; `intake latest` and `services`
 were already in the table. The tests that walk every family's command tree
 pass. The dashboard's operator gate concerns the dashboard's own routes; the
 routes of S4b and S5 are node daemon routes and do not change.
+
+## Package S6: the role switch for jobs and commands
+
+Ruling D-S6.1: every control job is installed and started on every node
+and exits at once (or idles) on a worker; the role switch does not load or
+unload jobs. S6 depends on S3 (the send gate at every outward call site),
+which this branch does not have: everything of S6 that does not need S3's
+call sites is here; the per-unit checks are listed below for the join with
+S3.
+
+### The key and the generated list
+
+`tools/jobs.toml`: every job has `swarm = "control" | "every-node"`; the
+generator (`chores/deploy/src/units.rs`) refuses a job without it, an
+unknown kind, and a control job that starts, runs and ends without running
+`{bin} <command>` directly (the gate is at the start of that command). Every
+template carries a `nucleus-swarm:` line. `nucleus deploy units write`
+generates `core/src/swarm/control_jobs.rs` (`CONTROL_JOB_COMMANDS`, the
+command words of every control job that is not `keep_alive`); the existing
+drift test (`units check`) covers it. The `roles` key stays until S8.
+
+| Job | Kind | Reason |
+|---|---|---|
+| discord | control | the Discord bot writes discord.db and sends; resident: stopped and started by package S7 |
+| whatsapp | control | the WhatsApp bot (one connected device, the primary's, §2.6); resident: S7 |
+| nucleus-dashboard | every-node | D-S7.1's recommendation: the dashboard runs on every node, read-only on a worker with a link to the primary (S7) |
+| reminders-tick | control | delivers reminders and writes reminders.db |
+| work-tick | control | intake and the work pipeline (work.db, GitHub) |
+| services-check | control | the service watch writes services.db and files alerts |
+| distiller | control | writes the diary, the vault and T2 memory once per day |
+| skill-gap-learner | control | writes skill_learner.db (suggestions) |
+| gmail-metabolism | control | acts on mail |
+| news-fetcher | control | writes news.db and sends the digest |
+| vault-check | control | writes vault_check.db and sends its notice |
+| models-check | control | writes models.db (shared) |
+| backup | every-node | each machine backs up its own state |
+| bot-restart | every-node | restarts this machine's bot processes, whose role S7 governs; a shell job, no gate |
+| generations-supervisor | every-node | each machine's own install window (must not change) |
+| vault-sync | every-node | each machine's copy of the vault |
+| swarm-report | every-node | each node reports about itself |
+| swarm-clone | every-node | idles without a permit (S5) |
+| node | every-node | the node daemon serves the promise, clone and forward routes on every node |
+
+### The role gate
+
+`swarm::role::control_job_gate`, called in `nucleus/src/main.rs` after the
+restore gate and before the instance gate: for a command whose words start
+with a control job's words (`role::control_job_command`), it takes
+`gate::control_permit` (the answer's validity and the promise of S2b); with
+no permit the command prints one line, `worker: not run (<job words>):
+<refusal>`, and exits 0 before it opens anything. With `[swarm]` off
+`control_permit` gives the permit without a deadline and nothing changes. The
+gate applies to commands that start, run and end; the resident processes
+(the bots, the dashboard, the reporter, the clone sender) are package S7's.
+
+### The install scripts
+
+`tools/launchd/install.sh` and `tools/systemd/install.sh` ask `nucleus swarm
+enabled` (new; exit 0 on, 1 off, 2 settings unreadable). With the swarm on
+every job of every node of the list is installed and started whatever
+`NUCLEUS_MACHINE_ROLE` says, and the move records' standby path
+(`control_state`) is not read; off or unreadable: as before. C1's install
+order and `Services::writers` are not changed: an install stops and starts
+every writer job, and on a worker the started control jobs then exit at
+once.
+
+### What waits for S3
+
+"Interval and calendar control jobs check the permit again before each unit
+of work, through S3's call sites." The units of work that need that check,
+for the main builder to verify when it takes this branch in:
+
+- `reminders due`: each reminder's delivery (each channel send, each
+  skill-fire session start, each condition watcher run, each fallback
+  command).
+- `work tick`: each run's step (each lead turn, each builder start, the
+  reviewer, the push, the PR creation, the issue comment, each PR state
+  read) and each intake interpretation.
+- `services check`: each probe's alert and each alert event it files.
+- `distiller`: each session's distillation and each vault or memory write.
+- `skill-gap-learner learn`: each review session and each suggestion filed.
+- `gmail-metabolism`: each mail action (move, label, delete, send).
+- `news-fetcher`: each source fetch round and the digest's delivery.
+- `vault-check --scheduled`: the notice's send.
+- `models check`: each provider list read and the notice.
+
+### Tests
+
+- `swarm::tests::s6`: the generated list's words match only the job's
+  commands; the gate is inert with `[swarm]` off, gives the line on a
+  worker and with no answer, and lets the primary run.
+- `deploy::units::tests::the_swarm_key_is_required_and_the_control_list_is_generated`
+  (the refusals, the list equals the manifest); the drift test; the golden
+  node templates updated for the new line.
+- `nucleus/tests/s6_it.rs` (the real binary): a control command on a worker
+  workspace exits 0 with the line and leaves every database file byte for
+  byte, and runs on the primary workspace; an install's stop and start of
+  every job through a fake service layer ends with every job started, every
+  control job's line, and nothing written; with the test decider (validity
+  8 s) and the fault proxy cutting node-a off, after node-b is named the
+  next run acts on node-b and not on node-a, which writes nothing.
+- `tools/tests/test-deploy-scripts.sh`: the swarm on (role node gets every
+  job and the control state is not read; a standby machine loads every job)
+  and off (the role filter as before).
+
+### For the test swarm (two machines)
+
+On the Mac test instance as worker: every control job is loaded
+(`launchctl print`), each run logs "worker: not run" and exits 0; on the
+Linux node as primary they run; switch the primary through the test decider:
+within one interval plus the validity, the reminders tick acts on the new
+primary and not on the old.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none (the gate gives the permit, the install
+scripts filter by role as before; the templates gain one comment line). With
+it on: every job is installed on every node at the next install.

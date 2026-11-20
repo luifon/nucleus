@@ -3,6 +3,7 @@
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
   nucleus-roles: control
+  nucleus-swarm: control
   Nucleus issue pipeline tick (ADR-036)
 
   ADR-036 issue pipeline driver: `nucleus work tick` once a minute. It polls
