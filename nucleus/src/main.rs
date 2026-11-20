@@ -27,6 +27,7 @@ Services (run by launchd):
   distiller             daily diary distillation pass
   reminders <sub>       time-triggered notifications (due|add|list|show|…)
   skill-gap-learner     transcript sweep + curator (learn|sweep|backfill)
+  skill-learner-machine this machine's own sessions, filed with the primary (ADR-049)
   discord               Discord bot daemon
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
@@ -298,6 +299,7 @@ async fn run_main() -> Result<()> {
         "reminders" => reminders::run(sub).await,
         "needs-you" => reminders::needs_you::run(sub).await,
         "skill-gap-learner" => skill_gap_learner::run(sub).await,
+        "skill-learner-machine" => skill_gap_learner::run_machine(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "session-search" => nucleus_core::cmd::session_search::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,
@@ -356,6 +358,7 @@ fn family_tree(name: &str) -> Option<clap::Command> {
         "events" => nucleus_core::cmd::events::command_tree(),
         "services" => nucleus_core::cmd::services::command_tree(),
         "models" => nucleus_core::cmd::models::command_tree(),
+        "skill-gap-learner" => skill_gap_learner::command_tree(),
         _ => return None,
     })
 }

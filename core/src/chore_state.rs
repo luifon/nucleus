@@ -66,7 +66,7 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH,
 pub const MACHINE_DB_PATH: &str = "memory/machine_state.db";
 
 /// Watermark keys that belong to this machine, not to the control plane.
-pub const MACHINE_KEY_PREFIXES: &[&str] = &["backup.", "vault-sync."];
+pub const MACHINE_KEY_PREFIXES: &[&str] = &["backup.", "vault-sync.", "learner."];
 
 pub const MACHINE_MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
     version: 1,

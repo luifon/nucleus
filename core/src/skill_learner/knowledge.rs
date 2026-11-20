@@ -164,7 +164,7 @@ pub struct KnowledgeReview {
     pub accept_blockers: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewKnowledgeEvidence {
     pub source: KnowledgeSource,
     pub reference: Option<String>,
@@ -172,7 +172,7 @@ pub struct NewKnowledgeEvidence {
     pub quotes: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewKnowledgeSuggestion {
     pub profile: String,
     pub kind: KnowledgeKind,

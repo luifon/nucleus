@@ -10668,6 +10668,65 @@ candidates). Until then a worker's sessions are not reviewed; after the move
 of the operator's sessions to a worker (ruling D-S4.1) that loses their
 suggestions.
 
+### N3 (b), built after package S11: the learner on every node
+
+The open item above is closed by a forwarded family of typed requests
+(`core/src/skill_learner/filing.rs`).
+
+- Every write the transcript sweep and the session review make is one
+  `filing::Write`, mirroring one store call: the ledger (advance, failure,
+  size, own session), the review run (start, finish), suggestions (create,
+  evidence, revise), candidate workflows (record, evidence), and of the
+  session review the session mark, the corrections and the knowledge review
+  (start, create, finish). The call sites call `filing::Writer`, which with
+  no filer calls the store function itself: on the primary and with
+  `[swarm]` off the learner runs exactly as before (same calls, same
+  order).
+- The every-node job `skill-learner-machine` (`tools/jobs.toml`, 04:30, the
+  nightly run's time) runs `nucleus skill-learner-machine` (its own top-level command: the
+  retired node's allow list and the control gate match the first word). With
+  `[swarm]` off, or on the node that writes the shared stores, it does
+  nothing (the nightly control job `learn` reviews that node). On a worker
+  it runs the live and backfill passes and the review of the operator's
+  own sessions over this machine's transcripts, reading the replica and
+  writing through `filing::Forward`: each write gets a placeholder id
+  (negative), the writes of one reviewed window are sent at the window's end
+  as one filing.
+- The family: `nucleus skill-gap-learner file --filing -` (`Command::LearnerFile`,
+  forward table; its list command `skill-gap-learner backlog`). S4b's rules:
+  the caller must be the job's kind (a detached process; a session or the
+  operator's terminal is refused on the worker and on the primary), the
+  request id is recorded beside each write (the triggers), an ordinary act's
+  maximum, nothing queued. The primary replays the writes in order
+  (`filing::apply_filing`), mapping each placeholder to the id its write got
+  there (a write that names a failed one is skipped and reported), and sets
+  `from_machine` (skill_learner.db migration 16) on each suggestion and
+  knowledge suggestion to the authenticated sender: the provenance of a
+  suggestion from a worker's sweep. The rules for what applies by itself do
+  not change.
+- The position per machine: the ledger rows of a worker's sessions live on
+  the primary and come back with the clone. The worker also keeps its own
+  copy of each position and session mark it filed, in its per-machine
+  `memory/machine_state.db` (watermarks `learner.pos.<session>` and
+  `learner.kmark.<session>`; the `learner.` prefix is per machine), written
+  only after the primary's complete answer; the sweep reads the later of the
+  replica's row and that copy (`filing::overlay_ledger`), so a late clone
+  never makes it review a window again. An unreachable primary or a refusal
+  stops the pass: nothing is sent later, the position stays, and the window
+  is reviewed at the next run. The request id is a hash of the node, the
+  window and an attempt number: a resend after a lost answer gets the stored
+  outcome (filed once). Known limit: a primary that stops in the middle of
+  replaying a filing keeps no outcome; the worker then files the window
+  again under the next attempt, and the writes applied before the stop can
+  be applied twice.
+- Tests: `skill_learner::filing::tests` (a window filed and replayed with
+  its ids and the machine; an unreachable primary keeps the position; the
+  same window and attempt give the same id; an outcome not kept gives a new
+  attempt; the filing's wire form is closed),
+  `skill_gap_learner::sweep::tests::a_worker_files_its_windows_with_the_primary`,
+  and `nucleus/tests/forward_it.rs` (a filing replayed on the primary from a
+  detached caller, refused from the operator's terminal).
+
 ### Changes for a live instance
 
 With `[swarm] enabled = false`: the new job `machine-upkeep` is installed on

@@ -200,7 +200,7 @@ async fn promote_one(env: &Env<'_>, c: &Candidate, backend: &dyn Backend, report
         ledger::start_run(env.pool, &RunStart { pass: "promote", candidate_id: Some(c.id), ..RunStart::default() }).await?;
     let lib = Library::load(env.pool, env.roots, (env.library_summary)()).await?;
     let task = Task::Promote { candidate: c, excerpts: &excerpts };
-    match review::review(backend, env.pool, env.ws, env.roots, &lib, &task, SuggestionOrigin::Candidate).await {
+    match review::review(backend, env.pool, env.w(), env.ws, env.roots, &lib, &task, SuggestionOrigin::Candidate).await {
         Ok(o) => {
             report.filed.extend(o.created.iter().map(|(id, _, _)| *id));
             report.filed.extend(o.revised.iter().map(|(_, new)| *new));

@@ -117,6 +117,145 @@ enum Cmd {
         #[arg(long = "session", required = true)]
         sessions: Vec<String>,
     },
+    /// The primary's side of a worker's filing (a forwarded request; `-`:
+    /// the filing on standard input). Only a worker's learner job sends it.
+    #[command(hide = true)]
+    File {
+        #[arg(long)]
+        filing: String,
+    },
+}
+
+/// The parser of this family (ADR-049 S4b: a worker forwards `file`).
+pub fn command_tree() -> clap::Command {
+    use clap::CommandFactory;
+    Cli::command()
+}
+
+/// Most bytes of one filing on standard input.
+const MAX_FILING_BYTES: usize = 4 * 1024 * 1024;
+
+/// `nucleus skill-gap-learner file --filing -` on the primary: replay a
+/// worker's filing (`skill_learner::filing::apply_filing`), recording the
+/// node it came from. Only a worker's learner job, forwarded (the caller
+/// is the authenticated sender's job: a detached process).
+async fn file_filing(workspace_root: &Path, settings: &Settings, arg: &str) -> Result<()> {
+    use nucleus_core::skill_learner::filing;
+    let caller = nucleus_core::caller::detect(workspace_root).await?;
+    let Some(from) = caller.forwarded_from.clone() else {
+        bail!("a learner filing is taken only from a worker's learner job (a forwarded request)");
+    };
+    if caller.role != nucleus_core::caller::Role::Detached {
+        bail!("a learner filing comes only from the learner job (caller: {:?})", caller.role);
+    }
+    if arg != "-" {
+        bail!("give the filing on standard input (--filing -)");
+    }
+    let mut text = String::new();
+    use std::io::Read;
+    std::io::stdin().take(MAX_FILING_BYTES as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_FILING_BYTES {
+        bail!("the filing is larger than {MAX_FILING_BYTES} bytes");
+    }
+    let f: filing::Filing = serde_json::from_str(&text).context("the filing is not one")?;
+    let pool = skill_learner::open(workspace_root).await?;
+    let roots = skills::LibraryRoots::for_workspace(workspace_root);
+    let registry = nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings))?;
+    let r = filing::apply_filing(&pool, workspace_root, &roots, &registry.profiles, settings.agents.knowledge_max_chars, &f, &from).await?;
+    pool.close().await;
+    println!("{}", serde_json::to_string(&r)?);
+    Ok(())
+}
+
+/// `nucleus skill-learner-machine`, the every-node job (ADR-049 fix round
+/// of S6, N3 b; its own top-level command, so the retired node's allow list
+/// and the control-job gate tell it from the nightly run). On a worker with
+/// `[swarm]` on: review this machine's own transcripts (the live and
+/// backfill passes, and the operator's sessions for the knowledge of the
+/// profiles) and file the results with the primary; elsewhere nothing.
+pub async fn run_machine(args: Vec<std::ffi::OsString>) -> Result<()> {
+    nucleus_core::init_tracing();
+    if args.len() > 1 {
+        bail!("nucleus skill-learner-machine takes no arguments");
+    }
+    let settings = Settings::load().context("loading settings")?;
+    let workspace_root = settings.workspace_root()?;
+    machine_run(&workspace_root, &settings).await
+}
+
+async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
+    use nucleus_core::skill_learner::filing;
+    if !settings.swarm.enabled {
+        println!("skill-learner-machine: [swarm] is off; the nightly run reviews this machine's sessions");
+        return Ok(());
+    }
+    if nucleus_core::swarm::role::shared_writes(workspace_root).is_ok() {
+        println!("skill-learner-machine: this node writes the shared stores; its nightly run reviews its sessions");
+        return Ok(());
+    }
+    let _lock = take_lock(workspace_root)?;
+    let Some(pool) = skill_learner::open_read_only(workspace_root).await? else {
+        println!("skill-learner-machine: no replica of the learner's store yet");
+        return Ok(());
+    };
+    let failures = skill_learner::ledger::all(&pool).await?.into_iter().map(|(k, r)| (k, r.failures)).collect();
+    let sender = filing::ForwardSender { ws: workspace_root.to_path_buf() };
+    let filer = filing::Forward::new(workspace_root, &settings.nodes.name, &sender, failures);
+    let index = nucleus_core::session_index::open_read_only(workspace_root).await?;
+    let roots = skills::LibraryRoots::for_workspace(workspace_root);
+    let summary = summary_fn(workspace_root);
+    let cfg = &settings.skill_learner;
+    let backend = ClaudeBackend { workspace_root, settings };
+    let mut failed = None;
+    for (pass, opts) in [
+        (sweep::Pass::Live, sweep::PassOptions { limit: cfg.live_max_reviews, dry_run: false, daily_cap: false }),
+        (sweep::Pass::Backfill, sweep::PassOptions { limit: cfg.backfill_per_night, dry_run: false, daily_cap: true }),
+    ] {
+        let env = sweep::Env {
+            ws: workspace_root,
+            cfg,
+            roots: &roots,
+            pool: &pool,
+            index: index.as_ref(),
+            transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
+            library_summary: &summary,
+            now: chrono::Utc::now().timestamp(),
+            filer: Some(&filer),
+        };
+        let r = sweep::run_pass(&env, pass, opts, &backend).await.map_err(anyhow::Error::new)?;
+        println!("{}", r.summary());
+        if let Some(e) = r.error {
+            failed = Some(e);
+            break;
+        }
+    }
+    if failed.is_none() {
+        if let (Ok(registry), Some(root)) = (
+            nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)),
+            nucleus_core::agents::repo_sessions::projects_root(),
+        ) {
+            let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf() };
+            for line in nucleus_core::agents::knowledge_review::run_session_reviews(
+                workspace_root,
+                &pool,
+                filing::Writer { pool: &pool, filer: Some(&filer) },
+                &settings.agents,
+                &registry.profiles,
+                &root,
+                &nucleus_core::agents::knowledge_review::excluded_session_dirs(workspace_root, &settings.work.clones_dir, &settings.agents),
+                &model,
+            )
+            .await
+            {
+                println!("{line}");
+            }
+        }
+    }
+    pool.close().await;
+    match failed {
+        Some(e) => bail!("skill-learner-machine: {e}"),
+        None => Ok(()),
+    }
 }
 
 /// The run lock (`flock` on [`LOCK_PATH`], released when the process ends).
@@ -166,6 +305,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Ok(());
         }
         Cmd::Backlog { hours } => return backlog(&workspace_root, &settings, *hours).await,
+        Cmd::File { filing } => return file_filing(&workspace_root, &settings, filing).await,
         _ => {}
     }
     let dry_run = matches!(
@@ -208,7 +348,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 None => Ok(()),
             }
         }
-        Cmd::Forget { .. } | Cmd::Backlog { .. } => unreachable!("handled before the run lock"),
+        Cmd::Forget { .. } | Cmd::Backlog { .. } | Cmd::File { .. } => unreachable!("handled before the run lock"),
     }
 }
 
@@ -318,6 +458,7 @@ async fn run_one_pass(
         transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
         library_summary: &summary,
         now: chrono::Utc::now().timestamp(),
+        filer: None,
     };
     let backend = ClaudeBackend { workspace_root, settings };
     // A `PassFailed` keeps the report of what the pass did before its error.
@@ -339,6 +480,7 @@ async fn run_promote(workspace_root: &Path, settings: &Settings, limit: u32, dry
         transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
         library_summary: &summary,
         now: chrono::Utc::now().timestamp(),
+        filer: None,
     };
     let backend = ClaudeBackend { workspace_root, settings };
     promote::run(&env, limit, dry_run, &backend).await
@@ -368,6 +510,7 @@ async fn backlog(workspace_root: &Path, settings: &Settings, hours: u32) -> Resu
         transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
         library_summary: &summary,
         now,
+        filer: None,
     };
     let tz = nucleus_core::claude_session::nucleus_tz();
     for w in sweep::waiting(&env).await? {
@@ -510,7 +653,7 @@ async fn library_review(
     let backend = ClaudeBackend { workspace_root, settings };
     let run_id = ledger::start_run(&pool, &ledger::RunStart { pass, ..ledger::RunStart::default() }).await?;
     let lib = review::Library::load(&pool, &roots, summary_fn(workspace_root)()).await?;
-    match review::review(&backend, &pool, workspace_root, &roots, &lib, task, origin).await {
+    match review::review(&backend, &pool, nucleus_core::skill_learner::filing::Writer::direct(&pool), workspace_root, &roots, &lib, task, origin).await {
         Ok(o) => {
             // The suggestions are stored: they are returned (and counted)
             // even when the run row cannot be closed.
@@ -752,6 +895,7 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         let lines = nucleus_core::agents::knowledge_review::run_session_reviews(
             workspace_root,
             &pool,
+            nucleus_core::skill_learner::filing::Writer::direct(&pool),
             &settings.agents,
             &registry.profiles,
             &root,

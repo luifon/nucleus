@@ -1351,9 +1351,11 @@ fn check_size(prompt: &str) -> std::result::Result<(), ReviewError> {
 
 /// Run one review of `task`, file what it proposes, and record the
 /// candidate workflows it named.
+#[allow(clippy::too_many_arguments)]
 pub async fn review(
     backend: &dyn Backend,
     pool: &SqlitePool,
+    w: nucleus_core::skill_learner::filing::Writer<'_>,
     ws: &Path,
     roots: &LibraryRoots,
     lib: &Library,
@@ -1364,13 +1366,13 @@ pub async fn review(
     let (prompt, shown) = build_prompt(lib, task, &fence);
     check_size(&prompt)?;
     let mut session = backend.open(task.window()).await.map_err(ReviewError::Infra)?;
-    let result = converse(session.as_mut(), pool, ws, roots, lib, task, origin, prompt, shown, &fence).await;
+    let result = converse(session.as_mut(), pool, w, ws, roots, lib, task, origin, prompt, shown, &fence).await;
     let review_session_id = session.session_id();
     session.close().await;
     // The review session's own transcript is never a review subject, even
     // when this review failed.
     if let Some(own) = &review_session_id {
-        if let Err(e) = nucleus_core::skill_learner::ledger::mark_own(pool, own).await {
+        if let Err(e) = w.mark_own(own).await {
             tracing::warn!("skill review: cannot record own session {own}: {e:#}");
         }
     }
@@ -1382,7 +1384,8 @@ pub async fn review(
 #[allow(clippy::too_many_arguments)]
 async fn converse(
     session: &mut dyn ReviewSession,
-    pool: &SqlitePool,
+    _pool: &SqlitePool,
+    w: nucleus_core::skill_learner::filing::Writer<'_>,
     ws: &Path,
     roots: &LibraryRoots,
     lib: &Library,
@@ -1437,14 +1440,14 @@ async fn converse(
             Planned::Evidence { ev, .. } => nucleus_core::skill_learner::provenance::classify_evidence(ws, tasks.as_ref(), ev).await,
         }
         match p {
-            Planned::New(s) => match suggestions::create(pool, ws, roots, &s).await {
+            Planned::New(s) => match w.create_suggestion(ws, roots, &s).await {
                 Ok(id) => outcome.created.push((id, s.kind, s.name.clone())),
                 Err(e) => outcome.dropped.push(format!("{} `{}`: {e:#}", s.kind.as_str(), s.name)),
             },
             Planned::Evidence { id, ev } => {
                 let mut ok = true;
                 for e in &ev {
-                    if let Err(err) = suggestions::add_evidence(pool, id, e).await {
+                    if let Err(err) = w.add_evidence(id, e).await {
                         outcome.dropped.push(format!("evidence for #{id}: {err:#}"));
                         ok = false;
                         break;
@@ -1454,20 +1457,20 @@ async fn converse(
                     outcome.evidence_for.push(id);
                 }
             }
-            Planned::Revise { id, s } => match suggestions::revise(pool, ws, roots, id, &s).await {
+            Planned::Revise { id, s } => match w.revise(ws, roots, id, &s).await {
                 Ok(new_id) => outcome.revised.push((id, new_id)),
                 Err(e) => outcome.dropped.push(format!("revision of #{id}: {e:#}")),
             },
         }
     }
     if let Task::Session(s) = task {
-        record_candidates(pool, s, checked.candidates, &mut outcome).await;
+        record_candidates(w, s, checked.candidates, &mut outcome).await;
     }
     Ok(outcome)
 }
 
 /// Record a session review's candidate entries at the part it read.
-async fn record_candidates(pool: &SqlitePool, s: &Subject<'_>, planned: Vec<PlannedCandidate>, outcome: &mut ReviewOutcome) {
+async fn record_candidates(w: nucleus_core::skill_learner::filing::Writer<'_>, s: &Subject<'_>, planned: Vec<PlannedCandidate>, outcome: &mut ReviewOutcome) {
     for c in planned {
         let ev = |note: String| CandidateEvidence {
             session_id: s.session_id.to_string(),
@@ -1479,9 +1482,9 @@ async fn record_candidates(pool: &SqlitePool, s: &Subject<'_>, planned: Vec<Plan
             note,
         };
         let result = match c {
-            PlannedCandidate::Evidence { id, note } => candidates::add_evidence(pool, id, &ev(note)).await,
+            PlannedCandidate::Evidence { id, note } => w.candidate_evidence(id, &ev(note)).await,
             PlannedCandidate::New { name, description, skill, note } => {
-                candidates::record(pool, &name, &description, skill.as_deref(), &ev(note)).await.map(|r| {
+                w.record_candidate(&name, &description, skill.as_deref(), &ev(note)).await.map(|r| {
                     if let Recorded::Opened(id) = r {
                         outcome.candidates_opened.push((id, name.clone()));
                     }

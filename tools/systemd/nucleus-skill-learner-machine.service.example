@@ -1,0 +1,29 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control node
+# nucleus-swarm: every-node
+# Nucleus skill learner: this machine's own sessions (ADR-049)
+#
+# ADR-049 fix round of S6 (N3 b): the operator's sessions run on a worker after
+# the move, so the learner's transcript sweep and its review of knowledge from
+# his own sessions run on every node. On a worker with [swarm] on,
+# `nucleus skill-learner-machine` reviews this machine's transcripts and files the
+# results with the primary (the forwarded family `skill-gap-learner file`);
+# elsewhere it does nothing (the nightly run, a control job, does it).
+#
+# Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
+# PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
+
+[Unit]
+Description=Nucleus skill learner: this machine's own sessions (ADR-049)
+
+[Service]
+Type=oneshot
+WorkingDirectory=__WORKSPACE_ROOT__
+ExecStart=__WORKSPACE_ROOT__/target/release/nucleus skill-learner-machine
+Environment=TZ=__TZ__
+Environment=NUCLEUS_LOG=info
+Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
+Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:__WORKSPACE_ROOT__/memory/skill-learner-machine.log
+StandardError=append:__WORKSPACE_ROOT__/memory/skill-learner-machine.log
+TimeoutStartSec=infinity

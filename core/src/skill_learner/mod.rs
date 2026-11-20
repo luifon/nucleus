@@ -37,6 +37,7 @@ pub mod apply;
 pub mod auto;
 pub mod auto_edit;
 pub mod candidates;
+pub mod filing;
 pub mod knowledge;
 pub mod line_check;
 pub mod ledger;
@@ -461,6 +462,16 @@ crate::migrate::Migration {
     // his now; no revert reaches it). Suggestions that wait only because
     // they were not decided keep their state.
     step: crate::migrate::Step::Sql("ALTER TABLE auto_edits ADD COLUMN accepted_at TEXT"),
+}, crate::migrate::Migration {
+    version: 16,
+    name: "adr049-s6fix-from-machine",
+    // ADR-049 fix round of S6 (N3 b): the node whose learner sweep filed a
+    // suggestion (NULL: this node's own). Provenance only; what applies by
+    // itself does not change.
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE suggestions ADD COLUMN from_machine TEXT;
+         ALTER TABLE knowledge_suggestions ADD COLUMN from_machine TEXT",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

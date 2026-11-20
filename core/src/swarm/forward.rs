@@ -95,6 +95,9 @@ pub enum Command {
     EventsEmit,
     ModelsRecommendationDismiss,
     AgentsKnowledgeAcceptAuto,
+    /// Fix round of S6 (N3 b): one reviewed window of a worker's learner
+    /// sweep or session review (`core::skill_learner::filing`).
+    LearnerFile,
 }
 
 impl Command {
@@ -112,6 +115,7 @@ impl Command {
             AgentsReviewDecide => "nucleus agents review list",
             EventsEmit => "nucleus events list",
             ModelsRecommendationDismiss => "nucleus models recommendation show",
+            LearnerFile => "nucleus skill-gap-learner backlog",
         }
     }
 }
@@ -228,6 +232,16 @@ pub const TABLE: &[Entry] = &[
     refused("agents", &["trust", "reviewer"], OWN_FILE),
     local("agents", &["trust", "list"]),
     fwd("events", &["emit"], Command::EventsEmit),
+    // Fix round of S6 (N3 b): the learner's sweep of this machine's own
+    // transcripts runs on every node (`nucleus skill-learner-machine`); its
+    // filings go to the primary (`file`). The nightly run of the primary stays a control job.
+    fwd("skill-gap-learner", &["file"], Command::LearnerFile),
+    local("skill-gap-learner", &["backlog"]),
+    refused("skill-gap-learner", &["learn"], CONTROL_JOB),
+    refused("skill-gap-learner", &["sweep"], CONTROL_JOB),
+    refused("skill-gap-learner", &["backfill"], CONTROL_JOB),
+    refused("skill-gap-learner", &["promote"], CONTROL_JOB),
+    refused("skill-gap-learner", &["forget"], "changes the primary's review record; run it on the primary"),
     local("events", &["list"]),
     refused("services", &["check"], CONTROL_JOB),
     local("services", &["show"]),
@@ -280,6 +294,7 @@ impl Command {
             Command::SkillsSuggest => &["file", "edits"],
             Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
             Command::EventsEmit => &["body"],
+            Command::LearnerFile => &["filing"],
             _ => &[],
         }
     }
@@ -430,6 +445,12 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
         Command::RemindersAdd => p.raw("condition").is_some() || p.raw("fallback_cmd").is_some(),
         _ => false,
     };
+    // Fix round of S6 (N3 b): a learner filing comes only from the learner
+    // job of a worker (a detached process), never from a session or a
+    // person's command.
+    if cmd == Command::LearnerFile && caller.role != StatedRole::Detached {
+        return Err("a learner filing comes only from the learner job".into());
+    }
     let human_terminal = caller.role == StatedRole::Operator && !caller.in_session && caller.inbound_hop == 0;
     if sets_command && !human_terminal {
         return Err(
@@ -1253,6 +1274,37 @@ pub async fn send(r: &Request, primary: &str, clients: &[crate::node::client::No
             },
         }
     }
+}
+
+/// Fix round of S6 (N3 b): send one code-built request of `cmd` from this
+/// process (a job, not a command line) to the primary, under this
+/// process's stated caller, with the id `id` (the caller keeps it for a
+/// resend). The rules of [`send`]: nothing is queued.
+pub async fn send_typed(ws: &Path, id: &str, cmd: Command, args: &[String], stdin: Option<String>) -> std::result::Result<Answer, ForwardError> {
+    let name = || cmd.argv(args).join(" ");
+    if std::env::var(crate::proc_tree::ENV_SESSION).ok().as_deref() == Some(crate::proc_tree::SESSION_FORWARDED) {
+        return Err(ForwardError::Chained);
+    }
+    if !valid_id(id) {
+        return Err(ForwardError::NotForwardable { command: name(), why: "the request id is not 32 lowercase hex characters".into() });
+    }
+    let local = super::role::Local::load(ws).map_err(|e| ForwardError::NoPrimary(format!("{e:#}")))?;
+    let caller = crate::caller::detect(ws).await.map_err(|e| ForwardError::UnknownCaller(format!("{e:#}")))?;
+    let stated = ForwardedCaller::of(&caller, &local.node).ok_or_else(|| ForwardError::UnknownCaller(format!("{:?}", caller.role)))?;
+    if let Some(why) = not_forwarded_role(&stated.role) {
+        return Err(ForwardError::NotForwardable { command: name(), why: why.into() });
+    }
+    if cmd == Command::LearnerFile && stated.role != StatedRole::Detached {
+        return Err(ForwardError::NotForwardable { command: name(), why: "a learner filing comes only from the learner job".into() });
+    }
+    let term = super::role::load(ws).ok().flatten().map(|a| a.highest_term).unwrap_or(0);
+    let r = Request { id: id.to_string(), command: cmd, args: args.to_vec(), stdin, caller: stated, term };
+    bounded(&r).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
+    let primary = named_primary(ws)?;
+    let settings = crate::config::Settings::load().map_err(|e| ForwardError::NoPrimary(format!("settings: {e:#}")))?;
+    let clients = crate::node::client::clients(&settings).map_err(|e| ForwardError::Unreachable { primary: primary.clone(), why: format!("{e:#}") })?;
+    let limit = settings.swarm.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
+    send(&r, &primary, &clients, limit).await
 }
 
 /// Whether a failed call never reached the node (the connection itself

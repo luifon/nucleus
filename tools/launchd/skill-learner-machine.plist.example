@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control node
+  nucleus-swarm: every-node
+  Nucleus skill learner: this machine's own sessions (ADR-049)
+
+  ADR-049 fix round of S6 (N3 b): the operator's sessions run on a worker after
+  the move, so the learner's transcript sweep and its review of knowledge from
+  his own sessions run on every node. On a worker with [swarm] on,
+  `nucleus skill-learner-machine` reviews this machine's transcripts and files the
+  results with the primary (the forwarded family `skill-gap-learner file`);
+  elsewhere it does nothing (the nightly run, a control job, does it).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>__LAUNCHD_PREFIX__.skill-learner-machine</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
+        <string>skill-learner-machine</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__WORKSPACE_ROOT__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TZ</key>
+        <string>__TZ__</string>
+        <key>NUCLEUS_LOG</key>
+        <string>info</string>
+        <key>NUCLEUS_CLAUDE_BIN</key>
+        <string>__USER_HOME__/.local/bin/claude</string>
+        <key>PATH</key>
+        <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>
+    </array>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__WORKSPACE_ROOT__/memory/skill-learner-machine.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WORKSPACE_ROOT__/memory/skill-learner-machine.log</string>
+</dict>
+</plist>

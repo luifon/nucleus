@@ -221,7 +221,7 @@ pub struct SuggestionSummary {
 }
 
 /// Evidence to attach.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewEvidence {
     pub session_id: Option<String>,
     pub source: EvidenceSource,
@@ -237,7 +237,7 @@ pub struct NewEvidence {
 }
 
 /// A suggestion to file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewSuggestion {
     pub kind: SuggestionKind,
     pub name: String,

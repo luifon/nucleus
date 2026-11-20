@@ -58,7 +58,7 @@ pub struct Candidate {
 }
 
 /// One place a candidate was seen.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CandidateEvidence {
     pub session_id: String,
     pub source: Source,
@@ -72,7 +72,7 @@ pub struct CandidateEvidence {
 }
 
 /// What a review asked for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Recorded {
     /// A new candidate was opened.
     Opened(i64),

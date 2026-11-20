@@ -164,6 +164,32 @@ pub struct Env<'a> {
     pub library_summary: &'a (dyn Fn() -> String + Sync),
     /// Unix seconds.
     pub now: i64,
+    /// ADR-049 fix round of S6 (N3 b): on a worker, the writes go to the
+    /// primary as filings; `None`: the store itself (unchanged).
+    pub filer: Option<&'a dyn nucleus_core::skill_learner::filing::Filer>,
+}
+
+impl<'a> Env<'a> {
+    /// The write calls (the store, or the filer).
+    pub fn w(&self) -> nucleus_core::skill_learner::filing::Writer<'a> {
+        nucleus_core::skill_learner::filing::Writer { pool: self.pool, filer: self.filer }
+    }
+
+    /// The end of one reviewed window: a worker sends its filing now.
+    async fn end(&self, key: &str) -> Result<()> {
+        match self.filer {
+            Some(f) => f.end_window(key).await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// The pass stops because the primary did not take a filing; the position
+/// stays and the window is reviewed again at the next run.
+fn stop_unfiled(report: &mut PassReport, e: anyhow::Error, remaining: usize) {
+    report.error = Some(format!("{e:#}"));
+    report.stopped = Some("the primary did not take the filing; the position stays".into());
+    report.remaining = remaining;
 }
 
 /// The live start (see `source::LIVE_START_KEY`), set on the first run.
@@ -362,7 +388,11 @@ async fn run_pass_into(
     backend: &dyn Backend,
     report: &mut PassReport,
 ) -> Result<()> {
-    let ledger_rows = ledger::all(env.pool).await?;
+    #[allow(unused_mut)]
+    let mut ledger_rows = ledger::all(env.pool).await?;
+    if env.filer.is_some_and(|f| f.forwards()) {
+        nucleus_core::skill_learner::filing::overlay_ledger(env.ws, &mut ledger_rows).await?;
+    }
     let labels = source::labels(env.ws).await;
     let index_sessions = match env.index {
         Some(p) => session_index::eligible_sessions(p).await?,
@@ -374,8 +404,11 @@ async fn run_pass_into(
     if !opts.dry_run {
         for c in &inv.skipped {
             let mark = ledger::Mark { position: 0, file_size: c.size, head_hash: None, text_turns: None };
-            ledger::advance(env.pool, &c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::SkippedAgent, None)
-                .await?;
+            env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::SkippedAgent, None).await?;
+            if let Err(e) = env.end(&format!("skip:{}", c.session_id)).await {
+                stop_unfiled(report, e, 0);
+                return Ok(());
+            }
         }
     }
     let candidates = match pass {
@@ -403,7 +436,11 @@ async fn run_pass_into(
             // keeps no size: its ledger position does not belong to it.
             if c.source == Source::Transcript && !opts.dry_run && loaded.from == c.from && !loaded.deferred {
                 if let Some(size) = c.size {
-                    ledger::record_size(env.pool, &c.session_id, c.from, size).await?;
+                    env.w().record_size(&c.session_id, c.from, size).await?;
+                    if let Err(e) = env.end(&format!("size:{}:{size}", c.session_id)).await {
+                        stop_unfiled(report, e, candidates.len() - i);
+                        break 'sessions;
+                    }
                 }
             }
             continue;
@@ -451,8 +488,11 @@ async fn run_pass_into(
                 if opts.dry_run {
                     report.lines.push(format!("skip   {} [{}..{}) {:?}", c.session_id, part.from, part.to, part.signals));
                 } else {
-                    ledger::advance(env.pool, &c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::Filtered, signals.as_deref())
-                        .await?;
+                    env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::Filtered, signals.as_deref()).await?;
+                    if let Err(e) = env.end(&format!("{}:{}:{}..{}", pass.as_str(), c.session_id, part.from, part.to)).await {
+                        stop_unfiled(report, e, candidates.len() - i);
+                        break 'sessions;
+                    }
                 }
                 continue;
             };
@@ -495,8 +535,7 @@ async fn run_pass_into(
                 candidates: &open,
                 candidate_min_days: env.cfg.candidate_min_days,
             });
-            let run_id = ledger::start_run(
-                env.pool,
+            let run_id = env.w().start_run(
                 &RunStart {
                     pass: pass.as_str(),
                     session_id: Some(&c.session_id),
@@ -508,7 +547,8 @@ async fn run_pass_into(
             )
             .await?;
             let lib = Library::load(env.pool, env.roots, (env.library_summary)()).await?;
-            let result = review::review(backend, env.pool, env.ws, env.roots, &lib, &task, pass.origin()).await;
+            let result = review::review(backend, env.pool, env.w(), env.ws, env.roots, &lib, &task, pass.origin()).await;
+            let key = format!("{}:{}:{}..{}", pass.as_str(), c.session_id, part.from, part.to);
             match result {
                 Ok(o) => {
                     // Recorded first: the suggestions are stored, whatever
@@ -518,8 +558,7 @@ async fn run_pass_into(
                     report.candidates_opened.extend(o.candidates_opened.iter().cloned());
                     report.candidate_evidence += o.candidate_evidence.len();
                     let detail = review::describe(&o);
-                    ledger::finish_run(
-                        env.pool,
+                    env.w().finish_run(
                         run_id,
                         "ok",
                         o.review_session_id.as_deref(),
@@ -528,31 +567,37 @@ async fn run_pass_into(
                         Some(&detail),
                     )
                     .await?;
-                    ledger::advance(env.pool, &c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::Reviewed, signals.as_deref())
-                        .await?;
+                    env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::Reviewed, signals.as_deref()).await?;
+                    if let Err(e) = env.end(&key).await {
+                        stop_unfiled(report, e, candidates.len() - i);
+                        break 'sessions;
+                    }
                     report.reviewed += 1;
                     report.evidence += o.evidence_for.len();
                     report.lines.push(format!("{} [{}..{}): {detail}", c.session_id, part.from, part.to));
                     tracing::info!(session = %c.session_id, from = part.from, to = part.to, "skill review: {detail}");
                 }
                 Err(ReviewError::Unparsable(e) | ReviewError::TooLarge(e)) => {
-                    ledger::finish_run(env.pool, run_id, "unparsable", None, 0, 0, Some(&e)).await?;
-                    let failures =
-                        ledger::record_failure(env.pool, &c.session_id, c.source, c.agent.as_deref(), part.from).await?;
+                    env.w().finish_run(run_id, "unparsable", None, 0, 0, Some(&e)).await?;
+                    let failures = env.w().record_failure(&c.session_id, c.source, c.agent.as_deref(), part.from).await?;
                     report.failed += 1;
                     report.lines.push(format!("{} [{}..{}): unusable answer ({e})", c.session_id, part.from, part.to));
                     tracing::warn!(session = %c.session_id, failures, "skill review: unusable answer: {e}");
                     if failures >= MAX_FAILURES {
-                        ledger::advance(env.pool, &c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::GaveUp, signals.as_deref())
-                            .await?;
+                        env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::GaveUp, signals.as_deref()).await?;
+                    }
+                    if let Err(e) = env.end(&key).await {
+                        stop_unfiled(report, e, candidates.len() - i);
+                        break 'sessions;
                     }
                     continue 'sessions;
                 }
                 Err(e @ ReviewError::Infra(_)) => {
                     let msg = e.to_string();
                     let waited = e.waits();
-                    ledger::finish_run(env.pool, run_id, if waited { "waited" } else { "failed" }, None, 0, 0, Some(&msg)).await?;
-                    // A wait at the send gate is not an error (S3-05).
+                    if env.filer.is_none() {
+                        env.w().finish_run(run_id, if waited { "waited" } else { "failed" }, None, 0, 0, Some(&msg)).await?;
+                    }
                     report.error = (!waited).then(|| msg.clone());
                     report.stopped = Some(if waited { "the review waited at the send gate".into() } else { "the reviewer could not be reached".into() });
                     report.remaining = candidates.len() - i;
@@ -727,6 +772,7 @@ mod tests {
             transcripts_dir: w.dir.clone(),
             library_summary: s,
             now: w.now,
+            filer: None,
         }
     }
 
@@ -853,6 +899,71 @@ mod tests {
         assert!(p.contains(&format!("#{} create release-build", s.id)), "pending suggestions are shown");
         assert_eq!(suggestions::get(&w.pool, s.id).await.unwrap().unwrap().evidence.len(), 2);
         assert_eq!(ledger::all(&w.pool).await.unwrap()["s-old"].position, 7, "after the turn_duration record");
+    }
+
+    /// ADR-049 fix round of S6 (N3 b): a worker's pass. Its store is the
+    /// replica (never written); each window's writes go to the primary as
+    /// one filing. An unreachable primary stops the pass with the position
+    /// unchanged and nothing queued; at the next run the window is filed,
+    /// the primary has the suggestion with the worker's name, and the
+    /// worker's own copy of the position keeps a late replica from
+    /// reviewing the window again.
+    #[tokio::test]
+    async fn a_worker_files_its_windows_with_the_primary() {
+        use nucleus_core::skill_learner::filing::{self, Filer, Filing, Forward, Send_};
+        struct ToPrimary {
+            ws: std::path::PathBuf,
+            pool: SqlitePool,
+            roots: LibraryRoots,
+            up: std::sync::Mutex<bool>,
+        }
+        #[async_trait]
+        impl Send_ for ToPrimary {
+            async fn send(&self, _id: &str, f: &Filing) -> anyhow::Result<nucleus_core::swarm::forward::Answer> {
+                if !*self.up.lock().unwrap() {
+                    anyhow::bail!("forward-unreachable: nothing was queued");
+                }
+                let r = filing::apply_filing(&self.pool, &self.ws, &self.roots, &[], 8_000, f, "node-w").await?;
+                assert!(r.failed.is_empty(), "{:?}", r.failed);
+                Ok(nucleus_core::swarm::forward::Answer {
+                    outcome: nucleus_core::swarm::forward::Outcome { code: 0, stdout: String::new(), stderr: String::new(), cut: false },
+                    repeated: false,
+                    primary: "p".into(),
+                })
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let w = world().await;
+            let p = world().await;
+            transcript(&w, "s-w", &[user("release the build"), asst("Pushed it."), user("no, you forgot to run the tests first"), asst("Running them now.")], 10 * 86_400);
+            let to = ToPrimary { ws: p.ws.clone(), pool: p.pool.clone(), roots: p.roots.clone(), up: std::sync::Mutex::new(false) };
+            let filer = Forward::new(&w.ws, "node-w", &to, Default::default());
+            let s = summary;
+            let mut e = env(&w, None, &s);
+            e.filer = Some(&filer);
+            let item = reply(vec![create_item("release-build", DRAFT, "you forgot to run the tests first")]);
+            let fake = Fake::with(&[&item, &item]);
+            let r = run_pass(&e, Pass::Backfill, opts(5), &fake).await.unwrap();
+            assert!(r.stopped.as_deref().unwrap_or("").contains("the primary did not take the filing"), "{}", r.summary());
+            assert!(filer.own_position("s-w").await.is_none());
+            assert!(suggestions::list(&p.pool, &[SuggestionStatus::Pending]).await.unwrap().is_empty());
+            *to.up.lock().unwrap() = true;
+            let r = run_pass(&e, Pass::Backfill, opts(5), &fake).await.unwrap();
+            assert_eq!(r.reviewed, 1, "{}", r.summary());
+            let filed = suggestions::list(&p.pool, &[SuggestionStatus::Pending]).await.unwrap();
+            assert_eq!(filed.len(), 1);
+            let from: Option<String> = sqlx::query_scalar("SELECT from_machine FROM suggestions").fetch_one(&p.pool).await.unwrap();
+            assert_eq!(from.as_deref(), Some("node-w"));
+            assert_eq!(ledger::all(&p.pool).await.unwrap()["s-w"].position, 4);
+            assert!(suggestions::list(&w.pool, &[SuggestionStatus::Pending]).await.unwrap().is_empty(), "the worker's store is not written");
+            assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-w"));
+            assert_eq!(filer.own_position("s-w").await.map(|p| p.0), Some(4));
+            // The replica has not received the primary's row yet: no second review.
+            let again = run_pass(&e, Pass::Backfill, opts(5), &fake).await.unwrap();
+            assert_eq!((again.sessions, again.reviewed), (0, 0), "{}", again.summary());
+        })
+        .await
+        .expect("time limit");
     }
 
     #[tokio::test]

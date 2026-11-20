@@ -193,6 +193,20 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         let (o, _) = run(&ws, 9, Command::TasksCancel, &["--no-such-flag"], None, terminal()).await;
         assert_eq!(o.code, 2);
         assert!(o.stderr.contains("refused on the primary"), "{}", o.stderr);
+        // The learner's filing (fix round of S6, N3 b): from a worker's
+        // learner job (a detached process) it is replayed on the primary;
+        // from the operator's terminal it is refused.
+        let filing = r#"{"key":"live:sess-w:0..0","writes":[{"write":"mark-own","session_id":"sess-w"}]}"#;
+        let (o, _) = run(&ws, 12, Command::LearnerFile, &["--filing", "-"], Some(filing), caller(StatedRole::Detached, false)).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        assert!(o.stdout.contains("\"applied\":1"), "{o:?}");
+        assert_eq!(count(&ws.join("memory/skill_learner.db"), "SELECT COUNT(*) FROM reviewed_sessions WHERE session_id = 'sess-w' AND outcome = 'own'").await, 1);
+        let r = Request { id: id(13), command: Command::LearnerFile, args: vec!["--filing".into(), "-".into()], stdin: Some(filing.into()), caller: terminal(), term: 3 };
+        match forward::serve(&ws, "mac", r, runner()).await {
+            Served::Ok(a) => assert_ne!(a.outcome.code, 0, "{a:?}"),
+            Served::Refused(why) => assert!(why.contains("learner job"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     })
     .await
     .expect("time limit");

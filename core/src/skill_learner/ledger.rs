@@ -13,7 +13,7 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 
 /// Where a session's text was read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     /// The Claude Code transcript JSONL (text, tool calls, tool results).
     Transcript,
@@ -40,7 +40,7 @@ impl Source {
 }
 
 /// The last thing that happened to a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     /// The part up to `position` was reviewed.
     Reviewed,
