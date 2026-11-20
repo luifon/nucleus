@@ -386,6 +386,11 @@ pub async fn check(workspace_root: &Path, table: &super::ModelsConfig, test: boo
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut out = Vec::new();
     for p in &table.providers {
+        // ADR-049 S6: each provider's read and its record run only while
+        // this node holds a control permit.
+        if !crate::swarm::gate::unit_continues(workspace_root, "models check") {
+            break;
+        }
         let read = match p.model_list.as_ref().and_then(ModelList::source) {
             None => {
                 let detail = "no model_list source is set for this provider";

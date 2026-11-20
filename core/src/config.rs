@@ -3082,11 +3082,6 @@ pub struct SwarmConfig {
     /// (checked at load).
     #[serde(default = "d_swarm_receive_timeout")]
     pub receive_timeout: String,
-    /// The maximum duration of an ordinary act (a permit for one act is
-    /// taken for this long): a command a worker forwards (S4b) and, with
-    /// package S3, each send. Defined identically by S3.
-    #[serde(default = "d_swarm_act_max")]
-    pub act_max: String,
     /// Package S4b: how long the record of a forwarded request (its id with
     /// its outcome, beside the command's effect) is kept.
     #[serde(default = "d_swarm_forward_keep")]
@@ -3128,9 +3123,10 @@ pub struct SwarmConfig {
     /// setting decides what it gives, this one only checks `act_max`).
     #[serde(default = "d_swarm_validity")]
     pub validity: String,
-    /// Package S3: the longest ordinary outward act. An act with a longer
-    /// maximum is a long act: it asks the reporter for a long answer and
-    /// starts only when the stored answer covers its whole maximum.
+    /// The longest ordinary act (packages S3 and S4b, one setting): each send,
+    /// and a command a worker forwards. An act with a longer maximum is a
+    /// long act: it asks the reporter for a long answer and starts only when
+    /// the stored answer covers its whole maximum.
     #[serde(default = "d_swarm_act_max")]
     pub act_max: String,
 }
@@ -3204,9 +3200,6 @@ fn d_swarm_reconcile_rate() -> u32 {
 fn d_swarm_keep_returned() -> String {
     "168h".into()
 }
-fn d_swarm_act_max() -> String {
-    "40s".into()
-}
 fn d_swarm_forward_keep() -> String {
     "24h".into()
 }
@@ -3237,7 +3230,6 @@ pub struct SwarmTiming {
     pub clone_every: std::time::Duration,
     pub clone_timeout: std::time::Duration,
     pub receive_timeout: std::time::Duration,
-    pub act_max: std::time::Duration,
     pub keep_returned: std::time::Duration,
     pub forward_keep: std::time::Duration,
 }
@@ -3280,7 +3272,6 @@ impl SwarmConfig {
             clone_every: parse_duration(&self.clone_every).context("clone_every")?,
             clone_timeout: parse_duration(&self.clone_timeout).context("clone_timeout")?,
             receive_timeout: parse_duration(&self.receive_timeout).context("receive_timeout")?,
-            act_max: parse_duration(&self.act_max).context("act_max")?,
             keep_returned: parse_duration(&self.keep_returned).context("keep_returned")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
         })
@@ -3395,7 +3386,42 @@ pub fn load_swarm(workspace_root: &Path) -> Result<(SwarmConfig, String, bool)> 
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    swarm_interlock(p.swarm.enabled, p.instance.test)?;
     Ok((p.swarm, p.nodes.name, p.instance.test))
+}
+
+/// Whether the takeover half (ADR-049 packages S1–S14) is complete in this
+/// build. False until the resident processes' connecting and receiving on a
+/// worker are closed (packages S7 and S9) and the rest of the plan is in:
+/// until then a live instance must not run with `[swarm]` on (review of S6,
+/// finding N2: the bots on a worker connect and receive).
+pub const SWARM_TAKEOVER_COMPLETE: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    /// Core's unit tests: apply [`swarm_interlock`] on this thread.
+    pub static INTERLOCK_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The load-time refusal of [`SWARM_TAKEOVER_COMPLETE`]: `[swarm] enabled =
+/// true` is accepted only on a test instance while the takeover half is not
+/// complete.
+pub fn swarm_interlock(enabled: bool, test_instance: bool) -> Result<()> {
+    // Core's own unit tests build workspaces of the live kind (the kind is
+    // part of every signature they check); there the refusal applies only
+    // on a thread that asks for it. Every other build, the integration
+    // tests included, has the real check.
+    #[cfg(test)]
+    if !INTERLOCK_IN_TESTS.with(|c| c.get()) {
+        return Ok(());
+    }
+    if enabled && !test_instance && !SWARM_TAKEOVER_COMPLETE {
+        bail!(
+            "[swarm] enabled = true is refused on a live instance: the takeover half is not complete in this build \
+             (the bots on a worker still connect and receive; ADR-049 S7 and S9). Use it only on a test instance ([instance] test = true)."
+        );
+    }
+    Ok(())
 }
 
 /// `[nodes]` and `[vault_sync]` as `<workspace_root>/nucleus.toml` states
@@ -3595,6 +3621,7 @@ impl Settings {
         let generations = toml.generations;
         generations.validate(&identity.workspace_root)?;
         if toml.swarm.enabled {
+            swarm_interlock(true, toml.instance.test)?;
             toml.swarm.validate().context("[swarm]")?;
         }
 

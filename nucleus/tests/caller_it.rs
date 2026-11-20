@@ -233,12 +233,20 @@ fn on_a_worker_the_operators_session_forwards_and_a_nucleus_session_does_not() {
         .replacen("[swarm]\nenabled = false", "[swarm]\nenabled = true", 1)
         .replacen("decider_key = \"\"", &format!("decider_key = \"{}\"", kd.public_key_b64()), 1)
         .replacen("[nodes]\nenabled = false", "[nodes]\nenabled = false\nname = \"node-w\"", 1);
+    // The interlock (config::SWARM_TAKEOVER_COMPLETE): [swarm] on only on a
+    // test instance.
+    // A complete test instance: its own prefix and test decider (.env),
+    // and the vault inside the workspace.
+    let toml = format!("{toml}\n[instance]\ntest = true\n")
+        .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", ws.join("vault").display()), 1);
+    std::fs::create_dir_all(ws.join("vault")).unwrap();
+    std::fs::write(ws.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=dev.swarmit\nNUCLEUS_DECIDER_URL=http://127.0.0.1:9\n").unwrap();
     std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
     let clock = swarm_proto::clock::SystemClock;
     let a = swarm_proto::wire::Answer {
         to: "node-w".into(),
         seq: 1,
-        instance_kind: swarm_proto::wire::InstanceKind::Live,
+        instance_kind: swarm_proto::wire::InstanceKind::Test,
         primary: Some("node-p".into()),
         term: 3,
         validity_ms: 60_000,

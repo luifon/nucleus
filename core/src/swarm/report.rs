@@ -274,6 +274,7 @@ impl Reporter<'_> {
         // Under the role lock, with the returning state first (fix round H1).
         match super::state::store_answer(&self.ws, &self.local, &s) {
             Ok(()) => Round::Stored { primary: a.primary, term: a.term },
+            Err(e) if e.to_string() == super::state::LOWER_TERM => Round::Failed(super::state::LOWER_TERM.into()),
             Err(_) => Round::Failed("answer-not-stored".into()),
         }
     }

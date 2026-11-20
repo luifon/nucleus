@@ -666,7 +666,7 @@ mod gate_tests {
         let ran = || async { polled.store(true, Ordering::SeqCst); Ok::<_, serenity::Error>(1) };
         assert_eq!(super::post(d.path(), ran()).await.unwrap(), 1, "no nucleus.toml: [swarm] off");
         polled.store(false, Ordering::SeqCst);
-        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\ninternet_probe = \"127.0.0.1:9\"\n").unwrap();
+        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\ninternet_probe = \"127.0.0.1:9\"\n[instance]\ntest = true\n").unwrap();
         let e = super::post(d.path(), ran()).await.unwrap_err();
         assert_eq!(nucleus_core::swarm::gate::waits(&e).map(|w| w.refusal.code()), Some("no-answer"));
         assert!(!polled.load(Ordering::SeqCst), "the request was not made");

@@ -27,14 +27,79 @@ use super::role::{self, Local, Role, StoredAnswer};
 /// it ends when it does not.
 pub fn control_permit(ws: &Path) -> Result<TickPermit, Refusal> {
     let max = Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.control_tick_max).unwrap_or(Duration::from_secs(40));
-    permit(ws, &Action { kind: ActionKind::ControlTick, max }).map(|permit| TickPermit { permit })
+    permit(ws, &Action { kind: ActionKind::ControlTick, max }).map(|permit| TickPermit { permit, ws: ws.to_path_buf() })
+}
+
+/// The check before each unit of work of an interval or calendar control
+/// job (ADR-049 S6, completed at the join with S3): a fresh control permit
+/// that still covers one unit ([`TickPermit::covers_unit`]). A job whose
+/// node is no longer primary (or whose answer ended) stops at its next
+/// unit; with `[swarm]` off always Ok. Jobs whose units run longer than one
+/// tick permit (the distiller's and the learner's sessions, the mail pass,
+/// the news fetch) use this; the reminders tick, the work tick and intake
+/// carry one [`TickPermit`] across their short units.
+pub fn control_unit(ws: &Path) -> Result<(), Refusal> {
+    // `covers_unit` runs the test hook (once per unit).
+    control_permit(ws).and_then(|t| t.covers_unit())
+}
+
+/// [`control_unit`] for a job's loop: true when the next unit may run;
+/// false after one log line naming the job and the refusal (the job then
+/// ends at this step and starts nothing more).
+pub fn unit_continues(ws: &Path, job: &str) -> bool {
+    match control_unit(ws) {
+        Ok(()) => true,
+        Err(r) => {
+            tracing::info!(job, why = %r.text(), "swarm: the control permit ended; the job stops before its next unit");
+            false
+        }
+    }
+}
+
+/// A function the tests of each control job set to change the stored answer
+/// between two units (it runs at the start of every [`control_unit`] call).
+/// Never set in production.
+#[doc(hidden)]
+pub mod unit_hook {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn Fn(&Path, usize) + Send>;
+    static HOOK: Mutex<Option<(std::path::PathBuf, Hook, usize)>> = Mutex::new(None);
+
+    /// Set `f` for the workspace `ws` only, called with the workspace and
+    /// the number of the unit (0, 1, …). Tests that use it run one at a
+    /// time (`serial()`); other tests' workspaces are not affected.
+    pub fn set(ws: &Path, f: impl Fn(&Path, usize) + Send + 'static) {
+        *HOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some((ws.to_path_buf(), Box::new(f), 0));
+    }
+
+    pub fn clear() {
+        *HOOK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    pub(super) fn run(ws: &Path) {
+        let mut h = HOOK.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((w, f, n)) = h.as_mut() {
+            if w.as_path() == ws {
+                f(ws, *n);
+                *n += 1;
+            }
+        }
+    }
+
+    /// The lock that serializes the tests that set the hook.
+    pub fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static S: Mutex<()> = Mutex::new(());
+        S.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// [`control_permit`] with given settings and clock (tests).
 #[cfg(test)]
 pub fn control_permit_with_for_tests(ws: &Path, local: &Local, clock: &dyn Clock) -> TickPermit {
     let max = local.cfg.timing().unwrap().control_tick_max;
-    TickPermit { permit: permit_with(ws, local, clock, &Action { kind: ActionKind::ControlTick, max }).unwrap() }
+    TickPermit { permit: permit_with(ws, local, clock, &Action { kind: ActionKind::ControlTick, max }).unwrap(), ws: ws.to_path_buf() }
 }
 
 /// The longest one unit of a control tick (an arrival, a run's step, a
@@ -48,13 +113,42 @@ pub const TICK_UNIT_MAX: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct TickPermit {
     permit: Permit,
+    ws: std::path::PathBuf,
 }
 
 impl TickPermit {
     /// Ok while the permit covers one more unit ([`TICK_UNIT_MAX`]) on this
     /// machine's clock; with `[swarm]` off always.
+    /// The join with S6: the stored answer is read again too, so an answer
+    /// that names another node (a demotion) stops the tick at its next unit
+    /// before the permit's deadline.
     pub fn covers_unit(&self) -> Result<(), Refusal> {
-        self.covers_unit_at(&swarm_proto::clock::SystemClock)
+        unit_hook::run(&self.ws);
+        self.covers_unit_at(&swarm_proto::clock::SystemClock)?;
+        match self.permit.deadline {
+            None => Ok(()),
+            Some(_) => permit(&self.ws, &Action { kind: ActionKind::ControlTick, max: TICK_UNIT_MAX }).map(|_| ()),
+        }
+    }
+
+    /// `items` one unit at a time while the permit covers each
+    /// ([`Self::covers_unit`]); the iteration ends (after one log line naming
+    /// `job`) at the first unit it does not cover.
+    pub fn units<'a, I: IntoIterator + 'a>(&'a self, items: I, job: &'static str) -> impl Iterator<Item = I::Item> + 'a {
+        let mut ended = false;
+        items.into_iter().map_while(move |item| {
+            if ended {
+                return None;
+            }
+            match self.covers_unit() {
+                Ok(()) => Some(item),
+                Err(why) => {
+                    ended = true;
+                    tracing::info!(job, why = %why.text(), "swarm: the control permit ends; the rest wait for the next tick");
+                    None
+                }
+            }
+        })
     }
 
     /// The permit's deadline (tests read it).

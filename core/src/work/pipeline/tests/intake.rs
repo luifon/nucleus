@@ -933,3 +933,51 @@ async fn an_unclaimed_task_of_a_crashed_pass_is_launched_again() {
     assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 2, "a claimed task is not launched again");
     assert_eq!(intake_tasks(&f).await.len(), 1);
 }
+
+/// ADR-049 S6: an intake pass whose control permit ends between two
+/// arrivals stops before the second; the second stays new and the next
+/// pass with a permit takes it.
+#[tokio::test]
+async fn a_pass_whose_permit_ends_stops_before_its_next_arrival() {
+    use crate::swarm::{gate::unit_hook, test_support};
+    let f = fixture().await;
+    registry(&f).await;
+    let alert = |id: &str| NewEvent {
+        source: "watcher".into(),
+        external_id: id.into(),
+        project: Some("disk-watch".into()),
+        kind: "alert".into(),
+        title: "disk".into(),
+        body: "disk sda above 90%".into(),
+        author: None,
+        labels: vec![],
+        url: None,
+        state: "open".into(),
+        created_at: None,
+        updated_at: None,
+        raw: serde_json::json!({}),
+        accepted: false,
+    };
+    record_event_from(&f.ctx, &alert("d1"), true).await.unwrap();
+    record_event_from(&f.ctx, &alert("d2"), true).await.unwrap();
+    let out = {
+        let _serial = unit_hook::serial();
+        test_support::set_gate(&f.ctx.ws, test_support::PRIMARY, "");
+        unit_hook::set(&f.ctx.ws, |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let out = intake::tick(&f.ctx).await;
+        unit_hook::clear();
+        out.unwrap()
+    };
+    assert!(intake_tasks(&f).await.is_empty(), "nothing started: the pass stopped before the second arrival ({out:?})");
+    let db = istore::open(&f.ctx.ws).await.unwrap();
+    let states: Vec<String> = istore::recent(&db, 10).await.unwrap().into_iter().map(|(a, _)| a.state).collect();
+    assert!(states.iter().filter(|s| s.as_str() == "new").count() >= 1, "{states:?}");
+    // The next pass with a permit takes both.
+    test_support::set_gate(&f.ctx.ws, test_support::Gate::Off, "");
+    intake::tick(&f.ctx).await.unwrap();
+    assert_eq!(intake_tasks(&f).await.len(), 2);
+}

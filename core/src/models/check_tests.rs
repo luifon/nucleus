@@ -99,6 +99,36 @@ fn a_source_setting_is_checked() {
     assert!(toml::from_str::<super::super::Provider>("name = \"p\"\nrunner = \"codex\"\nmodel_list = { url = \"https://x.example/l\", format = \"lines\", key = \"k\" }\n").is_err());
 }
 
+/// ADR-049 S6: a check whose control permit ends between two providers
+/// stops before the second: one read, the other not asked.
+#[tokio::test]
+async fn a_check_whose_permit_ends_stops_before_its_next_provider() {
+    use crate::swarm::{gate::unit_hook, test_support};
+    limited(async {
+        let _serial = unit_hook::serial();
+        let d = ws();
+        let fake = Fake::start().await;
+        fake.serve("/a.txt", "probe-a\n");
+        fake.serve("/b.txt", "probe-b\n");
+        let t = table(&format!(
+            "[[provider]]\nname = \"pa\"\nrunner = \"codex\"\nmodel_list = {{ url = \"{u}/a.txt\", format = \"lines\" }}\n\n[[provider]]\nname = \"pb\"\nrunner = \"codex\"\nmodel_list = {{ url = \"{u}/b.txt\", format = \"lines\" }}\n",
+            u = fake.url
+        ));
+        test_support::set_gate(d.path(), test_support::PRIMARY, "");
+        unit_hook::set(d.path(), |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let r = check(d.path(), &t, true, chrono::Utc::now()).await;
+        unit_hook::clear();
+        let r = r.unwrap();
+        assert_eq!(r.len(), 1, "the second provider is not read");
+        assert_eq!(fake.hits.lock().unwrap().len(), 1);
+    })
+    .await;
+}
+
 /// The daily read against a local endpoint: the list is stored, a model
 /// added later is marked new once, a provider without a source is "not
 /// available", and the reader's limits hold.

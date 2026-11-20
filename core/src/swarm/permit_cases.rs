@@ -170,6 +170,7 @@ impl Gen {
             received_at_wall: 0,
             highest_term: highest,
             named_since_boot_ms: None,
+            named_term: None,
         };
         serde_json::to_string(&s).unwrap()
     }

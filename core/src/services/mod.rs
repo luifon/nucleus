@@ -236,28 +236,27 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx) -> Result<Report> {
     let services = list(work).await?;
     let db = store::open(&work.ws).await?;
     let mut r = Report::default();
-    for s in &services {
-        let st = store::state(&db, &s.name).await?;
-        if !due(st.as_ref(), s.interval_secs) {
-            continue;
-        }
-        // Package S3: a check that waited at the send gate records nothing.
-        let Some(c) = check::run(&work.ws, &s.target, work.test_instance).await else { continue };
-        r.checked.push(s.name.clone());
-        match store::record(&db, &s.name, c.up, &c.detail, s.failures, s.recover).await? {
-            store::Change::Opened { event_ref, .. } => {
-                crate::work::pipeline::record_event_from(work, &outage_event(&s.name, &event_ref, &c.detail), true).await?;
-                r.opened.push(s.name.clone());
-            }
-            store::Change::Ended { .. } => r.ended.push(s.name.clone()),
-            store::Change::None => {}
-        }
+    // ADR-049 S6: each unit (a check with its alert, a repaired event, a
+    // notice) runs only while this node still holds a control permit.
+    let unit = || crate::swarm::gate::unit_continues(&work.ws, "services check");
+    let stopped = check_due(&work.ws, work.test_instance, &db, &services, &mut r, |name, event_ref, detail| {
+        let ev = outage_event(name, event_ref, detail);
+        async move { crate::work::pipeline::record_event_from(work, &ev, true).await.map(|_| ()) }
+    })
+    .await?;
+    if stopped {
+        db.close().await;
+        return Ok(r);
     }
     // Review C13-02: an outage committed without its event (an error or a
     // crash between the two) gets it now. The event and the arrival are
     // unique by (source, external id), so this records them exactly once.
     let intake_db = crate::intake::store::open(&work.ws).await?;
     for o in store::unchecked(&db).await? {
+        if !unit() {
+            db.close().await;
+            return Ok(r);
+        }
         if crate::intake::store::arrival_by_ref(&intake_db, SOURCE, &o.event_ref).await?.is_none() {
             let detail = o.detail.clone().unwrap_or_default();
             crate::work::pipeline::record_event_from(work, &outage_event(&o.name, &o.event_ref, &detail), true).await?;
@@ -268,6 +267,9 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx) -> Result<Report> {
     // gives the outage's one notice.
     for o in store::unchecked(&db).await? {
         let Some(s) = services.iter().find(|s| s.name == o.name) else { continue };
+        if !unit() {
+            break;
+        }
         let Some(task) = diagnosis_ended(work, &intake_db, &o.event_ref).await? else { continue };
         let Some(c) = check::run(&work.ws, &s.target, work.test_instance).await else { continue };
         if !store::task_checked(&db, o.id, c.up).await? || c.up {
@@ -294,6 +296,38 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx) -> Result<Report> {
     }
     db.close().await;
     Ok(r)
+}
+
+/// The due checks of one pass, one unit each (ADR-049 S6: each check with
+/// its alert runs only while this node holds a control permit). `opened`
+/// records the alert of an outage that opened. True when the permit ended
+/// (nothing more of the pass runs).
+async fn check_due<F, Fut>(ws: &std::path::Path, test_instance: bool, db: &sqlx::SqlitePool, services: &[Service], r: &mut Report, opened: F) -> Result<bool>
+where
+    F: Fn(&str, &str, &str) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    for s in services {
+        if !crate::swarm::gate::unit_continues(ws, "services check") {
+            return Ok(true);
+        }
+        let st = store::state(db, &s.name).await?;
+        if !due(st.as_ref(), s.interval_secs) {
+            continue;
+        }
+        // Package S3: a check that waited at the send gate records nothing.
+        let Some(c) = check::run(ws, &s.target, test_instance).await else { continue };
+        r.checked.push(s.name.clone());
+        match store::record(db, &s.name, c.up, &c.detail, s.failures, s.recover).await? {
+            store::Change::Opened { event_ref, .. } => {
+                opened(&s.name, &event_ref, &c.detail).await?;
+                r.opened.push(s.name.clone());
+            }
+            store::Change::Ended { .. } => r.ended.push(s.name.clone()),
+            store::Change::None => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The alert of an outage (code-owned title; the check's result is the

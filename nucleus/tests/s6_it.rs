@@ -40,6 +40,14 @@ fn workspace(name: &str, kd: &SigningKey) -> tempfile::TempDir {
         .replacen("request_timeout = \"3s\"", "request_timeout = \"1s\"", 1)
         .replacen("[nodes]\nenabled = false", &format!("[nodes]\nenabled = false\nname = \"{name}\""), 1);
     assert!(toml.contains(&format!("name = \"{name}\"")) && toml.contains("control_tick_max = \"1s\""), "the example's keys moved");
+    // The interlock (config::SWARM_TAKEOVER_COMPLETE): [swarm] on only on a
+    // test instance.
+    // A complete test instance: its own prefix and test decider (.env),
+    // and the vault inside the workspace.
+    let toml = format!("{toml}\n[instance]\ntest = true\n")
+        .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", ws.join("vault").display()), 1);
+    std::fs::create_dir_all(ws.join("vault")).unwrap();
+    std::fs::write(ws.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=dev.swarmit\nNUCLEUS_DECIDER_URL=http://127.0.0.1:9\n").unwrap();
     std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
     std::fs::write(ws.join("agents.toml"), "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"launchd-daemon\"\nlaunchd_label = \"x\"\ntmux_session = \"nucleus-whatsapp\"\n").unwrap();
     d
@@ -51,7 +59,7 @@ fn answer_now(ws: &Path, kd: &SigningKey, to: &str, primary: Option<&str>, term:
     let a = Answer {
         to: to.into(),
         seq: term,
-        instance_kind: InstanceKind::Live,
+        instance_kind: InstanceKind::Test,
         primary: primary.map(String::from),
         term,
         validity_ms: 120_000,
@@ -264,7 +272,7 @@ fn after_the_switch_the_command_acts_on_the_new_primary_only() {
     let (kb, db) = key();
     let (kd, kd_der) = key();
     let text = format!(
-        "instance = \"live\"\nlisten = \"127.0.0.1:0\"\nstate_file = \"{}\"\nkey_file = \"{}\"\norder = [\"node-a\", \"node-b\"]\n\
+        "instance = \"test\"\nlisten = \"127.0.0.1:0\"\nstate_file = \"{}\"\nkey_file = \"{}\"\norder = [\"node-a\", \"node-b\"]\n\
          validity = \"8s\"\ngrace = \"1s\"\ntakeover_after = \"10s\"\n\
          [[node]]\nname = \"node-a\"\npublic_key = \"{}\"\n[[node]]\nname = \"node-b\"\npublic_key = \"{}\"\n",
         dir.path().join("state.json").display(),

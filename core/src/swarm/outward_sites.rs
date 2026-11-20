@@ -33,7 +33,9 @@ pub enum Class {
     /// the promise protocol's own messages; (b) a session that Nucleus
     /// starts on a worker for the primary; (c) per-machine actions ruled
     /// not gated (backup, D-S3.2); (d) reads of local tailnet peers for
-    /// health.
+    /// health; (e) a request to the primary, which acts on receipt under its
+    /// own permit (the sender holds none and changes nothing outside its
+    /// machine).
     Reason(&'static str),
     /// Receiving (package S9's matter).
     S9(&'static str),
@@ -120,6 +122,8 @@ pub const SITES: &[Site] = &[
     s("core/src/services/check.rs", "TcpStream::connect(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a TCP connect to a watched service (no bytes sent); tailnet and loopback targets are reason (d)" }),
     s("core/src/services/check.rs", "reqwest::Client::builder(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a GET of a watched service; tailnet and loopback targets are reason (d)" }),
     s("core/src/skill_learner/auto_edit.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh on a text")),
+    s("core/src/swarm/forward.rs", "Command::new(&self.exe)", 1, Local("the node daemon starts this binary's `swarm-forwarded` for a forwarded command (S4b); its acts take their own permits")),
+    s("core/src/swarm/forward.rs", "Command::new(exe)", 1, OWN_BINARY),
     s("core/src/swarm/report.rs", "TcpStream::connect(", 1, Reason("(a) the reporter's internet probe, part of its report")),
     s("core/src/swarm/report.rs", "reqwest::Client::builder(", 1, Reason("(a) the reporter's request to the decider")),
     s("core/src/tasks.rs", "Command::new(\"ps\")", 1, PS),
@@ -168,8 +172,46 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("core/src/cmd/broker.rs", "ActionKind::BrokerRequest, max }"),
     // The daemon's placement routes accept only the named primary.
     ("core/src/node/server.rs", "crate::swarm::gate::accepts_placement(&state.workspace_root, &caller)"),
+    // The join of S4–S10: the clone transport, the receiving routes of the
+    // primary (a forwarded command, a change record) and the sender.
+    ("core/src/cmd/swarm.rs", "gate::permit(&ws, &Action { kind: ActionKind::CloneTransfer, max: limit })"),
+    ("core/src/swarm/clone.rs", "gate::permit(&self.0, &Action { kind: ActionKind::CloneTransfer, max })"),
+    ("core/src/swarm/forward.rs", "super::gate::ActionKind::ForwardedCommand, max: timing.act_max"),
+    ("core/src/swarm/changes.rs", "super::gate::ActionKind::ForwardedCommand, max }"),
     // The approved reminder commands (a condition, a fallback) are reads.
     ("chores/reminders/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?"),
+];
+
+/// Every route of the node daemon (`node::server`), its client call and its
+/// class: the client (`node::client`) takes a permit with maximum 0 before
+/// every call but `UNGATED_ROUTES`; the clone stream takes the transfer's
+/// permit in the transport; a route whose serving side acts takes its own
+/// permit there.
+pub const NODE_ROUTES: &[(&str, Class)] = &[
+    ("/v1/capabilities", Reason("(d) a read of a tailnet peer's capabilities for placement and health")),
+    ("/v1/health", Reason("(d) a read of a tailnet peer's health")),
+    ("/v1/sessions", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/submit", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/ask", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/transcript", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/result", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/approvals", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/approvals/{ask}", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/swarm/promise", Reason("(a) the promise protocol's own request (S2b)")),
+    ("/v1/clones", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/clones/{id}/bundle", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/clones/{id}/prepare", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/clones/{id}/collect", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/clones/{id}/run", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/clones/{id}", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    // S5: the transport takes a permit for the transfer's whole limit
+    // (`cmd::swarm`, checked in GATED_CALLS); the stream does not use `call`.
+    ("/v1/swarm/clone", Gated { gate: "ActionKind::CloneTransfer", limit: "max: limit" }),
+    // The sender reads the receiver's signed receipt after the transfer.
+    ("/v1/swarm/clone/receipt", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/swarm/changes", Reason("(e) a returning node's change record (S10): the primary applies it under its own permit (changes::serve)")),
+    ("/v1/swarm/forward", Reason("(e) a worker's forwarded command (S4b): the primary runs it under its own permit (forward::serve)")),
 ];
 
 /// Whole files that are test modules (declared `#[cfg(test)]` in their
@@ -297,13 +339,48 @@ mod tests {
                     assert!(text.contains(limit), "{}: {} has no limit from its permit (expected {limit:?})", site.file, site.key);
                 }
                 Class::Read { gate, .. } => assert!(text.contains(gate), "{}: the read {} takes no permit", site.file, site.key),
-                Class::Reason(r) => assert!(r.starts_with("(a)") || r.starts_with("(b)") || r.starts_with("(c)") || r.starts_with("(d)"), "{r}"),
+                Class::Reason(r) => assert!(["(a)", "(b)", "(c)", "(d)", "(e)"].iter().any(|p| r.starts_with(p)), "{r}"),
                 Class::S9(_) | Class::Local(_) => {}
             }
         }
         for (file, text) in GATED_CALLS {
             let t = std::fs::read_to_string(root.join(file)).unwrap();
             assert!(t.contains(text), "{file}: {text:?}");
+        }
+    }
+
+    /// The join of S4–S10: every route of the node daemon is in
+    /// `NODE_ROUTES` with its class, the client's ungated routes are exactly
+    /// the routes listed with a reason, and every gated route's permit is in
+    /// the client (or, for the clone stream, the transport).
+    #[test]
+    fn every_node_route_has_its_class() {
+        let root = repo_root();
+        let server = std::fs::read_to_string(root.join("core/src/node/server.rs")).unwrap();
+        let mut routes: Vec<String> = production(&server)
+            .match_indices(".route(\"/v1")
+            .map(|(i, _)| production(&server)[i + 8..].split('"').next().unwrap().to_string())
+            .collect();
+        for (konst, path) in [("crate::swarm::changes::ROUTE", super::super::changes::ROUTE), ("crate::swarm::forward::ROUTE", super::super::forward::ROUTE)] {
+            if production(&server).contains(&format!(".route({konst}")) {
+                routes.push(path.to_string());
+            }
+        }
+        routes.sort();
+        let mut listed: Vec<String> = NODE_ROUTES.iter().map(|(r, _)| r.to_string()).collect();
+        listed.sort();
+        assert_eq!(routes, listed, "node routes and NODE_ROUTES");
+        let mut reasons: Vec<&str> = NODE_ROUTES.iter().filter(|(_, c)| matches!(c, Class::Reason(_))).map(|(r, _)| *r).collect();
+        reasons.sort();
+        let mut ungated = crate::node::client::UNGATED_ROUTES.to_vec();
+        ungated.sort();
+        assert_eq!(reasons, ungated, "the client's ungated routes are the routes listed with a reason");
+        let client = std::fs::read_to_string(root.join("core/src/node/client.rs")).unwrap();
+        assert!(client.contains("ActionKind::NodeCall, max: Duration::ZERO"), "the client's permit");
+        for (r, c) in NODE_ROUTES {
+            if let Class::Reason(t) = c {
+                assert!(["(a)", "(d)", "(e)"].iter().any(|p| t.starts_with(p)), "{r}: {t}");
+            }
         }
     }
 

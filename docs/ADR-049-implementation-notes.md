@@ -10208,3 +10208,142 @@ reminder rule. `nucleus/src/s10_rules_tests.rs`: the coverage.
 With `[swarm] enabled = false`: none (the step runs only while returning,
 the route refuses). With it on: `memory/swarm.db` migration 5; the two new
 settings; both nodes need this build (the route and the answer kind).
+
+## The join of luifon/swarm-s6 (S4–S6, S4b, S10, the fault proxy) with S3 and the fix rounds
+
+The nine commits of `luifon/swarm-s6` from f54752a4 (S4, S5, S4b, the fault
+proxy, the S4/S5 fix round, their join, S6, the S4b fix round, S10) are
+cherry-picked in order, not squashed; this commit is what the join needs.
+
+### Resolved by hand
+
+- `cmd/swarm.rs`: both sides' subcommands (`clock` of S3; `writes`,
+  `transport`, `receive`, `clone`, `mark`, `enabled` of S4–S6).
+- `config.rs`: one `[swarm] act_max` (default 40 s; S3 and S4b defined it
+  twice); S3's checks and the fix round's clone check
+  (`receive_timeout + send_margin <= clone_timeout`); `nucleus.toml.example`
+  has one `act_max` line.
+- `wire.rs` and the decider's tests: a report carries both
+  `want_validity_ms` (S3) and `reconciling` (S10).
+- `gate.rs` (`ActionKind`): S3's kinds and `ForwardedCommand`.
+- `report.rs`: the reporter stores through `state::store_answer` (theirs);
+  the S2b fix round's lower-term refusal (S2b-05) moved into it, under the
+  role lock (`state::LOWER_TERM`).
+- Test helpers: `named_term` (S4) in the S3 fixtures, the test permit's new
+  fields.
+- C1's direct-open test (`move_it.rs` `r3_…`): S10's two read-only opens
+  (`swarm/compare.rs`, `swarm/changes.rs`) are listed; test-only files
+  (`*_tests.rs`) are not scanned (S10's test file opened SQLite itself).
+- The fixtures of `s6_it`, `forward_it`, `caller_it` and the Discord gate
+  test are complete test instances (the interlock below): `[instance] test`,
+  the answers and the switch test's decider of the test kind, a prefix and a
+  test decider URL in the workspace `.env`, the vault inside the workspace.
+- The bot's outward-sites table lists S4's two starts of this binary
+  (`nucleus swarm writes`, `nucleus swarm mark`, `restore_gate.ts`).
+
+### One reading of the answer and one lock
+
+The two readings stay as their join states: `gate::evaluate` inside every
+permit and `role::verified` for the write rule. `memory/swarm/role.lock`
+(`state::role_lock`) is the one lock of every writer of the swarm's state:
+the answer (with entering "returning" and the role file), the promise (its
+load, compare and store: `promise::check`, `promise::answer_request`,
+`promise::store`), the outage state (`outage::save`), the write mark
+(`state::admit_write`), clearing "returning" (`discard-local`, the end of a
+return) and the receiver's final step. The S2b fix round's per-file lock
+(`role::with_lock`) is removed. The lock is taken again without a second
+`flock` by a thread that already holds it (the receiver's final step checks
+the permit, which reads and may rewrite the promise); other threads and
+processes wait. No holder waits on the network or on a child process. The
+long-act requests (`memory/swarm/long-acts/`) take no lock: a request is a
+file of its own, written whole and read by the reporter
+(`two_writers_never_share_a_temporary_file` now runs on the one lock, with a
+second take on the same thread).
+
+### The outward-sites table: the new rows
+
+| Site | Class |
+|---|---|
+| `swarm/forward.rs`: the daemon starts `nucleus swarm-forwarded` | local: this binary; its acts take their own permits |
+| `swarm/forward.rs`: `swarm-forwarded` runs `nucleus <family> …` | local: this binary |
+| node route `/v1/swarm/clone` (the clone transport) | gated: the transport takes a `CloneTransfer` permit for the transfer's whole limit (`cmd::swarm`), the sender too (`clone::LivePermit`) |
+| node route `/v1/swarm/clone/receipt` (the sender reads the receipt) | gated: the client's permit (maximum 0) |
+| node route `/v1/swarm/forward` (a worker's forwarded command) | reason (e): the worker holds no permit and changes nothing outside its machine; the primary runs the command under its own `ForwardedCommand` permit (`forward::serve`) |
+| node route `/v1/swarm/changes` (a returning node's change record) | reason (e): the returning node holds no permit; the primary applies the record under its own permit (`changes::serve`) |
+
+`swarm::outward_sites::NODE_ROUTES` now lists every route of the node daemon
+with its class; `every_node_route_has_its_class` checks it against the
+router and the client's ungated routes (`node::client::UNGATED_ROUTES`, which
+gains the forward and changes routes: before the join the S3 client gate
+would have refused both on a worker and a returning node). Reason (e) is new
+in the closed list.
+
+### The per-unit checks of S6
+
+Two forms, one function each in `swarm::gate`: a tick of short units keeps
+one `TickPermit` and checks `covers_unit` before each unit (the reminders
+tick through `TickPermit::units`, the work tick, intake); a job whose units
+run longer than one tick permit takes a fresh control permit before each
+unit (`gate::control_unit`, `unit_continues`). `covers_unit` now also reads
+the stored answer again, so an answer naming another node stops a tick at
+its next unit before the permit's deadline. Each job's test sets a test hook
+(`gate::unit_hook`) that turns the stored answer to another node after the
+first unit and checks that the second does not run; every test fails when
+both checks always allow.
+
+| Job | Unit | Test |
+|---|---|---|
+| reminders due | each reminder (its condition, channel sends, skill-fire, fallback; each send also takes its own permit) | `a_tick_whose_permit_ends_stops_before_its_next_reminder` |
+| work tick | polling and admission, intake, mirror maintenance, each step of each run | `a_tick_whose_permit_ends_stops_before_the_run_steps` |
+| work tick: intake | each arrival's interpretation and each start | `a_pass_whose_permit_ends_stops_before_its_next_arrival` |
+| services check | each check with its alert, each repaired event, each notice | `a_pass_whose_permit_ends_stops_before_its_next_check` |
+| distiller | each metabolism window, each contemplation part (ask with its vault and memory writes) | `a_pass_whose_permit_ends_stops_before_its_next_unit` |
+| skill-gap-learner learn | each review (one part of one session and its suggestions), each promotion, the gap review, the knowledge reviews, the decision of learned changes | `a_pass_whose_permit_ends_stops_before_its_next_review` |
+| gmail-metabolism | the sweep session, each killlist promotion, the watermark, the digest | `a_pass_whose_permit_ends_stops_before_its_next_unit` |
+| news-fetcher | each source's fetch, the ranking, the brief and feed | `a_run_whose_permit_ends_stops_before_its_next_source` |
+| vault-check --scheduled | the check with its record, the notice | `a_wake_whose_permit_ends_stops_before_the_notice` |
+| models check | each provider's read and record | `a_check_whose_permit_ends_stops_before_its_next_provider` |
+
+The mail actions themselves run inside one Claude session; the code cannot
+check between them (the session's start and its prompt take their permits,
+package S3). `models check` sends no notice (the monthly comparison is a
+reminder's skill-fire).
+
+### The bots on a worker, and the interlock
+
+After the join the send gate covers every send. A bot on a worker connects
+and receives, and cannot send: the Discord bot's posts and the WhatsApp
+drain take a permit, which a worker does not get, and S4 makes the shared
+databases read-only there. Connecting and receiving on a worker are closed
+by packages S7 (the Discord bot) and S9 (WhatsApp). Until the takeover half
+is complete, `config::SWARM_TAKEOVER_COMPLETE` is false and both settings
+loaders (`Settings::load`, `load_swarm`) refuse `[swarm] enabled = true` on
+a workspace that is not a test instance
+(`the_swarm_is_refused_on_a_live_instance_until_the_takeover_half_is_complete`).
+
+### The dashboard
+
+S4 opens shared databases read-only on a worker; the class layers of the
+dashboard access fix round stay first on every route. No route of theirs is
+a dashboard route.
+
+### Tests
+
+Complete suite once: 2565 passed, 20 failed; the 20 were the per-unit tests
+(one hook call too many, fixed), the fixtures above (fixed), C1's open list
+(fixed), the Discord gate test (fixed), and the timing tests known to fail
+under load (`claude_session` start tests, the migrate fence test), which
+pass alone. `forward_it` passed four runs of four after the fixes (its
+known intermittent failure, fixed in the S4b fix round of the other branch,
+is not fixed here). `the_rate_limit_and_the_primary_serves_meanwhile` (S10)
+failed once under the parallel load of the swarm filter ("database is
+locked" in the replica conversion's 200 ms wait) and passes alone. The fault
+proxy's scenarios ran in their byte-stream form: the real `sqlite3_rsync` is
+not on this machine and building it needs a download. Property runs: random
+60 schedules, 19075 permits, no overlap; directed 84 schedules, 26982
+permits, no overlap.
+
+### Changes for a live instance
+
+`[swarm] enabled = true` is refused at load on a live instance. With it off:
+none from the join.

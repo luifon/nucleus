@@ -86,8 +86,10 @@ pub fn store(ws: &Path, p: &PromiseRecord) -> Result<()> {
 pub fn check(ws: &Path, clock: &dyn Clock) -> std::result::Result<(), Refusal> {
     let now = clock.now();
     let boot = clock.boot_id();
-    let file = ws.join(super::PROMISE_FILE);
-    let decided = role::with_lock(&file, || {
+    // The one role lock (the join): the load, compare and store never
+    // interleave with another writer.
+    let decided = (|| -> Result<std::result::Result<(), Refusal>> {
+        let _lock = super::state::role_lock(ws)?;
         let (usable, unreadable) = match load(ws) {
             Ok(None) => return Ok(Ok(())),
             Ok(Some(p)) if boot.as_deref() == Some(p.boot_id.as_str()) => (Some(p), false),
@@ -111,7 +113,7 @@ pub fn check(ws: &Path, clock: &dyn Clock) -> std::result::Result<(), Refusal> {
             }
         };
         Ok(if now < p.end() { Err(Refusal::PromiseRunning { remaining: p.end() - now }) } else { Ok(()) })
-    });
+    })();
     decided.unwrap_or(Err(Refusal::PromiseUnreadable))
 }
 
@@ -153,9 +155,10 @@ where
     }
     let boot = clock.boot_id().context("this machine's boot identity cannot be read")?;
     // A8: store first; a running promise that ends later is kept. Under the
-    // promise file's lock (review S2b-05): two requests never interleave
-    // their load, compare and store.
-    role::with_lock(&ws.join(super::PROMISE_FILE), || {
+    // role lock (review S2b-05, one lock since the join): two requests never
+    // interleave their load, compare and store.
+    (|| -> Result<()> {
+        let _lock = super::state::role_lock(ws)?;
         let now = clock.now();
         let mut p = PromiseRecord {
             format: PROMISE_FORMAT,
@@ -171,7 +174,7 @@ where
             }
         }
         store(ws, &p)
-    })?;
+    })()?;
     // Then the checks.
     let mine = stored_answer(ws, local);
     let refused = if probe().await {

@@ -388,6 +388,12 @@ async fn metabolize_agent(
     let mut start = metabolism_start(workspace_root, &key, today).await?;
     let mut run = AgentRun { from: start.date, windows: 0, staged: 0, parse_failed: false };
     while start.date <= today {
+        // ADR-049 S6: each window (one ask and its staging) runs only while
+        // this node holds a control permit; the watermark stays where the
+        // last completed window left it.
+        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "distiller") {
+            break;
+        }
         let window_end = (start.date + Duration::days(METABOLISM_WINDOW_DAYS - 1)).min(today);
         let (body, next) = read_window(agent_dir, start, window_end, today)?;
         if !body.trim().is_empty() {
@@ -904,6 +910,13 @@ async fn contemplate_agent(
     let mut counts = std::collections::HashMap::new();
     let mut outcome = Contemplated::Complete;
     for (prompt, consumed) in parts {
+        // ADR-049 S6: each part (one ask and its vault and memory writes)
+        // runs only while this node holds a control permit; an unfinished
+        // pass keeps its inputs (no prune).
+        if !nucleus_core::swarm::gate::unit_continues(ctx.workspace_root, "distiller") {
+            outcome = Contemplated::Incomplete;
+            break;
+        }
         let raw = judge.ask(&prompt).await?;
         let cleaned = strip_code_fence(&raw);
         let decisions: Vec<Decision> = match serde_json::from_str(&cleaned) {
@@ -1337,6 +1350,59 @@ mod tests {
 
     /// A contemplation whose second part fails: the next run judges the
     /// second part and after, never the first part again.
+    /// ADR-049 S6: a pass whose control permit ends between two units stops
+    /// before the second (contemplation: one part judged and applied, the
+    /// rest not; metabolism: one window read, the watermark on it).
+    #[tokio::test]
+    async fn a_pass_whose_permit_ends_stops_before_its_next_unit() {
+        use nucleus_core::swarm::{gate::unit_hook, test_support};
+        let _serial = unit_hook::serial();
+        let root = tmp_dir("unit-permit");
+        test_support::set_gate(&root, test_support::PRIMARY, "");
+        // The permit ends after the first unit: the stored answer then names
+        // another node.
+        unit_hook::set(&root, |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let agent_dir = root.join("memory/diaries/discord");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let pending: String = (0..4_000).map(|i| format!("- [FACT] (conf 0.80) candidate number {i:04} about something\n")).collect();
+        std::fs::write(agent_dir.join("_pending.md"), &pending).unwrap();
+        let ctx = ContemplationContext { workspace_root: &root, vault_path: Path::new("/vault"), vault_summary: "vault/\n", retain_days: 7 };
+        assert!(contemplation_prompts("discord", ctx.vault_path, ctx.vault_summary, 7, "", &pending).len() >= 3);
+        let mut fake = Fake::default();
+        fake.replies.push_back(format!("[{}]", decision("part1")));
+        let out = contemplate_agent(&mut fake, &ctx, "discord", &agent_dir, "").await.unwrap();
+        assert_eq!(out, Contemplated::Incomplete, "an unfinished pass keeps its inputs");
+        assert_eq!(fake.prompts.len(), 1, "the second part is not judged");
+        // Metabolism (a new workspace): two windows of diary; the second is
+        // not read.
+        let root = tmp_dir("unit-permit-m");
+        let agent_dir = root.join("memory/diaries/discord");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        test_support::set_gate(&root, test_support::PRIMARY, "");
+        unit_hook::set(&root, |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let today = Local::now().date_naive();
+        for back in [METABOLISM_WINDOW_DAYS + 1, 1] {
+            let day = today - Duration::days(back);
+            std::fs::write(agent_dir.join(format!("{day}.md")), format!("## 10:00\nentry of {day}\n")).unwrap();
+        }
+        let key = metabolism_watermark_key("discord");
+        chore_state::set_watermark(&root, &key, &DiaryMark { date: today - Duration::days(METABOLISM_WINDOW_DAYS + 1), offset: 0 }.encode()).await.unwrap();
+        let mut model = Fake::default();
+        model.replies.push_back("[]".into());
+        let run = metabolize_agent(&mut model, &root, "discord", &agent_dir, today).await.unwrap();
+        unit_hook::clear();
+        assert_eq!(model.prompts.len(), 1, "one window read, the next not");
+        assert_eq!(run.windows, 1);
+    }
+
     #[tokio::test]
     async fn contemplation_resumes_after_the_last_applied_part() {
         let root = tmp_dir("contemp");

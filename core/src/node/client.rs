@@ -66,9 +66,14 @@ pub struct NodeClient {
 }
 
 /// Package S3: the routes a call takes no permit for: the capability and
-/// health reads (reads of a tailnet peer for health, reason (d)) and the
-/// promise requests (the promise protocol's own messages, reason (a)).
-pub const UNGATED_ROUTES: &[&str] = &["/v1/capabilities", "/v1/health", "/v1/swarm/promise"];
+/// health reads (reads of a tailnet peer for health, reason (d)), the
+/// promise requests (the promise protocol's own messages, reason (a)), and
+/// since the join of S4b and S10 a worker's forwarded command and a
+/// returning node's change record (reason (e): the sender holds no permit
+/// and changes nothing outside this machine; the primary acts on receipt
+/// under its own permit, `ForwardedCommand`). Every route and its class:
+/// `swarm::outward_sites::NODE_ROUTES`.
+pub const UNGATED_ROUTES: &[&str] = &["/v1/capabilities", "/v1/health", "/v1/swarm/promise", crate::swarm::forward::ROUTE, crate::swarm::changes::ROUTE];
 
 impl std::fmt::Debug for NodeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

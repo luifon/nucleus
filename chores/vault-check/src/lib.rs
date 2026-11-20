@@ -174,6 +174,9 @@ enum ScheduledOutcome {
     /// A previous process already completed this occurrence.
     AlreadyDone,
     Ran(CheckReport),
+    /// ADR-049 S6: the control permit ended before a unit; the claim stays
+    /// open and a later wake takes it over.
+    Stopped,
 }
 
 /// One scheduled wake: gate on the cron, claim the occurrence, run the
@@ -200,11 +203,19 @@ async fn run_scheduled(
         }
     }
 
+    // ADR-049 S6: the check with its record, and the notice, each run only
+    // while this node holds a control permit.
+    if !nucleus_core::swarm::gate::unit_continues(&ctx.workspace_root, "vault-check") {
+        return Ok(ScheduledOutcome::Stopped);
+    }
     let mut report = tokio::task::spawn_blocking(check_fn).await.context("vault check task")??;
     if ctx.record {
         report.run_id = Some(check::record(&pool, &report).await?);
     }
     if ctx.notify {
+        if !nucleus_core::swarm::gate::unit_continues(&ctx.workspace_root, "vault-check") {
+            return Ok(ScheduledOutcome::Stopped);
+        }
         match &ctx.notify_target {
             Some(target) => {
                 let line = check::summary_line(&report.counts, ctx.link.as_deref());
@@ -388,6 +399,35 @@ mod tests {
         assert_eq!(queued(ws).await.len(), 1);
         let runs = check::runs(&check::open(ws).await.unwrap(), 10).await.unwrap();
         assert_eq!(runs.len(), 1);
+    }
+
+    /// ADR-049 S6: a wake whose control permit ends after the check stops
+    /// before the notice: the run is recorded, nothing is queued, the claim
+    /// stays open.
+    #[tokio::test]
+    async fn a_wake_whose_permit_ends_stops_before_the_notice() {
+        use nucleus_core::swarm::{gate::unit_hook, test_support};
+        let _serial = unit_hook::serial();
+        unsafe { std::env::set_var("NUCLEUS_TZ", "UTC") };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        set_watermark(ws, Utc.with_ymd_and_hms(2026, 9, 20, 20, 5, 0).unwrap()).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 9, 27, 21, 0, 0).unwrap();
+        let pool = check::open(ws).await.unwrap();
+        let wa = nucleus_core::whatsapp_queue::open(ws).await.unwrap();
+        test_support::set_gate(ws, test_support::PRIMARY, "");
+        unit_hook::set(ws, |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let o = run_scheduled(&ctx(ws), now, fake_report).await.unwrap();
+        unit_hook::clear();
+        assert!(matches!(o, ScheduledOutcome::Stopped), "{o:?}");
+        assert_eq!(check::runs(&pool, 10).await.unwrap().len(), 1, "the check ran and was recorded");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_queue").fetch_one(&wa).await.unwrap_or(0);
+        assert_eq!(n, 0, "no notice");
     }
 
     /// A process that queued the summary and died before completing the

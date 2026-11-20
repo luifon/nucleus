@@ -58,6 +58,9 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "instance.ts|spawnSync(": { count: 1, class: OWN_BINARY },
   "list-groups.ts|makeWASocket(": { count: 1, class: SCRIPT_GATE },
   "proc_tree.ts|execFileSync(": { count: 1, class: { local: "ps: reads this machine's process table" } },
+  // S4: `nucleus swarm writes <db>` and `nucleus swarm mark` (the role
+  // rule and the write mark of this machine).
+  "restore_gate.ts|execFileSync(": { count: 2, class: OWN_BINARY },
   "sandbox.ts|execFileSync(": { count: 1, class: OWN_BINARY },
   "send.ts|.sendMessage(": { count: 1, class: SCRIPT_GATE },
   "send.ts|makeWASocket(": { count: 1, class: SCRIPT_GATE },

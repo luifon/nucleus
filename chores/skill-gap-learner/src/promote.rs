@@ -160,6 +160,12 @@ pub async fn run(env: &Env<'_>, limit: u32, dry_run: bool, backend: &dyn Backend
             report.lines.push(format!("promote candidate #{} {} (seen on {})", c.id, c.name, c.days.join(", ")));
             continue;
         }
+        // ADR-049 S6: each promotion (a review session and its suggestion)
+        // runs only while this node holds a control permit.
+        if !nucleus_core::swarm::gate::unit_continues(env.ws, "skill-gap-learner") {
+            report.remaining = ready.len() - i;
+            break;
+        }
         // An error part-way keeps the report: the suggestions filed before
         // it are stored and still counted.
         let stop = match promote_one(env, c, backend, &mut report).await {

@@ -21,7 +21,7 @@
 //! alone. While a node is returning its receiver refuses every clone. Only
 //! the completed return of package S10 clears it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,15 +34,58 @@ pub const RETURNING_FILE: &str = "memory/swarm/returning.json";
 /// The role as the WhatsApp package reads it before each write transaction.
 pub const WRITES_FILE: &str = "memory/swarm/writes.json";
 
-/// The held role lock; released when dropped.
+/// The held role lock; released when the outermost guard of the thread is
+/// dropped.
 pub struct RoleLock {
-    _file: std::fs::File,
+    _file: Option<std::fs::File>,
+    key: PathBuf,
+}
+
+thread_local! {
+    /// The role locks this thread holds, by lock file, with their depth.
+    static HELD: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> = Default::default();
+}
+
+impl Drop for RoleLock {
+    fn drop(&mut self) {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(d) = h.get_mut(&self.key) {
+                *d -= 1;
+                if *d == 0 {
+                    h.remove(&self.key);
+                }
+            }
+        });
+        // `_file` drops after this: the flock ends with the outermost guard.
+    }
 }
 
 /// Take the role lock of the workspace at `ws` (blocks while another
-/// process holds it; every holder keeps it for one short step).
+/// process or another thread holds it; every holder keeps it for one short
+/// step and never across a network call or a child process). The one lock
+/// of every writer of the swarm's state (the join of S3, S2b's fix round
+/// and S4–S10): the answer, the promise, the outage state, the returning
+/// state, the write mark and the receiver's final step. A thread that holds
+/// it gets it again without a second `flock` (the receiver's final step
+/// checks the permit, which reads and may rewrite the promise), so a holder
+/// never waits on itself.
 pub fn role_lock(ws: &Path) -> Result<RoleLock> {
     use std::os::unix::fs::OpenOptionsExt;
+    let key = ws.join(ROLE_LOCK);
+    let again = HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        match h.get_mut(&key) {
+            Some(d) => {
+                *d += 1;
+                true
+            }
+            None => false,
+        }
+    });
+    if again {
+        return Ok(RoleLock { _file: None, key });
+    }
     let dir = ws.join(super::SWARM_DIR);
     std::fs::create_dir_all(&dir)?;
     if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
@@ -57,7 +100,8 @@ pub fn role_lock(ws: &Path) -> Result<RoleLock> {
         .open(ws.join(ROLE_LOCK))
         .context("opening the role lock")?;
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).context("taking the role lock")?;
-    Ok(RoleLock { _file: file })
+    HELD.with(|h| h.borrow_mut().insert(key.clone(), 1));
+    Ok(RoleLock { _file: Some(file), key })
 }
 
 /// A point at which a step can stop (tests inject a stop there, as a crash
@@ -216,12 +260,30 @@ fn write_writes(ws: &Path, local: &Local, s: Option<&StoredAnswer>) -> Result<()
 /// role lock: when the answer does not let this node write the shared
 /// databases and it wrote them as primary, the returning state is written
 /// first; then the answer; then the role file.
+/// The refusal of an answer of a lower term than the one stored.
+pub const LOWER_TERM: &str = "answer-lower-term";
+
 pub fn store_answer(ws: &Path, local: &Local, s: &StoredAnswer) -> Result<()> {
     store_answer_with(ws, local, s, &NoStop)
 }
 
 pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn Stops) -> Result<()> {
     let _lock = role_lock(ws)?;
+    // Review S2b-05 (the join): the term is compared again with the answer
+    // stored now, under the lock, so the node daemon's probe and the
+    // resident reporter never replace a newer answer with an older one.
+    let now_highest = role::load(ws).ok().flatten().map(|p| p.highest_term).unwrap_or(0);
+    let term = role::verified(local, s).map(|a| a.term).unwrap_or(s.highest_term);
+    if term < now_highest {
+        bail!(LOWER_TERM);
+    }
+    let raised;
+    let s = if s.highest_term < now_highest {
+        raised = StoredAnswer { highest_term: now_highest, ..s.clone() };
+        &raised
+    } else {
+        s
+    };
     // Package S10: at the promotion (an answer that names this node when the
     // stored one did not), the copy of every replica this node starts from:
     // the base of a later return (`swarm::changes::base_for`).

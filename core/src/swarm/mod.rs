@@ -49,8 +49,10 @@ pub const BEATS_DIR: &str = "memory/swarm/beats";
 
 #[cfg(test)]
 pub(crate) mod permit_cases;
-#[cfg(test)]
-pub(crate) mod test_support;
+/// The gate's test helpers; other crates' tests use them through the
+/// `test-soft` feature (never in a release build).
+#[cfg(any(test, feature = "test-soft"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

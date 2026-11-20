@@ -868,11 +868,10 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         .map(|id| format!("<@{}> ", id))
         .unwrap_or_default();
 
-    for (reminder, channels) in work {
-        if let Err(why) = tick.covers_unit() {
-            tracing::info!("reminders tick: the control permit ends ({}); the rest wait for the next tick", why.text());
-            break;
-        }
+    // Each reminder (its condition, its channel sends, its skill-fire, its
+    // fallback) is one unit (ADR-049 S6); each send takes its own permit
+    // too (package S3).
+    for (reminder, channels) in tick.units(work, "reminders tick") {
         let fired_at = Utc::now();
 
         // ADR-024 condition gate: a watcher command decides whether this
@@ -2972,4 +2971,36 @@ mod start_failure_alert_tests {
 /// forwarded, run on the replica, or refused on a worker; a test checks it).
 pub fn command_tree() -> clap::Command {
     <Cli as clap::CommandFactory>::command()
+}
+
+/// ADR-049 S6: a reminders tick whose control permit ends between two
+/// reminders stops before the second (the second stays due).
+#[cfg(test)]
+mod unit_permit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_tick_whose_permit_ends_stops_before_its_next_reminder() {
+        use nucleus_core::swarm::{gate::unit_hook, test_support};
+        let _serial = unit_hook::serial();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool = open_pool(d.path()).await.unwrap();
+        let due_at = Utc::now() - chrono::Duration::minutes(1);
+        for t in ["first", "second"] {
+            store::insert_with_channels(&pool, Some(t), "body", "", true, due_at, &["whatsapp-dm".to_string()], "user", None, None, None, None).await.unwrap();
+        }
+        let work = store::pending_due_with_channels(&pool, Utc::now()).await.unwrap();
+        assert!(work.len() >= 2);
+        test_support::set_gate(d.path(), test_support::PRIMARY, "");
+        let tick = nucleus_core::swarm::gate::control_permit(d.path()).unwrap();
+        unit_hook::set(d.path(), |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let delivered: Vec<i64> = tick.units(work, "reminders tick").map(|(r, _)| r.id).collect();
+        unit_hook::clear();
+        assert_eq!(delivered.len(), 1, "the second reminder waits for the next tick");
+    }
 }

@@ -432,6 +432,12 @@ async fn run_pass_into(
         }
         let count = loaded.parts.len();
         for (k, part) in loaded.parts.iter().enumerate() {
+            // ADR-049 S6: each review (one part of one session and the
+            // suggestions it files) runs only while this node holds a
+            // control permit; the ledger stays at the last reviewed part.
+            if !opts.dry_run && !nucleus_core::swarm::gate::unit_continues(env.ws, "skill-gap-learner") {
+                break 'sessions;
+            }
             let size = if k + 1 == count && !loaded.deferred { c.size } else { None };
             let signals = serde_json::to_string(&part.signals).ok();
             let mark = ledger::Mark {
@@ -1000,6 +1006,29 @@ mod tests {
         let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
         assert!(r.error.is_some(), "{}", r.summary());
         assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s1"));
+    }
+
+    /// ADR-049 S6: a pass whose control permit ends between two reviews
+    /// stops before the second; the ledger keeps the first.
+    #[tokio::test]
+    async fn a_pass_whose_permit_ends_stops_before_its_next_review() {
+        use nucleus_core::swarm::{gate::unit_hook, test_support};
+        let _serial = unit_hook::serial();
+        let w = world().await;
+        for (i, sid) in ["a", "b", "c"].iter().enumerate() {
+            transcript(&w, sid, &[user("build it"), user("no, wrong target"), asst("ok")], (10 + i as i64) * 86_400);
+        }
+        test_support::set_gate(&w.ws, test_support::PRIMARY, "");
+        unit_hook::set(&w.ws, |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let fake = Fake::with(&[r#"{"items": []}"#, r#"{"items": []}"#, r#"{"items": []}"#]);
+        let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
+        unit_hook::clear();
+        assert_eq!(fake.prompts().len(), 1, "the second review is not asked: {}", r.summary());
+        assert_eq!(r.reviewed, 1);
     }
 
     #[tokio::test]

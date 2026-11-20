@@ -838,12 +838,9 @@ rsync_sha256 = ""
 clone_every = "10s"
 clone_timeout = "30s"
 receive_timeout = "25s"
-# The maximum duration of an ordinary act: a permit for one act is taken for
-# act_max (with send_margin it must fit in an answer's validity and in
-# promise_for). Commands on a worker (package S4b) are forwarded to the
-# primary and run there within act_max; the record of each request is kept
-# beside its effect for forward_keep.
-act_max = "40s"
+# Commands on a worker (package S4b) are forwarded to the primary and run
+# there within act_max (above: one setting for every ordinary act); the
+# record of each request is kept beside its effect for forward_keep.
 forward_keep = "24h"
 # The return of a node (package S10): a returning node sends at most
 # reconcile_rate change records per second to the primary; the files it

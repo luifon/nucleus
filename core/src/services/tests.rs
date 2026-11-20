@@ -171,3 +171,40 @@ fn the_instance_row_allows_only_localhost_in_a_test_instance() {
     assert_eq!(row(true, (2, 1)), State::On);
     assert_eq!(row(false, (2, 1)), State::On);
 }
+
+/// ADR-049 S6: a pass whose control permit ends between two checks stops
+/// before the second: one service checked, the other not asked.
+#[tokio::test]
+async fn a_pass_whose_permit_ends_stops_before_its_next_check() {
+    use crate::swarm::{gate::unit_hook, test_support};
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let _serial = unit_hook::serial();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let db = store::open(d.path()).await.unwrap();
+        let (pa, ha, seen_a) = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        let (pb, hb, seen_b) = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        let profiles = vec![owner("ops", &["web-a", "web-b"])];
+        let services = parse(
+            &format!("[[service]]\nname = \"web-a\"\ncheck = \"http\"\nurl = \"http://127.0.0.1:{pa}/\"\n[[service]]\nname = \"web-b\"\ncheck = \"http\"\nurl = \"http://127.0.0.1:{pb}/\"\n"),
+            &profiles,
+        )
+        .unwrap();
+        test_support::set_gate(d.path(), test_support::PRIMARY, "");
+        unit_hook::set(d.path(), |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let mut r = Report::default();
+        let stopped = check_due(d.path(), true, &db, &services, &mut r, |_, _, _| async { Ok(()) }).await;
+        unit_hook::clear();
+        assert!(stopped.unwrap(), "stopped");
+        assert_eq!(r.checked, vec!["web-a".to_string()]);
+        assert_eq!((seen_a.lock().unwrap().len(), seen_b.lock().unwrap().len()), (1, 0), "the second service is not asked");
+        ha.abort();
+        hb.abort();
+    })
+    .await
+    .expect("time limit");
+}

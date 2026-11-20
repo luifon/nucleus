@@ -627,6 +627,12 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         "gap: no diaries to scan".to_string()
     } else {
         let task = review::Task::Gap { diaries: &diaries.text, window: &diaries.window };
+        // ADR-049 S6: the gap review, the knowledge reviews and the decision
+        // of learned changes each run only while this node holds a control
+        // permit.
+        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
+            return Ok(());
+        }
         match library_review(workspace_root, settings, "gap", &task, skill_learner::suggestions::SuggestionOrigin::Gap).await {
             Ok((line, filed)) => {
                 run.filed.extend(filed);
@@ -668,6 +674,9 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     // it is due. Each files at most one knowledge suggestion; none writes a
     // knowledge file.
     if cfg.enabled {
+        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
+            return Ok(());
+        }
         knowledge_reviews(workspace_root, settings, &mut run).await;
     }
 
@@ -781,6 +790,9 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         run.lines.push(format!("learned skill changes were not decided: no trusted second reviewer ({e:#})"));
     }
     let roots = skills::LibraryRoots::for_workspace(workspace_root);
+    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
+        return;
+    }
     for line in apply::run(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, reviewers.as_ref()).await {
         tracing::info!("learn: {line}");
         run.lines.push(line);

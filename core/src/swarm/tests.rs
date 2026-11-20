@@ -1760,3 +1760,20 @@ mod s6 {
         assert!(role::control_job_gate(none.path(), "work", &a(&["tick"])).is_some());
     }
 }
+
+/// The join of S3 with S6 (review of S6, finding N2): until the takeover
+/// half is complete in this build, `[swarm] enabled = true` is refused at
+/// load on a live instance and accepted on a test instance.
+#[test]
+fn the_swarm_is_refused_on_a_live_instance_until_the_takeover_half_is_complete() {
+    assert!(!crate::config::SWARM_TAKEOVER_COMPLETE);
+    crate::config::INTERLOCK_IN_TESTS.with(|c| c.set(true));
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-a\"\n").unwrap();
+    let e = crate::config::load_swarm(d.path()).unwrap_err().to_string();
+    assert!(e.contains("refused on a live instance"), "{e}");
+    std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n").unwrap();
+    assert!(crate::config::load_swarm(d.path()).unwrap().0.enabled);
+    std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
+    assert!(crate::config::load_swarm(d.path()).is_ok(), "off: no refusal");
+}

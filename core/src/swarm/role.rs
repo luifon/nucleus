@@ -102,21 +102,6 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Review S2b-05: run `f` holding the exclusive lock of `path` (the file
-/// `<path>.lock`, `flock`), so that a load, compare and store of `path` by
-/// two processes (the resident reporter and the node daemon's probe, two
-/// promise requests) never interleave.
-pub(crate) fn with_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let dir = path.parent().context("a file in a folder")?;
-    std::fs::create_dir_all(dir)?;
-    let lock_path = dir.join(format!(".{}.lock", path.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
-    lock.lock()?;
-    let r = f();
-    drop(lock);
-    r
-}
-
 /// What the takeover half needs of this node's settings, read on its own
 /// (like `config::load_vault_sync`), so that the gate and intake can ask
 /// without loading every setting.

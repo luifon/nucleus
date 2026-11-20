@@ -67,6 +67,7 @@ pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
         received_at_wall: c.wall_ms(),
         highest_term: 1,
         named_since_boot_ms: None,
+        named_term: None,
     };
     role::store(ws, &s).unwrap();
 }
@@ -78,6 +79,7 @@ pub fn ws(gate: Gate) -> tempfile::TempDir {
     d
 }
 
+#[cfg(test)]
 #[test]
 fn the_helper_gives_the_permits_it_names() {
     use super::gate::{permit, Action, ActionKind};

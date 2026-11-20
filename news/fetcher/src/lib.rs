@@ -171,20 +171,11 @@ async fn pipeline(
     tracing::info!(count = sources.len(), "pulling sources");
 
     let http = feed::http_client()?;
-    let mut fetched: Vec<ParsedItem> = Vec::new();
-    for src in &sources {
-        match feed::fetch_source(&http, src).await {
-            Ok(items) => {
-                tracing::info!(source = %src.name, parsed = items.len(), "fetched");
-                store::mark_source_ok(pool, src.id).await?;
-                fetched.extend(items);
-            }
-            Err(e) => {
-                tracing::warn!(source = %src.name, error = %e, "source failed");
-                store::mark_source_error(pool, src.id, &e.to_string()).await?;
-            }
-        }
-    }
+    // ADR-049 S6: each source's fetch, the ranking, the brief and the feed
+    // run only while this node holds a control permit.
+    let Some(mut fetched) = fetch_all(pool, workspace_root, &http, &sources).await? else {
+        return Ok(());
+    };
     if let Some(re) = settings.news.exclude_regex() {
         fetched.retain(|it| !matches_excluded_topic(it, &re));
     }
@@ -203,6 +194,9 @@ async fn pipeline(
         tracing::info!("nothing new survived freshness and dedup — refreshing the feed in place");
     } else {
         tracing::info!(count = fresh.len(), "ranking");
+        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
+            return Ok(());
+        }
         store::insert_items(pool, &fresh).await?;
 
         let ranked = rank::rank_items(workspace_root, settings, &profile, &fresh).await?;
@@ -239,6 +233,9 @@ async fn pipeline(
         return Ok(());
     }
 
+    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
+        return Ok(());
+    }
     let brief = write_brief(pool, workspace_root, settings, &profile, &surfaced, run_id, diag).await?;
 
     let feed = widget::Feed {
@@ -266,6 +263,29 @@ async fn pipeline(
     widget::write_feed(&settings.news.widget_feed_path(), &feed)?;
     tracing::info!(count = feed.count, "wrote widget feed");
     Ok(())
+}
+
+/// Fetch every source, one unit each (ADR-049 S6): `None` when the control
+/// permit ended before a source (nothing after it runs).
+async fn fetch_all(pool: &SqlitePool, workspace_root: &std::path::Path, http: &reqwest::Client, sources: &[feed::SourceRow]) -> Result<Option<Vec<ParsedItem>>> {
+    let mut fetched: Vec<ParsedItem> = Vec::new();
+    for src in sources {
+        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
+            return Ok(None);
+        }
+        match feed::fetch_source(http, src).await {
+            Ok(items) => {
+                tracing::info!(source = %src.name, parsed = items.len(), "fetched");
+                store::mark_source_ok(pool, src.id).await?;
+                fetched.extend(items);
+            }
+            Err(e) => {
+                tracing::warn!(source = %src.name, error = %e, "source failed");
+                store::mark_source_error(pool, src.id, &e.to_string()).await?;
+            }
+        }
+    }
+    Ok(Some(fetched))
 }
 
 /// Write the day's brief over the items the reader hasn't rejected.
@@ -659,5 +679,58 @@ mod tests {
         let it = item("x", "https://a.dev/1", 1);
         let parsed = DateTime::parse_from_rfc3339(&it.published_at).unwrap();
         assert_eq!(parsed.with_timezone(&Utc).timestamp(), it.published.timestamp());
+    }
+}
+
+#[cfg(test)]
+mod unit_permit_tests {
+    use super::*;
+
+    /// A local feed server that counts its requests: (URL, count).
+    fn feed_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/feed.xml", l.local_addr().unwrap());
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = s;
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>t</title><item><title>a</title><link>https://example.com/a</link></item></channel></rss>"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, n)
+    }
+
+    /// ADR-049 S6: a run whose control permit ends between two sources stops
+    /// before the second: one source fetched, nothing ranked or written.
+    #[tokio::test]
+    async fn a_run_whose_permit_ends_stops_before_its_next_source() {
+        use nucleus_core::swarm::{gate::unit_hook, test_support};
+        let _serial = unit_hook::serial();
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let pool = db::open(&ws.join("memory/news.db")).await.unwrap();
+        nucleus_core::migrate::migrate(&pool, &store::SCHEMA).await.unwrap();
+        sqlx::query("INSERT INTO sources (id, name, url, kind, enabled) VALUES (1, 'a', 'x', 'rss', 1), (2, 'b', 'y', 'rss', 1)").execute(&pool).await.unwrap();
+        let (a, na) = feed_server();
+        let (b, nb) = feed_server();
+        let sources = vec![feed::SourceRow { id: 1, name: "a".into(), url: a }, feed::SourceRow { id: 2, name: "b".into(), url: b }];
+        test_support::set_gate(ws, test_support::PRIMARY, "");
+        unit_hook::set(ws, |ws, n| {
+            if n == 1 {
+                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+            }
+        });
+        let out = fetch_all(&pool, ws, &feed::http_client().unwrap(), &sources).await;
+        unit_hook::clear();
+        assert!(out.unwrap().is_none(), "stopped");
+        assert_eq!(na.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(nb.load(std::sync::atomic::Ordering::SeqCst), 0, "the second source is not fetched");
     }
 }

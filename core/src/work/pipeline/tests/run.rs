@@ -2876,3 +2876,33 @@ async fn a_period_unclear_holds_builders_without_a_probe_and_names_the_command()
     .await
     .expect("time limit");
 }
+
+/// ADR-049 S6: a work tick whose control permit ends between its units
+/// (after polling and intake, before the runs' steps) starts no builder;
+/// the next tick with a permit starts it.
+#[tokio::test]
+async fn a_tick_whose_permit_ends_stops_before_the_run_steps() {
+    use crate::swarm::{gate::unit_hook, test_support};
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        {
+            let _serial = unit_hook::serial();
+            test_support::set_gate(&f.ctx.ws, test_support::PRIMARY, "");
+            unit_hook::set(&f.ctx.ws, |ws, n| {
+                if n == 2 {
+                    test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
+                }
+            });
+            let r = super::super::tick(&f.ctx, false).await;
+            unit_hook::clear();
+            r.unwrap();
+        }
+        assert_eq!(task_count(&f, "work-build").await, 0, "no builder started");
+        test_support::set_gate(&f.ctx.ws, test_support::Gate::Off, "");
+        tick(&f).await;
+        assert_eq!(task_count(&f, "work-build").await, 1, "the next tick starts it");
+    })
+    .await
+    .expect("time limit");
+}

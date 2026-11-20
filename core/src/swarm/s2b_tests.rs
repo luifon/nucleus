@@ -418,7 +418,7 @@ fn every_control_tick_checks_its_permit_before_each_unit() {
                 continue;
             }
             let end = prod[i..].find("\n}\n").map(|e| i + e).unwrap_or(prod.len());
-            assert!(prod[i..end].contains("covers_unit()"), "{f}: a control permit taken near byte {i} is not checked before the units");
+            assert!(prod[i..end].contains("covers_unit()") || prod[i..end].contains(".units("), "{f}: a control permit taken near byte {i} is not checked before the units");
             checked += 1;
         }
     }
@@ -662,22 +662,24 @@ async fn the_peers_are_asked_at_the_same_time() {
     }
 }
 
-/// Review S2b-05: two writers of one file use their own temporary files,
-/// and the lock serializes a load, compare and store.
+/// Review S2b-05 and the join: two writers of one file use their own
+/// temporary files, and the one role lock serializes a load, compare and
+/// store across threads; a thread that holds it takes it again without
+/// waiting on itself.
 #[test]
 fn two_writers_never_share_a_temporary_file() {
     let d = tempfile::tempdir().unwrap();
+    let ws = d.path().to_path_buf();
     let f = d.path().join("memory/swarm/x.json");
     let threads: Vec<_> = (0..8)
         .map(|i| {
-            let f = f.clone();
+            let (f, ws) = (f.clone(), ws.clone());
             std::thread::spawn(move || {
                 for j in 0..50 {
-                    role::with_lock(&f, || {
-                        let n: u64 = std::fs::read_to_string(&f).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
-                        role::write_private(&f, format!("{}", n + 1).as_bytes())
-                    })
-                    .unwrap();
+                    let _outer = super::state::role_lock(&ws).unwrap();
+                    let _inner = super::state::role_lock(&ws).unwrap();
+                    let n: u64 = std::fs::read_to_string(&f).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+                    role::write_private(&f, format!("{}", n + 1).as_bytes()).unwrap();
                     let _ = (i, j);
                 }
             })
