@@ -111,6 +111,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         merge_reviewer: None,
         test_instance: true,
         nodes: Default::default(),
+        usage_probe: std::sync::Arc::new(nucleus_core::usage::guard::NoProbe),
     };
     // The live folders, as the production context registers them (P10).
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);

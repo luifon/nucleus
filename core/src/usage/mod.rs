@@ -58,6 +58,20 @@ pub async fn open_read_only(workspace_root: &Path) -> Result<Option<SqlitePool>>
     Ok(Some(crate::db::open_read_only(&path).await?))
 }
 
+/// ADR-049 C5 fix round: store the pending limit reading files now, with
+/// the same function the refresh uses (`limits::ingest`) under the same
+/// lock; only the limit readings, not the token scan. The work tick calls
+/// it before a guarded dispatch. `Ok(None)` when a refresh holds the lock
+/// (that refresh stores them).
+pub async fn ingest_limits(workspace_root: &Path) -> Result<Option<limits::IngestStats>> {
+    let Ok(lock) = RefreshLock::acquire(workspace_root).await else { return Ok(None) };
+    let pool = open(workspace_root).await?;
+    let stats = limits::ingest(&pool, workspace_root, chrono::Utc::now()).await;
+    pool.close().await;
+    drop(lock);
+    stats.map(Some)
+}
+
 /// Whether a refresh holds the lock right now. Probes the advisory lock
 /// without waiting; the probe holds it for the duration of one system call.
 /// A lock that looks held is probed again twice over about 20 ms:

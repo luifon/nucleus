@@ -317,15 +317,27 @@ pub fn deletes_whole_blocks(live: &str, draft: &str) -> bool {
     true
 }
 
-/// The live knowledge text of `profile` and its hash: the accepted file
-/// followed by the automatic file ([`combine`]). Drafts are written from
-/// it, so a draft can keep, change or drop automatic lines; the operator's
-/// accept takes the whole draft as accepted text.
+/// The live knowledge text of `profile` (the accepted file) and its hash.
+/// Drafts are written from it; the automatic file is apart (review
+/// C10F-4).
 pub fn live(workspace_root: &Path, profile: &Profile) -> Result<(String, String)> {
-    let (accepted, automatic) = live_parts(workspace_root, profile)?;
-    let text = combine(&accepted, &automatic);
+    let text = profiles::read_knowledge(workspace_root, &profile.name)?;
     let hash = content_hash(text.as_bytes());
     Ok((text, hash))
+}
+
+/// The automatic file after an automatic change: its lines, then the
+/// change's new lines not already there.
+pub fn merge_auto(old_auto: &str, part: &str) -> String {
+    let mut lines: Vec<&str> = old_auto.lines().collect();
+    for l in part.lines() {
+        if l.trim().is_empty() || !lines.contains(&l) {
+            lines.push(l);
+        }
+    }
+    let text = lines.join("\n");
+    let text = text.trim();
+    if text.is_empty() { String::new() } else { format!("{text}\n") }
 }
 
 /// The accepted and the automatic knowledge files of `profile`.
@@ -711,15 +723,15 @@ pub async fn accept(
         bail!("{} is not a git repository; knowledge changes are commits there (ADR-032). The suggestion stays pending", private.display());
     }
     let (old_accepted, old_auto) = live_parts(workspace_root, profile)?;
-    // What each file becomes (ADR-049 C10 fix round, ruling C10-4): the
-    // operator's accept makes the whole draft accepted knowledge and empties
-    // the automatic file (its lines were in the text he decided); an
-    // automatic accept writes only the automatic file and never changes
-    // accepted text.
+    // What each file becomes (ADR-049 C10 fix round, ruling C10-4; C5 fix
+    // round, review C10F-4): the operator's accept writes the draft as
+    // accepted knowledge and leaves the automatic file (`accept-auto` moves
+    // that); an automatic accept writes only the automatic file, appending
+    // the draft's new lines, and never changes accepted text.
     let (new_accepted, new_auto) = match by {
-        DecidedBy::Operator => (prepared.text.clone(), String::new()),
+        DecidedBy::Operator => (prepared.text.clone(), old_auto.clone()),
         DecidedBy::Auto => match auto_part(&old_accepted, &prepared.text) {
-            Some(a) => (old_accepted.clone(), a),
+            Some(a) => (old_accepted.clone(), merge_auto(&old_auto, &a)),
             None => bail!("knowledge suggestion #{id} changes knowledge the operator accepted; only he can accept it"),
         },
     };
@@ -804,11 +816,6 @@ pub async fn accept(
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-    }
-    if by == DecidedBy::Operator {
-        // The automatic changes he has now accepted are his: no failure
-        // reverts them any more.
-        mark_auto_accepted(&mut tx, &profile.name, &now).await?;
     }
     tx.commit().await?;
     match by {

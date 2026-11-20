@@ -223,6 +223,33 @@ Migration {
         CREATE UNIQUE INDEX IF NOT EXISTS limit_readings_once ON limit_readings (provider, read_at, COALESCE(session_id, ''));
         CREATE INDEX IF NOT EXISTS limit_readings_latest ON limit_readings (provider, read_at)",
     ),
+},
+// ADR-049 C5 fix round: the established weekly period of each provider
+// (its reset time: a reading belongs to it only when its reset matches;
+// others are ignored and counted) and the record of the guard's usage
+// probes (`usage::guard`). An existing store's period is the reset of its
+// newest reading.
+Migration {
+    version: 3,
+    name: "adr049-limit-period-and-probes",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE limit_periods (
+            provider       TEXT PRIMARY KEY,
+            resets_at      INTEGER NOT NULL,
+            established_at TEXT NOT NULL,
+            ignored        INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO limit_periods (provider, resets_at, established_at)
+          SELECT provider, resets_at, read_at FROM limit_readings r
+           WHERE id = (SELECT x.id FROM limit_readings x WHERE x.provider = r.provider ORDER BY x.read_at DESC, x.id DESC LIMIT 1);
+        CREATE TABLE guard_probes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at  TEXT NOT NULL,
+            finished_at TEXT,
+            outcome     TEXT,
+            cause       TEXT
+        )",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

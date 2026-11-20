@@ -540,6 +540,13 @@ pub fn choose_reviewer(table: &ModelsConfig, facts: &Facts, skip: &[(String, Str
     }
 }
 
+/// Whether `level` has an entry the usage guard holds (ADR-049 C5): a
+/// guarded provider's entry, or the built-in default (no level table).
+pub fn level_has_guarded(table: &ModelsConfig, level: &str) -> bool {
+    let Some(entry) = table.levels.iter().find(|l| l.level == level) else { return true };
+    entry.entries.iter().any(|u| table.providers.iter().any(|p| p.name == u.provider && p.guarded()))
+}
+
 /// Whether every entry `level` can choose is of a main-vendor provider
 /// (review C2-07: a plan approved by code). The built-in default (no
 /// level table) is the operator's own Claude Code account and counts as

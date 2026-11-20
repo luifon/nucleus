@@ -7890,3 +7890,87 @@ one owner of `memory/models.db`), `core/src/cmd/models.rs`
   (`models-check`). Add `model_list` to each `[[models.provider]]` (the
   example names the two pages). Create the private skill and the reminder
   above. The dashboard needs the web build for the two new kind labels.
+
+## Package C5, fix round
+
+The review of f6fe2824, ed432796 and the join (4 high, 4 low) and the
+coordinator's rulings. Every finding was confirmed against the code.
+
+- **C5-1 (the guard saw no new reading).** (a) Before a guarded dispatch
+  `session_guard` calls `usage::ingest_limits`: the refresh lock, then
+  `limits::ingest` (the refresh's own function; limit readings only). ADR-034
+  is amended. (b) When the reading is still older than
+  `max_reading_age_minutes` and the level has a guarded entry, one usage
+  probe runs (`usage::guard::probe_if_due`): a one-shot session with
+  `SessionProfile::one_shot_no_tools` (those carry the status line), the
+  prompt "Reply with the single word ok." and the system prompt "Reply with
+  exactly: ok", at most 120 s; its reply is discarded except to classify a
+  failure. At most one per `[usage.guard] probe_interval_minutes` (default
+  15, a row in usage.db `guard_probes`), never two at once (a lock on
+  `memory/usage-probe.lock`). After the reply the reader waits up to 15 s
+  for the reading file and stores it. A probe without a reading records its
+  cause (`not-logged-in`, `limit-message`, `no-rate-limits`,
+  `session-failed`), shown by `nucleus usage limits`, in the verdict's text
+  on the run page and (c) in the run's needs-you line ("waits for the weekly
+  usage guard, which has no reading: …"), one per run; D5.2 applies as
+  written. The first lead turn of a run with no reading starts without a
+  probe. Cost at most: 96 probes a day (one per 15 minutes while a guarded
+  dispatch waits on a stale reading), each one short session of a few tokens;
+  a probe blocks the tick for up to 2 minutes and 15 seconds. The dashboard's
+  context has no probe (`NoProbe`): it dispatches no run session. Test
+  `a_stale_reading_starts_one_probe_whose_reading_decides`.
+- **C5-2 (a forged near reset opened the guard).** usage.db migration 3:
+  `limit_periods` (provider, the established reset, readings ignored). The
+  first valid reading establishes the period; a reading counts only when its
+  reset is within 600 s of the period's; once the period's reset has passed
+  on the clock, the next reading whose reset is 6 to 8 days after the old one
+  establishes the new period; every other reading is not stored and counted
+  ("n reading(s) with a different reset time ignored" in `nucleus usage
+  limits`). The share stays the period's highest valid share; the time left
+  is the period's. Migration 3 establishes an existing store's period from
+  its newest reading. What a session can still do with a forged file: raise
+  the share of the current period until its reset, and on a new instance
+  establish a wrong first period; both end with `nucleus usage limits
+  --forget-period` from the operator's terminal, which now clears the period
+  too. When the operator's plan resets the usage inside a week, the stored
+  highest share stays until he runs that command. Tests
+  `a_forged_near_reset_reading_does_not_open_the_guard`,
+  `a_new_period_starts_only_a_week_after_the_old_reset` (the first reading
+  establishes the period in both).
+- **C10F-1 (the line check could be passed).** `line_check` no longer reads
+  Markdown structure. The text is normalised (every Unicode white-space and
+  control character other than a line break to a space; a leading byte-order
+  mark removed and compared: adding or removing one is refused); an
+  automatic change may not increase anywhere in the file the count of `` !` ``,
+  of fence lines whose info holds `!`, or of `@` tokens not after a letter or
+  digit and followed by a path character; when the live text holds any such
+  form, no fence delimiter line may be added, removed or changed. The
+  automatic knowledge file is checked against its previous text too. Test
+  `the_reviewers_eight_forms_are_refused` (the reviewer's forms 1, 2, 3 ×3,
+  4, 5, 6).
+- **C10F-2 (the git configuration check could be passed).** Before every git
+  command on `.nucleus/`, `private_git::check_repository` requires `.git` to
+  be a real directory (not a file, not a link) with no `commondir` and no
+  `worktrees`, and applies the allowlist to the effective configuration as
+  the pinned git lists it (`config --list --name-only --includes`, global
+  and system files off; an include directive is a key outside the list).
+  Commands run with `--git-dir` and `--work-tree` set. A failure is a named
+  refusal (`private-git-…`); the change waits for the operator. Test
+  `a_commondir_or_a_git_file_cannot_bring_another_configuration` (both
+  experiments; the filter program never runs).
+- **Lows.** C5-3: `the_guard_exemptions_hold_each_alone` calls
+  `session_guard` for the resolve builder, the lead of an approved run and
+  the first and a later lead turn with no reading. C5-4: a run's state
+  change removes its usage wait (`store::advance_run`), and a building step
+  with no ready item removes it; test
+  `a_run_that_stops_waiting_keeps_no_usage_wait`. C10F-3: the byte-order
+  mark (above). C10F-4: drafting and size-review sessions get only the
+  accepted knowledge (`trust::drafting_base`, `knowledge::live`); an
+  automatic change appends its new lines to the automatic file
+  (`knowledge::merge_auto`), and the operator's accept of a suggestion no
+  longer empties it (`accept-auto` moves it).
+- **Changes for a live instance.** usage.db migration 3. A new setting
+  `[usage.guard] probe_interval_minutes` (default 15). Usage probes appear
+  as short `usage-probe` windows in the `nucleus-work` tmux session. Commits
+  in `.nucleus/` are refused while `.nucleus/.git` is not a plain folder or
+  has `commondir` or `worktrees`.

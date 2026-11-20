@@ -27,6 +27,14 @@ A machine used daily with both tools holds thousands of such files and several g
 - `nucleus usage refresh` — the dashboard's refresh button spawns this command as a child process (the dashboard itself never writes the DB);
 - the distiller's daily pass, after the session-index maintenance.
 
+**Amended by ADR-049 C5 fix round (2026-11-20).** The limit readings have a
+second caller of the same module function: before a guarded dispatch the
+work tick runs `usage::ingest_limits`, which takes the same refresh lock and
+calls `usage::limits::ingest` (only the limit reading files, not the token
+scan); when the lock is held it does nothing, because that refresh stores
+them. The usage guard's probe records its runs in `guard_probes` through
+`usage::guard`, also under this module.
+
 An exclusive advisory lock (`flock`) on `memory/usage-refresh.lock`, held through an open file descriptor for the whole refresh, serializes the two. The kernel releases it when the descriptor closes, also when the process dies, so there is no staleness timer that could expire under a healthy refresh and no lock file for a second process to delete. A second refresh while one runs fails with "already running". The dashboard adds an in-process single-flight gate: a POST takes the gate, answers 409 when its own child is still running or the lock is held, and only then spawns, so simultaneous requests start one child. The dashboard opens the DB read-only and before the first refresh reports "no data".
 
 The store keeps aggregates permanently: rows per API response (no content), per cost-state run, per limit event, per session. Transcript deletion does not remove anything from it. The first refresh backfills every file that still exists.

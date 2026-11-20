@@ -508,7 +508,7 @@ fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
 fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
     use crate::usage::guard::Verdict;
     let over = Verdict::Over { used: 80.0, allowed: 64.0, age_minutes: 5 };
-    let unknown = Verdict::Unknown { age_minutes: Some(90) };
+    let unknown = Verdict::Unknown { age_minutes: Some(90), cause: None };
     let open = Verdict::Open { used: 20.0, allowed: 64.0 };
     let with = |v: &Verdict| Facts { guard: Some(v.clone()), ..Default::default() };
     // A table with a second, unguarded provider (a Codex account) on hard.

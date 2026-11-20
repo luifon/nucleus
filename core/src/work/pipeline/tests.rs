@@ -27,6 +27,32 @@ struct Fixture {
     gh: Arc<FakeGh>,
     interp: Arc<FakeInterpreter>,
     remote: PathBuf,
+    probe: Arc<TestProbe>,
+}
+
+/// A usage probe for tests (ADR-049 C5 fix round): counts its runs and,
+/// when `reading` is set, writes that reading file (share, hours to the
+/// reset) as the program's status line would.
+#[derive(Default)]
+pub(super) struct TestProbe {
+    pub calls: std::sync::atomic::AtomicUsize,
+    pub reading: std::sync::Mutex<Option<(f64, i64)>>,
+    pub ws: std::sync::Mutex<Option<PathBuf>>,
+}
+
+#[async_trait::async_trait]
+impl crate::usage::guard::UsageProbe for TestProbe {
+    async fn probe(&self) -> std::result::Result<String, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reading = *self.reading.lock().unwrap();
+        let ws = self.ws.lock().unwrap().clone();
+        if let (Some((used, hours)), Some(ws)) = (reading, ws) {
+            let now = chrono::Utc::now();
+            let r = crate::usage::limits::reading_of(used, now.timestamp() + hours * 3600, now);
+            crate::usage::limits::write_reading(&ws, &r, now).map_err(|e| e.to_string())?;
+        }
+        Ok("ok".into())
+    }
 }
 
 /// A stand-in for the interpreter model. It records every request; it
@@ -171,6 +197,8 @@ async fn fixture() -> Fixture {
     gh.on("pr create", true, "https://example.invalid/acme/widget/pull/5\n", "");
     gh.on("issue comment", true, "https://example.invalid/acme/widget/issues/1#issuecomment-9\n", "");
     gh.on("pr view", true, &pr_view("OPEN", None, "nucleus-bot"), "");
+    let probe = Arc::new(TestProbe::default());
+    *probe.ws.lock().unwrap() = Some(ws.clone());
     let ctx = Ctx {
         ws: ws.clone(),
         cfg,
@@ -190,6 +218,7 @@ async fn fixture() -> Fixture {
         merge_reviewer: None,
         test_instance: false,
         nodes: Default::default(),
+        usage_probe: probe.clone(),
     };
     // A stand-in for tools/check-secrets.sh with the same interface: exit 2
     // and a `    - <category>:<value>` line for a hit. Like the real script
@@ -221,21 +250,22 @@ async fn fixture() -> Fixture {
     // ADR-049 C5: a recent low reading of the weekly limit, so the usage
     // guard lets run tasks start (with none, builders would wait, D5.2).
     usage_reading(&ws, 0.0, 144).await;
-    Fixture { remote: work.join("remote.git"), _dirs: (ws_dir, clones_dir), ctx, gh, interp }
+    Fixture { remote: work.join("remote.git"), _dirs: (ws_dir, clones_dir), ctx, gh, interp, probe }
 }
 
 /// Store a reading of the Claude weekly limit taken now: `used` percent,
-/// the reset `reset_hours` from now (usage.db, as `usage refresh` stores it).
+/// the reset `reset_hours` from now, through the store's period rule (as
+/// `usage refresh` stores it).
 pub(super) async fn usage_reading(ws: &Path, used: f64, reset_hours: i64) {
-    let pool = crate::usage::open(ws).await.unwrap();
     let now = chrono::Utc::now();
-    sqlx::query("INSERT INTO limit_readings (provider, read_at, used_percent, resets_at) VALUES ('claude', ?1, ?2, ?3)")
-        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        .bind(used)
-        .bind(now.timestamp() + reset_hours * 3600)
-        .execute(&pool)
-        .await
-        .unwrap();
+    usage_reading_at(ws, used, now.timestamp() + reset_hours * 3600, now).await;
+}
+
+pub(super) async fn usage_reading_at(ws: &Path, used: f64, resets_at: i64, at: chrono::DateTime<chrono::Utc>) {
+    let pool = crate::usage::open(ws).await.unwrap();
+    let mut c = pool.acquire().await.unwrap();
+    crate::usage::limits::record_reading(&mut c, &crate::usage::limits::reading_of(used, resets_at, at), chrono::Utc::now()).await.unwrap();
+    drop(c);
     pool.close().await;
 }
 

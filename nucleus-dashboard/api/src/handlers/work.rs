@@ -643,6 +643,8 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: s.test_instance,
+        // The dashboard dispatches no run session: `nucleus work tick` does.
+        usage_probe: Arc::new(nucleus_core::usage::guard::NoProbe),
         // No node clients: the dashboard's actions start `nucleus work
         // tick`, which places and follows builders; a clean-up this context
         // cannot finish on a node is finished by the tick.
@@ -1467,7 +1469,7 @@ mod tests {
             let n = planned_run(&c, "draft_pr").await;
             let view = |app: Router| async move { get_detail(&app, n).await["run_view"].clone() };
             assert!(view(app.clone()).await["usage_wait"].is_null());
-            store::set_usage_wait(&c.db, n, "waiting for usage: no reading yet").await.unwrap();
+            store::set_usage_wait(&c.db, n, "waiting for usage: no reading yet", None).await.unwrap();
             let v = view(app.clone()).await;
             assert_eq!(v["usage_wait"], "waiting for usage: no reading yet");
             assert!(v["usage_wait_since"].is_string());

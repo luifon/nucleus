@@ -427,15 +427,16 @@ pub async fn decide_knowledge(
     if let Some(why) = inputs_ready(ws, pool, k).await {
         return wait(pool, Table::Knowledge, id, WaitReason::Check, &why).await;
     }
-    let (accepted, live) = match crate::agents::trust::pipeline_knowledge(ws, Some(pool), profile).await {
-        Ok(k) => (k.accepted.text.clone(), knowledge::combine(&k.accepted.text, &k.automatic)),
+    let (live, old_auto) = match crate::agents::trust::pipeline_knowledge(ws, Some(pool), profile).await {
+        Ok(k) => (k.accepted.text.clone(), k.automatic),
         Err(e) => return wait(pool, Table::Knowledge, id, WaitReason::Check, &format!("{e:#}")).await,
     };
     // Ruling C10-4: an automatic change writes only the automatic file and
-    // never changes accepted text.
-    let Some(new_auto) = knowledge::auto_part(&accepted, &s.draft) else {
+    // never changes accepted text; its new lines are appended there.
+    let Some(part) = knowledge::auto_part(&live, &s.draft) else {
         return wait(pool, Table::Knowledge, id, WaitReason::Check, "the change changes or removes knowledge you accepted").await;
     };
+    let new_auto = knowledge::merge_auto(&old_auto, &part);
     if held_by_revert(pool, k, &profile.name, &new_auto).await? {
         return wait(pool, Table::Knowledge, id, WaitReason::Reverted, "a change of this knowledge was reverted").await;
     }
@@ -443,6 +444,7 @@ pub async fn decide_knowledge(
     let mut issues = review.accept_blockers.clone();
     issues.extend(auto_edit::code_checks(ws, cfg, &live, &s.draft, true).await);
     issues.extend(super::line_check::check_knowledge(&live, &s.draft).into_iter().map(|r| r.text()));
+    issues.extend(super::line_check::check_knowledge(&old_auto, &new_auto).into_iter().map(|r| r.text()));
     if !issues.is_empty() {
         return wait(pool, Table::Knowledge, id, WaitReason::Check, &issues.join("; ")).await;
     }

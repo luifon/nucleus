@@ -149,6 +149,9 @@ async fn advance_run_where(
     if moved {
         log(&mut tx, id, Some(from), to, &format!("{reason} ({})", who.as_str()), &now).await?;
         mark_applied(&mut tx, cause).await?;
+        // ADR-049 C5 fix round (review C5-4): a state change ends the run's
+        // usage wait; the next tick sets it again if a session is still held.
+        sqlx::query("DELETE FROM meta WHERE key = ?1").bind(format!("usagewait:{id}")).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(moved)

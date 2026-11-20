@@ -99,6 +99,9 @@ pub struct Ctx {
     /// The nodes an item's clone and builder may be placed on (ADR-049 P8).
     /// Disabled (the default): every item builds on the control plane.
     pub nodes: NodeAccess,
+    /// The usage guard's probe (ADR-049 C5 fix round): a one-shot no-tools
+    /// session in production.
+    pub usage_probe: Arc<dyn crate::usage::guard::UsageProbe>,
 }
 
 /// The node settings and clients of a work context (ADR-049 P8).
@@ -221,6 +224,7 @@ impl Ctx {
             agents: settings.agents.clone(),
             test_instance: settings.instance.test,
             nodes: NodeAccess::from_settings(settings),
+            usage_probe: Arc::new(crate::usage::guard::SessionProbe { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
         })
     }
 }
@@ -2720,7 +2724,8 @@ pub(super) async fn choose_session(
     .bind(crate::models::PROVIDER_LINK)
     .fetch_all(&ctx.tasks_db)
     .await?;
-    let guard = session_guard(ctx, run_id, item_id, role).await?;
+    let guard_level = if role == store::ChoiceRole::Reviewer { "hard" } else { level };
+    let guard = session_guard(ctx, run_id, item_id, role, &table, guard_level).await?;
     let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard };
     let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
     // The reviewer is not the vendor that built, when the table allows it
@@ -2744,7 +2749,11 @@ pub(super) async fn choose_session(
             // no attempt); one row per run carries the reason for the run
             // page and one needs-you line. No WhatsApp notice.
             tracing::info!(run = run_id, level, why, "work: the usage guard holds the session");
-            store::set_usage_wait(&ctx.db, run_id, &why).await?;
+            let cause = match &facts.guard {
+                Some(crate::usage::guard::Verdict::Unknown { cause, .. }) => cause.map(|c| c.as_str()),
+                _ => None,
+            };
+            store::set_usage_wait(&ctx.db, run_id, &why, cause).await?;
             Ok(None)
         }
         crate::models::Chosen::Wait => {
@@ -2766,11 +2775,20 @@ pub(super) async fn choose_session(
 /// the reviewer and a resolve item's builder. Builders of plan and fix items
 /// are guarded in every run. With no recent reading (ruling D5.2) the first
 /// lead turn of a run may start: its session produces a reading.
-async fn session_guard(
+///
+/// C5 fix round (review C5-1): before deciding, the pending reading files
+/// are stored (`usage::ingest_limits`); when the reading is still too old
+/// and the level has a guarded entry, one usage probe runs
+/// (`usage::guard::probe_if_due`, at most one per
+/// `probe_interval_minutes`, never two at once) and the verdict is read
+/// again; a probe that gave no reading names its cause.
+pub(super) async fn session_guard(
     ctx: &Ctx,
     run_id: i64,
     item_id: Option<i64>,
     role: store::ChoiceRole,
+    table: &crate::models::ModelsConfig,
+    level: &str,
 ) -> Result<Option<crate::usage::guard::Verdict>> {
     let going = store::run(&ctx.db, run_id).await?.approved_version.is_some();
     match role {
@@ -2785,12 +2803,21 @@ async fn session_guard(
         }
         store::ChoiceRole::Lead => {}
     }
-    let (_, v) = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?;
-    if role == store::ChoiceRole::Lead
-        && matches!(v, crate::usage::guard::Verdict::Unknown { .. })
-        && !store::has_lead_choice(&ctx.db, run_id).await?
-    {
-        return Ok(None);
+    if let Err(e) = crate::usage::ingest_limits(&ctx.ws).await {
+        tracing::warn!(err = %format!("{e:#}"), "work: the limit readings were not stored before the guard's decision");
+    }
+    let (cfg, mut v) = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?;
+    if matches!(v, crate::usage::guard::Verdict::Unknown { .. }) {
+        if role == store::ChoiceRole::Lead && !store::has_lead_choice(&ctx.db, run_id).await? {
+            return Ok(None);
+        }
+        if crate::models::level_has_guarded(table, level) {
+            match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
+                Ok(crate::usage::guard::ProbeRun::Ran(_)) => v = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?.1,
+                Ok(crate::usage::guard::ProbeRun::Skipped) => {}
+                Err(e) => tracing::warn!(err = %format!("{e:#}"), "work: the usage probe failed"),
+            }
+        }
     }
     Ok(Some(v))
 }

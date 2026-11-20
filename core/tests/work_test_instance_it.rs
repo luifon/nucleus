@@ -131,6 +131,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         merge_reviewer: None,
         test_instance: true,
         nodes: Default::default(),
+        usage_probe: std::sync::Arc::new(nucleus_core::usage::guard::NoProbe),
     };
     let before = tools::spawn_log().len();
     let run = pipeline::start_run(&ctx, "acme/widget", "Add a health endpoint").await.unwrap();

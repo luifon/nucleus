@@ -120,6 +120,7 @@ async fn result_modes_on_a_test_instance() {
         merge_reviewer: Some(Arc::new(FakeMergeReviewer)),
         test_instance: true,
         nodes: Default::default(),
+        usage_probe: std::sync::Arc::new(nucleus_core::usage::guard::NoProbe),
     };
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);
     let before = tools::spawn_log().len();

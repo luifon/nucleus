@@ -218,23 +218,25 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
     use usage::limits;
     let pending = limits::pending_files(root);
-    let latest = match usage::open_read_only(root).await? {
+    let (latest, period, probe) = match usage::open_read_only(root).await? {
         Some(pool) => {
             let l = limits::current(&pool, limits::PROVIDER_CLAUDE, chrono::Utc::now()).await?;
+            let p = limits::period(&pool, limits::PROVIDER_CLAUDE).await?;
+            let pr = usage::guard::last_probe(&pool).await?;
             pool.close().await;
-            l
+            (l, p, pr)
         }
-        None => None,
+        None => (None, None, None),
     };
-    // The usage guard's view of the same value (ADR-049 C5).
+    // The usage guard's view of the same value (ADR-049 C5), with the
+    // cause of a probe that gave no reading.
     let now = chrono::Utc::now();
-    let guard = usage::guard::guard_at(root).map(|cfg| {
-        let r = usage::guard::reading(&cfg, latest.as_ref(), now);
-        (cfg.max_reading_age_minutes, usage::guard::verdict(&cfg, &r, now))
-    });
+    let guard = usage::guard::verdict_at(root, now).await.map(|(cfg, v)| (cfg.max_reading_age_minutes, v));
     if json {
         let g = match &guard {
-            Ok((max_age, v)) => serde_json::json!({ "holds": v.holds(), "text": v.text(), "max_reading_age_minutes": max_age }),
+            Ok((max_age, v)) => serde_json::json!({ "holds": v.holds(), "text": v.text(), "max_reading_age_minutes": max_age,
+                "period_resets_at": period.map(|p| p.0), "ignored_readings": period.map(|p| p.1),
+                "last_probe": probe.as_ref().map(|p| serde_json::json!({"started_at": p.0, "outcome": p.1, "cause": p.2})) }),
             Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
         };
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "latest": latest, "pending_files": pending, "guard": g }))?);
@@ -260,13 +262,22 @@ async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
         }
     }
     match &guard {
-        Ok((max_age, usage::guard::Verdict::Unknown { age_minutes })) => {
+        Ok((max_age, usage::guard::Verdict::Unknown { age_minutes, cause })) => {
             let age = age_minutes.map(|a| format!("the newest is {}", usage::guard::age_words(a))).unwrap_or_else(|| "none stored".into());
             println!("usage guard: no recent reading ({age}; it needs one at most {max_age} min old): run builders on the guarded provider wait");
+            if let Some(c) = cause {
+                println!("the last usage probe gave no reading: {}", c.text());
+            }
         }
         Ok((_, v @ usage::guard::Verdict::Over { .. })) => println!("usage guard: {}", v.text()),
         Ok((_, v)) => println!("usage guard: {}", v.text()),
         Err(e) => println!("usage guard: [usage.guard] is refused: {e:#}"),
+    }
+    if let Some((_, ignored)) = period.filter(|p| p.1 > 0) {
+        println!("{ignored} reading(s) with a different reset time ignored (the period is established; `--forget-period` from your terminal resets it)");
+    }
+    if let Some((at, outcome, _)) = &probe {
+        println!("last usage probe: {at} ({})", outcome.as_deref().unwrap_or("running"));
     }
     if pending > 0 {
         println!("{pending} reading file(s) wait for `nucleus usage refresh`");

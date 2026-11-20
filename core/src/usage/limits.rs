@@ -390,6 +390,107 @@ pub struct IngestStats {
     pub invalid: usize,
     /// Readings older than [`KEEP_DAYS`] removed from the table.
     pub expired: u64,
+    /// Readings whose reset time is not the established period's (C5 fix
+    /// round); not stored, counted on the period.
+    pub ignored: usize,
+}
+
+/// A reading's reset time belongs to the established period when it is
+/// within this many seconds of the period's (ADR-049 C5 fix round).
+pub const PERIOD_TOLERANCE_SECS: i64 = 600;
+/// After the established reset has passed, a reading whose reset lies this
+/// far after the old one establishes the new period.
+pub const NEW_PERIOD_AFTER: (i64, i64) = (6 * 86_400, 8 * 86_400);
+
+/// Where one reading went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    Stored,
+    /// Stored, and it established the period (the first reading, or the
+    /// first of a new week after the old reset passed).
+    Established,
+    /// The same reading was stored before.
+    Repeated,
+    /// Its reset time is not the established period's: not stored, counted.
+    Ignored,
+}
+
+/// Store one checked reading under the period rule (C5 fix round, review
+/// C5-2): the period is established, not taken from each reading. No
+/// period yet: this reading establishes it. A reset within
+/// [`PERIOD_TOLERANCE_SECS`] of the period's: stored. Once the period's
+/// reset has passed (`now`), a reading whose reset lies between 6 and 8 days
+/// after the old one establishes the new period. Any other reset: ignored
+/// and counted.
+pub async fn record_reading(tx: &mut sqlx::SqliteConnection, r: &Reading, now: DateTime<Utc>) -> Result<Placed> {
+    let period: Option<i64> =
+        sqlx::query_scalar("SELECT resets_at FROM limit_periods WHERE provider = ?1").bind(&r.provider).fetch_optional(&mut *tx).await?;
+    let reset = r.seven_day.resets_at;
+    let establish = match period {
+        None => true,
+        Some(p) if (reset - p).abs() <= PERIOD_TOLERANCE_SECS => false,
+        Some(p) if p <= now.timestamp() && reset - p >= NEW_PERIOD_AFTER.0 - PERIOD_TOLERANCE_SECS && reset - p <= NEW_PERIOD_AFTER.1 + PERIOD_TOLERANCE_SECS => true,
+        Some(_) => {
+            sqlx::query("UPDATE limit_periods SET ignored = ignored + 1 WHERE provider = ?1").bind(&r.provider).execute(&mut *tx).await?;
+            return Ok(Placed::Ignored);
+        }
+    };
+    if establish {
+        sqlx::query(
+            "INSERT INTO limit_periods (provider, resets_at, established_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET resets_at = excluded.resets_at, established_at = excluded.established_at, ignored = 0",
+        )
+        .bind(&r.provider)
+        .bind(reset)
+        .bind(&r.read_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let res = sqlx::query(
+        "INSERT OR IGNORE INTO limit_readings
+           (provider, read_at, used_percent, resets_at, five_hour_percent, five_hour_resets_at, session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(&r.provider)
+    .bind(&r.read_at)
+    .bind(r.seven_day.used_percent)
+    .bind(reset)
+    .bind(r.five_hour.map(|w| w.used_percent))
+    .bind(r.five_hour.map(|w| w.resets_at))
+    .bind(&r.session_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(match (res.rows_affected() == 1, establish) {
+        (true, true) => Placed::Established,
+        (true, false) => Placed::Stored,
+        (false, _) => Placed::Repeated,
+    })
+}
+
+/// A reading built by code (tests and the probe's checks): `used`
+/// percent, the reset `resets_at` (Unix seconds), read at `at`.
+pub fn reading_of(used: f64, resets_at: i64, at: DateTime<Utc>) -> Reading {
+    Reading {
+        v: FILE_VERSION,
+        provider: PROVIDER_CLAUDE.into(),
+        read_at: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        seven_day: Window { used_percent: used, resets_at },
+        five_hour: None,
+        session_id: None,
+    }
+}
+
+/// The established period of `provider`: (reset, readings ignored).
+pub async fn period(pool: &SqlitePool, provider: &str) -> Result<Option<(i64, i64)>> {
+    if !table_exists(pool, "limit_periods").await? {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as("SELECT resets_at, ignored FROM limit_periods WHERE provider = ?1").bind(provider).fetch_optional(pool).await?)
+}
+
+async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool> {
+    let t: Option<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1").bind(name).fetch_optional(pool).await?;
+    Ok(t.is_some())
 }
 
 /// A reading whose own time is this far after the refresh's time is
@@ -440,27 +541,15 @@ pub async fn ingest(pool: &SqlitePool, workspace_root: &Path, now: DateTime<Utc>
             _ => stats.invalid += 1,
         }
     }
+    // Oldest first: the period rule depends on the order.
+    read.sort_by(|a, b| a.1.read_at.cmp(&b.1.read_at));
     for chunk in read.chunks(BATCH) {
         let mut tx = pool.begin().await?;
         for (_, r) in chunk {
-            let res = sqlx::query(
-                "INSERT OR IGNORE INTO limit_readings
-                   (provider, read_at, used_percent, resets_at, five_hour_percent, five_hour_resets_at, session_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )
-            .bind(&r.provider)
-            .bind(&r.read_at)
-            .bind(r.seven_day.used_percent)
-            .bind(r.seven_day.resets_at)
-            .bind(r.five_hour.map(|w| w.used_percent))
-            .bind(r.five_hour.map(|w| w.resets_at))
-            .bind(&r.session_id)
-            .execute(&mut *tx)
-            .await?;
-            if res.rows_affected() == 1 {
-                stats.stored += 1;
-            } else {
-                stats.repeated += 1;
+            match record_reading(&mut tx, r, now).await? {
+                Placed::Stored | Placed::Established => stats.stored += 1,
+                Placed::Repeated => stats.repeated += 1,
+                Placed::Ignored => stats.ignored += 1,
             }
         }
         tx.commit().await?;
@@ -502,26 +591,33 @@ pub struct LimitReading {
 /// never lower it. `None` when there is none or the store predates the
 /// table. The session id is not part of it.
 pub async fn current(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> Result<Option<LimitReading>> {
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'limit_readings'").fetch_optional(pool).await?;
-    if exists.is_none() {
+    if !table_exists(pool, "limit_readings").await? {
+        return Ok(None);
+    }
+    // C5 fix round: the period is the established one; a reading counts
+    // only when its reset is the period's.
+    let Some((p, _)) = period(pool, provider).await? else { return Ok(None) };
+    if p <= now.timestamp() {
         return Ok(None);
     }
     let top: Option<LimitReading> = sqlx::query_as(
         "SELECT provider, read_at, used_percent, resets_at, five_hour_percent, five_hour_resets_at
-         FROM limit_readings WHERE provider = ?1 AND resets_at > ?2 ORDER BY used_percent DESC, read_at DESC, id DESC LIMIT 1",
+         FROM limit_readings WHERE provider = ?1 AND abs(resets_at - ?2) <= ?3 ORDER BY used_percent DESC, read_at DESC, id DESC LIMIT 1",
     )
     .bind(provider)
-    .bind(now.timestamp())
+    .bind(p)
+    .bind(PERIOD_TOLERANCE_SECS)
     .fetch_optional(pool)
     .await?;
     let Some(mut top) = top else { return Ok(None) };
+    top.resets_at = p;
     let newest: Option<(String, Option<f64>, Option<i64>)> = sqlx::query_as(
         "SELECT read_at, five_hour_percent, five_hour_resets_at FROM limit_readings
-          WHERE provider = ?1 AND resets_at > ?2 ORDER BY read_at DESC, id DESC LIMIT 1",
+          WHERE provider = ?1 AND abs(resets_at - ?2) <= ?3 ORDER BY read_at DESC, id DESC LIMIT 1",
     )
     .bind(provider)
-    .bind(now.timestamp())
+    .bind(p)
+    .bind(PERIOD_TOLERANCE_SECS)
     .fetch_optional(pool)
     .await?;
     if let Some((read_at, fh, fh_at)) = newest {
@@ -536,12 +632,17 @@ pub async fn current(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> R
 /// reset is still ahead (the operator clears a false high value). The
 /// caller holds the refresh lock and is the operator's terminal.
 pub async fn forget_period(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> Result<u64> {
-    Ok(sqlx::query("DELETE FROM limit_readings WHERE provider = ?1 AND resets_at > ?2")
+    let n = sqlx::query("DELETE FROM limit_readings WHERE provider = ?1 AND resets_at > ?2")
         .bind(provider)
         .bind(now.timestamp())
         .execute(pool)
         .await?
-        .rows_affected())
+        .rows_affected();
+    // The next valid reading establishes the period again (C5 fix round).
+    if table_exists(pool, "limit_periods").await? {
+        sqlx::query("DELETE FROM limit_periods WHERE provider = ?1").bind(provider).execute(pool).await?;
+    }
+    Ok(n)
 }
 
 /// Reading files waiting for a refresh.

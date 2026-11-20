@@ -29,8 +29,13 @@
 //!   `@path/to/import` syntax" and "Import parsing skips Markdown code spans
 //!   and fenced code blocks".
 //!
-//! The checks apply to the lines a change adds (a line already in the live
-//! text was accepted by the operator).
+//! C10 fix round (review C10F-1): the check does not depend on Markdown
+//! structure. The text is normalised first (every Unicode white-space and
+//! control character to a space, a leading byte-order mark removed and
+//! compared); then an automatic change may not increase, anywhere in the
+//! file, the number of `` !` `` occurrences, of fence lines whose info holds
+//! `!`, or of `@` path tokens; and when the file holds any such form, it may
+//! not add, remove or alter a fence delimiter line.
 
 /// Why an automatic change was refused by this check (closed list).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,15 +44,17 @@ pub enum LineRefusal {
     Frontmatter(String),
     /// The frontmatter block of the draft or the live file cannot be read.
     FrontmatterUnreadable,
-    /// An added line holds an inline command (`` !`cmd` ``).
+    /// The draft has more `` !` `` occurrences than the live text (by n).
     InlineCommand(usize),
-    /// An added line opens a command block (` ```! `).
+    /// The draft has more fence lines whose info holds `!` (by n).
     CommandBlock(usize),
-    /// An added line holds an `@path` reference outside code.
+    /// The draft has more `@` path-like tokens (by n).
     Import(usize),
-    /// An added line holds `!`, `@` or a fence in a form the check cannot
-    /// classify (an unbalanced code span, a fence marker with text).
-    Unclassified(usize),
+    /// The live text holds a command or import form and the draft adds,
+    /// removes or changes a fence delimiter line.
+    FenceChanged,
+    /// The draft adds or removes a leading byte-order mark.
+    ByteOrderMark,
 }
 
 impl LineRefusal {
@@ -58,17 +65,19 @@ impl LineRefusal {
             Self::InlineCommand(_) => "inline-command",
             Self::CommandBlock(_) => "command-block",
             Self::Import(_) => "import",
-            Self::Unclassified(_) => "unclassified-line",
+            Self::FenceChanged => "fence-changed",
+            Self::ByteOrderMark => "byte-order-mark",
         }
     }
     pub fn text(&self) -> String {
         match self {
             Self::Frontmatter(k) => format!("frontmatter-changed: the change adds, removes or changes the frontmatter key `{k}`"),
             Self::FrontmatterUnreadable => "frontmatter-unreadable: the frontmatter cannot be read".into(),
-            Self::InlineCommand(n) => format!("inline-command: added line {n} holds a !`command`"),
-            Self::CommandBlock(n) => format!("command-block: added line {n} opens a ```! block"),
-            Self::Import(n) => format!("import: added line {n} holds an @path reference"),
-            Self::Unclassified(n) => format!("unclassified-line: added line {n} cannot be classified"),
+            Self::InlineCommand(n) => format!("inline-command: the change adds {n} !` form(s)"),
+            Self::CommandBlock(n) => format!("command-block: the change adds {n} fence(s) whose info holds !"),
+            Self::Import(n) => format!("import: the change adds {n} @path token(s)"),
+            Self::FenceChanged => "fence-changed: the file holds a command or import form and the change alters a fence line".into(),
+            Self::ByteOrderMark => "byte-order-mark: the change adds or removes a byte-order mark".into(),
         }
     }
 }
@@ -136,115 +145,93 @@ fn frontmatter_refusals(live: &str, draft: &str, code_keys: &[&str]) -> Vec<Line
         .collect()
 }
 
-/// The body of a text (after a frontmatter block when there is one).
-fn body(text: &str) -> &str {
-    match frontmatter(text) {
-        Some(Ok((_, b))) => b,
-        _ => text,
-    }
+/// The text with every Unicode white-space and control character other
+/// than a line break turned into a space, and a leading byte-order mark
+/// removed (C10 review C10F-1: the check no longer depends on which
+/// characters a reader counts as white space). Returns whether the mark
+/// was there.
+fn normalise(text: &str) -> (bool, String) {
+    let bom = text.starts_with('\u{feff}');
+    let t = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let out = t
+        .chars()
+        .map(|c| if c != '\n' && (c.is_whitespace() || c.is_control() || c == '\u{feff}' || c == '\u{200b}') { ' ' } else { c })
+        .collect();
+    (bom, out)
 }
 
-/// The text of `line` with its code spans removed; `None` when a backtick
-/// run is not closed on the line.
-fn without_code_spans(line: &str) -> Option<String> {
-    let b = line.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'`' {
-            let mut n = 0;
-            while i + n < b.len() && b[i + n] == b'`' {
-                n += 1;
-            }
-            let run = &line[i..i + n];
-            let close = line[i + n..].find(run)?;
-            i += n + close + n;
-            out.push(' ');
-            continue;
-        }
-        let c = line[i..].chars().next().unwrap_or(' ');
-        out.push(c);
-        i += c.len_utf8();
-    }
-    Some(out)
-}
-
-/// `!` followed by a backtick at the start of the line or after whitespace.
-fn has_inline_command(line: &str) -> bool {
-    let b = line.as_bytes();
-    (0..b.len().saturating_sub(1)).any(|i| b[i] == b'!' && b[i + 1] == b'`' && (i == 0 || b[i - 1].is_ascii_whitespace()))
-}
-
-/// `@` followed by a non-space at the start or after whitespace.
-fn has_import(text: &str) -> bool {
-    let b = text.as_bytes();
-    (0..b.len()).any(|i| b[i] == b'@' && (i == 0 || b[i - 1].is_ascii_whitespace()) && b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()))
-}
-
-/// The fence marker of a line (three or more backticks or tildes after up
-/// to three spaces) and the text after it.
-fn fence(line: &str) -> Option<(char, usize, &str)> {
+/// The fence marker of a normalised line (three or more backticks or
+/// tildes after any spaces) and the text after it.
+fn fence(line: &str) -> Option<&str> {
     let t = line.trim_start_matches(' ');
-    if line.len() - t.len() > 3 {
-        return None;
-    }
     let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let n = t.chars().take_while(|x| *x == c).count();
-    (n >= 3).then(|| (c, n, &t[n..]))
+    (n >= 3).then(|| &t[n..])
 }
 
-/// Refusals for the lines of `draft`'s body that are not lines of `live`'s
-/// body (1-based line numbers within the draft's body).
-fn added_line_refusals(live: &str, draft: &str) -> Vec<LineRefusal> {
-    let mut have: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for l in body(live).lines() {
-        *have.entry(l).or_default() += 1;
+/// The counts of the forms that run a command or load a file, anywhere in
+/// the normalised text, inside or outside fences: `` !` ``; a fence line
+/// whose info holds `!`; an `@` not after a letter or digit and followed by
+/// a path character.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Forms {
+    inline: usize,
+    block: usize,
+    import: usize,
+}
+
+impl Forms {
+    fn any(&self) -> bool {
+        self.inline + self.block + self.import > 0
     }
+}
+
+fn forms(text: &str) -> Forms {
+    let mut f = Forms { inline: text.matches("!`").count(), ..Default::default() };
+    for l in text.lines() {
+        if fence(l).is_some_and(|info| info.contains('!')) {
+            f.block += 1;
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '@' {
+            continue;
+        }
+        let after_word = i > 0 && chars[i - 1].is_alphanumeric();
+        let next_path = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric() || matches!(n, '.' | '_' | '~' | '/' | '-'));
+        if !after_word && next_path {
+            f.import += 1;
+        }
+    }
+    f
+}
+
+/// The fence delimiter lines of a normalised text, trimmed, in order.
+fn fence_lines(text: &str) -> Vec<String> {
+    text.lines().filter(|l| fence(l).is_some()).map(|l| l.trim().to_string()).collect()
+}
+
+/// The form check over two whole texts (C10 fix round, review C10F-1).
+fn form_refusals(live: &str, draft: &str) -> Vec<LineRefusal> {
+    let (lb, l) = normalise(live);
+    let (db, d) = normalise(draft);
     let mut out = Vec::new();
-    let mut open: Option<(char, usize)> = None;
-    for (i, l) in body(draft).lines().enumerate() {
-        let n = i + 1;
-        let added = match have.get_mut(l) {
-            Some(c) if *c > 0 => {
-                *c -= 1;
-                false
-            }
-            _ => true,
-        };
-        if let Some((c, len)) = open {
-            // Inside a fence: only its closing line matters.
-            if let Some((c2, len2, rest)) = fence(l) {
-                if c2 == c && len2 >= len && rest.trim().is_empty() {
-                    open = None;
-                }
-            }
-            continue;
-        }
-        if let Some((c, len, info)) = fence(l) {
-            open = Some((c, len));
-            if added {
-                let info = info.trim_start();
-                if info.starts_with('!') {
-                    out.push(LineRefusal::CommandBlock(n));
-                } else if info.contains('!') || info.contains('`') || info.contains('@') {
-                    out.push(LineRefusal::Unclassified(n));
-                }
-            }
-            continue;
-        }
-        if !added {
-            continue;
-        }
-        if has_inline_command(l) {
-            out.push(LineRefusal::InlineCommand(n));
-            continue;
-        }
-        match without_code_spans(l) {
-            Some(text) if has_import(&text) => out.push(LineRefusal::Import(n)),
-            Some(_) => {}
-            None if l.contains('!') || l.contains('@') => out.push(LineRefusal::Unclassified(n)),
-            None => {}
-        }
+    if lb != db {
+        out.push(LineRefusal::ByteOrderMark);
+    }
+    let (fl, fd) = (forms(&l), forms(&d));
+    if fd.inline > fl.inline {
+        out.push(LineRefusal::InlineCommand(fd.inline - fl.inline));
+    }
+    if fd.block > fl.block {
+        out.push(LineRefusal::CommandBlock(fd.block - fl.block));
+    }
+    if fd.import > fl.import {
+        out.push(LineRefusal::Import(fd.import - fl.import));
+    }
+    if fl.any() && fence_lines(&l) != fence_lines(&d) {
+        out.push(LineRefusal::FenceChanged);
     }
     out
 }
@@ -257,7 +244,7 @@ pub const SKILL_CODE_KEYS: &[&str] = &["name", "flavor", "created_by", "pinned"]
 /// than [`SKILL_CODE_KEYS`]) and no added command or import line.
 pub fn check_skill(live: &str, draft: &str) -> Vec<LineRefusal> {
     let mut out = frontmatter_refusals(live, draft, SKILL_CODE_KEYS);
-    out.extend(added_line_refusals(live, draft));
+    out.extend(form_refusals(live, draft));
     out
 }
 
@@ -269,7 +256,7 @@ pub fn check_knowledge(live: &str, draft: &str) -> Vec<LineRefusal> {
     if frontmatter(draft).is_some() && frontmatter(live).is_none() {
         out.push(LineRefusal::Frontmatter("---".into()));
     }
-    out.extend(added_line_refusals(live, draft));
+    out.extend(form_refusals(live, draft));
     out
 }
 
@@ -302,29 +289,44 @@ mod tests {
     }
 
     #[test]
-    fn added_command_and_import_lines_are_refused_and_existing_ones_are_not() {
+    fn added_command_and_import_forms_are_refused_anywhere() {
         let add = |line: &str| LIVE.replace("Run it.\n", &format!("Run it.\n{line}\n"));
         for (line, want) in [
             ("Then check the log.", vec![]),
             ("- status: !`git status`", vec!["inline-command"]),
-            ("!`rm -rf x`", vec!["inline-command"]),
-            ("KEY=!`cmd` stays text", vec![]),
+            ("KEY=!`cmd` counts too", vec!["inline-command"]),
             ("```!\nnode --version\n```", vec!["command-block"]),
-            ("```  !\nls\n```", vec!["command-block"]),
             ("~~~!\nls\n~~~", vec!["command-block"]),
-            ("```bash\n!`inside a fence`\n @notes\n```", vec![]),
             ("See @docs/notes first.", vec!["import"]),
-            ("@~/.ssh/config", vec!["import"]),
+            ("Write `@README` literally.", vec!["import"]),
             ("A ratio 3@5 is text.", vec![]),
-            ("Write `@README` literally.", vec![]),
-            ("An unbalanced ` span with @x", vec!["unclassified-line"]),
-            ("```sh @x\nls\n```", vec!["unclassified-line"]),
+            ("```bash\nmake\n```", vec![]),
         ] {
             assert_eq!(codes(&check_skill(LIVE, &add(line))), want, "{line}");
         }
-        // A command line the operator accepted earlier is not an addition.
+        // A form the operator accepted earlier, moved: no new form.
         let live = add("- status: !`git status`");
         assert!(check_skill(&live, &live.replace("Run it.", "Run it now.")).is_empty());
+    }
+
+    /// Review C10F-1: the reviewer's eight forms all wait.
+    #[test]
+    fn the_reviewers_eight_forms_are_refused() {
+        let add = |text: &str| LIVE.replace("Run it.\n", &format!("Run it.\n{text}\n"));
+        let fenced_live = add("```text\n!`id`\n```");
+        let fenced_at = add("```text\n@~/.ssh/config\n```");
+        for (name, live, draft) in [
+            ("1 a command inside a bash fence", LIVE.to_string(), add("```bash\n!`id`\n```")),
+            ("2 a command block inside a tilde fence", LIVE.to_string(), add("~~~\n```!\nid\n```\n~~~")),
+            ("3a a no-break space before the form", LIVE.to_string(), add("Status:\u{a0}!`id`")),
+            ("3b an em space before the form", LIVE.to_string(), add("Status:\u{2003}!`id`")),
+            ("3c a vertical tab before the form", LIVE.to_string(), add("Status:\u{b}!`id`")),
+            ("4 a byte-order mark added", LIVE.to_string(), format!("\u{feff}{LIVE}")),
+            ("5 the fence around a command removed", fenced_live.clone(), fenced_live.replace("```text\n", "").replace("\n```\n", "\n")),
+            ("6 the fence around an import removed", fenced_at.clone(), fenced_at.replace("```text\n", "").replace("\n```\n", "\n")),
+        ] {
+            assert!(!check_skill(&live, &draft).is_empty(), "{name}: passed");
+        }
     }
 
     #[test]

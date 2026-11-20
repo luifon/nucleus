@@ -76,7 +76,8 @@ impl Source for WorkRuns {
             }
             // ADR-049 C5: runs waiting for the usage guard, one line each.
             for u in store::usage_waits(&pool).await? {
-                out.push(Entry::new(Pending::WorkUsageWait { item: u.run_id }).since(u.since));
+                let cause = u.cause.as_deref().and_then(crate::usage::guard::ProbeCause::parse);
+                out.push(Entry::new(Pending::WorkUsageWait { item: u.run_id, cause }).since(u.since));
             }
             for m in store::unlisted_models(&pool).await? {
                 out.push(Entry::new(Pending::UnlistedModel { id: m.id }).since(m.seen_at));

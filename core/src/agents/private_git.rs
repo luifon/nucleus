@@ -70,18 +70,39 @@ fn allowed_key(key: &str) -> bool {
     })
 }
 
-/// The keys of `repo`'s `.git/config` outside [`ALLOWED_CONFIG`], read as
-/// data (no include followed). A config that cannot be read is an error.
+/// Why the private repository is not written to (C10 fix round, review
+/// C10F-2): `.git` must be a real directory of the repository, with no
+/// `commondir` file and no `worktrees` folder (either makes git read
+/// another configuration), and every key of the effective configuration,
+/// as the pinned git reports it from every source with the global and
+/// system files off (the repository's file, a per-worktree file, included
+/// files; an include directive is itself a key outside the list), must be
+/// in [`ALLOWED_CONFIG`].
+pub fn check_repository(repo: &Path) -> Result<()> {
+    let dot = repo.join(".git");
+    let meta = std::fs::symlink_metadata(&dot).with_context(|| format!("reading {}", dot.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("private-git-not-a-folder: {} is not a real directory (a file or a link makes git read another repository)", dot.display());
+    }
+    if std::fs::symlink_metadata(dot.join("commondir")).is_ok() {
+        bail!("private-git-commondir: {}/commondir exists; git would read another configuration", dot.display());
+    }
+    if std::fs::symlink_metadata(dot.join("worktrees")).is_ok() {
+        bail!("private-git-worktrees: {}/worktrees exists; the private repository has no linked worktrees", dot.display());
+    }
+    let bad = unexpected_config(repo)?;
+    if !bad.is_empty() {
+        bail!("private-git-config: the configuration of {} has keys Nucleus does not run git with ({}); remove them, then try again", repo.display(), bad.join(", "));
+    }
+    Ok(())
+}
+
+/// The keys of the repository's effective configuration outside
+/// [`ALLOWED_CONFIG`], as the pinned git lists them (`config --list
+/// --name-only --includes`), global and system files off.
 pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
     let pin = crate::work::tools::git_pin()?;
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
-    let file = repo.join(".git").join("config");
-    if std::fs::symlink_metadata(&file).is_ok_and(|m| !m.file_type().is_file()) {
-        bail!("{} is not a regular file", file.display());
-    }
-    if !file.exists() {
-        return Ok(Vec::new());
-    }
     let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
@@ -92,13 +113,12 @@ pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
     let out = cmd
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["config", "--file"])
-        .arg(&file)
-        .args(["--no-includes", "--list", "--name-only"])
+        .arg(format!("--git-dir={}", repo.join(".git").display()))
+        .args(["config", "--list", "--name-only", "--includes"])
         .output()
-        .context("reading .nucleus/.git/config")?;
+        .context("reading the private repository's configuration")?;
     if !out.status.success() {
-        bail!("{} cannot be read: {}", file.display(), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("the configuration of {} cannot be read: {}", repo.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|k| !k.is_empty() && !allowed_key(k)).map(str::to_string).collect())
 }
@@ -106,14 +126,7 @@ pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
 fn git(repo: &Path) -> Result<Command> {
     let pin = crate::work::tools::git_pin()?;
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
-    let bad = unexpected_config(repo)?;
-    if !bad.is_empty() {
-        bail!(
-            "{}/.git/config has keys Nucleus does not run git with ({}); remove them, then try again",
-            repo.display(),
-            bad.join(", ")
-        );
-    }
+    check_repository(repo)?;
     let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
@@ -126,6 +139,8 @@ fn git(repo: &Path) -> Result<Command> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(repo)
+        .arg(format!("--git-dir={}", repo.join(".git").display()))
+        .arg(format!("--work-tree={}", repo.display()))
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -230,7 +245,16 @@ pub fn text_at(repo: &Path, sha: &str, path: &str) -> Result<Option<String>> {
 #[cfg(test)]
 pub fn init_for_test(repo: &Path) {
     std::fs::create_dir_all(repo).unwrap();
-    assert!(run(repo, &["init", "-q"]).unwrap().status.success());
+    let pin = crate::work::tools::git_pin().unwrap();
+    let init = Command::new(&pin.path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(repo)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
     assert!(run(repo, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap().status.success());
 }
 
@@ -272,6 +296,37 @@ mod tests {
         assert!(allowed_key("remote.origin.url") && allowed_key("branch.feat.x.merge") && allowed_key("core.bare"));
         for k in ["include.path", "includeif.gitdir:/x.path", "diff.external", "diff.x.textconv", "core.sshcommand", "core.pager", "extensions.worktreeconfig", "remote.origin.uploadpack"] {
             assert!(!allowed_key(k), "{k}");
+        }
+    }
+
+    /// Review C10F-2, the two experiments: a `commondir` file, and a `.git`
+    /// file pointing at another repository, each with a filter program in
+    /// the other configuration. The commit is refused; the program never
+    /// runs.
+    #[test]
+    fn a_commondir_or_a_git_file_cannot_bring_another_configuration() {
+        for case in ["commondir", "gitfile"] {
+            let d = tempfile::tempdir().unwrap();
+            let repo = d.path().join("repo");
+            init_for_test(&repo);
+            let other = d.path().join("other");
+            init_for_test(&other);
+            let marker = d.path().join("ran");
+            let mut text = std::fs::read_to_string(other.join(".git/config")).unwrap();
+            text.push_str(&format!("[filter \"x\"]\n\tclean = touch {}\n", marker.display()));
+            std::fs::write(other.join(".git/config"), text).unwrap();
+            match case {
+                "commondir" => std::fs::write(repo.join(".git/commondir"), format!("{}\n", other.join(".git").display())).unwrap(),
+                _ => {
+                    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+                    std::fs::write(repo.join(".git"), format!("gitdir: {}\n", other.join(".git").display())).unwrap();
+                }
+            }
+            std::fs::write(repo.join(".gitattributes"), "*.md filter=x\n").unwrap();
+            std::fs::write(repo.join("a.md"), "a").unwrap();
+            let e = commit_paths(&repo, &["a.md", ".gitattributes"], "m").unwrap_err();
+            assert!(format!("{e:#}").contains("private-git-"), "{case}: {e:#}");
+            assert!(!marker.exists(), "{case}: the filter program did not run");
         }
     }
 

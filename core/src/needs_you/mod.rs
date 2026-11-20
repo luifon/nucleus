@@ -212,7 +212,9 @@ pub enum Pending {
     ModelRecommendation { id: i64 },
     /// ADR-049 C5: a session of run `item` waits for the usage guard (one
     /// line per run, not per item or tick; the run page shows the share).
-    WorkUsageWait { item: i64 },
+    /// C5 fix round: `cause`, the guard has no reading and its last usage
+    /// probe gave none for this reason (a wait only the operator can end).
+    WorkUsageWait { item: i64, cause: Option<crate::usage::guard::ProbeCause> },
     /// ADR-049 C2 (review C2-05): unlisted model `id` (`unlisted_models`)
     /// answered for an entry without `model`.
     UnlistedModel { id: i64 },
@@ -465,7 +467,13 @@ impl Pending {
                 "read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`".into(),
                 format!("/needs-you?model_recommendation={id}"),
             ),
-            Pending::WorkUsageWait { item } => w(
+            Pending::WorkUsageWait { item, cause: Some(c) } => w(
+                item,
+                format!("waits for the weekly usage guard, which has no reading: {}", c.text()),
+                format!("fix that (`nucleus usage limits` shows it), set usage_guard = false on the provider, add an entry of another provider, or cancel #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::WorkUsageWait { item, cause: None } => w(
                 item,
                 "waits for the weekly usage guard".into(),
                 format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
@@ -823,7 +831,7 @@ mod tests {
                 "model #4 · the monthly model comparison recommends a change → read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`",
             ),
             (
-                Pending::WorkUsageWait { item: 17 },
+                Pending::WorkUsageWait { item: 17, cause: None },
                 "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #17",
             ),
         ]

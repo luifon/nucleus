@@ -2526,13 +2526,16 @@ async fn task_count(f: &Fixture, kind: &str) -> i64 {
 }
 
 async fn usage_lines(f: &Fixture) -> usize {
-    waits(f).await.iter().filter(|p| matches!(p, crate::needs_you::Pending::WorkUsageWait { item: 1 })).count()
+    waits(f).await.iter().filter(|p| matches!(p, crate::needs_you::Pending::WorkUsageWait { item: 1, .. })).count()
 }
 
-/// The period of every stored reading ends (its reset passes).
+/// The established period ends (its reset passes): the period and its
+/// readings move to a reset a minute ago.
 async fn period_ends(f: &Fixture) {
     let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
-    sqlx::query("UPDATE limit_readings SET resets_at = ?1").bind(chrono::Utc::now().timestamp() - 60).execute(&pool).await.unwrap();
+    let past = chrono::Utc::now().timestamp() - 60;
+    sqlx::query("UPDATE limit_readings SET resets_at = ?1").bind(past).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE limit_periods SET resets_at = ?1").bind(past).execute(&pool).await.unwrap();
     pool.close().await;
 }
 
@@ -2545,18 +2548,18 @@ async fn a_builder_waits_over_the_share_and_starts_after_a_lower_reading_of_the_
     tokio::time::timeout(std::time::Duration::from_secs(180), async {
         let f = fixture().await;
         approved(&f, &plan(&[("a", "hard", &[])])).await;
-        // 80% used with 96 hours left: 64% allowed (30→70 line).
-        super::usage_reading(&f.ctx.ws, 80.0, 96).await;
+        // 80% used with 144 hours left (the fixture's period): 41% allowed.
+        super::usage_reading(&f.ctx.ws, 80.0, 144).await;
         tick(&f).await;
         tick(&f).await;
         let it = &items(&f).await[0];
         assert_eq!((it.state.as_str(), it.attempts, it.current_task_id.as_deref()), ("ready", 0, None));
         assert_eq!(task_count(&f, "work-build").await, 0);
         let wait = store::usage_wait(&f.ctx.db, 1).await.unwrap().expect("the run waits");
-        assert!(wait.text.starts_with("waiting for usage: 80% used, 64% allowed now"), "{}", wait.text);
+        assert!(wait.text.starts_with("waiting for usage: 80% used, 41% allowed now"), "{}", wait.text);
         assert_eq!(usage_lines(&f).await, 1, "one line per run");
         // A lower reading of the same period does not lower the share used.
-        super::usage_reading(&f.ctx.ws, 40.0, 96).await;
+        super::usage_reading(&f.ctx.ws, 40.0, 144).await;
         tick(&f).await;
         assert_eq!(items(&f).await[0].state, "ready");
         // The period ends; the new period's reading is 20% (30% allowed at
@@ -2582,7 +2585,7 @@ async fn a_run_already_going_keeps_its_reviewer_over_the_share() {
         approved(&f, &plan(&[("a", "hard", &[]), ("b", "hard", &["a"])])).await;
         tick(&f).await;
         assert_eq!(states(&items(&f).await), [("a", "building"), ("b", "waiting")]);
-        super::usage_reading(&f.ctx.ws, 99.0, 96).await;
+        super::usage_reading(&f.ctx.ws, 99.0, 144).await;
         build(&f, "a", TaskStatus::Done).await;
         tick(&f).await;
         tick(&f).await;
@@ -2610,25 +2613,19 @@ async fn with_no_reading_the_first_lead_turn_starts_and_builders_wait() {
         let f = fixture().await;
         let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
         sqlx::query("DELETE FROM limit_readings").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM limit_periods").execute(&pool).await.unwrap();
         pool.close().await;
         approved(&f, &plan(&[("a", "hard", &[])])).await;
         assert_eq!(task_count(&f, "work-lead").await, 1, "the first lead turn started without a reading");
         tick(&f).await;
         assert_eq!(items(&f).await[0].state, "ready");
-        assert_eq!(store::usage_wait(&f.ctx.db, 1).await.unwrap().unwrap().text, "waiting for usage: no reading yet");
+        assert!(store::usage_wait(&f.ctx.db, 1).await.unwrap().unwrap().text.starts_with("waiting for usage: no reading yet"));
         // A reading older than max_reading_age_minutes (60) counts as none.
-        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
         let old = chrono::Utc::now() - chrono::Duration::minutes(90);
-        sqlx::query("INSERT INTO limit_readings (provider, read_at, used_percent, resets_at) VALUES ('claude', ?1, 5, ?2)")
-            .bind(old.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-            .bind(chrono::Utc::now().timestamp() + 100 * 3600)
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
+        super::usage_reading_at(&f.ctx.ws, 5.0, chrono::Utc::now().timestamp() + 100 * 3600, old).await;
         tick(&f).await;
         let text = store::usage_wait(&f.ctx.db, 1).await.unwrap().unwrap().text;
-        assert_eq!(text, "waiting for usage: no recent reading (the newest is 1h 30min old)");
+        assert!(text.starts_with("waiting for usage: no recent reading (the newest is 1h 30min old)"), "{text}");
         super::usage_reading(&f.ctx.ws, 5.0, 100).await;
         tick(&f).await;
         assert_eq!(items(&f).await[0].state, "building");
@@ -2648,12 +2645,111 @@ async fn a_lead_turn_before_approval_waits_over_the_share() {
         assert_eq!(task_count(&f, "work-lead").await, 1);
         finish_current(&f, TaskStatus::Done, Some("A question: which file?"), None).await;
         tick(&f).await;
-        super::usage_reading(&f.ctx.ws, 99.0, 96).await;
+        super::usage_reading(&f.ctx.ws, 99.0, 144).await;
         reply(&f.ctx, 1, "The README", "dashboard").await.unwrap();
         tick(&f).await;
         tick(&f).await;
         assert_eq!(task_count(&f, "work-lead").await, 1, "no second lead turn over the share");
         assert!(store::usage_wait(&f.ctx.db, 1).await.unwrap().is_some());
+    })
+    .await
+    .expect("time limit");
+}
+
+// ── the C5 fix round ───────────────────────────────────────────────────
+
+async fn probes(f: &Fixture) -> usize {
+    f.probe.calls.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Review C5-1: a ready item with a stale reading starts exactly one usage
+/// probe; a second ready item within the interval starts none; the item
+/// waits with the probe's cause while no reading comes; once a probe gives
+/// a reading, it is stored and the item starts by its value.
+#[tokio::test]
+async fn a_stale_reading_starts_one_probe_whose_reading_decides() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[]), ("b", "hard", &[])])).await;
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        let old = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE limit_readings SET read_at = ?1").bind(&old).execute(&pool).await.unwrap();
+        pool.close().await;
+        tick(&f).await;
+        assert_eq!(probes(&f).await, 1, "one probe for both ready items");
+        assert_eq!(states(&items(&f).await), [("a", "ready"), ("b", "ready")]);
+        let wait = store::usage_wait(&f.ctx.db, 1).await.unwrap().unwrap();
+        assert_eq!(wait.cause.as_deref(), Some("no-rate-limits"));
+        assert!(waits(&f).await.contains(&crate::needs_you::Pending::WorkUsageWait {
+            item: 1,
+            cause: Some(crate::usage::guard::ProbeCause::NoRateLimits)
+        }));
+        tick(&f).await;
+        assert_eq!(probes(&f).await, 1, "no second probe within the interval");
+        // The interval passes; the next probe reports 10% of the period.
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        let past = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE guard_probes SET started_at = ?1").bind(&past).execute(&pool).await.unwrap();
+        pool.close().await;
+        *f.probe.reading.lock().unwrap() = Some((10.0, 144));
+        tick(&f).await;
+        assert_eq!(probes(&f).await, 2);
+        assert_eq!(states(&items(&f).await), [("a", "building"), ("b", "building")], "the stored reading opened the guard");
+        assert_eq!(store::usage_wait(&f.ctx.db, 1).await.unwrap(), None);
+    })
+    .await
+    .expect("time limit");
+}
+
+/// Review C5-3: each exemption of `session_guard`, called directly: a
+/// resolve item's builder and the lead of an approved run are not guarded
+/// over the share; a plan item's builder is. With no reading, the first
+/// lead turn of an unapproved run is not guarded and a later one is.
+#[tokio::test]
+async fn the_guard_exemptions_hold_each_alone() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        let table = crate::models::table_at(&f.ctx.ws).unwrap();
+        start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+        tick(&f).await;
+        // No reading: the first lead turn (already chosen) — a later turn is
+        // guarded; before any lead choice it would not be.
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        sqlx::query("DELETE FROM limit_readings").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM limit_periods").execute(&pool).await.unwrap();
+        pool.close().await;
+        let g = |role, item| super::super::session_guard(&f.ctx, 1, item, role, &table, "lead");
+        assert!(store::has_lead_choice(&f.ctx.db, 1).await.unwrap());
+        assert!(g(store::ChoiceRole::Lead, None).await.unwrap().is_some(), "a later lead turn with no reading is guarded");
+        sqlx::query("DELETE FROM level_choices WHERE run_id = 1 AND role = 'lead'").execute(&f.ctx.db).await.unwrap();
+        assert!(g(store::ChoiceRole::Lead, None).await.unwrap().is_none(), "the first lead turn with no reading is not");
+        // Approved, over the share.
+        finish_current(&f, TaskStatus::Done, Some(&plan(&[("a", "hard", &[])])), None).await;
+        tick(&f).await;
+        approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+        super::usage_reading(&f.ctx.ws, 99.0, 144).await;
+        assert!(g(store::ChoiceRole::Lead, None).await.unwrap().is_none(), "the lead of an approved run is not guarded");
+        let a = items(&f).await[0].id;
+        assert!(matches!(g(store::ChoiceRole::Builder, Some(a)).await.unwrap(), Some(crate::usage::guard::Verdict::Over { .. })));
+        sqlx::query("UPDATE items SET kind = 'resolve' WHERE id = ?1").bind(a).execute(&f.ctx.db).await.unwrap();
+        assert!(g(store::ChoiceRole::Builder, Some(a)).await.unwrap().is_none(), "a resolve item's builder is not guarded");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// Review C5-4: the wait row goes when the wait ends without a start (the
+/// run's state changes).
+#[tokio::test]
+async fn a_run_that_stops_waiting_keeps_no_usage_wait() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        super::usage_reading(&f.ctx.ws, 99.0, 144).await;
+        tick(&f).await;
+        assert!(store::usage_wait(&f.ctx.db, 1).await.unwrap().is_some());
+        cancel(&f.ctx, 1, "cli").await.unwrap();
+        assert_eq!(store::usage_wait(&f.ctx.db, 1).await.unwrap(), None);
     })
     .await
     .expect("time limit");

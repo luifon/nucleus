@@ -156,11 +156,11 @@ pub async fn pipeline_knowledge(workspace_root: &Path, pool: Option<&SqlitePool>
 }
 
 /// The text a knowledge draft of `profile` is written from: the accepted
-/// and the automatic knowledge, each checked, as one text
-/// (`skill_learner::knowledge::combine`). Its hash is the draft's base.
+/// knowledge only (C5 fix round, review C10F-4: the learner's drafting and
+/// size-review sessions are not the profile's pipeline sessions, so they
+/// do not get the automatic knowledge). Its hash is the draft's base.
 pub async fn drafting_base(workspace_root: &Path, pool: Option<&SqlitePool>, profile: &super::profiles::Profile) -> Result<String> {
-    let k = pipeline_knowledge(workspace_root, pool, profile).await?;
-    Ok(crate::skill_learner::knowledge::combine(&k.accepted.text, &k.automatic))
+    Ok(trusted_knowledge(workspace_root, pool, profile).await?.text)
 }
 
 /// Record the knowledge file of `profile` as it is now.

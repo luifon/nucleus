@@ -132,6 +132,7 @@ async fn two_notices_for_a_branch_run_and_three_when_blocked_once_merge_by_code_
         merge_reviewer: Some(Arc::new(FakeMergeReviewer)),
         test_instance: true,
         nodes: Default::default(),
+        usage_probe: std::sync::Arc::new(nucleus_core::usage::guard::NoProbe),
     };
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);
     let before = tools::spawn_log().len();

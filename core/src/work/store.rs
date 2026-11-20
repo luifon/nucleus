@@ -3359,19 +3359,23 @@ pub struct UsageWait {
     pub text: String,
     /// When the run started waiting (kept while it keeps waiting).
     pub since: String,
+    /// With no reading after a usage probe: the probe's cause code
+    /// (`usage::guard::ProbeCause::as_str`).
+    pub cause: Option<String>,
 }
 
 /// Record that a session of `run_id` waits for the guard: the first time
 /// with the time now, later only the text changes.
-pub async fn set_usage_wait(pool: &SqlitePool, run_id: i64, text: &str) -> Result<()> {
-    let v = serde_json::json!({ "text": text, "since": crate::timestamp::now() }).to_string();
+pub async fn set_usage_wait(pool: &SqlitePool, run_id: i64, text: &str, cause: Option<&str>) -> Result<()> {
+    let v = serde_json::json!({ "text": text, "since": crate::timestamp::now(), "cause": cause }).to_string();
     sqlx::query(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = json_set(meta.value, '$.text', ?3)",
+         ON CONFLICT(key) DO UPDATE SET value = json_set(json_set(meta.value, '$.text', ?3), '$.cause', ?4)",
     )
     .bind(usage_wait_key(run_id))
     .bind(v)
     .bind(text)
+    .bind(cause)
     .execute(pool)
     .await?;
     Ok(())
@@ -3384,7 +3388,12 @@ pub async fn clear_usage_wait(pool: &SqlitePool, run_id: i64) -> Result<()> {
 
 fn parse_usage_wait(run_id: i64, value: &str) -> Option<UsageWait> {
     let v: serde_json::Value = serde_json::from_str(value).ok()?;
-    Some(UsageWait { run_id, text: v.get("text")?.as_str()?.to_string(), since: v.get("since")?.as_str()?.to_string() })
+    Some(UsageWait {
+        run_id,
+        text: v.get("text")?.as_str()?.to_string(),
+        since: v.get("since")?.as_str()?.to_string(),
+        cause: v.get("cause").and_then(|c| c.as_str()).map(str::to_string),
+    })
 }
 
 /// Run `run_id`'s usage wait, when it waits.

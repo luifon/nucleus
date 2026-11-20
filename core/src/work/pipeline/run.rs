@@ -106,6 +106,11 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
     let mut free = ctx.cfg.max_parallel_items.saturating_sub(busy);
     let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('queued', 'running')").fetch_one(&ctx.tasks_db).await?;
     let mut node_free = (ctx.tasks_cfg.max_concurrent.max(1) as i64 - active).max(0) as usize;
+    // ADR-049 C5 fix round (review C5-4): no item waits to start, so no
+    // builder of this run waits for the usage guard.
+    if !items.iter().any(|i| i.state == ItemState::Ready.as_str() && i.current_task_id.is_none()) {
+        store::clear_usage_wait(&ctx.db, run.id).await?;
+    }
     for it in items.iter().filter(|i| i.state == ItemState::Ready.as_str() && i.current_task_id.is_none()) {
         if free == 0 || node_free == 0 {
             break;

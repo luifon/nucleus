@@ -52,6 +52,8 @@ pub struct GuardConfig {
     pub points: Vec<Point>,
     /// A newer reading than this is needed; an older one counts as none.
     pub max_reading_age_minutes: u64,
+    /// At most one usage probe per this many minutes (C5 fix round).
+    pub probe_interval_minutes: u64,
 }
 
 impl Default for GuardConfig {
@@ -64,6 +66,7 @@ impl Default for GuardConfig {
                 Point { hours_left: 12.0, share: 100.0 },
             ],
             max_reading_age_minutes: 60,
+            probe_interval_minutes: 15,
         }
     }
 }
@@ -76,6 +79,7 @@ pub enum GuardError {
     HoursIncrease { index: usize },
     ShareDecreases { index: usize },
     NoAge,
+    NoProbeInterval,
 }
 
 impl std::fmt::Display for GuardError {
@@ -95,6 +99,7 @@ impl std::fmt::Display for GuardError {
                 "usage-guard-decreasing: point {index} of [usage.guard] allows less than the point before it; the allowed share must not decrease over the week"
             ),
             Self::NoAge => write!(f, "usage-guard-age: [usage.guard] max_reading_age_minutes must be more than 0"),
+            Self::NoProbeInterval => write!(f, "usage-guard-probe-interval: [usage.guard] probe_interval_minutes must be more than 0"),
         }
     }
 }
@@ -108,6 +113,9 @@ impl GuardConfig {
         }
         if self.max_reading_age_minutes == 0 {
             return Err(GuardError::NoAge);
+        }
+        if self.probe_interval_minutes == 0 {
+            return Err(GuardError::NoProbeInterval);
         }
         for (i, p) in self.points.iter().enumerate() {
             if !(p.hours_left.is_finite() && p.hours_left >= 0.0 && p.share.is_finite() && (0.0..=100.0).contains(&p.share)) {
@@ -172,6 +180,59 @@ pub enum Reading {
     Unknown { age_minutes: Option<i64> },
 }
 
+/// Why the last usage probe gave no reading (code-owned, closed list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeCause {
+    NotLoggedIn,
+    LimitMessage,
+    NoRateLimits,
+    SessionFailed,
+}
+
+impl ProbeCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "not-logged-in",
+            Self::LimitMessage => "limit-message",
+            Self::NoRateLimits => "no-rate-limits",
+            Self::SessionFailed => "session-failed",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "not-logged-in" => Self::NotLoggedIn,
+            "limit-message" => Self::LimitMessage,
+            "no-rate-limits" => Self::NoRateLimits,
+            "session-failed" => Self::SessionFailed,
+            _ => return None,
+        })
+    }
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "the program is not logged in",
+            Self::LimitMessage => "the program answered with a usage limit message",
+            Self::NoRateLimits => "the program reported no rate limits after its reply",
+            Self::SessionFailed => "the probe session did not start or did not reply",
+        }
+    }
+    /// From the probe's outcome when no reading came.
+    pub fn of(result: &std::result::Result<String, String>) -> Self {
+        let t = match result {
+            Ok(r) => r.to_ascii_lowercase(),
+            Err(e) => e.to_ascii_lowercase(),
+        };
+        if t.contains("not logged in") || t.contains("/login") {
+            Self::NotLoggedIn
+        } else if t.contains("usage limit") || t.contains("limit reached") || t.contains("rate limit") {
+            Self::LimitMessage
+        } else if result.is_err() {
+            Self::SessionFailed
+        } else {
+            Self::NoRateLimits
+        }
+    }
+}
+
 /// The guard's verdict for a new run task on the protected provider.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -179,8 +240,9 @@ pub enum Verdict {
     Open { used: f64, allowed: f64 },
     /// At or above the allowed share.
     Over { used: f64, allowed: f64, age_minutes: i64 },
-    /// No recent reading (ruling D5.2).
-    Unknown { age_minutes: Option<i64> },
+    /// No recent reading (ruling D5.2), and why the last usage probe gave
+    /// none when it was tried after the newest reading.
+    Unknown { age_minutes: Option<i64>, cause: Option<ProbeCause> },
 }
 
 impl Verdict {
@@ -196,8 +258,16 @@ impl Verdict {
             Verdict::Over { used, allowed, age_minutes } => {
                 format!("waiting for usage: {used:.0}% used, {allowed:.0}% allowed now (reading {age_minutes} min old)")
             }
-            Verdict::Unknown { age_minutes: Some(a) } => format!("waiting for usage: no recent reading (the newest is {})", age_words(*a)),
-            Verdict::Unknown { age_minutes: None } => "waiting for usage: no reading yet".to_string(),
+            Verdict::Unknown { age_minutes, cause } => {
+                let base = match age_minutes {
+                    Some(a) => format!("waiting for usage: no recent reading (the newest is {})", age_words(*a)),
+                    None => "waiting for usage: no reading yet".to_string(),
+                };
+                match cause {
+                    Some(c) => format!("{base}; the last usage probe gave none: {}", c.text()),
+                    None => base,
+                }
+            }
         }
     }
 }
@@ -227,7 +297,7 @@ pub fn reading(cfg: &GuardConfig, current: Option<&LimitReading>, now: DateTime<
 /// The verdict for a reading at `now`.
 pub fn verdict(cfg: &GuardConfig, reading: &Reading, now: DateTime<Utc>) -> Verdict {
     match reading {
-        Reading::Unknown { age_minutes } => Verdict::Unknown { age_minutes: *age_minutes },
+        Reading::Unknown { age_minutes } => Verdict::Unknown { age_minutes: *age_minutes, cause: None },
         Reading::Known { used, resets_at, age_minutes } => {
             let hours_left = (*resets_at - now.timestamp()) as f64 / 3600.0;
             let allowed = cfg.allowed_share(hours_left);
@@ -253,8 +323,140 @@ pub async fn verdict_at(root: &Path, now: DateTime<Utc>) -> anyhow::Result<(Guar
         None => None,
     };
     let r = reading(&cfg, current.as_ref(), now);
-    let v = verdict(&cfg, &r, now);
+    let mut v = verdict(&cfg, &r, now);
+    if let Verdict::Unknown { cause, .. } = &mut v {
+        *cause = failed_probe_after(root, current.as_ref()).await?;
+    }
     Ok((cfg, v))
+}
+
+// ─── the usage probe (C5 fix round, review C5-1) ────────────────────────────
+
+/// The probe's fixed prompt: its reply is discarded; the program reports
+/// its limits to the status line after the first reply.
+pub const PROBE_PROMPT: &str = "Reply with the single word ok.";
+/// The longest a probe session may take.
+pub const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long after the reply the probe waits for the reading file.
+pub const PROBE_READING_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+pub const PROBE_LOCK: &str = "memory/usage-probe.lock";
+
+/// A one-shot session whose only purpose is a reading.
+#[async_trait::async_trait]
+pub trait UsageProbe: Send + Sync {
+    /// Run it; the reply (discarded except to classify a failure).
+    async fn probe(&self) -> std::result::Result<String, String>;
+}
+
+/// The production probe: `SessionProfile::one_shot_no_tools` (those
+/// sessions always carry the status line, C4) with [`PROBE_PROMPT`].
+pub struct SessionProbe {
+    pub workspace_root: std::path::PathBuf,
+    pub claude: crate::config::ClaudeConfig,
+}
+
+#[async_trait::async_trait]
+impl UsageProbe for SessionProbe {
+    async fn probe(&self) -> std::result::Result<String, String> {
+        use crate::session_profile::{ProfileContext, SessionProfile};
+        let ctx = ProfileContext { workspace_root: &self.workspace_root, claude: &self.claude, tmux_session: "nucleus-work", agent_label: "usage-probe" };
+        let run = SessionProfile::one_shot_no_tools(&ctx).system_prompt("Reply with exactly: ok").window_name("usage-probe").run_one_shot(PROBE_PROMPT);
+        match tokio::time::timeout(PROBE_LIMIT, run).await {
+            Ok(Ok(out)) => Ok(out.reply),
+            Ok(Err(e)) => Err(format!("{e:#}")),
+            Err(_) => Err("the probe session timed out".into()),
+        }
+    }
+}
+
+/// A process that does not dispatch run sessions (the dashboard) has no
+/// probe: it refuses.
+pub struct NoProbe;
+
+#[async_trait::async_trait]
+impl UsageProbe for NoProbe {
+    async fn probe(&self) -> std::result::Result<String, String> {
+        Err("this process does not start usage probes".into())
+    }
+}
+
+/// The last probe: (started_at, outcome, cause).
+pub async fn last_probe(pool: &sqlx::SqlitePool) -> anyhow::Result<Option<(String, Option<String>, Option<String>)>> {
+    let t: Option<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'guard_probes'").fetch_optional(pool).await?;
+    if t.is_none() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as("SELECT started_at, outcome, cause FROM guard_probes ORDER BY id DESC LIMIT 1").fetch_optional(pool).await?)
+}
+
+/// The cause of the last probe when it finished without a reading and
+/// started after the newest reading.
+async fn failed_probe_after(root: &Path, current: Option<&LimitReading>) -> anyhow::Result<Option<ProbeCause>> {
+    let Some(pool) = super::open_read_only(root).await? else { return Ok(None) };
+    let p = last_probe(&pool).await;
+    pool.close().await;
+    Ok(match p? {
+        Some((started, Some(o), Some(c))) if o == "no-reading" && current.is_none_or(|r| r.read_at < started) => ProbeCause::parse(&c),
+        _ => None,
+    })
+}
+
+/// What [`probe_if_due`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeRun {
+    /// One ran within the interval, or one runs now: none started.
+    Skipped,
+    /// It ran: `None` with a reading stored, else why none came.
+    Ran(Option<ProbeCause>),
+}
+
+/// Start one usage probe unless one started within
+/// `probe_interval_minutes` or one runs now (a lock): run it, store the
+/// readings it produced (`usage::ingest_limits`), and record the outcome.
+pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, probe: &dyn UsageProbe, now: DateTime<Utc>) -> anyhow::Result<ProbeRun> {
+    let pool = super::open(root).await?;
+    let since = (now - chrono::Duration::minutes(cfg.probe_interval_minutes as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let recent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guard_probes WHERE started_at > ?1").bind(&since).fetch_one(&pool).await?;
+    if recent > 0 {
+        pool.close().await;
+        return Ok(ProbeRun::Skipped);
+    }
+    let lock_path = root.join(PROBE_LOCK);
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    if lock.try_lock().is_err() {
+        pool.close().await;
+        return Ok(ProbeRun::Skipped);
+    }
+    let started = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let id: i64 = sqlx::query_scalar("INSERT INTO guard_probes (started_at) VALUES (?1) RETURNING id").bind(&started).fetch_one(&pool).await?;
+    pool.close().await;
+    let result = probe.probe().await;
+    // The status line writes the reading after the reply: wait for it.
+    let deadline = tokio::time::Instant::now() + PROBE_READING_WAIT;
+    let mut got = false;
+    loop {
+        if let Some(stats) = super::ingest_limits(root).await? {
+            if stats.stored > 0 {
+                got = true;
+            }
+        }
+        if got || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let cause = (!got).then(|| ProbeCause::of(&result));
+    let pool = super::open(root).await?;
+    sqlx::query("UPDATE guard_probes SET finished_at = ?2, outcome = ?3, cause = ?4 WHERE id = ?1")
+        .bind(id)
+        .bind(crate::timestamp::now())
+        .bind(if got { "reading" } else { "no-reading" })
+        .bind(cause.map(|c| c.as_str()))
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    drop(lock);
+    Ok(ProbeRun::Ran(cause))
 }
 
 #[cfg(test)]
@@ -314,7 +516,7 @@ mod tests {
             assert_eq!(!v.holds(), open, "{used}% {hours}h {age}min: {v:?}");
         }
         let v = verdict(&c, &reading(&c, Some(&row(10.0, 160, 180)), now), now);
-        assert_eq!(v, Verdict::Unknown { age_minutes: Some(180) });
+        assert_eq!(v, Verdict::Unknown { age_minutes: Some(180), cause: None });
         assert_eq!(v.text(), "waiting for usage: no recent reading (the newest is 3h 0min old)");
         assert_eq!(verdict(&c, &reading(&c, None, now), now).text(), "waiting for usage: no reading yet");
         assert_eq!(
@@ -339,10 +541,71 @@ mod tests {
         assert_eq!(g, GuardConfig::default(), "{block}");
     }
 
+    async fn put(ws: &std::path::Path, used: f64, resets_at: i64, at: DateTime<Utc>, now: DateTime<Utc>) -> crate::usage::limits::Placed {
+        let pool = crate::usage::open(ws).await.unwrap();
+        let mut c = pool.acquire().await.unwrap();
+        let p = crate::usage::limits::record_reading(&mut c, &crate::usage::limits::reading_of(used, resets_at, at), now).await.unwrap();
+        drop(c);
+        pool.close().await;
+        p
+    }
+
+    /// Review C5-2: the reviewer's forged reading (99.5% with a reset 11
+    /// hours ahead) does not open the guard: its reset is not the
+    /// established period's, so it is ignored and counted.
+    #[tokio::test]
+    async fn a_forged_near_reset_reading_does_not_open_the_guard() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            use crate::usage::limits::Placed;
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("memory")).unwrap();
+            let now = Utc::now();
+            let real = now.timestamp() + 96 * 3600;
+            assert_eq!(put(d.path(), 80.0, real, now, now).await, Placed::Established, "the first reading establishes the period");
+            let (_, v) = verdict_at(d.path(), now).await.unwrap();
+            assert!(matches!(v, Verdict::Over { .. }), "{v:?}");
+            assert_eq!(put(d.path(), 99.5, now.timestamp() + 11 * 3600, now, now).await, Placed::Ignored);
+            let (_, v) = verdict_at(d.path(), now).await.unwrap();
+            assert!(matches!(v, Verdict::Over { used, .. } if used == 80.0), "{v:?}");
+            // A higher share of the same period still counts (a reading can
+            // raise the share, never lower it).
+            let later = now + chrono::Duration::seconds(1);
+            assert_eq!(put(d.path(), 85.0, real + 30, later, later).await, Placed::Stored);
+            let pool = crate::usage::open(d.path()).await.unwrap();
+            assert_eq!(crate::usage::limits::period(&pool, "claude").await.unwrap(), Some((real, 1)));
+            pool.close().await;
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// The period after its reset: only a reading whose reset lies 6 to 8
+    /// days after the old one establishes the new period.
+    #[tokio::test]
+    async fn a_new_period_starts_only_a_week_after_the_old_reset() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            use crate::usage::limits::Placed;
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("memory")).unwrap();
+            let t0 = Utc::now() - chrono::Duration::days(3);
+            let old_reset = Utc::now().timestamp() - 3600;
+            assert_eq!(put(d.path(), 90.0, old_reset, t0, t0).await, Placed::Established);
+            let now = Utc::now();
+            // The old reset has passed: the old period is not read.
+            assert!(matches!(verdict_at(d.path(), now).await.unwrap().1, Verdict::Unknown { .. }));
+            assert_eq!(put(d.path(), 20.0, old_reset + 3 * 86_400, now, now).await, Placed::Ignored, "3 days after: not a weekly reset");
+            assert_eq!(put(d.path(), 20.0, old_reset + 7 * 86_400, now, now).await, Placed::Established);
+            let (_, v) = verdict_at(d.path(), now).await.unwrap();
+            assert!(matches!(v, Verdict::Open { used, .. } if used == 20.0), "{v:?}");
+        })
+        .await
+        .expect("time limit");
+    }
+
     #[test]
     fn a_table_that_lowers_the_share_over_the_week_is_refused() {
         let p = |h: f64, s: f64| Point { hours_left: h, share: s };
-        let c = |points: Vec<Point>, age: u64| GuardConfig { points, max_reading_age_minutes: age };
+        let c = |points: Vec<Point>, age: u64| GuardConfig { points, max_reading_age_minutes: age, probe_interval_minutes: 15 };
         assert_eq!(c(vec![], 60).validate(), Err(GuardError::NoPoints));
         assert_eq!(c(vec![p(168.0, 50.0), p(84.0, 40.0)], 60).validate(), Err(GuardError::ShareDecreases { index: 1 }));
         assert_eq!(c(vec![p(84.0, 30.0), p(168.0, 70.0)], 60).validate(), Err(GuardError::HoursIncrease { index: 1 }));

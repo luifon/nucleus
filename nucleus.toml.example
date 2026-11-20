@@ -665,9 +665,14 @@ max_runtime_hours = 12
 # next entry or wait; the first lead turn of a new run may start. A run with
 # an approved plan keeps its lead turns, its reviewer and its resolve items;
 # its builders are guarded. Your own sessions, reminders, the bots and the
-# nightly learner are never held. The defaults:
+# nightly learner are never held. Before a guarded dispatch the work tick
+# stores the pending reading files; when the newest is still too old it
+# starts one usage probe (a one-shot session without tools whose reply is
+# discarded; the program reports its limits after it), at most one per
+# probe_interval_minutes. The defaults:
 # [usage.guard]
 # max_reading_age_minutes = 60
+# probe_interval_minutes = 15
 # [[usage.guard.point]]
 # hours_left = 168
 # share = 30
