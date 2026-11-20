@@ -6110,3 +6110,151 @@ start with an ON row).
 - `[[service]]` entries go into the private registry; record the registry
   again (`nucleus agents trust …`, as after any hand edit).
 - services.db is created at the first pass.
+
+## Package C3, fix round
+
+The review of 9a36736f and c8a810c9 (3 high, 1 medium, 6 low); the C11
+findings were closed. Every finding was confirmed against the code; none
+was wrong. Ruling D3.1 changed (2026-11-19): every windowless runner
+process runs inside Nucleus's own command sandbox. One mutation build
+reverted every high and medium fix and the four guards of C3-10 at once:
+each test named below failed, and passes with the fix.
+
+### C3-01 (high): the answer passes through no shared place
+
+`codex exec` streams progress to standard error and prints only the final
+message to standard output (written from documentation: "While `codex exec`
+runs, Codex streams progress to `stderr` and prints only the final agent
+message to `stdout`"). The runner reads the answer from standard output, a
+pipe only the worker holds; the `-o` file in `$TMPDIR` is gone. Test:
+`runner::codex::tests::the_answer_comes_from_standard_output_only` (a
+planted file at the old name changes nothing; no `-o`).
+
+### C3-02 (high): who built is every runner of the run
+
+`gate_facts` takes the builders from every builder task's recorded choice
+of the run (`store::builder_runners`: every turn, fix and resolve items,
+retried and adopted tasks, refused starts left out) together with the items'
+`builder_runner`; a review is independent only when its runner is none of
+them. Test:
+`work::pipeline::tests::run::an_item_built_by_two_runners_in_turn_has_no_independent_review_by_either`.
+
+### C3-03 (high): the runner process inside Nucleus's command sandbox
+
+`sandbox::command::wrapped_program` (separate from `wrapped`, which the
+build and test commands use) runs the program and its arguments without a
+shell inside the platform sandbox:
+
+- (a) Reads denied by default: the system paths of the command sandbox,
+  the program's own folder and the login file only. The workspace, its
+  `.env`, `memory/`, the private skill tree, `~/.config/nucleus/`, SSH and
+  cloud credentials and other clones stay denied. Writable: the item's
+  clone and the run's private folder (`memory/runner-private/<random>`,
+  mode 0700, created by Nucleus, in every session profile's `denyWrite`
+  list), whose `tmp` is the run's `TMPDIR`; no `/tmp`, no shared `$TMPDIR`.
+  Unix sockets: macOS denies outbound unix sockets; Linux shares the
+  network namespace, so the host's abstract sockets stay reachable.
+- (b) The network is on (the program reaches its provider). macOS's
+  profile allows outbound internet and denies unix sockets; Linux shares the
+  host's network (the abstract-socket limit already recorded). A builder's
+  network access is therefore the same as a build command's with the
+  network on.
+- (c) `CODEX_HOME` is `<private>/codex-home`, built per run:
+  `config.toml` written by Nucleus (`approval_policy = "never"`, the
+  recorded model; no MCP servers, no hooks: the operator's own Codex
+  configuration is not read) and the login (`auth.json` of the starting
+  process's `CODEX_HOME`, default `~/.codex`) made readable without a copy:
+  macOS a symbolic link to the file plus a read rule for the file; Linux a
+  read-only bind of the file onto `<private>/codex-home/auth.json`. The run
+  cannot write the login, so a token refresh inside a run fails; a run with
+  an expired token ends as `task-runner-login`. A login kept in the OS
+  credential store is not reachable from the sandbox (O9 settles both).
+- (d) The vendor's sandbox does not nest on either platform, so the program
+  runs with its own sandbox off (`--sandbox danger-full-access`) inside
+  Nucleus's: on macOS a Seatbelt profile cannot be applied inside a
+  deny-default one (`sandbox-exec: sandbox_apply: Operation not permitted`,
+  seen on this Mac with macOS 27); on Linux the command sandbox removes
+  user namespaces (`--disable-userns`), which the vendor's bubblewrap needs.
+  Written from documentation: the vendor uses Seatbelt on macOS and
+  bubblewrap on Linux ("On macOS, sandboxing works out of the box using the
+  built-in Seatbelt framework"; "Codex uses the first `bwrap` executable it
+  finds on `PATH`"), and "Disable sandboxing entirely (use only if your
+  environment already isolates processes): sandbox_mode =
+  \"danger-full-access\"". The real program's behaviour inside the sandbox
+  is open fact O9.
+- (e) The second reviewer's Codex runs (`CodexReviewer`) and node runs use
+  the same sandbox.
+
+| | Claude Code builder | Codex builder (after this change) |
+| --- | --- | --- |
+| ADR-040 approval hook | runs | does not run |
+| ADR-041 delete guard | runs | does not run |
+| Worker tool denylist | applies | does not apply (no tool list) |
+| Reads | not limited by its sandbox; the hook refuses the protected files | default-deny: system paths, its program folder, the login file; nothing of the workspace, `~/.config/nucleus/`, credentials or other clones |
+| Writes | the clone, the per-user temp folder, tool folders; `denyWrite` | the clone and its private folder only |
+| Network | Claude Code's sandbox rules | on, as a build command with the network on |
+| MCP servers | those Claude Code loads | none (`CODEX_HOME` written by Nucleus) |
+
+### C3-04 (medium): the broker signs the result route
+
+`GET /v1/sessions/{id}/result` is a broker route (`Route::Result`), decided
+as the transcript route: the task's own running worker, its recorded
+session. Test: `node::signer::tests::the_broker_signs_the_result_read_of_the_tasks_own_session`
+(over the socket). Node routes a test reaches only with the local key:
+`POST /v1/sessions/{id}/ask` (no production caller; the broker refuses it
+by design) and, before this fix, the result route.
+
+### Low findings
+
+- C3-05: the run's group record is in the task's row (tasks.db migration
+  13, `run_group`, written by the worker); the sweep signals the group only
+  when its leader is alive and carries the record's marker
+  (`end_marked_stored`), and every process with the marker. The node keeps
+  its own record file. Test:
+  `sandbox::command::tests::a_stored_record_ends_only_a_group_whose_leader_carries_its_marker`.
+- C3-06: the program's messages are read only from a failed run's standard
+  error; an answer is a result.
+- C3-07: a run's Codex log is in its private folder and removed with it;
+  only its usage lines (thread id, working folder, model, token counts) are
+  kept in `memory/codex-run-usage/`, which `usage refresh` reads
+  (`usage::codex::keep_usage_lines`). The prompt, messages, commands, their
+  output and the answer are not kept.
+- C3-08: `[agents] codex_env` names extra variables from a closed list
+  (`runner::codex::EXTRA_ENV_ALLOWED`: API keys, proxies, certificate
+  bundle); any other name is refused. Without it an API-key login or a
+  proxy setup fails, as the reduced environment of C3 implies.
+- C3-09: a reader still blocked 5 s after the run is aborted; readers read
+  to the end and keep the first 256 KiB (the program is not ended by a
+  closed pipe).
+- C3-10: tests for the four guards: the sweep
+  (`tasks::tests::the_sweep_ends_the_group_of_a_run_whose_worker_died`),
+  the output bound (`runner::codex::tests::the_output_is_bounded`), the
+  stale words (`work::pipeline::tests::intake::the_tick_settles_words_left_unread`),
+  the relaunch (`work::pipeline::tests::intake::an_unclaimed_task_of_a_crashed_pass_is_launched_again`).
+
+### Lines of `core/src/sandbox/command.rs` changed
+
+`RunnerSandbox` and `wrapped_program` added (lines 358–438 of this
+commit), `CommandRecord::to_line` / `from_line` added (888–899), the one
+line of `end_marked` replaced by `end_marked` / `end_marked_stored` /
+`end_marked_with` (1059–1072), and the tests
+`a_runner_process_gets_its_own_bubblewrap_arguments`,
+`linux_a_runner_process_reads_and_writes_only_its_places` and
+`a_stored_record_ends_only_a_group_whose_leader_carries_its_marker`. `wrapped`,
+`seatbelt_profile`, the probe and the build-and-test path are unchanged.
+
+The Linux filter, added for this fix round (another worker runs it on a
+Linux machine):
+
+```text
+cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_task_runs_to_done_with_the_brief_on_standard_input tasks::tests::cancel_and_the_runtime_limit_end_the_whole_process_group tasks::tests::the_sweep_ends_the_group_of_a_run_whose_worker_died
+```
+
+### Changes for a live instance
+
+- Codex task runs need a command sandbox (macOS sandbox-exec; Linux the
+  pinned bubblewrap); without one they do not start (`task-runner-sandbox`).
+- Codex runs no longer read the operator's `~/.codex/config.toml`; extra
+  variables only through `[agents] codex_env`.
+- tasks.db migration 13 runs at the first start.
+- Nodes must run this build for windowless runs (the broker route).

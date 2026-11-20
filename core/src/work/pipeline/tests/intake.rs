@@ -673,3 +673,58 @@ async fn a_service_that_stops_answering_gives_one_task_and_at_most_one_notice_pe
     .await
     .unwrap();
 }
+
+
+/// Review C3-10 (mutation f): the tick settles the operator's words left
+/// unread longer than 10 minutes; they are never read later.
+#[tokio::test]
+async fn the_tick_settles_words_left_unread() {
+    let f = fixture().await;
+    let c = intake::IntakeCtx::open(&f.ctx).await.unwrap();
+    let id = words(&c, "w-old", "an old request").await;
+    let db = istore::open(&f.ctx.ws).await.unwrap();
+    sqlx::query("UPDATE arrivals SET received_at = '2000-01-01T00:00:00.000Z' WHERE id = ?1").bind(id).execute(&db).await.unwrap();
+    intake::tick(&f.ctx).await.unwrap();
+    let a = istore::arrival(&db, id).await.unwrap();
+    assert_eq!((a.state.as_str(), a.note.as_deref()), ("unclear", Some(f.ctx.cfg.texts.intake_retry.as_str())));
+}
+
+/// A launcher that counts its launches.
+#[derive(Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl Launcher for Counting {
+    async fn launch(&self, _: &Path, _: &SqlitePool, _: &str) -> Result<()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Review C3-10 (mutation h), C11-09: a task intake created but did not
+/// record as started (a crash) is launched again by the next pass while it
+/// is queued and unclaimed; a claimed one is not.
+#[tokio::test]
+async fn an_unclaimed_task_of_a_crashed_pass_is_launched_again() {
+    let mut f = fixture().await;
+    let counter = Arc::new(Counting::default());
+    f.ctx.launcher = counter.clone();
+    registry(&f).await;
+    alert_event(&f, "d1", "disk-watch", true).await;
+    let c = intake::IntakeCtx::open(&f.ctx).await.unwrap();
+    pass(&c, None).await;
+    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let db = istore::open(&f.ctx.ws).await.unwrap();
+    let crash = || async {
+        sqlx::query("UPDATE arrivals SET state = 'assigned'").execute(&db).await.unwrap();
+        sqlx::query("UPDATE assignments SET started_ref = NULL, started_at = NULL").execute(&db).await.unwrap();
+    };
+    crash().await;
+    pass(&c, None).await;
+    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 2, "queued and unclaimed: launched again");
+    crash().await;
+    sqlx::query("UPDATE tasks SET runner_pid = 4242").execute(&f.ctx.tasks_db).await.unwrap();
+    pass(&c, None).await;
+    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 2, "a claimed task is not launched again");
+    assert_eq!(intake_tasks(&f).await.len(), 1);
+}

@@ -233,6 +233,9 @@ async fn refresh_inner(
 
     let mut sources = ingest::claude_sources(&claude_projects_dir(workspace_root, cfg));
     ingest::codex_sources(&crate::config::expand_home(&cfg.codex_sessions_dir), &mut sources);
+    // Nucleus's own Codex task runs: their usage lines only (ADR-049 C3
+    // fix round, review C3-07).
+    ingest::codex_sources(&workspace_root.join(codex::RUN_USAGE_DIR), &mut sources);
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     stats.files_seen = sources.len();
 

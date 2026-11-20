@@ -26,6 +26,7 @@ async fn main() -> Result<()> {
     // real call sites go through session_profile).
     let mut session = Session::spawn(SpawnOptions {
         recorded_choice: false,
+        runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,

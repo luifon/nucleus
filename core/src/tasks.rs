@@ -597,6 +597,11 @@ const SCHEMA_V12: &str = "DELETE FROM task_links WHERE rel = 'intake'
    AND rowid NOT IN (SELECT MIN(rowid) FROM task_links WHERE rel = 'intake' GROUP BY target);
 CREATE UNIQUE INDEX idx_task_links_intake ON task_links(target) WHERE rel = 'intake';";
 
+/// Migration 13 (ADR-049 C3 fix round, review C3-05): a windowless run's
+/// process group record (marker, group, leader start time) in the task's
+/// row, written by its worker, instead of a file under `memory/`.
+const SCHEMA_V13: &str = "ALTER TABLE tasks ADD COLUMN run_group TEXT;";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
@@ -666,6 +671,11 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
         version: 12,
         name: "one task per intake arrival",
         step: crate::migrate::Step::Sql(SCHEMA_V12),
+    },
+    crate::migrate::Migration {
+        version: 13,
+        name: "a windowless run's process group",
+        step: crate::migrate::Step::Sql(SCHEMA_V13),
     },
 ];
 
@@ -1232,8 +1242,9 @@ pub async fn sweep(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) 
                 let _ = std::fs::remove_file(workspace_root.join(STOPPED_BY_INSTALL_DIR).join(&t.id));
             }
             kill_task_windows(&cfg.tmux_session, &t).await;
-            // A windowless run's group, when its worker died (ADR-049 C3).
-            end_run_group(workspace_root, &t.id);
+            // A windowless run's group, when its worker died (ADR-049 C3),
+            // from the task's row (review C3-05).
+            end_task_group(pool, &t.id).await;
             let t = get(pool, &t.id, &Scope::Operator).await?;
             deliver(workspace_root, pool, cfg, &t).await;
             marked.push(t);
@@ -1852,7 +1863,10 @@ async fn drive_session(
     // A runner without a window (ADR-049 C3): one ask, no transcript.
     if !profile.spawn_options().runner.supports(crate::runner::Operation::Window) {
         let runner = profile.spawn_options().runner;
-        let profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
+        let mut profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
+        for (k, v) in crate::runner::codex::extra_env(&settings.agents.codex_env, |k| std::env::var(k).ok())? {
+            profile = profile.env(k, v);
+        }
         return drive_windowless(workspace_root, pool, task, sup, profile, &brief).await;
     }
 
@@ -1929,8 +1943,16 @@ pub fn run_group_record(workspace_root: &Path, task_id: &str) -> PathBuf {
     crate::sandbox::command::CommandRecord::path(&workspace_root.join("memory/logs/tasks").join(task_id))
 }
 
-/// End the process group of task `task_id`'s windowless run from its
-/// record, and remove the record (ADR-049 C3).
+/// End the process group of task `task_id`'s windowless run from the
+/// record in its row (review C3-05): the group only when its leader still
+/// carries the run's marker, and every process with the marker.
+pub async fn end_task_group(pool: &SqlitePool, task_id: &str) -> usize {
+    let line: Option<String> = sqlx::query_scalar("SELECT run_group FROM tasks WHERE id = ?1").bind(task_id).fetch_optional(pool).await.ok().flatten().flatten();
+    line.as_deref().and_then(crate::sandbox::command::CommandRecord::from_line).map(|r| crate::sandbox::command::end_marked_stored(&r)).unwrap_or(0)
+}
+
+/// End the process group of task `task_id`'s windowless run on a node from
+/// the node's own record file, and remove the record (ADR-049 C3).
 pub fn end_run_group(workspace_root: &Path, task_id: &str) -> usize {
     let path = run_group_record(workspace_root, task_id);
     let n = crate::sandbox::command::read_record(&path).map(|r| crate::sandbox::command::end_marked(&r)).unwrap_or(0);
@@ -1953,6 +1975,70 @@ pub async fn windowless_program(settings: &Settings, workspace_root: &Path, runn
     }
 }
 
+/// A runner process's private folder (`memory/runner-private/<random>`,
+/// mode 0700; review C3-03): its temporary folder and its Codex home.
+/// Removed with the value.
+pub struct RunnerPrivate(pub PathBuf);
+
+impl Drop for RunnerPrivate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The login file of the program, in the starting process's Codex home
+/// (`CODEX_HOME`, default `~/.codex`), when it is a regular file.
+fn codex_login_file() -> Option<PathBuf> {
+    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
+    let f = home.join("auth.json").canonicalize().ok()?;
+    std::fs::symlink_metadata(&f).ok().filter(|m| m.is_file()).map(|_| f)
+}
+
+/// The sandbox of a runner process without a window (review C3-03):
+/// `workdir` (the clone) and a new private folder writable; the program's
+/// installation folder readable; a Codex home inside the private folder
+/// with a configuration written here (no MCP servers, no hooks, no
+/// approvals: the operator's own Codex configuration is not read) and the
+/// login made readable, read-only, without a copy (macOS: a symbolic link
+/// to the file, which the profile lets the run read; Linux: a read-only
+/// bind of the file).
+pub fn runner_sandbox(workspace_root: &Path, workdir: &Path, program: &Path, model: Option<&str>) -> Result<(crate::sandbox::command::RunnerSandbox, RunnerPrivate)> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let base = workspace_root.join(crate::sandbox::RUNNER_PRIVATE_DIR);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base)?;
+    let dir = base.join(uuid::Uuid::new_v4().simple().to_string());
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let private = RunnerPrivate(dir.canonicalize()?);
+    let home = private.0.join(crate::runner::codex::CODEX_HOME_DIR);
+    for d in [private.0.join("tmp"), home.clone()] {
+        std::fs::DirBuilder::new().mode(0o700).create(&d)?;
+    }
+    let mut config = String::from("# Written by Nucleus for one run (ADR-049 C3 fix round): no MCP servers, no hooks.\napproval_policy = \"never\"\n");
+    if let Some(m) = model {
+        config.push_str(&format!("model = {}\n", toml::Value::String(m.to_string())));
+    }
+    std::fs::write(home.join("config.toml"), config)?;
+    std::fs::set_permissions(home.join("config.toml"), std::fs::Permissions::from_mode(0o600))?;
+    let mut ro_files = Vec::new();
+    if let Some(login) = codex_login_file() {
+        let dst = home.join("auth.json");
+        if cfg!(target_os = "macos") {
+            std::os::unix::fs::symlink(&login, &dst)?;
+        } else {
+            std::fs::write(&dst, b"")?;
+        }
+        ro_files.push((login, dst));
+    }
+    let program = program.canonicalize().unwrap_or_else(|_| program.to_path_buf());
+    // Only the program's own folder (its canonical path's parent); the
+    // system paths of the command sandbox cover the Homebrew program
+    // folders. A program installed elsewhere that needs more is open fact
+    // O9's to settle on the test instance.
+    let reads: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
+    let rs = crate::sandbox::command::RunnerSandbox { checkout: workdir.canonicalize()?, private: private.0.clone(), reads, ro_files };
+    Ok((rs, private))
+}
+
 /// How a windowless run's answer or error becomes the task's outcome
 /// (ADR-049 C3): a limit or login message of the program, from the closed
 /// lists of [`crate::runner::codex::ProgramStop`], is a named reason and
@@ -1966,17 +2052,11 @@ pub(crate) fn windowless_result(answer: Result<String>, model: Option<&str>) -> 
 }
 
 fn windowless_outcome(answer: Result<String>, model: Option<&str>) -> Outcome {
-    use crate::runner::codex::{says_model_unavailable, CodexRunError, ProgramStop, PROGRAM_MESSAGE_MAX_CHARS};
+    use crate::runner::codex::{says_model_unavailable, CodexRunError, ProgramStop};
     match answer {
+        // An answer is a result: the program's messages are read only from
+        // a failed run's standard error (review C3-06).
         Ok(text) => {
-            if text.trim().chars().count() <= PROGRAM_MESSAGE_MAX_CHARS {
-                if says_model_unavailable(&text) {
-                    return Outcome::Failed(crate::models::unavailable_text(model));
-                }
-                if let Some(stop) = ProgramStop::of(&text) {
-                    return Outcome::Failed(stop.reason().to_string());
-                }
-            }
             let n = text.chars().count();
             let text = if n > WINDOWLESS_RESULT_MAX_CHARS {
                 let cut: String = text.chars().take(WINDOWLESS_RESULT_MAX_CHARS).collect();
@@ -2021,25 +2101,22 @@ async fn drive_windowless(
     brief: &str,
 ) -> Result<Outcome> {
     let (runner_name, model, _) = start_record(&profile);
+    // Inside Nucleus's own command sandbox (review C3-03).
+    let program = profile.spawn_options().program.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| PathBuf::from(crate::runner::codex::DEFAULT_BIN));
+    let workdir = profile.spawn_options().workspace_root.clone();
+    let (rs, private) = runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref())?;
+    let profile = profile.runner_sandbox(rs);
     let (mut session, _) = profile.spawn().await?;
-    let record = run_group_record(workspace_root, &task.id);
-    if let Some(g) = session.run_group() {
-        if let Some(dir) = record.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let stem = record.with_extension("");
-        g.write(&stem)?;
-    }
-    let recorded = sqlx::query("UPDATE tasks SET session_id = ?2, runner = ?3, model = ?4 WHERE id = ?1")
+    let recorded = sqlx::query("UPDATE tasks SET session_id = ?2, runner = ?3, model = ?4, run_group = ?5 WHERE id = ?1")
         .bind(&task.id)
         .bind(session.session_id())
         .bind(runner_name)
         .bind(&model)
+        .bind(session.run_group().map(|g| g.to_line()))
         .execute(pool)
         .await;
     if let Err(e) = recorded {
         let _ = session.close().await;
-        end_run_group(workspace_root, &task.id);
         return Err(e.into());
     }
     add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input")).await?;
@@ -2065,7 +2142,13 @@ async fn drive_windowless(
     };
     // The run's process and its whole group end, whatever ended it.
     let _ = session.close().await;
-    end_run_group(workspace_root, &task.id);
+    end_task_group(pool, &task.id).await;
+    // Only the run's usage lines are kept (review C3-07); the private
+    // folder, with the rest of the program's log, goes.
+    if let Err(e) = crate::usage::codex::keep_usage_lines(&private.0.join(crate::runner::codex::CODEX_HOME_DIR).join("sessions"), &workspace_root.join(crate::usage::codex::RUN_USAGE_DIR)) {
+        tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: keeping the run's usage lines failed");
+    }
+    drop(private);
     Ok(outcome)
 }
 
@@ -3784,7 +3867,7 @@ mod tests {
             format!(
                 "#!/bin/sh\necho $$ > \"{d}/pid\"\nprintf '%s\\n' \"$@\" > \"{d}/args\"\nenv > \"{d}/env\"\ncat > \"{d}/stdin\"\n\
                  sleep 60 &\necho $! > \"{d}/child\"\nout=''\nprev=''\nfor a in \"$@\"; do [ \"$prev\" = '-o' ] && out=\"$a\"; prev=\"$a\"; done\n\
-                 sleep {sleep_s}\nprintf '%s' '{answer}' > \"$out\"\nprintf '%s' '{stderr}' >&2\nexit {code}\n"
+                 sleep {sleep_s}\nprintf '%s' '{answer}'\nprintf '%s' '{stderr}' >&2\nexit {code}\n"
             ),
         )
         .unwrap();
@@ -3827,16 +3910,34 @@ mod tests {
         (get(pool, &t.id, &Scope::Operator).await.unwrap(), p)
     }
 
-    /// ADR-049 C3: a windowless task runs its brief as the program's one
-    /// prompt on standard input (not on the command line), in Codex's
-    /// workspace-write sandbox with the recorded model, with only the
-    /// reduced environment and the run's marker; its answer is the result.
+    /// ADR-049 C3 and its fix round (review C3-03): a windowless task runs
+    /// its brief as the program's one prompt on standard input (not on the
+    /// command line), inside Nucleus's command sandbox with the program's
+    /// own sandbox off (`danger-full-access`, on both platforms: no nesting),
+    /// the recorded model, a Codex home and a temporary folder in the run's
+    /// private folder (a configuration written by code, the login read-only),
+    /// and only the reduced environment and the run's marker; the
+    /// workspace's `.env` cannot be read; its answer is the result.
     #[tokio::test]
     async fn a_windowless_task_runs_to_done_with_the_brief_on_standard_input() {
         tokio::time::timeout(Duration::from_secs(60), async {
             let (d, pool) = temp_pool().await;
             let dir = tempfile::tempdir().unwrap();
-            let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), "built it", "", 0, 0)).await;
+            std::fs::write(d.path().join(".env"), "NUCLEUS_SECRET_VALUE=x\n").unwrap();
+            let mut prog = fake_codex(dir.path(), "built it", "", 0, 0);
+            let script = std::fs::read_to_string(&prog.path).unwrap().replacen(
+                "sleep 60 &",
+                &format!(
+                    "cat \"{env}\" > \"{dd}/secret\" 2>/dev/null || echo denied > \"{dd}/secret\"\n\
+                     cat \"$CODEX_HOME/config.toml\" > \"{dd}/config\"\necho \"$TMPDIR\" > \"{dd}/tmpdir\"\nsleep 60 &",
+                    env = d.path().join(".env").display(),
+                    dd = dir.path().display()
+                ),
+                1,
+            );
+            std::fs::write(&prog.path, script).unwrap();
+            prog.sha256 = crate::agents::trust::hash_file(&prog.path).ok();
+            let (t, p) = windowless_task(&pool, dir.path(), prog).await;
             std::env::set_var("NUCLEUS_C3_NOT_PASSED", "x");
             let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
             let brief = "Build item 1.\n<<<DATA-x>>> issue text $(touch pwned) <<<END-x>>>";
@@ -3845,14 +3946,25 @@ mod tests {
             assert_eq!(text, "built it");
             assert_eq!(std::fs::read_to_string(dir.path().join("stdin")).unwrap(), brief);
             let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
-            assert!(!args.contains("Build item") && args.contains("workspace-write") && args.contains("m-x"), "{args}");
+            let sandboxed = crate::sandbox::command::mechanism().is_some();
+            let want = if sandboxed { "danger-full-access" } else { "workspace-write" };
+            assert!(!args.contains("Build item") && args.contains(want) && args.contains("m-x") && !args.contains("\n-o\n"), "{args}");
+            if sandboxed {
+                let secret = std::fs::read_to_string(dir.path().join("secret")).unwrap();
+                assert_eq!(secret.trim(), "denied", "the workspace's .env is not readable");
+                let config = std::fs::read_to_string(dir.path().join("config")).unwrap();
+                assert!(config.contains("approval_policy = \"never\"") && config.contains("m-x") && !config.contains("mcp_servers"), "{config}");
+                let tmp = std::fs::read_to_string(dir.path().join("tmpdir")).unwrap();
+                assert!(tmp.contains("memory/runner-private/") && tmp.trim().ends_with("/tmp"), "{tmp}");
+                let left: Vec<_> = std::fs::read_dir(d.path().join(crate::sandbox::RUNNER_PRIVATE_DIR)).unwrap().collect();
+                assert!(left.is_empty(), "the private folder goes with the run");
+            }
             assert!(!dir.path().join("pwned").exists());
             let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
             assert!(!env.contains("NUCLEUS_C3_NOT_PASSED") && env.contains(crate::work::git::COMMAND_MARKER), "{env}");
             let row: (Option<String>, Option<String>) =
                 sqlx::query_as("SELECT runner, model FROM tasks WHERE id = ?1").bind(&t.id).fetch_one(&pool).await.unwrap();
             assert_eq!((row.0.as_deref(), row.1.as_deref()), (Some("codex"), Some("m-x")));
-            assert!(!run_group_record(d.path(), &t.id).exists(), "the group record goes with the run");
         })
         .await
         .unwrap();
@@ -3866,7 +3978,6 @@ mod tests {
             for (answer, stderr, code, want) in [
                 ("", "ERROR: You have hit your usage limit. Try again later.", 1, "task-runner-limit:"),
                 ("", "Error: not logged in. Run codex login.", 1, "task-runner-login:"),
-                ("Rate limit reached; please try again later.", "", 0, "task-runner-limit:"),
             ] {
                 let (d, pool) = temp_pool().await;
                 let dir = tempfile::tempdir().unwrap();
@@ -3880,6 +3991,12 @@ mod tests {
             let long = "x".repeat(WINDOWLESS_RESULT_MAX_CHARS + 10);
             let Outcome::Done { text, .. } = windowless_outcome(Ok(long), None) else { panic!() };
             assert!(text.contains("the result was cut at") && text.chars().count() < WINDOWLESS_RESULT_MAX_CHARS + 200);
+            // An answer that reads like a program message is a result (review
+            // C3-06): program messages come only from a failed run's stderr.
+            let short = "Rate limit reached; please try again later.";
+            assert!(matches!(windowless_outcome(Ok(short.into()), Some("m-x")), Outcome::Done { .. }));
+            let model_text = "The model is not available for your account.";
+            assert!(matches!(windowless_outcome(Ok(model_text.into()), Some("m-x")), Outcome::Done { .. }));
             // A report that mentions a limit is a result.
             let report = format!("Done. {} The API has a rate limit, handled with retries.", "Details. ".repeat(50));
             assert!(matches!(windowless_outcome(Ok(report), None), Outcome::Done { .. }));
@@ -3953,6 +4070,57 @@ mod tests {
         let e = anyhow::Error::new(crate::models::RecordedModelUnavailable::for_model(Some("m-x"))).context("spawning session (task)");
         let found = e.chain().find_map(|c| c.downcast_ref::<crate::models::RecordedModelUnavailable>()).unwrap().to_string();
         assert_eq!(crate::models::ChoiceRefusal::of(&found), Some(crate::models::ChoiceRefusal::Unavailable));
+    }
+
+    /// Review C3-10 (mutation a): the sweep ends a windowless run's process
+    /// group when its worker died, from the record in the task's row.
+    #[tokio::test]
+    async fn the_sweep_ends_the_group_of_a_run_whose_worker_died() {
+        use std::os::unix::process::CommandExt;
+        let (d, pool) = temp_pool().await;
+        let t = create(&pool, new_task("t"), &Scope::Operator).await.unwrap();
+        // The run's group leader, with the marker: on Linux sleep; on macOS a
+        // program that is not Apple's (macOS does not report the
+        // environment of Apple's programs, and ends a copy of one).
+        let (prog, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
+            ("/opt/homebrew/bin/python3", vec!["-c", "import time; time.sleep(30)"])
+        } else {
+            ("/bin/sleep", vec!["30"])
+        };
+        if !Path::new(prog).exists() {
+            eprintln!("skipped: {prog} is not on this machine");
+            return;
+        }
+        let _ = d.path();
+        let token = crate::sandbox::command::new_token();
+        let mut child = std::process::Command::new(prog).args(args).env(crate::work::git::COMMAND_MARKER, &token).process_group(0).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let pid = child.id() as i32;
+        let rec = crate::sandbox::command::CommandRecord { token, pgid: pid, leader_start: crate::sandbox::command::process_start(pid) };
+        if !crate::sandbox::command::process_env_has(pid, crate::work::git::COMMAND_MARKER, &rec.token) {
+            let _ = child.kill();
+            eprintln!("SKIPPED: the copy's environment is not reported");
+            return; // this machine does not report the copy's environment
+        }
+        sqlx::query("UPDATE tasks SET status = 'running', runner_pid = 999999, heartbeat_at = '2000-01-01T00:00:00Z', run_group = ?2 WHERE id = ?1")
+            .bind(&t.id)
+            .bind(rec.to_line())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "the leader runs before the sweep");
+        let marked = sweep(d.path(), &pool, &cfg()).await.unwrap();
+        assert_eq!(marked.len(), 1);
+        let mut ended = false;
+        for _ in 0..20 {
+            if child.try_wait().unwrap().is_some() {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = child.kill();
+        assert!(ended, "the sweep ended the run's leader");
     }
 
     /// Review C2-03: the choice links are the dispatcher's. `create` (the

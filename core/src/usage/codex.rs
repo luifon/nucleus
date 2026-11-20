@@ -35,6 +35,62 @@
 //! `rate_limit_reached_type` is a limit hit.
 
 use super::pricing::{Tokens, normalize_model};
+
+/// Where the usage lines of Nucleus's own Codex task runs are kept
+/// (ADR-049 C3 fix round, review C3-07): a run's Codex home is in its
+/// private folder and removed with it; only these lines stay.
+pub const RUN_USAGE_DIR: &str = "memory/codex-run-usage";
+
+/// One log line reduced to what usage needs (review C3-07): `session_meta`
+/// with its thread id, working folder, time and source; `turn_context`
+/// with its model; `token_count` events whole (token numbers and rate
+/// limits). Every other line (the prompt, messages, commands and their
+/// output, the answer) is dropped.
+pub fn usage_line(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let ty = v.get("type")?.as_str()?;
+    let ts = v.get("timestamp").cloned().unwrap_or(serde_json::Value::Null);
+    let p = v.get("payload")?;
+    let kept = match ty {
+        "session_meta" => serde_json::json!({ "timestamp": ts, "type": ty, "payload": {
+            "id": p.get("id"), "cwd": p.get("cwd"), "timestamp": p.get("timestamp"), "source": p.get("source") } }),
+        "turn_context" => serde_json::json!({ "timestamp": ts, "type": ty, "payload": { "model": p.get("model") } }),
+        "event_msg" if p.get("type").and_then(|t| t.as_str()) == Some("token_count") => v.clone(),
+        _ => return None,
+    };
+    Some(kept.to_string())
+}
+
+/// Copy the usage lines of every log under `sessions` to `dest` (the same
+/// relative paths), and nothing else.
+pub fn keep_usage_lines(sessions: &std::path::Path, dest: &std::path::Path) -> anyhow::Result<usize> {
+    let mut n = 0;
+    let mut stack = vec![sessions.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && p.extension().is_some_and(|x| x == "jsonl") {
+                let rel = p.strip_prefix(sessions)?;
+                let text = std::fs::read_to_string(&p)?;
+                let kept: Vec<String> = text.lines().filter_map(usage_line).collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                let out = dest.join(rel);
+                if let Some(d) = out.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                std::fs::write(&out, kept.join("\n") + "\n")?;
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
 use super::records::*;
 use memchr::memmem;
 use serde::Deserialize;

@@ -167,6 +167,9 @@ pub enum Route {
     Spawn,
     Submit(String),
     Transcript(String),
+    /// The state of the session's windowless run (ADR-049 C3, review
+    /// C3-04): decided as the transcript route.
+    Result(String),
     Close(String),
     /// The approval asks of the session (ADR-040 on ADR-047).
     Approvals(String),
@@ -262,6 +265,9 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
             if let Some(id) = rest.strip_suffix("/approvals") {
                 return sid(id).map(Route::Approvals);
             }
+            if let Some(id) = rest.strip_suffix("/result") {
+                return sid(id).map(Route::Result);
+            }
             let (id, q) = rest.split_once("/transcript?offset=")?;
             if q.is_empty() || q.len() > 20 || !q.chars().all(|c| c.is_ascii_digit()) {
                 return None;
@@ -349,7 +355,7 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
                 bail!("only task {task_id}'s own running worker may start its session");
             }
         }
-        Route::Submit(sid) | Route::Transcript(sid) | Route::Close(sid) | Route::Approvals(sid) | Route::Answer(sid) => {
+        Route::Submit(sid) | Route::Transcript(sid) | Route::Result(sid) | Route::Close(sid) | Route::Approvals(sid) | Route::Answer(sid) => {
             if f.session_id.as_deref() != Some(sid.as_str()) {
                 bail!("session {sid} is not task {task_id}'s session");
             }
@@ -793,6 +799,29 @@ pub(crate) mod tests {
         let strict = Broker { socket: path, require_other_uid: true };
         assert!(format!("{:#}", strict.sign(&sub).await.unwrap_err()).contains("own OS user"));
         assert!(check_broker_uid(501, 502).is_ok());
+    }
+
+    /// Review C3-04: the result read of a windowless run on a node goes
+    /// through the broker, for the task's own running worker and its own
+    /// session only, over the socket.
+    #[tokio::test]
+    async fn the_broker_signs_the_result_read_of_the_tasks_own_session() {
+        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/result")), Some(Route::Result(SID.into())));
+        assert_eq!(route("GET", "/v1/sessions/not-a-uuid/result"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.sock");
+        let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let me = std::process::id() as i64;
+        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(me))]))));
+        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN });
+        let l = bind(&path).unwrap();
+        tokio::spawn(serve(l, key.clone(), policy));
+        let b = Broker { socket: path, require_other_uid: false };
+        let s = b.sign(&req("GET", &format!("/v1/sessions/{SID}/result"), "", Some(TASK))).await.unwrap();
+        let c = sign::canonical("homelab", "mac", "GET", &format!("/v1/sessions/{SID}/result"), s.ts, &s.nonce, b"");
+        assert!(sign::verify(&key.public_key_b64(), &c, &s.signature));
+        let other = "99999999-2222-3333-4444-555555555555";
+        assert!(b.sign(&req("GET", &format!("/v1/sessions/{other}/result"), "", Some(TASK))).await.is_err(), "another task's session");
     }
 
     #[tokio::test]

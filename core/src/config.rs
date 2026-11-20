@@ -1438,6 +1438,12 @@ pub struct AgentsConfig {
     /// The Codex binary of the second review (`codex exec`). launchd has no
     /// shell PATH (Rule 5); use an absolute path there.
     pub codex_bin: String,
+    /// Extra variables of the starting process a Codex run gets (ADR-049 C3
+    /// fix round, review C3-08), from the closed list
+    /// [`crate::runner::codex::EXTRA_ENV_ALLOWED`]: an API-key login or a
+    /// proxy setup. Default none.
+    #[serde(default)]
+    pub codex_env: Vec<String>,
     /// The second review is stopped after this many seconds.
     pub reviewer_timeout_secs: u64,
     /// Most sessions of the operator in other repositories (and area
@@ -1468,6 +1474,7 @@ impl Default for AgentsConfig {
             auto_max_diff_chars: 2_000,
             claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
+            codex_env: Vec::new(),
             reviewer_timeout_secs: 600,
             session_reviews_per_night: 10,
             session_review_idle_mins: 30,

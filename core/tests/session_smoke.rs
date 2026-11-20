@@ -33,6 +33,7 @@ async fn spawn_ask_close_round_trip() {
     // real call sites go through session_profile).
     let mut session = Session::spawn(SpawnOptions {
         recorded_choice: false,
+        runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,

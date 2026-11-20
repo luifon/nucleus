@@ -355,6 +355,87 @@ pub fn wrapped(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandP
     }
 }
 
+/// The sandbox of a runner process without a window (ADR-049 C3 fix round,
+/// review C3-03, ruling D3.1 changed): the program runs inside Nucleus's own
+/// command sandbox, not only inside the vendor's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerSandbox {
+    /// The run's working folder (an item's clone): readable and writable.
+    pub checkout: PathBuf,
+    /// The run's private folder (`tmp`, the program's home): readable and
+    /// writable; created by Nucleus outside every builder's writable places.
+    pub private: PathBuf,
+    /// Folders the program needs to read (its installation).
+    pub reads: Vec<PathBuf>,
+    /// Files made readable to the run, read-only, at a path inside the
+    /// private folder: (the file, its path in the run). macOS: the path is a
+    /// symbolic link to the file and the file is a read rule; Linux: a
+    /// read-only bind of the file onto the path. Nothing is copied.
+    pub ro_files: Vec<(PathBuf, PathBuf)>,
+}
+
+/// The program and arguments that run `program args` (no shell) inside
+/// the sandbox of a runner process (review C3-03): reads denied by default
+/// (the system paths, `reads` and the `ro_files` only; the workspace, its
+/// `.env`, `memory/`, the private skill tree, the Nucleus configuration
+/// folder, SSH and cloud credentials and other clones stay denied), the
+/// checkout and the private folder writable (no `/tmp`, no shared
+/// `$TMPDIR`: the caller points `TMPDIR` into the private folder), the
+/// network on (the program reaches its provider), unix sockets denied
+/// where the platform profile can deny them (macOS: outbound unix sockets;
+/// Linux: the network namespace is shared, so the host's abstract sockets
+/// stay reachable, the limit recorded for build commands with the network
+/// on). Separate from [`wrapped`], which the build and test commands use.
+pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    match m {
+        Mechanism::Seatbelt => {
+            let mut reads: Vec<PathBuf> = rs.reads.clone();
+            reads.extend(rs.ro_files.iter().map(|(src, _)| src.clone()));
+            let mut places: Vec<&Path> = vec![&rs.checkout, &rs.private];
+            places.extend(reads.iter().map(PathBuf::as_path));
+            let metas = ancestors(&places);
+            let mut a = vec!["-p".to_string(), seatbelt_profile(reads.len(), 0, metas.len(), true)];
+            a.extend(["-D".into(), format!("CHECKOUT={}", s(&rs.checkout)), "-D".into(), format!("PRIVATE={}", s(&rs.private))]);
+            for (i, m) in metas.iter().enumerate() {
+                a.extend(["-D".into(), format!("META{i}={}", s(m))]);
+            }
+            for (i, r) in reads.iter().enumerate() {
+                a.extend(["-D".into(), format!("READ{i}={}", s(r))]);
+            }
+            a.push(s(program));
+            a.extend(args.iter().cloned());
+            (PathBuf::from("/usr/bin/sandbox-exec"), a)
+        }
+        Mechanism::Bwrap(pin) => {
+            let mut a: Vec<String> = vec!["--unshare-all".into(), "--unshare-user".into(), "--disable-userns".into(), "--share-net".into()];
+            a.extend(["--die-with-parent".into(), "--new-session".into()]);
+            for d in SYSTEM_READ.iter().filter(|d| **d != "/etc") {
+                a.extend(["--ro-bind-try".into(), (*d).into(), (*d).into()]);
+            }
+            for e in ETC_READ.iter().chain(CERT_READ) {
+                a.extend(["--ro-bind-try".into(), (*e).into(), (*e).into()]);
+            }
+            for r in &rs.reads {
+                a.extend(["--ro-bind".into(), s(r), s(r)]);
+            }
+            a.extend(["--proc".into(), "/proc".into(), "--dev".into(), "/dev".into()]);
+            for w in [&rs.checkout, &rs.private] {
+                a.extend(["--bind".into(), s(w), s(w)]);
+            }
+            // After the private folder's bind: the login file, read-only,
+            // at its path inside it.
+            for (src, dst) in &rs.ro_files {
+                a.extend(["--ro-bind".into(), s(src), s(dst)]);
+            }
+            a.extend(["--remount-ro".into(), "/".into()]);
+            a.extend(["--chdir".into(), s(&rs.checkout), "--".into(), s(program)]);
+            a.extend(args.iter().cloned());
+            (pin.path.clone(), a)
+        }
+    }
+}
+
 /// The private folder of one command, next to its checkout, with `tmp` and
 /// `cache`; removed when dropped.
 pub struct Private(pub PathBuf);
@@ -804,6 +885,18 @@ impl CommandRecord {
         wt.with_file_name(name)
     }
 
+    /// The record as one line (`token pgid start`), for a database row.
+    pub fn to_line(&self) -> String {
+        format!("{} {} {}", self.token, self.pgid, self.leader_start.map(|t| t.to_string()).unwrap_or_else(|| "-".into()))
+    }
+
+    /// A record from [`Self::to_line`].
+    pub fn from_line(line: &str) -> Option<CommandRecord> {
+        let mut f = line.split_whitespace();
+        let token = f.next()?;
+        Self::parse(&format!("{token}\n{}", f.collect::<Vec<_>>().join(" ")))
+    }
+
     pub fn write(&self, wt: &Path) -> std::io::Result<()> {
         let start = self.leader_start.map(|t| t.to_string()).unwrap_or_else(|| "-".into());
         std::fs::write(Self::path(wt), format!("{}\n{} {}\n", self.token, self.pgid, start))
@@ -963,7 +1056,20 @@ pub fn end_group(pgid: i32, leader_start: Option<u64>) -> bool {
 /// one command; ADR-049 C3 uses it for a runner without a window). Returns
 /// the number of groups and processes signalled.
 pub fn end_marked(r: &CommandRecord) -> usize {
-    let mut n = usize::from(end_group(r.pgid, r.leader_start));
+    end_marked_with(r, true)
+}
+
+/// [`end_marked`] for a record read back from storage (review C3-05): the
+/// group is signalled only when its leader is alive and still carries the
+/// record's marker, so a record that names another group signals nothing
+/// but the processes with the marker. The process that started the group
+/// uses [`end_marked`] with its own record.
+pub fn end_marked_stored(r: &CommandRecord) -> usize {
+    end_marked_with(r, process_env_has(r.pgid, crate::work::git::COMMAND_MARKER, &r.token))
+}
+
+fn end_marked_with(r: &CommandRecord, group: bool) -> usize {
+    let mut n = if group { usize::from(end_group(r.pgid, r.leader_start)) } else { 0 };
     let want = format!("{}={}", crate::work::git::COMMAND_MARKER, r.token);
     for pid in own_processes() {
         if pid == std::process::id() as i32 {
@@ -1056,6 +1162,44 @@ pub fn end_leftovers(repo_dir: &Path, run: i64) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// Review C3-05: a stored record that names a group whose leader does
+    /// not carry the record's marker signals nothing; the run's own group
+    /// (its leader carries the marker) ends.
+    #[test]
+    fn a_stored_record_ends_only_a_group_whose_leader_carries_its_marker() {
+        use std::os::unix::process::CommandExt;
+        let start = |marker: Option<&str>| {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.arg("-c").arg("sleep 30").process_group(0);
+            if let Some(m) = marker {
+                c.env(crate::work::git::COMMAND_MARKER, m);
+            }
+            c.spawn().unwrap()
+        };
+        let alive = |pid: u32| unsafe { libc::kill(pid as i32, 0) == 0 };
+        let mut other = start(None);
+        let planted = CommandRecord { token: new_token(), pgid: other.id() as i32, leader_start: process_start(other.id() as i32) };
+        end_marked_stored(&planted);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(alive(other.id()), "another group is not signalled");
+        let _ = other.kill();
+        let _ = other.wait();
+        let token = new_token();
+        let mut own = start(Some(&token));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let rec = CommandRecord { token, pgid: own.id() as i32, leader_start: process_start(own.id() as i32) };
+        if process_env_has(rec.pgid, crate::work::git::COMMAND_MARKER, &rec.token) {
+            end_marked_stored(&rec);
+            let _ = own.wait();
+            assert!(!alive(own.id()));
+        } else {
+            // macOS does not report an Apple program's environment (the
+            // residual of review P11-01): the group is then not signalled.
+            let _ = own.kill();
+            let _ = own.wait();
+        }
+    }
+
     use super::*;
     use crate::work::git::run_command;
     use std::time::Duration;
@@ -1195,6 +1339,55 @@ mod tests {
     }
 
     /// A pinned stand-in for bubblewrap (the command line is text).
+    /// Review C3-03 (f): the runner sandbox's bubblewrap arguments: network
+    /// shared, reads only the system and the program's folder, the checkout
+    /// and the private folder writable, the login bound read-only after the
+    /// private folder's bind, the program and its arguments without a shell.
+    #[test]
+    fn a_runner_process_gets_its_own_bubblewrap_arguments() {
+        let rs = RunnerSandbox {
+            checkout: PathBuf::from("/w/clone"),
+            private: PathBuf::from("/s/run"),
+            reads: vec![PathBuf::from("/opt/codex/bin")],
+            ro_files: vec![(PathBuf::from("/h/.codex/auth.json"), PathBuf::from("/s/run/codex-home/auth.json"))],
+        };
+        let (_, a) = wrapped_program(&fake_bwrap(), &rs, Path::new("/opt/codex/bin/codex"), &["exec".into(), "-".into()]);
+        assert!(a[..4] == ["--unshare-all", "--unshare-user", "--disable-userns", "--share-net"], "{a:?}");
+        let at = |x: &[&str]| a.windows(x.len()).position(|w| w.iter().zip(x).all(|(p, q)| p == q));
+        let private = at(&["--bind", "/s/run", "/s/run"]).unwrap();
+        let login = at(&["--ro-bind", "/h/.codex/auth.json", "/s/run/codex-home/auth.json"]).unwrap();
+        assert!(login > private && at(&["--bind", "/w/clone", "/w/clone"]).is_some() && at(&["--ro-bind", "/opt/codex/bin", "/opt/codex/bin"]).is_some());
+        assert!(!a.iter().any(|x| x == "/tmp" || x == "-c" || x == "/bin/sh"), "no /tmp, no shell: {a:?}");
+        assert_eq!(&a[a.len() - 3..], ["/opt/codex/bin/codex", "exec", "-"]);
+        // macOS: a profile with the network, the program run directly.
+        let (prog, m) = wrapped_program(&Mechanism::Seatbelt, &rs, Path::new("/opt/codex/bin/codex"), &["exec".into()]);
+        assert_eq!(prog, PathBuf::from("/usr/bin/sandbox-exec"));
+        assert!(m[1].contains("(allow network*)") && m[1].contains("(deny network-outbound (remote unix-socket))"));
+        assert!(m.iter().any(|x| x == "READ1=/h/.codex/auth.json") && m.ends_with(&["/opt/codex/bin/codex".to_string(), "exec".to_string()]));
+    }
+
+    /// Linux only, with the real bubblewrap (review C3-03 f): a runner
+    /// process writes its checkout and private folder, not `/tmp`, and
+    /// cannot read the workspace.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_a_runner_process_reads_and_writes_only_its_places() {
+        let Some(l) = layout() else { return };
+        let Some(m) = mechanism() else { return };
+        let private = l.root.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![] };
+        let script = format!(
+            "echo a > ok.txt && echo p > '{p}/p' && ! echo t > /tmp/runner-x 2>/dev/null && ! cat '{ws}/nucleus.toml' 2>/dev/null",
+            p = private.display(),
+            ws = l.root.join("ws").display()
+        );
+        let (prog, args) = wrapped_program(&m, &rs, Path::new("/bin/sh"), &["-c".into(), script]);
+        let out = tokio::process::Command::new(prog).args(args).output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(l.root.join("checkout/ok.txt").exists() && private.join("p").exists());
+    }
+
     fn fake_bwrap() -> Mechanism {
         let f = tempfile::NamedTempFile::new().unwrap();
         let pin = crate::work::tools::Pin::new(f.path()).unwrap();

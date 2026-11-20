@@ -73,6 +73,7 @@ fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
 fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
     SpawnOptions {
         recorded_choice: false,
+        runner_sandbox: None,
         runner: RunnerId::ClaudeCode,
         model: None,
         program: None,
@@ -247,6 +248,13 @@ impl SessionProfile {
         self.spawn.runner = runner;
         self.spawn.model = model;
         self.spawn.recorded_choice = true;
+        self
+    }
+
+    /// Run a runner without a window inside Nucleus's command sandbox
+    /// (review C3-03).
+    pub fn runner_sandbox(mut self, rs: crate::sandbox::command::RunnerSandbox) -> Self {
+        self.spawn.runner_sandbox = Some(rs);
         self
     }
 

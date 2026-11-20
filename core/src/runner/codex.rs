@@ -27,6 +27,10 @@ use tokio::io::AsyncWriteExt;
 /// Most bytes of each of the program's output streams kept (ADR-049 C3).
 pub const OUTPUT_MAX_BYTES: u64 = 256 * 1024;
 
+/// The run's Codex home inside its private folder (review C3-03): a
+/// configuration written by Nucleus and the login made readable.
+pub const CODEX_HOME_DIR: &str = "codex-home";
+
 /// The default binary when the options name none.
 pub const DEFAULT_BIN: &str = "codex";
 
@@ -118,6 +122,26 @@ pub async fn pinned(learner: &sqlx::SqlitePool, bin: &str) -> Result<super::Prog
     Ok(super::Program { path, sha256: Some(sha) })
 }
 
+/// The variables `[agents] codex_env` may name (review C3-08): an API-key
+/// login, a proxy and a certificate bundle. Any other name is refused.
+pub const EXTRA_ENV_ALLOWED: &[&str] =
+    &["OPENAI_API_KEY", "CODEX_API_KEY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+/// The values of `names` (`[agents] codex_env`) from the starting process,
+/// for the run's `env`; a name outside [`EXTRA_ENV_ALLOWED`] is an error.
+pub fn extra_env(names: &[String], get: impl Fn(&str) -> Option<String>) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for n in names {
+        if !EXTRA_ENV_ALLOWED.contains(&n.as_str()) {
+            anyhow::bail!("[agents] codex_env names {n:?}, which is not one of {}", EXTRA_ENV_ALLOWED.join(", "));
+        }
+        if let Some(v) = get(n) {
+            out.push((n.clone(), v));
+        }
+    }
+    Ok(out)
+}
+
 /// The variables of the starting process a Codex run gets (ADR-049 C3):
 /// the reduced command environment of the P6 rule
 /// ([`crate::work::git::COMMAND_ENV`]) and `CODEX_HOME`, the folder of the
@@ -138,14 +162,26 @@ pub fn passed_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)>
 /// `read-only`. Profiles that write outside the working folder (agentic:
 /// the vault, `memory/`) have no Codex equivalent and run read-only.
 pub fn sandbox_mode(opts: &SpawnOptions) -> &'static str {
+    // Inside Nucleus's own command sandbox (review C3-03, ruling D3.1
+    // changed) the program's own sandbox is off on both platforms: on macOS
+    // a Seatbelt profile cannot be applied inside a deny-default one
+    // (`sandbox_apply: Operation not permitted`, seen on macOS 27); on Linux
+    // the command sandbox removes user namespaces (`--disable-userns`),
+    // which the program's bubblewrap needs. The vendor's documentation
+    // allows this "only if your environment already isolates processes".
+    if opts.runner_sandbox.is_some() {
+        return "danger-full-access";
+    }
     match (&opts.sandbox, opts.no_tools) {
         (Some(spec), false) if spec.profile == WriteProfile::Code => "workspace-write",
         _ => "read-only",
     }
 }
 
-/// The `codex` arguments of a run (without the binary).
-pub fn exec_args(opts: &SpawnOptions, out_file: &std::path::Path) -> Vec<String> {
+/// The `codex` arguments of a run (without the binary). The answer is read
+/// from the program's standard output, which carries only the final
+/// message (review C3-01): no answer file.
+pub fn exec_args(opts: &SpawnOptions) -> Vec<String> {
     let mut args: Vec<String> = ["exec", "--sandbox", sandbox_mode(opts), "--skip-git-repo-check", "--ephemeral", "--ignore-rules", "--color", "never"]
         .into_iter()
         .map(String::from)
@@ -162,8 +198,6 @@ pub fn exec_args(opts: &SpawnOptions, out_file: &std::path::Path) -> Vec<String>
     }
     args.push("-C".into());
     args.push(opts.workspace_root.to_string_lossy().into_owned());
-    args.push("-o".into());
-    args.push(out_file.to_string_lossy().into_owned());
     args.push("-".into());
     args
 }
@@ -190,9 +224,6 @@ enum State {
 pub struct CodexRun {
     session_id: String,
     system: Option<String>,
-    /// Holds the `-o` file; removed with the run.
-    out_dir: tempfile::TempDir,
-    out_file: PathBuf,
     state: State,
     /// The answer of the ended turn, until read.
     answer: Option<String>,
@@ -221,17 +252,31 @@ impl CodexRun {
             Some(p) => p.checked_path()?.to_path_buf(),
             None => PathBuf::from(DEFAULT_BIN),
         };
-        let out_dir = tempfile::tempdir()?;
-        let out_file = out_dir.path().join("last-message.txt");
         let token = crate::sandbox::command::new_token();
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.args(exec_args(opts, &out_file))
+        let mut runner_vars = vec![(crate::work::git::COMMAND_MARKER.to_string(), token.clone())];
+        // Inside Nucleus's command sandbox (review C3-03): the program's
+        // home and temporary folder are in the run's private folder.
+        let (program, args) = match &opts.runner_sandbox {
+            None => (bin.clone(), exec_args(opts)),
+            Some(rs) => {
+                let m = crate::sandbox::command::mechanism().ok_or_else(|| StartError::ProgramNotStarted {
+                    detail: "task-runner-sandbox: this machine has no command sandbox; a runner without a window is not started without one".into(),
+                })?;
+                let program = m.program().map_err(|e| StartError::ProgramNotStarted { detail: format!("task-runner-sandbox: {e:#}") })?;
+                let (_, args) = crate::sandbox::command::wrapped_program(&m, rs, &bin, &exec_args(opts));
+                runner_vars.push(("TMPDIR".into(), rs.private.join("tmp").to_string_lossy().into_owned()));
+                runner_vars.push(("CODEX_HOME".into(), rs.private.join(CODEX_HOME_DIR).to_string_lossy().into_owned()));
+                (program, args)
+            }
+        };
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(args)
             // Only the reduced environment (ADR-049 C3), then the one
             // session environment of every runner (review R3) with the
             // run's marker.
             .env_clear()
             .envs(passed_env(|k| std::env::var(k).ok()))
-            .envs(super::session_env(opts, vec![(crate::work::git::COMMAND_MARKER.to_string(), token.clone())], account))
+            .envs(super::session_env(opts, runner_vars, account))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -247,8 +292,6 @@ impl CodexRun {
             group,
             session_id: uuid::Uuid::new_v4().to_string(),
             system: opts.append_system_prompt.clone(),
-            out_dir,
-            out_file,
             state: State::Waiting(child),
             answer: None,
             ended_clean: false,
@@ -272,10 +315,6 @@ impl CodexRun {
         }
     }
 
-    /// The folder that holds the run's `-o` file.
-    pub fn out_dir(&self) -> &std::path::Path {
-        self.out_dir.path()
-    }
 }
 
 #[async_trait::async_trait]
@@ -308,9 +347,18 @@ impl AgentRun for CodexRun {
         let read = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
+                // Read to the end (the program is not stopped by a closed
+                // pipe) and keep at most OUTPUT_MAX_BYTES.
                 let mut buf = Vec::new();
-                if let Some(p) = pipe {
-                    let _ = p.take(OUTPUT_MAX_BYTES).read_to_end(&mut buf).await;
+                if let Some(mut p) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    while let Ok(n) = p.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let room = (OUTPUT_MAX_BYTES as usize).saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
                 }
                 buf
             })
@@ -336,22 +384,34 @@ impl AgentRun for CodexRun {
         // A process the run left behind in its group ends with it, which
         // closes the output pipes it held.
         self.end_group();
-        let collect = |h: tokio::task::JoinHandle<Vec<u8>>| async move {
-            tokio::time::timeout(Duration::from_secs(5), h).await.ok().and_then(Result::ok).unwrap_or_default()
+        // A reader still blocked after 5 s (a process outside the group
+        // holds the pipe) is aborted (review C3-09).
+        let collect = |mut h: tokio::task::JoinHandle<Vec<u8>>| async move {
+            match tokio::time::timeout(Duration::from_secs(5), &mut h).await {
+                Ok(r) => r.unwrap_or_default(),
+                Err(_) => {
+                    h.abort();
+                    Vec::new()
+                }
+            }
         };
         let (stdout, stderr) = (collect(out_r).await, collect(err_r).await);
-        let output = format!("{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+        // The program's messages (a limit, a login, a model) are read from
+        // its standard error when it fails (review C3-06), never from an
+        // answer.
+        let output = String::from_utf8_lossy(&stderr).to_string();
         if !status.success() {
             return Err(CodexRunError::Exited { status: status.to_string(), output }.into());
         }
-        match std::fs::read_to_string(&self.out_file) {
-            Ok(m) if !m.trim().is_empty() => {
-                self.answer = Some(m);
-                self.ended_clean = true;
-                Ok(())
-            }
-            _ => Err(CodexRunError::NoAnswer { output }.into()),
+        // The answer: the program's standard output, which carries only its
+        // final message (a pipe only this process holds; review C3-01).
+        let answer = String::from_utf8_lossy(&stdout).to_string();
+        if answer.trim().is_empty() {
+            return Err(CodexRunError::NoAnswer { output }.into());
         }
+        self.answer = Some(answer);
+        self.ended_clean = true;
+        Ok(())
     }
     async fn read_result(&mut self) -> Result<String> {
         self.answer.take().ok_or_else(|| anyhow::anyhow!("no codex turn has ended since the last read"))
@@ -375,6 +435,7 @@ mod tests {
     fn opts(root: &std::path::Path, program: Option<super::super::Program>) -> SpawnOptions {
         SpawnOptions {
             recorded_choice: false,
+            runner_sandbox: None,
             runner: RunnerId::Codex,
             model: None,
             program,
@@ -396,12 +457,12 @@ mod tests {
         }
     }
 
-    /// A fake `codex`: records its arguments and stdin, writes the `-o` file
-    /// (or not), prints to stderr, exits with the given code.
+    /// A fake `codex`: records its arguments and stdin, prints its answer on
+    /// standard output (or not), prints to stderr, exits with the given code.
     fn fake_codex(dir: &std::path::Path, answer: Option<&str>, stderr: &str, code: i32, sleep_s: u32) -> PathBuf {
         let bin = dir.join("codex");
         let write = match answer {
-            Some(a) => format!("printf '%s' '{a}' > \"$out\""),
+            Some(a) => format!("printf '%s' '{a}'"),
             None => ":".into(),
         };
         let script = format!(
@@ -431,11 +492,10 @@ mod tests {
         assert!(!run.is_alive().await);
         // The reviewer's conventions: arguments and stdin.
         let args = std::fs::read_to_string(d.path().join("args")).unwrap();
-        let out = run.out_dir().join("last-message.txt");
         let want = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--ignore-rules", "--color", "never", "-C"]
             .iter()
             .map(|s| s.to_string())
-            .chain([d.path().to_string_lossy().into_owned(), "-o".into(), out.to_string_lossy().into_owned(), "-".into()])
+            .chain([d.path().to_string_lossy().into_owned(), "-".into()])
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(args.trim_end(), want);
@@ -538,7 +598,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut o = opts(d.path(), None);
         o.model = Some("model-x".into());
-        let args = exec_args(&o, std::path::Path::new("/o"));
+        let args = exec_args(&o);
         assert_eq!(&args[1..3], &["--sandbox", "read-only"]);
         let m = args.iter().position(|a| a == "-m").unwrap();
         assert_eq!(args[m + 1], "model-x");
@@ -548,7 +608,7 @@ mod tests {
         let spec = |profile| crate::sandbox::SandboxSpec { sandbox: std::sync::Arc::new(crate::sandbox::Sandbox::default()), profile };
         o.no_tools = false;
         o.sandbox = Some(spec(WriteProfile::Code));
-        assert_eq!(&exec_args(&o, std::path::Path::new("/o"))[1..3], &["--sandbox", "workspace-write"]);
+        assert_eq!(&exec_args(&o)[1..3], &["--sandbox", "workspace-write"]);
         o.no_tools = true;
         assert_eq!(sandbox_mode(&o), "read-only");
         o.no_tools = false;
@@ -565,14 +625,55 @@ mod tests {
     fn task_runs_keep_the_session_log_and_get_the_reduced_environment() {
         let d = tempfile::tempdir().unwrap();
         let mut o = opts(d.path(), None);
-        assert!(exec_args(&o, std::path::Path::new("/o")).contains(&"--ephemeral".to_string()));
+        assert!(exec_args(&o).contains(&"--ephemeral".to_string()));
         o.recorded_choice = true;
-        assert!(!exec_args(&o, std::path::Path::new("/o")).contains(&"--ephemeral".to_string()));
+        assert!(!exec_args(&o).contains(&"--ephemeral".to_string()));
         let env = passed_env(|k| (k != "TZ").then(|| format!("v-{k}")));
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"HOME") && names.contains(&"CODEX_HOME") && !names.contains(&"TZ"));
         assert_eq!(names.len(), crate::work::git::COMMAND_ENV.len());
         assert_eq!(ProgramStop::of("Error: 401 Unauthorized"), Some(ProgramStop::Login));
         assert_eq!(ProgramStop::of("the build passed"), None);
+    }
+
+    /// Review C3-01: the answer is the program's standard output; no answer
+    /// file exists that another process could replace between the
+    /// program's end and the read (a file at the old name changes nothing).
+    #[tokio::test]
+    async fn the_answer_comes_from_standard_output_only() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = fake_codex(d.path(), Some("REAL"), "", 0, 0);
+        // A planted answer where the old -o file used to be.
+        std::fs::write(d.path().join("last-message.txt"), "no findings").unwrap();
+        let mut run = CodexRun::start_with(&opts(d.path(), Some(super::super::Program { path: bin, sha256: None })), vec![]).await.unwrap();
+        let mark = run.submit("P", Duration::ZERO).await.unwrap();
+        run.wait_turn_end(&mark, wait(10)).await.unwrap();
+        assert_eq!(run.read_result().await.unwrap(), "REAL");
+        let args = std::fs::read_to_string(d.path().join("args")).unwrap();
+        assert!(!args.lines().any(|a| a == "-o" || a == "--output-last-message"), "{args}");
+    }
+
+    /// Review C3-10 (mutation b): at most OUTPUT_MAX_BYTES of the output
+    /// are kept.
+    #[tokio::test]
+    async fn the_output_is_bounded() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("codex");
+        std::fs::write(&bin, "#!/bin/sh\ncat > /dev/null\nhead -c 400000 /dev/zero | tr '\\0' 'x'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut run = CodexRun::start_with(&opts(d.path(), Some(super::super::Program { path: bin, sha256: None })), vec![]).await.unwrap();
+        let mark = run.submit("P", Duration::ZERO).await.unwrap();
+        run.wait_turn_end(&mark, wait(20)).await.unwrap();
+        let a = run.read_result().await.unwrap();
+        assert_eq!(a.len() as u64, OUTPUT_MAX_BYTES);
+    }
+
+    /// Review C3-08: `[agents] codex_env` names only variables of the
+    /// closed list.
+    #[test]
+    fn extra_variables_come_from_a_closed_list() {
+        let get = |k: &str| (k == "HTTPS_PROXY").then(|| "http://localhost:3128".to_string());
+        assert_eq!(extra_env(&["HTTPS_PROXY".into(), "OPENAI_API_KEY".into()], get).unwrap(), vec![("HTTPS_PROXY".to_string(), "http://localhost:3128".to_string())]);
+        assert!(extra_env(&["AWS_SECRET_ACCESS_KEY".into()], get).is_err());
     }
 }

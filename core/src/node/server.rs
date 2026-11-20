@@ -191,6 +191,8 @@ pub fn check_choice(req: &SpawnWorker, runners: &[String]) -> std::result::Resul
 /// whole process group.
 struct WindowlessSession {
     id: String,
+    /// The run's private folder, removed when the session closes.
+    private: Option<crate::tasks::RunnerPrivate>,
     /// The recorded model (for the named reason of a model that cannot serve).
     model: Option<String>,
     session: Option<crate::claude_session::Session>,
@@ -243,6 +245,12 @@ impl HostedSession for WindowlessSession {
             let _ = s.close().await;
         }
         crate::tasks::end_run_group(&self.workspace_root, &self.task_id);
+        if let Some(p) = self.private.take() {
+            let _ = crate::usage::codex::keep_usage_lines(
+                &p.0.join(crate::runner::codex::CODEX_HOME_DIR).join("sessions"),
+                &self.workspace_root.join(crate::usage::codex::RUN_USAGE_DIR),
+            );
+        }
     }
     async fn result(&mut self) -> Option<super::RunResult> {
         Some(self.slot.lock().unwrap().clone().unwrap_or(super::RunResult { state: "running".into(), text: None }))
@@ -378,8 +386,16 @@ impl SessionHost for LiveHost {
         }
         if !p.spawn_options().runner.supports(crate::runner::Operation::Window) {
             let runner = p.spawn_options().runner;
-            let p = p.program(crate::tasks::windowless_program(&self.settings, &self.workspace_root, runner).await?);
+            let mut p = p.program(crate::tasks::windowless_program(&self.settings, &self.workspace_root, runner).await?);
             let model = Some(p.spawn_options().model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into()));
+            for (k, v) in crate::runner::codex::extra_env(&self.settings.agents.codex_env, |k| std::env::var(k).ok())? {
+                p = p.env(k, v);
+            }
+            // Inside Nucleus's command sandbox (review C3-03), as on the
+            // control plane.
+            let program = p.spawn_options().program.as_ref().map(|x| x.path.clone()).unwrap_or_default();
+            let (rs, private) = crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref())?;
+            let p = p.runner_sandbox(rs);
             let (session, _) = p.spawn().await?;
             if let Some(g) = session.run_group() {
                 let record = crate::tasks::run_group_record(&self.workspace_root, &req.task_id);
@@ -390,6 +406,7 @@ impl SessionHost for LiveHost {
             }
             let max_wait = Duration::from_secs(self.settings.tasks.max_runtime_hours.max(1) as u64 * 3600);
             return Ok(Box::new(WindowlessSession {
+                private: Some(private),
                 model,
                 id: session.session_id().to_string(),
                 session: Some(session),

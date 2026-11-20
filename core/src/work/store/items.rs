@@ -692,7 +692,16 @@ pub async fn gate_facts(pool: &SqlitePool, run_id: i64) -> Result<GateFacts> {
     let builders: Vec<Option<String>> =
         sqlx::query_scalar("SELECT builder_runner FROM items WHERE run_id = ?1 AND head_sha IS NOT NULL").bind(run_id).fetch_all(pool).await?;
     if let (Some(integ), false) = (f.integration_sha.clone(), builders.iter().any(Option::is_none)) {
-        let builders: Vec<String> = builders.into_iter().flatten().collect();
+        // Who built (review C3-02): every runner that worked in an item's
+        // clone or the run's joined result, from the recorded choices of
+        // every builder task of the run (every turn, fix and resolve items,
+        // retried tasks), not only an item's last turn.
+        let mut builders: Vec<String> = builders.into_iter().flatten().collect();
+        for r in crate::work::store::builder_runners(pool, run_id).await? {
+            if !builders.contains(&r) {
+                builders.push(r);
+            }
+        }
         let reviews: Vec<(Option<String>, i64)> = sqlx::query_as("SELECT runner, high FROM run_reviews WHERE run_id = ?1 AND sha = ?2 ORDER BY id DESC")
             .bind(run_id)
             .bind(&integ)

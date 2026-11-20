@@ -2419,3 +2419,30 @@ async fn a_codex_builder_and_a_codex_reviewer_follow_the_table() {
     .await
     .unwrap();
 }
+
+/// Review C3-02: an item built by Codex in one turn and by Claude Code in
+/// the next counts as built by both; a Codex review of it is not
+/// independent.
+#[tokio::test]
+async fn an_item_built_by_two_runners_in_turn_has_no_independent_review_by_either() {
+    let f = fixture().await;
+    write_two_vendor_table(&f);
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    let it = items(&f).await.remove(0);
+    // Turn 1 was Codex (a recorded builder choice of the run); turn 2,
+    // Claude Code, is the item's last collected turn.
+    sqlx::query(
+        "INSERT INTO level_choices (run_id, item_id, task_id, role, level, provider, runner, model, position, why, chosen_at)
+         VALUES (1, ?1, 'earlier-turn', 'builder', 'hard', 'cx', 'codex', 'default', 1, 'test', 't')",
+    )
+    .bind(it.id)
+    .execute(&f.ctx.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE items SET head_sha = 'h1', builder_runner = 'claude-code' WHERE id = ?1").bind(it.id).execute(&f.ctx.db).await.unwrap();
+    sqlx::query("UPDATE runs SET integration_sha = 'abc' WHERE id = 1").execute(&f.ctx.db).await.unwrap();
+    assert!(store::add_independent_review(&f.ctx.db, 1, "abc", "codex", "[]", 0).await.unwrap());
+    let facts = store::gate_facts(&f.ctx.db, 1).await.unwrap();
+    assert_eq!(facts.independent_high, None, "codex built part of it");
+}

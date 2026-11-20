@@ -49,6 +49,7 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
         recorded_choice: false,
+        runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,
@@ -145,6 +146,7 @@ async fn typing_time_64k() {
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
         recorded_choice: false,
+        runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,

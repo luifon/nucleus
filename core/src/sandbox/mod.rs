@@ -43,6 +43,12 @@ use std::sync::Arc;
 /// CLI from the operator's terminal and by the tick.
 pub const REMINDER_COMMANDS_DB_PATH: &str = "memory/reminder-commands.db";
 
+/// The private folders of runner processes without a window (ADR-049 C3
+/// fix round, review C3-01, C3-03): in every profile's `denyWrite` list, so
+/// no session or builder can place or change a file in another run's
+/// folder.
+pub const RUNNER_PRIVATE_DIR: &str = "memory/runner-private";
+
 /// Names in the workspace root that tools load or run when they exist
 /// (Claude Code instructions and settings, cargo and rustup configuration,
 /// shell and package-manager hooks, git attributes and submodules, build
@@ -690,6 +696,8 @@ impl Sandbox {
             ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-wal")),
             ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-shm")),
             ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-journal")),
+            // The runner processes' private folders (review C3-03).
+            ws.join(RUNNER_PRIVATE_DIR),
             // The workspace configuration (ADR-040 refuses writes to it until
             // the settings are sealed).
             ws.join("nucleus.toml"),

@@ -118,7 +118,8 @@ pub async fn reviewers(e: &Env, pool: &sqlx::SqlitePool) -> Result<(auto_edit::C
     Ok((
         auto_edit::CodexReviewer::trusted(
             pool,
-            &e.settings.agents.codex_bin,
+            &e.ws,
+            &e.settings.agents,
             std::time::Duration::from_secs(e.settings.agents.reviewer_timeout_secs.max(30)),
         )
         .await?,

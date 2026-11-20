@@ -81,14 +81,20 @@ pub struct CodexReviewer {
     path: PathBuf,
     sha256: String,
     pub timeout: Duration,
+    /// The workspace whose `memory/runner-private/` holds the run's private
+    /// folder (review C3-03).
+    workspace_root: PathBuf,
+    /// `[agents] codex_env` values (review C3-08).
+    extra_env: Vec<(String, String)>,
 }
 
 impl CodexReviewer {
     /// The reviewer for `bin` when its hash is the recorded one.
-    pub async fn trusted(pool: &SqlitePool, bin: &str, timeout: Duration) -> Result<CodexReviewer> {
-        let path = crate::agents::trust::check_reviewer(pool, bin).await?;
+    pub async fn trusted(pool: &SqlitePool, workspace_root: &Path, agents: &crate::config::AgentsConfig, timeout: Duration) -> Result<CodexReviewer> {
+        let path = crate::agents::trust::check_reviewer(pool, &agents.codex_bin).await?;
         let sha256 = crate::agents::trust::hash_file(&path)?;
-        Ok(CodexReviewer { path, sha256, timeout })
+        let extra_env = crate::runner::codex::extra_env(&agents.codex_env, |k| std::env::var(k).ok())?;
+        Ok(CodexReviewer { path, sha256, timeout, workspace_root: workspace_root.to_path_buf(), extra_env })
     }
 }
 
@@ -116,8 +122,15 @@ impl Reviewer for CodexReviewer {
             Ok(d) => d,
             Err(e) => return ReviewerResult::Failed(format!("temporary directory: {e}")),
         };
+        // Inside Nucleus's command sandbox (ADR-049 C3 fix round, review
+        // C3-03): the empty folder and a private folder writable.
+        let (rs, _private) = match crate::tasks::runner_sandbox(&self.workspace_root, dir.path(), &self.path, None) {
+            Ok(x) => x,
+            Err(e) => return ReviewerResult::Failed(format!("the runner sandbox: {e:#}")),
+        };
         let opts = SpawnOptions {
             recorded_choice: false,
+            runner_sandbox: Some(rs),
             runner: RunnerId::Codex,
             model: None,
             program: Some(Program { path: self.path.clone(), sha256: Some(self.sha256.clone()) }),
@@ -132,7 +145,7 @@ impl Reviewer for CodexReviewer {
             ready_timeout: self.timeout,
             resume_session_id: None,
             agent_label: None,
-            env: vec![],
+            env: self.extra_env.clone(),
             state_root: None,
             no_tools: true,
             sandbox: None,

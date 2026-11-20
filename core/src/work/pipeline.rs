@@ -193,7 +193,8 @@ impl Ctx {
         let merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>> = match crate::skill_learner::open(ws).await {
             Ok(pool) => crate::skill_learner::auto_edit::CodexReviewer::trusted(
                 &pool,
-                &settings.agents.codex_bin,
+                ws,
+                &settings.agents,
                 Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
             )
             .await

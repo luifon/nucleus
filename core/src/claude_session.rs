@@ -305,6 +305,10 @@ pub struct SpawnOptions {
     /// [`crate::models::MODEL_UNAVAILABLE`]; `[models] claude_code_fallback`
     /// applies only to sessions without a level.
     pub recorded_choice: bool,
+    /// A runner without a window runs inside Nucleus's own command sandbox
+    /// (ADR-049 C3 fix round, review C3-03); `None` for Claude Code, whose
+    /// session sandbox is `sandbox`.
+    pub runner_sandbox: Option<crate::sandbox::command::RunnerSandbox>,
     /// The program's binary, with the SHA-256 it must have right before it
     /// starts. `None` = the runner's default (`NUCLEUS_CLAUDE_BIN` or
     /// `claude` on PATH; `codex` on PATH).
@@ -1197,6 +1201,7 @@ impl SessionPool {
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
             recorded_choice: false,
+            runner_sandbox: None,
             runner: self.config.runner,
             model: self.config.model.clone(),
             program: None,
@@ -3592,6 +3597,7 @@ mod tests {
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
             recorded_choice: false,
+            runner_sandbox: None,
             runner: RunnerId::ClaudeCode,
             model: None,
             program: None,

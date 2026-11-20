@@ -742,7 +742,8 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
     use nucleus_core::skill_learner::auto_edit;
     let codex = auto_edit::CodexReviewer::trusted(
         &pool,
-        &settings.agents.codex_bin,
+        &workspace_root,
+        &settings.agents,
         Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
     )
     .await;
