@@ -309,6 +309,40 @@ pub fn plan(ws: &Path, local: &Local) -> Plan {
     }
 }
 
+/// The decider probe a node makes before it promises (package S2b): one
+/// report with `[swarm] promise_probe_timeout`. True when it reached the
+/// decider (an answer was stored, or the decider answered with an error);
+/// false only when the decider could not be reached.
+pub async fn probe(ws: &Path, local: &Local) -> bool {
+    let Ok(t) = local.cfg.timing() else { return true };
+    let Ok(url) = decider_url(ws, local.instance == wire::InstanceKind::Test) else { return false };
+    let Ok(key) = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)) else { return true };
+    let Ok(transport) = Http::new(&url, t.promise_probe_timeout) else { return false };
+    let clock = swarm_proto::clock::SystemClock;
+    let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport, named_since: None };
+    let net = internet(&local.cfg.internet_probe, t.promise_probe_timeout).await;
+    match r.round(net).await {
+        Ok(Round::Failed(w)) => w != "decider-unreachable",
+        Ok(Round::Stored { .. }) => true,
+        Err(_) => true,
+    }
+}
+
+/// The peers' node daemons (package S2b): a promise request goes over the
+/// node protocol's signed route `POST /v1/swarm/promise`.
+pub struct NodePeers {
+    pub clients: Vec<crate::node::client::NodeClient>,
+    pub timeout: Duration,
+}
+
+#[async_trait::async_trait]
+impl super::outage::PeerTransport for NodePeers {
+    async fn ask(&self, peer: &str, request: &Signed) -> Result<Signed, String> {
+        let c = self.clients.iter().find(|c| c.peer_name() == peer).ok_or_else(|| format!("{peer} is not in [nodes] peers"))?;
+        c.swarm_promise(request, self.timeout).await.map_err(|e| format!("{e:#}"))
+    }
+}
+
 /// The resident job (`nucleus swarm report`).
 pub async fn run(ws: &Path) -> Result<()> {
     let local = Local::load(ws)?;
@@ -328,13 +362,31 @@ pub async fn run(ws: &Path) -> Result<()> {
     std::fs::create_dir_all(ws.join(super::BEATS_DIR))?;
     let transport = Http::new(&url, t.request_timeout)?;
     let clock = swarm_proto::clock::SystemClock;
+    // The peers for the outage path (S2b): without node clients no peer
+    // answers, so no outage permit is ever held (the strict case).
+    let peers = NodePeers {
+        clients: crate::config::Settings::load().ok().and_then(|s| crate::node::client::clients(&s).ok()).unwrap_or_default(),
+        timeout: t.promise_every,
+    };
+    let peer_key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport, named_since: None };
+    let mut last_round: Option<std::time::Instant> = None;
     loop {
         let started = std::time::Instant::now();
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
         match r.round(net).await {
-            Ok(Round::Stored { .. }) => {}
-            Ok(Round::Failed(w)) => eprintln!("swarm report: {w}"),
+            Ok(Round::Stored { .. }) => super::outage::on_report_ok(ws),
+            Ok(Round::Failed(w)) => {
+                eprintln!("swarm report: {w}");
+                // S2b: enter the path at the first failed report, then ask
+                // the peers every promise_every.
+                if super::outage::on_report_failed(ws, &local, &clock) && last_round.is_none_or(|l| l.elapsed() >= t.promise_every) {
+                    last_round = Some(std::time::Instant::now());
+                    if let Err(e) = super::outage::round(ws, &local, &clock, &peer_key, &peers).await {
+                        eprintln!("swarm report: the outage round: {e:#}");
+                    }
+                }
+            }
             Err(e) => eprintln!("swarm report: {e:#}"),
         }
         tokio::time::sleep(t.report_every.saturating_sub(started.elapsed())).await;

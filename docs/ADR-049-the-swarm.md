@@ -108,8 +108,13 @@ private network is the measurement this design stops using for the decision.
 Each node reports only about itself.
 
 **Limits.** The decider decides alone. While it is down, no takeover can
-happen and the current primary continues. Nucleus stops only if the decider
-and the primary fail at the same time. Whoever controls the public machine
+happen. The current primary continues only on its peers' promises (amended
+by the operator's decision D-S1.3, package S2b): while every other node of
+the list confirms over the private network that it cannot reach the decider
+either, holds no answer that names it with an equal or higher term, and
+promises to take no permit for a stated time. If any node can reach the
+decider, or does not answer, the primary stops when its permit ends. This is
+a lease renewed by every other node, used only during a decider outage. Whoever controls the public machine
 can name two primaries or none: the result is duplicate messages or an
 outage, not access to data. A second decider on another public machine can be
 added later; then two of three must agree.
@@ -121,8 +126,10 @@ added later; then two of three must agree.
   the reminders tick, the work tick, the bot's sending. Otherwise it stops
   them.
 - **Send gate.** Every outward action checks, immediately before it acts, that
-  the stored answer is still valid and names this node. If not, the action
-  waits. No outward action has a path around the gate.
+  the stored answer is still valid and names this node, or, during a decider
+  outage, that every other node of the list has promised to take no permit
+  (package S2b), and that this node itself holds no running promise. If not,
+  the action waits. No outward action has a path around the gate.
 
 A primary that loses its internet keeps doing local work and cannot send.
 Before it sends again it must ask the decider, which gives it the job back or
@@ -185,7 +192,10 @@ were already answered.
   protection against that is the session sandbox (ADR-041), which returns as
   its own feature.
 - No change log on tables, no forwarded writes, no lease renewed by a
-  majority.
+  majority. The outage path of package S2b is a lease renewed by every other
+  node (unanimity, not a majority), used only while the decider cannot be
+  reached; a missing peer leads to the strict case, never to a node that
+  holds the job on a majority.
 
 ### 2.8 The network watchdog
 

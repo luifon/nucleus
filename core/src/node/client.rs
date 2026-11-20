@@ -251,6 +251,17 @@ impl NodeClient {
         Ok(c)
     }
 
+    /// The peer's node name.
+    pub fn peer_name(&self) -> &str {
+        &self.peer.name
+    }
+
+    /// ADR-049 S2b: ask this node for a promise (the signed request of
+    /// `swarm::promise::request`); the answer is the node's signed reply.
+    pub async fn swarm_promise(&self, request: &crate::swarm::wire::Signed, timeout: Duration) -> Result<crate::swarm::wire::Signed> {
+        self.call_some(reqwest::Method::POST, "/v1/swarm/promise", Some(serde_json::to_value(request)?), timeout).await
+    }
+
     pub async fn health(&self) -> Result<Health> {
         self.call_some(reqwest::Method::GET, "/v1/health", None, Duration::from_secs(15)).await
     }

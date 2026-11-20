@@ -3056,6 +3056,46 @@ pub struct SwarmConfig {
     /// Free space the workspace's disk must have.
     #[serde(default = "d_swarm_disk_min_free_gb")]
     pub disk_min_free_gb: u64,
+    /// Package S2b: during a decider outage the primary continues while
+    /// every other node of the list promises to take no permit. False: the
+    /// strict case only.
+    #[serde(default = "d_true_swarm")]
+    pub outage_path: bool,
+    /// How long a promise this node makes lasts (L).
+    #[serde(default = "d_swarm_promise_for")]
+    pub promise_for: String,
+    /// How often a node on the outage path asks its peers again.
+    #[serde(default = "d_swarm_promise_every")]
+    pub promise_every: String,
+    /// Subtracted from each peer's promise end (clock-rate differences).
+    #[serde(default = "d_swarm_promise_grace")]
+    pub promise_grace: String,
+    /// Time limit of the decider probe a node makes before it promises.
+    #[serde(default = "d_swarm_promise_probe_timeout")]
+    pub promise_probe_timeout: String,
+    /// After this long on the outage path, the one message of the outage is
+    /// due (D-S2b.1; package S13 sends it).
+    #[serde(default = "d_swarm_outage_notice_after")]
+    pub outage_notice_after: String,
+}
+
+fn d_true_swarm() -> bool {
+    true
+}
+fn d_swarm_promise_for() -> String {
+    "60s".into()
+}
+fn d_swarm_promise_every() -> String {
+    "5s".into()
+}
+fn d_swarm_promise_grace() -> String {
+    "2s".into()
+}
+fn d_swarm_promise_probe_timeout() -> String {
+    "3s".into()
+}
+fn d_swarm_outage_notice_after() -> String {
+    "30m".into()
 }
 
 fn d_swarm_report_every() -> String {
@@ -3098,6 +3138,11 @@ pub struct SwarmTiming {
     pub ticks_within: std::time::Duration,
     pub whatsapp_within: std::time::Duration,
     pub jobs_within: std::time::Duration,
+    pub promise_for: std::time::Duration,
+    pub promise_every: std::time::Duration,
+    pub promise_grace: std::time::Duration,
+    pub promise_probe_timeout: std::time::Duration,
+    pub outage_notice_after: std::time::Duration,
 }
 
 impl SwarmConfig {
@@ -3109,6 +3154,11 @@ impl SwarmConfig {
             ticks_within: parse_duration(&self.ticks_within).context("ticks_within")?,
             whatsapp_within: parse_duration(&self.whatsapp_within).context("whatsapp_within")?,
             jobs_within: parse_duration(&self.jobs_within).context("jobs_within")?,
+            promise_for: parse_duration(&self.promise_for).context("promise_for")?,
+            promise_every: parse_duration(&self.promise_every).context("promise_every")?,
+            promise_grace: parse_duration(&self.promise_grace).context("promise_grace")?,
+            promise_probe_timeout: parse_duration(&self.promise_probe_timeout).context("promise_probe_timeout")?,
+            outage_notice_after: parse_duration(&self.outage_notice_after).context("outage_notice_after")?,
         })
     }
 
@@ -3117,6 +3167,9 @@ impl SwarmConfig {
         let t = self.timing()?;
         if t.request_timeout >= t.report_every {
             bail!("request_timeout must be shorter than report_every");
+        }
+        if t.promise_grace + t.promise_every >= t.promise_for {
+            bail!("promise_for must be longer than promise_every + promise_grace");
         }
         if !swarm_proto::keys::valid_public_key(&self.decider_key) {
             bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");

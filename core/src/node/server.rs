@@ -1699,6 +1699,36 @@ pub async fn read_chunk(path: &Path, offset: u64, ino: u64, cap: u64) -> Result<
 
 // ── router and serve ────────────────────────────────────────────────────
 
+/// ADR-049 S2b (decision D-S2b.2): a node of the list asks this node for a
+/// promise to take no permit. Behind the node protocol's checks (the
+/// caller's signature, the instance kind, the time window, the nonce, the
+/// body limit); the request itself is signed with the asking node's
+/// reporter key, verified against the keys in this node's decider-signed
+/// answer. With `[swarm]` off this node does nothing and says so.
+async fn swarm_promise(State(s): State<Arc<NodeState>>, body: axum::body::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let ws = s.workspace_root.clone();
+    let local = match crate::swarm::role::Local::load(&ws) {
+        Ok(l) => l,
+        Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    };
+    if !local.cfg.enabled {
+        return (axum::http::StatusCode::NOT_FOUND, "[swarm] is off on this node").into_response();
+    }
+    let Ok(req) = serde_json::from_slice::<crate::swarm::wire::Signed>(&body) else {
+        return (axum::http::StatusCode::BAD_REQUEST, "not a signed promise request").into_response();
+    };
+    let key = match swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)) {
+        Ok(k) => k,
+        Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let probe = || crate::swarm::report::probe(&ws, &local);
+    match crate::swarm::promise::answer_request(&ws, &local, &swarm_proto::clock::SystemClock, &key, &req, probe).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => (axum::http::StatusCode::CONFLICT, format!("{e:#}")).into_response(),
+    }
+}
+
 pub fn router(state: Arc<NodeState>) -> Router {
     Router::new()
         .route("/v1/capabilities", get(capabilities))
@@ -1711,6 +1741,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/sessions/{id}", axum::routing::delete(close))
         .route("/v1/sessions/{id}/approvals", get(list_asks))
         .route("/v1/sessions/{id}/approvals/{ask}", post(answer_ask))
+        .route("/v1/swarm/promise", post(swarm_promise))
         .route("/v1/clones", post(super::clones::create))
         .route("/v1/clones/{id}/bundle", post(super::clones::upload).get(super::clones::download))
         .route("/v1/clones/{id}/prepare", post(super::clones::prepare))
@@ -2020,6 +2051,25 @@ pub(crate) mod tests {
 
     /// A node named `homelab` that accepts the caller `mac` from
     /// 127.0.0.1 (as the fake tailnet identity `mac.example-tailnet.ts.net`).
+    /// ADR-049 S2b: on a node whose [swarm] setting is off, a promise
+    /// request does nothing (404, no promise stored).
+    #[tokio::test]
+    async fn a_promise_request_does_nothing_with_swarm_off() {
+        use axum::response::IntoResponse;
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let (state, _) = test_node(dir.path(), &signer, 1);
+        let body = serde_json::to_vec(&crate::swarm::wire::Signed { body: "{}".into(), sig: "x".into() }).unwrap();
+        let res = swarm_promise(State(state.clone()), axum::body::Bytes::from(body)).await.into_response();
+        assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(!state.workspace_root.join(crate::swarm::PROMISE_FILE).exists());
+        // The route is behind the node protocol's checks like every other: an
+        // unsigned request is refused before the handler.
+        let addr = crate::node::client::tests::start(state).await;
+        let res = reqwest::Client::new().post(format!("http://{addr}/v1/swarm/promise")).body("{}").send().await.unwrap();
+        assert!(res.status().is_client_error() && res.status() != reqwest::StatusCode::NOT_FOUND, "{}", res.status());
+    }
+
     pub fn test_node(dir: &Path, signer: &Signer, max_sessions: u32) -> (Arc<NodeState>, Arc<FakeHost>) {
         test_node_of(dir, signer, max_sessions, false)
     }

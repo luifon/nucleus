@@ -8058,3 +8058,114 @@ by a Codex lead or reviewer.
   browser's unlock (a one-time code or a passkey; 15 minutes by default).
 - Fact for the operator: the live system's current build has these routes
   open to every local process and every tailnet device until the move.
+
+## Package S2b: the decider outage
+
+During an outage of the decider, the primary keeps sending only while every
+other node of the list confirms over the private network that it cannot
+reach the decider either, holds no answer that names it with an equal or
+higher term, and promises to take no permit for a stated time (the
+operator's decision D-S1.3; the plan's package with its corrections, the
+coordinator's S2b rulings). Everything stays behind `[swarm] enabled =
+false` by default. ADR-049 §2.2, §2.3 and §2.7 are amended: this is a lease
+renewed by every other node, used only during a decider outage.
+
+### The promise (`core/src/swarm/promise.rs`)
+
+The missing half of what S2 reads. A node Q answers a signed
+`PromiseRequest` (the asking node, the node asked, the instance kind, the
+asking node's term, its wall time, a nonce; signed with the asking node's
+reporter key, verified against the keys in Q's decider-signed answer, a ±60 s
+window). Q stores the promise first (`memory/swarm/promise.json`: boot id,
+the sleep-counting clock at making, L = `promise_for`, the node and term it
+was made to; written whole and flushed, A8; a running promise that ends later
+is kept), then checks: (1) its decider probe (one report with
+`promise_probe_timeout`; only "the decider could not be reached" counts as
+failing) fails, (2) its last answer does not name Q with a term equal to or
+higher than the requester's (the term rule, D-S2b.4), (3) Q is not itself on
+the outage path. Otherwise the signed `PromiseReply` says why
+(`reaches_decider`, `names_me`, `on_path`). The stored promise binds Q in
+every case until its end; a node that promises leaves its own path. With
+`[swarm]` off the node makes no promise and stores nothing.
+
+Every permit reads the promise first (`promise::check`, A7). A promise of
+another boot, or a record that cannot be read, runs a full L from the moment
+it is read: the record is rewritten for this boot (F15: the boot id).
+
+### The outage permit (`core/src/swarm/outage.rs`)
+
+P enters the path at the first failed report while its last answer names it
+and is valid, and not after a lapse on the same answer. Every
+`promise_every` it sends a request to every other node of the list in its
+last answer (the decider sends the nodes of both lists while a change waits,
+A9 of S1), recording its clock at each send `s_i`. `E = min over peers of
+(s_i + L_i - promise_grace)` over each peer's latest promise; the gate gives
+an outage permit iff every peer has promised, the path continues the answer
+it was entered on, and `n + d + send_margin < E` (`gate::permit_with`, after
+the promise check). A peer that refuses or does not answer gives no new
+promise; the permit runs out at `E`; then the path lapses and P is in the
+strict case until the decider answers again. A report that reaches the
+decider ends the path. State: `memory/swarm/outage.json` (denied to
+sessions, per machine). `nucleus swarm status` shows the path, each peer's
+last answer and the time left to `E`.
+
+### The requests between nodes
+
+`POST /v1/swarm/promise` on the node daemon (decision D-S2b.2), behind the
+node protocol's checks (the caller's node signature, the instance kind, the
+time window, the nonce, the body limit, the caller list), with the promise
+request inside signed by the reporter key. The signer broker signs that
+route (`Route::SwarmPromise`) only for a well-formed promise request to the
+node it names and for no task. The reporter sends the requests through the
+node clients of `[nodes] peers`; without them no peer answers and no outage
+permit is held.
+
+### Settings
+
+`[swarm]`: `outage_path = true` (false: the strict case only),
+`promise_for = "60s"`, `promise_every = "5s"`, `promise_grace = "2s"`,
+`promise_probe_timeout = "3s"`, `outage_notice_after = "30m"`; validated
+`promise_every + promise_grace < promise_for`. No upper limit on continuing
+(ruling): the plan's `outage_max` is not built.
+
+### The outage's message (D-S2b.1)
+
+After `outage_notice_after` on the path, `outage.json` holds the due message:
+the code-owned text `outage::OUTAGE_NOTICE` ("The decider cannot be reached
+from any node; Nucleus continues on <primary>."), its dedup key
+`swarm:decider-out:<wall time the path started>` and the time it became due.
+Package S13 sends it under the outage permit and marks it sent; a path that
+ends before it is due drops it.
+
+### Tests
+
+`core/src/swarm/s2b_tests.rs`: the store-before-check order (the probe
+finds the promise stored) and a refused promise that binds; the three
+refusal reasons and the term rule both ways; a forged request, a request to
+another node, another instance kind, and a node with `[swarm]` off store
+nothing; the outage permit to `E` with three nodes, a silent peer leaving its
+earlier promise, the lapse and no re-entry on the same answer; continuing
+past the answer's validity for 31 minutes, the due message, a sleep past
+`E`, a report that ends the path. A7 from the permit side
+(`every_function_that_returns_a_permit_reads_the_promise`: every function of
+the swarm module whose signature returns a permit reads the promise directly
+or through a function that does). The daemon route with `[swarm]` off and
+behind the node checks; the broker's rule for the route; S2's promise test
+with the reboot rule.
+
+The property test (`core/src/swarm/sim_tests.rs`,
+`no_two_nodes_ever_hold_overlapping_permits`): three nodes and the real
+decider, each on its own fake sleep-counting clock with a rate within
+1 ± 0.1 % of real time; random decider outages, per-node link failures,
+sleeps, reboots (a new boot id, the clock started again), process and
+decider restarts, and message delays on reports, answers and promise
+requests; every permit is recorded with its real-time interval and no two
+nodes' intervals may overlap. Seeded; a failure prints its seed. The normal
+run checks 6 schedules of 1 500 simulated seconds (about 3 minutes, most of
+it the flushed state writes); `NUCLEUS_S2B_SCHEDULES=<n>` runs more,
+`NUCLEUS_S2B_SEED=<s>` one. A mutation that removes the promise read from
+the gate fails it (seed 4).
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none.

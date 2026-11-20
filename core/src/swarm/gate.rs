@@ -16,7 +16,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use swarm_proto::clock::Clock;
 use swarm_proto::wire::{self, Answer, Note};
 
@@ -93,6 +92,14 @@ pub enum Refusal {
     PromiseOtherBoot,
     /// A stored promise cannot be read.
     PromiseUnreadable,
+    /// `[swarm] outage_path = false`: the strict case only.
+    OutageOff,
+    /// This node is not on the outage path (S2b).
+    NotOnOutagePath,
+    /// Not every other node of the list has promised yet.
+    PeersHaveNotPromised,
+    /// The outage permit's end E has passed.
+    OutageEnded,
 }
 
 fn secs(d: Duration) -> String {
@@ -124,42 +131,12 @@ impl Refusal {
             Self::PromiseRunning { remaining } => format!("a promise to take no permit runs for {} more", secs(*remaining)),
             Self::PromiseOtherBoot => "a promise from before this machine's last boot is stored".into(),
             Self::PromiseUnreadable => "a stored promise cannot be read".into(),
+            Self::OutageOff => "the outage path is off ([swarm] outage_path = false)".into(),
+            Self::NotOnOutagePath => "this node is not continuing on promises".into(),
+            Self::PeersHaveNotPromised => "not every other node of the list has promised".into(),
+            Self::OutageEnded => "the outage permit's end has passed".into(),
         }
     }
-}
-
-/// A promise this node made to take no permit (package S2b writes it; every
-/// permit reads it, assumption A7).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromiseRecord {
-    pub format: u32,
-    pub boot_id: String,
-    pub made_at_boot_ms: u64,
-    pub length_ms: u64,
-}
-
-/// The stored promise's effect now: Err when it forbids every permit.
-pub fn promise_check(ws: &Path, clock: &dyn Clock) -> Result<(), Refusal> {
-    let text = match std::fs::read_to_string(ws.join(super::PROMISE_FILE)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Refusal::PromiseUnreadable),
-    };
-    let p: PromiseRecord = serde_json::from_str(&text).map_err(|_| Refusal::PromiseUnreadable)?;
-    if p.format != 1 {
-        return Err(Refusal::PromiseUnreadable);
-    }
-    // Another boot: the elapsed time is unknown (S2b decides how long it
-    // waits); a boot id that cannot be read counts the same.
-    if clock.boot_id().as_deref() != Some(p.boot_id.as_str()) {
-        return Err(Refusal::PromiseOtherBoot);
-    }
-    let end = Duration::from_millis(p.made_at_boot_ms.saturating_add(p.length_ms));
-    let now = clock.now();
-    if now < end {
-        return Err(Refusal::PromiseRunning { remaining: end - now });
-    }
-    Ok(())
 }
 
 /// The stored answer checked against this node and the clock: the answer
@@ -222,12 +199,13 @@ pub fn permit(ws: &Path, action: &Action) -> Result<Permit, Refusal> {
 
 /// [`permit`] with given settings and clock (`[swarm]` on).
 pub fn permit_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action) -> Result<Permit, Refusal> {
+    let t = local.cfg.timing().map_err(|_| Refusal::Settings)?;
     // A7: the promise first; it forbids every permit whatever the answer.
-    promise_check(ws, clock)?;
-    let margin = local.cfg.timing().map_err(|_| Refusal::Settings)?.send_margin;
+    super::promise::check(ws, clock, t.promise_for)?;
+    let margin = t.send_margin;
+    let needed = action.max + margin;
     match role_with(ws, local, clock) {
         Role::Primary { term, remaining } => {
-            let needed = action.max + margin;
             // n + d + m < until.
             if needed < remaining {
                 Ok(Permit { kind: action.kind, term, deadline: Some(clock.now() + action.max) })
@@ -235,7 +213,18 @@ pub fn permit_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action)
                 Err(Refusal::TooShort { term, remaining, needed })
             }
         }
-        Role::NotPrimary { why, .. } => Err(why),
+        // The outage permit (S2b): n + d + m < E.
+        Role::NotPrimary { why, term, .. } => match super::outage::permit_end(ws, local, clock) {
+            Ok(e) => {
+                let remaining = e.saturating_sub(clock.now());
+                if needed < remaining {
+                    Ok(Permit { kind: action.kind, term, deadline: Some(clock.now() + action.max) })
+                } else {
+                    Err(Refusal::TooShort { term, remaining, needed })
+                }
+            }
+            Err(_) => Err(why),
+        },
         Role::Off => Ok(Permit { kind: action.kind, term: 0, deadline: None }),
     }
 }

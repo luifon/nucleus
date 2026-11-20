@@ -97,6 +97,26 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
         (Some(at), None) => out.push_str(&format!("last report: {}, answered\n", ago(clock.wall_ms(), at))),
         (Some(at), Some(w)) => out.push_str(&format!("last report: {}, failed ({w})\n", ago(clock.wall_ms(), at))),
     }
+    // S2b: the outage path.
+    let o = crate::swarm::outage::load(ws);
+    if o.active {
+        let grace = local.cfg.timing().map(|t| t.promise_grace).unwrap_or_default();
+        let e = crate::swarm::outage::end(&o, grace).map(|e| format!("{:.1} s", e.saturating_sub(clock.now()).as_secs_f64())).unwrap_or_else(|| "none (not every peer has promised)".into());
+        out.push_str(&format!("outage path: on (term {}); the outage permit ends in {e}\n", o.term));
+        for p in &o.peers {
+            let state = match (p.answered, p.last_refusal) {
+                (true, None) => "promised".to_string(),
+                (true, Some(r)) => r.text().to_string(),
+                (false, _) => "no answer".into(),
+            };
+            out.push_str(&format!("  peer {}: {state}\n", p.node));
+        }
+    } else {
+        out.push_str("outage path: off\n");
+    }
+    if let Some(n) = &o.notice {
+        out.push_str(&format!("outage message due: {}\n", n.text));
+    }
     let probe = Action { kind: ActionKind::StatusProbe, max: Duration::ZERO };
     match gate::permit_with(ws, &local, clock, &probe) {
         Ok(_) => out.push_str("permit: yes\n"),

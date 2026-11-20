@@ -49,6 +49,10 @@ pub enum Kind {
     Answer,
     HistoryRequest,
     HistoryAnswer,
+    /// A node asks another for a promise (package S2b).
+    PromiseRequest,
+    /// The other node's answer.
+    PromiseReply,
 }
 
 /// The signature domain of `kind` for `instance`.
@@ -63,6 +67,10 @@ pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
         (Kind::HistoryRequest, Test) => "nucleus-swarm-history-test-v1",
         (Kind::HistoryAnswer, Live) => "nucleus-swarm-history-answer-v1",
         (Kind::HistoryAnswer, Test) => "nucleus-swarm-history-answer-test-v1",
+        (Kind::PromiseRequest, Live) => "nucleus-swarm-promise-v1",
+        (Kind::PromiseRequest, Test) => "nucleus-swarm-promise-test-v1",
+        (Kind::PromiseReply, Live) => "nucleus-swarm-promise-reply-v1",
+        (Kind::PromiseReply, Test) => "nucleus-swarm-promise-reply-test-v1",
     }
 }
 
@@ -358,6 +366,80 @@ pub struct HistoryAnswer {
 
 impl Message for HistoryAnswer {
     const KIND: Kind = Kind::HistoryAnswer;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// A node continuing on promises asks every other node of its list to take
+/// no permit for a stated time (package S2b). Signed with the asking node's
+/// reporter key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromiseRequest {
+    /// The asking node.
+    pub node: String,
+    /// The node asked.
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    /// The term of the asking node's last answer, which names it.
+    pub term: u64,
+    /// The asking node's wall clock (the replay window only).
+    pub sent_at_wall: i64,
+    /// Random, so that two requests are never the same message.
+    pub nonce: String,
+}
+
+impl Message for PromiseRequest {
+    const KIND: Kind = Kind::PromiseRequest;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// Why a node did not promise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromiseRefusal {
+    /// This node reached the decider in its probe.
+    ReachesDecider,
+    /// This node's last answer names it with a term equal to or higher than
+    /// the requester's.
+    NamesMe,
+    /// This node is itself continuing on promises.
+    OnPath,
+}
+
+impl PromiseRefusal {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::ReachesDecider => "refused: I can reach the decider",
+            Self::NamesMe => "refused: my last answer names me with an equal or higher term",
+            Self::OnPath => "refused: I am continuing on promises myself",
+        }
+    }
+}
+
+/// The answer to a [`PromiseRequest`], signed with the answering node's
+/// reporter key. A refused promise is still stored by the answering node and
+/// binds it until its end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromiseReply {
+    /// The answering node.
+    pub node: String,
+    /// The asking node.
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    /// The requester's term, echoed.
+    pub term: u64,
+    /// The request's nonce, echoed.
+    pub nonce: String,
+    /// The promise's length in milliseconds, when promised.
+    pub promised_ms: Option<u64>,
+    pub refused: Option<PromiseRefusal>,
+}
+
+impl Message for PromiseReply {
+    const KIND: Kind = Kind::PromiseReply;
     fn instance_kind(&self) -> InstanceKind {
         self.instance_kind
     }

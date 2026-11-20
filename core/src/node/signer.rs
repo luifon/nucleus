@@ -185,6 +185,8 @@ pub enum Route {
     CloneCollect(String),
     CloneDownload(String),
     CloneDelete(String),
+    /// A promise request to another node of the swarm (ADR-049 S2b).
+    SwarmPromise,
 }
 
 impl Route {
@@ -250,6 +252,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("GET", "/v1/capabilities") => return Some(Route::Capabilities),
         ("GET", "/v1/health") => return Some(Route::Health),
         ("POST", "/v1/sessions") => return Some(Route::Spawn),
+        ("POST", "/v1/swarm/promise") => return Some(Route::SwarmPromise),
         _ => {}
     }
     let rest = path.strip_prefix("/v1/sessions/")?;
@@ -334,6 +337,21 @@ fn is_finished(status: &str) -> bool {
 /// The broker's caller check for one request. Pure.
 pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&TaskFacts>) -> Result<()> {
     if matches!(route, Route::Capabilities | Route::Health) {
+        return Ok(());
+    }
+    // ADR-049 S2b: a promise request is authorised by the asking node's
+    // reporter key inside it, which the asked node verifies against its
+    // decider-signed list; the broker signs only a well-formed one, never
+    // for a task.
+    if matches!(route, Route::SwarmPromise) {
+        let env: crate::swarm::wire::Signed = serde_json::from_str(&req.body).context("not a signed promise request")?;
+        let r: crate::swarm::wire::PromiseRequest = serde_json::from_str(&env.body).context("not a promise request")?;
+        if r.to != req.target {
+            bail!("the promise request is for {}, not {}", r.to, req.target);
+        }
+        if req.task_id.is_some() {
+            bail!("a promise request names no task");
+        }
         return Ok(());
     }
     let Some(task_id) = req.task_id.as_deref().filter(|t| super::is_task_id(t)) else {
@@ -626,6 +644,36 @@ pub fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// ADR-049 S2b: the broker signs a well-formed promise request to the
+    /// node it names, for no task; anything else on that route is refused.
+    #[test]
+    fn the_broker_signs_only_well_formed_promise_requests() {
+        assert_eq!(route("POST", "/v1/swarm/promise"), Some(Route::SwarmPromise));
+        let inner = crate::swarm::wire::PromiseRequest {
+            node: "node-a".into(),
+            to: "node-b".into(),
+            instance_kind: crate::swarm::wire::InstanceKind::Test,
+            term: 3,
+            sent_at_wall: 0,
+            nonce: "n".into(),
+        };
+        let env = crate::swarm::wire::Signed { body: serde_json::to_string(&inner).unwrap(), sig: "s".into() };
+        let req = |target: &str, body: String, task: Option<&str>| SignRequest {
+            target: target.into(),
+            caller: "node-a".into(),
+            method: "POST".into(),
+            path: "/v1/swarm/promise".into(),
+            body,
+            task_id: task.map(String::from),
+            ..serde_json::from_str("{\"target\":\"x\",\"caller\":\"x\",\"method\":\"x\",\"path\":\"x\"}").unwrap()
+        };
+        let ok = serde_json::to_string(&env).unwrap();
+        assert!(decide(&Route::SwarmPromise, &req("node-b", ok.clone(), None), 1, None).is_ok());
+        assert!(decide(&Route::SwarmPromise, &req("node-c", ok.clone(), None), 1, None).is_err(), "another target");
+        assert!(decide(&Route::SwarmPromise, &req("node-b", ok, Some("t-1")), 1, None).is_err(), "for a task");
+        assert!(decide(&Route::SwarmPromise, &req("node-b", "{}".into(), None), 1, None).is_err(), "not a promise request");
+    }
     use std::collections::HashMap;
 
     pub(crate) struct FixedLedger(pub std::sync::Mutex<HashMap<String, TaskFacts>>);

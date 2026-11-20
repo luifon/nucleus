@@ -14,6 +14,8 @@
 
 pub mod beat;
 pub mod gate;
+pub mod outage;
+pub mod promise;
 pub mod report;
 pub mod role;
 pub mod wire;
@@ -27,8 +29,14 @@ pub const ANSWER_FILE: &str = "memory/swarm/answer.json";
 pub const PROMISE_FILE: &str = "memory/swarm/promise.json";
 /// The reporter's last report number and attempt.
 pub const REPORTER_FILE: &str = "memory/swarm/reporter.json";
+/// The outage path's state ([`outage`], package S2b).
+pub const OUTAGE_FILE: &str = "memory/swarm/outage.json";
 /// The job runs ([`beat`]).
 pub const BEATS_DIR: &str = "memory/swarm/beats";
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod s2b_tests;
+#[cfg(test)]
+mod sim_tests;

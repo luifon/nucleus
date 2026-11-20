@@ -203,17 +203,23 @@ fn a_stored_promise_refuses_every_permit() {
     let f = fx();
     f.primary();
     let promise = |boot: &str, made: Duration, len: u64| {
-        let p = gate::PromiseRecord { format: 1, boot_id: boot.into(), made_at_boot_ms: made.as_millis() as u64, length_ms: len * 1000 };
+        let p = super::promise::PromiseRecord { format: 1, boot_id: boot.into(), made_at_boot_ms: made.as_millis() as u64, length_ms: len * 1000, to: "node-b".into(), to_term: 3 };
         std::fs::write(f.ws.path().join(super::PROMISE_FILE), serde_json::to_string(&p).unwrap()).unwrap();
     };
     promise("boot-1", f.clock.now(), 20);
     assert_eq!(f.permit(0), Err(Refusal::PromiseRunning { remaining: 20 * S }));
     f.clock.advance(20 * S);
     assert!(f.permit(0).is_ok(), "an ended promise of this boot does not refuse");
+    // S2b (A8): a promise of another boot, or an unreadable record, runs a
+    // full L (60 s) from the moment it is read.
     promise("boot-0", Duration::ZERO, 20);
     assert_eq!(f.permit(0), Err(Refusal::PromiseOtherBoot));
+    assert_eq!(f.permit(0), Err(Refusal::PromiseRunning { remaining: 60 * S }), "rewritten for this boot");
+    f.clock.advance(60 * S);
     std::fs::write(f.ws.path().join(super::PROMISE_FILE), "garbage").unwrap();
-    assert_eq!(f.permit(0), Err(Refusal::PromiseUnreadable));
+    assert_eq!(f.permit(0), Err(Refusal::PromiseOtherBoot));
+    f.clock.advance(59 * S);
+    assert!(matches!(f.permit(0), Err(Refusal::PromiseRunning { .. })));
 }
 
 /// With [swarm] off nothing is read or refused: the permit is given, every
