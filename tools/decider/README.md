@@ -26,6 +26,14 @@ number, the history of changes). Reports are kept in memory only. Logs (the
 journal): one line per change of what it names, one line per refused
 request with its reason word; no addresses and no request bodies.
 
+## The reverse proxy
+
+Turn the proxy's access log off for the decider's hostname: it would record
+the nodes' public addresses and report times, which the decider itself does
+not keep. Set a request rate limit on the proxy for that hostname too (the
+decider limits each node after the signature check; a flood of unsigned
+requests is the proxy's to limit).
+
 ## Commands
 
     nucleus-decider check  --config <file>   # validate, print the list version
@@ -34,7 +42,12 @@ request with its reason word; no addresses and no request bodies.
     nucleus-decider init   --config <file> [--term-floor <n>]
     nucleus-decider serve  --config <file>
 
-`init` writes a new state file and never replaces one. A decider whose state
+`init` writes a new state file and never replaces one. It is for a lost or
+damaged state file: the new file does not say which validity the last answer
+had, so the first naming after it waits for the bound (`validity` at most
+300 s, plus the grace) from the decider's start; every start waits at least
+the stored and configured validity plus the grace before it names another
+node. A decider whose state
 file is missing, damaged or from a newer version names nobody until the
 operator restores the file or runs `init`; after a lost state file give
 `--term-floor` a value above every term the nodes have seen (`nucleus swarm

@@ -93,8 +93,6 @@ impl Transport for ToDecider {
 
 struct SimNode {
     n: Node,
-    /// The reporter's memory (lost at a process restart).
-    named_since: Option<Duration>,
     asleep_until: Option<Duration>,
     link_up: bool,
     phase: u64,
@@ -156,7 +154,7 @@ async fn schedule(seed: u64) -> Result<Stats, String> {
     let names = ["node-a", "node-b", "node-c"];
     let mut nodes: Vec<SimNode> = names
         .iter()
-        .map(|n| SimNode { n: node(n, &kd.public_key_b64(), true, true, FakeClock::new(Duration::from_secs(1000), wall0)), named_since: None, asleep_until: None, link_up: true, phase: 0 })
+        .map(|n| SimNode { n: node(n, &kd.public_key_b64(), true, true, FakeClock::new(Duration::from_secs(1000), wall0)), asleep_until: None, link_up: true, phase: 0 })
         .collect();
     for (i, n) in nodes.iter_mut().enumerate() {
         n.phase = rng.range(0, 4) + i as u64;
@@ -203,11 +201,9 @@ async fn schedule(seed: u64) -> Result<Stats, String> {
                 let down = Duration::from_secs(rng.range(20, 120));
                 nodes[i].n.clock.reboot(&format!("boot-{boots}"), Duration::from_secs(rng.range(1, 30)), down);
                 nodes[i].asleep_until = Some(real + down);
-                nodes[i].named_since = None;
             }
-            if rng.chance(0.002) {
-                nodes[i].named_since = None; // a process restart
-            }
+            // A process restart: the reporter keeps nothing in memory that a
+            // decision reads (S2-02), so a new reporter per round is one.
         }
         // Reports and outage rounds.
         for i in 0..nodes.len() {
@@ -224,9 +220,8 @@ async fn schedule(seed: u64) -> Result<Stats, String> {
             };
             let local = nodes[i].n.local();
             let key = nodes[i].n.key();
-            let mut r = Reporter { ws: nodes[i].n.ws.path().to_path_buf(), local: local.clone(), key, clock: &nodes[i].n.clock, transport: &t, named_since: nodes[i].named_since };
+            let mut r = Reporter { ws: nodes[i].n.ws.path().to_path_buf(), local: local.clone(), key, clock: &nodes[i].n.clock, transport: &t };
             let round = r.round(true).await.map_err(|e| format!("seed {seed}: round: {e:#}"))?;
-            nodes[i].named_since = r.named_since;
             match round {
                 Round::Stored { .. } => outage::on_report_ok(nodes[i].n.ws.path()),
                 Round::Failed(_) => {

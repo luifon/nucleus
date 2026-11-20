@@ -73,13 +73,13 @@ pub fn possible(kind: ProfileKind) -> &'static [&'static str] {
     }
 }
 
-/// Whether this process runs intake. ADR-049 §3.8: only the primary runs
-/// intake and dispatch. With `[swarm] enabled = false` (the default) every
-/// instance is its own primary, as before; with it on, only while this
-/// node's stored decider answer names it and is valid
-/// (`swarm::role::is_primary`, package S2).
-pub fn is_primary(ws: &std::path::Path) -> bool {
-    crate::swarm::role::is_primary(ws)
+/// Whether this process runs intake now (ADR-049 §3.8: only the primary
+/// runs intake and dispatch). A permit of a control tick (review S2-01):
+/// with `[swarm]` off always given, as before; with it on, only while this
+/// node's stored decider answer names it with enough validity left for
+/// `[swarm] control_tick_max` and no promise runs. `Err` says why.
+pub fn control_permit(ws: &std::path::Path) -> std::result::Result<crate::swarm::gate::Permit, crate::swarm::gate::Refusal> {
+    crate::swarm::gate::control_permit(ws)
 }
 
 /// What intake works with.
@@ -161,13 +161,14 @@ pub const WORDS_STALE_SECS: i64 = 600;
 
 /// The single entry point (ADR-049 §3.8): assign every new arrival and
 /// start every assigned one that has not started. Does nothing unless
-/// [`is_primary`]. The caller holds [`IntakeLock`]. `words`: the one
+/// [`control_permit`] gives a permit. The caller holds [`IntakeLock`]. `words`: the one
 /// arrival of the operator's words this call brought (`intake --words`);
 /// other words are never interpreted here. One arrival's failure never
 /// stops the others: it is counted on the arrival, and after
 /// [`MAX_START_FAILURES`] the arrival fails for good with a needs-you line.
 pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64>) -> Result<Vec<Outcome>> {
-    if !is_primary(&ctx.work.ws) {
+    if let Err(why) = control_permit(&ctx.work.ws) {
+        tracing::info!("intake: no control permit: {}", why.text());
         return Ok(Vec::new());
     }
     let t = texts(ctx);
@@ -213,7 +214,11 @@ pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64
 /// the poll lock; no interpreter (the operator's words are read only by
 /// the call that brought them, and left ones are settled here).
 pub async fn tick(work: &crate::work::pipeline::Ctx) -> Result<Vec<Outcome>> {
-    if !is_primary(&work.ws) || !work.ws.join(store::INTAKE_DB_PATH).exists() {
+    if let Err(why) = control_permit(&work.ws) {
+        tracing::info!("intake tick: no control permit: {}", why.text());
+        return Ok(Vec::new());
+    }
+    if !work.ws.join(store::INTAKE_DB_PATH).exists() {
         return Ok(Vec::new());
     }
     let Some(lock) = lock(&work.ws, std::time::Duration::from_secs(0)).await? else { return Ok(Vec::new()) };
@@ -476,7 +481,8 @@ pub(crate) async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<
 /// is recorded `unassigned` with its run in the note. Idempotent: a second
 /// call for the same label event changes nothing.
 pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, gate_event_id: &str, repo: &str, run: i64) -> Result<()> {
-    if !is_primary(&work.ws) {
+    if let Err(why) = control_permit(&work.ws) {
+        tracing::info!("intake: the issue is not recorded, no control permit: {}", why.text());
         return Ok(());
     }
     let db = store::open(&work.ws).await?;
@@ -562,7 +568,9 @@ pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
 /// the operator's own goal as words), the rule work start → the
 /// repository's engineer, and the run, started once.
 pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &str) -> Result<crate::work::Run> {
-    anyhow::ensure!(is_primary(&work.ws), "this machine is not the primary; intake runs on the primary");
+    if let Err(why) = control_permit(&work.ws) {
+        anyhow::bail!("intake runs on the primary; this node has no control permit: {}", why.text());
+    }
     let _lock = lock(&work.ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;
     let ctx = IntakeCtx::open(work).await?;
     let external = format!("start:{}", uuid::Uuid::new_v4().simple());

@@ -3077,6 +3077,14 @@ pub struct SwarmConfig {
     /// due (D-S2b.1; package S13 sends it).
     #[serde(default = "d_swarm_outage_notice_after")]
     pub outage_notice_after: String,
+    /// The longest a control tick (intake, the work tick) runs on one
+    /// permit (review S2-01): it takes a permit for this duration.
+    #[serde(default = "d_swarm_control_tick_max")]
+    pub control_tick_max: String,
+}
+
+fn d_swarm_control_tick_max() -> String {
+    "40s".into()
 }
 
 fn d_true_swarm() -> bool {
@@ -3143,6 +3151,7 @@ pub struct SwarmTiming {
     pub promise_grace: std::time::Duration,
     pub promise_probe_timeout: std::time::Duration,
     pub outage_notice_after: std::time::Duration,
+    pub control_tick_max: std::time::Duration,
 }
 
 impl SwarmConfig {
@@ -3159,6 +3168,7 @@ impl SwarmConfig {
             promise_grace: parse_duration(&self.promise_grace).context("promise_grace")?,
             promise_probe_timeout: parse_duration(&self.promise_probe_timeout).context("promise_probe_timeout")?,
             outage_notice_after: parse_duration(&self.outage_notice_after).context("outage_notice_after")?,
+            control_tick_max: parse_duration(&self.control_tick_max).context("control_tick_max")?,
         })
     }
 
@@ -3167,6 +3177,9 @@ impl SwarmConfig {
         let t = self.timing()?;
         if t.request_timeout >= t.report_every {
             bail!("request_timeout must be shorter than report_every");
+        }
+        if t.control_tick_max + t.send_margin >= t.promise_for {
+            bail!("control_tick_max + send_margin must be shorter than promise_for (a control tick could never get a permit)");
         }
         if t.promise_grace + t.promise_every >= t.promise_for {
             bail!("promise_for must be longer than promise_every + promise_grace");

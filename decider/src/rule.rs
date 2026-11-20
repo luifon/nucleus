@@ -56,7 +56,24 @@ pub struct Stored {
     pub withdrawn: bool,
     /// The list in effect.
     pub list: Vec<NodeKey>,
+    /// The validity and grace of the last answer that named the primary to
+    /// the primary (review S1-01): the waits that protect its permit use
+    /// these, never the current settings. None when unknown (a state file
+    /// of the build before them, or one `init` wrote).
+    pub held: Option<Held>,
 }
+
+/// The validity and grace an answer was given with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub validity: Duration,
+    pub grace: Duration,
+}
+
+/// The largest validity the settings accept (review S1-01): the hold after
+/// a start uses it when the stored state does not say which validity the
+/// last answer had.
+pub const MAX_VALIDITY: Duration = Duration::from_secs(300);
 
 /// What this process knows that is not stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,13 +139,25 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
     let allowed = names_in_order.clone().find(|n| working(n) && seen[*n].may_be_primary);
     let desired = allowed.or_else(|| names_in_order.clone().find(|n| working(n))).map(String::from);
     let stable = |n: &str| seen.get(n).and_then(|x| x.working_since).is_some_and(|since| now.saturating_sub(since) >= t.stable_for);
-    let hold_until = live.last_answer_to_primary.unwrap_or(live.started_at) + t.validity + t.grace;
-    let may_switch = s.term == 0 || now >= hold_until;
+    // Reviews S1-01, S1-02: after every start, nobody other than the stored
+    // primary (and, before the first term, nobody at all) until the start
+    // plus the larger of the stored and the configured validity and grace
+    // (the bound when the stored values are unknown); in operation, until T
+    // plus the values the answer at T was given with.
+    let restart_hold = live.started_at
+        + s.held.map_or(MAX_VALIDITY, |h| h.validity).max(t.validity)
+        + s.held.map_or(t.grace, |h| h.grace).max(t.grace);
+    let answer_hold = live.last_answer_to_primary.map(|at| at + s.held.map_or(t.validity, |h| h.validity) + s.held.map_or(t.grace, |h| h.grace));
+    let hold_until = answer_hold.map_or(restart_hold, |a| a.max(restart_hold));
+    let may_switch = now >= hold_until;
     let waiting_note = if live.last_answer_to_primary.is_none() { Note::RestartWaiting } else { Note::HandoverWaiting };
 
     let Some(p) = s.primary.clone() else {
-        // Before the first term.
+        // Before the first term: also after a start hold (review S1-02: a
+        // state file written by `init` after a lost one does not say whether
+        // a permit still runs).
         return match desired {
+            Some(_) if !may_switch => Decision { stored: s, names: None, note: Some(Note::RestartWaiting), changes },
             Some(d) => {
                 s.term += 1;
                 s.primary = Some(d.clone());
@@ -195,6 +224,10 @@ mod tests {
     use super::*;
 
     const S: Duration = Duration::from_secs(1);
+    /// Script times are offset by the start hold (62 s with the stored 60 s
+    /// validity and 2 s grace): the decider started at absolute 0 and the
+    /// script begins when its first naming is allowed.
+    const OFFSET: Duration = Duration::from_secs(62);
 
     fn t() -> Timing {
         Timing { validity: 60 * S, takeover_after: 120 * S, stable_for: 1800 * S, stable_gap: 15 * S, grace: 2 * S }
@@ -232,7 +265,7 @@ mod tests {
         fn new(names: &[&str]) -> Sim {
             let l = list(names);
             Sim {
-                stored: Stored { term: 0, primary: None, withdrawn: false, list: l.clone() },
+                stored: Stored { term: 0, primary: None, withdrawn: false, list: l.clone(), held: Some(Held { validity: 60 * S, grace: 2 * S }) },
                 live: Live { started_at: Duration::ZERO, last_answer_to_primary: None },
                 seen: BTreeMap::new(),
                 configured: l,
@@ -244,7 +277,7 @@ mod tests {
             self.report_v(x, None)
         }
         fn report_v(&mut self, x: R, version: Option<String>) -> Option<String> {
-            let now = Duration::from_secs(x.at);
+            let now = Duration::from_secs(x.at) + OFFSET;
             let seen = observe(self.seen.get(x.node), x.working, x.allowed, version, now, &t());
             self.seen.insert(x.node.into(), seen);
             let d = decide(&self.stored, &self.live, &self.seen, &self.configured, now, &t());
@@ -262,7 +295,7 @@ mod tests {
         /// A restart of the decider process at `at` seconds: the stored
         /// state stays, the seen reports and T are gone.
         fn restart(&mut self, at: u64) {
-            self.live = Live { started_at: Duration::from_secs(at), last_answer_to_primary: None };
+            self.live = Live { started_at: Duration::from_secs(at) + OFFSET, last_answer_to_primary: None };
             self.seen.clear();
         }
         /// Both report every 5 s from `from` to `to` (exclusive).
@@ -295,7 +328,7 @@ mod tests {
     #[test]
     fn none_reporting_names_nobody() {
         let s = Sim::new(&["a", "b"]);
-        let d = decide(&s.stored, &s.live, &s.seen, &s.configured, 10 * S, &t());
+        let d = decide(&s.stored, &s.live, &s.seen, &s.configured, 10 * S + OFFSET, &t());
         assert_eq!((d.names, d.note, d.stored.term), (None, Some(Note::NoWorkingNode), 0));
     }
 

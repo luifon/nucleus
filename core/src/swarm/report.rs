@@ -160,9 +160,6 @@ pub struct Reporter<'a> {
     pub key: SigningKey,
     pub clock: &'a dyn Clock,
     pub transport: &'a dyn Transport,
-    /// The sleep-counting clock when the stored answer first named this node
-    /// in this process.
-    pub named_since: Option<Duration>,
 }
 
 /// The result of one round.
@@ -184,7 +181,9 @@ impl Reporter<'_> {
             reminders_age: beat::age(&self.ws, Beat::RemindersTick, now_wall),
             work_age: beat::age(&self.ws, Beat::WorkTick, now_wall),
             whatsapp_age: beat::age(&self.ws, Beat::WhatsApp, now_wall),
-            named_for: self.named_since.map(|s| self.clock.now().saturating_sub(s)),
+            // Review S2-02: from the stored answer, so a reporter restart
+            // does not reset it.
+            named_for: role::load(&self.ws).ok().flatten().filter(|s| self.clock.boot_id().as_deref() == Some(s.boot_id.as_str())).and_then(|s| s.named_since_boot_ms).map(|ms| self.clock.now().saturating_sub(Duration::from_millis(ms))),
         }
     }
 
@@ -223,14 +222,9 @@ impl Reporter<'_> {
             Ok(signed) => self.accept(signed, seq, sent_at, sent_at_wall, boot_id, stored.as_ref()),
         };
         match &outcome {
-            Round::Stored { primary, .. } => {
+            Round::Stored { .. } => {
                 rs.last_ok_wall = Some(self.clock.wall_ms());
                 rs.last_error = None;
-                if primary.as_deref() == Some(self.local.node.as_str()) {
-                    self.named_since.get_or_insert(sent_at);
-                } else {
-                    self.named_since = None;
-                }
             }
             Round::Failed(w) => rs.last_error = Some(w.clone()),
         }
@@ -250,6 +244,13 @@ impl Reporter<'_> {
             return Round::Failed("answer-lower-term".into());
         }
         let Some(boot_id) = boot_id else { return Round::Failed("boot-id-unknown".into()) };
+        // S2-02: when this node has been named since, in this term and boot.
+        let names_me = a.primary.as_deref() == Some(self.local.node.as_str());
+        let earlier = prev.filter(|p| p.boot_id == boot_id).and_then(|p| {
+            let pa: Answer = wire::open(&self.local.cfg.decider_key, self.local.instance, &p.answer).ok()?;
+            (pa.term == a.term && pa.primary.as_deref() == Some(self.local.node.as_str())).then_some(p.named_since_boot_ms).flatten()
+        });
+        let named_since_boot_ms = names_me.then(|| earlier.unwrap_or(sent_at.as_millis() as u64));
         let s = StoredAnswer {
             format: role::ANSWER_FORMAT,
             answer: signed,
@@ -258,6 +259,7 @@ impl Reporter<'_> {
             sent_at_wall,
             received_at_wall: self.clock.wall_ms(),
             highest_term: highest.max(a.term),
+            named_since_boot_ms,
         };
         match role::store(&self.ws, &s) {
             Ok(()) => Round::Stored { primary: a.primary, term: a.term },
@@ -319,7 +321,7 @@ pub async fn probe(ws: &Path, local: &Local) -> bool {
     let Ok(key) = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)) else { return true };
     let Ok(transport) = Http::new(&url, t.promise_probe_timeout) else { return false };
     let clock = swarm_proto::clock::SystemClock;
-    let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport, named_since: None };
+    let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport };
     let net = internet(&local.cfg.internet_probe, t.promise_probe_timeout).await;
     match r.round(net).await {
         Ok(Round::Failed(w)) => w != "decider-unreachable",
@@ -369,7 +371,7 @@ pub async fn run(ws: &Path) -> Result<()> {
         timeout: t.promise_every,
     };
     let peer_key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
-    let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport, named_since: None };
+    let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport };
     let mut last_round: Option<std::time::Instant> = None;
     loop {
         let started = std::time::Instant::now();

@@ -77,6 +77,16 @@ enum Cmd {
     },
 }
 
+/// Reviews C13-01, C13-03: the service watch's source is created only by
+/// `nucleus services check` from its own failed checks; `events emit`
+/// refuses it for every caller.
+pub fn refuse_watch_source(source: &str) -> Result<()> {
+    if source.trim() == crate::services::SOURCE {
+        bail!("the source {:?} is the service watch's own; events emit cannot use it", crate::services::SOURCE);
+    }
+    Ok(())
+}
+
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     let settings = crate::config::Settings::load().context("loading settings")?;
@@ -95,11 +105,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let ctx = Ctx::open(&ws, &settings).await?;
     match cli.cmd {
         Cmd::Emit { source, external_id, title, body, project, service, kind, author, labels, url, state } => {
-            // Review C13-01, C13-03: the service watch's source is created
-            // only by `nucleus services check` from its own failed checks.
-            if source == crate::services::SOURCE {
-                bail!("the source {:?} is the service watch's own; events emit cannot use it", crate::services::SOURCE);
-            }
+            refuse_watch_source(&source)?;
             if service.is_some() && kind != "alert" {
                 bail!("--service names the service of an alert: use --kind alert");
             }

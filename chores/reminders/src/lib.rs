@@ -209,22 +209,12 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             fallback_cmd,
             agent,
         } => {
-            add(
-                &settings,
-                &workspace_root,
-                title.as_deref(),
-                at.as_deref(),
-                cron.as_deref(),
-                body.as_deref(),
-                system_prompt.as_deref(),
-                channels,
-                condition.as_deref(),
-                condition_mode.as_deref(),
-                condition_timeout,
-                fallback_cmd.as_deref(),
-                agent.as_deref(),
-            )
-            .await
+            let caller = if agent.is_some() { Some(nucleus_core::caller::detect(&workspace_root).await?) } else { None };
+            let req = AddRequest::new(
+                AddFields { title, at, cron, body, system_prompt, channels, condition, condition_mode, condition_timeout, fallback_cmd, agent },
+                caller.as_ref(),
+            )?;
+            add(&settings, &workspace_root, req).await
         }
         Cmd::Authorize { id: Some(id), .. } => authorize(&settings, &workspace_root, id).await,
         Cmd::Authorize { id: None, .. } => authorize_all_existing(&workspace_root).await,
@@ -262,7 +252,6 @@ async fn open_pool(workspace_root: &Path) -> Result<sqlx::SqlitePool> {
     Ok(pool)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Review C12-03: who may add an agent fire (`--agent`): the operator at his
 /// own terminal (no Claude session in the process tree, no agent message
 /// read).
@@ -273,28 +262,41 @@ pub fn agent_fire_caller(c: &nucleus_core::caller::Caller) -> Result<()> {
     Ok(())
 }
 
-async fn add(
-    settings: &Settings,
-    workspace_root: &Path,
-    title: Option<&str>,
-    at: Option<&str>,
-    cron: Option<&str>,
-    body: Option<&str>,
-    system_prompt: Option<&str>,
-    channels: Vec<String>,
-    condition: Option<&str>,
-    condition_mode: Option<&str>,
-    condition_timeout: Option<u64>,
-    fallback_cmd: Option<&str>,
-    agent: Option<&str>,
-) -> Result<()> {
-    // Review C12-03: an agent fire gives another agent a task with that
-    // agent's permissions, so only the operator at his own terminal adds
-    // one; a session that wants a scheduled agent task asks him. Checked
-    // before anything is written.
-    if agent.is_some() {
-        agent_fire_caller(&nucleus_core::caller::detect(workspace_root).await?)?;
+/// The arguments of `reminders add`.
+pub struct AddFields {
+    pub title: Option<String>,
+    pub at: Option<String>,
+    pub cron: Option<String>,
+    pub body: Option<String>,
+    pub system_prompt: Option<String>,
+    pub channels: Vec<String>,
+    pub condition: Option<String>,
+    pub condition_mode: Option<String>,
+    pub condition_timeout: Option<u64>,
+    pub fallback_cmd: Option<String>,
+    pub agent: Option<String>,
+}
+
+/// A checked `reminders add` request (review B-02): built only by
+/// [`AddRequest::new`], which refuses an agent fire unless `caller` is the
+/// operator at his own terminal, so `add` cannot run without the check.
+pub struct AddRequest(AddFields);
+
+impl AddRequest {
+    pub fn new(fields: AddFields, caller: Option<&nucleus_core::caller::Caller>) -> Result<AddRequest> {
+        if fields.agent.is_some() {
+            agent_fire_caller(caller.context("an agent fire needs its caller checked")?)?;
+        }
+        Ok(AddRequest(fields))
     }
+}
+
+async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Result<()> {
+    let f = &req.0;
+    let (title, at, cron, body, system_prompt) = (f.title.as_deref(), f.at.as_deref(), f.cron.as_deref(), f.body.as_deref(), f.system_prompt.as_deref());
+    let (condition, condition_mode, condition_timeout, fallback_cmd, agent) =
+        (f.condition.as_deref(), f.condition_mode.as_deref(), f.condition_timeout, f.fallback_cmd.as_deref(), f.agent.as_deref());
+    let channels = f.channels.clone();
     // ADR-041 M7: who sets a command decides whether it is recorded at once
     // (the operator's terminal) or waits for his approval.
     let setter = if condition.is_some() || fallback_cmd.is_some() {
@@ -2250,6 +2252,25 @@ mod agent_fire_tests {
         use nucleus_core::caller::{Caller, Role};
         let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
         assert!(super::agent_fire_caller(&me).is_ok());
+        // Review B-02: the request `add` takes is built only with the check.
+        let fields = |agent: Option<&str>| super::AddFields {
+            title: None,
+            at: Some("now".into()),
+            cron: None,
+            body: None,
+            system_prompt: Some("x".into()),
+            channels: vec![],
+            condition: None,
+            condition_mode: None,
+            condition_timeout: None,
+            fallback_cmd: None,
+            agent: agent.map(String::from),
+        };
+        let session = Caller { in_session: true, ..me.clone() };
+        assert!(super::AddRequest::new(fields(Some("garden")), Some(&session)).is_err());
+        assert!(super::AddRequest::new(fields(Some("garden")), None).is_err(), "no caller, no agent fire");
+        assert!(super::AddRequest::new(fields(Some("garden")), Some(&me)).is_ok());
+        assert!(super::AddRequest::new(fields(None), None).is_ok(), "a fire without an agent needs no check");
         for c in [
             Caller { in_session: true, ..me.clone() },
             Caller { inbound_hop: 1, ..me.clone() },

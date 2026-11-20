@@ -21,6 +21,13 @@ use swarm_proto::wire::{self, Answer, Note};
 
 use super::role::{self, Local, Role, StoredAnswer};
 
+/// The permit of a control tick (review S2-01): `[swarm] control_tick_max`
+/// through [`permit`].
+pub fn control_permit(ws: &Path) -> Result<Permit, Refusal> {
+    let max = Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.control_tick_max).unwrap_or(Duration::from_secs(40));
+    permit(ws, &Action { kind: ActionKind::ControlTick, max })
+}
+
 /// What kind of outward action asks (code-owned; S3 adds its call sites).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
@@ -35,6 +42,9 @@ pub enum ActionKind {
     CloneTransfer,
     /// `nucleus swarm status`'s question "would an action get a permit".
     StatusProbe,
+    /// A control tick: intake, the work tick (review S2-01; its maximum is
+    /// `[swarm] control_tick_max`).
+    ControlTick,
 }
 
 /// An outward action: its kind and its hard time limit.
@@ -44,13 +54,29 @@ pub struct Action {
     pub max: Duration,
 }
 
-/// A permit: the action may start now and must end before `deadline` on
-/// the sleep-counting clock (None with `[swarm]` off).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A permit: the action may start now and must end before its deadline on
+/// the sleep-counting clock (none with `[swarm]` off). Built only by this
+/// module (review S2-04): private fields, no `Clone`, so holding one means
+/// the check ran.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Permit {
-    pub kind: ActionKind,
-    pub term: u64,
-    pub deadline: Option<Duration>,
+    kind: ActionKind,
+    term: u64,
+    deadline: Option<Duration>,
+}
+
+impl Permit {
+    pub fn kind(&self) -> ActionKind {
+        self.kind
+    }
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+    /// The sleep-counting clock's reading the action must end before; None
+    /// only with `[swarm]` off ("not in a swarm: allowed").
+    pub fn deadline(&self) -> Option<Duration> {
+        self.deadline
+    }
 }
 
 /// Why no permit was given (code-owned texts, [`Refusal::text`]).
@@ -164,7 +190,7 @@ pub fn evaluate(stored: &StoredAnswer, local: &Local, clock: &dyn Clock) -> Resu
 }
 
 /// The role from the stored answer (with `[swarm]` on).
-pub fn role_with(ws: &Path, local: &Local, clock: &dyn Clock) -> Role {
+pub fn role_for_display(ws: &Path, local: &Local, clock: &dyn Clock) -> Role {
     let not = |primary, term, why| Role::NotPrimary { primary, term, why };
     let stored = match role::load(ws) {
         Ok(Some(s)) => s,
@@ -188,7 +214,10 @@ pub fn role_with(ws: &Path, local: &Local, clock: &dyn Clock) -> Role {
     }
 }
 
-/// The permit for `action`, with this machine's clocks.
+/// The permit for `action`, with this machine's clocks. With `[swarm]` off
+/// the answer is "not in a swarm: allowed" (no deadline); this is the only
+/// path to a permit without a deadline, and it is not reachable with
+/// `[swarm]` on.
 pub fn permit(ws: &Path, action: &Action) -> Result<Permit, Refusal> {
     let local = Local::load(ws).map_err(|_| Refusal::Settings)?;
     if !local.cfg.enabled {
@@ -204,7 +233,7 @@ pub fn permit_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action)
     super::promise::check(ws, clock, t.promise_for)?;
     let margin = t.send_margin;
     let needed = action.max + margin;
-    match role_with(ws, local, clock) {
+    match role_for_display(ws, local, clock) {
         Role::Primary { term, remaining } => {
             // n + d + m < until.
             if needed < remaining {
@@ -225,6 +254,5 @@ pub fn permit_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action)
             }
             Err(_) => Err(why),
         },
-        Role::Off => Ok(Permit { kind: action.kind, term: 0, deadline: None }),
     }
 }

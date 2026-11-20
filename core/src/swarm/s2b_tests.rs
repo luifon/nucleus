@@ -71,6 +71,7 @@ pub(super) fn store_answer(n: &Node, kd: &SigningKey, primary: Option<&str>, ter
         sent_at_wall: n.clock.wall_ms(),
         received_at_wall: n.clock.wall_ms(),
         highest_term: term,
+        named_since_boot_ms: None,
     };
     role::store(n.ws.path(), &s).unwrap();
 }
@@ -355,4 +356,40 @@ fn every_function_that_returns_a_permit_reads_the_promise() {
     for n in permit_fns {
         assert!(reads.contains(n), "{n} returns a permit without reading the promise");
     }
+}
+
+/// Review S2-01: no yes-or-no answer about being the primary exists in the
+/// code, a role is returned only for display, and the only permit without a
+/// deadline is built in the `[swarm]`-off branch of `gate::permit`.
+#[test]
+fn no_role_answer_without_a_deadline_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") || p.file_name().is_some_and(|n| n.to_string_lossy().contains("tests")) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&p).unwrap();
+            let src = src.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            assert!(!src.contains("fn is_primary"), "{}: a yes-or-no primary check", p.display());
+            // The swarm's role type (caller.rs has its own `Role`).
+            let swarm_file = p.starts_with(root.join("swarm")) || p.starts_with(root.join("cmd/swarm.rs"));
+            for (i, _) in src.match_indices(") -> Role {").filter(|_| swarm_file) {
+                let line_start = src[..i].rfind("fn ").unwrap();
+                let name = src[line_start + 3..].split('(').next().unwrap();
+                assert!(name.ends_with("for_display"), "{}: {name} returns a role for a check", p.display());
+            }
+        }
+    }
+    let gate = std::fs::read_to_string(root.join("swarm/gate.rs")).unwrap();
+    assert_eq!(gate.matches("deadline: None").count(), 1, "one permit without a deadline");
+    let i = gate.find("deadline: None").unwrap();
+    let before = &gate[..i];
+    assert!(before.rfind("if !local.cfg.enabled {").unwrap() > before.rfind("pub fn permit(").unwrap(), "only in permit's [swarm]-off branch");
 }

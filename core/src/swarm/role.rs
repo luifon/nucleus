@@ -16,6 +16,9 @@
 //! `/proc/sys/kernel/random/boot_id`, macOS `kern.bootsessionuuid`). The
 //! highest term survives both.
 //!
+//! There is no yes-or-no "is this node the primary" (review S2-01): a
+//! control tick takes a permit for its own maximum duration.
+//!
 //! The answer's signature is checked every time the file is read, not only
 //! when it arrives, so an answer changed in the file gives no permit.
 
@@ -45,6 +48,11 @@ pub struct StoredAnswer {
     pub received_at_wall: i64,
     /// The highest term this node has stored.
     pub highest_term: u64,
+    /// The sleep-counting clock (this boot) when the first answer of this
+    /// term that named this node was sent (review S2-02: the self-check's
+    /// "named for" survives a reporter restart).
+    #[serde(default)]
+    pub named_since_boot_ms: Option<u64>,
 }
 
 /// Read the stored answer: Ok(None) when there is none.
@@ -102,31 +110,14 @@ impl Local {
     }
 }
 
-/// The node's role from the stored answer, now.
+/// The node's role from the stored answer, now, for display
+/// (`nucleus swarm status`): never a check (review S2-01). Every check takes
+/// a permit (`gate::permit`), which has a deadline and reads the promise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
-    /// `[swarm]` is off: every node acts as today.
-    Off,
     /// The stored answer names this node and is still valid.
     Primary { term: u64, remaining: Duration },
     /// The stored answer names another node or nobody, or has expired, or
     /// cannot be used; `primary` as the answer says, when it is usable.
     NotPrimary { primary: Option<String>, term: u64, why: super::gate::Refusal },
-}
-
-/// The role, with the machine's clocks.
-pub fn role(ws: &Path) -> Role {
-    match Local::load(ws) {
-        Ok(l) if !l.cfg.enabled => Role::Off,
-        Ok(l) => super::gate::role_with(ws, &l, &swarm_proto::clock::SystemClock),
-        Err(_) => Role::NotPrimary { primary: None, term: 0, why: super::gate::Refusal::Settings },
-    }
-}
-
-/// Whether this node is the primary now (ADR-049 §3.8). With `[swarm]` off
-/// always true, as before the takeover half. With it on: true only while the
-/// stored answer names this node and is still valid. Settings that cannot be
-/// read count as "not primary".
-pub fn is_primary(ws: &Path) -> bool {
-    matches!(role(ws), Role::Off | Role::Primary { .. })
 }

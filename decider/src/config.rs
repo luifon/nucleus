@@ -82,6 +82,16 @@ fn d_body() -> usize {
     8192
 }
 
+/// The largest clock-rate difference the timing check allows for
+/// (assumption A1).
+pub const RHO: f64 = 0.001;
+
+/// Assumption A1 for these values: `v(1 + rho) < (v + g)(1 - rho)`.
+pub fn drift_covered(validity: Duration, grace: Duration) -> bool {
+    let (v, g) = (validity.as_secs_f64(), grace.as_secs_f64());
+    v * (1.0 + RHO) < (v + g) * (1.0 - RHO)
+}
+
 /// The decider's settings, checked.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -132,6 +142,16 @@ impl Config {
         };
         if timing.takeover_after < timing.validity + timing.grace {
             return Err("takeover_after must be at least validity + grace".into());
+        }
+        // Review S1-01: the bound the hold after a start uses when the
+        // stored state does not say which validity the last answer had.
+        if timing.validity > crate::rule::MAX_VALIDITY {
+            return Err(format!("validity must be at most {} s", crate::rule::MAX_VALIDITY.as_secs()));
+        }
+        // Review S1-03, assumption A1: v(1 + rho) < (v + g)(1 - rho) for clock
+        // rates within rho = 0.1 %.
+        if !drift_covered(timing.validity, timing.grace) {
+            return Err(format!("grace is too short for validity: validity × {} must be below (validity + grace) × {}", 1.0 + RHO, 1.0 - RHO));
         }
         if raw.order.is_empty() {
             return Err("order is empty: list the nodes that can be primary".into());
@@ -201,6 +221,15 @@ mod tests {
         assert_eq!(c.timing.grace, Duration::from_secs(2));
         assert_eq!(c.listen.to_string(), "127.0.0.1:7390");
         assert_eq!(c.list.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["node-a", "node-b"]);
+    }
+
+    /// Reviews S1-01, S1-03: the validity bound and the drift check.
+    #[test]
+    fn the_validity_bound_and_the_drift_check() {
+        assert!(Config::parse(&text("validity = \"301s\"\ntakeover_after = \"10m\"")).is_err(), "above the bound");
+        assert!(Config::parse(&text("validity = \"300s\"\ntakeover_after = \"10m\"")).is_ok());
+        assert!(!drift_covered(Duration::from_secs(600), Duration::from_secs(1)), "0.6 + 0.601 > 1");
+        assert!(drift_covered(Duration::from_secs(60), Duration::from_secs(2)));
     }
 
     #[test]

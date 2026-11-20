@@ -20,8 +20,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use swarm_proto::wire::{Change, HistoryEntry, NodeKey, Note};
 
-/// The format this build writes and reads.
-pub const FORMAT: u32 = 1;
+/// The format this build writes. Format 1 (the build before review S1-01)
+/// is read too: it has no stored validity, so the hold after a start uses
+/// the bound (`rule::MAX_VALIDITY`).
+pub const FORMAT: u32 = 2;
 /// History entries kept.
 pub const HISTORY_MAX: usize = 1000;
 
@@ -42,6 +44,12 @@ pub struct StateFile {
     pub list: Vec<NodeKey>,
     /// T: the last answer that named the primary to the primary itself.
     pub last_answer_to_primary: Option<Stamp>,
+    /// The validity and grace that answer was given with (review S1-01),
+    /// milliseconds; written with T before the answer is sent.
+    #[serde(default)]
+    pub held_validity_ms: Option<u64>,
+    #[serde(default)]
+    pub held_grace_ms: Option<u64>,
     pub seqs: BTreeMap<String, u64>,
     pub history: Vec<HistoryEntry>,
 }
@@ -68,6 +76,10 @@ impl Load {
 }
 
 pub fn load(path: &Path) -> Load {
+    load_any(path)
+}
+
+fn load_any(path: &Path) -> Load {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Load::Missing,
@@ -79,7 +91,7 @@ pub fn load(path: &Path) -> Load {
     }
     match serde_json::from_str::<Format>(&text) {
         Ok(f) if f.format > FORMAT => return Load::Newer(f.format),
-        Ok(f) if f.format < FORMAT => return Load::Damaged(format!("unknown format {}", f.format)),
+        Ok(f) if f.format < 1 => return Load::Damaged(format!("unknown format {}", f.format)),
         Ok(_) => {}
         Err(e) => return Load::Damaged(e.to_string()),
     }
@@ -119,6 +131,8 @@ pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Res
         withdrawn: false,
         list: list.to_vec(),
         last_answer_to_primary: None,
+        held_validity_ms: None,
+        held_grace_ms: None,
         seqs: BTreeMap::new(),
         history: vec![HistoryEntry { term: term_floor, primary: None, at_wall: wall_ms, change: Change::Init }],
     };
@@ -136,8 +150,8 @@ mod tests {
         assert!(matches!(load(&p), Load::Missing));
         std::fs::write(&p, "{not json").unwrap();
         assert!(matches!(load(&p), Load::Damaged(_)));
-        std::fs::write(&p, r#"{"format": 2, "anything": 1}"#).unwrap();
-        assert!(matches!(load(&p), Load::Newer(2)));
+        std::fs::write(&p, r#"{"format": 3, "anything": 1}"#).unwrap();
+        assert!(matches!(load(&p), Load::Newer(3)));
         std::fs::write(&p, r#"{"format": 1, "term": "x"}"#).unwrap();
         assert!(matches!(load(&p), Load::Damaged(_)));
         assert_eq!(Load::Missing.note(), Some(Note::StateMissing));

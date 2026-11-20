@@ -109,7 +109,16 @@ impl Decider {
     pub fn new(cfg: Config, key: SigningKey, clock: Arc<dyn Clock>) -> Decider {
         let loaded = state::load(&cfg.state_file);
         let state = match loaded {
-            Load::Ok(s) => Ok(s),
+            Load::Ok(s) => {
+                if s.held_validity_ms.is_none() {
+                    eprintln!(
+                        "decider: the state file does not record the validity of the last answer to the primary (written by an older build or by init); \
+                         no node is named before {} s from this start",
+                        (crate::rule::MAX_VALIDITY.max(cfg.timing.validity) + cfg.timing.grace).as_secs()
+                    );
+                }
+                Ok(s)
+            }
             other => {
                 let note = other.note().expect("a failed load has a note");
                 eprintln!("decider: {}", note.text());
@@ -131,9 +140,16 @@ impl Decider {
         self.cfg.list.iter().chain(applied).find(|k| k.name == node).map(|k| k.public_key.clone())
     }
 
-    fn open<M: wire::Message>(&self, inner: &Inner, signed: &Signed) -> Result<M, Refusal> {
+    /// Verify `signed` (review S1-04: the key is read under a short lock,
+    /// the signature is checked outside the decider's lock, so a flood of
+    /// bad requests does not hold up real reports).
+    fn open<M: wire::Message>(&self, signed: &Signed) -> Result<M, Refusal> {
         let node = wire::claimed_node(signed).ok_or(Refusal::Malformed)?;
-        let key = self.key_of(inner, &node).ok_or(Refusal::UnknownNode)?;
+        let key = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            self.key_of(&guard, &node)
+        }
+        .ok_or(Refusal::UnknownNode)?;
         wire::open::<M>(&key, self.cfg.instance, signed).map_err(|e| match e {
             OpenError::Signature => Refusal::Signature,
             OpenError::Body => Refusal::Malformed,
@@ -164,9 +180,9 @@ impl Decider {
 
     /// Handle one report.
     pub fn report(&self, signed: &Signed) -> Result<Signed, Refusal> {
+        let r: Report = self.open(signed)?;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
-        let r: Report = self.open(inner, signed)?;
         self.in_window(r.sent_at_wall)?;
         if let Ok(s) = &inner.state {
             if s.seqs.get(&r.node).is_some_and(|last| r.seq <= *last) {
@@ -183,7 +199,11 @@ impl Decider {
             let note = inner.state.as_ref().err().copied();
             return Ok(self.answer(&r, None, 0, note, &[]));
         };
-        let stored = Stored { term: current.term, primary: current.primary.clone(), withdrawn: current.withdrawn, list: current.list.clone() };
+        let held = match (current.held_validity_ms, current.held_grace_ms) {
+            (Some(v), Some(g)) => Some(rule::Held { validity: Duration::from_millis(v), grace: Duration::from_millis(g) }),
+            _ => None,
+        };
+        let stored = Stored { term: current.term, primary: current.primary.clone(), withdrawn: current.withdrawn, list: current.list.clone(), held };
         let d = rule::decide(&stored, &inner.live, &inner.seen, &self.cfg.list, now, &self.cfg.timing);
         let mut next = current.clone();
         next.term = d.stored.term;
@@ -202,6 +222,9 @@ impl Decider {
         let names_reporter = d.names.as_deref() == Some(r.node.as_str());
         if names_reporter {
             next.last_answer_to_primary = Some(Stamp { boot_id: self.clock.boot_id(), boot_ms: now.as_millis() as u64, wall_ms: wall });
+            // S1-01: the values this answer is given with, stored with T.
+            next.held_validity_ms = Some(self.cfg.timing.validity.as_millis() as u64);
+            next.held_grace_ms = Some(self.cfg.timing.grace.as_millis() as u64);
         }
         // A3: stored and flushed before the answer is sent.
         if let Err(e) = state::store(&self.cfg.state_file, &next) {
@@ -247,9 +270,9 @@ impl Decider {
 
     /// Handle one history request.
     pub fn history(&self, signed: &Signed) -> Result<Signed, Refusal> {
+        let q: HistoryRequest = self.open(signed)?;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
-        let q: HistoryRequest = self.open(inner, signed)?;
         self.in_window(q.sent_at_wall)?;
         let now = self.clock.now();
         self.take_token(inner, &q.node, now)?;
@@ -262,10 +285,22 @@ impl Decider {
     }
 }
 
+/// Review S1-04: a refusal word is logged at most once a minute.
+fn log_refusal(what: &str, r: Refusal) {
+    static LAST: std::sync::Mutex<Option<HashMap<&'static str, std::time::Instant>>> = std::sync::Mutex::new(None);
+    let mut g = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    let now = std::time::Instant::now();
+    if m.get(r.word()).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+        m.insert(r.word(), now);
+        eprintln!("decider: {what} refused: {} (logged at most once a minute)", r.word());
+    }
+}
+
 async fn report_route(State(d): State<Arc<Decider>>, Json(signed): Json<Signed>) -> Result<Json<Signed>, Refusal> {
     let res = tokio::task::spawn_blocking(move || d.report(&signed)).await.map_err(|_| Refusal::StateWrite)?;
     if let Err(r) = &res {
-        eprintln!("decider: report refused: {}", r.word());
+        log_refusal("report", *r);
     }
     res.map(Json)
 }
@@ -273,7 +308,7 @@ async fn report_route(State(d): State<Arc<Decider>>, Json(signed): Json<Signed>)
 async fn history_route(State(d): State<Arc<Decider>>, Json(signed): Json<Signed>) -> Result<Json<Signed>, Refusal> {
     let res = tokio::task::spawn_blocking(move || d.history(&signed)).await.map_err(|_| Refusal::StateWrite)?;
     if let Err(r) = &res {
-        eprintln!("decider: history request refused: {}", r.word());
+        log_refusal("history request", *r);
     }
     res.map(Json)
 }

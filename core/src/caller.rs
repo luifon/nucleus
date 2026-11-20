@@ -103,7 +103,6 @@ impl Caller {
         self.role == Role::Operator && !self.in_session && self.inbound_hop == 0
     }
 
-    /// A Nucleus session of any kind (chat, worker, other).
     /// Whether this caller may make an alert it emits with `nucleus events
     /// emit` start work (ADR-049 C11 fix round, review C11-02; C13 fix round,
     /// review C13-01): the operator at his own terminal only (no Claude
@@ -115,6 +114,7 @@ impl Caller {
         self.is_human_terminal()
     }
 
+    /// A Nucleus session of any kind (chat, worker, other).
     pub fn is_nucleus_session(&self) -> bool {
         matches!(self.role, Role::Chat { .. } | Role::UnscopedChat | Role::Worker { .. } | Role::Session { .. })
     }

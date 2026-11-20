@@ -76,7 +76,7 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
     }
     out.push_str(&format!("node: {} ({} instance)\n", local.node, local.instance.label()));
     let stored = role::load(ws).ok().flatten();
-    match gate::role_with(ws, &local, clock) {
+    match gate::role_for_display(ws, &local, clock) {
         Role::Primary { term, remaining } => {
             out.push_str(&format!("role: primary\nterm: {term}\nvalidity: {:.1} s remain\n", remaining.as_secs_f64()));
         }
@@ -84,7 +84,6 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
             let who = primary.map(|p| format!("primary {p}")).unwrap_or_else(|| "no usable primary".into());
             out.push_str(&format!("role: not primary ({who})\nterm: {term}\nvalidity: none ({})\n", why.text()));
         }
-        Role::Off => {}
     }
     if let Some(s) = &stored {
         out.push_str(&format!("highest term seen: {}\nanswer: received {}\n", s.highest_term, ago(clock.wall_ms(), s.received_at_wall)));

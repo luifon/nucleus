@@ -8169,3 +8169,109 @@ the gate fails it (seed 4).
 ### Changes for a live instance
 
 With `[swarm] enabled = false`: none.
+
+## Packages S1 and S2, fix round
+
+The review of 8afd892a, cabd21ae and d2196b71 (1 high, 3 medium, 10 low;
+two of eight mutations survived). Every finding was confirmed against the
+code; none was wrong. One mutation build reverted each high and medium fix
+and the two former surviving mutations: each test named below failed.
+
+### S1-01 (high): the waits use the stored validity
+
+The state file (format 2) stores, with T and before the answer is sent, the
+validity and the grace that answer was given with (`held_validity_ms`,
+`held_grace_ms`). The naming condition in operation waits T + the stored
+values; the hold after a start waits the start + the larger of the stored
+and the configured validity + the larger of the stored and the configured
+grace. Both apply together (the larger end). A state file without the values
+(format 1, or one `init` wrote) holds for the larger of the configured
+validity and the bound `rule::MAX_VALIDITY` = 300 s, plus the grace, and the
+decider says so at start. The settings loader refuses a validity above 300 s.
+Test: `a_lower_validity_after_a_restart_waits_for_the_old_permit` (the
+reviewer's schedule: 120 s answer, restart with 60 s, the primary silent: the
+next node is named only after T + 122 s).
+
+The decider's state fields now: format, term, primary, withdrawn, the list
+in effect (names and public keys), T (boot-clock time, boot id, wall time),
+the validity and grace of the answer at T, each node's last report number,
+the last 1 000 changes.
+
+### S1-02 (medium): every start holds
+
+Before the first term too, the decider names nobody until the start hold
+has passed (the note `restart_waiting`). `init --term-floor N` is for a lost
+or damaged state file: the new file does not know the last answer's
+validity, so the first naming after it waits the bound plus the grace (302 s
+with the defaults) from the decider's start, and the first term is above N
+(README). Test: `after_init_or_an_older_state_file_the_first_naming_waits_for_the_bound`.
+
+### S2-01 (medium): no yes-or-no "primary"
+
+`role::is_primary`, `role::role` and `intake::is_primary` are removed. A
+control tick takes a permit through the one permit function: the action
+kind `ControlTick` with `[swarm] control_tick_max` (default 40 s; refused at
+load unless `control_tick_max + send_margin < promise_for`) as its maximum
+(`gate::control_permit`, `intake::control_permit`), so it reads the answer's
+remaining validity and the promise like every other caller. intake's four
+entry points and the work tick use it; a tick without a permit does nothing
+and logs why (`intake: no control permit: <refusal>`, `work tick: no control
+permit: <refusal>`). The role for `nucleus swarm status` is
+`gate::role_for_display` only. With `[swarm]` off `gate::permit` answers
+"not in a swarm: allowed" (no deadline); that branch is the only place a
+permit without a deadline is built, and `permit_with` (the path with
+`[swarm]` on) has no `Off` case left. Tests:
+`intake_control_permit_follows_the_stored_answer_when_on` (a deadline with
+the switch on; a running promise refuses it; another primary refuses it) and
+`no_role_answer_without_a_deadline_exists` (no `fn is_primary` anywhere in
+core; a swarm function returning a role is named `*_for_display`; one
+permit without a deadline, in `permit`'s off branch).
+
+Does S2b depend on it: the outage path reads `gate::evaluate`, not the
+removed functions; the property test now gives each schedule's decider the
+start hold of a fresh state (the bound), which only delays the first naming.
+
+### C12-02r (medium): already closed
+
+7dd1e901 gates `/work/api/approve-plan`, `/release`, `/answer`, `/retry`
+and `/cancel` with the operator gate layer. Tests:
+`every_work_decision_without_the_unlock_is_refused` and
+`every_route_is_gated_or_listed_with_a_reason` (721b0b6f fixed that test's
+reading of test modules).
+
+### Low findings
+
+- S1-03: the loader refuses a grace that does not cover the clock-rate
+  difference of A1 (`validity × 1.001 < (validity + grace) × 0.999`,
+  `config::drift_covered`); with the 300 s bound and whole seconds every
+  grace passes, the check stays for the formula.
+- S1-04: the signature is checked outside the decider's lock (the key is
+  read under a short one); a refusal word is logged at most once a minute;
+  the README asks for a rate limit on the proxy.
+- S1-05: the dependency test follows `Cargo.lock` from `nucleus-decider`
+  through every dependency (path crates included).
+- S1-06: the README asks to turn the proxy's access log off for the
+  decider's host.
+- S2-02: the time this node has been named is stored with the answer
+  (`named_since_boot_ms`, kept through a term and boot), so a reporter
+  restart does not reset the tick and WhatsApp checks.
+- S2-03: a job record dated more than 5 s after now counts as no record.
+- S2-04: `Permit` has private fields and no `Clone`; only the gate builds
+  one.
+- B-01: `cmd::events::refuse_watch_source`, tested directly and checked to
+  run before the event is recorded.
+- B-02: `reminders add` takes an `AddRequest`, built only by
+  `AddRequest::new`, which refuses an agent fire unless the caller is the
+  operator's terminal; tested.
+- B-03: the misplaced doc comments are back on their items; `add`'s
+  argument list became the request (no `too_many_arguments`).
+
+### The property test
+
+Run once with 60 schedules (ten times the normal 6): see the final report
+of this round.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. A deployed decider: a first start (or
+one after `init`) names nobody for 302 s.

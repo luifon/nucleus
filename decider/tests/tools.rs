@@ -13,15 +13,34 @@ fn the_example_settings_parse() {
     assert_eq!(c.timing.validity, std::time::Duration::from_secs(60));
 }
 
-/// D-S1.1 and the task: the decider depends on nothing of nucleus-core.
+/// D-S1.1 and the task (review S1-05): nothing in the decider's resolved
+/// dependency graph (Cargo.lock, followed from nucleus-decider through
+/// every dependency, path crates included) is nucleus-core, sqlx, reqwest
+/// or reminders.
 #[test]
 fn the_decider_does_not_depend_on_nucleus_core() {
-    for manifest in ["Cargo.toml", "../swarm/proto/Cargo.toml"] {
-        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(manifest)).unwrap();
-        let deps = text.split("[dependencies]").nth(1).unwrap().split("\n[").next().unwrap();
-        for forbidden in ["nucleus-core", "sqlx", "reqwest", "reminders"] {
-            assert!(!deps.contains(forbidden), "{manifest} depends on {forbidden}");
+    let lock = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
+    let mut deps: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for pkg in lock.split("[[package]]").skip(1) {
+        let name = pkg.lines().find_map(|l| l.strip_prefix("name = \"")).map(|l| l.trim_end_matches('"').to_string()).unwrap();
+        let list: Vec<String> = pkg
+            .split("dependencies = [")
+            .nth(1)
+            .map(|d| d.split(']').next().unwrap().lines().filter_map(|l| l.trim().strip_prefix('"')).map(|l| l.split([' ', '"']).next().unwrap().to_string()).collect())
+            .unwrap_or_default();
+        deps.entry(name).or_default().extend(list);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec!["nucleus-decider".to_string()];
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
         }
+        stack.extend(deps.get(&n).cloned().unwrap_or_default());
+    }
+    assert!(seen.contains("swarm-proto") && seen.contains("axum"), "the graph was read");
+    for forbidden in ["nucleus-core", "sqlx", "reqwest", "reminders"] {
+        assert!(!seen.contains(forbidden), "the decider's closure contains {forbidden}");
     }
 }
 

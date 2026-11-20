@@ -871,8 +871,13 @@ async fn an_outage_without_its_event_gets_it_at_the_next_pass_once() {
 /// whoever calls it.
 #[test]
 fn events_emit_refuses_the_watch_source() {
+    assert!(crate::cmd::events::refuse_watch_source("watch").is_err());
+    assert!(crate::cmd::events::refuse_watch_source(" watch ").is_err());
+    assert!(crate::cmd::events::refuse_watch_source("monitor").is_ok());
+    // The command calls it before anything is recorded.
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cmd/events.rs")).unwrap();
-    assert!(text.contains("if source == crate::services::SOURCE {"));
+    let emit = text.split("Cmd::Emit {").nth(1).unwrap();
+    assert!(emit.find("refuse_watch_source(&source)?").unwrap() < emit.find("record_event_from").unwrap());
 }
 
 /// Review C3-10 (mutation f): the tick settles the operator's words left

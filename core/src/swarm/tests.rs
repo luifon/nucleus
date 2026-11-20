@@ -58,6 +58,7 @@ fn store(ws: &Path, k: &SigningKey, a: &Answer, clock: &FakeClock, highest: u64)
         sent_at_wall: clock.wall_ms(),
         received_at_wall: clock.wall_ms(),
         highest_term: highest,
+        named_since_boot_ms: None,
     };
     role::store(ws, &s).unwrap();
 }
@@ -99,7 +100,7 @@ fn the_permit_at_the_edges_of_the_remaining_validity() {
     assert!(f.permit(54).is_ok());
     assert!(matches!(f.permit(55), Err(Refusal::TooShort { term: 3, .. })), "55 + 5 = 60 is not below 60");
     f.clock.advance(30 * S);
-    assert_eq!(f.permit(24).unwrap().deadline, Some(f.clock.now() + 24 * S));
+    assert_eq!(f.permit(24).unwrap().deadline(), Some(f.clock.now() + 24 * S));
     assert!(f.permit(25).is_err());
     f.clock.advance(25 * S);
     assert!(matches!(f.permit(0), Err(Refusal::TooShort { .. })), "5 s remain: 0 + 5 is not below 5");
@@ -160,7 +161,7 @@ fn a_sleep_longer_than_the_validity_leaves_no_permit() {
     assert!(f.permit(10).is_ok());
     f.clock.advance(120 * S);
     assert_eq!(f.permit(0), Err(Refusal::Expired { term: 3 }));
-    assert!(!matches!(gate::role_with(f.ws.path(), &f.local, &f.clock), Role::Primary { .. }));
+    assert!(!matches!(gate::role_for_display(f.ws.path(), &f.local, &f.clock), Role::Primary { .. }));
 }
 
 /// After a reboot the clock base is gone: the stored answer gives no permit
@@ -171,7 +172,7 @@ fn after_a_reboot_the_stored_answer_gives_no_permit() {
     f.primary();
     f.clock.reboot("boot-2", 30 * S, 40 * S);
     assert_eq!(f.permit(0), Err(Refusal::Rebooted));
-    let Role::NotPrimary { term, .. } = gate::role_with(f.ws.path(), &f.local, &f.clock) else { panic!() };
+    let Role::NotPrimary { term, .. } = gate::role_for_display(f.ws.path(), &f.local, &f.clock) else { panic!() };
     assert_eq!(term, 3, "the highest term survives");
     f.clock.set_boot_id(None);
     assert_eq!(f.permit(0), Err(Refusal::BootIdUnknown));
@@ -233,33 +234,40 @@ fn with_swarm_off_nothing_runs_or_refuses() {
     let clock = FakeClock::new(1000 * S, 0);
     store(ws.path(), &k, &answer("node-a", Some("node-b"), 9, 1, InstanceKind::Live), &clock, 9);
     std::fs::write(ws.path().join(super::PROMISE_FILE), "garbage").unwrap();
-    assert_eq!(gate::permit(ws.path(), &act(600)).unwrap().deadline, None);
-    assert!(crate::intake::is_primary(ws.path()));
-    assert_eq!(role::role(ws.path()), Role::Off);
+    assert_eq!(gate::permit(ws.path(), &act(600)).unwrap().deadline(), None);
+    assert_eq!(crate::intake::control_permit(ws.path()).unwrap().deadline(), None, "not in a swarm: allowed");
     let local = Local::load(ws.path()).unwrap();
     assert!(matches!(report::plan(ws.path(), &local), report::Plan::Idle(_)));
     assert!(crate::cmd::swarm::status_text(ws.path(), &clock).starts_with("swarm: off"));
     // A workspace with no nucleus.toml: off.
     let empty = tempfile::tempdir().unwrap();
-    assert!(crate::intake::is_primary(empty.path()));
+    assert!(crate::intake::control_permit(empty.path()).is_ok());
     assert_eq!(SwarmConfig::default().enabled, false);
 }
 
 /// intake's question with [swarm] on: only a valid answer naming this node.
 #[test]
-fn intake_is_primary_follows_the_stored_answer_when_on() {
+fn intake_control_permit_follows_the_stored_answer_when_on() {
     let (k, _) = key();
     let ws = workspace(true, true, &k.public_key_b64());
-    assert!(!crate::intake::is_primary(ws.path()), "no answer");
+    assert_eq!(crate::intake::control_permit(ws.path()).unwrap_err(), Refusal::NoAnswer);
     let real = FakeClock::new(swarm_proto::clock::boot_now(), 0);
     real.set_boot_id(swarm_proto::clock::boot_id().as_deref());
     store(ws.path(), &k, &answer("node-a", Some("node-a"), 1, 1, InstanceKind::Test), &real, 1);
-    assert!(crate::intake::is_primary(ws.path()));
+    // 60 s of validity: a control tick of 40 s + 5 s margin fits, with a
+    // deadline (with [swarm] on there is never a permit without one).
+    let p = crate::intake::control_permit(ws.path()).unwrap();
+    assert!(p.deadline().is_some());
+    // A running promise refuses it (review S2-01: the promise is read).
+    let pr = super::promise::PromiseRecord { format: 1, boot_id: real.boot_id().unwrap(), made_at_boot_ms: swarm_proto::clock::boot_now().as_millis() as u64, length_ms: 60_000, to: "node-b".into(), to_term: 2 };
+    super::promise::store(ws.path(), &pr).unwrap();
+    assert!(matches!(crate::intake::control_permit(ws.path()), Err(Refusal::PromiseRunning { .. })));
+    std::fs::remove_file(ws.path().join(super::PROMISE_FILE)).unwrap();
     store(ws.path(), &k, &answer("node-a", Some("node-b"), 2, 1, InstanceKind::Test), &real, 2);
-    assert!(!crate::intake::is_primary(ws.path()));
-    // Unreadable settings with the switch possibly on: not primary.
+    assert!(crate::intake::control_permit(ws.path()).is_err());
+    // Unreadable settings with the switch possibly on: no permit.
     std::fs::write(ws.path().join("nucleus.toml"), "[swarm\n").unwrap();
-    assert!(!crate::intake::is_primary(ws.path()));
+    assert_eq!(crate::intake::control_permit(ws.path()).unwrap_err(), Refusal::Settings);
 }
 
 fn timing() -> crate::config::SwarmTiming {
@@ -350,7 +358,7 @@ fn fake(f: &Fx) -> FakeDecider {
 
 fn reporter<'a>(f: &'a Fx, t: &'a FakeDecider) -> Reporter<'a> {
     let (rk, _) = key();
-    Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: t, named_since: None }
+    Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: t }
 }
 
 /// The reporter stores the answer with the SEND time; an answer that comes
@@ -429,7 +437,7 @@ async fn the_report_is_about_this_node_only() {
     let cap = Capture(Default::default(), FakeDecider { term: 7, ..fake(&f) });
     let (rk, _) = key();
     let public = rk.public_key_b64();
-    let mut r = Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: &cap, named_since: None };
+    let mut r = Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: &cap };
     r.round(false).await.unwrap();
     r.round(true).await.unwrap();
     let sent = cap.0.lock().unwrap().clone();
@@ -489,7 +497,13 @@ async fn two_reporters_and_the_decider_agree() {
         );
         let cfg = nucleus_decider::config::Config::parse(&text).unwrap();
         nucleus_decider::state::init(&cfg.state_file, &cfg.list, 0, 0).unwrap();
-        let decider = std::sync::Arc::new(nucleus_decider::server::Decider::new(cfg, SigningKey::from_pkcs8(&kd_der).unwrap(), std::sync::Arc::new(swarm_proto::clock::SystemClock)));
+        // The decider on a fake clock moved past its start hold (an init
+        // state holds for the bound, review S1-02).
+        let dclock = FakeClock::new(1000 * S, swarm_proto::clock::wall_ms());
+        let decider = std::sync::Arc::new(nucleus_decider::server::Decider::new(cfg, SigningKey::from_pkcs8(&kd_der).unwrap(), std::sync::Arc::new(dclock.clone())));
+        dclock.advance(nucleus_decider::rule::MAX_VALIDITY + 3 * S);
+        // The wall clock stays the real one (the replay window).
+        dclock.jump_wall(-((nucleus_decider::rule::MAX_VALIDITY + 3 * S).as_millis() as i64));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, nucleus_decider::server::router(decider)).await.unwrap() });
@@ -509,8 +523,8 @@ async fn two_reporters_and_the_decider_agree() {
         };
         let (wa, wb) = (node_ws("node-a", true), node_ws("node-b", true));
         let (la, lb) = (Local::load(wa.path()).unwrap(), Local::load(wb.path()).unwrap());
-        let mut ra = Reporter { ws: wa.path().into(), local: la.clone(), key: ka, clock: &clock, transport: &http, named_since: None };
-        let mut rb = Reporter { ws: wb.path().into(), local: lb.clone(), key: kb, clock: &clock, transport: &http, named_since: None };
+        let mut ra = Reporter { ws: wa.path().into(), local: la.clone(), key: ka, clock: &clock, transport: &http };
+        let mut rb = Reporter { ws: wb.path().into(), local: lb.clone(), key: kb, clock: &clock, transport: &http };
         assert_eq!(ra.round(true).await.unwrap(), Round::Stored { primary: Some("node-a".into()), term: 1 });
         assert_eq!(rb.round(true).await.unwrap(), Round::Stored { primary: Some("node-a".into()), term: 1 });
         assert!(gate::permit_with(wa.path(), &la, &clock, &act(30)).is_ok());
@@ -520,7 +534,7 @@ async fn two_reporters_and_the_decider_agree() {
         let wl = node_ws("node-a", false);
         let ll = Local::load(wl.path()).unwrap();
         let (kl, _) = key();
-        let mut rl = Reporter { ws: wl.path().into(), local: ll, key: kl, clock: &clock, transport: &http, named_since: None };
+        let mut rl = Reporter { ws: wl.path().into(), local: ll, key: kl, clock: &clock, transport: &http };
         assert_eq!(rl.round(true).await.unwrap(), Round::Failed("decider-refused-403".into()));
         assert!(role::load(wl.path()).unwrap().is_none());
     })
@@ -556,4 +570,35 @@ fn the_example_swarm_settings_are_off_with_the_plans_values() {
     let (k, _) = key();
     SwarmConfig { decider_key: k.public_key_b64(), ..c.clone() }.validate().unwrap();
     assert!(SwarmConfig { decider_key: k.public_key_b64(), internet_probe: String::new(), ..c }.validate().is_err());
+}
+
+/// Review S2-02: how long this node has been named is kept with the stored
+/// answer, so a new reporter process (a restart) continues it; a term in
+/// which it is not named clears it.
+#[tokio::test]
+async fn the_named_time_survives_a_reporter_restart() {
+    let f = fx();
+    let d = fake(&f);
+    let t0 = f.clock.now();
+    reporter(&f, &d).round(true).await.unwrap();
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_since_boot_ms, Some(t0.as_millis() as u64));
+    f.clock.advance(200 * S);
+    // A new reporter (a process restart) in the same term: unchanged.
+    reporter(&f, &d).round(true).await.unwrap();
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_since_boot_ms, Some(t0.as_millis() as u64));
+    let other = FakeDecider { primary: Some("node-b"), term: 2, ..fake(&f) };
+    reporter(&f, &other).round(true).await.unwrap();
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_since_boot_ms, None);
+}
+
+/// Review S2-03: a job record dated after now (the wall clock was set back)
+/// counts as no record.
+#[test]
+fn a_job_record_from_the_future_counts_as_none() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join(super::BEATS_DIR)).unwrap();
+    std::fs::write(d.path().join(super::BEATS_DIR).join("work-tick"), "1000000").unwrap();
+    assert_eq!(super::beat::age(d.path(), super::beat::Beat::WorkTick, 990_000), None, "10 s in the future");
+    assert_eq!(super::beat::age(d.path(), super::beat::Beat::WorkTick, 997_000), Some(Duration::ZERO), "within 5 s");
+    assert_eq!(super::beat::age(d.path(), super::beat::Beat::WorkTick, 1_030_000), Some(30 * S));
 }

@@ -69,13 +69,26 @@ fn fixture() -> Fixture {
     );
     let cfg = Config::parse(&text).unwrap();
     state::init(&cfg.state_file, &cfg.list, 0, WALL0).unwrap();
+    // As if this build had answered before: the stored validity and grace
+    // make the start hold 62 s (an `init` state alone holds for the bound).
+    let Load::Ok(mut st) = state::load(&cfg.state_file) else { panic!() };
+    st.held_validity_ms = Some(60_000);
+    st.held_grace_ms = Some(2_000);
+    state::store(&cfg.state_file, &st).unwrap();
     let der = SigningKey::generate().unwrap();
     let decider_public = SigningKey::from_pkcs8(&der).unwrap().public_key_b64();
     Fixture { _dir: dir, cfg, decider_key_der: der, decider_public, clock: FakeClock::new(1000 * S, WALL0), a, b }
 }
 
 impl Fixture {
+    /// A decider started and its start hold passed (62 s).
     fn start(&self) -> Decider {
+        let d = self.restart();
+        self.clock.advance(62 * S);
+        d
+    }
+    /// A decider started now (the hold not passed).
+    fn restart(&self) -> Decider {
         Decider::new(self.cfg.clone(), SigningKey::from_pkcs8(&self.decider_key_der).unwrap(), Arc::new(self.clock.clone()))
     }
     fn answer(&self, signed: &Signed) -> Answer {
@@ -170,6 +183,7 @@ fn a_live_decider_refuses_a_test_report() {
     let mut cfg = f.cfg.clone();
     cfg.instance = InstanceKind::Live;
     let d = Decider::new(cfg, SigningKey::from_pkcs8(&f.decider_key_der).unwrap(), Arc::new(f.clock.clone()));
+    f.clock.advance(62 * S);
     let before = f.state_bytes();
     assert_eq!(d.report(&f.a.report(&f.clock, true)).unwrap_err(), Refusal::Signature);
     // The same node reporting as live is accepted, and the answer is signed
@@ -206,7 +220,7 @@ fn replays_old_reports_and_floods_are_refused() {
     f.clock.advance(60 * S);
     assert!(d.report(&f.b.report(&f.clock, true)).is_ok());
     // The replay check survives a restart: the last number is stored.
-    let d2 = f.start();
+    let d2 = f.restart();
     assert_eq!(d2.report(&r1).unwrap_err(), Refusal::Replay);
 }
 
@@ -223,7 +237,7 @@ fn a_restart_names_the_stored_primary_or_nobody_until_the_hold_passed() {
     assert_eq!(t.boot_ms, (f.clock.now() - 5 * S).as_millis() as u64);
     drop(d);
     f.clock.advance(3 * S);
-    let d = f.start();
+    let d = f.restart();
     // B first: nobody.
     let b = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
     assert_eq!((b.primary, b.note), (None, Some(Note::RestartWaiting)));
@@ -233,7 +247,7 @@ fn a_restart_names_the_stored_primary_or_nobody_until_the_hold_passed() {
     // Restart again, A dead: B only after validity + grace from the start.
     drop(d);
     let start = f.clock.now();
-    let d = f.start();
+    let d = f.restart();
     let mut first_b = None;
     for _ in 0..30 {
         let ans = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
@@ -346,4 +360,70 @@ async fn the_routes_limit_the_body_and_answer_signed_reports() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     let health = app.oneshot(axum::http::Request::get("/v1/health").body(axum::body::Body::empty()).unwrap()).await.unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+}
+
+
+/// Review S1-01: the operator lowers the validity from 120 s to 60 s and
+/// restarts the decider while the primary is silent: nobody else is named
+/// before the old answer's permit (120 s) and the grace have passed.
+#[test]
+fn a_lower_validity_after_a_restart_waits_for_the_old_permit() {
+    let f = fixture();
+    let mut long = f.cfg.clone();
+    long.timing.validity = 120 * S;
+    long.timing.takeover_after = 130 * S;
+    let d = Decider::new(long, SigningKey::from_pkcs8(&f.decider_key_der).unwrap(), Arc::new(f.clock.clone()));
+    f.clock.advance(122 * S);
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((a.primary.as_deref(), a.validity_ms), (Some("node-a"), 120_000));
+    let t = f.clock.now();
+    drop(d);
+    f.clock.advance(S);
+    // Restart with validity 60 s; A is silent from now on.
+    let d = f.restart();
+    let mut first_b = None;
+    for _ in 0..60 {
+        let ans = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+        if ans.primary.as_deref() == Some("node-b") {
+            first_b = Some(f.clock.now());
+            break;
+        }
+        f.clock.advance(5 * S);
+    }
+    let at = first_b.expect("B is named in the end");
+    assert!(at >= t + 122 * S, "B named {:?} after A's answer with 120 s validity", at - t);
+    let Load::Ok(st) = state::load(&f.cfg.state_file) else { panic!() };
+    assert_eq!((st.held_validity_ms, st.held_grace_ms), (Some(60_000), Some(2_000)), "the new answer's values are stored");
+}
+
+/// Review S1-02: after a lost state file and `init --term-floor`, the first
+/// naming waits for the bound (the earlier permit's validity is unknown);
+/// so does a state file of the build before the stored validity.
+#[test]
+fn after_init_or_an_older_state_file_the_first_naming_waits_for_the_bound() {
+    for older in [false, true] {
+        let f = fixture();
+        std::fs::remove_file(&f.cfg.state_file).unwrap();
+        state::init(&f.cfg.state_file, &f.cfg.list, 8, WALL0).unwrap();
+        if older {
+            // A format-1 file: no stored validity.
+            let text = std::fs::read_to_string(&f.cfg.state_file).unwrap().replace("\"format\":2", "\"format\":1");
+            std::fs::write(&f.cfg.state_file, text).unwrap();
+        }
+        let start = f.clock.now();
+        let d = f.restart();
+        let mut first = None;
+        for _ in 0..80 {
+            let ans = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+            if ans.primary.is_some() {
+                first = Some((f.clock.now(), ans.term));
+                break;
+            }
+            assert_eq!(ans.note, Some(Note::RestartWaiting));
+            f.clock.advance(5 * S);
+        }
+        let (at, term) = first.expect("named after the hold");
+        assert!(at >= start + crate::rule::MAX_VALIDITY + 2 * S, "older {older}: named {:?} after the start", at - start);
+        assert_eq!(term, 9, "above the floor");
+    }
 }

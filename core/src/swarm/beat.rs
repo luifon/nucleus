@@ -56,6 +56,11 @@ pub fn record(ws: &Path, beat: Beat) {
 pub fn age(ws: &Path, beat: Beat, now_wall_ms: i64) -> Option<Duration> {
     let text = std::fs::read_to_string(dir(ws).join(beat.file_name())).ok()?;
     let at: i64 = text.trim().parse().ok()?;
+    // Review S2-03: a record dated more than 5 s after now (the wall clock
+    // was set back) counts as no record, never as age 0.
+    if at > now_wall_ms + 5_000 {
+        return None;
+    }
     Some(Duration::from_millis(now_wall_ms.saturating_sub(at).max(0) as u64))
 }
 
