@@ -828,6 +828,7 @@ pub(crate) mod tests {
         let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let task = "0123456789abcdef0123456789abcdef".to_string();
         let req = |r: &str, m: &str| SpawnWorker {
+            provider: None,
             runner: Some(r.into()),
             model: Some(m.into()),
             task_id: task.clone(),
@@ -867,6 +868,7 @@ pub(crate) mod tests {
         let addr = start(state).await;
         let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let req = SpawnWorker {
+            provider: None,
             runner: Some("claude-code".into()),
             model: Some("m-cc".into()),
             task_id: "0123456789abcdef0123456789abcdef".into(),
@@ -897,10 +899,10 @@ pub(crate) mod tests {
         assert!(c.health().await.unwrap().node == "homelab");
 
         let task = "0123456789abcdef0123456789abcdef".to_string();
-        let s = c.spawn_worker(&SpawnWorker { runner: None, model: None, task_id: task.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.unwrap();
+        let s = c.spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: task.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.unwrap();
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
         // The node is full (max_sessions = 1).
-        let full = c.spawn_worker(&SpawnWorker { runner: None, model: None, task_id: task.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await;
+        let full = c.spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: task.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await;
         assert!(format!("{:#}", full.unwrap_err()).contains("503"));
 
         let off = c.submit(&s.session_id, "hello").await.unwrap();
@@ -916,16 +918,16 @@ pub(crate) mod tests {
         assert!(!host.alive.load(std::sync::atomic::Ordering::SeqCst));
         assert!(c.transcript(&s.session_id, 0).await.is_err());
         // Bad requests.
-        assert!(c.spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "short".into(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.is_err());
-        assert!(c.spawn_worker(&SpawnWorker { runner: None, model: None, task_id: task.clone(), profile: "root".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.is_err());
+        assert!(c.spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: "short".into(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.is_err());
+        assert!(c.spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: task.clone(), profile: "root".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.is_err());
         assert!(c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: task, profile: "code".into(), workdir: Some("/etc".into()), posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: task, profile: "code".into(), workdir: Some("/etc".into()), posture: FAKE_POSTURE.into() })
             .await
             .is_err());
     }
 
     fn spawn_req() -> SpawnWorker {
-        SpawnWorker { runner: None, model: None, task_id: "0123456789abcdef0123456789abcdef".into(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }
+        SpawnWorker { runner: None, model: None, provider: None, task_id: "0123456789abcdef0123456789abcdef".into(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }
     }
 
     /// ADR-049 §6 step 2: a control plane and a node of different instance
@@ -1014,7 +1016,7 @@ pub(crate) mod tests {
         let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
         let (state, host) = test_node(dir.path(), &signer, 2);
         let addr = start(state.clone()).await;
-        let spawn = SpawnWorker { runner: None, model: None, task_id: "0123456789abcdef0123456789abcdef".into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() };
+        let spawn = SpawnWorker { runner: None, model: None, provider: None, task_id: "0123456789abcdef0123456789abcdef".into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() };
 
         // A key the node does not know.
         let stranger = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
@@ -1061,7 +1063,7 @@ pub(crate) mod tests {
         let (state, host) = test_node(dir.path(), &signer, 2);
         let addr = start(state).await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let body = serde_json::to_vec(&SpawnWorker { runner: None, model: None,
+        let body = serde_json::to_vec(&SpawnWorker { runner: None, model: None, provider: None,
             task_id: "0123456789abcdef0123456789abcdef".into(),
             profile: "agentic".into(),
             workdir: None,
@@ -1135,7 +1137,7 @@ pub(crate) mod tests {
         let addr = start(state).await;
         let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let e = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "e".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: "e".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("not a UUID"), "{e:#}");

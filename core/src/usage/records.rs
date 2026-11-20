@@ -8,6 +8,7 @@ use super::pricing::Tokens;
 pub enum Vendor {
     Claude,
     Codex,
+    OpenCode,
 }
 
 impl Vendor {
@@ -15,6 +16,7 @@ impl Vendor {
         match self {
             Vendor::Claude => "claude",
             Vendor::Codex => "codex",
+            Vendor::OpenCode => "opencode",
         }
     }
 }

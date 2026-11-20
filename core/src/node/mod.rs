@@ -70,6 +70,9 @@ pub struct SpawnWorker {
     /// The task's recorded model; `None`: the program's default.
     #[serde(default)]
     pub model: Option<String>,
+    /// The dispatcher-recorded provider; nodes use their own table and .env.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 /// The state of a windowless run on a node (`GET

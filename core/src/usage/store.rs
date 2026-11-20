@@ -104,7 +104,7 @@ pub async fn load_file_state(pool: &SqlitePool, path: &str) -> Result<Option<Fil
     .await?;
     Ok(row.map(|r| FileState {
         path: path.to_string(),
-        vendor: if r.vendor == "codex" { Vendor::Codex } else { Vendor::Claude },
+        vendor: match r.vendor.as_str() {"codex"=>Vendor::Codex,"opencode"=>Vendor::OpenCode,_=>Vendor::Claude},
         session_id: r.session_id,
         subagent_id: r.subagent_id,
         dev: r.dev,

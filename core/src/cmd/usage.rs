@@ -147,7 +147,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 "all" => usage::query::VendorFilter::All,
                 "claude" => usage::query::VendorFilter::Claude,
                 "codex" => usage::query::VendorFilter::Codex,
-                other => anyhow::bail!("--vendor must be all, claude or codex (got {other})"),
+                "opencode" => usage::query::VendorFilter::Opencode,
+                other => anyhow::bail!("--vendor must be all, claude, codex or opencode (got {other})"),
             };
             let Some(pool) = usage::open_read_only(&root).await? else {
                 println!("no usage data yet — run `nucleus usage refresh`");
@@ -156,6 +157,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let sum = usage::query::summary(&pool, days, v).await?;
             println!("range: {} (dollar estimates at API prices; not billing)", sum.range.label);
             for v in &sum.by_vendor {
+                if v.vendor == "opencode" {println!("  opencode {} tokens, {} sessions; no dollar estimate",tok(v.totals.tokens),v.sessions);continue;}
                 println!(
                     "  {:<7} {:>9} tokens  ${:>10.2}  {} sessions  (cache read {}, unpriced {})",
                     v.vendor,
@@ -180,6 +182,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
             println!("models:");
             for m in sum.models.iter().take(top) {
+                if m.vendor == "opencode" {println!("  opencode {} {} tokens; no dollar estimate",m.model,tok(m.totals.tokens));continue;}
                 println!("  {:<6} {:<28} {:>9}  ${:>10.2}", m.vendor, m.model, tok(m.totals.tokens), m.totals.cost_usd);
             }
             let ws = root.to_string_lossy();

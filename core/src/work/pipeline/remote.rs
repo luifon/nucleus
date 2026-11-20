@@ -95,9 +95,13 @@ fn requirements(ctx: &Ctx, run: &Run) -> Result<Requirements> {
 /// Where `item` builds now.
 pub(super) async fn place_item(ctx: &Ctx, run: &Run, item: &store::Item, choice: &crate::models::Choice) -> Result<Place> {
     if ctx.nodes.clients.is_empty() || !ctx.nodes.cfg.enabled || item.kind == "resolve" {
-        return Ok(Place::Local);
+        return Ok(if choice.runner == crate::runner::RunnerId::OpenCode && cfg!(target_os = "macos") {Place::Wait("waiting for a Linux node for the third runner".into())} else {Place::Local});
     }
-    let reqs = requirements(ctx, run)?;
+    let mut reqs = requirements(ctx, run)?;
+    if choice.runner == crate::runner::RunnerId::OpenCode {
+        if reqs.os.as_deref().is_some_and(|os|os != "linux") {return Ok(Place::Wait("the third runner requires Linux".into()));}
+        reqs.os = Some("linux".into());
+    }
     let local = tasks::control_plane_report(&ctx.nodes.cfg, &ctx.tasks_db).await?;
     let avoid = avoided(ctx, item.id).await?;
     // The control plane's build command: a node is a candidate only when it
@@ -532,6 +536,14 @@ mod tests {
     }
 
     #[test]
+    fn third_runner_nodes_must_report_linux_and_the_runner() {
+        let choice=crate::models::Choice{provider:Some("fictional".into()),runner:crate::runner::RunnerId::OpenCode,model:Some("model-x".into()),position:0,why:String::new()};
+        let mut c=caps("node",1,0,&[]);c.os="macos".into();c.runners=vec!["opencode".into()];
+        assert!(!node_starts(&choice,&c));c.os="linux".into();assert!(node_starts(&choice,&c));
+        c.runners.clear();assert!(!node_starts(&choice,&c));
+    }
+
+    #[test]
     fn placement_cases() {
         let none = Requirements::default();
         let cargo = Requirements::parse("toolchain:cargo").unwrap();
@@ -565,6 +577,7 @@ mod tests {
 /// model) on every node; any other choice only on a node whose report lists
 /// the choice's runner (a node of an older build reports none).
 pub(super) fn node_starts(choice: &crate::models::Choice, caps: &crate::node::capabilities::Capabilities) -> bool {
+    if choice.runner == crate::runner::RunnerId::OpenCode && caps.os != "linux" {return false;}
     (choice.runner == crate::runner::RunnerId::ClaudeCode && choice.model.is_none())
         || caps.runners.iter().any(|r| r == choice.runner.as_str())
 }

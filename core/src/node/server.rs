@@ -176,7 +176,7 @@ pub fn check_choice(req: &SpawnWorker, runners: &[String]) -> std::result::Resul
         Some(m) => {
             let ok = m.chars().count() <= MAX_MODEL_ID_CHARS
                 && m.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-                && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']'));
+                && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']') || (runner == crate::runner::RunnerId::OpenCode && c == '/'));
             if !ok {
                 return Err(refuse("the model id is not a model id (at most 100 characters of letters, digits, . _ - [ ])".into()));
             }
@@ -385,20 +385,20 @@ impl SessionHost for LiveHost {
         // recorded.
         if req.runner.is_some() || req.model.is_some() {
             let (runner, model) = check_choice(req, &self.runners().await).map_err(|why| anyhow::anyhow!(why))?;
-            p = p.runner_and_model(runner, model);
+            p = p.runner_and_model(runner, model).provider(req.provider.clone());
         }
         if !p.spawn_options().runner.supports(crate::runner::Operation::Window) {
             let runner = p.spawn_options().runner;
             let mut p = p.program(crate::tasks::windowless_program(&self.settings, &self.workspace_root, runner).await?);
             let model = Some(p.spawn_options().model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into()));
-            for (k, v) in crate::runner::codex::extra_env(&self.settings.agents.codex_env, |k| std::env::var(k).ok())? {
+            for (k, v) in if runner == crate::runner::RunnerId::Codex {crate::runner::codex::extra_env(&self.settings.agents.codex_env, |k| std::env::var(k).ok())?} else {Vec::new()} {
                 p = p.env(k, v);
             }
             // Inside Nucleus's command sandbox (review C3-03), as on the
             // control plane.
             let program = p.spawn_options().program.as_ref().map(|x| x.path.clone()).unwrap_or_default();
             let read_only = !crate::runner::codex::writes_checkout(p.spawn_options());
-            let (rs, private) = crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref(), read_only)?;
+            let (rs, private) = if runner == crate::runner::RunnerId::OpenCode {crate::runner::opencode::sandbox(p.spawn_options())?} else {crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref(), read_only)?};
             let p = p.runner_sandbox(rs);
             let (session, _) = p.spawn().await?;
             if let Some(g) = session.run_group() {
@@ -485,6 +485,9 @@ impl SessionHost for LiveHost {
         let mut r = vec![crate::runner::RunnerId::ClaudeCode.as_str().to_string()];
         if crate::tasks::windowless_program(&self.settings, &self.workspace_root, crate::runner::RunnerId::Codex).await.is_ok() {
             r.push(crate::runner::RunnerId::Codex.as_str().to_string());
+        }
+        if crate::tasks::windowless_program(&self.settings, &self.workspace_root, crate::runner::RunnerId::OpenCode).await.is_ok() {
+            r.push(crate::runner::RunnerId::OpenCode.as_str().to_string());
         }
         r
     }
@@ -2201,6 +2204,7 @@ pub(crate) mod tests {
         let req = |r: Option<&str>, m: Option<&str>| SpawnWorker {
             runner: r.map(Into::into),
             model: m.map(Into::into),
+            provider: None,
             task_id: "0".repeat(32),
             profile: "code".into(),
             workdir: None,
@@ -2371,7 +2375,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let (state, host) = test_node(dir.path(), &signer, 2);
-        let s = host.spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "a".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() }, dir.path()).await.unwrap();
+        let s = host.spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: "a".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() }, dir.path()).await.unwrap();
         let id = s.session_id().to_string();
         state.sessions.lock().await.insert(
             id.clone(),
@@ -2469,7 +2473,7 @@ pub(crate) mod tests {
         }));
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "c".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: "c".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2557,7 +2561,7 @@ pub(crate) mod tests {
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         assert_eq!(c.capabilities().await.unwrap().free_sessions(), 0);
         let e = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("503"), "{e:#}");
@@ -2573,7 +2577,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let e = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: "looser".into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: "looser".into() })
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("409"), "{e:#}");
@@ -2720,7 +2724,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2844,7 +2848,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2918,7 +2922,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -3036,7 +3040,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, provider: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();

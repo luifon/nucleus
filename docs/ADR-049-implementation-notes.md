@@ -11560,3 +11560,346 @@ passed `tools/check-secrets.sh`; no worktree-local Cargo target was created.
 No test, pairing command, diagnostic or operator step connected to WhatsApp,
 a model provider, another machine, or installed/registered a service. The
 remaining real-device F4/S14 acceptance is explicitly left to the operator.
+
+## Package C7: the third runner
+
+OpenCode V2 is the third program, behind `Session::spawn` and `AgentRun`.
+No provider was selected and no real program or provider was run. D7.1
+(provider selection and its terms) and D7.3 (the first real call) remain the
+operator's decisions. The example's provider is invented and its endpoint is
+localhost. The program was not installed on the build machine.
+
+### Start, confinement, choice and result
+
+- `[agents] opencode_bin` is the operator's canonical absolute executable
+  path; `opencode_sha256` is its lowercase SHA-256. Both are required. The
+  runner checks the hash immediately before **each** start, including
+  `--version`, whose five-second bounded output must be a stable numeric
+  `2.minor.patch`. Another major or an unrecognized format is
+  `task-runner-version`. A new major requires reading the allowlist again.
+- The process starts with an argument vector, no shell:
+  `run --standalone --format json --model <provider>/<recorded-model>`.
+  Its one brief (including the system text) goes on **standard input**, which
+  is then closed. No prompt is put in a command line. The start and each
+  prompt use exactly Codex's permit helper, `claude_session::session_permit`:
+  `SessionStart` / `SESSION_START_MAX` (10 seconds), and `SessionPrompt` /
+  zero. The primary's signed placement is the same exemption as C3.
+- Every process, the version check included, is wrapped by
+  `sandbox::command::wrapped_program`, put in its own process group and given
+  `NUCLEUS_WORK_COMMAND`. A task records the run group in its row, as in C3;
+  cancellation, timeout, normal completion, drop and the existing sweep end
+  the marked group. The private server inherits that group and marker.
+- No line of `core/src/sandbox/command.rs` changed: **zero sandbox argument
+  lines changed**, on Linux or macOS. C3's runner profile is reused without
+  widening it. Reads are default-deny (system runtime paths and the pinned
+  program's folder); only the clone and this run's mode-0700 private folder
+  are writable, and the temporary folder is private. The instance's `.env`,
+  memory, other clones and credential folders are outside that read set.
+  Linux still shares host networking and its abstract Unix sockets, the C3
+  limitation; the filesystem socket paths of the host are absent.
+- On macOS this runner always refuses with `task-runner-platform`, even with
+  `windowless_runners_on_macos = true`: its private server requires a
+  loopback connection, which that runner profile denies. The coordinator
+  ruled this after the transport check; Codex's opt-in rule is unchanged.
+  A macOS node does not report this runner. Placement also checks the node's
+  OS and requires Linux; without a Linux placement the item waits before a
+  task is claimed, so this is not an attempt.
+- Each `[[models.provider]]` for it has `runner = "opencode"`,
+  `main_vendor = false`, a required `no_training` record, explicit allowed
+  model ids, `max_sessions >= 1` (the example starts at one), `endpoint`, and
+  `key_env = "NUCLEUS_<PROVIDER>_API_KEY"`. Default-model selection is refused.
+  The credential is read only from this instance's `.env` through the
+  settings module's dotenv reader; there is no inherited-key fallback.
+  The initial protocol is the program's built-in compatible HTTP runtime
+  (`@opencode/ai/providers/openai-compatible`), not a selected provider.
+- Load validation and `models::choose` exclude this runner from lead/hard,
+  including a table fabricated in memory with `main_vendor = true`.
+  `models::choose` reuses the session-limit fallback/wait rule; the count is
+  of queued/running dispatcher-owned pipeline task links, never caller
+  links. The C2 approval check requires main vendors for every item's level,
+  so a simple plan that may use this runner waits for the operator. Gate
+  facts also inspect every builder's recorded runner: a run that used this
+  runner is never merged by code (D7.2), even if later turns used another.
+- Instance check adds **Low-cost providers**. All configured third-runner
+  endpoints, including unused providers, must be literal localhost,
+  `127.0.0.1` or `::1` in a test instance; a public endpoint makes the row ON
+  and refuses the instance. The same endpoint check runs before every
+  version/start, and the generated config must still match that selection.
+- The answer comes only from stdout JSON `text` events. Tool and reasoning
+  events are discarded, text is bounded at 256 KiB, and the task applies its
+  existing 60,000-character result bound. Malformed/oversized records fail
+  closed. Stdout `error` events (V2's failure format), or bounded stderr of
+  a failed process, map closed login/limit/model lists to
+  `task-runner-login`, `task-runner-limit`, `task-model-unavailable`; other
+  failures are `task-runner-failed`. Successful answer text mentioning those
+  words is still an answer. No raw provider error is copied into the reason.
+
+### The exact environment and configuration
+
+`runner::opencode::environment` clears the environment and permits exactly:
+`PATH=/usr/bin:/bin`, private `HOME`, `TMPDIR`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `OPENCODE_CONFIG_DIR`,
+`OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`,
+`OPENCODE_DISABLE_MODELS_FETCH=1`, `LANG=C.UTF-8`, the group marker,
+`NUCLEUS_SESSION`, optional `NUCLEUS_AGENT`, `USER` and `LOGNAME` through the
+shared account/identity builder, and the selected provider's **one** key
+variable. No host home, config, proxy, alternative credential or arbitrary
+caller variable passes. The fake script's shell sets its own `PWD`, `SHLVL=1` and `_`;
+the test checks these separately from the exact passed environment.
+
+The mode-0600 `config/opencode.json` under the run's private folder has one
+provider and one model, that provider's endpoint and environment-variable
+name (never the key value). The complete byte fixture is
+`core/testdata/opencode-config.json`. Keys and sources:
+
+| Key / rule | Purpose | Definition read 2026-11-20 |
+| --- | --- | --- |
+| `model`, `default_agent = "build"` | Recorded provider/model, default builder only | https://opencode.ai/docs/config/ |
+| `providers.<id>.env`, `.package`, `.settings.baseURL`, `.models` | One custom provider, its key variable, native HTTP runtime, one model | https://opencode.ai/docs/providers/ |
+| `plugins = ["-*", <exact built-in ids>]`, `policies` | Deny all first, then exact allows; new built-ins/external packages default denied | https://opencode.ai/docs/plugins/ and https://opencode.ai/docs/policies/ |
+| `provider.use` and `integration.use` deny-all then the selected id; `integration.connect` deny-all | No catalog/default/Console provider or new connection | https://opencode.ai/docs/policies/ |
+| `mcp.use`, `skill.use`, `websearch.use` deny-all | No MCP, skill discovery or search | https://opencode.ai/docs/policies/ |
+| `permissions` deny-all then read/edit/shell | No question, subagent, web tools or external-directory permission; the OS sandbox confines shell/files | https://opencode.ai/docs/permissions/ |
+| `mcp.servers = {}`, `commands = {}`, `agents = {}`, `skills = []`, `instructions = []` | No configured servers, custom commands, custom agents or instruction/skill sources | https://opencode.ai/docs/config/ |
+| `update = "disable"`, `share = "disabled"`, `warming = false` | No update check, sharing or keep-warm requests | https://opencode.ai/config.json and https://opencode.ai/docs/config/ |
+| `snapshots = false`, `formatter = false`, `lsp = false`, `websearch = false` | No snapshot/formatter/language-server/search startup | https://opencode.ai/config.json |
+
+There is no separate hooks key or telemetry-disable key in the current V2
+schema. External hooks are prevented by disabling external plugins and
+project/host configuration; no undocumented telemetry key was invented.
+The two unavoidable built-ins below are the documented exception to the
+original “no plugins” requirement. The coordinator additionally allowed a
+closed list of V2's built-in machinery: disabling every removable plugin
+also disables the configured provider and the file/shell tools themselves.
+No user plugin or hook is loaded. Program-supplied default agents exist,
+but no custom agent/mode is configured and subagent use is denied.
+
+The single allowlist is `runner::opencode::BUILTINS`. All following source
+paths are under the official source tree
+https://github.com/anomalyco/opencode/tree/dev/packages/core/src (read
+2026-11-20); these are source statements, not verified program behaviour.
+
+| Allowed id | Source path | Effect; network/program startup by itself |
+| --- | --- | --- |
+| `opencode.config.policy` | `config/plugin/policy.ts` | Mandatory policy enforcement; no network request or child program |
+| `opencode.provider.opencode` | `plugin/provider/opencode.ts` | Mandatory Console connection/provider; can contact the program vendor's hosted Console and download its supplied configuration/skills when connected; no child program found in the read source; this private home has no saved Console connection and `integration.use/connect` denies it; no separate plugin-disable key exists for it |
+| `opencode.config.provider` | `config/plugin/provider.ts` | Registers the configured model/provider and its environment-key method; selected provider requests use its endpoint; no autonomous other-host fetch or child program in this plugin |
+| `opencode.agent` | `plugin/agent.ts` | Registers the built-in default agent and standard internal agents; no autonomous network/program start; subagent tool absent and permission denied |
+| `opencode.config.agent` | `config/plugin/agent.ts` | Applies configured model/permissions; no network/program start; no custom definitions in this config |
+| `opencode.config.shell` | `config/plugin/shell.ts` | Sets shell selection; no autonomous network/program start |
+| `opencode.tool.read` | `tool/plugin/read.ts` | File reads on a tool request; no autonomous network/program start |
+| `opencode.tool.write` | `tool/plugin/write.ts` | File writes on a tool request; formatter disabled; no autonomous network/program start |
+| `opencode.tool.edit` | `tool/plugin/edit.ts` | File edits on a tool request; formatter disabled; no autonomous network/program start |
+| `opencode.tool.patch` | `tool/plugin/patch.ts` | File patching on a tool request; no autonomous network/program start |
+| `opencode.tool.shell` | `tool/plugin/shell.ts` | Starts commands requested by the builder inside the same sandbox; those commands can use the network; no autonomous other-host request |
+
+The glob/grep plugins are deliberately excluded: the official source
+`ripgrep/binary.ts` (same tree/date) downloads a missing ripgrep executable
+from a release host and runs an extraction program. That would make a
+plugin contact a host other than the selected endpoint. The builder can
+use the confined shell's system `find`/`grep` instead; the configuration
+fixture denies glob/grep plugins and their tool permissions.
+
+### Written from documentation or source, to verify on the test instance
+
+Every row was read **2026-11-20** and is **not verified by a real program
+run**. These are prerequisites for enabling this runner, not completed
+acceptance. Linux confinement claims remain the existing C3 Linux evidence;
+this package's Linux tests must be run on Linux.
+
+| Check | Page/source address | Written behaviour / remaining verification |
+| --- | --- | --- |
+| V1 | https://opencode.ai/docs/cli/commands/ and https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/index.ts | `--version` reports the release; numeric stable V2 format is the runner's accepted contract; inspect the installed output before pinning |
+| V2 | https://opencode.ai/docs/cli/commands/ and https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/run/run.ts | `run --standalone --model ... --format json`; one prompt through stdin to EOF; no real readiness/completion tested |
+| V3 | https://opencode.ai/docs/cli/web/ and https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/services/standalone.ts | Standalone starts `serve --stdio --port 0`, chooses a localhost TCP port, creates a random 32-byte password and uses Basic auth; stdio is readiness/ownership-lease transport, not the request transport; no selectable Unix socket or fixed standalone port found |
+| V4 | https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/server-process.ts | Server binds localhost, receives the generated password, removes password variables from later tool environments, and ends when its owning pipe closes; verify group/marker inheritance and that no server remains after done/cancel/timeout |
+| V5 | https://opencode.ai/docs/config/ and https://github.com/anomalyco/opencode/blob/dev/packages/core/src/config/discovery.ts | Global/project/system configuration locations; private HOME/XDG and disabled project discovery must prevent host/project config, plugins, hooks, MCP, custom commands and agents from loading |
+| V6 | https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/server-process.ts and https://github.com/anomalyco/opencode/blob/dev/packages/util/src/global.ts | The three `OPENCODE_DISABLE_*` controls and `OPENCODE_CONFIG_DIR`; private cache/data/state/temp locations; verify actual disk writes and missing-key behaviour |
+| V7 | https://opencode.ai/docs/plugins/, https://opencode.ai/docs/policies/ and https://github.com/anomalyco/opencode/blob/dev/packages/core/src/plugin/internal.ts | Exact built-in allowlist, mandatory exceptions, policy order and default deny; verify no extra plugin loads and that the configured provider/basic tools still work |
+| V8 | https://opencode.ai/config.json and https://opencode.ai/docs/config/ | Update/sharing/warming/formatters/LSP/snapshots disabled; no telemetry key defined; verify no unintended startup connection |
+| V9 | https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/run/noninteractive.ts | JSON `text` events carry text; errors are stdout `error` events and exit 1; other nonzero exits fail generically; closed login/limit/model phrases must be compared with actual errors |
+| V10 | https://opencode.ai/docs/cli/commands/ and https://github.com/anomalyco/opencode/blob/dev/packages/schema/src/token-usage.ts | Usage is recorded by the program (stats/database) and stdout `step_finish` contains input/output/reasoning/cache read/write; verify parser units, text-event framing and one record per assistant message |
+| V11 | https://opencode.ai/docs/network/ and https://opencode.ai/docs/cli/web/ | A local client without the server password is refused; on Linux an unsandboxed process of the same OS user can inspect the server's initial environment and obtain its password and provider key; verify 401 without password and process visibility inside/outside the sandbox |
+
+Linux shares host networking, so other local processes can reach the private
+server's TCP listener. Authentication, not network isolation, protects it:
+with the password a client could direct work in the clone using the provider
+key. **Code the builder runs inside this process can read the provider key
+variable and use the network.** It can also inspect the server's initial
+environment/password as far as the sandbox's process visibility permits.
+Earlier Linux runs measured host processes invisible inside the sandbox;
+this run's server remains visible **from outside** to an unsandboxed process
+of the same user, which can already read that user's `.env`. This exposure
+is the cost accepted in D7.2, not a claim of credential isolation.
+
+### Usage and tests
+
+Only normalized `step_finish` metadata (Nucleus run id, message id, time,
+working folder, recorded model, token numbers) is retained under
+`memory/opencode-run-usage`. The run's private database/logs are removed.
+`usage refresh` reads those files through its existing no-follow discovery,
+transaction and deduplication path, as for Codex. V2 reasoning is separate
+from output, so it is added to output and also kept as the reasoning subset.
+V2 cache writes have no duration, so they use the existing combined cache-write
+count (the five-minute storage lane, without a price). Each completed step
+is retained as it arrives, including steps before a timeout or cancellation.
+No reported cost is retained and pricing never applies to `vendor=opencode`,
+even with a matching price override. The usage page/CLI label its tokens and
+state that there is no dollar estimate. Dashboard API and web deploy together.
+Nodes need the same provider entry in their workspace-root `nucleus.toml`,
+the pin in the daemon settings and their workspace-root `.env` key; no key is
+sent in the signed spawn request, only the recorded provider name/model.
+
+New tests cover a pinned fake program, one stdin prompt, exact arguments,
+config bytes, full environment, successful stdout text versus named error
+events, output bounds, version/hash refusals, timeout and cancel cleanup,
+macOS refusal with either setting, the provider session limit, level rule,
+operator plan approval, merge refusal, instance row, and deduplicated token
+usage without a dollar estimate. Async tests have local deadlines, and all
+commands have outer time limits. The complete core and touched filters,
+web/API tests and secret/invariant checks are recorded below after the runs.
+The Claude Code/Codex argument tests and runner implementations are unchanged;
+only a `provider: None` initializer was needed in their existing test options.
+
+The Linux-only filter for another worker (use an isolated target folder,
+`CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache`, at most six jobs, and a time
+limit on each command):
+
+```text
+cargo test -p nucleus-core --lib -- runner::opencode
+cargo test -p nucleus-core --lib -- tasks::tests::linux_third_runner_task_reaches_done_and_cleans_its_private_home
+cargo test -p nucleus-core --lib -- sandbox::command
+cargo test -p nucleus-core --lib -- third_runner
+```
+
+The listener test requires the Linux image's `/usr/bin/python3`; it starts
+only a local fake TCP listener and checks its disappearance after completion,
+timeout and cancel. No Linux test result is claimed from the macOS build.
+
+### Changes for a live instance and operator steps
+
+Nothing routes to this runner until the operator adds it to the model table.
+There is no migration. Existing Claude Code/Codex starts retain their arguments.
+The new provider limits/endpoint/key fields apply only to the third runner.
+
+1. On the **Linux test instance**, install a current stable V2 program by the
+   operator's usual method; inspect `--help`, `run --help` and `--version`
+   (V1/V2), record its canonical path and SHA-256 in `[agents] opencode_bin`
+   and `opencode_sha256`; confirm another major/changed file is refused.
+2. Choose the provider (D7.1), read its actual no-training terms and record
+   source/date. Add its entry with `main_vendor = false`, explicit allowed
+   model ids, `max_sessions = 1`, endpoint and key-variable name; put its
+   pinned model first in simple's entries with reason/review date. Keep lead
+   and hard on main vendors. First use a **local fake endpoint**, never a
+   real provider without the operator's D7.3 decision.
+3. Put that one credential in this instance's `.env`; confirm a missing key
+   fails with the named login reason and another inherited key does not help
+   (V6). Install/pin/configure separately on every Linux node used.
+4. Run `instance check`: localhost is allowed; a public endpoint is ON and
+   refuses the test instance. Restore localhost. Confirm macOS refuses even
+   with its windowless opt-in and never advertises this runner.
+5. Before the one simple run, verify the generated private config/environment,
+   private disk locations and absence of project/global config, MCP, hooks,
+   external plugins, custom commands/agents and Console connection (V5–V8).
+   Check the exact built-in allowlist against this installed V2 release.
+6. Check private server transport/password/401 without credentials (V3/V11),
+   ownership-pipe behaviour and marker/group inheritance (V4), and the stated
+   process/environment visibility from inside and outside the sandbox (V11).
+   The builder code can read the provider key and use the network.
+7. Start a one-item simple run against a scratch remote and approve its plan;
+   verify stdin, final stdout JSON, exit status, named limit/login errors
+   with the fake endpoint, and bounded stored text (V2/V9). Hold it running;
+   a second simple task must take its fallback or wait at the provider's one
+   session without using an attempt. Check no server remains after normal
+   completion, task cancellation and its runtime limit (V4).
+8. Refresh usage, compare retained token metadata with the program's own
+   records/stats, repeat refresh without double counting, and confirm no
+   dollar estimate (V10). Remove all per-run private files after the run.
+9. Only after the operator decides D7.3, make the first real provider call
+   from the test instance under that explicit authorization, then record the
+   result and the completed V1–V11 checks before routing live work there.
+
+### Where the plan differed and decisions beyond it
+
+O6 originally blocked C7 until provider selection; the task authorized building
+the generic mechanism with D7.1 still open. V2's compulsory plugins and its
+plugin-based core contradict a literal “no plugins”; the coordinator ruled
+mandatory exceptions and a closed built-in allowlist. Its authenticated private
+HTTP server contradicts assuming a socket-free windowless process: the
+coordinator ruled Linux-only, with no widening of macOS loopback access.
+The compatible native HTTP runtime, explicit third-runner model/cap fields,
+stable numeric V2 version acceptance, bounded stdout event/usage processing,
+and token-only accounting are the implementation choices beyond the plan.
+A password is generated by the program per run, not by Nucleus; no password
+is logged or placed in Nucleus's settings, task row or argv.
+
+
+### Verification results (macOS, 2026-11-20)
+
+Builds used `CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache`, this checkout's
+exclusive `$HOME/nucleus-wt-target-c7`, `nice -n 10` and at most six jobs.
+Free space was checked before the complete run (above 60 GB throughout).
+Dependencies for the web package were installed only in this checkout with
+`npm ci --offline`, using a copied cache under the task's scratch folder;
+no program, global package or service was installed.
+
+- Complete core library, once, six test threads, 2,400-second outer limit:
+  **1,741 passed, 8 failed, 18 ignored**, 1,454.27 seconds. The long directed
+  schedule simulation completed within its own and the command's limits.
+  One failure was this package's fake-shell environment assertion: the shell
+  adds `SHLVL=1`; the exact passed environment now checks separately from
+  shell-created variables, with fixed fictional account names. That test
+  passed in the subsequent touched filter. No runtime environment was widened.
+- Touched core filters (runner, models, tasks, usage, node, instance, sessions,
+  third-runner gates/placement and invariants), one test thread:
+  **367 passed, 6 failed**, 1,394 filtered out, 333.87 seconds. All five
+  OpenCode tests passed; all six failures were existing session-start tests.
+- Final focused run after the EOF/output fix: **14 passed**, including all
+  five fake-program tests, third-runner rules/usage/approval and all three
+  Rust invariants, with one test thread and a 600-second outer limit.
+  The bounded-output test also rejects malformed or oversized final records
+  without a newline after an otherwise valid answer.
+- Dashboard library: **203 passed**. Web: **303 passed in 26 files**;
+  `npm run build` passed (only the existing bundle-size advisory).
+  `npm run check:api` passed after generating/staging the API changes
+  (100 core, 98 dashboard and 2 reminder binding exports).
+- Rust's model-id, outward-site and process-spawn inventories passed, as did
+  the WhatsApp outward-site test (**1 passed**). Both the staged and working
+  diff passed `tools/check-secrets.sh`; `git diff --check` passed.
+
+The coordinator required each of the nine other distinct failures to run
+alone three times, with none of this worker's builds running and a
+180-second outer limit per invocation. These are the actual pass counts;
+there was no retry until green and no existing assertion or readiness limit
+was changed:
+
+| Test | Alone passes / 3 | Result under the coordinator's rule |
+| --- | --- | --- |
+| `claude_session::tests::a_resumed_conversation_quoting_failing_screens_starts` | 0 | Failed alone; healthy resumed screen did not become ready within 2 seconds |
+| `claude_session::tests::the_auto_mode_notice_is_waited_out_without_a_key` | 0 | Failed alone; the start did not become ready within 2 seconds |
+| `claude_session::tests::the_added_directory_confirmation_fails_at_once` | 1 | Failed alone; first two elapsed-time assertions reported 35.866 and 27.878 seconds against a 10-second limit |
+| `claude_session::tests::not_logged_in_fails_the_start_at_once_and_closes_the_window` | 3 | Timing, passes alone |
+| `claude_session::tests::a_recorded_choice_is_not_relaunched_on_the_fallback_model` | 3 | Fails under load, passes alone |
+| `claude_session::tests::a_tmux_server_started_without_user_gets_it` | 3 | Fails under load, passes alone |
+| `work::pipeline::tests::run::a_run_that_stops_waiting_keeps_no_usage_wait` | 3 | Fails under load, passes alone |
+| `work::pipeline::tests::run::a_stale_reading_starts_one_probe_whose_reading_decides` | 3 | Fails under load, passes alone |
+| `work::pipeline::tests::run::draft_pr_pushes_the_run_branch_and_opens_a_draft_pull_request` | 3 | Fails under load, passes alone |
+
+The full-run pipeline failure messages, before isolation, were respectively
+“the lead is still answering”, probe count `0` instead of `1`, and
+`Some(Building)` instead of `Some(Reviewing)`. The touched-filter fallback
+failure was “TUI did not become ready within 20 s”; the account test read an
+empty value instead of the OS account. All five additional tests passed all
+three isolated attempts, so the coordinator's conditional base-checkout
+comparison was not triggered. The three known session timing tests above
+remain failures under its explicit rule; they are reported, not claimed as
+passing or silently reclassified. No existing session test or runner was
+changed to accommodate them.
+
+No real OpenCode run, Linux sandbox/listener/task execution or provider call
+was made. Those checks, D7.1 and D7.3 remain with the operator and the Linux
+verification worker. Existing tests changed only for required struct fields
+(`provider: None`, `endpoint: None`, `key_env: None`); the outward inventory
+includes the new guarded start/prompt, and web filter assertions now include
+the third runner. Existing Claude Code/Codex argument and environment
+assertions are unchanged.

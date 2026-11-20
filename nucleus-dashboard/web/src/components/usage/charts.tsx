@@ -13,6 +13,7 @@ import { heatStep, niceTicks, type Metric, formatMetric, formatTick, type Stacke
 export const COLOR = {
   claude: "var(--color-nucleus-accent)",
   codex: "var(--color-nucleus-faint)",
+  opencode: "var(--color-status-up)",
   grid: "var(--color-nucleus-border)",
   surface: "var(--color-nucleus-surface)",
   text: "var(--color-nucleus-text)",
@@ -134,7 +135,7 @@ export function StackedColumns({
   const padT = 8;
   const plotW = Math.max(0, width - padL - 4);
   const plotH = height - padB - padT;
-  const max = Math.max(0, ...rows.map((r) => r.claude + r.codex));
+  const max = Math.max(0, ...rows.map((r) => r.claude + r.codex + r.opencode));
   const ticks = niceTicks(max);
   const top = ticks[ticks.length - 1] || 1;
   const n = Math.max(rows.length, 1);
@@ -146,7 +147,7 @@ export function StackedColumns({
   return (
     <div ref={(el) => { ref.current = el; tip.wrap.current = el; }} className="relative w-full">
       {width > 0 && (
-        <svg width={width} height={height} role="img" aria-label="usage per period, Claude and Codex stacked">
+        <svg width={width} height={height} role="img" aria-label="usage per period, Claude, Codex and OpenCode stacked">
           {ticks.map((t) => (
             <g key={t}>
               <line x1={padL} x2={width - 4} y1={y(t)} y2={y(t)} stroke={COLOR.grid} strokeWidth={1} />
@@ -160,6 +161,7 @@ export function StackedColumns({
             const x = cx - barW / 2;
             const hClaude = (r.claude / top) * plotH;
             const hCodex = (r.codex / top) * plotH;
+            const hOpenCode = (r.opencode / top) * plotH;
             const gap = hClaude > 0 && hCodex > 0 ? 2 : 0;
             const base = padT + plotH;
             const body = (
@@ -167,7 +169,8 @@ export function StackedColumns({
                 <div className="mb-1 text-[var(--color-nucleus-faint)]">{bucketLabel(r.bucket)}</div>
                 <TipRow color={COLOR.claude} value={formatMetric(metric, r.claude)} label="claude" />
                 <TipRow color={COLOR.codex} value={formatMetric(metric, r.codex)} label="codex" />
-                <TipRow value={formatMetric(metric, r.claude + r.codex)} label="total" />
+                <TipRow color={COLOR.opencode} value={formatMetric(metric, r.opencode)} label="opencode" />
+                <TipRow value={formatMetric(metric, r.claude + r.codex + r.opencode)} label="total" />
               </>
             );
             return (
@@ -184,6 +187,7 @@ export function StackedColumns({
                     fill={COLOR.codex}
                   />
                 )}
+                {hOpenCode > 0 && <path d={topRounded(x, base - hClaude - hCodex - hOpenCode - gap, barW, hOpenCode)} fill={COLOR.opencode} />}
                 <rect
                   x={padL + slot * i}
                   y={padT}

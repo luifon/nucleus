@@ -1795,7 +1795,7 @@ pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
 async fn with_recorded_choice(pool: &SqlitePool, task_id: &str, profile: SessionProfile) -> Result<SessionProfile> {
     let links = choice_links(pool, task_id).await?;
     Ok(match crate::models::recorded(&links)? {
-        Some((runner, model)) => profile.runner_and_model(runner, model),
+        Some((runner, model)) => profile.runner_and_model(runner, model).provider(links.iter().find(|(k,_)| k == crate::models::PROVIDER_LINK).map(|(_,v)|v.clone())),
         None => profile,
     })
 }
@@ -1805,12 +1805,13 @@ async fn with_recorded_choice(pool: &SqlitePool, task_id: &str, profile: Session
 async fn choice_links(pool: &SqlitePool, task_id: &str) -> Result<Vec<(String, String)>> {
     Ok(sqlx::query_as(
         "SELECT l.rel, l.target FROM task_links l JOIN tasks t ON t.id = l.task_id
-          WHERE l.task_id = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND l.rel IN (?2, ?3, ?4)",
+          WHERE l.task_id = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND l.rel IN (?2, ?3, ?4, ?5)",
     )
     .bind(task_id)
     .bind(crate::work::levels::LEVEL_LINK)
     .bind(crate::models::RUNNER_LINK)
     .bind(crate::models::MODEL_LINK)
+    .bind(crate::models::PROVIDER_LINK)
     .fetch_all(pool)
     .await?)
 }
@@ -1884,7 +1885,7 @@ async fn drive_session(
     if !profile.spawn_options().runner.supports(crate::runner::Operation::Window) {
         let runner = profile.spawn_options().runner;
         let mut profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
-        for (k, v) in crate::runner::codex::extra_env(&settings.agents.codex_env, |k| std::env::var(k).ok())? {
+        for (k, v) in if runner == crate::runner::RunnerId::Codex { crate::runner::codex::extra_env(&settings.agents.codex_env, |k| std::env::var(k).ok())? } else {Vec::new()} {
             profile = profile.env(k, v);
         }
         return drive_windowless(workspace_root, pool, task, sup, profile, &brief).await;
@@ -1990,6 +1991,10 @@ pub async fn windowless_program(settings: &Settings, workspace_root: &Path, runn
             let p = crate::runner::codex::pinned(&learner, &settings.agents.codex_bin).await;
             learner.close().await;
             p
+        }
+        crate::runner::RunnerId::OpenCode => {
+            if let Some(why)=crate::runner::opencode::platform_refusal(std::env::consts::OS) {bail!(why);}
+            crate::runner::opencode::pinned(&settings.agents)
         }
         crate::runner::RunnerId::ClaudeCode => bail!("Claude Code has a window"),
     }
@@ -2180,7 +2185,9 @@ async fn drive_windowless(
         let text = format!("{e:#}");
         crate::models::RUNNER_REFUSALS.iter().find_map(|p| text.find(p).map(|i| text[i..].to_string()))
     };
-    let (rs, private) = match runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only) {
+    let (rs, private) = match if profile.spawn_options().runner == crate::runner::RunnerId::OpenCode {
+        crate::runner::opencode::sandbox(profile.spawn_options())
+    } else {runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only)} {
         Ok(x) => x,
         Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
     };
@@ -2554,6 +2561,7 @@ async fn drive_remote(
         posture,
         runner: runner.map(|r| r.as_str().to_string()),
         model: model.clone(),
+        provider: links.iter().find(|(k,_)|k==crate::models::PROVIDER_LINK).map(|(_,v)|v.clone()),
     };
     let setup = async {
         let s = client.spawn_worker(&req).await?;
@@ -4013,6 +4021,31 @@ mod tests {
         (get(pool, &t.id, &Scope::Operator).await.unwrap(), p)
     }
 
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    async fn linux_third_runner_task_reaches_done_and_cleans_its_private_home() {
+        tokio::time::timeout(Duration::from_secs(45),async {
+            let (ws,work,_bin,opts)=crate::runner::opencode::tests::fixture(r#"printf '%s\n' '{"type":"text","part":{"text":"built it"}}'"#);
+            let db=open(ws.path()).await.unwrap();
+            let mut nt=new_task("build");nt.origin="pipeline".into();nt.requested_by="pipeline".into();nt.profile=WorkerProfile::Code;
+            let links=vec![("runner".into(),"opencode".into()),("model".into(),"model-x".into()),("provider".into(),"fictional".into()),("level".into(),"simple".into())];
+            let t=create_dispatched(&db,nt,&links).await.unwrap();
+            assert!(matches!(claim(&db,&t.id,std::process::id(),5).await.unwrap(),Claim::Claimed));
+            let t=get(&db,&t.id,&Scope::Operator).await.unwrap();
+            let claude=crate::config::ClaudeConfig {binary:"claude".into(),permission_mode:"auto".into(),disallowed_tools:vec![],sandbox:Default::default()};
+            let ctx=crate::session_profile::ProfileContext{workspace_root:work.path(),claude:&claude,tmux_session:"nucleus-test",agent_label:"test"};
+            let profile=with_recorded_choice(&db,&t.id,SessionProfile::one_shot_utility(&ctx).sandbox_profile(crate::sandbox::WriteProfile::Code).state_root(ws.path())).await.unwrap().program(opts.program.unwrap());
+            let mut sup=Supervisor::new(&cfg(),&t.id,std::process::id());
+            let outcome=drive_windowless(ws.path(),&db,&t,&mut sup,profile,"brief").await.unwrap();
+            let Outcome::Done{text,..}=outcome else{panic!("{outcome:?}")};
+            assert_eq!(text,"built it");
+            assert!(finish(&db,&t.id,TaskStatus::Done,Some(&text),None).await.unwrap());
+            assert_eq!(get(&db,&t.id,&Scope::Operator).await.unwrap().status,TaskStatus::Done);
+            assert_eq!(std::fs::read_dir(ws.path().join(crate::sandbox::RUNNER_PRIVATE_DIR)).unwrap().count(),0);
+            db.close().await;
+        }).await.unwrap();
+    }
+
     /// ADR-049 C3 and its fix round (review C3-03): a windowless task runs
     /// its brief as the program's one prompt on standard input (not on the
     /// command line), inside Nucleus's command sandbox with the program's
@@ -4837,7 +4870,7 @@ mod tests {
         let t = create(&pool, nt, &Scope::Operator).await.unwrap();
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         let s = c
-            .spawn_worker(&crate::node::SpawnWorker { runner: None, model: None,
+            .spawn_worker(&crate::node::SpawnWorker { runner: None, model: None, provider: None,
                 task_id: t.id.clone(),
                 profile: "agentic".into(),
                 workdir: None,

@@ -110,16 +110,16 @@ export default function UsagePage() {
   const url = useUrlState();
   const [version, setVersion] = useState(0);
   const refresh = useRefresh(() => setVersion((v) => v + 1));
-  const view: View = { days: url.days, metric: url.metric, vendor: url.vendor, version };
+  const view: View = { days: url.days, metric: url.vendor === "opencode" ? "tokens" : url.metric, vendor: url.vendor, version };
 
   return (
     <PageShell
       title={
         <>
-          usage <span className={faint}>/ claude code + codex</span>
+          usage <span className={faint}>/ claude code + codex + opencode</span>
         </>
       }
-      subtitle="Tokens per project, model, agent and reminder. Dollar figures are estimates at API prices: vendor list prices, except where a figure is marked as including a third-party estimate. The subscriptions are not billed per token."
+      subtitle="Tokens per project, model, agent and reminder. Dollar figures are estimates at API prices: vendor list prices, except where a figure is marked as including a third-party estimate. The subscriptions are not billed per token. OpenCode tokens are counted from its run records; no dollar estimate is made."
       actions={<RefreshControl state={refresh} />}
     >
       <div className="mb-5 flex flex-wrap items-center gap-x-6 gap-y-3 text-xs">
@@ -130,6 +130,7 @@ export default function UsagePage() {
             { value: "all", label: "all" },
             { value: "claude", label: "claude" },
             { value: "codex", label: "codex" },
+            { value: "opencode", label: "opencode" },
           ]}
           onChange={(v) => url.set("tool", v, "all")}
         />
@@ -141,8 +142,8 @@ export default function UsagePage() {
         />
         <Segmented
           label="measure"
-          value={url.metric}
-          options={[
+          value={view.metric}
+          options={url.vendor === "opencode" ? [{ value:"tokens", label:"tokens" }] : [
             { value: "cost", label: "$ estimate" },
             { value: "tokens", label: "tokens" },
           ]}
@@ -284,6 +285,7 @@ function vendorLegend(v: VendorChoice) {
   const all = [
     { label: "claude", color: COLOR.claude },
     { label: "codex", color: COLOR.codex },
+    { label: "opencode", color: COLOR.opencode },
   ];
   return v === "all" ? all : [];
 }
@@ -363,12 +365,12 @@ function OverviewBody({ d, view, completeSince }: { d: UsageSummary; view: View;
         {d.by_vendor.map((v) => (
           <div key={v.vendor} className="rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] p-4 text-xs">
             <div className="mb-1 flex items-center gap-2">
-              <span className="inline-block h-2.5 w-2.5 rounded-[2px]" style={{ background: v.vendor === "codex" ? COLOR.codex : COLOR.claude }} />
-              <span className="text-sm">{v.vendor === "codex" ? "Codex" : "Claude"} only</span>
+              <span className="inline-block h-2.5 w-2.5 rounded-[2px]" style={{ background: v.vendor === "opencode" ? COLOR.opencode : v.vendor === "codex" ? COLOR.codex : COLOR.claude }} />
+              <span className="text-sm">{v.vendor === "opencode" ? "OpenCode" : v.vendor === "codex" ? "Codex" : "Claude"} only</span>
               <span className={`ml-auto ${faint}`}>{days === 0 ? "all time" : `last ${days} days`}</span>
             </div>
             <div className="text-lg">
-              <MetricValue metric="cost" totals={v.totals} />
+              {v.vendor === "opencode" ? "no dollar estimate" : <MetricValue metric="cost" totals={v.totals} />}
               <span className={faint}> · {formatTokens(v.totals.tokens)} tokens</span>
             </div>
             <div className={faint}>
@@ -440,6 +442,7 @@ function Projects({ view }: { view: View }) {
           segments: [
             { value: claudeV(r), color: COLOR.claude, label: `claude ${formatMetric(metric, claudeV(r))}` },
             { value: codexV(r), color: COLOR.codex, label: `codex ${formatMetric(metric, codexV(r))}` },
+            { value: metric === "tokens" ? r.opencode_tokens : 0, color: COLOR.opencode, label: `opencode ${formatTokens(r.opencode_tokens)}` },
           ].filter((s) => vendor === "all" || s.label.startsWith(vendor)),
           value:
             formatMetric(metric, metricOf(metric, r.totals)) +
@@ -484,7 +487,7 @@ function Projects({ view }: { view: View }) {
                   formatTokens(r.totals.tokens),
                   formatTokens(r.totals.cache_read),
                   ...(vendor === "all" ? [formatUsd(r.claude_cost_usd), formatUsd(r.codex_cost_usd)] : []),
-                  <MetricValue metric="cost" totals={r.totals} />,
+                  vendor === "opencode" ? "not estimated" : <MetricValue metric="cost" totals={r.totals} />,
                   r.last_day ?? "—",
                 ])}
               />
@@ -643,7 +646,7 @@ function Models({ view, status }: { view: View; status: UsageStatus | null }) {
                 segments: [
                   {
                     value: metricOf(metric, m.totals),
-                    color: m.vendor === "codex" ? COLOR.codex : COLOR.claude,
+                    color: m.vendor === "opencode" ? COLOR.opencode : m.vendor === "codex" ? COLOR.codex : COLOR.claude,
                     label: formatMetric(metric, metricOf(metric, m.totals)),
                   },
                 ],
@@ -667,7 +670,7 @@ function Models({ view, status }: { view: View; status: UsageStatus | null }) {
                     formatTokens(m.totals.cache_read),
                     formatTokens(m.totals.output),
                     h === null ? "—" : `${(h * 100).toFixed(1)}%`,
-                    <MetricValue metric="cost" totals={m.totals} />,
+                    m.vendor === "opencode" ? "not estimated" : <MetricValue metric="cost" totals={m.totals} />,
                   ];
                 })}
               />
@@ -845,10 +848,10 @@ function Sessions({ view }: { view: View }) {
             rows={rows.map((r) => [
               <div className="max-w-[22rem]">
                 <div className="truncate">{r.title ?? r.reminder_title ?? <span className={faint}>untitled</span>}</div>
-                <CopyText
+                {r.vendor === "opencode" ? <span>opencode · {r.session_id.slice(0,8)}</span> : <CopyText
                   text={r.vendor === "codex" ? `codex resume ${r.session_id}` : `claude --resume ${r.session_id}`}
                   label={`${r.vendor} · ${r.session_id.slice(0, 8)}`}
-                />
+                />}
               </div>,
               r.project ?? "—",
               r.reminder_title ? `${r.agent} · ${r.reminder_title}` : (r.agent ?? "—"),
@@ -857,7 +860,7 @@ function Sessions({ view }: { view: View }) {
               </span>,
               formatTokens(r.totals.tokens),
               r.subagents,
-              <MetricValue metric="cost" totals={r.totals} />,
+              r.vendor === "opencode" ? "not estimated" : <MetricValue metric="cost" totals={r.totals} />,
               r.transcript_path ? (
                 r.transcript_exists ? (
                   <CopyText text={r.transcript_path} label="copy path" />

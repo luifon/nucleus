@@ -118,6 +118,7 @@ impl Reviewer for CodexReviewer {
             recorded_choice: false,
             runner_sandbox: Some(rs),
             runner: RunnerId::Codex,
+            provider: None,
             model: None,
             program: Some(Program { path: self.path.clone(), sha256: Some(self.sha256.clone()) }),
             workspace_root: dir.path().to_path_buf(),

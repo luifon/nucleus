@@ -468,6 +468,8 @@ fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
     t.providers.push(Provider {
         name: "other".into(),
         runner: "codex".into(),
+        endpoint: None,
+        key_env: None,
         main_vendor: true,
         no_training: Some(NoTraining { checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
         allowed: vec!["m-codex".into()],
@@ -516,6 +518,8 @@ fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
     t.providers.push(Provider {
         name: "other".into(),
         runner: "codex".into(),
+        endpoint: None,
+        key_env: None,
         main_vendor: true,
         no_training: Some(NoTraining { checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
         allowed: vec!["m-codex".into()],
@@ -554,4 +558,31 @@ fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
     let mut bad = t.clone();
     bad.providers[2].usage_guard = Some(true);
     assert!(bad.validate().unwrap_err().to_string().starts_with("models-guard-without-reading:"));
+}
+
+#[test]
+fn third_runner_is_simple_only_and_its_session_limit_falls_back_or_waits() {
+    let mut t=table();
+    let mut p=t.providers[0].clone();
+    p.name="fictional".into();p.runner="opencode".into();p.main_vendor=false;p.allow_default=false;
+    p.allowed=vec!["model-x".into()];p.max_sessions=1;p.endpoint=Some("http://localhost:12345/v1".into());p.key_env=Some("NUCLEUS_FICTIONAL_API_KEY".into());p.usage_guard=None;
+    t.providers.push(p);
+    let simple=t.levels.iter_mut().find(|l|l.level=="simple").unwrap();
+    simple.entries.insert(0,Use{provider:"fictional".into(),model:Some("model-x".into()),reason:Some("fixture".into()),review_on:Some("2027-01-01".into())});
+    assert_eq!(t.validate(),Ok(()));
+    assert!(!level_on_main_vendors(&t,"simple"));
+    assert!(matches!(choose(&t,"simple",&Facts::default(),&[]),Chosen::Use(c) if c.runner==RunnerId::OpenCode));
+    let full=Facts{sessions:std::collections::HashMap::from([("fictional".into(),1)]),guard:None};
+    assert!(matches!(choose(&t,"simple",&full,&[]),Chosen::Use(c) if c.runner!=RunnerId::OpenCode));
+    t.levels.iter_mut().find(|l|l.level=="simple").unwrap().entries.truncate(1);
+    assert_eq!(choose(&t,"simple",&full,&[]),Chosen::Wait);
+    for level in ["lead","hard"] {
+        let mut bad=t.clone();let u=bad.levels.iter().find(|l|l.level=="simple").unwrap().entries[0].clone();
+        bad.levels.iter_mut().find(|l|l.level==level).unwrap().entries=vec![u];
+        assert!(matches!(bad.validate(),Err(TableError::NotMainVendor{..})));
+        assert!(!matches!(choose(&bad,level,&Facts::default(),&[]),Chosen::Use(c) if c.runner==RunnerId::OpenCode));
+    }
+    t.providers.last_mut().unwrap().main_vendor=true;
+    assert!(matches!(t.validate(),Err(TableError::ThirdRunner(_))));
+    assert!(!level_on_main_vendors(&t,"simple"));
 }

@@ -4,4 +4,4 @@
  * Tool filter for every view (`?vendor=all|claude|codex`). Applied in SQL, so
  * totals, comparisons and rankings are computed over the selected tool only.
  */
-export type VendorFilter = "all" | "claude" | "codex";
+export type VendorFilter = "all" | "claude" | "codex" | "opencode";

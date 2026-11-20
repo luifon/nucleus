@@ -126,6 +126,7 @@ pub const SITES: &[Site] = &[
     s("core/src/node/server.rs", "Command::new(\"tmux\")", 2, TMUX),
     s("core/src/node/signer.rs", "UnixStream::connect(", 1, Local("the signer broker's socket on this machine")),
     s("core/src/ntfy.rs", "reqwest::Client::new(", 1, Gated { gate: "ActionKind::NtfyPublish", limit: ".timeout(permit.max())" }),
+    s("core/src/runner/opencode.rs", "Command::new(&wrapper)", 1, Gated {gate:"crate::swarm::gate::ActionKind::SessionStart",limit:"SESSION_START_MAX"}),
     s("core/src/runner/codex.rs", "Command::new(&program)", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "SESSION_START_MAX" }),
     s("core/src/sandbox/command.rs", "Command::new(&prog)", 1, Local("the command sandbox's probe with a fixed probe command")),
     s("core/src/sandbox/doctor.rs", "Command::new(program)", 1, Local("the sandbox doctor's probes on this machine")),
@@ -186,6 +187,7 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     // A prompt typed into a session (Claude Code and Codex).
     ("core/src/claude_session.rs", "session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt, Duration::ZERO)"),
     ("core/src/runner/codex.rs", "ActionKind::SessionPrompt, max: Duration::ZERO"),
+    ("core/src/runner/opencode.rs", "crate::swarm::gate::ActionKind::SessionPrompt"),
     // The login broker's requests.
     ("core/src/cmd/broker.rs", "ActionKind::BrokerRequest, max }"),
     // The daemon's placement routes accept only the named primary.

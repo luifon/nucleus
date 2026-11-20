@@ -47,7 +47,7 @@ pub const MODEL_DIFFERS: &str = "task-model-differs";
 /// program folder that may not be readable. Like a model that cannot start,
 /// the choice is skipped for the session slot's next dispatch; the item
 /// counts no attempt and no learned change is reverted (the join of C10).
-pub const RUNNER_REFUSALS: &[&str] = &["task-runner-sandbox:", "task-runner-platform:", "task-runner-program-folder:"];
+pub const RUNNER_REFUSALS: &[&str] = &["task-runner-sandbox:", "task-runner-platform:", "task-runner-program-folder:", "task-runner-pin:", "task-runner-version:", "task-runner-provider:", "task-runner-endpoint:"];
 /// A node cannot start the recorded choice (review C2-04): not an attempt.
 pub const CHOICE_ON_NODE: &str = "task-choice-on-node";
 
@@ -154,6 +154,11 @@ pub struct Provider {
     pub name: String,
     /// `claude-code` or `codex` (a runner id).
     pub runner: String,
+    /// Third runner only: explicit endpoint and the name of its .env credential.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub key_env: Option<String>,
     /// One of the two main vendors: may serve `lead` and `hard` (§4.1).
     #[serde(default)]
     pub main_vendor: bool,
@@ -233,6 +238,7 @@ pub struct Use {
 /// name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
+    ThirdRunner(String),
     LevelMissing(String),
     LevelUnknown(String),
     LevelTwice(String),
@@ -257,6 +263,7 @@ impl std::fmt::Display for TableError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use TableError::*;
         match self {
+            ThirdRunner(why) => write!(f, "models-opencode: {why}"),
             LevelMissing(l) => write!(f, "models-level-missing: [[models.level]] has no entry for level {l}; every level (lead, hard, simple) needs one"),
             LevelUnknown(l) => write!(f, "models-level-unknown: [[models.level]] names the level {l:?}; the levels are lead, hard and simple"),
             LevelTwice(l) => write!(f, "models-level-twice: level {l} has two [[models.level]] entries"),
@@ -264,7 +271,7 @@ impl std::fmt::Display for TableError {
             ProviderUnnamed => write!(f, "models-provider-unnamed: a [[models.provider]] has an empty name"),
             ProviderTwice(p) => write!(f, "models-provider-twice: two [[models.provider]] entries are named {p}"),
             ProviderUnknown { level, provider } => write!(f, "models-provider-unknown: level {level} names the provider {provider}, which no [[models.provider]] defines"),
-            RunnerUnknown { provider, runner } => write!(f, "models-runner-unknown: provider {provider} names the runner {runner:?}; the runners are claude-code and codex"),
+            RunnerUnknown { provider, runner } => write!(f, "models-runner-unknown: provider {provider} names the runner {runner:?}; the runners are claude-code, codex and opencode"),
             RunnerNoTasks { provider, runner } => write!(f, "models-runner-no-tasks: provider {provider} uses the runner {runner}, which cannot run task sessions in this build"),
             NoTraining(p) => write!(f, "models-no-training: provider {p} has no no_training = {{ checked_on, source }}: a provider is used only after its terms were read and exclude training on the operator's content"),
             BadDate { what, value } => write!(f, "models-bad-date: {what} is {value:?}, not a date YYYY-MM-DD"),
@@ -309,6 +316,9 @@ impl ModelsConfig {
                 return Err(TableError::ProviderTwice(p.name.clone()));
             }
             task_runner(p)?;
+            if p.runner == "opencode" {
+                crate::runner::opencode::validate_provider(p).map_err(|why| TableError::ThirdRunner(why))?;
+            }
             if p.usage_guard == Some(true) && RunnerId::parse(&p.runner) != Some(RunnerId::ClaudeCode) {
                 return Err(TableError::GuardWithoutReading(p.name.clone()));
             }
@@ -472,6 +482,8 @@ pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String,
     let mut guarded: Option<String> = None;
     for (i, u) in entry.entries.iter().enumerate() {
         let Some(p) = table.providers.iter().find(|p| p.name == u.provider) else { continue };
+        if p.runner == "opencode" && (level != "simple" || p.main_vendor || crate::runner::opencode::validate_provider(p).is_err()) { continue; }
+        if matches!(level, "lead" | "hard") && !p.main_vendor { continue; }
         if skip.contains(&skip_key(Some(&p.name), u.model.as_deref())) {
             passed.push(format!("{} could not start", u.model.as_deref().unwrap_or(DEFAULT_MODEL)));
             continue;
@@ -560,7 +572,7 @@ pub fn level_has_guarded(table: &ModelsConfig, level: &str) -> bool {
 /// one.
 pub fn level_on_main_vendors(table: &ModelsConfig, level: &str) -> bool {
     let Some(entry) = table.levels.iter().find(|l| l.level == level) else { return true };
-    entry.entries.iter().all(|u| table.providers.iter().any(|p| p.name == u.provider && p.main_vendor))
+    entry.entries.iter().all(|u| table.providers.iter().any(|p| p.name == u.provider && p.main_vendor && p.runner != "opencode"))
 }
 
 /// The provider's allowed list, for the answered-model check (review

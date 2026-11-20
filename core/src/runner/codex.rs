@@ -460,6 +460,7 @@ mod tests {
             recorded_choice: false,
             runner_sandbox: None,
             runner: RunnerId::Codex,
+            provider: None,
             model: None,
             program,
             workspace_root: root.to_path_buf(),

@@ -252,6 +252,12 @@ pub fn codex_sources(root: &Path, out: &mut Vec<Source>) {
     walk_codex(root, root, 0, out);
 }
 
+pub fn opencode_sources(root: &Path, out: &mut Vec<Source>) {
+    let start = out.len();
+    codex_sources(root, out);
+    for src in &mut out[start..] {src.vendor = Vendor::OpenCode;}
+}
+
 fn walk_codex(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Source>) {
     if depth > MAX_DEPTH {
         return;
@@ -503,6 +509,13 @@ fn parse_file(
             })?;
             let first = c.first_ts_ms;
             (read, serde_json::to_string(&c).unwrap_or_default(), first, Some(ctx.session_id), ctx.subagent_id)
+        }
+        Vendor::OpenCode => {
+            let read = read_lines(&f,start,meta.size as u64,MAX_LINE_BYTES,|line| {
+                if super::opencode::parse_line(line,&mut records)==LineStatus::Malformed {malformed+=1;}
+                if !flush(&mut records,false) {send_failed=true;return false;} true
+            })?;
+            (read,String::new(),None,None,None)
         }
         Vendor::Codex => {
             let mut c: codex::Carry = serde_json::from_str(&carry).unwrap_or_default();

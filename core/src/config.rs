@@ -1448,6 +1448,11 @@ pub struct AgentsConfig {
     /// The Codex binary of the second review (`codex exec`). launchd has no
     /// shell PATH (Rule 5); use an absolute path there.
     pub codex_bin: String,
+    /// Third runner: canonical executable path and operator-recorded SHA-256.
+    #[serde(default)]
+    pub opencode_bin: String,
+    #[serde(default)]
+    pub opencode_sha256: String,
     /// Extra variables of the starting process a Codex run gets (ADR-049 C3
     /// fix round, review C3-08), from the closed list
     /// [`crate::runner::codex::EXTRA_ENV_ALLOWED`]: an API-key login or a
@@ -1494,6 +1499,8 @@ impl Default for AgentsConfig {
             auto_max_diff_chars: 2_000,
             claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
+            opencode_bin: String::new(),
+            opencode_sha256: String::new(),
             codex_env: Vec::new(),
             windowless_runners_on_macos: false,
             reviewer_timeout_secs: 600,
@@ -3866,7 +3873,7 @@ pub fn machine_role_from(environment: Option<String>, workspace_root: &Path) -> 
 pub const NODE_ROLE: &str = "node";
 
 /// The last value of `key` in the dotenv file at `path`; empty is none.
-fn env_file_value(path: &Path, key: &str) -> Option<String> {
+pub(crate) fn env_file_value(path: &Path, key: &str) -> Option<String> {
     let iter = dotenvy::from_path_iter(path).ok()?;
     let mut out = None;
     for (k, v) in iter.flatten() {

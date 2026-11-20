@@ -2308,6 +2308,19 @@ async fn code_does_not_approve_a_plan_whose_level_may_run_on_a_provider_that_is_
     assert_eq!((r.run_state(), r.approved_version), (Some(RS::Planning), None), "the plan waits for the operator");
 }
 
+#[tokio::test]
+async fn third_runner_plan_waits_for_the_operator() {
+    tokio::time::timeout(std::time::Duration::from_secs(45),async {
+        let f=fixture().await;write_fallback_table(&f);
+        let path=f.ctx.ws.join("nucleus.toml");
+        let text=std::fs::read_to_string(&path).unwrap().replace("name = \"cheap\"\nrunner = \"claude-code\"", "name = \"cheap\"\nrunner = \"opencode\"\nmax_sessions = 1\nendpoint = \"http://localhost:12345/v1\"\nkey_env = \"NUCLEUS_FICTIONAL_API_KEY\"");
+        std::fs::write(path,text).unwrap();
+        start_run(&f.ctx,"acme/widget",GOAL).await.unwrap();tick(&f).await;
+        finish_current(&f,TaskStatus::Done,Some(&lead_plan("simple")),None).await;tick(&f).await;
+        let r=run1(&f).await;assert_eq!((r.run_state(),r.approved_version),(Some(RS::Planning),None));
+    }).await.unwrap();
+}
+
 /// ADR-049 C1 fix round M2: a task whose worker an install stopped (the
 /// sweep marks it `interrupted` with `tasks::INTERRUPTED_BY_INSTALL`)
 /// starts its step again for every role: a lead's turn starts again and the

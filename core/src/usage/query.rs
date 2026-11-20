@@ -51,7 +51,7 @@ const TOTALS: &str = "
     COALESCE(SUM(u.reasoning),0) AS reasoning,
     COALESCE(SUM(u.input + u.cache_write_5m + u.cache_write_1h + u.cache_read + u.output),0) AS tokens,
     COALESCE(SUM(u.cost_usd),0.0) AS cost_usd,
-    COALESCE(SUM(CASE WHEN p.matched_key IS NULL AND u.kind != 'adjustment'
+    COALESCE(SUM(CASE WHEN (p.matched_key IS NULL OR u.vendor = 'opencode') AND u.kind != 'adjustment'
                       THEN u.input + u.cache_write_5m + u.cache_write_1h + u.cache_read + u.output ELSE 0 END),0) AS unpriced_tokens,
     COALESCE(SUM(CASE WHEN p.basis = 'third-party-estimate' THEN u.cost_usd ELSE 0.0 END),0.0) AS third_party_usd,
     COALESCE(SUM(CASE WHEN u.kind = 'response' THEN 1 ELSE 0 END),0) AS responses";
@@ -59,7 +59,7 @@ const TOTALS: &str = "
 const FROM: &str = "FROM usage_rows u LEFT JOIN prices p ON p.model = u.model";
 
 /// Unpriced tokens over `usage_rows u LEFT JOIN prices p`.
-const UNPRICED: &str = "COALESCE(SUM(CASE WHEN p.matched_key IS NULL AND u.kind != 'adjustment'
+const UNPRICED: &str = "COALESCE(SUM(CASE WHEN (p.matched_key IS NULL OR u.vendor = 'opencode') AND u.kind != 'adjustment'
     THEN u.input + u.cache_write_5m + u.cache_write_1h + u.cache_read + u.output ELSE 0 END),0)";
 /// Dollars priced from a third-party estimate over the same join.
 const THIRD_PARTY: &str = "COALESCE(SUM(CASE WHEN p.basis = 'third-party-estimate' THEN u.cost_usd ELSE 0.0 END),0.0)";
@@ -172,6 +172,8 @@ pub struct UsageProjectRow {
     pub claude_tokens: i64,
     #[ts(type = "number")]
     pub codex_tokens: i64,
+    #[ts(type = "number")]
+    pub opencode_tokens: i64,
     #[ts(type = "number")]
     pub sessions: i64,
     pub last_day: Option<String>,
@@ -396,6 +398,7 @@ pub enum VendorFilter {
     All,
     Claude,
     Codex,
+    Opencode,
 }
 
 impl VendorFilter {
@@ -406,11 +409,12 @@ impl VendorFilter {
             VendorFilter::All => String::new(),
             VendorFilter::Claude => format!(" AND {col} = 'claude'"),
             VendorFilter::Codex => format!(" AND {col} = 'codex'"),
+            VendorFilter::Opencode => format!(" AND {col} = 'opencode'"),
         }
     }
 
     fn includes_codex(self) -> bool {
-        self != VendorFilter::Claude
+        matches!(self, VendorFilter::All | VendorFilter::Codex)
     }
 }
 
@@ -727,6 +731,7 @@ pub async fn projects(pool: &SqlitePool, days: u32, v: VendorFilter) -> Result<V
                 COALESCE(SUM(CASE WHEN u.vendor='codex' THEN u.cost_usd ELSE 0.0 END),0.0) AS codex_cost_usd,
                 COALESCE(SUM(CASE WHEN u.vendor='claude' THEN u.input+u.cache_write_5m+u.cache_write_1h+u.cache_read+u.output ELSE 0 END),0) AS claude_tokens,
                 COALESCE(SUM(CASE WHEN u.vendor='codex' THEN u.input+u.cache_write_5m+u.cache_write_1h+u.cache_read+u.output ELSE 0 END),0) AS codex_tokens,
+                COALESCE(SUM(CASE WHEN u.vendor='opencode' THEN u.input+u.cache_write_5m+u.cache_write_1h+u.cache_read+u.output ELSE 0 END),0) AS opencode_tokens,
                 COUNT(DISTINCT u.session_id) AS sessions, MAX(u.local_day) AS last_day
            {FROM} LEFT JOIN sessions s ON s.session_id = u.session_id
           WHERE u.local_day BETWEEN ?1 AND ?2{vf}
@@ -794,7 +799,7 @@ pub async fn nucleus(pool: &SqlitePool, days: u32, workspace_root: &str, v: Vend
                 m.created_by AS created_by, {TOTALS},
                 COUNT(DISTINCT CASE WHEN u.local_day BETWEEN ?1 AND ?2 THEN u.session_id END) AS sessions,
                 COALESCE(SUM(CASE WHEN u.local_day >= ?3 THEN u.cost_usd ELSE 0.0 END),0.0) AS cost_30d,
-                COALESCE(SUM(CASE WHEN u.local_day >= ?3 AND p.matched_key IS NULL AND u.kind != 'adjustment'
+                COALESCE(SUM(CASE WHEN u.local_day >= ?3 AND (p.matched_key IS NULL OR u.vendor = 'opencode') AND u.kind != 'adjustment'
                                   THEN u.input + u.cache_write_5m + u.cache_write_1h + u.cache_read + u.output
                                   ELSE 0 END),0) AS unpriced_tokens_30d,
                 COALESCE(SUM(CASE WHEN u.local_day >= ?3 AND p.basis = 'third-party-estimate'

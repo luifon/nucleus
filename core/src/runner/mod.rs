@@ -15,6 +15,7 @@
 
 pub mod account;
 pub mod codex;
+pub mod opencode;
 pub mod start_screens;
 
 use anyhow::Result;
@@ -49,15 +50,17 @@ impl Program {
 pub enum RunnerId {
     ClaudeCode,
     Codex,
+    OpenCode,
 }
 
 impl RunnerId {
-    pub const ALL: [RunnerId; 2] = [Self::ClaudeCode, Self::Codex];
+    pub const ALL: [RunnerId; 3] = [Self::ClaudeCode, Self::Codex, Self::OpenCode];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -79,7 +82,7 @@ impl RunnerId {
     pub fn supports(self, op: Operation) -> bool {
         match self {
             Self::ClaudeCode => true,
-            Self::Codex => matches!(
+            Self::Codex | Self::OpenCode => matches!(
                 op,
                 Operation::Start
                     | Operation::Ready

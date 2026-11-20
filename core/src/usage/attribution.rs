@@ -120,13 +120,13 @@ pub async fn apply(pool: &SqlitePool, workspace_root: &Path, labels: &HashMap<St
     if tasks_db.exists() {
         for (workdir, agent) in read_pairs(
             &tasks_db,
-            "SELECT workdir, agent_label FROM tasks WHERE runner = 'codex' AND workdir IS NOT NULL AND agent_label IS NOT NULL",
+            "SELECT workdir, agent_label FROM tasks WHERE runner IN ('codex','opencode') AND workdir IS NOT NULL AND agent_label IS NOT NULL",
         )
         .await
         {
             let res = sqlx::query(
                 "UPDATE sessions SET agent = ?1, label_source = 'task-workdir'
-                  WHERE vendor = 'codex' AND cwd = ?2 AND (agent IS NULL OR label_source = 'task-workdir')",
+                  WHERE vendor IN ('codex','opencode') AND cwd = ?2 AND (agent IS NULL OR label_source = 'task-workdir')",
             )
             .bind(&agent)
             .bind(&workdir)

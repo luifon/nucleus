@@ -104,7 +104,7 @@ pub async fn price_rows(pool: &SqlitePool, table: &PriceTable) -> Result<()> {
                THEN (input * ?8 + output * ?9 + cache_read * ?10 + (cache_write_5m + cache_write_1h) * ?11) / 1000000.0
                ELSE (input * ?1 + output * ?2 + cache_read * ?3 + cache_write_5m * ?4 + cache_write_1h * ?5) / 1000000.0
              END
-             WHERE cost_usd IS NULL AND kind = 'response' AND model = ?6",
+             WHERE cost_usd IS NULL AND kind = 'response' AND vendor != 'opencode' AND model = ?6",
         )
         .bind(price.input)
         .bind(price.output)

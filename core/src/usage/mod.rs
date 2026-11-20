@@ -21,6 +21,7 @@ pub mod attribution;
 pub mod guard;
 pub mod claude;
 pub mod codex;
+pub mod opencode;
 pub mod ingest;
 pub mod limits;
 pub mod pricing;
@@ -252,6 +253,7 @@ async fn refresh_inner(
     // Nucleus's own Codex task runs: their usage lines only (ADR-049 C3
     // fix round, review C3-07).
     ingest::codex_sources(&workspace_root.join(codex::RUN_USAGE_DIR), &mut sources);
+    ingest::opencode_sources(&workspace_root.join(crate::runner::opencode::USAGE_DIR), &mut sources);
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     stats.files_seen = sources.len();
 

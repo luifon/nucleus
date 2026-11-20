@@ -1,0 +1,173 @@
+{
+  "agents": {},
+  "commands": {},
+  "default_agent": "build",
+  "formatter": false,
+  "instructions": [],
+  "lsp": false,
+  "mcp": {
+    "servers": {}
+  },
+  "model": "fictional/model-x",
+  "permissions": [
+    {
+      "action": "*",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "read",
+      "effect": "allow",
+      "resource": "*"
+    },
+    {
+      "action": "shell",
+      "effect": "allow",
+      "resource": "*"
+    },
+    {
+      "action": "edit",
+      "effect": "allow",
+      "resource": "*"
+    }
+  ],
+  "plugins": [
+    "-*",
+    "opencode.config.policy",
+    "opencode.provider.opencode",
+    "opencode.config.provider",
+    "opencode.agent",
+    "opencode.config.agent",
+    "opencode.config.shell",
+    "opencode.tool.read",
+    "opencode.tool.write",
+    "opencode.tool.edit",
+    "opencode.tool.patch",
+    "opencode.tool.shell"
+  ],
+  "policies": [
+    {
+      "action": "plugin.use",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "provider.use",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "provider.use",
+      "effect": "allow",
+      "resource": "fictional"
+    },
+    {
+      "action": "integration.connect",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "integration.use",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "integration.use",
+      "effect": "allow",
+      "resource": "fictional"
+    },
+    {
+      "action": "mcp.use",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "skill.use",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "websearch.use",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.config.policy"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.provider.opencode"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.config.provider"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.agent"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.config.agent"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.config.shell"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.tool.read"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.tool.write"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.tool.edit"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.tool.patch"
+    },
+    {
+      "action": "plugin.use",
+      "effect": "allow",
+      "resource": "opencode.tool.shell"
+    }
+  ],
+  "providers": {
+    "fictional": {
+      "env": [
+        "NUCLEUS_FICTIONAL_API_KEY"
+      ],
+      "models": {
+        "model-x": {
+          "name": "model-x"
+        }
+      },
+      "name": "fictional",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://localhost:12345/v1"
+      }
+    }
+  },
+  "share": "disabled",
+  "skills": [],
+  "snapshots": false,
+  "update": "disable",
+  "warming": false,
+  "websearch": false
+}

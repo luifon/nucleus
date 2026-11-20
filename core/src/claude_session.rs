@@ -255,6 +255,7 @@ pub struct Session {
 enum Run {
     ClaudeCode(ClaudeCodeRun),
     Codex(crate::runner::codex::CodexRun),
+    OpenCode(crate::runner::opencode::OpenCodeRun),
 }
 
 impl Run {
@@ -262,12 +263,14 @@ impl Run {
         match self {
             Run::ClaudeCode(r) => r,
             Run::Codex(r) => r,
+            Run::OpenCode(r) => r,
         }
     }
     fn agent_ref(&self) -> &dyn AgentRun {
         match self {
             Run::ClaudeCode(r) => r,
             Run::Codex(r) => r,
+            Run::OpenCode(r) => r,
         }
     }
 }
@@ -295,6 +298,8 @@ pub struct SpawnOptions {
     /// Which program the session runs in (ADR-049 §4.2). Every caller names
     /// it; the session profiles pass [`RunnerId::ClaudeCode`].
     pub runner: RunnerId,
+    /// The dispatcher-recorded provider, required by the third runner.
+    pub provider: Option<String>,
     /// The model the session starts with (`--model` / `-m`). `None` = the
     /// program's configured default, which is what every caller passes
     /// today; the Claude Code runner's fallback-model retry overrides it.
@@ -425,7 +430,7 @@ impl Session {
     pub fn tmux_target(&self) -> Option<&str> {
         match &self.run {
             Run::ClaudeCode(r) => Some(&r.tmux_target),
-            Run::Codex(_) => None,
+            Run::Codex(_) | Run::OpenCode(_) => None,
         }
     }
 
@@ -434,7 +439,7 @@ impl Session {
     pub fn transcript_path(&self) -> Option<&Path> {
         match &self.run {
             Run::ClaudeCode(r) => Some(&r.transcript_path),
-            Run::Codex(_) => None,
+            Run::Codex(_) | Run::OpenCode(_) => None,
         }
     }
 
@@ -445,6 +450,7 @@ impl Session {
         match &self.run {
             Run::ClaudeCode(_) => None,
             Run::Codex(r) => r.group().cloned(),
+            Run::OpenCode(r) => r.group().cloned(),
         }
     }
 
@@ -455,6 +461,7 @@ impl Session {
         match &self.run {
             Run::ClaudeCode(r) => Ok((&r.tmux_target, &r.transcript_path)),
             Run::Codex(_) => Err(unsupported(RunnerId::Codex, Operation::Window)),
+            Run::OpenCode(_) => Err(unsupported(RunnerId::OpenCode, Operation::Window)),
         }
     }
 }
@@ -468,6 +475,7 @@ impl Session {
         let run = match opts.runner {
             RunnerId::ClaudeCode => Run::ClaudeCode(ClaudeCodeRun::start(&opts).await?),
             RunnerId::Codex => Run::Codex(crate::runner::codex::CodexRun::start(&opts).await?),
+            RunnerId::OpenCode => Run::OpenCode(crate::runner::opencode::OpenCodeRun::start(&opts).await?),
         };
 
         // Run-log: append an in-flight row pointing at the transcript so the
@@ -509,7 +517,8 @@ impl Session {
     /// Claude Code: refuses a message over [`MAX_TYPED_PROMPT_BYTES`] before
     /// typing. Codex: one ask per run (a second one is unsupported).
     pub async fn ask(&mut self, message: &str, opts: AskOptions) -> Result<String> {
-        if let Run::Codex(run) = &mut self.run {
+        if !self.run.agent_ref().runner().supports(Operation::Window) {
+            let run = self.run.agent();
             let mark = run.submit(message, opts.quiescent_window).await?;
             self.last_turn = Some((mark.offset, mark.started_at));
             run.wait_turn_end(&mark, opts.turn_wait()).await?;
@@ -615,7 +624,7 @@ impl Session {
     /// retry; nothing else should call it.
     async fn ask_once(&mut self, message: &str, opts: &AskOptions) -> Result<String> {
         let Run::ClaudeCode(run) = &mut self.run else {
-            return Err(unsupported(RunnerId::Codex, Operation::Submit));
+            return Err(unsupported(self.run.agent_ref().runner(), Operation::Submit));
         };
         let mark = run.settle(opts.quiescent_window).await;
         if self.last_turn.is_none() {
@@ -636,7 +645,7 @@ impl Session {
     /// Refuses a message over [`MAX_TYPED_PROMPT_BYTES`] before typing.
     pub async fn submit_typed(&mut self, message: &str) -> Result<u64> {
         let Run::ClaudeCode(run) = &mut self.run else {
-            return Err(unsupported(RunnerId::Codex, Operation::Window));
+            return Err(unsupported(self.run.agent_ref().runner(), Operation::Window));
         };
         check_prompt_size(message)?;
         let mark = run.settle(Duration::from_secs(3)).await;
@@ -682,6 +691,7 @@ impl Session {
         match &self.run {
             Run::ClaudeCode(r) => transcript_ends_with_clean_reply_async(&r.transcript_path).await,
             Run::Codex(r) => r.ended_clean(),
+            Run::OpenCode(r) => r.ended_clean(),
         }
     }
 
@@ -690,7 +700,7 @@ impl Session {
     /// Claude Code's message-rewind list. Claude Code only.
     pub async fn interrupt(&mut self) -> Result<()> {
         let Run::ClaudeCode(run) = &mut self.run else {
-            return Err(unsupported(RunnerId::Codex, Operation::Interrupt));
+            return Err(unsupported(self.run.agent_ref().runner(), Operation::Interrupt));
         };
         let _ = send_keys(&run.tmux_target, "Escape").await;
         run.cursor = wait_for_transcript_quiet(&run.transcript_path, Duration::from_secs(3))
@@ -706,7 +716,7 @@ impl Session {
     /// [`Self::interrupt`]. The session id does not change. Claude Code only.
     pub async fn compact(&mut self, timeout: Duration) -> Result<()> {
         let Run::ClaudeCode(run) = &mut self.run else {
-            return Err(unsupported(RunnerId::Codex, Operation::Compact));
+            return Err(unsupported(self.run.agent_ref().runner(), Operation::Compact));
         };
         // The previous turn may still be writing its last records; a command
         // typed into a busy session is queued instead of run.
@@ -1222,6 +1232,7 @@ impl SessionPool {
     /// How this pool spawns `chat_key`'s session (resuming `resume` when set).
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
+            provider: None,
             placed_by_primary: false,
             local_review: None,
             recorded_choice: false,
@@ -3664,6 +3675,7 @@ mod tests {
 
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
+            provider: None,
             placed_by_primary: false,
             local_review: None,
             recorded_choice: false,

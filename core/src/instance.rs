@@ -553,6 +553,8 @@ pub struct Inputs {
     pub decider_url: Result<String, String>,
     /// The model list URL of each provider that names one (ADR-049 C6).
     pub model_list_urls: Vec<String>,
+    /// Third-runner endpoints, including unreferenced configured providers.
+    pub low_cost_endpoints: Vec<String>,
 }
 
 impl Default for Inputs {
@@ -589,6 +591,7 @@ impl Default for Inputs {
             swarm_enabled: false,
             decider_url: Err(String::new()),
             model_list_urls: Vec::new(),
+            low_cost_endpoints: Vec::new(),
         }
     }
 }
@@ -636,6 +639,7 @@ pub fn report(i: &Inputs) -> Report {
     });
     actions.push(work_action(i));
     actions.push(watch_action(i));
+    actions.push(low_cost_action(i));
     actions.push(decider_action(i));
     let (eng_state, eng_detail) = match &i.engineer_draft_prs {
         Ok(0) => (State::Off, "no engineer has output = \"draft-pr\"".to_string()),
@@ -793,6 +797,13 @@ pub fn report(i: &Inputs) -> Report {
 /// is ON, as before.
 /// The service watch (ADR-049 C13): in a test instance only targets on
 /// localhost count as allowed.
+fn low_cost_action(i: &Inputs) -> Action {
+    let state = if i.low_cost_endpoints.is_empty() {State::Off}
+        else if i.test && i.low_cost_endpoints.iter().all(|e|crate::runner::opencode::local_endpoint(e)) {State::Scratch}
+        else {State::On};
+    Action {name:"Low-cost providers",state,detail: if state == State::Scratch {"every endpoint is on localhost".into()} else if state == State::Off {"no third-runner provider configured".into()} else {"provider calls enabled; a test instance allows only localhost endpoints".into()}}
+}
+
 fn watch_action(i: &Inputs) -> Action {
     let (state, detail) = match &i.watch {
         Ok((0, _)) => (State::Off, "no [[service]] in the private registry".to_string()),
@@ -994,6 +1005,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         },
         kind_conflict: None,
         claude_config: settings.instance.test.then(|| root.join(CLAUDE_CONFIG_DIR_NAME)),
+        low_cost_endpoints: settings.models.providers.iter().filter(|p|p.runner == "opencode").map(|p|p.endpoint.clone().unwrap_or_default()).collect(),
         model_list_urls: settings
             .models
             .providers
@@ -1236,7 +1248,7 @@ pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn passing(root: &Path) -> Inputs {
+    pub(super) fn passing(root: &Path) -> Inputs {
         Inputs {
             test: true,
             workspace_root: root.to_path_buf(),
@@ -1790,5 +1802,27 @@ mod tests {
         assert_eq!(systemd_unit_prefix(Some(DEFAULT_PREFIX)), "nucleus");
         assert_eq!(systemd_unit_prefix(Some("test.copy")), "test-copy");
         assert_eq!(tmux_tmpdir("test.copy"), PathBuf::from("/tmp/test.copy.tmux"));
+    }
+}
+
+#[cfg(test)]
+mod third_runner_tests {
+    use super::*;
+    #[test]
+    fn low_cost_row_allows_only_literal_localhost_in_a_test_instance() {
+        let root=tempfile::tempdir().unwrap();
+        let mut i=super::tests::passing(root.path());
+        assert!(report(&i).passes());
+        assert_eq!(low_cost_action(&i).state,State::Off);
+        i.low_cost_endpoints=vec!["http://localhost:12345/v1".into(),"http://[::1]:12345/v1".into()];
+        assert_eq!(low_cost_action(&i).state,State::Scratch);
+        assert!(report(&i).passes());
+        i.low_cost_endpoints.push("https://example.com/v1".into());
+        assert_eq!(low_cost_action(&i).state,State::On);
+        assert!(!report(&i).passes());
+        let ws=tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"),"[instance]\ntest=true\n").unwrap();
+        assert!(crate::runner::opencode::check_endpoint(ws.path(),"https://example.com/v1").is_err());
+        assert!(crate::runner::opencode::check_endpoint(ws.path(),"http://127.0.0.1:12345/v1").is_ok());
     }
 }

@@ -31,7 +31,7 @@ describe("tool filter and unpriced display", () => {
     expect(parseVendor("bogus")).toBe("all");
   });
   it("labels the scope of a total", () => {
-    expect(scopeLabel("all")).toBe("Claude + Codex");
+    expect(scopeLabel("all")).toBe("Claude + Codex + OpenCode");
     expect(scopeLabel("codex")).toBe("Codex");
   });
   it("states unpriced tokens next to a dollar figure", () => {
@@ -75,7 +75,7 @@ describe("pivotSeries", () => {
   it("fills missing days with zeros", () => {
     const out = pivotSeries(pts, "cost", "2026-09-01", "2026-09-03");
     expect(out.map((r) => r.bucket)).toEqual(["2026-09-01", "2026-09-02", "2026-09-03"]);
-    expect(out[0]).toEqual({ bucket: "2026-09-01", claude: 1, codex: 0.5 });
+    expect(out[0]).toEqual({ bucket: "2026-09-01", claude: 1, codex: 0.5, opencode: 0 });
     expect(out[1].claude + out[1].codex).toBe(0);
   });
   it("steps by week", () => {
@@ -194,4 +194,11 @@ describe("weeklyLimitLines", () => {
     expect(readingAge("2026-11-19T16:00:00Z", now)).toBe("3h 10min");
     expect(readingAge("2026-11-16T19:10:00Z", now)).toBe("3 days");
   });
+});
+
+it("counts OpenCode tokens separately and never uses its reported cost", () => {
+  const p = [{ bucket: "2026-09-01", vendor: "opencode", tokens: 17, cache_read: 0, cost_usd: 999 }];
+  expect(parseVendor("opencode")).toBe("opencode");
+  expect(pivotSeries(p,"tokens","2026-09-01","2026-09-01")[0]).toEqual({bucket:"2026-09-01",claude:0,codex:0,opencode:17});
+  expect(pivotSeries(p,"cost","2026-09-01","2026-09-01")[0].opencode).toBe(0);
 });

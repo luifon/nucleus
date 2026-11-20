@@ -77,6 +77,7 @@ fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
         recorded_choice: false,
         runner_sandbox: None,
         runner: RunnerId::ClaudeCode,
+        provider: None,
         model: None,
         program: None,
         workspace_root: ctx.workspace_root.to_path_buf(),
@@ -255,8 +256,12 @@ impl SessionProfile {
         self
     }
 
-    /// Read-only view of the resolved spawn options (posture comparisons,
-    /// ADR-047 review L5). Spawning still goes through [`Self::spawn`].
+    /// The provider link recorded by the dispatcher, carried to the runner.
+    pub fn provider(mut self, provider: Option<String>) -> Self {
+        self.spawn.provider = provider;
+        self
+    }
+
     /// The runner and model the session starts with (ADR-049 §4.2). A run
     /// task's worker sets them from the choice recorded at dispatch
     /// (`crate::models`, package C2).
@@ -281,6 +286,8 @@ impl SessionProfile {
         self
     }
 
+    /// Read-only view of the resolved spawn options (posture comparisons,
+    /// ADR-047 review L5). Spawning still goes through [`Self::spawn`].
     pub fn spawn_options(&self) -> &SpawnOptions {
         &self.spawn
     }

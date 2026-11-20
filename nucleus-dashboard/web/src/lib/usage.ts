@@ -50,7 +50,7 @@ function addDays(day: string, n: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-export type StackedBucket = { bucket: string; claude: number; codex: number };
+export type StackedBucket = { bucket: string; claude: number; codex: number; opencode: number };
 
 /** Pivot per-vendor points into one row per bucket, filling missing days
  *  between `from` and `to` (inclusive) with zeros. `stepDays` 7 for weeks. */
@@ -63,16 +63,17 @@ export function pivotSeries(
 ): StackedBucket[] {
   const byBucket = new Map<string, StackedBucket>();
   for (const p of points) {
-    const row = byBucket.get(p.bucket) ?? { bucket: p.bucket, claude: 0, codex: 0 };
+    const row = byBucket.get(p.bucket) ?? { bucket: p.bucket, claude: 0, codex: 0, opencode: 0 };
     const v = metric === "cost" ? p.cost_usd : p.tokens;
     if (p.vendor === "codex") row.codex += v;
-    else row.claude += v;
+    else if (p.vendor === "opencode") row.opencode += metric === "tokens" ? p.tokens : 0;
+    else if (p.vendor === "claude") row.claude += v;
     byBucket.set(p.bucket, row);
   }
   const out: StackedBucket[] = [];
   if (!from || from > to) return [...byBucket.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
   for (let d = from; d <= to; d = addDays(d, stepDays)) {
-    out.push(byBucket.get(d) ?? { bucket: d, claude: 0, codex: 0 });
+    out.push(byBucket.get(d) ?? { bucket: d, claude: 0, codex: 0, opencode: 0 });
   }
   return out;
 }
@@ -128,16 +129,16 @@ export function formatTick(metric: Metric, n: number): string {
   return Number.isInteger(n) ? `\$${n}` : `\$${n.toFixed(2)}`;
 }
 
-export type VendorChoice = "all" | "claude" | "codex";
+export type VendorChoice = "all" | "claude" | "codex" | "opencode";
 
 /** Tool filter from the URL (`?tool=`); anything unknown means all. */
 export function parseVendor(raw: string | null): VendorChoice {
-  return raw === "claude" || raw === "codex" ? raw : "all";
+  return raw === "claude" || raw === "codex" || raw === "opencode" ? raw : "all";
 }
 
 /** Which tools a total covers, stated next to every headline number. */
 export function scopeLabel(v: VendorChoice): string {
-  return v === "all" ? "Claude + Codex" : v === "claude" ? "Claude" : "Codex";
+  return v === "all" ? "Claude + Codex + OpenCode" : v === "claude" ? "Claude" : v === "codex" ? "Codex" : "OpenCode";
 }
 
 /** Tokens of models without a price are counted but add nothing to the

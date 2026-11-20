@@ -202,6 +202,7 @@ pub enum MergeBlock {
     /// A build check or the test run was not recorded as sandboxed under
     /// the current proof version.
     NotSandboxed,
+    ThirdRunner,
     /// No independent review of the joined work yet: it runs when the run
     /// is published.
     IndependentPending,
@@ -218,6 +219,7 @@ impl MergeBlock {
             MergeBlock::Tests(Gate::Failed) => "the tests failed on the joined work; a merge needs passing tests".into(),
             MergeBlock::Tests(Gate::Pending) => "the tests have not run on the current joined work; a merge needs passing tests".into(),
             MergeBlock::Tests(_) => "no test command ran on the joined work; a merge needs passing tests".into(),
+            MergeBlock::ThirdRunner => "a builder used the third runner; this run requires the operator and is never merged by code".into(),
             MergeBlock::NotSandboxed => {
                 "the build checks or the test run did not run sandboxed; a merge needs sandboxed commands".into()
             }
@@ -243,6 +245,7 @@ pub struct MergeInputs {
 pub fn merge_blocks(inputs: &MergeInputs, facts: &GateFacts) -> Vec<MergeBlock> {
     let g = evaluate(facts);
     let mut out = Vec::new();
+    if facts.third_runner {out.push(MergeBlock::ThirdRunner);}
     if !inputs.allow_merge {
         out.push(MergeBlock::NotAllowed);
     }
@@ -264,4 +267,14 @@ pub fn merge_blocks(inputs: &MergeInputs, facts: &GateFacts) -> Vec<MergeBlock> 
         _ => out.push(MergeBlock::IndependentPending),
     }
     out
+}
+
+#[cfg(test)]
+mod third_runner_tests {
+    use super::*;
+    #[test]
+    fn third_runner_build_never_merges_by_code() {
+        let f=GateFacts{third_runner:true,..Default::default()};
+        assert!(merge_blocks(&MergeInputs{allow_merge:true,..Default::default()},&f).contains(&MergeBlock::ThirdRunner));
+    }
 }

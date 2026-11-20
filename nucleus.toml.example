@@ -129,6 +129,20 @@ use = [{ provider = "anthropic" }]
 level = "simple"
 use = [{ provider = "anthropic" }]
 
+# Optional third runner (Linux only), no actual provider is selected here.
+# Add this provider and put a pinned allowed model first in simple.use;
+# lead and hard never use it; plans using it wait for the operator.
+# [[models.provider]]
+# name = "fictional"
+# runner = "opencode"
+# main_vendor = false
+# no_training = { checked_on = "2026-11-20", source = "http://localhost/terms" }
+# allowed = ["model-x"]
+# max_sessions = 1
+# endpoint = "http://localhost:12345/v1"
+# key_env = "NUCLEUS_FICTIONAL_API_KEY"
+# simple use entry: { provider = "fictional", model = "model-x", reason = "operator choice", review_on = "2027-02-18" }
+
 [distiller]
 # ADR-016: one consolidated daily pass (extract → judge → archive → prune),
 # replacing the old hourly-metabolism + weekly-contemplation split. The real
@@ -588,6 +602,8 @@ max_runtime_hours = 12
 # event with `--service <id>` becomes its work). The format is in
 # core/src/agents/profiles.rs. Every value below is optional.
 # [agents]
+# opencode_bin = ""       # operator: canonical absolute executable path (V2)
+# opencode_sha256 = ""    # operator: lowercase SHA-256, checked before each start
 # knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
 # size_review_percent = 80      # a file at this share of its limit gets a size review
 # auto_apply_operator_session_knowledge = false  # knowledge learned from your own sessions is applied without your accept (after the checks and the second review) into the profile's automatic knowledge, which only its pipeline sessions load; off: it waits for you

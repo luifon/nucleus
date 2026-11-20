@@ -2755,7 +2755,7 @@ pub(super) async fn choose_session(
     let table = crate::models::table_at(&ctx.ws)?;
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
-          WHERE l.rel = ?1 AND t.status IN ('queued','running') GROUP BY l.target",
+          WHERE l.rel = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND t.status IN ('queued','running') GROUP BY l.target",
     )
     .bind(crate::models::PROVIDER_LINK)
     .fetch_all(&ctx.tasks_db)

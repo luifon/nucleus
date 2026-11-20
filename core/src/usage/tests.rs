@@ -830,3 +830,21 @@ async fn a_file_larger_than_one_batch_is_counted_whole() {
     let pool = open(&fx.ws).await.unwrap();
     assert_eq!(scalar_i(&pool, "SELECT COUNT(*) FROM usage_rows WHERE key LIKE 'claude:bulk-%'").await, n as i64);
 }
+
+#[tokio::test]
+async fn third_runner_refresh_counts_tokens_deduplicates_and_never_prices_them() {
+    tokio::time::timeout(std::time::Duration::from_secs(30),async {
+        let fx=fixture().await;
+        let v=serde_json::json!({"type":"step_finish","timestamp":parse_ts(T0),"part":{"messageID":"msg1","tokens":{"input":11,"output":7,"reasoning":2,"cache":{"read":3,"write":1}}}});
+        let row=opencode::keep_event(&v,"third-session","model-x",&fx.ws).unwrap();
+        opencode::keep(&fx.ws,"third-session",&[row.clone(),row]).unwrap();
+        refresh(&fx.ws,&fx.cfg,RefreshOptions::default()).await.unwrap();
+        refresh(&fx.ws,&fx.cfg,RefreshOptions::default()).await.unwrap();
+        let db=open(&fx.ws).await.unwrap();
+        let count:(i64,i64,Option<f64>)=sqlx::query_as("SELECT COUNT(*),SUM(input+output+cache_read+cache_write_5m),SUM(cost_usd) FROM usage_rows WHERE vendor='opencode'").fetch_one(&db).await.unwrap();
+        assert_eq!(count,(1,24,None));
+        let summary=query::summary(&db,0,query::VendorFilter::Opencode).await.unwrap();
+        assert_eq!(summary.range.current.tokens,24);assert_eq!(summary.range.current.cost_usd,0.0);assert_eq!(summary.range.current.unpriced_tokens,24);
+        db.close().await;
+    }).await.unwrap();
+}

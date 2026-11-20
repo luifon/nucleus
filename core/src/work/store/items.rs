@@ -665,6 +665,9 @@ pub struct GateFacts {
     pub tests_sandboxed: bool,
     /// Every build check that ran a command ran sandboxed.
     pub builds_sandboxed: bool,
+    /// D7.2: any builder used the third runner; never merge by code.
+    #[sqlx(skip)]
+    pub third_runner: bool,
     /// The high findings of the latest review of the integration commit by
     /// a runner of another vendor than every builder of the run (review
     /// P9-04); `None` when there is none (or a builder's runner is unknown).
@@ -711,6 +714,10 @@ pub async fn gate_facts(pool: &SqlitePool, run_id: i64) -> Result<GateFacts> {
             .into_iter()
             .find(|(r, _)| r.as_deref().is_some_and(|r| r != "unknown" && !builders.iter().any(|b| b == r)))
             .map(|(_, h)| h);
+    }
+    if crate::work::store::builder_runners(pool,run_id).await?.iter().any(|r| r == "opencode")
+        || sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM items WHERE run_id = ?1 AND builder_runner = 'opencode'").bind(run_id).fetch_one(pool).await? > 0 {
+        f.third_runner = true;
     }
     Ok(f)
 }
