@@ -2607,7 +2607,9 @@ async fn period_ends(f: &Fixture) -> i64 {
     let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
     let past = chrono::Utc::now().timestamp() - 60;
     sqlx::query("UPDATE limit_readings SET resets_at = ?1").bind(past).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE limit_periods SET resets_at = ?1").bind(past).execute(&pool).await.unwrap();
+    // The period rule computes every later period from the anchor (review
+    // DG-1): ending the period moves the anchor with the stored reset.
+    sqlx::query("UPDATE limit_periods SET resets_at = ?1, anchor = ?1").bind(past).execute(&pool).await.unwrap();
     pool.close().await;
     past + crate::usage::limits::WEEK_SECS
 }

@@ -18,7 +18,6 @@ pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
 use anyhow::{Context, Result};
 use axum::{
     response::{Html, IntoResponse, Json},
-    routing::get,
     Router,
 };
 use nucleus_core::{claude_session, config::Settings, db, session_profile};
@@ -59,7 +58,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         return run_logins(socket).await;
     }
     let settings = Settings::load().context("loading settings")?;
-    let workspace_root = settings.workspace_root()?;
 
     // Vite build output. In dev, the Vite dev server runs separately and
     // proxies /api/* to this server; the ServeDir below is only used in
@@ -72,8 +70,27 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 .map(|p| p.join("web/dist"))
                 .unwrap_or_else(|| PathBuf::from("web/dist"))
         });
+    let app = build_app(&settings, &web_dist, true).await?;
 
+    let port = settings.ports.nucleus_dashboard;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    tracing::info!(
+        "nucleus-dashboard listening on http://{} (serving SPA from {:?})",
+        addr,
+        web_dist
+    );
 
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    Ok(())
+}
+
+/// The dashboard's whole app for `settings`: every surface whose store can
+/// be opened, each route with its class (`route_policy`), and the page from
+/// `web_dist`. `background` starts the daily chat compaction (off in tests).
+pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, background: bool) -> Result<Router> {
+    let settings = settings.clone();
+    let workspace_root = settings.workspace_root()?;
     // Both DBs are tolerated-missing — if the news / reminders subsystem
     // hasn't been initialized yet on this machine its routes are skipped
     // (requests fall through to a JSON 404) rather than crashing the binary.
@@ -98,13 +115,11 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
     );
 
-    let infra_routes = Router::new().route("/health", get(health));
-
-    let mut app = Router::new().nest("/api", infra_routes);
+    let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
 
     if let Some(pool) = news_pool.clone() {
         let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
-        app = app.nest("/news/api", handlers::news::router(news_state));
+        app = app.nest(handlers::news::PREFIX, handlers::news::router(news_state));
     }
 
     // Reminders admin — requires the DB. Mount only when openable.
@@ -112,7 +127,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // in here; its launchd list is superseded by /agents. ADR-016.)
     if let Some(pool) = reminders_pool.clone() {
         let state = Arc::new(handlers::reminders::RemindersState { pool, workspace_root: workspace_root.clone(), gate: operator_gate.clone() });
-        app = app.nest("/reminders/api", handlers::reminders::router(state));
+        app = app.nest(handlers::reminders::PREFIX, handlers::reminders::router(state));
     }
 
 
@@ -131,7 +146,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 gate: operator_gate.clone(),
                 write_lock: tokio::sync::Mutex::new(()),
             });
-            app = app.nest("/agents/api", handlers::agents::router(agents_state));
+            app = app.nest(handlers::agents::PREFIX, handlers::agents::router(agents_state));
         }
         Err(e) => {
             tracing::warn!("nucleus-dashboard: agents.toml not loadable: {} — /agents disabled", e);
@@ -152,7 +167,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut usage_state = handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents);
     usage_state.gate = operator_gate.clone();
     let usage_state = Arc::new(usage_state);
-    app = app.nest("/usage/api", handlers::usage::router(usage_state));
+    app = app.nest(handlers::usage::PREFIX, handlers::usage::router(usage_state));
 
     // ADR-045 broker lock, unlock and live login view: served only on the
     // proxy socket, to a client on another device (review M1), then behind
@@ -166,7 +181,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         peer: Arc::new(handlers::broker::SystemProxyCheck { proxy_uids: proxy_uids()? }),
         alert: Some((workspace_root.clone(), broker_socket)),
     });
-    app = app.nest("/broker/api", handlers::broker::router(broker_routes));
+    app = app.nest(handlers::broker::PREFIX, handlers::broker::router(broker_routes));
 
     // Vault — filesystem mtime feed over the Obsidian vault.
     // Tilde-expand the configured vault_path since the config loader
@@ -207,7 +222,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         check_db: workspace_root.join(nucleus_core::vault::check::DB_PATH),
         bucket_verdicts: Default::default(),
     });
-    app = app.nest("/vault/api", handlers::vault::router(vault_state));
+    app = app.nest(handlers::vault::PREFIX, handlers::vault::router(vault_state, operator_gate.clone()));
 
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
     let chat_pool_for_dash = match db::open(&workspace_root.join("memory/chat.db")).await {
@@ -223,14 +238,16 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         chat_pool: chat_pool_for_dash,
         tunnel_probe_url: settings.public_urls.nucleus.clone(),
     });
-    app = app.nest("/api/dashboard", handlers::dashboard::router(dashboard_state));
+    app = app.nest(handlers::dashboard::PREFIX, handlers::dashboard::router(dashboard_state, operator_gate.clone()));
 
     match init_chat(&workspace_root, &settings, &vault_root).await {
         Ok(mut state) => {
             state.gate = operator_gate.clone();
             let state = Arc::new(state);
-            spawn_daily_compaction(state.clone());
-            app = app.nest("/chat/api", handlers::chat::router(state));
+            if background {
+                spawn_daily_compaction(state.clone());
+            }
+            app = app.nest(handlers::chat::PREFIX, handlers::chat::router(state));
         }
         Err(e) => {
             tracing::warn!("nucleus-dashboard: chat init failed: {} — surface disabled", e);
@@ -246,7 +263,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut skills_state = handlers::skills::SkillsState::new(&workspace_root, reminders_pool.clone());
     skills_state.gate = operator_gate.clone();
     let skills_state = Arc::new(skills_state);
-    app = app.nest("/skills/api", handlers::skills::router(skills_state));
+    app = app.nest(handlers::skills::PREFIX, handlers::skills::router(skills_state));
 
     // Tasks (ADR-033) — background-task ledger + conversational turns.
     // Both DBs are opened per request and tolerated missing.
@@ -255,7 +272,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         tasks: settings.tasks.clone(),
         gate: operator_gate.clone(),
     });
-    app = app.nest("/tasks/api", handlers::tasks::router(tasks_state));
+    app = app.nest(handlers::tasks::PREFIX, handlers::tasks::router(tasks_state));
 
     // Work (ADR-036) — the issue pipeline's items. work.db and tasks.db
     // are read per request and tolerated missing. Text typed on an item page
@@ -278,7 +295,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         }),
         gate: operator_gate.clone(),
     });
-    app = app.nest("/work/api", handlers::work::router(work_state));
+    app = app.nest(handlers::work::PREFIX, handlers::work::router(work_state));
 
     // Approvals (ADR-040) — the request list and Allow / Deny behind the
     // operator confirmation. approvals.db is opened per request.
@@ -287,7 +304,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         cfg: settings.approvals.clone(),
         gate: operator_gate.clone(),
     });
-    app = app.nest("/approvals/api", handlers::approvals::router(approvals_state));
+    app = app.nest(handlers::approvals::PREFIX, handlers::approvals::router(approvals_state));
     // What needs you (ADR-046) — the code-built list of what waits on the
     // operator, from every source's store. Read-only; always mounted (a
     // missing store is an empty source).
@@ -295,13 +312,13 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         workspace_root: workspace_root.clone(),
         reminders: reminders_pool.clone(),
     });
-    app = app.nest("/needs-you/api", handlers::needs_you::router(needs_you_state));
+    app = app.nest(handlers::needs_you::PREFIX, handlers::needs_you::router(needs_you_state, operator_gate.clone()));
 
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.
     let diary_root = workspace_root.join(&settings.diary.root);
     let diary_state = Arc::new(handlers::diary::DiaryState { root: diary_root });
-    app = app.nest("/diary/api", handlers::diary::router(diary_state));
+    app = app.nest(handlers::diary::PREFIX, handlers::diary::router(diary_state, operator_gate.clone()));
 
     // Documents library viewer (ADR-018) — READ-ONLY over the TS-owned
     // documents.db (db::open_read_only; never db::open, whose
@@ -319,8 +336,8 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                         let documents_state =
                             Arc::new(handlers::documents::DocumentsState { pool });
                         app = app.nest(
-                            "/documents/api",
-                            handlers::documents::router(documents_state),
+                            handlers::documents::PREFIX,
+                            handlers::documents::router(documents_state, operator_gate.clone()),
                         );
                     }
                     Err(e) => {
@@ -342,11 +359,12 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         tracing::warn!("nucleus-dashboard: documents.db absent — /documents disabled");
     }
 
-    let app = app
-        // ADR-018: identity-document bytes must never persist in a browser
-        // cache (no-store) and must not be sniffed into a renderable type
-        // (nosniff). The tailnet perimeter (ADR-011) is the access gate.
-        .nest_service(
+    // ADR-018: identity-document bytes must never persist in a browser cache
+    // (no-store) and must not be sniffed into a renderable type (nosniff).
+    // The files are secret material: class act (dashboard access, ruled
+    // 2026-11-20), the short unlock before every file.
+    let documents_files = route_policy::Routes::new("", operator_gate.clone())
+        .act_service(
             "/documents/files",
             ServiceBuilder::new()
                 .layer(SetResponseHeaderLayer::overriding(
@@ -358,20 +376,9 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                     axum::http::HeaderValue::from_static("nosniff"),
                 ))
                 .service(ServeDir::new(documents_files_dir)),
-        );
-    let app = with_spa(app, &web_dist);
-
-    let port = settings.ports.nucleus_dashboard;
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    tracing::info!(
-        "nucleus-dashboard listening on http://{} (serving SPA from {:?})",
-        addr,
-        web_dist
-    );
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
-    Ok(())
+        )
+        .finish();
+    Ok(with_spa(app.merge(documents_files), web_dist))
 }
 
 /// The logins dashboard: hardened (no core dump, no debugger), serving only
@@ -429,10 +436,18 @@ fn logins_router(
         peer: Arc::new(handlers::broker::SystemProxyCheck { proxy_uids }),
         alert: None,
     });
+    let gate = broker_routes.gate.clone();
     let app = Router::new()
-        .nest("/api", Router::new().route("/health", get(health)))
-        .nest("/broker/api", handlers::broker::router(broker_routes));
+        .nest("/api", infra_routes(gate))
+        .nest(handlers::broker::PREFIX, handlers::broker::router(broker_routes));
     with_spa(app, web_dist)
+}
+
+/// `/api/health`: class open, no content.
+fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
+    route_policy::Routes::new("/api", gate)
+        .open(route_policy::Method::Get, "/health", "the process answers; no content", health)
+        .finish()
 }
 
 /// The page: `/assets` and the SPA fallback (index.html for every path that
@@ -451,6 +466,8 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
     // server. Production-fine; we serve at most one of these per
     // navigation.
     let index_html_path = Arc::new(web_dist.join("index.html"));
+    route_policy::record_static("/assets/{file}", "the page's built scripts and styles; no data");
+    route_policy::record_static("/{page}", "the fallback: index.html for a page path, a JSON 404 for an unknown API path; no data");
     app.nest_service("/assets", ServeDir::new(web_dist.join("assets")))
         .fallback(move |uri: axum::http::Uri| {
             let path = index_html_path.clone();

@@ -4,7 +4,7 @@
 // `personal-archive` / `global-archive` trees.
 // Wire types are ts-rs-generated from the Rust structs (./generated/).
 
-import { ApiError, jsonGet, qs } from "./client";
+import { ApiError, jsonGet, qs, send, textGet } from "./client";
 import type { ArchiveSkillReq } from "./generated/ArchiveSkillReq";
 import type { ArchivedSkillReq } from "./generated/ArchivedSkillReq";
 import type { ArchiveTier } from "./generated/ArchiveTier";
@@ -66,11 +66,7 @@ export const getSkillLibrary = (signal?: AbortSignal) =>
 /** Raw SKILL.md content (frontmatter + body markdown). Pass `Skill.path`
  *  unchanged; the backend only resolves SKILL.md files inside the tier
  *  roots. */
-export const getSkillBody = (path: string) =>
-  fetch(`/skills/api/body${qs({ path })}`).then(async (r) => {
-    if (!r.ok) throw new Error(`/skills/api/body → ${r.status}`);
-    return r.text();
-  });
+export const getSkillBody = (path: string) => textGet(`/skills/api/body${qs({ path })}`);
 
 /** Thrown by the write endpoints on a non-2xx response. `message` is the
  *  server's `error`; `reminders` lists the live reminders that block a
@@ -89,8 +85,9 @@ export class SkillActionError extends ApiError {
   }
 }
 
+/** Through `send` (review DG-5): a locked browser gets the unlock step. */
 async function postSkillAction<B, R = SkillActionResp>(path: string, body: B): Promise<R> {
-  const res = await fetch(path, {
+  const res = await send(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

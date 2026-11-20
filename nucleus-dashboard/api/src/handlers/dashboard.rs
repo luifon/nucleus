@@ -9,7 +9,6 @@ use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::get,
     Router,
 };
 use serde::Serialize;
@@ -32,12 +31,18 @@ pub struct DashboardState {
     pub tunnel_probe_url: Option<String>,
 }
 
-pub fn router(state: Arc<DashboardState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/glances", get(glances))
-        .route("/docker", get(docker))
-        .route("/tunnel", get(tunnel))
+/// Where this router is mounted.
+pub const PREFIX: &str = "/api/dashboard";
+
+/// The routes, each with its class (`crate::route_policy`).
+pub fn router(state: Arc<DashboardState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+    use crate::route_policy::{Method::Get, Routes};
+    Routes::new(PREFIX, gate)
+        .read(Get, "/health", health)
+        .read(Get, "/glances", glances)
+        .read(Get, "/docker", docker)
+        .read(Get, "/tunnel", tunnel)
+        .finish()
         .with_state(state)
 }
 

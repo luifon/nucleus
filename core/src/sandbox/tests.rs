@@ -715,6 +715,11 @@ fn r4_a_relocated_totp_secret_and_its_sidecars_are_denied() {
             assert!(d.contains(&want), "{}: {want} in {d:?}", p.as_str());
         }
         assert!(d.contains(&s(&secret.with_extension("tmp"))), "{d:?}");
+        // The dashboard's device-cookie key and epoch, kept next to the
+        // secret (dashboard access, ruled 2026-11-20).
+        for n in [crate::approvals::device::KEY_FILE, crate::approvals::device::EPOCH_FILE] {
+            assert!(d.contains(&s(&secret.with_file_name(n))), "{}: {n} in {d:?}", p.as_str());
+        }
     }
     // The vault is still writable for agentic sessions, the secret is not.
     let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));

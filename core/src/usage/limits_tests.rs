@@ -408,8 +408,11 @@ async fn readings_ignored_for_an_hour_make_the_period_unclear() {
         let t0 = now - chrono::Duration::minutes(90);
         assert_eq!(place(&pool, 20.0, p, t0, t0).await, Placed::Established);
         let moved = p - 2 * 86_400; // the vendor moved the reset
-        assert_eq!(place(&pool, 30.0, moved, t0 + chrono::Duration::minutes(1), now).await, Placed::Ignored);
-        assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().timestamp(), (t0 + chrono::Duration::minutes(1)).timestamp());
+        // Ingested 89 minutes ago (review DG-8: the ingest time counts, not
+        // the reading's own time).
+        let ingest = t0 + chrono::Duration::minutes(1);
+        assert_eq!(place(&pool, 30.0, moved, t0, ingest).await, Placed::Ignored);
+        assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().timestamp(), ingest.timestamp());
         let (_, v) = crate::usage::guard::verdict_at(d.path(), now).await.unwrap();
         assert!(matches!(v, crate::usage::guard::Verdict::PeriodUnclear { minutes } if minutes >= 60), "{v:?}");
         assert!(v.holds() && v.text().contains("nucleus usage limits --forget-period"), "{}", v.text());
@@ -420,6 +423,64 @@ async fn readings_ignored_for_an_hour_make_the_period_unclear() {
         assert_eq!(place(&pool, 30.0, moved, t0, now).await, Placed::Ignored);
         forget_period(&pool, PROVIDER_CLAUDE, now).await.unwrap();
         assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap(), None);
+    })
+    .await;
+}
+
+/// Review DG-1, the reviewer's measured forgery: a forger that wins the race
+/// right after two consecutive week boundaries with resets 600 s later than
+/// the computed one does not move the period: the forged readings are
+/// ignored, the real ones are stored, and the guard reads the real share.
+#[tokio::test]
+async fn forged_readings_at_two_boundaries_do_not_move_the_period() {
+    limited(async {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::usage::open(d.path()).await.unwrap();
+        let t0 = at("2026-11-20T10:00:00Z");
+        let r = t0.timestamp() + 3600;
+        assert_eq!(place(&pool, 10.0, r, t0, t0).await, Placed::Established);
+        // First boundary: the forger's reading (+600 s) comes first.
+        let b1 = t0 + chrono::Duration::hours(2);
+        assert_eq!(place(&pool, 0.0, r + WEEK_SECS + 600, b1, b1).await, Placed::Established, "within the tolerance of the computed reset: the computed period is established");
+        let p1 = period(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().0;
+        assert_eq!(p1, r + WEEK_SECS, "the period is the computed one, not the reading's reset");
+        // Second boundary: the forger moves another 600 s.
+        let b2 = b1 + chrono::Duration::days(7);
+        assert_eq!(place(&pool, 0.0, r + 2 * WEEK_SECS + 1200, b2, b2).await, Placed::Ignored);
+        assert_eq!(place(&pool, 70.0, r + 2 * WEEK_SECS, b2, b2).await, Placed::Established, "the real reading of the computed period");
+        let cur = current(&pool, PROVIDER_CLAUDE, b2).await.unwrap().unwrap();
+        assert_eq!(cur.used_percent, 70.0, "the guard reads the real share");
+        // Forged readings of the forged period do not clear the start of the
+        // ignoring (DG-8: the ingest time, not the file's read_at).
+        let later = b2 + chrono::Duration::minutes(5);
+        assert_eq!(place(&pool, 0.0, r + 2 * WEEK_SECS + 1200, b2 - chrono::Duration::minutes(61), later).await, Placed::Ignored);
+        assert_eq!(first_ignored_at(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().timestamp(), later.timestamp(), "the ingest time, not the file's 61-minute-old read_at (the real reading cleared the earlier one)");
+    })
+    .await;
+}
+
+/// Review DG-1: over ten periods, real readings with resets that wander
+/// within the tolerance on both sides never move the period: its reset
+/// stays the anchor plus whole weeks.
+#[tokio::test]
+async fn the_period_does_not_drift_over_ten_periods() {
+    limited(async {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::usage::open(d.path()).await.unwrap();
+        let t0 = at("2026-11-20T10:00:00Z");
+        let anchor = t0.timestamp() + 3600;
+        assert_eq!(place(&pool, 1.0, anchor, t0, t0).await, Placed::Established);
+        for k in 1..=10i64 {
+            let now = t0 + chrono::Duration::hours(2) + chrono::Duration::days(7 * (k - 1));
+            let wobble = if k % 2 == 0 { 590 } else { -590 };
+            let placed = place(&pool, 5.0, anchor + k * WEEK_SECS + wobble, now, now).await;
+            assert_eq!(placed, Placed::Established, "period {k}");
+            assert_eq!(period(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().0, anchor + k * WEEK_SECS, "no drift in period {k}");
+        }
+        // Only the operator's --forget-period --anchor changes the anchor.
+        let now = t0 + chrono::Duration::days(71);
+        forget_period_with_anchor(&pool, PROVIDER_CLAUDE, now, anchor + 3600).await.unwrap();
+        assert_eq!(period(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap().0, computed_reset(anchor + 3600, now.timestamp()));
     })
     .await;
 }

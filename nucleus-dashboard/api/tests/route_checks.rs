@@ -1,169 +1,97 @@
-//! Every route of the dashboard API with the check it has (the ruling on
-//! the dashboard's routes, after review C12-02). The test reads the handler
-//! sources: for each `.route("<path>", <methods>)` it finds every method
-//! (`get`, `post`, `put`, `delete`, `patch`) and its handler. A method is
-//! gated when its handler calls the operator gate (`gate.check(`, or the
-//! broker's `allowed(&s`), or when the method router carries the gate layer
-//! (`route_layer(... operator_gate::require)`). Every route that is not
-//! gated must be in `route_policy::OPEN_ROUTES` with its group; a
-//! state-changing method that is not gated fails unless its route is one of
-//! the gate's own routes.
+//! Every route of the dashboard is added through `route_policy::Routes`
+//! (dashboard access, ruled 2026-11-20), which gives it a class and the
+//! class's layer. This test reads the API sources and fails for a route,
+//! nested service, route service or fallback added in any other way. The
+//! only exceptions are the static page in `lib.rs` (`/assets` and the SPA
+//! fallback, recorded as open with `route_policy::record_static`).
+//! `tests/route_classes.rs` requests every recorded route.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use nucleus_dashboard::route_policy::{Group, OPEN_ROUTES};
-
-fn handlers_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers")
-}
-
-/// The text from `open` (an opening parenthesis) to its matching close.
-fn balanced(s: &str, open: usize) -> &str {
-    let mut depth = 0;
-    for (i, c) in s[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &s[open..open + i + 1];
-                }
-            }
-            _ => {}
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            sources(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
         }
     }
-    &s[open..]
 }
 
-/// The top-level calls of a method-router expression: `post(h).route_layer(x).get(g)`
-/// gives [("post","h"), ("route_layer","x"), ("get","g")].
-fn calls(expr: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let b = expr.as_bytes();
-    while i < b.len() {
-        let start = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b':') {
-            i += 1;
+/// The text before the first test module (`#[cfg(test)]` followed by
+/// `mod`): test routers are not served.
+fn non_test(text: &str) -> &str {
+    let mut cut = text.len();
+    for (i, _) in text.match_indices("#[cfg(test)]") {
+        if text[i..].trim_start_matches("#[cfg(test)]").trim_start().starts_with("mod ") {
+            cut = cut.min(i);
         }
-        let name = expr[start..i].rsplit("::").next().unwrap_or("").to_string();
-        if i < b.len() && b[i] == b'(' {
-            let args = balanced(expr, i);
-            out.push((name, args[1..args.len() - 1].trim().to_string()));
-            i += args.len();
-        } else {
-            i += 1;
+    }
+    &text[..cut]
+}
+
+/// The lines of `text` (outside test modules) that add a route, a nested
+/// service, a route service or a fallback without the class helper:
+/// (line number, form, line).
+fn plain_forms(text: &str) -> Vec<(usize, &'static str, String)> {
+    let mut out = Vec::new();
+    for (n, line) in non_test(text).lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        for form in [".route(", ".nest_service(", ".route_service(", ".fallback(", ".fallback_service("] {
+            if code.contains(form) {
+                out.push((n + 1, form, line.trim().to_string()));
+            }
         }
     }
     out
 }
 
-/// The body of `fn <name>(` in `src`, to the next item.
-fn body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
-    let start = [format!("async fn {name}("), format!("fn {name}(")].iter().find_map(|p| src.find(p.as_str()))?;
-    let rest = &src[start + 3..];
-    let end = ["\nasync fn ", "\npub async fn ", "\npub(super) async fn ", "\npub(crate) async fn ", "\nfn ", "\npub fn ", "\n#[cfg(test)]", "\n/// "]
-        .iter()
-        .filter_map(|p| rest.find(p))
-        .min()
-        .unwrap_or(rest.len());
-    Some(&rest[..end])
-}
-
-const METHODS: &[&str] = &["get", "post", "put", "delete", "patch"];
-
 #[test]
-fn every_route_is_gated_or_listed_with_a_reason() {
-    let mut seen = BTreeSet::new();
-    let mut problems = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(handlers_dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
-    files.sort();
-    for path in files {
-        let module = path.file_stem().unwrap().to_string_lossy().to_string();
-        let full = std::fs::read_to_string(&path).unwrap();
-        // Routes of the module, not of its inline test modules
-        // (`#[cfg(test)]` followed by `mod <name> {`).
-        let inline_tests = regex::Regex::new(r"\n#\[cfg\(test\)\]\n(pub(\(crate\))? )?mod \w+ \{").unwrap();
-        let src = match inline_tests.find(&full) {
-            Some(m) => full[..m.start()].to_string(),
-            None => full.clone(),
-        };
-        // The module's sub-files (handlers/<module>/*.rs) hold some handlers.
-        let mut all = full.clone();
-        if let Ok(d) = std::fs::read_dir(handlers_dir().join(&module)) {
-            for e in d {
-                all.push_str(&std::fs::read_to_string(e.unwrap().path()).unwrap_or_default());
-            }
+fn every_route_is_added_through_the_class_helper() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    let mut bad = Vec::new();
+    let mut seen_lib_static = 0;
+    for f in &files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        if name == "route_policy.rs" || name == "tests.rs" || name.ends_with("_tests.rs") {
+            continue;
         }
-        // A router's shorthand for the gate layer: `let g = || ...operator_gate::require);`.
-        let g_is_gate = src.lines().any(|l| l.trim_start().starts_with("let g = || axum::middleware::from_fn_with_state(") && l.contains("operator_gate::require"));
-        let mut at = 0;
-        while let Some(i) = src[at..].find(".route(") {
-            let open = at + i + ".route".len();
-            let call = balanced(&src, open);
-            at = open + call.len();
-            let inner = &call[1..call.len() - 1];
-            let Some(q1) = inner.find('"') else { continue };
-            let Some(q2) = inner[q1 + 1..].find('"') else { continue };
-            let route_path = &inner[q1 + 1..q1 + 1 + q2];
-            let expr = inner[q1 + 1 + q2 + 1..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
-            let key = format!("{module}:{route_path}");
-            seen.insert(key.clone());
-            let listed = OPEN_ROUTES.iter().find(|o| o.route == key);
-            let mut pending: Vec<(String, String)> = Vec::new();
-            let mut gated_by_layer: Vec<String> = Vec::new();
-            for (name, args) in calls(expr) {
-                if METHODS.contains(&name.as_str()) {
-                    pending.push((name, args));
-                } else if name == "route_layer" && (args.contains("operator_gate::require") || (g_is_gate && args == "g()")) {
-                    gated_by_layer.extend(pending.drain(..).map(|(m, _)| m));
-                }
-            }
-            let mut methods: Vec<(String, bool)> = gated_by_layer.into_iter().map(|m| (m, true)).collect();
-            for (m, handler) in pending {
-                let name = handler.rsplit("::").next().unwrap_or(&handler).to_string();
-                let b = body(&all, &name).unwrap_or_else(|| panic!("handler {handler} of {key} not found"));
-                methods.push((m, b.contains("gate.check(") || b.contains("allowed(&s")));
-            }
-            for (m, gated) in methods {
-                let writes = m != "get";
-                match (gated, listed) {
-                    (true, _) => {}
-                    (false, None) => problems.push(format!("{key} ({m}) is neither gated nor in route_policy::OPEN_ROUTES")),
-                    (false, Some(o)) if writes && o.group != Group::GateOwn => {
-                        problems.push(format!("{key} ({m}) changes state without the operator gate"))
-                    }
-                    (false, Some(_)) => {}
-                }
+        let text = std::fs::read_to_string(f).unwrap();
+        for (n, form, line) in plain_forms(&text) {
+            let is_lib_static = name == "lib.rs" && ((form == ".nest_service(" && line.contains("\"/assets\"")) || form == ".fallback(");
+            if is_lib_static {
+                seen_lib_static += 1;
+            } else {
+                bad.push(format!("{}:{n}: {line}", f.strip_prefix(&src).unwrap().display()));
             }
         }
     }
-    assert!(problems.is_empty(), "{problems:#?}");
-    for o in OPEN_ROUTES {
-        assert!(seen.contains(o.route), "{} is in OPEN_ROUTES but no longer a route", o.route);
-        assert!(!o.reason.trim().is_empty(), "{} has no reason", o.route);
-    }
+    assert!(bad.is_empty(), "routes added outside route_policy::Routes (no class):\n{}", bad.join("\n"));
+    assert_eq!(seen_lib_static, 2, "the static page's /assets and fallback are found (the scan reads lib.rs)");
 }
 
-/// The routes CLAUDE.md Rule 14 names ("never cancels, approves or
-/// releases") and the other operator decisions are gated, not listed.
+/// Review mutation MA4: every form that escaped the earlier source parser
+/// is found by this scan (a route through `any` or `on`, `route_service`, a
+/// constant path, a router merged from another file, which adds its routes
+/// with `.route(` in that file). A handler that calls the gate without
+/// refusing no longer matters: the class's layer decides, not the handler.
 #[test]
-fn the_decision_routes_are_not_open() {
-    for k in [
-        "work:/approve-plan",
-        "work:/release",
-        "work:/cancel",
-        "work:/answer",
-        "work:/reply",
-        "work:/start",
-        "work:/retry",
-        "work:/viewed",
-        "skills:/suggestions/accept",
-        "agents:/knowledge/accept",
-        "tasks:/cancel",
-        "reminders:/cancel",
+fn the_scan_finds_every_form_of_mutation_ma4() {
+    for text in [
+        "pub fn router() -> Router {\n    Router::new().route(\"/scratch\", axum::routing::any(turns))\n}\n",
+        "pub fn router() -> Router {\n    Router::new().route(\"/scratch\", axum::routing::on(MethodFilter::POST, turns))\n}\n",
+        "pub fn router() -> Router {\n    Router::new().route_service(\"/scratch\", post(turns))\n}\n",
+        "pub fn router() -> Router {\n    Router::new().route(SCRATCH_PATH, post(turns))\n}\n",
+        "pub fn sub_router() -> Router {\n    Router::new()\n        .route(\"/x\", post(h))\n}\n",
+        "pub fn router() -> Router {\n    Router::new().nest_service(\"/f\", ServeDir::new(\"d\"))\n}\n",
+        "pub fn router() -> Router {\n    Router::new().fallback_service(ServeDir::new(\"d\"))\n}\n",
     ] {
-        assert!(OPEN_ROUTES.iter().all(|o| o.route != k), "{k} is open");
+        assert_eq!(plain_forms(text).len(), 1, "not found: {text}");
     }
+    // Routes added through the helper and test modules are not flagged.
+    let ok = "pub fn router() -> Router {\n    Routes::new(PREFIX, g).act(Post, \"/x\", h).finish()\n}\n#[cfg(test)]\nmod tests { fn t() { Router::new().route(\"/y\", get(h)); } }\n";
+    assert!(plain_forms(ok).is_empty());
 }

@@ -26,7 +26,6 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post},
     Router,
 };
 use nucleus_core::usage::{self, query};
@@ -100,16 +99,21 @@ impl UsageState {
     }
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/usage/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<UsageState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/status", get(status))
-        .route("/refresh", post(refresh).route_layer(g()))
-        .route("/summary", get(summary))
-        .route("/projects", get(projects))
-        .route("/nucleus", get(nucleus))
-        .route("/limits", get(limits))
-        .route("/sessions", get(sessions))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/status", status)
+        .act(Post, "/refresh", refresh)
+        .read(Get, "/summary", summary)
+        .read(Get, "/projects", projects)
+        .read(Get, "/nucleus", nucleus)
+        .read(Get, "/limits", limits)
+        .read(Get, "/sessions", sessions)
+        .finish()
         .with_state(state)
 }
 
@@ -315,8 +319,9 @@ mod tests {
             usage::limits::write_reading(dir.path(), &r, now).unwrap();
             usage::limits::ingest(&pool, dir.path(), now).await.unwrap();
             pool.close().await;
-            let state = Arc::new(UsageState::new(dir.path().to_path_buf(), vec![]));
-            let res = router(state)
+            let mut state = UsageState::new(dir.path().to_path_buf(), vec![]);
+            state.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::device_for_tests());
+            let res = router(Arc::new(state))
                 .oneshot(Request::builder().uri("/limits?days=7").body(Body::empty()).unwrap())
                 .await
                 .unwrap();

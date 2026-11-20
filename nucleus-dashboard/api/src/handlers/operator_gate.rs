@@ -57,6 +57,8 @@ use std::time::{Duration, Instant};
 
 pub const COOKIE: &str = "nucleus_operator_unlock";
 /// The browser's passkey ceremony binding (review M1).
+/// The READ level's cookie (ruled 2026-11-20).
+pub const DEVICE_COOKIE: &str = "nucleus_device";
 pub const CEREMONY_COOKIE: &str = "nucleus_passkey_ceremony";
 const CEREMONY_PATH: &str = "/approvals/api/passkey";
 const CEREMONY_MAX_AGE: u64 = 600;
@@ -108,8 +110,14 @@ pub struct OperatorGate {
     tokens: Mutex<HashMap<String, Instant>>,
     /// Where lockout notices are queued (the workspace), when known.
     workspace_root: Option<PathBuf>,
+    /// The READ level (ruled 2026-11-20): the instance the device cookie
+    /// binds to. Its key is read from next to the TOTP secret at each check
+    /// and made only when a cookie is issued.
+    instance: String,
     #[cfg(test)]
     open_for_tests: bool,
+    #[cfg(test)]
+    device_for_tests: bool,
 }
 
 impl OperatorGate {
@@ -118,16 +126,21 @@ impl OperatorGate {
             rp: RelyingParty::from_config(&cfg).map_err(|e| format!("{e:#}")),
             passkeys: passkey::Store::from_config(&cfg),
             challenges: Challenges::new(),
+            instance: String::new(),
             cfg,
             tokens: Mutex::new(HashMap::new()),
             workspace_root: None,
             #[cfg(test)]
             open_for_tests: false,
+            #[cfg(test)]
+            device_for_tests: false,
         }
     }
 
-    /// Queue lockout notices through this workspace's outbound queue.
+    /// Queue lockout notices through this workspace's outbound queue; the
+    /// device cookie is bound to this workspace (the instance).
     pub fn with_workspace(mut self, ws: PathBuf) -> OperatorGate {
+        self.instance = nucleus_core::approvals::device::instance_of(&ws);
         self.workspace_root = Some(ws);
         self
     }
@@ -137,6 +150,22 @@ impl OperatorGate {
     #[cfg(test)]
     pub fn open_for_tests() -> OperatorGate {
         OperatorGate { open_for_tests: true, ..OperatorGate::new(ApprovalsDashboardConfig::default()) }
+    }
+
+    /// A gate of a device that holds its device cookie and no unlock: every
+    /// READ route passes, every ACT route is refused as with no confirmation
+    /// method set up (403).
+    #[cfg(test)]
+    pub fn device_for_tests() -> OperatorGate {
+        OperatorGate { device_for_tests: true, ..OperatorGate::new(ApprovalsDashboardConfig::default()) }
+    }
+
+    /// `self` with every READ route passing (a device cookie), the ACT
+    /// routes unchanged.
+    #[cfg(test)]
+    pub fn with_device_for_tests(mut self) -> OperatorGate {
+        self.device_for_tests = true;
+        self
     }
 
     fn lifetime(&self) -> Duration {
@@ -278,6 +307,56 @@ impl OperatorGate {
                 "this action needs a fresh operator confirmation (ADR-040 §6): confirm with a code or a passkey to unlock this browser".into(),
             )),
         }
+    }
+
+    /// Check a request to a READ route (ruled 2026-11-20): this device's
+    /// device cookie, or this browser's short unlock. The device cookie
+    /// never allows a state change ([`Self::check`] does not read it).
+    pub fn check_device(&self, headers: &HeaderMap) -> Result<(), GateError> {
+        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+            return Err(GateError::CrossSite(why));
+        }
+        #[cfg(test)]
+        if self.open_for_tests || self.device_for_tests {
+            return Ok(());
+        }
+        if self.remaining(headers).is_some() {
+            return Ok(());
+        }
+        let key = std::fs::read(nucleus_core::approvals::device::key_path(&self.cfg.totp_secret_file)).ok().filter(|k| k.len() == 32);
+        if let (Some(key), Some(token)) = (key, Self::cookie_named(headers, DEVICE_COOKIE)) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let epoch = nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file);
+            if nucleus_core::approvals::device::verify(&key, &self.instance, epoch, &token, now) {
+                return Ok(());
+            }
+        }
+        if let Err(why) = self.method() {
+            return Err(GateError::Unavailable(why));
+        }
+        Err(GateError::Locked(
+            "reading the dashboard needs this device unlocked: confirm once with a code or a passkey (it lasts days)".into(),
+        ))
+    }
+
+    /// The device cookie's `Set-Cookie` value, given with every unlock.
+    pub fn device_cookie(&self) -> Option<HeaderValue> {
+        let key = nucleus_core::approvals::device::load_or_create_key(&self.cfg.totp_secret_file)
+            .map_err(|e| tracing::warn!("operator gate: the device key cannot be read or made ({e:#}); no device cookie"))
+            .ok()?;
+        let days = self.cfg.device_days.max(1) as u64;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let epoch = nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file);
+        let token = nucleus_core::approvals::device::issue(&key, &self.instance, epoch, now + days * 86_400);
+        let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
+        HeaderValue::from_str(&format!("{DEVICE_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}", days * 86_400)).ok()
+    }
+
+    /// Lock every device (the epoch rises: every device cookie is void) and
+    /// this browser's short unlock; the clearing `Set-Cookie` values.
+    pub fn lock_devices(&self, headers: &HeaderMap) -> Result<[HeaderValue; 2], GateError> {
+        nucleus_core::approvals::device::lock_all(&self.cfg.totp_secret_file).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        Ok([self.lock(headers), HeaderValue::from_static("nucleus_device=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
     }
 
     /// Check `code`; on success issue a token and the `Set-Cookie` value.
@@ -447,7 +526,24 @@ impl axum::response::IntoResponse for GateError {
             GateError::Locked(_) => axum::http::StatusCode::UNAUTHORIZED,
             GateError::Unavailable(_) | GateError::CrossSite(_) => axum::http::StatusCode::FORBIDDEN,
         };
-        (code, axum::Json(serde_json::json!({ "error": self.to_string() }))).into_response()
+        // `needs_confirmation`: the page opens its unlock step (a cross-site
+        // request is refused without it).
+        let needs = !matches!(self, GateError::CrossSite(_));
+        (code, axum::Json(serde_json::json!({ "error": self.to_string(), "needs_confirmation": needs }))).into_response()
+    }
+}
+
+/// The READ level as a route layer (ruled 2026-11-20): the device cookie
+/// or the short unlock; 401 without either.
+pub async fn require_device(
+    axum::extract::State(gate): axum::extract::State<std::sync::Arc<OperatorGate>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match gate.check_device(req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(e) => e.into_response(),
     }
 }
 

@@ -27,6 +27,7 @@ impl Fixture {
 
     fn dashboard_cfg(&self, confirmation: &str, minutes: u32) -> ApprovalsDashboardConfig {
         ApprovalsDashboardConfig {
+            device_days: 30,
             confirmation: confirmation.into(),
             unlock_minutes: minutes,
             totp_secret_file: self.secret_file.to_string_lossy().to_string(),
@@ -43,7 +44,17 @@ impl Fixture {
     }
 
     fn app(&self, dash: ApprovalsDashboardConfig) -> (Router, Arc<OperatorGate>) {
-        let gate = Arc::new(OperatorGate::new(dash.clone()));
+        self.app_with(dash.clone(), OperatorGate::new(dash))
+    }
+
+    /// A device that holds its device cookie (every read passes) and no
+    /// unlock.
+    fn app_device(&self, dash: ApprovalsDashboardConfig) -> (Router, Arc<OperatorGate>) {
+        self.app_with(dash.clone(), OperatorGate::new(dash).with_device_for_tests())
+    }
+
+    fn app_with(&self, dash: ApprovalsDashboardConfig, gate: OperatorGate) -> (Router, Arc<OperatorGate>) {
+        let gate = Arc::new(gate);
         let cfg = ApprovalsConfig { dashboard: dash, ..Default::default() };
         (router(Arc::new(ApprovalsState { workspace_root: self.ws.clone(), cfg, gate: gate.clone() })), gate)
     }
@@ -75,6 +86,8 @@ struct Resp {
     status: StatusCode,
     json: serde_json::Value,
     set_cookie: Option<String>,
+    /// Every `Set-Cookie` value.
+    set_cookies: Vec<String>,
 }
 
 async fn call(app: &Router, method: &str, path: &str, body: Option<serde_json::Value>, cookie: Option<&str>, site: &str) -> Resp {
@@ -103,8 +116,9 @@ async fn call_with(
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let set_cookie = resp.headers().get("set-cookie").map(|v| v.to_str().unwrap().to_string());
+    let set_cookies = resp.headers().get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_string()).collect();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    Resp { status, json: serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null), set_cookie }
+    Resp { status, json: serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null), set_cookie, set_cookies }
 }
 
 fn code_now(secret_file: &std::path::Path) -> String {
@@ -118,9 +132,14 @@ fn cookie_pair(set_cookie: &str) -> String {
 }
 
 #[tokio::test]
-async fn reading_needs_no_confirmation_and_lists_open_requests() {
+async fn reading_needs_the_device_cookie_and_lists_open_requests() {
     let f = Fixture::new();
+    // No device cookie: the list is refused (dashboard access, ruled
+    // 2026-11-20).
     let (app, _) = f.app(f.dashboard_cfg("none", 15));
+    let r = call(&app, "GET", "/list", None, None, "same-origin").await;
+    assert_eq!((r.status, r.json["needs_confirmation"].clone()), (StatusCode::FORBIDDEN, serde_json::json!(true)));
+    let (app, _) = f.app_device(f.dashboard_cfg("none", 15));
     let r = call(&app, "GET", "/list", None, None, "same-origin").await;
     assert_eq!((r.status, r.json["open"].clone()), (StatusCode::OK, serde_json::json!(0)));
     let n = f.request("git push").await;
@@ -139,7 +158,7 @@ async fn reading_needs_no_confirmation_and_lists_open_requests() {
 #[tokio::test]
 async fn without_a_confirmation_method_every_decision_is_refused() {
     let f = Fixture::new();
-    let (app, _) = f.app(f.dashboard_cfg("none", 15));
+    let (app, _) = f.app_device(f.dashboard_cfg("none", 15));
     let n = f.request("git push").await;
     let hash = call(&app, "GET", &format!("/detail?id={n}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
     let r = call(&app, "POST", "/decide", Some(serde_json::json!({"id": n, "allow": true, "action_hash": hash})), None, "same-origin").await;
@@ -159,10 +178,10 @@ async fn a_totp_code_unlocks_this_browser_for_the_configured_time() {
     nucleus_core::approvals::totp::write_new_secret(&f.secret_file, false).unwrap();
     let (app, gate) = f.app(f.dashboard_cfg("totp", 15));
     let n = f.request("git push").await;
-    let hash = call(&app, "GET", &format!("/detail?id={n}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
-    let body = serde_json::json!({"id": n, "allow": true, "action_hash": hash});
-    // No cookie: refused, asks for a confirmation.
-    let r = call(&app, "POST", "/decide", Some(body.clone()), None, "same-origin").await;
+    // No cookie: the request cannot be read, a decision is refused and asks
+    // for a confirmation.
+    assert_eq!(call(&app, "GET", &format!("/detail?id={n}"), None, None, "same-origin").await.status, StatusCode::UNAUTHORIZED);
+    let r = call(&app, "POST", "/decide", Some(serde_json::json!({"id": n, "allow": true, "action_hash": "0".repeat(64)})), None, "same-origin").await;
     assert_eq!((r.status, r.json["needs_confirmation"].clone()), (StatusCode::UNAUTHORIZED, serde_json::json!(true)));
     // A wrong code, then a cross-site unlock: refused.
     assert_eq!(call(&app, "POST", "/unlock", Some(serde_json::json!({"code": "000000x"})), None, "same-origin").await.status, StatusCode::UNAUTHORIZED);
@@ -174,6 +193,8 @@ async fn a_totp_code_unlocks_this_browser_for_the_configured_time() {
     let set = r.set_cookie.unwrap();
     assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Max-Age=900"), "{set}");
     let cookie = cookie_pair(&set);
+    let hash = call(&app, "GET", &format!("/detail?id={n}"), None, Some(&cookie), "same-origin").await.json["request"]["action_hash"].clone();
+    let body = serde_json::json!({"id": n, "allow": true, "action_hash": hash});
     // The same code again does not unlock another browser.
     assert_eq!(call(&app, "POST", "/unlock", Some(serde_json::json!({"code": code})), None, "same-origin").await.status, StatusCode::UNAUTHORIZED);
     // A forged cookie, and the real one from another site: refused.
@@ -186,10 +207,51 @@ async fn a_totp_code_unlocks_this_browser_for_the_configured_time() {
     assert_eq!((r.status, r.json["state"].clone()), (StatusCode::OK, serde_json::json!("granted")), "{}", r.json);
     // After the unlock time the cookie no longer passes.
     let m = f.request("git push other").await;
-    let hash2 = call(&app, "GET", &format!("/detail?id={m}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
+    let hash2 = call(&app, "GET", &format!("/detail?id={m}"), None, Some(&cookie), "same-origin").await.json["request"]["action_hash"].clone();
     gate.expire_all_for_tests();
     let r = call(&app, "POST", "/decide", Some(serde_json::json!({"id": m, "allow": false, "action_hash": hash2})), Some(&cookie), "same-origin").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+/// Dashboard access (ruled 2026-11-20): an unlock also gives the device
+/// cookie (HttpOnly, SameSite strict, `device_days`); it reads but never
+/// acts, it is bound to this instance, and locking all devices voids it.
+#[tokio::test]
+async fn an_unlock_gives_a_device_cookie_that_reads_and_never_acts() {
+    let f = Fixture::new();
+    nucleus_core::approvals::totp::write_new_secret(&f.secret_file, false).unwrap();
+    let mut dash = f.dashboard_cfg("totp", 15);
+    dash.device_days = 30;
+    let (app, _) = f.app(dash.clone());
+    let n = f.request("git push").await;
+    let r = call(&app, "POST", "/unlock", Some(serde_json::json!({"code": code_now(&f.secret_file)})), None, "same-origin").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let device_set = r.set_cookies.iter().find(|c| c.starts_with("nucleus_device=")).expect("a device cookie").clone();
+    assert!(
+        device_set.contains("HttpOnly") && device_set.contains("SameSite=Strict") && device_set.contains(&format!("Max-Age={}", 30 * 86_400)),
+        "{device_set}"
+    );
+    let unlock = cookie_pair(r.set_cookie.as_ref().unwrap());
+    assert!(unlock.starts_with("nucleus_operator_unlock="));
+    let device = cookie_pair(&device_set);
+    // Reads with the device cookie alone; the request stays redacted.
+    let d = call(&app, "GET", &format!("/detail?id={n}"), None, Some(&device), "same-origin").await;
+    assert_eq!((d.status, d.json["redacted"].clone()), (StatusCode::OK, serde_json::json!(true)));
+    let hash = d.json["request"]["action_hash"].clone();
+    // Never acts.
+    let body = serde_json::json!({"id": n, "allow": true, "action_hash": hash});
+    let r = call(&app, "POST", "/decide", Some(body.clone()), Some(&device), "same-origin").await;
+    assert_eq!((r.status, r.json["needs_confirmation"].clone()), (StatusCode::UNAUTHORIZED, serde_json::json!(true)));
+    // Another instance (another workspace with the same key) refuses it.
+    let other = Arc::new(OperatorGate::new(dash.clone()).with_workspace(f.ws.join("other")));
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("cookie", device.parse().unwrap());
+    assert!(other.check_device(&h).is_err(), "bound to its instance");
+    // Lock all devices (an act): the device cookie no longer reads.
+    let r = call(&app, "POST", "/lock-devices", None, Some(&format!("{unlock}; {device}")), "same-origin").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(r.set_cookies.iter().any(|c| c.starts_with("nucleus_device=;")), "{:?}", r.set_cookies);
+    assert_eq!(call(&app, "GET", "/list", None, Some(&device), "same-origin").await.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -332,9 +394,8 @@ async fn a_passkey_unlocks_this_browser_like_a_code_and_totp_stays() {
     assert_eq!(st.json["methods"], serde_json::json!(["totp", "passkey"]));
 
     let n = f.request("git push").await;
-    let hash = call(&app, "GET", &format!("/detail?id={n}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
-    let body = serde_json::json!({"id": n, "allow": true, "action_hash": hash});
-    assert_eq!(call(&app, "POST", "/decide", Some(body.clone()), None, "same-origin").await.status, StatusCode::UNAUTHORIZED);
+    let dummy = serde_json::json!({"id": n, "allow": true, "action_hash": "0".repeat(64)});
+    assert_eq!(call(&app, "POST", "/decide", Some(dummy), None, "same-origin").await.status, StatusCode::UNAUTHORIZED);
 
     // The passkey: the same HttpOnly, same-site cookie for 15 minutes.
     let r = f.passkey_unlock(&app, &mut a).await;
@@ -343,11 +404,13 @@ async fn a_passkey_unlocks_this_browser_like_a_code_and_totp_stays() {
     assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Max-Age=900"), "{set}");
     assert_eq!(r.json["remaining_secs"], 900);
     let cookie = cookie_pair(&set);
+    let hash = call(&app, "GET", &format!("/detail?id={n}"), None, Some(&cookie), "same-origin").await.json["request"]["action_hash"].clone();
+    let body = serde_json::json!({"id": n, "allow": true, "action_hash": hash});
     let r = call(&app, "POST", "/decide", Some(body), Some(&cookie), "same-origin").await;
     assert_eq!((r.status, r.json["state"].clone()), (StatusCode::OK, serde_json::json!("granted")), "{}", r.json);
-    gate.expire_all_for_tests();
     let m = f.request("git push other").await;
-    let hash2 = call(&app, "GET", &format!("/detail?id={m}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
+    let hash2 = call(&app, "GET", &format!("/detail?id={m}"), None, Some(&cookie), "same-origin").await.json["request"]["action_hash"].clone();
+    gate.expire_all_for_tests();
     let body2 = serde_json::json!({"id": m, "allow": false, "action_hash": hash2});
     assert_eq!(call(&app, "POST", "/decide", Some(body2.clone()), Some(&cookie), "same-origin").await.status, StatusCode::UNAUTHORIZED);
 

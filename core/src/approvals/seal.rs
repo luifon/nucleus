@@ -414,6 +414,10 @@ impl Protected {
             no_read.push(h.join(SEAL_FILE));
             no_read.push(h.join(COPIES_DIR));
         }
+        // The dashboard's device-cookie key and epoch (ruled 2026-11-20):
+        // never read, never written by a session.
+        no_read.push(super::device::key_path(&cfg.dashboard.totp_secret_file));
+        no_write.push(super::device::epoch_path(&cfg.dashboard.totp_secret_file));
         let totp = super::totp::expand(&cfg.dashboard.totp_secret_file);
         no_read.push(totp.clone());
         no_read.extend(super::totp::SIDECARS.iter().map(|ext| super::totp::sidecar(&totp, ext)));
@@ -635,6 +639,9 @@ mod tests {
         assert!(Protected::for_workspace(ws, &sealed).write_hit(&ws.join("nucleus.toml")).is_none());
         let totp = super::super::totp::expand(&cfg.dashboard.totp_secret_file);
         assert!(p.read_hit(&totp).is_some());
+        // The dashboard's device-cookie key: a read is refused like the
+        // secret's (dashboard access, ruled 2026-11-20).
+        assert!(p.read_hit(&super::super::device::key_path(&cfg.dashboard.totp_secret_file)).is_some());
         assert!(p.read_hit(&ws.join("nucleus.toml")).is_none());
         // The passkey store and its sidecars (ADR-040 §6).
         let passkeys = super::super::passkey::Store::from_config(&cfg.dashboard).path;

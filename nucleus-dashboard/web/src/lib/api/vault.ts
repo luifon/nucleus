@@ -7,7 +7,7 @@
 // ADR-035 adds full-text search and the weekly vault check report.
 // Wire types are ts-rs-generated from the Rust structs (./generated/).
 
-import { jsonGet, qs } from "./client";
+import { jsonGet, qs, textGet } from "./client";
 import type { Bucket as VaultBucket } from "./generated/Bucket";
 import type { VaultFile } from "./generated/VaultFile";
 import type { VaultSearchResult } from "./generated/VaultSearchResult";
@@ -32,11 +32,7 @@ export const listRecentVault = (opts: { bucket?: string; limit?: number } = {}) 
 
 /** `path` is vault-relative (`VaultFile.relpath`, `VaultSearchHit.path`).
  *  Excluded and credential notes answer 404, like missing ones. */
-export const getVaultFile = (path: string) =>
-  fetch(`/vault/api/file${qs({ path })}`).then(async (r) => {
-    if (!r.ok) throw new Error(`/vault/api/file → ${r.status}`);
-    return r.text();
-  });
+export const getVaultFile = (path: string) => textGet(`/vault/api/file${qs({ path })}`);
 
 export const searchVault = (
   q: string,

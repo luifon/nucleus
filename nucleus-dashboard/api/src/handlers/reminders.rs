@@ -20,7 +20,6 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post},
     Router,
 };
 use chrono::{DateTime, Utc};
@@ -41,15 +40,20 @@ pub struct RemindersState {
     pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/reminders/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<RemindersState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/list", get(list))
-        .route("/history", get(list_history))
-        .route("/pause", post(pause).route_layer(g()))
-        .route("/resume", post(resume).route_layer(g()))
-        .route("/cancel", post(cancel).route_layer(g()))
-        .route("/set-title", post(set_title).route_layer(g()))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/list", list)
+        .read(Get, "/history", list_history)
+        .act(Post, "/pause", pause)
+        .act(Post, "/resume", resume)
+        .act(Post, "/cancel", cancel)
+        .act(Post, "/set-title", set_title)
+        .finish()
         .with_state(state)
 }
 

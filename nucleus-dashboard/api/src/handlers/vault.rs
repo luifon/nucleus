@@ -38,7 +38,6 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
-    routing::get,
     Router,
 };
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -288,18 +287,28 @@ impl VaultState {
     }
 }
 
-pub fn router(state: Arc<VaultState>) -> Router {
-    let reads = Router::new()
-        .route("/recent", get(list_recent))
-        .route("/file", get(get_file))
-        .route("/buckets", get(list_buckets))
-        .route("/search", get(search))
+/// Where this router is mounted.
+pub const PREFIX: &str = "/vault/api";
+
+/// The routes, each with its class (`crate::route_policy`); the vault reads
+/// also wait for the sync guard.
+pub fn router(state: Arc<VaultState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+    use crate::route_policy::{Method::Get, Routes};
+    let reads = Routes::new(PREFIX, gate.clone())
+        .read(Get, "/recent", list_recent)
+        .read(Get, "/file", get_file)
+        .read(Get, "/buckets", list_buckets)
+        // Side effect (review DG-10): runs the reindex subprocess, which
+        // rewrites the search index (data derived from the vault).
+        .read(Get, "/search", search)
+        .finish()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), sync_guard));
-    Router::new()
+    Routes::new(PREFIX, gate)
+        .read(Get, "/check/latest", check_latest)
+        .read(Get, "/check/runs", check_runs)
+        .read(Get, "/conflicts", list_conflicts)
+        .finish()
         .merge(reads)
-        .route("/check/latest", get(check_latest))
-        .route("/check/runs", get(check_runs))
-        .route("/conflicts", get(list_conflicts))
         .with_state(state)
 }
 
@@ -762,7 +771,7 @@ mod tests {
             check_db: tmp.join("check.db"),
             bucket_verdicts: Default::default(),
         });
-        (router(state), root, ws, started, walks)
+        (router(state, Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests())), root, ws, started, walks)
     }
 
     #[tokio::test]

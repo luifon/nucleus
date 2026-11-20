@@ -8789,3 +8789,270 @@ given). With `[swarm]` on: the outage state of the earlier build reads as no
 path (format 2); `promise_for` above 300 s and `promise_probe_timeout` not
 below `promise_every` are refused at load; a promise record from before an
 update of this build is read as before (format 1, its stored length).
+
+## Dashboard access, fix round
+
+The review of the dashboard gate and the C5/C10 fix rounds (DG-1 to DG-10:
+2 high, 4 medium, 4 low) and the ruling of 2026-11-20 on dashboard access
+(two levels: act and read). Each high and medium finding has a test that
+fails without its fix (mutations listed below).
+
+### The findings
+
+- **DG-1 (high), the usage period moved by forged readings.** The period no
+  longer follows any reading. The first valid reading sets the anchor (its
+  reset, column `limit_periods.anchor`, usage.db migration 5, which copies
+  the stored reset into it); every later period's reset is the anchor plus a
+  whole number of weeks (`usage::limits::computed_reset`), computed at ingest
+  time. A reading whose reset is within the tolerance of that computed value
+  is stored; when the computed period differs from the stored one, the period
+  is established again with the computed reset, never with the reading's.
+  `nucleus usage limits --forget-period` now needs `--anchor <reset>` (the
+  operator's value from Claude Code's `/status`). Tests:
+  `forged_readings_at_two_boundaries_do_not_move_the_period` (the reviewer's
+  forgery at two boundaries; real readings are stored after it),
+  `the_period_does_not_drift_over_ten_periods` (drift zero). Mutation: the
+  period taken from the reading and the stored reset as anchor: both fail.
+- **DG-2 (high), `/documents/files` open.** Class act: the identity-document
+  files need the short unlock (`Routes::act_service` in `lib.rs`, the gate
+  layer in front of the `ServeDir`). The documents page shows previews and
+  opens a file only after the unlock (it opens the unlock step on a click).
+  Test: `every_route_answers_by_its_class` (mutation MD2, the layer removed:
+  fails).
+- **DG-3 (medium), the read routes open to every local process.** The ruling's
+  read level: every route that returns private or operational content needs
+  the device cookie (or the short unlock). Tests:
+  `reading_needs_the_device_cookie_and_lists_open_requests`,
+  `an_unlock_gives_a_device_cookie_that_reads_and_never_acts`,
+  `every_route_answers_by_its_class`. Mutations: the read layer removed (MD3),
+  the device check passing everything (MD3b), the device cookie accepted for
+  an act (MD3c): each fails at least one of them.
+- **DG-4 (medium), the route list.** Axum 0.8 has no public way to list the
+  routes of a built router, so the list is not read from the router. Every
+  route is added through one helper, `route_policy::Routes`
+  (`act`/`read`/`open`, `act_service`), which takes the method, path and
+  handler, adds the class's layer (`operator_gate::require` for act,
+  `require_device` for read, none for open) and records the route in one
+  table (`route_policy::table()`); an open route states why. The static page
+  is recorded with `record_static`. `tests/route_checks.rs` fails for any
+  `.route(`, `.route_service(`, `.nest_service(`, `.fallback(` or
+  `.fallback_service(` outside the helper (the static page's two in
+  `lib.rs` excepted), which covers every form of mutation MA4
+  (`the_scan_finds_every_form_of_mutation_ma4`; a plain route added to the
+  tasks router fails the scan, mutation MD4). `tests/route_classes.rs`
+  builds the whole app with `build_app` (split out of `run`) on a test
+  workspace from the committed `nucleus.toml.example`, and requests every
+  route in the table without a cookie (act and read: 401 before the handler)
+  and with only the device cookie (act: 401; read: served at its prefix); the
+  open set is fixed in the test. The login broker's act routes answer 403
+  from the proxy-peer check first (the test does not come through the proxy
+  socket; `handlers::broker::tests` checks the class behind the proxy).
+  `GET /vault/api/search` is requested only without a cookie: its handler
+  starts the current executable to reindex.
+- **DG-5 (medium), page actions outside the unlock step.** Every request of
+  the page goes through one function, `send()` in `lib/api/client.ts`: a 401
+  opens the existing unlock step (`UnlockPanel`, no native dialog) and the
+  request is sent once more after the unlock. `postSkillAction` (the seven
+  skills actions) uses it with its own error parsing, `deleteChat` uses
+  `jsonDelete`, and the raw text reads (vault file, diary entry, skill body)
+  use `textGet`. Reads use it too, so a page opened from a WhatsApp link
+  shows the unlock step first. Test (web): `review DG-5: the skills actions
+  and the chat delete open the unlock step and are sent once more` (fails
+  with `postSkillAction` back on `fetch`).
+- **DG-6 (medium), the unlock routes in the unlock step.** The gate's own
+  calls (code unlock, lock, passkey options, passkey unlock, passkey
+  registration) and the broker unlock (it carries the master password) are
+  quiet: a refusal is shown where it was typed and the request is sent once.
+  Test (web): `review DG-6: a refused code, passkey or broker unlock is
+  shown at once and sent only once` (fails with the code unlock not quiet).
+- **DG-7 (low).** `line_check::occurrences` keeps the text's order and tags
+  every form and holding line with its place (`fence<n>`, counting every
+  fence pair, or `outside`). Test `a_form_moved_or_reordered_is_refused`
+  (out of a plain fence, into another fence, two command lines reordered, an
+  import and a command reordered).
+- **DG-8 (low).** `first_ignored_at` is the ingest time. Test
+  `readings_ignored_for_an_hour_make_the_period_unclear` (a 61-minute-old
+  `read_at` ingested now does not make the period unclear).
+- **DG-9 (low).** `profiles::load_from_text`: a process that cannot read
+  `.nucleus/.git` (every sandboxed session) uses new bindings in memory and
+  writes nothing; a process that can commit writes and commits, and a failed
+  commit restores the earlier file, so the next load binds again. Test
+  `a_binding_is_stored_only_with_its_commit`.
+- **DG-10 (low).** The side effects of three read routes are named at the
+  routes and in the table below: `work:/list` and `work:/detail` rename a
+  legacy work database once; `vault:/search` rewrites the search index.
+
+### The device cookie
+
+`nucleus_core::approvals::device`. The cookie `nucleus_device` is
+`v1.<epoch>.<expiry>.<mac>`, an HMAC-SHA256 over the instance (the canonical
+workspace root), the epoch and the expiry. It is set with every unlock (TOTP
+or passkey), next to the unlock cookie: `Path=/; HttpOnly; SameSite=Strict`
+(`Secure` with `secure_cookie`), `Max-Age` = `[approvals.dashboard]
+device_days` (default 30) days. The gate accepts it only on read routes
+(`OperatorGate::check_device`); `check`, the act check, does not read it.
+
+- **Where the key lives.** `dashboard-device-key` (32 random bytes, mode
+  0600) in the folder of `totp_secret_file`, by default
+  `~/.config/nucleus/dashboard-device-key`; made at the first unlock, read
+  at each read check. The logins dashboard has its own, next to its own TOTP
+  secret.
+- **Who can read it.** The dashboard process and any process of the user
+  that is not sandboxed (the same as the TOTP secret, which also unlocks).
+  The approvals hook refuses named reads of the key and writes of the key and
+  the epoch file (`seal::Protected`, test in `seal.rs`). The Claude sandbox
+  profiles deny writing both files (and the whole default folder) for every
+  profile (test `r4_a_relocated_totp_secret_and_its_sidecars_are_denied`);
+  Nucleus sets no read deny in those profiles, so for a Claude session's own
+  Read tool the hook is the read check, as for the TOTP secret today. The
+  command sandbox (sandboxed Bash, the runners) denies reading and writing
+  `~/.config/nucleus` (`sandbox::command::forbidden_paths`); a secret moved
+  elsewhere is covered there only by the hook. Codex runners deny reads by
+  default (as for the TOTP secret, per the review).
+- **Lock all devices.** `nucleus approvals lock-devices` (the operator's
+  terminal) and the page's "lock all devices" (an act route) raise the epoch
+  in `dashboard-device-epoch`: every device cookie issued before no longer
+  reads.
+
+### Routes by class
+
+**Act: the short unlock** (38 routes)
+
+| method | path | note |
+|---|---|---|
+| POST | `/agents/api/knowledge/accept` |  |
+| POST | `/agents/api/knowledge/accept-auto` |  |
+| POST | `/agents/api/knowledge/reject` |  |
+| POST | `/approvals/api/decide` |  |
+| POST | `/approvals/api/lock-devices` |  |
+| POST | `/approvals/api/rules/revoke` |  |
+| GET | `/broker/api/live-view/{step}/frame` |  |
+| POST | `/broker/api/live-view/{step}/input` |  |
+| POST | `/broker/api/lock` |  |
+| GET | `/broker/api/steps` |  |
+| POST | `/broker/api/unlock` |  |
+| POST | `/chat/api/chats` |  |
+| DELETE | `/chat/api/chats/{id}` |  |
+| POST | `/chat/api/chats/{id}/messages` |  |
+| GET | `/documents/files/{file}` | identity-document files (DG-2); `no-store`, `nosniff` |
+| POST | `/news/api/open` |  |
+| POST | `/news/api/vote` |  |
+| POST | `/reminders/api/cancel` |  |
+| POST | `/reminders/api/pause` |  |
+| POST | `/reminders/api/resume` |  |
+| POST | `/reminders/api/set-title` |  |
+| POST | `/skills/api/archive` |  |
+| POST | `/skills/api/delete` |  |
+| POST | `/skills/api/move` |  |
+| POST | `/skills/api/restore` |  |
+| POST | `/skills/api/suggestions/accept` |  |
+| POST | `/skills/api/suggestions/edit` |  |
+| POST | `/skills/api/suggestions/reject` |  |
+| POST | `/tasks/api/cancel` |  |
+| POST | `/usage/api/refresh` |  |
+| POST | `/work/api/answer` |  |
+| POST | `/work/api/approve-plan` |  |
+| POST | `/work/api/cancel` |  |
+| POST | `/work/api/release` |  |
+| POST | `/work/api/reply` |  |
+| POST | `/work/api/retry` |  |
+| POST | `/work/api/start` |  |
+| POST | `/work/api/viewed` |  |
+
+**Read: the device cookie or the short unlock** (53 routes)
+
+| method | path | note |
+|---|---|---|
+| GET | `/agents/api/auto-edits` |  |
+| GET | `/agents/api/knowledge` |  |
+| GET | `/agents/api/knowledge/detail` |  |
+| GET | `/agents/api/list` |  |
+| GET | `/agents/api/log` |  |
+| GET | `/agents/api/profiles` |  |
+| GET | `/agents/api/runs` |  |
+| GET | `/api/dashboard/docker` |  |
+| GET | `/api/dashboard/glances` |  |
+| GET | `/api/dashboard/health` |  |
+| GET | `/api/dashboard/tunnel` |  |
+| GET | `/approvals/api/detail` | the full request only with the short unlock (handler) |
+| GET | `/approvals/api/list` |  |
+| GET | `/approvals/api/rules` |  |
+| GET | `/broker/api/state` |  |
+| GET | `/chat/api/chats` |  |
+| GET | `/chat/api/chats/{id}` |  |
+| GET | `/chat/api/info` |  |
+| GET | `/diary/api/agents` |  |
+| GET | `/diary/api/entry` |  |
+| GET | `/diary/api/recent` |  |
+| GET | `/documents/api/audit` |  |
+| GET | `/documents/api/list` |  |
+| GET | `/needs-you/api/list` |  |
+| GET | `/news/api/brief` |  |
+| GET | `/news/api/items` |  |
+| GET | `/news/api/items/notable` |  |
+| GET | `/news/api/runs` |  |
+| GET | `/news/api/sources` |  |
+| GET | `/reminders/api/history` |  |
+| GET | `/reminders/api/list` |  |
+| GET | `/skills/api/body` |  |
+| GET | `/skills/api/list` |  |
+| GET | `/skills/api/suggestions` |  |
+| GET | `/skills/api/suggestions/detail` |  |
+| GET | `/tasks/api/detail` |  |
+| GET | `/tasks/api/list` |  |
+| GET | `/tasks/api/turns` |  |
+| GET | `/usage/api/limits` |  |
+| GET | `/usage/api/nucleus` |  |
+| GET | `/usage/api/projects` |  |
+| GET | `/usage/api/sessions` |  |
+| GET | `/usage/api/status` |  |
+| GET | `/usage/api/summary` |  |
+| GET | `/vault/api/buckets` |  |
+| GET | `/vault/api/check/latest` |  |
+| GET | `/vault/api/check/runs` |  |
+| GET | `/vault/api/conflicts` |  |
+| GET | `/vault/api/file` |  |
+| GET | `/vault/api/recent` |  |
+| GET | `/vault/api/search` | rewrites the search index (DG-10) |
+| GET | `/work/api/detail` | renames a legacy work database once (DG-10) |
+| GET | `/work/api/list` | renames a legacy work database once (DG-10) |
+
+**Open: no check** (10 routes)
+
+| method | path | note |
+|---|---|---|
+| GET | `/api/health` | the process answers; no content |
+| POST | `/approvals/api/lock` | the gate's own: ends this browser's unlock; same-site only |
+| POST | `/approvals/api/passkey/options` | the gate's own: the passkey challenge, bound to this browser's ceremony cookie |
+| POST | `/approvals/api/passkey/register` | the gate's own: registers a passkey with the terminal's enrollment code |
+| POST | `/approvals/api/passkey/register/options` | the gate's own: the registration challenge; needs the terminal's enrollment code |
+| POST | `/approvals/api/passkey/unlock` | the gate's own: unlocks this browser with a passkey assertion |
+| GET | `/approvals/api/unlock` | the gate's own: reports whether this browser is unlocked (GET), unlocks it with a one-time code (POST) |
+| POST | `/approvals/api/unlock` | the gate's own: reports whether this browser is unlocked (GET), unlocks it with a one-time code (POST) |
+| GET | `/assets/{file}` | the page's built scripts and styles |
+| GET | `/{page}` | the fallback: index.html for a page path, a JSON 404 for an unknown API path |
+
+`approvals:/detail` is class read: a device reads the redacted request and
+its action hash; the full request (secret material) is given only with the
+short unlock, by the handler's own check (test
+`an_unlocked_browser_reads_the_full_request`). `broker:/state`,
+`usage:/status`, `chat:/info` and `/api/dashboard/health` were open as
+"health"; they return operational content, so they are class read. Only
+`/api/health` is a health route without content.
+
+### Changes for a live instance
+
+- Before this change every read route could be read by every device of the
+  tailnet and by every local process, including sandboxed runners with the
+  network on. Now reading the dashboard needs one unlock per device per 30
+  days (`device_days`); each device unlocks once after the update.
+- With `[approvals.dashboard] confirmation = "none"` (the default) no device
+  can read the dashboard any more: no unlock can give the device cookie.
+- New files next to the TOTP secret: `dashboard-device-key`,
+  `dashboard-device-epoch`. New setting `device_days`; new command
+  `nucleus approvals lock-devices`.
+- usage.db migration 5 (`anchor`). `nucleus usage limits --forget-period`
+  needs `--anchor`.
+- The documents page shows previews only after the short unlock.
+- A pipeline repository seen first by a sandboxed session gets its binding
+  stored at the next load by the dashboard, a tick or the terminal.

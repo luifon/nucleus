@@ -17,7 +17,6 @@ use axum::{
     extract::{rejection::JsonRejection, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
     Json, Router,
 };
 use nucleus_core::approvals::{self, epoch, route, store};
@@ -32,19 +31,30 @@ pub struct ApprovalsState {
     pub gate: Arc<OperatorGate>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/approvals/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<ApprovalsState>) -> Router {
-    Router::new()
-        .route("/list", get(list))
-        .route("/detail", get(detail))
-        .route("/decide", post(decide))
-        .route("/rules", get(rules))
-        .route("/rules/revoke", post(revoke_rule))
-        .route("/unlock", get(unlock_status).post(unlock))
-        .route("/lock", post(lock))
-        .route("/passkey/options", post(passkey_options))
-        .route("/passkey/unlock", post(passkey_unlock))
-        .route("/passkey/register/options", post(passkey_register_options))
-        .route("/passkey/register", post(passkey_register))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/list", list)
+        // A device reads the redacted request and the action hash; the full
+        // request (secret material) only with the short unlock, checked in
+        // the handler.
+        .read(Get, "/detail", detail)
+        .act(Post, "/decide", decide)
+        .read(Get, "/rules", rules)
+        .act(Post, "/rules/revoke", revoke_rule)
+        .act(Post, "/lock-devices", lock_devices)
+        .open(Get, "/unlock", "the gate's own: reports whether this browser is unlocked", unlock_status)
+        .open(Post, "/unlock", "the gate's own: unlocks this browser with a one-time code", unlock)
+        .open(Post, "/lock", "the gate's own: ends this browser's unlock; same-site only", lock)
+        .open(Post, "/passkey/options", "the gate's own: the challenge for a passkey unlock, bound to this browser's ceremony cookie", passkey_options)
+        .open(Post, "/passkey/unlock", "the gate's own: unlocks this browser with a passkey assertion", passkey_unlock)
+        .open(Post, "/passkey/register/options", "the gate's own: the registration challenge; it needs the terminal's enrollment code", passkey_register_options)
+        .open(Post, "/passkey/register", "the gate's own: registers a passkey with the terminal's enrollment code", passkey_register)
+        .finish()
         .with_state(state)
 }
 
@@ -318,7 +328,13 @@ fn unlocked_response(s: &ApprovalsState, headers: &HeaderMap, cookie: header::He
     let mut st = status(s, headers);
     st.unlocked = true;
     st.remaining_secs = Some(s.cfg.dashboard.unlock_minutes.max(1) as u64 * 60);
-    ([(header::SET_COOKIE, cookie)], Json(st)).into_response()
+    let mut r = ([(header::SET_COOKIE, cookie)], Json(st)).into_response();
+    // The READ level (ruled 2026-11-20): an unlock also gives this device
+    // its device cookie.
+    if let Some(d) = s.gate.device_cookie() {
+        r.headers_mut().append(header::SET_COOKIE, d);
+    }
+    r
 }
 
 /// A JSON body with the ceremony cookie, when the browser had none.
@@ -386,6 +402,20 @@ async fn unlock(
     let Json(req) = payload?;
     let cookie = s.gate.unlock(&headers, &req.code, unix_now()).map_err(ApprovalsError::Gate)?;
     Ok(unlocked_response(&s, &headers, cookie))
+}
+
+/// Lock every device (the READ level's device cookies; ruled 2026-11-20)
+/// and this browser's unlock. Class act.
+async fn lock_devices(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap) -> Response {
+    match s.gate.lock_devices(&headers) {
+        Ok([unlock, device]) => {
+            let mut r = Json(status(&s, &HeaderMap::new())).into_response();
+            r.headers_mut().append(header::SET_COOKIE, unlock);
+            r.headers_mut().append(header::SET_COOKIE, device);
+            r
+        }
+        Err(e) => ApprovalsError::Gate(e).into_response(),
+    }
 }
 
 async fn lock(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap) -> Response {

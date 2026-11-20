@@ -24,7 +24,6 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json},
-    routing::{get, post},
     Router,
 };
 use nucleus_core::tasks::{self, Task, TaskEvent, TaskLink};
@@ -41,13 +40,18 @@ pub struct TasksState {
     pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/tasks/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<TasksState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/list", get(list))
-        .route("/detail", get(detail))
-        .route("/cancel", post(cancel).route_layer(g()))
-        .route("/turns", get(turns))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/list", list)
+        .read(Get, "/detail", detail)
+        .act(Post, "/cancel", cancel)
+        .read(Get, "/turns", turns)
+        .finish()
         .with_state(state)
 }
 

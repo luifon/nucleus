@@ -42,6 +42,7 @@
 //! `docs/ADR-040-implementation-notes.md`.
 
 pub mod command_files;
+pub mod device;
 pub mod epoch;
 pub mod expand;
 pub mod hook;

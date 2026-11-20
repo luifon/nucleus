@@ -51,3 +51,75 @@ describe("a state-changing request and the locked gate", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("dashboard access (ruled 2026-11-20): every request through one function", () => {
+  const locked = () => new Response(JSON.stringify({ error: "locked", needs_confirmation: true }), { status: 401 });
+  const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+  async function withUnlockAnswer<T>(answer: boolean, f: () => Promise<T>): Promise<{ result: PromiseSettledResult<T>; asked: number }> {
+    let asked = 0;
+    const off = subscribeUnlock((o) => {
+      if (o) {
+        asked++;
+        queueMicrotask(() => finishUnlock(answer));
+      }
+    });
+    const [result] = await Promise.allSettled([f()]);
+    off();
+    return { result, asked };
+  }
+
+  test("review DG-5: the skills actions and the chat delete open the unlock step and are sent once more", async () => {
+    const { vi } = await import("vitest");
+    const api = await import("./api");
+    for (const [name, call, body] of [
+      ["move", () => api.moveSkill({ path: "/p", name: "x" } as never), { ok: true }],
+      ["accept", () => api.acceptSuggestion(1, "h"), { ok: true }],
+      ["delete chat", () => api.deleteChat("c1"), { ok: true, deleted: "c1" }],
+    ] as const) {
+      const replies = [locked(), ok(body)];
+      const fetchMock = vi.fn(async () => replies.shift()!);
+      vi.stubGlobal("fetch", fetchMock);
+      const { result, asked } = await withUnlockAnswer(true, call as () => Promise<unknown>);
+      expect(result.status, name).toBe("fulfilled");
+      expect(asked, name).toBe(1);
+      expect(fetchMock, name).toHaveBeenCalledTimes(2);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  test("review DG-6: a refused code, passkey or broker unlock is shown at once and sent only once", async () => {
+    const { vi } = await import("vitest");
+    const api = await import("./api");
+    for (const [name, call] of [
+      ["code", () => api.unlockBrowser("000000")],
+      ["passkey", () => api.passkeyUnlock({} as never)],
+      ["broker", () => api.unlockBroker("wrong")],
+    ] as const) {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: "the code is not valid" }), { status: 401 }));
+      vi.stubGlobal("fetch", fetchMock);
+      const { result, asked } = await withUnlockAnswer(true, call as () => Promise<unknown>);
+      expect(result.status, name).toBe("rejected");
+      expect(((result as PromiseRejectedResult).reason as Error).message, name).toBe("the code is not valid");
+      expect(asked, name).toBe(0);
+      expect(fetchMock, name).toHaveBeenCalledTimes(1);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  test("a read refused without the device cookie opens the unlock step and is read once more", async () => {
+    const { vi } = await import("vitest");
+    const { jsonGet, textGet, ApiError } = await import("./api/client");
+    let replies = [locked(), ok([1])];
+    vi.stubGlobal("fetch", vi.fn(async () => replies.shift()!));
+    expect((await withUnlockAnswer(true, () => jsonGet("/work/api/list"))).result).toEqual({ status: "fulfilled", value: [1] });
+    replies = [locked(), new Response("note", { status: 200 })];
+    expect((await withUnlockAnswer(true, () => textGet("/vault/api/file?path=a.md"))).result).toEqual({ status: "fulfilled", value: "note" });
+    // Cancelled: the read's own error.
+    replies = [locked()];
+    const { result } = await withUnlockAnswer(false, () => jsonGet("/work/api/list"));
+    expect(result.status).toBe("rejected");
+    expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ApiError);
+    vi.unstubAllGlobals();
+  });
+});

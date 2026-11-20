@@ -21,7 +21,10 @@ export type { LiveInputEvent } from "./generated/LiveInputEvent";
 
 export const getBrokerState = (signal?: AbortSignal) => jsonGet<BrokerView>("/broker/api/state", signal);
 
-export const unlockBroker = (master: string) => jsonPost<BrokerView, BrokerUnlockReq>("/broker/api/unlock", { master });
+/** Quiet (review DG-6): the master password is never sent a second time by
+ *  the unlock step; a locked browser gets the error and unlocks first. */
+export const unlockBroker = (master: string) =>
+  jsonPost<BrokerView, BrokerUnlockReq>("/broker/api/unlock", { master }, { quietWhenLocked: true });
 
 export const lockBroker = () => jsonPost<BrokerView, Record<string, never>>("/broker/api/lock", {});
 

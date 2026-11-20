@@ -1,6 +1,6 @@
 // Wire types are ts-rs-generated from the Rust structs (./generated/).
 
-import { jsonGet, jsonPost } from "./client";
+import { jsonDelete, jsonGet, jsonPost } from "./client";
 import type { MessageRow } from "./generated/MessageRow";
 import type { ChatDetail as ChatDetailWire } from "./generated/ChatDetail";
 import type { PendingTurn } from "./generated/PendingTurn";
@@ -33,11 +33,7 @@ export const listChats = () => jsonGet<Chat[]>("/chat/api/chats");
 export const createChat = () =>
   jsonPost<CreatedChat, Record<string, never>>("/chat/api/chats", {});
 export const getChat = (id: string) => jsonGet<ChatDetail>(`/chat/api/chats/${encodeURIComponent(id)}`);
-export const deleteChat = (id: string) =>
-  fetch(`/chat/api/chats/${encodeURIComponent(id)}`, { method: "DELETE" }).then(async (r) => {
-    if (!r.ok) throw new Error(`delete chat → ${r.status}`);
-    return r.json() as Promise<{ ok: boolean; deleted: string }>;
-  });
+export const deleteChat = (id: string) => jsonDelete<{ ok: boolean; deleted: string }>(`/chat/api/chats/${encodeURIComponent(id)}`);
 /** Starts a turn and returns at once (202); the reply arrives through
  *  `getChat`, whose `turn` stays "running" until it is stored. */
 export const sendMessage = (id: string, message: string) =>

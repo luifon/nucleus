@@ -764,21 +764,49 @@ pub fn load_from_text(
     if new.is_empty() {
         return Ok(profiles);
     }
+    // Review DG-9: a process that cannot read `.nucleus/.git` (every
+    // sandboxed session) cannot commit there, so it writes nothing and uses
+    // the new bindings in memory; the next load in a process that can commit
+    // (the dashboard, a tick, the operator's terminal) stores and commits
+    // them.
+    if !can_commit_private(workspace_root) {
+        return Ok(profiles);
+    }
     // Again under the lock: another process may have bound them first.
     let _lock = lock_registry(workspace_root)?;
     let mut bindings = read_bindings(workspace_root)?;
     let (profiles, new) = build(registry, parsed()?, &bindings, pipeline_repos, &profile_dirs(workspace_root))?;
     if !new.is_empty() {
         let names: Vec<String> = new.iter().map(|b| format!("{} → {}", b.github, b.name)).collect();
+        let before = read_regular(&bindings_path(workspace_root), MAX_REGISTRY_BYTES)?;
         bindings.extend(new);
         write_bindings(workspace_root, &bindings)?;
-        super::private_git::commit_paths(
+        let committed = super::private_git::commit_paths(
             &crate::skills::private_dir(workspace_root),
             &[&format!("{AGENTS_DIR}/{BINDINGS_FILE}")],
             &format!("agents: bind pipeline engineers ({})", names.join(", ")),
-        )?;
+        );
+        if let Err(e) = committed {
+            // The file and the commit go together: without the commit the
+            // earlier file is restored, so the next load binds them again.
+            match before {
+                Some(text) => write_atomic(&bindings_path(workspace_root), &text)?,
+                None => std::fs::remove_file(bindings_path(workspace_root))?,
+            }
+            return Err(e);
+        }
     }
     Ok(profiles)
+}
+
+/// Whether this process can run git in the private tree: its `.git` (when
+/// there is one) can be read. A sandboxed session is denied it.
+fn can_commit_private(workspace_root: &Path) -> bool {
+    let git = crate::skills::private_dir(workspace_root).join(".git");
+    match std::fs::symlink_metadata(&git) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(_) => std::fs::read_dir(&git).is_ok() || std::fs::read(&git).is_ok(),
+    }
 }
 
 /// The engineer of a checkout (ADR-042 §3.2). A checkout with a GitHub
@@ -1374,6 +1402,35 @@ description = "an area"
         let added = add_engineer(d.path(), &reg, &repos, &NewEngineer { github: "acme/widget".into(), name: None, output: RepoOutput::Off, root_commit: None, checkout: None }).unwrap();
         assert_ne!(added.name, "widget");
         assert_eq!(read_knowledge(d.path(), &added.name).unwrap(), "");
+    }
+
+    /// Review DG-9: a process that cannot read `.nucleus/.git` (a sandboxed
+    /// session) uses a new binding in memory and writes nothing; a failed
+    /// commit restores the earlier file; the next load that can commit
+    /// stores and commits the binding.
+    #[test]
+    fn a_binding_is_stored_only_with_its_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = ws_with_registry(None);
+        let private = crate::skills::private_dir(d.path());
+        super::super::private_git::init_for_test(&private);
+        let reg = venue_registry();
+        let repos = vec!["acme/widget".to_string()];
+        let git = private.join(".git");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let p = load(d.path(), &reg, &repos);
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(engineer_for_repo(&p.unwrap(), "acme/widget").is_some(), "in memory");
+        assert!(!bindings_path(d.path()).exists(), "nothing written without the commit");
+        // A commit that fails (the index is locked): the file is restored.
+        std::fs::write(git.join("index.lock"), "").unwrap();
+        assert!(load(d.path(), &reg, &repos).is_err());
+        assert!(!bindings_path(d.path()).exists(), "restored after the failed commit");
+        std::fs::remove_file(git.join("index.lock")).unwrap();
+        // A process that can commit: stored and committed.
+        assert!(engineer_for_repo(&load(d.path(), &reg, &repos).unwrap(), "acme/widget").is_some());
+        let committed = super::super::private_git::head_text(&private, &format!("{AGENTS_DIR}/{BINDINGS_FILE}")).unwrap();
+        assert!(committed.unwrap().contains("acme/widget"));
     }
 
     #[test]

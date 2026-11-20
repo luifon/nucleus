@@ -35,38 +35,55 @@ async function readErrorMessage(res: Response, path: string): Promise<string> {
   return `${path} → ${res.status} ${res.statusText}`;
 }
 
-// All three helpers take an optional AbortSignal (ADR-020): `useFetch`
-// threads its per-effect controller through, so unmount/refetch actually
-// cancels the network request + JSON parse instead of just ignoring the
-// result. Domain fetchers adopt the trailing param incrementally.
+/** Options of a request. */
+export type WriteOptions = {
+  signal?: AbortSignal;
+  /** A refusal gives the error at once instead of the unlock step: the
+   *  gate's own routes (a wrong code is shown and sent once, review DG-6),
+   *  the login broker's unlock (it carries the master password), and the
+   *  "page viewed" stamp and the news click record, which the page sends
+   *  without the operator asking for them. */
+  quietWhenLocked?: boolean;
+};
+
+/** Every request of the page goes through this function (dashboard access,
+ *  ruled 2026-11-20). A 401 (a read route without this device's device
+ *  cookie, an act route without the short unlock) opens the unlock step
+ *  (`lib/gate.ts`) and, after the unlock, the request is sent once more.
+ *  Returns the last response, ok or not; the caller reads it. */
+export async function send(path: string, init: RequestInit, opts: WriteOptions = {}): Promise<Response> {
+  const res = await fetch(path, { ...init, signal: opts.signal });
+  if (res.ok || opts.quietWhenLocked || !isLocked(res.status)) return res;
+  if (!(await requestUnlock())) return res;
+  return fetch(path, { ...init, signal: opts.signal });
+}
+
+// All helpers take an optional AbortSignal (ADR-020): `useFetch` threads its
+// per-effect controller through, so unmount/refetch actually cancels the
+// network request + JSON parse instead of just ignoring the result.
 export async function jsonGet<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(path, { signal });
+  const res = await send(path, {}, { signal });
   if (!res.ok) {
     throw new ApiError(path, res.status, await readErrorMessage(res, path));
   }
   return res.json() as Promise<T>;
 }
 
-/** Options of a state-changing request. */
-export type WriteOptions = {
-  signal?: AbortSignal;
-  /** A locked gate gives the error at once instead of the unlock step (the
-   *  "page viewed" stamp and the news click record, which the page sends
-   *  without the operator asking for them). */
-  quietWhenLocked?: boolean;
-};
-
-/** A state-changing request: every such route requires the operator gate
- *  (`lib/gate.ts`). A 401 opens the unlock step and, after the unlock, the
- *  request is sent once more. */
-async function write<T>(path: string, init: RequestInit, opts: WriteOptions): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch(path, { ...init, signal: opts.signal });
-    if (res.ok) return res.json() as Promise<T>;
-    const err = new ApiError(path, res.status, await readErrorMessage(res, path));
-    if (attempt > 0 || opts.quietWhenLocked || !isLocked(res.status)) throw err;
-    if (!(await requestUnlock())) throw err;
+/** A read route that answers plain text (a vault note, a diary entry, a
+ *  skill's SKILL.md). */
+export async function textGet(path: string, signal?: AbortSignal): Promise<string> {
+  const res = await send(path, {}, { signal });
+  if (!res.ok) {
+    throw new ApiError(path, res.status, await readErrorMessage(res, path));
   }
+  return res.text();
+}
+
+/** A state-changing request (class act): through `send`. */
+async function write<T>(path: string, init: RequestInit, opts: WriteOptions): Promise<T> {
+  const res = await send(path, init, opts);
+  if (res.ok) return res.json() as Promise<T>;
+  throw new ApiError(path, res.status, await readErrorMessage(res, path));
 }
 
 export async function jsonPost<T, B>(path: string, body: B, signal?: AbortSignal | WriteOptions): Promise<T> {

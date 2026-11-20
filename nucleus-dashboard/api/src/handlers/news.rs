@@ -10,7 +10,6 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post},
     Router,
 };
 use chrono::Utc;
@@ -28,16 +27,21 @@ pub struct NewsState {
     pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/news/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<NewsState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/items", get(list_items))
-        .route("/items/notable", get(list_notable))
-        .route("/sources", get(list_sources))
-        .route("/runs", get(list_runs))
-        .route("/brief", get(day_brief))
-        .route("/vote", post(vote).route_layer(g()))
-        .route("/open", post(open).route_layer(g()))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/items", list_items)
+        .read(Get, "/items/notable", list_notable)
+        .read(Get, "/sources", list_sources)
+        .read(Get, "/runs", list_runs)
+        .read(Get, "/brief", day_brief)
+        .act(Post, "/vote", vote)
+        .act(Post, "/open", open)
+        .finish()
         .with_state(state)
 }
 

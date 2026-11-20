@@ -258,6 +258,14 @@ Migration {
     version: 4,
     name: "adr049-limit-period-first-ignored",
     step: crate::migrate::Step::Sql("ALTER TABLE limit_periods ADD COLUMN first_ignored_at TEXT"),
+},
+// ADR-049 dashboard fix round (review DG-1): the anchor every period is
+// computed from (the first valid reading's reset, or the one the operator
+// gives with `--forget-period --anchor`); a reading never moves it.
+Migration {
+    version: 5,
+    name: "adr049-limit-period-anchor",
+    step: crate::migrate::Step::Sql("ALTER TABLE limit_periods ADD COLUMN anchor INTEGER; UPDATE limit_periods SET anchor = resets_at"),
 }];
 
 /// This database and its migrations (ADR-043).

@@ -53,9 +53,17 @@ export const revokeApprovalRule = (id: number) =>
 
 export const getUnlockStatus = (signal?: AbortSignal) => jsonGet<UnlockStatus>("/approvals/api/unlock", signal);
 
-export const unlockBrowser = (code: string) => jsonPost<UnlockStatus, UnlockReq>("/approvals/api/unlock", { code });
+// The gate's own routes are quiet (review DG-6): a refused code or passkey
+// is shown where it was typed and is never sent again.
+const quiet = { quietWhenLocked: true } as const;
 
-export const lockBrowser = () => jsonPost<UnlockStatus, Record<string, never>>("/approvals/api/lock", {});
+export const unlockBrowser = (code: string) => jsonPost<UnlockStatus, UnlockReq>("/approvals/api/unlock", { code }, quiet);
+
+export const lockBrowser = () => jsonPost<UnlockStatus, Record<string, never>>("/approvals/api/lock", {}, quiet);
+
+/** Lock every device (class act): every device cookie is void; each device
+ *  unlocks again to read. */
+export const lockAllDevices = () => jsonPost<UnlockStatus, Record<string, never>>("/approvals/api/lock-devices", {});
 
 // ── passkeys (ADR-040 §6) ────────────────────────────────────────────────
 // The browser ceremony itself lives in lib/passkey.ts; these are the routes.
@@ -73,13 +81,13 @@ export type { RegistrationResponse } from "./generated/RegistrationResponse";
 export type { RequestOptions } from "./generated/RequestOptions";
 export type { PasskeyRegistered } from "./generated/PasskeyRegistered";
 
-export const passkeyRequestOptions = () => jsonPost<RequestOptions, Record<string, never>>("/approvals/api/passkey/options", {});
+export const passkeyRequestOptions = () => jsonPost<RequestOptions, Record<string, never>>("/approvals/api/passkey/options", {}, quiet);
 
 export const passkeyUnlock = (assertion: AssertionResponse) =>
-  jsonPost<UnlockStatus, AssertionResponse>("/approvals/api/passkey/unlock", assertion);
+  jsonPost<UnlockStatus, AssertionResponse>("/approvals/api/passkey/unlock", assertion, quiet);
 
 export const passkeyCreationOptions = (code: string) =>
-  jsonPost<CreationOptions, PasskeyRegisterOptionsReq>("/approvals/api/passkey/register/options", { code });
+  jsonPost<CreationOptions, PasskeyRegisterOptionsReq>("/approvals/api/passkey/register/options", { code }, quiet);
 
 export const passkeyRegister = (req: PasskeyRegisterReq) =>
-  jsonPost<PasskeyRegistered, PasskeyRegisterReq>("/approvals/api/passkey/register", req);
+  jsonPost<PasskeyRegistered, PasskeyRegisterReq>("/approvals/api/passkey/register", req, quiet);

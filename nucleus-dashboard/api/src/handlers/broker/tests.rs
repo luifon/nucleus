@@ -266,8 +266,12 @@ async fn covered_routes_refuse_without_the_confirmation() {
         let r = call(&totp, method, &path, body.as_deref(), Some(&cookie), "same-origin").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}: after 15 minutes");
     }
-    // The state needs no confirmation and shows no secret.
+    // The state is class read (dashboard access, ruled 2026-11-20): refused
+    // without a device cookie, read with one, and it shows no secret.
     let r = call(&none, "GET", "/state", None, None, "same-origin").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    let device = app(Arc::new(OperatorGate::device_for_tests()), broker.clone(), peer(false));
+    let r = call(&device, "GET", "/state", None, None, "same-origin").await;
     assert_eq!((r.status, r.json["available"].clone()), (StatusCode::OK, json!(true)));
     assert!(!r.text.contains(MASTER));
 }
@@ -355,7 +359,7 @@ async fn the_unlock_flow_sends_the_password_once_and_never_echoes_it() {
     let cookie = f.confirmed_cookie(&gate);
     let broker = Arc::new(FakeBroker::default());
     let a = app(gate.clone(), broker.clone(), peer(false));
-    let st = call(&a, "GET", "/state", None, None, "same-origin").await;
+    let st = call(&a, "GET", "/state", None, Some(&cookie), "same-origin").await;
     assert_eq!((st.json["unlocked"].clone(), st.json["dashboard"].clone()), (json!(false), json!(true)));
     assert_eq!(st.json["dashboard_unlock"], json!(true));
 
@@ -407,7 +411,7 @@ async fn the_unlock_flow_sends_the_password_once_and_never_echoes_it() {
     let r = call(&a, "POST", "/unlock", Some(&unlock_body(MASTER)), Some(&cookie), "same-origin").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!r.text.contains(MASTER));
-    let st = call(&a, "GET", "/state", None, None, "same-origin").await;
+    let st = call(&a, "GET", "/state", None, Some(&cookie), "same-origin").await;
     assert_eq!((st.status, st.json["available"].clone()), (StatusCode::OK, json!(false)));
 }
 

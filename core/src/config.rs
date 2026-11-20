@@ -2419,6 +2419,11 @@ pub struct ApprovalsDashboardConfig {
     /// The WebAuthn relying-party id (the origin's host or a parent domain
     /// of it). Empty: the origin's host.
     pub passkey_rp_id: String,
+    /// The dashboard's READ level (ruled 2026-11-20): a device that
+    /// completed an unlock reads the private and operational routes for
+    /// this many days (`approvals::device`); acting still needs the short
+    /// unlock.
+    pub device_days: u32,
 }
 
 impl Default for ApprovalsDashboardConfig {
@@ -2431,6 +2436,7 @@ impl Default for ApprovalsDashboardConfig {
             passkey_file: crate::approvals::passkey::DEFAULT_FILE.into(),
             passkey_origin: String::new(),
             passkey_rp_id: String::new(),
+            device_days: 30,
         }
     }
 }

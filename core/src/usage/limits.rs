@@ -415,46 +415,62 @@ pub enum Placed {
     Ignored,
 }
 
-/// Store one checked reading under the period rule (C5 fix round, review
-/// C5-2): the period is established, not taken from each reading. No
-/// period yet: this reading establishes it. A reset within
-/// [`PERIOD_TOLERANCE_SECS`] of the period's: stored. Once the period's
-/// reset has passed (`now`), a reading whose reset is the old one plus
-/// exactly seven days (within [`PERIOD_TOLERANCE_SECS`]; review C5R-1: a
-/// forged reading cannot move the next period) establishes the new period.
-/// Any other reset: ignored and counted, and the time the ignoring started is
-/// kept (`first_ignored_at`, cleared by a reading of the period) for the
-/// guard's "period unclear" state (review C5R-2).
+/// The reset of the period `now` lies in, from `anchor` (review DG-1): the
+/// anchor plus the smallest whole number of weeks that is not before `now`.
+pub fn computed_reset(anchor: i64, now: i64) -> i64 {
+    if now <= anchor {
+        return anchor;
+    }
+    let weeks = (now - anchor + WEEK_SECS - 1) / WEEK_SECS;
+    anchor + weeks * WEEK_SECS
+}
+
+/// Store one checked reading under the period rule (C5 fix round; review
+/// DG-1): the period never moves with readings. The first valid reading
+/// sets the anchor (its reset); every later period's reset is the anchor
+/// plus a whole number of weeks ([`computed_reset`]), computed, never taken
+/// from a reading. A reading belongs to the current period when its reset is
+/// within [`PERIOD_TOLERANCE_SECS`] of that computed value: stored (and when
+/// the computed period changed since the last stored one, the period is
+/// established again with the computed reset). Any other reset: ignored and
+/// counted, and the time the ignoring started (this ingest's time, review
+/// DG-8) is kept (`first_ignored_at`, cleared by a stored reading) for the
+/// guard's "period unclear" state (review C5R-2). Only `nucleus usage limits
+/// --forget-period --anchor <reset>` from the operator's terminal changes the
+/// anchor.
 pub async fn record_reading(tx: &mut sqlx::SqliteConnection, r: &Reading, now: DateTime<Utc>) -> Result<Placed> {
-    let period: Option<i64> =
-        sqlx::query_scalar("SELECT resets_at FROM limit_periods WHERE provider = ?1").bind(&r.provider).fetch_optional(&mut *tx).await?;
+    let row: Option<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT resets_at, anchor FROM limit_periods WHERE provider = ?1").bind(&r.provider).fetch_optional(&mut *tx).await?;
     let reset = r.seven_day.resets_at;
-    let establish = match period {
-        None => true,
-        Some(p) if (reset - p).abs() <= PERIOD_TOLERANCE_SECS => false,
-        Some(p) if p <= now.timestamp() && (reset - (p + WEEK_SECS)).abs() <= PERIOD_TOLERANCE_SECS => true,
-        Some(_) => {
-            sqlx::query("UPDATE limit_periods SET ignored = ignored + 1, first_ignored_at = COALESCE(first_ignored_at, ?2) WHERE provider = ?1")
-                .bind(&r.provider)
-                .bind(&r.read_at)
-                .execute(&mut *tx)
-                .await?;
-            return Ok(Placed::Ignored);
+    let (establish, period) = match row {
+        None => (true, reset),
+        Some((stored, anchor)) => {
+            let current = computed_reset(anchor.unwrap_or(stored), now.timestamp());
+            if (reset - current).abs() <= PERIOD_TOLERANCE_SECS {
+                (current != stored, current)
+            } else {
+                sqlx::query("UPDATE limit_periods SET ignored = ignored + 1, first_ignored_at = COALESCE(first_ignored_at, ?2) WHERE provider = ?1")
+                    .bind(&r.provider)
+                    .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    .execute(&mut *tx)
+                    .await?;
+                return Ok(Placed::Ignored);
+            }
         }
     };
-    if !establish {
-        sqlx::query("UPDATE limit_periods SET first_ignored_at = NULL WHERE provider = ?1").bind(&r.provider).execute(&mut *tx).await?;
-    }
     if establish {
         sqlx::query(
-            "INSERT INTO limit_periods (provider, resets_at, established_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(provider) DO UPDATE SET resets_at = excluded.resets_at, established_at = excluded.established_at, ignored = 0, first_ignored_at = NULL",
+            "INSERT INTO limit_periods (provider, resets_at, established_at, anchor) VALUES (?1, ?2, ?3, ?2)
+             ON CONFLICT(provider) DO UPDATE SET resets_at = excluded.resets_at, established_at = excluded.established_at, ignored = 0,
+               first_ignored_at = NULL, anchor = COALESCE(limit_periods.anchor, excluded.anchor)",
         )
         .bind(&r.provider)
-        .bind(reset)
+        .bind(period)
         .bind(&r.read_at)
         .execute(&mut *tx)
         .await?;
+    } else {
+        sqlx::query("UPDATE limit_periods SET first_ignored_at = NULL WHERE provider = ?1").bind(&r.provider).execute(&mut *tx).await?;
     }
     let res = sqlx::query(
         "INSERT OR IGNORE INTO limit_readings
@@ -649,9 +665,28 @@ pub async fn first_ignored_at(pool: &SqlitePool, provider: &str) -> Result<Optio
     Ok(v.flatten().and_then(|s| DateTime::parse_from_rfc3339(&s).ok()).map(|t| t.with_timezone(&Utc)))
 }
 
-/// `nucleus usage limits --forget-period`: remove the stored readings whose
-/// reset is still ahead (the operator clears a false high value). The
-/// caller holds the refresh lock and is the operator's terminal.
+/// `nucleus usage limits --forget-period --anchor <reset>`: remove the
+/// stored readings whose reset is still ahead (the operator clears a false
+/// high value) and set the anchor to the reset the operator gives (review
+/// DG-1: no reading file sets it). The caller holds the refresh lock and is
+/// the operator's terminal.
+pub async fn forget_period_with_anchor(pool: &SqlitePool, provider: &str, now: DateTime<Utc>, anchor: i64) -> Result<u64> {
+    let n = forget_period(pool, provider, now).await?;
+    if table_exists(pool, "limit_periods").await? {
+        let p = computed_reset(anchor, now.timestamp());
+        sqlx::query("INSERT INTO limit_periods (provider, resets_at, established_at, anchor) VALUES (?1, ?2, ?3, ?4)")
+            .bind(provider)
+            .bind(p)
+            .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .bind(anchor)
+            .execute(pool)
+            .await?;
+    }
+    Ok(n)
+}
+
+/// Remove the readings of the period not yet over and the period itself
+/// (tests, and the first half of [`forget_period_with_anchor`]).
 pub async fn forget_period(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> Result<u64> {
     let n = sqlx::query("DELETE FROM limit_readings WHERE provider = ?1 AND resets_at > ?2")
         .bind(provider)

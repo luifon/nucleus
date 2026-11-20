@@ -43,7 +43,6 @@ use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use nucleus_core::broker::protocol::{self as proto, InputEvent, OutRequest};
 use serde::{Deserialize, Serialize};
@@ -121,15 +120,33 @@ pub struct BrokerRoutes {
     pub alert: Option<(PathBuf, PathBuf)>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/broker/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<BrokerRoutes>) -> Router {
-    Router::new()
-        .route("/state", get(get_state))
-        .route("/unlock", post(unlock))
-        .route("/lock", post(lock))
-        .route("/steps", get(steps))
-        .route("/live-view/{step}/frame", get(frame))
-        .route("/live-view/{step}/input", post(input))
-        .with_state(state)
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    // ADR-045 review M1: a request that did not come from another device
+    // through the proxy is refused (403) before the class's check.
+    let acts = Routes::new(PREFIX, state.gate.clone())
+        .act(Post, "/unlock", unlock)
+        .act(Post, "/lock", lock)
+        .act(Get, "/steps", steps)
+        .act(Get, "/live-view/{step}/frame", frame)
+        .act(Post, "/live-view/{step}/input", input)
+        .finish()
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), through_proxy));
+    Routes::new(PREFIX, state.gate.clone()).read(Get, "/state", get_state).finish().merge(acts).with_state(state)
+}
+
+/// The proxy-peer check of [`allowed`] as a layer, outside the class's.
+async fn through_proxy(State(s): State<Arc<BrokerRoutes>>, req: Request, next: axum::middleware::Next) -> Response {
+    let forwarded: Vec<&str> = req.headers().get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    if let Some(why) = s.peer.refusal(peer_of(&req), &forwarded) {
+        tracing::warn!(why = %why, "broker: refused a request that did not come from another device through the proxy");
+        return error(StatusCode::FORBIDDEN, "not_through_proxy", format!("refused: {why}"));
+    }
+    next.run(req).await
 }
 
 // ------------------------------------------------------------------ wire

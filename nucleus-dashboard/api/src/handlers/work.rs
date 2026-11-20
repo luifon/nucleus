@@ -40,7 +40,6 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
-    routing::{get, post},
     Router,
 };
 use nucleus_core::work::decide::Interpreter;
@@ -78,19 +77,26 @@ pub struct WorkState {
     pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/work/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<WorkState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/list", get(list))
-        .route("/detail", get(detail))
-        .route("/reply", post(reply).route_layer(g()))
-        .route("/start", post(start).route_layer(g()))
-        .route("/answer", post(answer).route_layer(g()))
-        .route("/viewed", post(viewed).route_layer(g()))
-        .route("/approve-plan", post(approve_plan).route_layer(g()))
-        .route("/cancel", post(cancel).route_layer(g()))
-        .route("/retry", post(retry).route_layer(g()))
-        .route("/release", post(release).route_layer(g()))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        // Side effect (review DG-10): both rename a legacy work database
+        // once (`adopt_legacy_db`), a one-time change of no content.
+        .read(Get, "/list", list)
+        .read(Get, "/detail", detail)
+        .act(Post, "/reply", reply)
+        .act(Post, "/start", start)
+        .act(Post, "/answer", answer)
+        .act(Post, "/viewed", viewed)
+        .act(Post, "/approve-plan", approve_plan)
+        .act(Post, "/cancel", cancel)
+        .act(Post, "/retry", retry)
+        .act(Post, "/release", release)
+        .finish()
         .with_state(state)
 }
 

@@ -21,7 +21,6 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::get,
     Router,
 };
 use serde::{Deserialize, Serialize};
@@ -33,11 +32,17 @@ pub struct DiaryState {
     pub root: PathBuf,
 }
 
-pub fn router(state: Arc<DiaryState>) -> Router {
-    Router::new()
-        .route("/agents", get(list_agents))
-        .route("/recent", get(list_recent))
-        .route("/entry", get(get_entry))
+/// Where this router is mounted.
+pub const PREFIX: &str = "/diary/api";
+
+/// The routes, each with its class (`crate::route_policy`).
+pub fn router(state: Arc<DiaryState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+    use crate::route_policy::{Method::Get, Routes};
+    Routes::new(PREFIX, gate)
+        .read(Get, "/agents", list_agents)
+        .read(Get, "/recent", list_recent)
+        .read(Get, "/entry", get_entry)
+        .finish()
         .with_state(state)
 }
 

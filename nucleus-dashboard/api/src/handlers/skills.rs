@@ -38,7 +38,6 @@ use axum::{
     extract::{rejection::JsonRejection, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post},
     Router,
 };
 use nucleus_core::skills::{
@@ -97,20 +96,25 @@ impl SkillsState {
     }
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/skills/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<SkillsState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/list", get(list_skills))
-        .route("/body", get(get_body))
-        .route("/move", post(move_skill).route_layer(g()))
-        .route("/archive", post(archive_skill).route_layer(g()))
-        .route("/restore", post(restore_skill).route_layer(g()))
-        .route("/delete", post(delete_skill).route_layer(g()))
-        .route("/suggestions", get(suggestions::list))
-        .route("/suggestions/detail", get(suggestions::detail))
-        .route("/suggestions/accept", post(suggestions::accept).route_layer(g()))
-        .route("/suggestions/reject", post(suggestions::reject).route_layer(g()))
-        .route("/suggestions/edit", post(suggestions::edit).route_layer(g()))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/list", list_skills)
+        .read(Get, "/body", get_body)
+        .act(Post, "/move", move_skill)
+        .act(Post, "/archive", archive_skill)
+        .act(Post, "/restore", restore_skill)
+        .act(Post, "/delete", delete_skill)
+        .read(Get, "/suggestions", suggestions::list)
+        .read(Get, "/suggestions/detail", suggestions::detail)
+        .act(Post, "/suggestions/accept", suggestions::accept)
+        .act(Post, "/suggestions/reject", suggestions::reject)
+        .act(Post, "/suggestions/edit", suggestions::edit)
+        .finish()
         .with_state(state)
 }
 

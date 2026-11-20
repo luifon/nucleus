@@ -11,7 +11,7 @@
 //! takes no action: approve, accept and unlock happen on the item's own
 //! page, under that page's rules (ADR-040 §6 covers them once it lands).
 
-use axum::{extract::State, response::Json, routing::get, Router};
+use axum::{extract::State, response::Json, Router};
 use nucleus_core::needs_you::List;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -24,8 +24,16 @@ pub struct NeedsYouState {
     pub reminders: Option<SqlitePool>,
 }
 
-pub fn router(state: Arc<NeedsYouState>) -> Router {
-    Router::new().route("/list", get(list)).with_state(state)
+/// Where this router is mounted.
+pub const PREFIX: &str = "/needs-you/api";
+
+/// The routes, each with its class (`crate::route_policy`).
+pub fn router(state: Arc<NeedsYouState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+    use crate::route_policy::{Method::Get, Routes};
+    Routes::new(PREFIX, gate)
+        .read(Get, "/list", list)
+        .finish()
+        .with_state(state)
 }
 
 async fn list(State(s): State<Arc<NeedsYouState>>) -> Json<List> {

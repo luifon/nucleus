@@ -52,9 +52,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// Remove the stored readings of the period not yet over (a false
-        /// high value). The operator's terminal only.
+        /// high value) and set the period's anchor to `--anchor`. The
+        /// operator's terminal only.
         #[arg(long)]
         forget_period: bool,
+        /// With --forget-period: the weekly reset (Unix seconds) every
+        /// later period is computed from; read it from Claude Code's own
+        /// /status (review DG-1: no reading file sets it).
+        #[arg(long)]
+        anchor: Option<i64>,
     },
     /// The status line command of the sessions Nucleus starts: reads the
     /// status line input on stdin, writes one reading file, prints the
@@ -94,15 +100,20 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let root = settings.workspace_root()?;
     match cli.cmd {
         Cmd::LimitReading { .. } => {}
-        Cmd::Limits { json, forget_period: true } => {
+        Cmd::Limits { json, forget_period: true, anchor } => {
             let caller = crate::caller::detect(&root).await?;
             if !caller.is_human_terminal() {
                 anyhow::bail!("only the operator at a terminal may forget the readings (caller: {:?})", caller.role);
             }
+            let Some(anchor) = anchor else {
+                anyhow::bail!(
+                    "give --anchor <the weekly reset as Unix seconds>, read from Claude Code's /status; every later period is computed from it (no reading file sets it)"
+                );
+            };
             let _lock = usage::RefreshLock::acquire(&root).await?;
             let pool = usage::open(&root).await?;
-            let n = usage::limits::forget_period(&pool, usage::limits::PROVIDER_CLAUDE, chrono::Utc::now()).await?;
-            println!("removed {n} reading(s) of the current period{}", if json { "" } else { "" });
+            let n = usage::limits::forget_period_with_anchor(&pool, usage::limits::PROVIDER_CLAUDE, chrono::Utc::now(), anchor).await?;
+            println!("removed {n} reading(s) of the current period; the anchor is {anchor}{}", if json { "" } else { "" });
         }
         Cmd::Limits { json, .. } => limits_cmd(&root, json).await?,
         Cmd::Refresh { full } => {

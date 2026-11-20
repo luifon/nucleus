@@ -83,6 +83,10 @@ enum Cmd {
     },
     /// End a code lockout (terminal only).
     TotpUnlock,
+    /// Lock all devices: every dashboard device cookie (the READ level,
+    /// ruled 2026-11-20) issued before is void; each device unlocks again
+    /// (terminal only).
+    LockDevices,
     /// Open a passkey enrollment and print its one-time code, which the
     /// dashboard asks for when a passkey is registered (terminal, with a
     /// TOTP code; sends a WhatsApp notice).
@@ -176,6 +180,12 @@ async fn totp_command(cmd: Cmd, ws: &Path, cfg: &crate::config::ApprovalsConfig)
             println!("{}", approvals::totp::otpauth_uri(&secret));
             Ok(())
         }
+        Cmd::LockDevices => {
+            require_terminal("approvals lock-devices").await?;
+            let e = approvals::device::lock_all(&cfg.dashboard.totp_secret_file)?;
+            println!("every dashboard device is locked (epoch {e}); each one unlocks again with a code or a passkey");
+            Ok(())
+        }
         Cmd::TotpUnlock => {
             require_terminal("approvals totp-unlock").await?;
             approvals::totp::clear_lock(&approvals::totp::expand(&cfg.dashboard.totp_secret_file))?;
@@ -243,7 +253,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     // The TOTP commands need only `[approvals]`. They also run for the
     // ADR-045 logins dashboard, whose nucleus.toml holds nothing else.
-    if matches!(cli.cmd, Cmd::TotpSetup { .. } | Cmd::TotpUnlock) {
+    if matches!(cli.cmd, Cmd::TotpSetup { .. } | Cmd::TotpUnlock | Cmd::LockDevices) {
         let ws = totp_workspace()?;
         let cfg = crate::config::load_approvals_strict(&ws)?;
         return totp_command(cli.cmd, &ws, &cfg).await;
@@ -328,7 +338,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("removed passkey {:?} ({})", c.label, c.id);
             Ok(())
         }
-        Cmd::TotpSetup { .. } | Cmd::TotpUnlock => unreachable!(),
+        Cmd::TotpSetup { .. } | Cmd::TotpUnlock | Cmd::LockDevices => unreachable!(),
         Cmd::Request { kind } => {
             if kind != ActionKind::Delete.as_str() {
                 bail!("only --kind delete is decided through this command; other kinds are resolved by the hook itself");

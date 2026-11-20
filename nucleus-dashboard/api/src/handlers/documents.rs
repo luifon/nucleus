@@ -20,7 +20,6 @@ use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::get,
     Router,
 };
 use serde::Serialize;
@@ -31,10 +30,16 @@ pub struct DocumentsState {
     pub pool: SqlitePool,
 }
 
-pub fn router(state: Arc<DocumentsState>) -> Router {
-    Router::new()
-        .route("/list", get(list))
-        .route("/audit", get(audit))
+/// Where this router is mounted.
+pub const PREFIX: &str = "/documents/api";
+
+/// The routes, each with its class (`crate::route_policy`).
+pub fn router(state: Arc<DocumentsState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+    use crate::route_policy::{Method::Get, Routes};
+    Routes::new(PREFIX, gate)
+        .read(Get, "/list", list)
+        .read(Get, "/audit", audit)
+        .finish()
         .with_state(state)
 }
 

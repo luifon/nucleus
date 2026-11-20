@@ -3,7 +3,7 @@
 // per ADR-004.
 // Wire types are ts-rs-generated from the Rust structs (./generated/).
 
-import { jsonGet, qs } from "./client";
+import { jsonGet, qs, textGet } from "./client";
 import type { Agent as DiaryAgent } from "./generated/Agent";
 import type { Entry as DiaryEntry } from "./generated/Entry";
 
@@ -19,8 +19,4 @@ export const listRecentDiary = (opts: { agent?: string; date?: string; limit?: n
 
 /** Raw markdown text of a single entry. Used for re-fetching if the
  *  /recent response truncated something. */
-export const getDiaryEntry = (path: string) =>
-  fetch(`/diary/api/entry${qs({ path })}`).then(async (r) => {
-    if (!r.ok) throw new Error(`/diary/api/entry → ${r.status}`);
-    return r.text();
-  });
+export const getDiaryEntry = (path: string) => textGet(`/diary/api/entry${qs({ path })}`);

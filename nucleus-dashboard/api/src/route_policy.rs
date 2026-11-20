@@ -1,115 +1,194 @@
-//! The dashboard's routes that do NOT require the operator gate, each with
-//! its group and the reason (the ruling on the dashboard's routes, after
-//! review C12-02).
+//! Every route of the dashboard has one of three classes (dashboard access,
+//! ruled 2026-11-20), and the class decides the check that runs before the
+//! handler:
 //!
-//! Every route that changes state requires the operator gate (ADR-040 §6:
-//! an unlock cookie of this browser, issued after a one-time code or a
-//! passkey; a local process or another device of the tailnet does not have
-//! it). Of the read routes, those that return material a local process could
-//! not read from the workspace's files and that is secret in itself are
-//! gated too: the approvals' full request (shown redacted without the
-//! unlock) and the login broker's steps and frames. Every other route is
-//! listed here. `nucleus-dashboard/api/tests/route_checks.rs` reads every
-//! route of the handlers and fails for a route that is neither gated nor
-//! listed, and for a state-changing route listed in any group but
-//! [`Group::GateOwn`].
+//! - [`Class::Act`]: the route changes state or returns secret material (the
+//!   documents' files, the approvals' full request, the login broker's steps
+//!   and frames, anything with a token, key or OTP secret). It needs this
+//!   browser's short unlock (ADR-040 §6: a one-time code or a passkey,
+//!   `[approvals.dashboard] unlock_minutes`).
+//! - [`Class::Read`]: every other route that returns private or operational
+//!   content. It needs the device cookie (`nucleus_core::approvals::device`,
+//!   given with every unlock, lasting `device_days`) or the short unlock. The
+//!   device cookie never allows an act.
+//! - [`Class::Open`]: the gate's own routes, the health route and the static
+//!   page. No check; each one states why.
 //!
-//! Open decision for the operator (recorded in the implementation notes):
-//! every read route below, the private-content group included, can be read
-//! today by every device of the tailnet and by every local process without
-//! the unlock; putting the unlock (default 15 minutes) in front of the
-//! private-content group is the alternative not built.
+//! Axum 0.8 has no public way to list the routes of a built router, so the
+//! list is not read from the router. Instead every route is added through
+//! [`Routes`], which adds the class's layer and records the route in one
+//! table ([`table`]). `tests/route_classes.rs` builds the whole app on a
+//! test workspace and requests every recorded route without a cookie and
+//! with only the device cookie; `tests/route_checks.rs` fails for a route
+//! added to a router in any other way.
 
-/// Why a route is open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    /// The gate's own routes: they report, create or end the unlock.
-    GateOwn,
-    /// Health and status checks with no content.
-    Health,
-    /// Read-only; private content of the operator that any process of the
-    /// workspace user can read from the workspace files.
-    PrivateContent,
-    /// Read-only views of Nucleus's own state, readable by any process of
-    /// the workspace user from `memory/` and the registry.
-    OperationalView,
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+use axum::handler::Handler;
+use axum::routing::{on, MethodFilter, MethodRouter};
+use axum::Router;
+
+use crate::handlers::operator_gate::{require, require_device, OperatorGate};
+
+/// The check a route has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    /// The short unlock of this browser.
+    Act,
+    /// The device cookie, or the short unlock.
+    Read,
+    /// No check (the gate's own routes, health, the static page).
+    Open,
 }
 
-/// One open route: `<handler module>:<path>`, its group and the reason.
-pub struct OpenRoute {
-    pub route: &'static str,
-    pub group: Group,
+/// The method of a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Method {
+    Get,
+    Post,
+    Delete,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Delete => "DELETE",
+        }
+    }
+
+    fn filter(self) -> MethodFilter {
+        match self {
+            Method::Get => MethodFilter::GET,
+            Method::Post => MethodFilter::POST,
+            Method::Delete => MethodFilter::DELETE,
+        }
+    }
+}
+
+/// One route in the table: its full path (with the mount prefix), method,
+/// class and, for an open route, why it is open.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    pub path: String,
+    pub method: Method,
+    pub class: Class,
     pub reason: &'static str,
 }
 
-const SAME_FILES: &str = "read-only; the same content is readable by any process of the workspace user from the workspace files";
-const OWN_STATE: &str = "read-only view of Nucleus's own state; the same rows are readable by any process of the workspace user from memory/";
+static TABLE: Mutex<BTreeSet<Entry>> = Mutex::new(BTreeSet::new());
 
-const fn open(route: &'static str, group: Group, reason: &'static str) -> OpenRoute {
-    OpenRoute { route, group, reason }
+fn record(e: Entry) {
+    TABLE.lock().unwrap_or_else(|p| p.into_inner()).insert(e);
 }
 
-pub const OPEN_ROUTES: &[OpenRoute] = &[
-    // The gate's own routes.
-    open("approvals:/unlock", Group::GateOwn, "reports whether this browser is unlocked, or unlocks it with a one-time code"),
-    open("approvals:/lock", Group::GateOwn, "ends this browser's unlock; same-site only"),
-    open("approvals:/passkey/options", Group::GateOwn, "the challenge for a passkey unlock, bound to this browser's ceremony cookie"),
-    open("approvals:/passkey/unlock", Group::GateOwn, "unlocks this browser with a passkey assertion"),
-    open("approvals:/passkey/register/options", Group::GateOwn, "the registration challenge; registering needs the terminal's enrollment code"),
-    open("approvals:/passkey/register", Group::GateOwn, "registers a passkey with the terminal's enrollment code"),
-    // Health and status.
-    open("dashboard:/health", Group::Health, "the health of this machine's services; no content"),
-    open("broker:/state", Group::Health, "the login broker's status: available, unlocked, counters; no login content"),
-    open("usage:/status", Group::Health, "whether usage data and a refresh exist; no content"),
-    open("chat:/info", Group::Health, "the chat surface's persona name and limits; no content"),
-    // Private content.
-    open("vault:/recent", Group::PrivateContent, SAME_FILES),
-    open("vault:/file", Group::PrivateContent, SAME_FILES),
-    open("vault:/buckets", Group::PrivateContent, SAME_FILES),
-    open("vault:/search", Group::PrivateContent, SAME_FILES),
-    open("vault:/conflicts", Group::PrivateContent, SAME_FILES),
-    open("diary:/agents", Group::PrivateContent, SAME_FILES),
-    open("diary:/recent", Group::PrivateContent, SAME_FILES),
-    open("diary:/entry", Group::PrivateContent, SAME_FILES),
-    open("chat:/chats", Group::PrivateContent, SAME_FILES),
-    open("chat:/chats/{id}", Group::PrivateContent, SAME_FILES),
-    open("tasks:/turns", Group::PrivateContent, SAME_FILES),
-    open("documents:/list", Group::PrivateContent, SAME_FILES),
-    open("documents:/audit", Group::PrivateContent, SAME_FILES),
-    // Operational views.
-    open("vault:/check/latest", Group::OperationalView, OWN_STATE),
-    open("vault:/check/runs", Group::OperationalView, OWN_STATE),
-    open("dashboard:/glances", Group::OperationalView, OWN_STATE),
-    open("dashboard:/docker", Group::OperationalView, OWN_STATE),
-    open("dashboard:/tunnel", Group::OperationalView, OWN_STATE),
-    open("work:/list", Group::OperationalView, OWN_STATE),
-    open("work:/detail", Group::OperationalView, OWN_STATE),
-    open("tasks:/list", Group::OperationalView, OWN_STATE),
-    open("tasks:/detail", Group::OperationalView, OWN_STATE),
-    open("reminders:/list", Group::OperationalView, OWN_STATE),
-    open("reminders:/history", Group::OperationalView, OWN_STATE),
-    open("news:/items", Group::OperationalView, OWN_STATE),
-    open("news:/items/notable", Group::OperationalView, OWN_STATE),
-    open("news:/sources", Group::OperationalView, OWN_STATE),
-    open("news:/runs", Group::OperationalView, OWN_STATE),
-    open("news:/brief", Group::OperationalView, OWN_STATE),
-    open("usage:/summary", Group::OperationalView, OWN_STATE),
-    open("usage:/projects", Group::OperationalView, OWN_STATE),
-    open("usage:/nucleus", Group::OperationalView, OWN_STATE),
-    open("usage:/limits", Group::OperationalView, OWN_STATE),
-    open("usage:/sessions", Group::OperationalView, OWN_STATE),
-    open("skills:/list", Group::OperationalView, OWN_STATE),
-    open("skills:/body", Group::OperationalView, OWN_STATE),
-    open("skills:/suggestions", Group::OperationalView, OWN_STATE),
-    open("skills:/suggestions/detail", Group::OperationalView, OWN_STATE),
-    open("needs_you:/list", Group::OperationalView, OWN_STATE),
-    open("agents:/list", Group::OperationalView, OWN_STATE),
-    open("agents:/runs", Group::OperationalView, OWN_STATE),
-    open("agents:/log", Group::OperationalView, OWN_STATE),
-    open("agents:/profiles", Group::OperationalView, OWN_STATE),
-    open("agents:/knowledge", Group::OperationalView, OWN_STATE),
-    open("agents:/auto-edits", Group::OperationalView, OWN_STATE),
-    open("agents:/knowledge/detail", Group::OperationalView, OWN_STATE),
-    open("approvals:/list", Group::OperationalView, "the open requests' summaries; the full request is gated (approvals:/detail)"),
-    open("approvals:/rules", Group::OperationalView, OWN_STATE),
-];
+/// Every route added so far through [`Routes`] in this process (each once).
+pub fn table() -> Vec<Entry> {
+    TABLE.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect()
+}
+
+/// Record a route served outside a router's routes (the static page and its
+/// fallback): always [`Class::Open`].
+pub fn record_static(path: &str, reason: &'static str) {
+    record(Entry { path: path.to_string(), method: Method::Get, class: Class::Open, reason });
+}
+
+/// A router whose every route has a class.
+pub struct Routes<S> {
+    prefix: &'static str,
+    gate: Arc<OperatorGate>,
+    router: Router<S>,
+}
+
+impl<S: Clone + Send + Sync + 'static> Routes<S> {
+    /// Routes mounted at `prefix` (the path the caller nests them at),
+    /// checked by `gate`.
+    pub fn new(prefix: &'static str, gate: Arc<OperatorGate>) -> Routes<S> {
+        Routes { prefix, gate, router: Router::new() }
+    }
+
+    /// A route that changes state or returns secret material.
+    pub fn act<H, T>(self, method: Method, path: &str, h: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.add(method, path, Class::Act, "", on(method.filter(), h))
+    }
+
+    /// A route that returns private or operational content.
+    pub fn read<H, T>(self, method: Method, path: &str, h: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.add(method, path, Class::Read, "", on(method.filter(), h))
+    }
+
+    /// A route with no check, and why.
+    pub fn open<H, T>(self, method: Method, path: &str, reason: &'static str, h: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.add(method, path, Class::Open, reason, on(method.filter(), h))
+    }
+
+    /// A service under `path` (every path below it, GET) that returns secret
+    /// material: the documents' files.
+    pub fn act_service<T>(mut self, path: &str, svc: T) -> Self
+    where
+        T: tower::Service<axum::extract::Request, Error = std::convert::Infallible> + Clone + Send + Sync + 'static,
+        T::Response: axum::response::IntoResponse,
+        T::Future: Send + 'static,
+    {
+        let layer = axum::middleware::from_fn_with_state(self.gate.clone(), require);
+        record(Entry { path: format!("{}{path}/{{file}}", self.prefix), method: Method::Get, class: Class::Act, reason: "" });
+        self.router = self.router.nest_service(path, tower::ServiceBuilder::new().layer(layer).service(svc));
+        self
+    }
+
+    fn add(mut self, method: Method, path: &str, class: Class, reason: &'static str, mr: MethodRouter<S>) -> Self {
+        let mr = match class {
+            Class::Act => mr.route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require)),
+            Class::Read => mr.route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require_device)),
+            Class::Open => mr,
+        };
+        record(Entry { path: format!("{}{path}", self.prefix), method, class, reason });
+        self.router = self.router.route(path, mr);
+        self
+    }
+
+    /// The router (to give its state and nest at the prefix).
+    pub fn finish(self) -> Router<S> {
+        self.router
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// One path with an act method and a read method: each method keeps its
+    /// own class's layer.
+    #[tokio::test]
+    async fn each_method_keeps_its_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(dir.path()));
+        let app: Router = Routes::new("/t", gate)
+            .act(Method::Post, "/x", || async { "posted" })
+            .read(Method::Get, "/x", || async { "read" })
+            .open(Method::Get, "/o", "test", || async { "open" })
+            .finish();
+        let req = |m: &str, p: &str| axum::http::Request::builder().method(m).uri(p).body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req("POST", "/x")).await.unwrap().status(), 401);
+        assert_eq!(app.clone().oneshot(req("GET", "/x")).await.unwrap().status(), 401);
+        assert_eq!(app.oneshot(req("GET", "/o")).await.unwrap().status(), 200);
+        let t = table();
+        assert!(t.iter().any(|e| e.path == "/t/x" && e.method == Method::Post && e.class == Class::Act));
+        assert!(t.iter().any(|e| e.path == "/t/x" && e.method == Method::Get && e.class == Class::Read));
+    }
+}

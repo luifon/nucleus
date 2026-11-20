@@ -225,9 +225,13 @@ fn fence_lines(text: &str) -> Vec<String> {
 /// backtick; a fence whose info holds `!`, with its info string and body up
 /// to the closing fence; an `@` path token (not after a letter or digit,
 /// followed by a path character) with the whole token. The second value is
-/// every line that holds a form.
+/// every line that holds a form. Both keep the text's order, and each entry
+/// names its place (review DG-7): the fence pair it lies in (`fence<n>`,
+/// counting every fence pair from the top) or `outside`. A form moved out of
+/// a fence, into another one, or before another form is a change.
 fn occurrences(text: &str) -> (Vec<String>, Vec<String>) {
     let lines: Vec<&str> = text.lines().collect();
+    let places = fence_places(&lines);
     let mut found = Vec::new();
     let mut holding = Vec::new();
     let mut i = 0;
@@ -246,8 +250,9 @@ fn occurrences(text: &str) -> (Vec<String>, Vec<String>) {
                 j += 1;
             }
             let _ = info;
-            found.push(format!("block:{}", body.join("\n")));
-            holding.extend(body);
+            let place = &places[i];
+            found.push(format!("{place}|block:{}", body.join("\n")));
+            holding.extend(body.into_iter().map(|b| format!("{place}|{b}")));
             i = j + 1;
             continue;
         }
@@ -256,7 +261,7 @@ fn occurrences(text: &str) -> (Vec<String>, Vec<String>) {
             let start = from + k;
             let rest = &l[start + 2..];
             let end = rest.find('`').map(|e| start + 2 + e + 1).unwrap_or(l.len());
-            found.push(format!("inline:{}", &l[start..end]));
+            found.push(format!("{}|inline:{}", places[i], &l[start..end]));
             here = true;
             from = end.max(start + 2);
         }
@@ -269,18 +274,45 @@ fn occurrences(text: &str) -> (Vec<String>, Vec<String>) {
             let next_path = chars.get(k + 1).is_some_and(|n| n.is_alphanumeric() || matches!(n, '.' | '_' | '~' | '/' | '-'));
             if !after_word && next_path {
                 let token: String = chars[k..].iter().take_while(|x| !x.is_whitespace()).collect();
-                found.push(format!("import:{token}"));
+                found.push(format!("{}|import:{token}", places[i]));
                 here = true;
             }
         }
         if here {
-            holding.push(l.to_string());
+            holding.push(format!("{}|{l}", places[i]));
         }
         i += 1;
     }
-    found.sort();
-    holding.sort();
     (found, holding)
+}
+
+/// For each line, the fence pair it lies in (its delimiters included) as
+/// `fence<n>`, or `outside`. An opening fence is closed by a fence line of
+/// the same character, at least as long, with no info string; an unclosed
+/// fence runs to the end.
+fn fence_places(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut open: Option<(char, usize, usize)> = None;
+    let mut pairs = 0usize;
+    for l in lines {
+        let t = l.trim_start_matches(' ');
+        match (open, fence(l)) {
+            (None, Some(_)) => {
+                let c = t.chars().next().unwrap_or('`');
+                let n = t.chars().take_while(|x| *x == c).count();
+                open = Some((c, n, pairs));
+                out.push(format!("fence{pairs}"));
+            }
+            (Some((c, n, idx)), Some(info)) if info.trim().is_empty() && t.starts_with(c) && t.chars().take_while(|x| *x == c).count() >= n => {
+                out.push(format!("fence{idx}"));
+                open = None;
+                pairs += 1;
+            }
+            (Some((_, _, idx)), _) => out.push(format!("fence{idx}")),
+            (None, None) => out.push("outside".into()),
+        }
+    }
+    out
 }
 
 /// The form check over two whole texts (C10 fix round, review C10F-1).
@@ -353,6 +385,23 @@ mod tests {
         assert!(swap("Run !`date` now.\n", "Run !`date` later.\n"));
         // Text without forms changes freely.
         assert!(check_skill("A note.\nRun !`date` now.\n", "A longer note.\nRun !`date` now.\n").is_empty());
+    }
+
+    /// Review DG-7: a form moved out of a fence, into another fence, or
+    /// before another form is a change; text around them still changes
+    /// freely.
+    #[test]
+    fn a_form_moved_or_reordered_is_refused() {
+        let moved = |live: &str, draft: &str| check_skill(live, draft).iter().any(|r| *r == LineRefusal::FormChanged);
+        let fenced = "Steps:\n```sh\nRun !`date` now.\n```\nAfter.\n";
+        let out = "Steps:\n```sh\n```\nRun !`date` now.\nAfter.\n";
+        assert!(moved(fenced, out), "out of a plain fence (fence lines unchanged)");
+        let two = "```sh\na\n```\n```sh\nRun !`date` now.\n```\n";
+        let other = "```sh\nRun !`date` now.\n```\n```sh\na\n```\n";
+        assert!(moved(two, other), "into another fence");
+        assert!(moved("First !`date`.\nThen !`uptime`.\n", "Then !`uptime`.\nFirst !`date`.\n"), "two command lines reordered");
+        assert!(moved("See @a.md.\nRun !`date`.\n", "Run !`date`.\nSee @a.md.\n"), "an import and a command reordered");
+        assert!(check_skill(fenced, "Steps (new):\n```sh\nRun !`date` now.\n```\nAfter, longer.\n").is_empty());
     }
 
     /// Review C10R-3: an indented fence opener is a changed fence line.

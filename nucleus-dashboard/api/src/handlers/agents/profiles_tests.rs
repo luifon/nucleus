@@ -41,7 +41,7 @@ async fn state(ws: &std::path::Path, confirmed: bool) -> Arc<AgentsState> {
     let gate = Arc::new(if confirmed {
         crate::handlers::operator_gate::OperatorGate::open_for_tests()
     } else {
-        crate::handlers::operator_gate::OperatorGate::new(Default::default())
+        crate::handlers::operator_gate::OperatorGate::device_for_tests()
     });
     Arc::new(AgentsState {
         workspace_root: ws.to_path_buf(),

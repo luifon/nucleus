@@ -33,8 +33,12 @@ impl Fixture {
     }
 
     /// The production default: no operator confirmation set up.
+    /// A device with its device cookie and no unlock: reads pass, every act
+    /// is refused (no confirmation method set up).
     fn locked_state(&self) -> Arc<SkillsState> {
-        Arc::new(SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone())))
+        let mut st = SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone()));
+        st.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::device_for_tests());
+        Arc::new(st)
     }
 
     fn global(&self) -> PathBuf {

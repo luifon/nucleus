@@ -20,7 +20,6 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::get,
     Router,
 };
 use nucleus_core::agents::{Agent, Registry};
@@ -50,20 +49,24 @@ pub struct AgentsState {
     pub write_lock: tokio::sync::Mutex<()>,
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/agents/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<AgentsState>) -> Router {
-    use axum::routing::post;
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/list", get(list_agents))
-        .route("/runs", get(list_runs))
-        .route("/log", get(get_log))
-        .route("/profiles", get(profiles::list_profiles))
-        .route("/knowledge", get(profiles::list_knowledge))
-        .route("/auto-edits", get(profiles::list_auto_edits))
-        .route("/knowledge/detail", get(profiles::knowledge_detail))
-        .route("/knowledge/reject", post(profiles::knowledge_reject).route_layer(g()))
-        .route("/knowledge/accept", post(profiles::knowledge_accept).route_layer(g()))
-        .route("/knowledge/accept-auto", post(profiles::knowledge_accept_auto).route_layer(g()))
+    use crate::route_policy::{Method::{Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/list", list_agents)
+        .read(Get, "/runs", list_runs)
+        .read(Get, "/log", get_log)
+        .read(Get, "/profiles", profiles::list_profiles)
+        .read(Get, "/knowledge", profiles::list_knowledge)
+        .read(Get, "/auto-edits", profiles::list_auto_edits)
+        .read(Get, "/knowledge/detail", profiles::knowledge_detail)
+        .act(Post, "/knowledge/reject", profiles::knowledge_reject)
+        .act(Post, "/knowledge/accept", profiles::knowledge_accept)
+        .act(Post, "/knowledge/accept-auto", profiles::knowledge_accept_auto)
+        .finish()
         .with_state(state)
 }
 

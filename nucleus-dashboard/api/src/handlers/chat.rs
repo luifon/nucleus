@@ -3,7 +3,6 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{delete, get, post},
     Router,
 };
 use chrono::Utc;
@@ -169,13 +168,20 @@ impl Drop for TitlingGuard {
     }
 }
 
+/// Where this router is mounted.
+pub const PREFIX: &str = "/chat/api";
+
+/// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<ChatState>) -> Router {
-    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
-    Router::new()
-        .route("/info", get(get_info))
-        .route("/chats", post(create_chat).route_layer(g()).get(list_chats))
-        .route("/chats/{id}", delete(delete_chat).route_layer(g()).get(get_chat))
-        .route("/chats/{id}/messages", post(send_message).route_layer(g()))
+    use crate::route_policy::{Method::{Delete, Get, Post}, Routes};
+    Routes::new(PREFIX, state.gate.clone())
+        .read(Get, "/info", get_info)
+        .act(Post, "/chats", create_chat)
+        .read(Get, "/chats", list_chats)
+        .act(Delete, "/chats/{id}", delete_chat)
+        .read(Get, "/chats/{id}", get_chat)
+        .act(Post, "/chats/{id}/messages", send_message)
+        .finish()
         .with_state(state)
 }
 

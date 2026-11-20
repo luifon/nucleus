@@ -2,6 +2,7 @@ import { useState } from "react";
 import { KeyRound, Lock, Unlock } from "lucide-react";
 import {
   ApiError,
+  lockAllDevices,
   lockBrowser,
   passkeyCreationOptions,
   passkeyRegister,
@@ -69,6 +70,16 @@ export default function OperatorConfirm({
           }}
         >
           lock now
+        </button>
+        <button
+          className={button}
+          title="End every device's reading of the dashboard; each device unlocks again"
+          onClick={async () => {
+            await lockAllDevices().catch(() => undefined);
+            onChange();
+          }}
+        >
+          lock all devices
         </button>
       </div>
     );
