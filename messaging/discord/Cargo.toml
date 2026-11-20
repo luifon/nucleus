@@ -21,3 +21,7 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+
+[dev-dependencies]
+# ADR-049 S7: the role tests use the gate's test helpers.
+nucleus-core = { workspace = true, features = ["test-soft"] }

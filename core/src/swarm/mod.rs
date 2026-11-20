@@ -27,6 +27,7 @@ pub mod compare;
 pub mod changes;
 pub mod control_jobs;
 pub mod state;
+pub mod switch;
 pub mod store;
 pub mod clone;
 pub mod receive;

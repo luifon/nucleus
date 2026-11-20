@@ -847,6 +847,13 @@ forward_keep = "24h"
 # moves aside at the end of its return are kept for keep_returned.
 reconcile_rate = 5
 keep_returned = "168h"
+# The role switch (package S7): the resident processes read this node's role
+# from the stored answer every role_watch_every; a demotion waits at most
+# demote_wait for running control ticks and local task workers. Each peer in
+# [nodes] may name its dashboard (dashboard_url = "https://…"): a worker's
+# dashboard links to the primary's.
+role_watch_every = "2s"
+demote_wait = "2m"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

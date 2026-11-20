@@ -1,0 +1,221 @@
+//! Package S7: the journal of each sequence with a stop at every step, the
+//! epoch bumped once, the history row once, the demotion's wait and its
+//! limit, the role of the resident processes, the receiver's refusal, and
+//! `[swarm]` off.
+
+use super::*;
+use crate::swarm::test_support::{self, Gate, PRIMARY};
+use std::sync::Mutex;
+
+/// Hooks that stop after a named step (once), and report `running` as the
+/// work still running for its first `busy` looks.
+struct Test {
+    stop_after: Mutex<Option<&'static str>>,
+    busy: Mutex<usize>,
+    always_busy: bool,
+}
+
+impl Test {
+    fn stop_at(step: &'static str) -> Test {
+        Test { stop_after: Mutex::new(Some(step)), busy: Mutex::new(0), always_busy: false }
+    }
+    fn none() -> Test {
+        Test { stop_after: Mutex::new(None), busy: Mutex::new(0), always_busy: false }
+    }
+}
+
+impl Hooks for Test {
+    fn after(&self, step: &str) -> Result<()> {
+        let mut s = self.stop_after.lock().unwrap();
+        if *s == Some(step) {
+            *s = None;
+            anyhow::bail!("stopped after {step} (a crash)");
+        }
+        Ok(())
+    }
+    fn running(&self, _: &Path) -> Vec<String> {
+        let mut b = self.busy.lock().unwrap();
+        if self.always_busy || *b > 0 {
+            *b = b.saturating_sub(1);
+            return vec!["reminders due (pid 4242)".into()];
+        }
+        Vec::new()
+    }
+    fn pause(&self) -> Duration {
+        Duration::from_millis(10)
+    }
+    fn wait_limit(&self, _: Duration) -> Duration {
+        Duration::from_millis(300)
+    }
+}
+
+fn local(ws: &Path) -> Local {
+    Local::load(ws).unwrap()
+}
+
+async fn history(ws: &Path) -> Vec<(i64, String)> {
+    let pool = crate::swarm::store::open(ws).await.unwrap();
+    let rows = sqlx::query_as("SELECT term, kind FROM switch_history ORDER BY at_wall").fetch_all(&pool).await.unwrap();
+    pool.close().await;
+    rows
+}
+
+async fn limited<F: std::future::Future<Output = ()>>(f: F) {
+    tokio::time::timeout(Duration::from_secs(60), f).await.expect("test timed out");
+}
+
+/// A promotion stopped after each step (and between the epoch's record and
+/// its bump) is completed by the next run; the epoch rises by exactly one,
+/// one history row, the receiver stopped.
+#[tokio::test]
+async fn a_promotion_stopped_at_every_step_completes_once() {
+    limited(async {
+        let mut stops: Vec<&'static str> = PROMOTE_STEPS.to_vec();
+        stops.push("epoch-recorded");
+        for stop in stops {
+            let d = test_support::ws(PRIMARY);
+            let ws = d.path();
+            let before = crate::authz_epoch::current(ws).unwrap();
+            let l = local(ws);
+            assert!(run(ws, &l, &Test::stop_at(stop)).await.is_err(), "{stop}: stopped");
+            let j = run(ws, &l, &Test::none()).await.unwrap().expect("completed");
+            assert!(j.finished && j.kind == Kind::Promote, "{stop}");
+            assert_eq!(j.done, PROMOTE_STEPS.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{stop}");
+            assert_eq!(crate::authz_epoch::current(ws).unwrap(), before + 1, "{stop}: the epoch rises once");
+            assert_eq!(history(ws).await, vec![(1, "promote".to_string())], "{stop}: one row");
+            assert!(receiver_stopped(ws), "{stop}");
+            // Nothing more runs on the same answer.
+            assert!(run(ws, &l, &Test::none()).await.unwrap().is_none());
+            assert_eq!(crate::authz_epoch::current(ws).unwrap(), before + 1);
+        }
+    })
+    .await;
+}
+
+/// A demotion stopped after each step is completed by the next run: it
+/// waits for the running work (within its limit), starts the receiver
+/// again, and writes one history row.
+#[tokio::test]
+async fn a_demotion_stopped_at_every_step_completes_once() {
+    limited(async {
+        for stop in DEMOTE_STEPS {
+            let d = test_support::ws(PRIMARY);
+            let ws = d.path();
+            run(ws, &local(ws), &Test::none()).await.unwrap();
+            test_support::set_gate(ws, Gate::NotPrimary, "");
+            let l = local(ws);
+            let h = Test::stop_at(stop);
+            *h.busy.lock().unwrap() = 3;
+            assert!(run(ws, &l, &h).await.is_err(), "{stop}");
+            let j = run(ws, &l, &Test::none()).await.unwrap().expect("completed");
+            assert!(j.finished && j.kind == Kind::Demote, "{stop}");
+            assert_eq!(j.done, DEMOTE_STEPS.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{stop}");
+            assert!(!receiver_stopped(ws), "{stop}: the receiver starts again");
+            assert_eq!(history(ws).await, vec![(1, "promote".to_string()), (1, "demote".to_string())], "{stop}");
+            assert!(run(ws, &l, &Test::none()).await.unwrap().is_none());
+        }
+    })
+    .await;
+}
+
+/// The demotion waits for running ticks and task workers, at most its
+/// limit, and records what still ran.
+#[tokio::test]
+async fn the_demotions_wait_ends_at_its_limit() {
+    limited(async {
+        let d = test_support::ws(PRIMARY);
+        let ws = d.path();
+        run(ws, &local(ws), &Test::none()).await.unwrap();
+        test_support::set_gate(ws, Gate::NotPrimary, "");
+        let h = Test { always_busy: true, ..Test::none() };
+        let started = std::time::Instant::now();
+        let j = run(ws, &local(ws), &h).await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(j.wait.as_deref().unwrap().contains("still running at the limit: reminders due"), "{:?}", j.wait);
+        // Work that ends within the limit is waited for.
+        let d = test_support::ws(PRIMARY);
+        let ws = d.path();
+        run(ws, &local(ws), &Test::none()).await.unwrap();
+        test_support::set_gate(ws, Gate::NotPrimary, "");
+        let h = Test::none();
+        *h.busy.lock().unwrap() = 2;
+        let j = run(ws, &local(ws), &h).await.unwrap().unwrap();
+        assert_eq!(j.wait.as_deref(), Some("nothing left running"));
+    })
+    .await;
+}
+
+/// A node that never switched starts no demotion; `[swarm]` off runs
+/// nothing and writes nothing.
+#[tokio::test]
+async fn off_or_a_first_worker_answer_runs_nothing() {
+    limited(async {
+        let d = test_support::ws(Gate::NotPrimary);
+        assert!(run(d.path(), &local(d.path()), &Test::none()).await.unwrap().is_none());
+        assert!(journal(d.path()).unwrap().is_none());
+        let d = test_support::ws(Gate::Off);
+        assert!(run(d.path(), &local(d.path()), &Test::none()).await.unwrap().is_none());
+        assert!(journal(d.path()).unwrap().is_none());
+        assert_eq!(role_now(d.path()), NodeRole::Off);
+    })
+    .await;
+}
+
+/// The resident processes' role: primary while the node holds a permit,
+/// a worker naming the primary otherwise; the receiver refuses while
+/// stopped.
+#[tokio::test]
+async fn the_role_follows_the_stored_answer_and_the_receiver_refuses_while_stopped() {
+    limited(async {
+        let d = test_support::ws(PRIMARY);
+        let ws = d.path();
+        assert_eq!(role_now(ws), NodeRole::Primary { term: 1 });
+        assert!(role_now(ws).acts());
+        run(ws, &local(ws), &Test::none()).await.unwrap();
+        let r = crate::swarm::receive::check(ws, &local(ws), &swarm_proto::clock::SystemClock, "tasks.db", "node-b", 1);
+        assert_eq!(r.unwrap_err(), crate::swarm::receive::Refusal::Stopped);
+        test_support::set_gate(ws, Gate::NotPrimary, "");
+        assert_eq!(role_now(ws), NodeRole::Worker { primary: Some("node-b".into()) });
+        assert!(!role_now(ws).acts());
+        let w = RoleWatch::new(ws);
+        assert_eq!(w.every(), Duration::from_secs(2));
+        assert!(!w.role().acts());
+    })
+    .await;
+}
+
+/// The promotion's steps that change what the node may do take the role
+/// lock (they wait while another holder, such as the receiver's final step,
+/// has it); the demotion's wait for running work holds no lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_steps_take_the_role_lock_and_the_wait_holds_none() {
+    limited(async {
+        let d = test_support::ws(PRIMARY);
+        let ws = d.path().to_path_buf();
+        let w2 = ws.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _l = crate::swarm::state::role_lock(&w2).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        run(&ws, &local(&ws), &Test::none()).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(350), "the first step waited for the lock");
+        holder.join().unwrap();
+        // During the demotion's wait another process takes the lock at once.
+        test_support::set_gate(&ws, Gate::NotPrimary, "");
+        let w3 = ws.clone();
+        let taken = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let t = std::time::Instant::now();
+            let _l = crate::swarm::state::role_lock(&w3).unwrap();
+            t.elapsed()
+        });
+        let h = Test { always_busy: true, ..Test::none() };
+        run(&ws, &local(&ws), &h).await.unwrap();
+        assert!(taken.join().unwrap() < Duration::from_millis(100), "the wait holds no lock");
+    })
+    .await;
+}

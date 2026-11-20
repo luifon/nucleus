@@ -2705,6 +2705,10 @@ pub struct NodePeer {
     pub tailscale_login: Option<String>,
     #[serde(default)]
     pub tailscale_tag: Option<String>,
+    /// ADR-049 S7 (ruling D-S7.1): this node's dashboard address, which a
+    /// worker's dashboard names and links to while this node is primary.
+    #[serde(default)]
+    pub dashboard_url: Option<String>,
 }
 
 impl NodePeer {
@@ -3094,6 +3098,16 @@ pub struct SwarmConfig {
     /// are kept (`memory/swarm/returned/`).
     #[serde(default = "d_swarm_keep_returned")]
     pub keep_returned: String,
+    /// Package S7: how often a resident process (the Discord bot, the
+    /// dashboard, the vault-sync resolver, the signer broker) reads this
+    /// node's role from the stored answer; a role change takes effect in it
+    /// within this time.
+    #[serde(default = "d_swarm_role_watch_every")]
+    pub role_watch_every: String,
+    /// Package S7: the demotion's longest wait for the control jobs' running
+    /// ticks and the local task workers (ruling D-S7.3).
+    #[serde(default = "d_swarm_demote_wait")]
+    pub demote_wait: String,
     /// Package S2b: during a decider outage the primary continues while
     /// every other node of the list promises to take no permit. False: the
     /// strict case only.
@@ -3200,6 +3214,12 @@ fn d_swarm_reconcile_rate() -> u32 {
 fn d_swarm_keep_returned() -> String {
     "168h".into()
 }
+fn d_swarm_role_watch_every() -> String {
+    "2s".into()
+}
+fn d_swarm_demote_wait() -> String {
+    "2m".into()
+}
 fn d_swarm_forward_keep() -> String {
     "24h".into()
 }
@@ -3231,6 +3251,8 @@ pub struct SwarmTiming {
     pub clone_timeout: std::time::Duration,
     pub receive_timeout: std::time::Duration,
     pub keep_returned: std::time::Duration,
+    pub role_watch_every: std::time::Duration,
+    pub demote_wait: std::time::Duration,
     pub forward_keep: std::time::Duration,
 }
 
@@ -3273,6 +3295,8 @@ impl SwarmConfig {
             clone_timeout: parse_duration(&self.clone_timeout).context("clone_timeout")?,
             receive_timeout: parse_duration(&self.receive_timeout).context("receive_timeout")?,
             keep_returned: parse_duration(&self.keep_returned).context("keep_returned")?,
+            role_watch_every: parse_duration(&self.role_watch_every).context("role_watch_every")?,
+            demote_wait: parse_duration(&self.demote_wait).context("demote_wait")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
         })
     }

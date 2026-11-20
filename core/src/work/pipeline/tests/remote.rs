@@ -111,6 +111,7 @@ fn client(n: &Node, signer: &Arc<Signer>) -> NodeClient {
         PeerIdentity { node: NODE_ID.into(), stable_id: String::new(), host: "nodes".into(), login: Some(crate::node::server::tests::OPERATOR_LOGIN.into()), tags: vec![] },
     );
     let peer = NodePeer {
+        dashboard_url: None,
         name: n.name.clone(),
         url: format!("http://{}", n.addr),
         tailscale_node: NODE_ID.into(),

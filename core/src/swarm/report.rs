@@ -409,12 +409,17 @@ pub async fn run(ws: &Path) -> Result<()> {
     let peer_key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport };
     let mut last_round: Option<std::time::Instant> = None;
+    // Package S7: a sequence a crash left unfinished is completed at start.
+    super::switch::kick(ws, &local);
     loop {
         let started = std::time::Instant::now();
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
         match r.round(net).await {
             Ok(Round::Stored { .. }) => {
                 super::outage::on_report_ok(ws);
+                // Package S7: the promotion or demotion the answer asks for
+                // (its own task; the demotion's wait never holds a report).
+                super::switch::kick(ws, &local);
                 // Package S10: the return check after every answer.
                 return_step(ws, &local, &peers.clients).await;
             }

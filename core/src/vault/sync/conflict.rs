@@ -477,6 +477,9 @@ pub struct ResolveReport {
     pub retry: usize,
     /// Conflicts whose handling failed (logged); tried again next pass.
     pub failed: usize,
+    /// ADR-049 S7 (ruling D-S7.2): the pass did not run because this node is
+    /// not the primary (the resolver follows the primary).
+    pub not_primary: bool,
 }
 
 /// The resolver's lock: an exclusive `flock` on this file for the whole
@@ -533,6 +536,12 @@ pub async fn resolve(
     history: Option<&History>,
     pool: &SqlitePool,
 ) -> Result<ResolveReport> {
+    // ADR-049 S7, D-S7.2: the resolver follows the primary; on a worker the
+    // pass changes nothing (the primary's resolver handles the conflicts,
+    // whose files the file-sync tool carries).
+    if !crate::swarm::switch::role_now(workspace_root).acts() {
+        return Ok(ResolveReport { not_primary: true, ..ResolveReport::default() });
+    }
     let _lock = ResolveLock::acquire(workspace_root, std::time::Duration::from_secs(10)).await?;
     let walk = {
         let (vault, ex) = (vault.to_path_buf(), ex.clone());
@@ -957,6 +966,29 @@ mod tests {
         let r = resolve(vault, ws.path(), &ex, Some(&h), &pool).await.unwrap();
         assert_eq!(r.closed, 1);
         assert!(list_open(&pool).await.unwrap().is_empty());
+    }
+
+    /// ADR-049 S7 (D-S7.2): on a worker the resolver changes nothing; on the
+    /// primary it runs.
+    #[tokio::test]
+    async fn the_resolver_runs_only_on_the_primary() {
+        use crate::swarm::test_support::{self, Gate, PRIMARY};
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("memory")).unwrap();
+        let v = tempfile::tempdir().unwrap();
+        let vault = v.path();
+        write(vault, "3-Projects/Alpha/plan.md", "# Plan\n\nship on monday\n");
+        write(vault, "3-Projects/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md", "# Plan\n\nship on thursday\n");
+        let ex = Exclusions::new(&[], "").unwrap();
+        let pool = open(ws.path()).await.unwrap();
+        test_support::set_gate(ws.path(), Gate::NotPrimary, "");
+        let r = resolve(vault, ws.path(), &ex, None, &pool).await.unwrap();
+        assert!(r.not_primary && r.reported.is_empty());
+        assert!(list_open(&pool).await.unwrap().is_empty(), "nothing recorded on a worker");
+        test_support::set_gate(ws.path(), PRIMARY, "");
+        let r = resolve(vault, ws.path(), &ex, None, &pool).await.unwrap();
+        assert!(!r.not_primary);
+        assert_eq!(r.reported.len(), 1);
     }
 
     /// Review M1 and L4: a pass whose move fails after the note was

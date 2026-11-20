@@ -41,6 +41,7 @@ import { getNeedsYou } from "./lib/api";
 import { badgeText, waitingCount } from "./lib/needsYou";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import UnlockPanel from "./components/UnlockPanel";
+import RoleBanner from "./components/RoleBanner";
 import { legacyRunSearch } from "@/lib/work";
 
 type RouteEntry = {
@@ -130,6 +131,7 @@ export default function App() {
       )}
       <Sidebar open={navOpen} onClose={() => setNavOpen(false)} waiting={waiting} />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <RoleBanner />
         <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} waiting={waiting} />
         <div className="flex-1 overflow-auto">
           {/* Keyed by pathname so navigating away from a crashed page

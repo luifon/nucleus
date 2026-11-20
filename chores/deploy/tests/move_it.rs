@@ -1471,6 +1471,7 @@ fn r3_a_retired_node_refuses_every_moved_database() {
         ("core/src/swarm/clone.rs", "fold_log"),            // ADR-049 S5 fix round: the sender folds the log of its own candidate copy under memory/swarm/sent
         ("core/src/swarm/store.rs", "read_only(true)"),     // ADR-049 S5 fix round M2: the signer broker reads the candidate record read-only
         ("core/src/swarm/state.rs", "leave_wal"),           // ADR-049 S4b fix round F4: a worker puts its replicas in rollback-journal mode, under the role lock
+        ("core/src/swarm/switch.rs", "to_wal"),             // ADR-049 S7: the promotion puts the shared databases in write-ahead-log mode, under the role lock
         ("core/src/swarm/compare.rs", "read_only(true)"),   // ADR-049 S10: the comparison reads the base and the current file read-only
         ("core/src/swarm/changes.rs", "read_only(true)"),   // ADR-049 S10: a returning node reads its own file's foreign keys read-only to rewrite open records
     ];

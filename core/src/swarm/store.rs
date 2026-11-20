@@ -112,6 +112,22 @@ crate::migrate::Migration {
         )",
     ),
 },
+// Package S7: one row per completed promotion or demotion (S13's history
+// shows them); the key makes a resumed sequence write it once.
+crate::migrate::Migration {
+    version: 6,
+    name: "adr049-s7-switch-history",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE switch_history (
+            term          INTEGER NOT NULL,
+            kind          TEXT NOT NULL CHECK (kind IN ('promote', 'demote')),
+            at_wall       INTEGER NOT NULL,
+            clone_age_ms  INTEGER,
+            detail        TEXT NOT NULL,
+            PRIMARY KEY (term, kind)
+        )",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

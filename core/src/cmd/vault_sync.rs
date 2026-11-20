@@ -271,6 +271,10 @@ async fn resolve_pass(settings: &Settings, ws: &Path, vault: &Path) -> Result<co
 }
 
 fn print_resolve(r: &conflict::ResolveReport) {
+    if r.not_primary {
+        println!("vault conflicts: not resolved here: this node is not the primary (the primary's resolver handles them)");
+        return;
+    }
     println!(
         "vault conflicts: {} merged, {} contained, {} left for you, {} closed, {} retried later, {} failed",
         r.merged.len(),

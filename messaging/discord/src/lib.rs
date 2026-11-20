@@ -532,6 +532,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let token = std::env::var("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN not set")?;
 
     let workspace_root = settings.workspace_root()?;
+    // ADR-049 S7: the bot connects only on the primary; on a worker it
+    // waits (it reads the stored answer every `[swarm] role_watch_every`).
+    let role = Arc::new(nucleus_core::swarm::switch::RoleWatch::new(&workspace_root));
+    wait_until_primary(&role).await;
     let persona = nucleus_core::config::resolve_persona(&settings.identity, "discord", None)
         .context("resolving Discord persona (ADR-009)")?;
 
@@ -634,9 +638,70 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         .await
         .context("building serenity client")?;
 
+    // ADR-049 S7: when this node stops being the primary the bot leaves the
+    // gateway within one role read; the process ends and its service
+    // manager starts it again, where it waits for the primary role.
+    {
+        let shards = client.shard_manager.clone();
+        let role = role.clone();
+        tokio::spawn(async move {
+            wait_until_worker(&role).await;
+            tracing::info!("discord: this node is not the primary now; leaving the gateway");
+            shards.shutdown_all().await;
+        });
+    }
+
     tracing::info!("discord: starting up");
     client.start().await.context("running serenity client")?;
     Ok(())
+}
+
+/// Wait while this node is a worker (ADR-049 S7).
+async fn wait_until_primary(role: &nucleus_core::swarm::switch::RoleWatch) {
+    let mut told = false;
+    while !role.role().acts() {
+        if !told {
+            tracing::info!("discord: this node is not the primary; the bot connects only on the primary");
+            told = true;
+        }
+        tokio::time::sleep(role.every()).await;
+    }
+}
+
+/// Wait until this node is a worker (ADR-049 S7).
+async fn wait_until_worker(role: &nucleus_core::swarm::switch::RoleWatch) {
+    while role.role().acts() {
+        tokio::time::sleep(role.every()).await;
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use nucleus_core::swarm::switch::RoleWatch;
+    use nucleus_core::swarm::test_support::{self, Gate, PRIMARY};
+
+    /// ADR-049 S7: the bot waits on a worker and connects when the node is
+    /// the primary; once connected it leaves when the node is a worker
+    /// again (each within one role read).
+    #[tokio::test]
+    async fn the_bot_connects_only_on_the_primary() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let d = test_support::ws(Gate::NotPrimary);
+            let ws = d.path().to_path_buf();
+            let role = RoleWatch::new(&ws);
+            let waiting = tokio::time::timeout(std::time::Duration::from_millis(300), super::wait_until_primary(&role)).await;
+            assert!(waiting.is_err(), "a worker does not connect");
+            test_support::set_gate(&ws, PRIMARY, "");
+            super::wait_until_primary(&role).await;
+            test_support::set_gate(&ws, Gate::NotPrimary, "");
+            super::wait_until_worker(&role).await;
+            // [swarm] off: connects at once.
+            let off = test_support::ws(Gate::Off);
+            super::wait_until_primary(&RoleWatch::new(off.path())).await;
+        })
+        .await
+        .expect("time limit");
+    }
 }
 
 #[cfg(test)]

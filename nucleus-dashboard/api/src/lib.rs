@@ -112,7 +112,9 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     // ADR-040 §6: one operator gate for every route that changes state (the
     // dashboard ruling on state-changing routes) or returns secret material.
     let operator_gate = Arc::new(
-        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
+        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone())
+            .with_workspace(workspace_root.clone())
+            .with_dashboards(&settings.nodes.peers),
     );
 
     let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
@@ -443,11 +445,20 @@ fn logins_router(
     with_spa(app, web_dist)
 }
 
-/// `/api/health`: class open, no content.
+/// `/api/health`: class open, no content. `/api/role` (ADR-049 S7): this
+/// node's role and the primary's address, for the page's banner; class read.
 fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
-    route_policy::Routes::new("/api", gate)
+    route_policy::Routes::new("/api", gate.clone())
         .open(route_policy::Method::Get, "/health", "the process answers; no content", health)
+        .read(route_policy::Method::Get, "/role", node_role)
         .finish()
+        .with_state(gate)
+}
+
+async fn node_role(
+    axum::extract::State(gate): axum::extract::State<Arc<handlers::operator_gate::OperatorGate>>,
+) -> Json<handlers::operator_gate::NodeRoleView> {
+    Json(gate.node_role())
 }
 
 /// The page: `/assets` and the SPA fallback (index.html for every path that

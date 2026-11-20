@@ -148,6 +148,7 @@ export type Refusal =
   | "too-short"
   | "promise-running"
   | "promise-other-boot"
+  | "promise-unreadable"
   | "outage-off"
   | "not-on-outage-path"
   | "peers-have-not-promised"

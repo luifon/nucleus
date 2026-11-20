@@ -10347,3 +10347,117 @@ permits, no overlap.
 
 `[swarm] enabled = true` is refused at load on a live instance. With it off:
 none from the join.
+
+## Package S7: resident processes, promotion and demotion
+
+`core/src/swarm/switch.rs`, with rulings D-S7.1 to D-S7.4.
+
+### The role the resident processes read
+
+One reader, `switch::role_now`, from the stored answer through the gate:
+`Off` with `[swarm]` off; `Primary` while this node holds a permit (the
+reading every outward act uses since S3); `Worker` otherwise, with the
+primary the answer names (`role::verified`). `switch::RoleWatch` reads it
+again at most every `[swarm] role_watch_every` (default 2 s): a role change
+takes effect in a resident process within that time. No resident process
+asks the decider.
+
+| Resident process | On a role change |
+|---|---|
+| Discord bot | connects only while the node acts (waits on a worker); a connected bot leaves the gateway within one role read when the node becomes a worker, its process ends and the service manager starts it again, where it waits (`wait_until_primary`, `wait_until_worker`) |
+| WhatsApp bot | package S9; the one hook is `connectsOnThisNode()` in `messaging/whatsapp/src/swarm_role.ts`, called at `connect`, true until S9 |
+| dashboard | every ACT route on a worker answers 409 with the code-owned text "this dashboard is on a worker: act on the primary <name> (<address>)" (`operator_gate::primary_only`, an inner layer: the class's unlock check runs first); READ routes serve from the replica with the device cookie; `/api/role` (read) gives the page the role; the page shows a banner naming the primary with a link and refuses actions before any request (`lib/role.ts`, `RoleBanner`); D-S7.1: each node's address is `dashboard_url` of its `[nodes] peers` entry (one address per node; the untracked settings, Rule 1) |
+| vault-sync resolver | a pass on a worker changes nothing (`ResolveReport::not_primary`; D-S7.2) |
+| signer broker | signs nothing only the primary may ask for (`Route::primary_only`: session placement and every session route, the build clones, the data clone and its receipt); still signs capabilities and health reads, promise requests, forwarded commands and change records |
+
+The signer broker runs as its own OS user and reads the workspace's
+`memory/swarm/answer.json`; when it cannot read it, every primary-only
+request is refused (operator step: give the broker's user read access to
+`memory/swarm/`, as it has to its tasks database).
+
+### The sequences and their journal
+
+The reporter starts `switch::run` in its own task after each stored answer
+and once at start (`switch::kick`, one at a time per process), so the
+demotion's wait never holds a report. The direction follows S4's write rule
+(`role::writes_with_stored`): an answer that lets the node write promotes,
+one that does not demotes; a node that never switched starts no demotion.
+The journal (`memory/swarm/switch.json`) records each completed step; a
+sequence that stopped at any step is completed at the next start; no step
+has its effect twice.
+
+| Promotion step | What it does | Once |
+|---|---|---|
+| `receiver-stopped` | the marker `memory/swarm/receiver.stopped` (the receiver refuses: `Refusal::Stopped`) | a file |
+| `base-copied` | the base copy of every replica is made by `state::store_answer` under the role lock when the answer first names the node (S10); the step records the newest clone's age | read only |
+| `database-modes` | every shared database in rollback-journal mode to write-ahead-log mode (one another process holds stays as it is); S4's write mark of the term | idempotent |
+| `epoch` | a new authorization epoch (D-S7.4): the epoch before is recorded first; a resumed step that finds a later epoch does not bump | the record |
+| `history` | one `switch_history` row (`swarm.db` migration 6, key term and kind) with the clone's age | `INSERT OR IGNORE` |
+
+| Demotion step | What it does |
+|---|---|
+| `outward-stopped` | the resident processes read the answer (above); the send gate already refuses their sends |
+| `waited` | outside the lock: the control jobs' running ticks and the local task workers of this workspace (the process table: this binary with a control job's words or `tasks run`) are waited for, at most `[swarm] demote_wait` (default 2 min); D-S7.3: they continue to their end; what still runs at the limit is recorded |
+| `receiver-started` | the marker is removed; a returning node still refuses every clone (S10's rule) |
+| `history` | one row |
+
+A node that wrote as primary is "returning" from the stored answer on
+(`state::store_answer`, as before). Promotion never checks whether the
+clone is complete or recent; it records the clone's age.
+
+**The lock.** The steps that change what the node may do
+(`receiver-stopped`, `database-modes`, `epoch`, `receiver-started`) take the
+role lock, as storing the answer, entering "returning" and the receiver's
+final step do; they exclude each other. Nothing waits on the network or on
+a process under it (`the_steps_take_the_role_lock_and_the_wait_holds_none`).
+
+### Tests
+
+`swarm::switch::tests`: a promotion stopped after each step and between the
+epoch's record and its bump, completed by the next run (the epoch rises by
+one, one history row); a demotion stopped after each step; the wait's limit
+and a wait that ends; `[swarm]` off and a first worker answer run nothing;
+the role follows the answer and the receiver refuses while stopped; the lock
+test. `node::signer::tests::a_worker_signs_nothing_only_the_primary_may_ask_for`
+(a task the replica shows running, from its runner pid);
+`vault::sync::conflict::tests::the_resolver_runs_only_on_the_primary`;
+`discord::role_tests::the_bot_connects_only_on_the_primary`;
+`nucleus-dashboard/api/tests/worker_acts.rs` (every act route from the route
+table answers the refusal on a worker, a read serves, none is refused on the
+primary); the web tests `role.test.ts` and `RoleBanner.test.tsx`;
+`nucleus/tests/s7_it.rs`: two workspaces, the test decider (validity 8 s,
+takeover 10 s) and a fault proxy per node, the primary switched A → B,
+B → A, A → B: after each switch the promotion and the demotion are complete,
+the new primary has one more epoch, the roles follow, the old primary's
+signer refuses and the new primary's signs. The stops are injected by the
+journal's test hook (an error after a step, as a crash leaves it); the
+sequence runs in the reporter's process, which a `kill -9` ends at the same
+points.
+
+Complete suite once: 2594 passed, 3 failed: C1's open list did not list the
+promotion's mode change (listed, `switch.rs` `to_wal`), `r4_l1` (the test
+binary's own parallel test held `whatsapp.db`; the binary passes alone,
+twice) and `forward_it` (the known intermittent failure of the other
+branch).
+
+### Plan errors and decisions beyond the plan
+
+- The plan lets `swarm-report` "tell the resident processes" through the
+  answer file; they read the stored answer through the gate, so a primary
+  whose validity ended stops its outward parts before any demotion (the
+  strict case of S4): the journal's direction follows S4's write rule, the
+  resident processes the permit.
+- The base copy is made by S10's `store_answer` under the lock; the journal
+  records the step instead of copying a second time (a second copy after
+  the node wrote as primary would change the base of a later return).
+- "Mark this node primary in swarm.db" is the history row; the write mark is
+  S4's.
+- On a worker the documents' files (class act) are refused like every act.
+- The dashboard's role read for the page is a READ route.
+
+### Changes for a live instance
+
+None while `[swarm]` is refused on a live instance (the interlock). With it
+on: `swarm.db` migration 6; the settings `role_watch_every`, `demote_wait`
+and each peer's `dashboard_url`; the signer broker's user needs read access
+to `memory/swarm/`.

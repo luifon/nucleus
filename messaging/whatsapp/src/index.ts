@@ -1,3 +1,4 @@
+import { connectsOnThisNode } from "./swarm_role";
 import {
   default as makeWASocket,
   useMultiFileAuthState,
@@ -821,6 +822,10 @@ function drainSessionInbox(
 }
 
 async function connect(bot: Bot): Promise<void> {
+  // ADR-049 S7: the role hook package S9 fills in (true until then).
+  if (!connectsOnThisNode()) {
+    return;
+  }
   const { config, store, plansStore, drain, sent } = bot;
   const authDir = path.join(config.workspaceRoot, "messaging/whatsapp/auth");
   fs.mkdirSync(authDir, { recursive: true });

@@ -198,6 +198,15 @@ pub enum Route {
 }
 
 impl Route {
+    /// ADR-049 S7: a request only the primary makes: a session placed on a
+    /// node and every session route, the build clones, the data clone and
+    /// its receipt. A worker still asks for a node's capabilities and
+    /// health, makes promise requests, forwards commands and sends change
+    /// records.
+    pub fn primary_only(&self) -> bool {
+        !matches!(self, Route::Capabilities | Route::Health | Route::SwarmPromise | Route::SwarmForward | Route::SwarmChanges)
+    }
+
     /// One of the clone routes.
     pub fn is_clone(&self) -> bool {
         matches!(
@@ -574,6 +583,10 @@ pub struct BrokerPolicy {
     /// How long after a builder finished its clone may still be collected
     /// and checked ([`clone_collect_window`]).
     pub clone_collect_window: Duration,
+    /// ADR-049 S7: this node's role (the workspace's stored answer); `None`
+    /// signs as before (no swarm). On a worker, nothing only the primary may
+    /// ask for is signed ([`Route::primary_only`]).
+    pub role: Option<Arc<crate::swarm::switch::RoleWatch>>,
 }
 
 impl BrokerPolicy {
@@ -603,6 +616,13 @@ impl BrokerPolicy {
         let Some(r) = route(&req.method, &req.path) else {
             bail!("{} {} is not a route the task worker uses", req.method, req.path);
         };
+        // ADR-049 S7: a worker signs nothing only the primary may ask for,
+        // whatever its task ledger (a replica) shows.
+        if let Some(role) = &self.role {
+            if r.primary_only() && !role.role().acts() {
+                bail!("this node is not the primary now: {} {} is signed only on the primary", req.method, req.path);
+            }
+        }
         let facts = match (&r, req.task_id.as_deref()) {
             (Route::Capabilities | Route::Health, _) | (_, None) => None,
             (_, Some(t)) if !super::is_task_id(t) => None,
@@ -794,7 +814,7 @@ pub(crate) mod tests {
         let ws = d.path();
         std::fs::create_dir_all(ws.join("memory")).unwrap();
         let ledger = Arc::new(SqliteLedger { path: ws.join("memory/tasks.db") });
-        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None };
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let cand = ws.join("memory/swarm/sent/homelab/candidate/tasks.db");
         std::fs::create_dir_all(cand.parent().unwrap()).unwrap();
@@ -899,7 +919,7 @@ pub(crate) mod tests {
     async fn the_broker_checks_uid_caller_and_target() {
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(77))]))));
-        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None };
         let caps = req("GET", "/v1/capabilities", "", None);
         assert!(p.handle(&key, 501, Some(1), &caps).await.is_ok());
         assert!(p.handle(&key, 502, Some(1), &caps).await.is_err());
@@ -918,7 +938,7 @@ pub(crate) mod tests {
     async fn test_instance_broker_signs_only_test_requests() {
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::new())));
-        let live = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
+        let live = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None };
         let test = BrokerPolicy { test_instance: true, ..live_clone(&live) };
         let caps = req("GET", "/v1/capabilities", "", None);
         let caps_test = SignRequest { test_instance: true, ..caps.clone() };
@@ -936,8 +956,44 @@ pub(crate) mod tests {
         assert!(!old.test_instance);
     }
 
+    /// ADR-049 S7 acceptance: on a worker the broker refuses a request for
+    /// a task its replica shows running, from that task's own runner pid;
+    /// the worker's own requests (capabilities, promise, forward, changes)
+    /// are still signed; on the primary the same request is signed.
+    #[tokio::test]
+    async fn a_worker_signs_nothing_only_the_primary_may_ask_for() {
+        use crate::swarm::test_support::{self, Gate, PRIMARY};
+        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(77))]))));
+        let d = test_support::ws(Gate::NotPrimary);
+        let p = BrokerPolicy {
+            client_uid: 501,
+            caller: "mac".into(),
+            peers: vec!["homelab".into()],
+            ledger,
+            test_instance: false,
+            clone_collect_window: CLONE_COLLECT_WINDOW_MIN,
+            role: Some(Arc::new(crate::swarm::switch::RoleWatch::new(d.path()))),
+        };
+        let submit = req("POST", &format!("/v1/sessions/{SID}/submit"), "{}", Some(TASK));
+        let e = p.handle(&key, 501, Some(77), &submit).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not the primary now"), "{e:#}");
+        assert!(p.handle(&key, 501, Some(77), &req("POST", "/v1/sessions", "{}", Some(TASK))).await.is_err());
+        assert!(p.handle(&key, 501, Some(1), &req("GET", "/v1/capabilities", "", None)).await.is_ok());
+        for r in [Route::SwarmPromise, Route::SwarmForward, Route::SwarmChanges, Route::Health] {
+            assert!(!r.primary_only(), "{r:?}");
+        }
+        for r in [Route::Spawn, Route::SwarmClone, Route::SwarmCloneReceipt, Route::CloneReserve, Route::Close(SID.into())] {
+            assert!(r.primary_only(), "{r:?}");
+        }
+        // The primary signs it.
+        let d = test_support::ws(PRIMARY);
+        let primary = BrokerPolicy { role: Some(Arc::new(crate::swarm::switch::RoleWatch::new(d.path()))), ..live_clone(&p) };
+        assert!(primary.handle(&key, 501, Some(77), &submit).await.is_ok());
+    }
+
     fn live_clone(p: &BrokerPolicy) -> BrokerPolicy {
-        BrokerPolicy { client_uid: p.client_uid, caller: p.caller.clone(), peers: p.peers.clone(), ledger: p.ledger.clone(), test_instance: p.test_instance, clone_collect_window: p.clone_collect_window }
+        BrokerPolicy { client_uid: p.client_uid, caller: p.caller.clone(), peers: p.peers.clone(), ledger: p.ledger.clone(), test_instance: p.test_instance, clone_collect_window: p.clone_collect_window, role: p.role.clone() }
     }
 
     /// The socket round trip, with the real peer credentials of this test
@@ -950,7 +1006,7 @@ pub(crate) mod tests {
         let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
         let me = std::process::id() as i64;
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(me))]))));
-        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN });
+        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None });
         let l = bind(&path).unwrap();
         tokio::spawn(serve(l, key.clone(), policy));
         let b = Broker { socket: path.clone(), require_other_uid: false };
@@ -976,7 +1032,7 @@ pub(crate) mod tests {
         let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
         let me = std::process::id() as i64;
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(me))]))));
-        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN });
+        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None });
         let l = bind(&path).unwrap();
         tokio::spawn(serve(l, key.clone(), policy));
         let b = Broker { socket: path, require_other_uid: false };
@@ -1154,7 +1210,7 @@ pub(crate) mod tests {
     async fn the_broker_signs_clone_routes_by_the_rule() {
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(Default::default())));
         ledger.0.lock().unwrap().insert(BTASK.to_string(), builder("running", None));
-        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None };
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let req = clone_req("POST", &format!("/v1/clones/{}/prepare", cid()), "{}");
         assert!(p.handle(&key, 501, Some(4242), &req).await.is_ok());

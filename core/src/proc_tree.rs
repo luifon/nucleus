@@ -688,3 +688,11 @@ mod tests {
         assert!(!s.ancestors.is_empty());
     }
 }
+
+/// Every process this user may read, with its arguments and start
+/// environment: (pid, argv, env as `KEY=value`). For the demotion's wait
+/// (ADR-049 S7), which looks for running control jobs and task workers.
+pub fn processes() -> Vec<(i32, Vec<String>, Vec<String>)> {
+    let Some(pids) = sys::all_pids() else { return Vec::new() };
+    pids.into_iter().filter_map(|p| sys::args(p).map(|a| (p, a.argv, a.env))).collect()
+}

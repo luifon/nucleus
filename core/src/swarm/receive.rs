@@ -40,6 +40,9 @@ pub enum Refusal {
     /// This node wrote shared databases as primary and has not completed
     /// its return (fix round H1), or that state cannot be read.
     Returning,
+    /// Package S7: the promotion stopped the receiver; it starts again only
+    /// in the demotion.
+    Stopped,
 }
 
 impl Refusal {
@@ -55,6 +58,7 @@ impl Refusal {
             },
             Self::LowerTerm { term, highest } => format!("clone-refused: the sender's term {term} is lower than the highest term this node has seen, {highest}"),
             Self::Returning => "clone-refused: this node is returning; its local changes are not yet compared, so no clone may overwrite them".into(),
+            Self::Stopped => "clone-refused: this node was promoted; its receiver starts again only when it is demoted".into(),
         }
     }
 }
@@ -66,6 +70,9 @@ pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str
         return Err(Refusal::SwarmOff);
     }
     let name = super::shared::shared_name(db).ok_or(Refusal::NotShared)?;
+    if super::switch::receiver_stopped(ws) {
+        return Err(Refusal::Stopped);
+    }
     if let Ok(p) = gate::permit_with(ws, local, clock, &Action { kind: ActionKind::StatusProbe, max: Duration::ZERO }) {
         return Err(Refusal::HoldsPermit { term: p.term() });
     }

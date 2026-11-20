@@ -38,6 +38,20 @@ pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
         k.public_key_b64()
     );
     std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
+    store_answer_signed(ws, gate, &k);
+}
+
+/// Store only the answer for `gate` (node `node-a`, test kind), signed by a
+/// new decider key; returns that key's public half for the caller's own
+/// `[swarm] decider_key`.
+pub fn store_answer(ws: &Path, gate: Gate) -> String {
+    let der = SigningKey::generate().unwrap();
+    let k = SigningKey::from_pkcs8(&der).unwrap();
+    store_answer_signed(ws, gate, &k);
+    k.public_key_b64()
+}
+
+fn store_answer_signed(ws: &Path, gate: Gate, k: &SigningKey) {
     let _ = std::fs::remove_file(ws.join(super::ANSWER_FILE));
     let (primary, validity) = match gate {
         Gate::Off => return,
@@ -60,7 +74,7 @@ pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
     };
     let s = StoredAnswer {
         format: role::ANSWER_FORMAT,
-        answer: wire::seal(&k, &a),
+        answer: wire::seal(k, &a),
         sent_at_boot_ms: c.now().as_millis() as u64,
         boot_id: c.boot_id().expect("this machine's boot identity"),
         sent_at_wall: c.wall_ms(),

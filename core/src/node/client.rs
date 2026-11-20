@@ -685,6 +685,7 @@ pub(crate) mod tests {
 
     pub(crate) fn test_peer(addr: SocketAddr) -> NodePeer {
         NodePeer {
+            dashboard_url: None,
             name: "homelab".into(),
             url: format!("http://{addr}"),
             tailscale_node: "homelab.example-tailnet.ts.net".into(),
@@ -1079,6 +1080,7 @@ pub(crate) mod tests {
             NodeClient::new(
                 PathBuf::from("/nonexistent-ws"),
                 NodePeer {
+                    dashboard_url: None,
                     name: "n".into(),
                     url: url.into(),
                     tailscale_node: "n.example-tailnet.ts.net".into(),
