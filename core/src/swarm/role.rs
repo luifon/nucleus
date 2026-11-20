@@ -185,7 +185,7 @@ impl std::error::Error for NotPrimary {}
 /// permit (S3) and nothing it writes reaches another node (S5's sender
 /// needs a permit). With `[swarm]` off: always allowed.
 pub fn shared_writes(ws: &Path) -> std::result::Result<(), NotPrimary> {
-    let local = match local_cached(ws) {
+    let local = match local_for(ws) {
         Ok(None) => return Ok(()),
         Ok(Some(l)) => l,
         Err(e) => return Err(NotPrimary { primary: None, why: format!("the [swarm] settings cannot be read: {e}") }),
@@ -201,6 +201,13 @@ pub fn shared_writes_with(ws: &Path, local: &Local) -> std::result::Result<(), N
         Ok(None) => return Err(no("no answer from the decider has been stored")),
         Err(_) => return Err(no("the stored answer cannot be read")),
     };
+    writes_with_stored(local, &stored)
+}
+
+/// S4's rule for a given stored answer (`[swarm]` on): the rule the role
+/// lock's holders apply to an answer before and after storing it.
+pub fn writes_with_stored(local: &Local, stored: &StoredAnswer) -> std::result::Result<(), NotPrimary> {
+    let no = |why: &str| NotPrimary { primary: None, why: why.to_string() };
     if !swarm_proto::keys::valid_public_key(&local.cfg.decider_key) {
         return Err(no("[swarm] decider_key is not set to the decider's public key"));
     }
@@ -221,10 +228,30 @@ pub fn shared_writes_with(ws: &Path, local: &Local) -> std::result::Result<(), N
     }
 }
 
+/// Whether a settings text that cannot be parsed has `enabled = true` in a
+/// `[swarm]` table (review L5): read line by line.
+pub(crate) fn swarm_switch_on(text: &str) -> bool {
+    let mut in_swarm = false;
+    for line in text.lines() {
+        let l = line.split('#').next().unwrap_or("").trim();
+        if l.starts_with('[') {
+            in_swarm = l.trim_start_matches('[').trim_end_matches(']').trim() == "swarm";
+            continue;
+        }
+        if in_swarm {
+            let compact: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.starts_with("enabled=") && compact != "enabled=false" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The swarm settings of the workspace at `ws`, read once per process
 /// (`None`: the swarm is off). A process reads its settings at start; a
 /// change takes effect at its next start, as every other setting.
-fn local_cached(ws: &Path) -> Result<Option<Local>> {
+pub(crate) fn local_for(ws: &Path) -> Result<Option<Local>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Option<Local>>>> = OnceLock::new();
@@ -232,8 +259,15 @@ fn local_cached(ws: &Path) -> Result<Option<Local>> {
     if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(ws) {
         return Ok(v.clone());
     }
-    let l = Local::load(ws)?;
-    let v = l.cfg.enabled.then_some(l);
+    let v = match Local::load(ws) {
+        Ok(l) => l.cfg.enabled.then_some(l),
+        // Review L5: settings that cannot be parsed. With no `[swarm]` table
+        // that turns the switch on, the swarm is off and nothing changes.
+        Err(e) => match std::fs::read_to_string(ws.join("nucleus.toml")) {
+            Ok(text) if !swarm_switch_on(&text) => None,
+            _ => return Err(e),
+        },
+    };
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(ws.to_path_buf(), v.clone());
     Ok(v)
 }

@@ -305,6 +305,11 @@ pub struct TaskFacts {
 #[async_trait]
 pub trait TaskLedger: Send + Sync {
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>>;
+    /// ADR-049 S5 fix round M2: whether `sha256` is the recorded clone
+    /// candidate of `db` for `peer` (`swarm::store::candidate_recorded`).
+    async fn clone_candidate(&self, _peer: &str, _db: &str, _sha256: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// tasks.db, opened read-only for every lookup.
@@ -333,6 +338,11 @@ impl TaskLedger for SqliteLedger {
             kind,
             finished_at,
         }))
+    }
+
+    async fn clone_candidate(&self, peer: &str, db: &str, sha256: &str) -> Result<bool> {
+        let Some(memory) = self.path.parent() else { return Ok(false) };
+        crate::swarm::store::candidate_recorded(memory, peer, db, sha256).await
     }
 }
 
@@ -368,6 +378,9 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
         let r: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
         if crate::swarm::shared::shared_name(&r.db).is_none() {
             bail!("{} is not a shared database", r.db);
+        }
+        if !crate::swarm::receive::valid_sha256(&r.sha256) {
+            bail!("the clone request's content hash is not one");
         }
         return Ok(());
     }
@@ -574,6 +587,14 @@ impl BrokerPolicy {
         } else {
             decide(&r, req, pid, facts.as_ref())?;
         }
+        // ADR-049 S5 fix round M2: a clone request only for the candidate
+        // the sender job recorded, with the file still holding that hash.
+        if matches!(r, Route::SwarmClone) {
+            let cr: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
+            if !self.ledger.clone_candidate(&req.target, &cr.db, &cr.sha256).await? {
+                bail!("{} for {} is not a candidate the swarm-clone job recorded", cr.db, req.target);
+            }
+        }
         Ok(sign_now(key, req))
     }
 }
@@ -728,6 +749,37 @@ pub(crate) mod tests {
             task_id: task.map(str::to_string),
             test_instance: false,
         }
+    }
+
+    /// ADR-049 S5 fix round M2: the broker signs a clone request only for
+    /// the candidate the sender job recorded, while the candidate file still
+    /// has that content hash; a session's own file (an unrecorded hash) and
+    /// a changed candidate are refused.
+    #[tokio::test]
+    async fn a_clone_request_only_for_a_recorded_candidate() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let ledger = Arc::new(SqliteLedger { path: ws.join("memory/tasks.db") });
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
+        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let cand = ws.join("memory/swarm/sent/homelab/candidate/tasks.db");
+        std::fs::create_dir_all(cand.parent().unwrap()).unwrap();
+        std::fs::write(&cand, vec![7u8; 4096]).unwrap();
+        let sha = crate::swarm::receive::content_sha256(&cand).unwrap();
+        let body = |sha: &str| serde_json::json!({"db": "tasks.db", "term": 3, "sha256": sha}).to_string();
+        let sign = |b: String| {
+            let p = &p;
+            let key = &key;
+            async move { p.handle(key, 501, Some(4242), &req("POST", "/v1/swarm/clone", &b, None)).await }
+        };
+        assert!(sign(body(&sha)).await.is_err(), "not recorded");
+        crate::swarm::store::record_candidate(ws, "homelab", "tasks.db", &sha).await.unwrap();
+        assert!(sign(body(&sha)).await.is_ok());
+        let e = sign(body(&"b".repeat(64))).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not a candidate the swarm-clone job recorded"), "{e:#}");
+        std::fs::write(&cand, vec![8u8; 4096]).unwrap();
+        assert!(sign(body(&sha)).await.is_err(), "the candidate changed after it was recorded");
     }
 
     fn running(pid: i64) -> TaskFacts {

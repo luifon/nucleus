@@ -1213,7 +1213,7 @@ async fn swarm_clone(State(state): State<Arc<NodeState>>, axum::Extension(Caller
             return err(StatusCode::FORBIDDEN, why);
         }
     };
-    let mut child = match state.clone_receiver.start(&ws, db, &caller, r.term) {
+    let mut child = match state.clone_receiver.start(&ws, db, &caller, r.term, &r.sha256) {
         Ok(c) => c,
         Err(e) => return internal(e),
     };

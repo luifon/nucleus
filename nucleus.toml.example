@@ -831,12 +831,13 @@ act_max = "40s"
 # empty: no clone is sent or received. The sender clones each changed shared
 # database to every worker every clone_every; one transfer may take at most
 # clone_timeout (the permit must cover it); the receiver ends a transfer
-# after receive_timeout.
+# after receive_timeout, which with send_margin must fit in clone_timeout
+# (a receive ends before the sender's permit does).
 rsync_bin = ""
 rsync_sha256 = ""
 clone_every = "10s"
 clone_timeout = "30s"
-receive_timeout = "60s"
+receive_timeout = "25s"
 # Commands on a worker (package S4b): a writing command of a listed family is
 # forwarded to the primary's node daemon and runs there within
 # forward_timeout; the primary keeps each request's id with its outcome for

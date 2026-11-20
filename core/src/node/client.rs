@@ -261,13 +261,13 @@ impl NodeClient {
     /// over the connection: the bytes the tool's replica side exchanges.
     /// The request is signed like every call; the node answers 101 or a
     /// refusal with its reason.
-    pub async fn clone_stream(&self, db: &str, term: u64) -> Result<reqwest::Upgraded> {
+    pub async fn clone_stream(&self, db: &str, term: u64, sha256: &str) -> Result<reqwest::Upgraded> {
         use crate::swarm::receive::{CloneRequest, UPGRADE_PROTOCOL};
         let path = "/v1/swarm/clone";
         let addr = self.addr()?;
         self.verify_peer(addr).await?;
         self.require_same_instance().await?;
-        let bytes = serde_json::to_vec(&CloneRequest { db: db.to_string(), term })?;
+        let bytes = serde_json::to_vec(&CloneRequest { db: db.to_string(), term, sha256: sha256.to_string() })?;
         let signed = self
             .signer
             .sign(&SignRequest {
@@ -725,7 +725,7 @@ pub(crate) mod tests {
                 }
                 crate::swarm::shared::shared_name(db).ok_or_else(|| "clone-refused: not shared".to_string())
             }
-            fn start(&self, _ws: &std::path::Path, db: &'static str, sender: &str, term: u64) -> Result<tokio::process::Child> {
+            fn start(&self, _ws: &std::path::Path, db: &'static str, sender: &str, term: u64, _sha256: &str) -> Result<tokio::process::Child> {
                 self.started.lock().unwrap().push((db.into(), sender.into(), term));
                 Ok(tokio::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn()?)
             }
@@ -741,14 +741,14 @@ pub(crate) mod tests {
             let addr = start(state.with_clone_receiver(echo.clone())).await;
             let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
             // Refused: the reason, and nothing started.
-            let e = c.clone_stream("tasks.db", 3).await.unwrap_err();
+            let e = c.clone_stream("tasks.db", 3, &"a".repeat(64)).await.unwrap_err();
             let answered = e.downcast_ref::<NodeAnswered>().unwrap();
             assert_eq!(answered.status, 403);
             assert!(answered.message.contains("lower than 4"), "{}", answered.message);
-            assert!(c.clone_stream("approvals.db", 9).await.is_err());
+            assert!(c.clone_stream("approvals.db", 9, &"a".repeat(64)).await.is_err());
             assert!(echo.started.lock().unwrap().is_empty());
             // Accepted: the bytes go there and back.
-            let mut up = c.clone_stream("tasks.db", 5).await.unwrap();
+            let mut up = c.clone_stream("tasks.db", 5, &"a".repeat(64)).await.unwrap();
             let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
             let (mut r, mut w) = tokio::io::split(&mut up);
             let send = async {

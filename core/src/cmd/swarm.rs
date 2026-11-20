@@ -58,7 +58,14 @@ pub enum Cmd {
         sender: String,
         #[arg(long)]
         term: u64,
+        /// The content hash of the sender's recorded candidate.
+        #[arg(long)]
+        sha256: String,
     },
+    /// Test instances only: discard the local changes of a returning node
+    /// and clear the returning state (fix round H1; refused on a live
+    /// instance, where only package S10's return clears it).
+    DiscardLocal,
     /// The data clone (package S5).
     Clone {
         #[command(subcommand)]
@@ -101,15 +108,26 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
         Cmd::Report => report::run(ws).await,
         Cmd::Clock => unreachable!("handled before the settings load"),
         Cmd::Transport { .. } | Cmd::Clone { cmd: CloneCmd::Run } => anyhow::bail!("needs the settings (run through `nucleus swarm`)"),
-        Cmd::Receive { db, sender, term } => {
+        Cmd::Receive { db, sender, term, sha256 } => {
             use crate::swarm::receive;
             let local = Local::load(ws)?;
-            let name = receive::check(ws, &local, &swarm_proto::clock::SystemClock, &db, &sender, term).map_err(|r| anyhow::anyhow!(r.text()))?;
+            let clock = swarm_proto::clock::SystemClock;
+            let name = receive::check(ws, &local, &clock, &db, &sender, term).map_err(|r| anyhow::anyhow!(r.text()))?;
+            if !receive::valid_sha256(&sha256) {
+                anyhow::bail!("the content hash is not 64 lowercase hex characters");
+            }
             let pin = crate::swarm::clone::tool(&local.cfg)?;
             crate::swarm::clone::check_version(&pin).await?;
             let limit = local.cfg.timing()?.receive_timeout;
-            receive::receive(ws, name, &receive::ToolReplica { pin }, limit).await?;
-            crate::swarm::store::record(ws, &sender, name, "received", term, None).await
+            let inc = receive::Incoming { db: name, sender: &sender, term, sha256: &sha256, limit };
+            receive::receive(ws, &local, &clock, &inc, &receive::ToolReplica { pin }, &crate::swarm::state::NoStop).await?;
+            crate::swarm::store::record(ws, &sender, name, "received", term, Some(&sha256)).await
+        }
+        Cmd::DiscardLocal => {
+            let local = Local::load(ws)?;
+            crate::swarm::state::discard_local(ws, &local)?;
+            println!("the returning state and the write marks are cleared; the next clone overwrites the local copies");
+            Ok(())
         }
         Cmd::Clone { cmd: CloneCmd::Status } => {
             print!("{}", clone_status(ws).await);
@@ -175,6 +193,10 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
             out.push_str(&format!("role: not primary ({who})\nterm: {term}\nvalidity: none ({})\n", why.text()));
         }
     }
+    if let Some(line) = crate::swarm::state::returning_line(ws) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     if let Some(s) = &stored {
         out.push_str(&format!("highest term seen: {}\nanswer: received {}\n", s.highest_term, ago(clock.wall_ms(), s.received_at_wall)));
     } else {
@@ -217,16 +239,44 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
 /// (a closed form, `receive::transport_db`), the peer and term from the
 /// environment the sender set, the stream over the peer's clone route.
 async fn transport(settings: &crate::config::Settings, words: &[String]) -> Result<()> {
-    use crate::swarm::clone::{ENV_PEER, ENV_TERM};
+    use crate::swarm::clone::{ENV_PEER, ENV_SHA, ENV_TERM};
+    let ws = settings.workspace_root()?;
+    // Fix round M2: the transport carries only the sender job's clones. A
+    // session, a worker task or a turn that read an agent message is refused
+    // (decided from the process tree, ADR-033; as for every caller check,
+    // this is not isolation: the signer's check of the recorded candidate is
+    // the other half).
+    let caller = crate::caller::detect(&ws).await?;
+    if !transport_caller_allowed(&caller) {
+        anyhow::bail!("the clone transport runs only for the swarm-clone job or the operator's terminal (caller: {:?})", caller.role);
+    }
     let db = crate::swarm::receive::transport_db(words)?;
     let peer = std::env::var(ENV_PEER).context("the transport program needs its peer")?;
     let term: u64 = std::env::var(ENV_TERM).context("the transport program needs its term")?.parse().context("the term is a number")?;
+    let sha256 = std::env::var(ENV_SHA).context("the transport program needs the candidate's hash")?;
+    // Review L1: the transport ends at the transfer's limit, with the tool.
+    let limit = settings.swarm.timing()?.clone_timeout;
+    // And only while this node holds a permit for it.
+    gate::permit(&ws, &Action { kind: ActionKind::CloneTransfer, max: limit }).map_err(|r| anyhow::anyhow!("no permit for the clone: {}", r.text()))?;
     let client = crate::node::client::clients(settings)?
         .into_iter()
         .find(|c| c.node() == peer)
         .with_context(|| format!("{peer} is not a peer in [nodes] peers"))?;
-    let up = client.clone_stream(db, term).await?;
-    crate::swarm::receive::pump(up, tokio::io::stdin(), tokio::io::stdout()).await.context("carrying the clone")
+    let carry = async {
+        let up = client.clone_stream(db, term, &sha256).await?;
+        crate::swarm::receive::pump(up, tokio::io::stdin(), tokio::io::stdout()).await.context("carrying the clone")
+    };
+    tokio::time::timeout(limit, carry).await.map_err(|_| anyhow::anyhow!("the clone transport took longer than clone_timeout"))?
+}
+
+/// The callers the clone transport serves: a detached process (the
+/// `swarm-clone` job) or the operator at his own terminal.
+pub fn transport_caller_allowed(c: &crate::caller::Caller) -> bool {
+    match c.role {
+        crate::caller::Role::Detached => c.inbound_hop == 0,
+        crate::caller::Role::Operator => c.is_human_terminal(),
+        _ => false,
+    }
 }
 
 /// The resident sender: one cycle every `clone_every` while this node may
@@ -301,4 +351,24 @@ pub async fn clone_status(ws: &Path) -> String {
         Err(e) => s.push_str(&format!("the clone record cannot be read: {e:#}\n")),
     }
     s
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use crate::caller::{Caller, Role};
+
+    /// Fix round M2: the transport serves the sender job (detached) and the
+    /// operator's terminal, never a session, a worker task or a turn that
+    /// read an agent message.
+    #[test]
+    fn the_transport_refuses_sessions_workers_and_agent_turns() {
+        let with = |role: Role, in_session: bool, hop: u8| Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session, forwarded_from: None };
+        assert!(super::transport_caller_allowed(&with(Role::Detached, false, 0)));
+        assert!(super::transport_caller_allowed(&with(Role::Operator, false, 0)));
+        assert!(!super::transport_caller_allowed(&with(Role::Operator, true, 0)), "a session the operator started");
+        assert!(!super::transport_caller_allowed(&with(Role::Operator, false, 1)), "a turn that read an agent message");
+        assert!(!super::transport_caller_allowed(&with(Role::Worker { task_id: None }, true, 0)));
+        assert!(!super::transport_caller_allowed(&with(Role::Session { kind: "agent".into() }, true, 0)));
+        assert!(!super::transport_caller_allowed(&with(Role::Unknown("x".into()), false, 0)));
+    }
 }

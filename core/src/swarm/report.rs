@@ -264,22 +264,9 @@ impl Reporter<'_> {
             // Package S4: the latest term in which this node was named.
             named_term: if a.primary.as_deref() == Some(self.local.node.as_str()) { Some(a.term) } else { prev.and_then(|p| p.named_term) },
         };
-        // Review S2b-05: the term is compared again with the answer stored
-        // NOW, under the answer file's lock, and the store happens under the
-        // same lock: the node daemon's probe and the resident reporter never
-        // replace a newer answer with an older one.
-        let file = self.ws.join(super::ANSWER_FILE);
-        let stored = role::with_lock(&file, || {
-            let now_highest = role::load(&self.ws).ok().flatten().map(|p| p.highest_term).unwrap_or(0);
-            if a.term < now_highest {
-                return Ok(false);
-            }
-            let s = StoredAnswer { highest_term: s.highest_term.max(now_highest), ..s.clone() };
-            role::store(&self.ws, &s).map(|()| true)
-        });
-        match stored {
-            Ok(true) => Round::Stored { primary: a.primary, term: a.term },
-            Ok(false) => Round::Failed("answer-lower-term".into()),
+        // Under the role lock, with the returning state first (fix round H1).
+        match super::state::store_answer(&self.ws, &self.local, &s) {
+            Ok(()) => Round::Stored { primary: a.primary, term: a.term },
             Err(_) => Round::Failed("answer-not-stored".into()),
         }
     }

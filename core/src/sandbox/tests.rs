@@ -979,6 +979,8 @@ fn m4_names_tools_load_are_denied_whether_or_not_they_exist() {
         assert!(d.contains(&s(&f.ws.join(crate::sandbox::RUNNER_PRIVATE_DIR))), "{p:?}");
         // ADR-049 S2: the takeover half's per-machine state.
         assert!(d.contains(&s(&f.ws.join(crate::swarm::SWARM_DIR))), "{p:?}");
+        // Review L4: the clone and candidate record.
+        assert!(d.contains(&s(&f.ws.join(crate::swarm::store::DB_PATH))), "{p:?}");
     }
     assert!(!w(f.ws.join(REMINDER_COMMANDS_DB_PATH)));
     assert!(w(f.ws.join("memory/reminders.db")));

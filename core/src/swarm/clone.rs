@@ -5,16 +5,21 @@
 //! private network." Each cycle, for each shared database whose file or log
 //! changed since the last cycle, and each worker:
 //!
-//! 1. copy it locally into `memory/swarm/sent/<peer>/<db>` with the tool,
-//!    local to local (the kept file is exactly what the peer receives);
+//! 1. copy it locally into the candidate `memory/swarm/sent/<peer>/candidate/<db>`
+//!    with the tool, local to local, and record the candidate's content hash
+//!    in `memory/swarm.db` (the signer signs a clone request only for a
+//!    recorded candidate; the receiver installs only a file with that hash);
 //! 2. take a permit for the transfer's time limit, immediately before it
 //!    starts (a transfer that would outlast the permit is not started; a
 //!    refused permit ends the cycle);
-//! 3. sync the kept file to the peer: the tool starts the transport program
+//! 3. sync the candidate to the peer: the tool starts the transport program
 //!    as its "remote shell" (`--ssh nucleus-swarm-transport`), which opens
 //!    the node daemon's route to the peer with the signed node protocol and
 //!    carries the bytes; no SSH, no new listener;
-//! 4. record the completed clone in `memory/swarm.db`.
+//! 4. only after the transfer completed: rename the candidate to the kept
+//!    file `memory/swarm/sent/<peer>/<db>` (what the peer has) and record
+//!    the clone. A refused permit or a failed transfer leaves the kept file
+//!    as it was (fix round M1).
 //!
 //! The tool builds its remote command line through a shell, so every word
 //! on it is from a closed set: the transport program's name, the host word
@@ -46,6 +51,10 @@ pub const HOST_WORD: &str = "peer";
 pub const EXE_WORD: &str = "sqlite3_rsync";
 pub const ENV_PEER: &str = "NUCLEUS_CLONE_PEER";
 pub const ENV_TERM: &str = "NUCLEUS_CLONE_TERM";
+/// The candidate's content hash, for the transport's request.
+pub const ENV_SHA: &str = "NUCLEUS_CLONE_SHA256";
+/// The candidate folder's name under `memory/swarm/sent/<peer>/`.
+pub const CANDIDATE_DIR: &str = "candidate";
 /// The release date of SQLite 3.50.0, the first version whose
 /// `sqlite3_rsync` both sides need (the tool's own requirement).
 pub const MIN_RELEASE: &str = "2025-05-29";
@@ -79,17 +88,28 @@ pub async fn check_version(pin: &crate::work::tools::Pin) -> Result<String> {
 }
 
 /// What tells a cycle that a database changed: the sizes and modification
-/// times of the file and its log.
+/// times of the file and its log, the file's header (its change counter)
+/// and the log's header (its salts and checkpoint number, which change when
+/// the log restarts at the same size; review L3).
 pub fn fingerprint(db: &Path) -> Option<String> {
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
+    let head = |p: &Path, n: usize| -> String {
+        let mut buf = vec![0u8; n];
+        let got = std::fs::File::open(p).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+        buf[..got].iter().map(|b| format!("{b:02x}")).collect()
+    };
     let m = std::fs::metadata(db).ok()?;
-    let wal = std::fs::metadata(format!("{}-wal", db.display())).ok();
+    let wal_path = PathBuf::from(format!("{}-wal", db.display()));
+    let wal = std::fs::metadata(&wal_path).ok();
     Some(format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}",
         m.len(),
         m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
         wal.as_ref().map(|w| w.len()).unwrap_or(0),
-        wal.as_ref().map(|w| w.mtime() as i128 * 1_000_000_000 + w.mtime_nsec() as i128).unwrap_or(0)
+        wal.as_ref().map(|w| w.mtime() as i128 * 1_000_000_000 + w.mtime_nsec() as i128).unwrap_or(0),
+        head(db, 100),
+        if wal.is_some() { head(&wal_path, 32) } else { String::new() }
     ))
 }
 
@@ -103,8 +123,9 @@ pub fn valid_peer(name: &str) -> bool {
 pub trait Transfer: Send + Sync {
     /// Copy `origin` into `kept` (local to local).
     async fn copy_local(&self, origin: &Path, kept: &Path, limit: Duration) -> Result<()>;
-    /// Sync `<kept_dir>/<db>` to `peer` within `limit`.
-    async fn send(&self, peer: &str, db: &str, kept_dir: &Path, term: u64, limit: Duration) -> Result<()>;
+    /// Sync `<dir>/<db>` (the candidate) with content hash `sha256` to
+    /// `peer` within `limit`.
+    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()>;
 }
 
 /// The permit, taken immediately before each transfer.
@@ -143,15 +164,26 @@ pub fn write_transport_script(ws: &Path, nucleus: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Run the tool in its own process group and, at the limit, kill the whole
+/// group: the transport the tool started through a shell ends with it
+/// (review L1).
 async fn run_limited(mut cmd: tokio::process::Command, limit: Duration, what: &str) -> Result<()> {
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true).process_group(0);
     let child = cmd.spawn().with_context(|| format!("starting {what}"))?;
+    let group = child.id().map(|p| p as i32);
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(Ok(o)) if o.status.success() => Ok(()),
         Ok(Ok(o)) => bail!("{what} ended with {}: {}", o.status, String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect::<String>()),
         Ok(Err(e)) => Err(e).with_context(|| format!("waiting for {what}")),
-        // The child is killed when it is dropped.
-        Err(_) => bail!("{what} took longer than its limit of {} s", limit.as_secs()),
+        Err(_) => {
+            if let Some(g) = group {
+                // SAFETY: killpg with the group id of the child we started.
+                unsafe {
+                    libc::killpg(g, libc::SIGKILL);
+                }
+            }
+            bail!("{what} took longer than its limit of {} s", limit.as_secs())
+        }
     }
 }
 
@@ -166,10 +198,10 @@ impl Transfer for ToolTransfer {
         run_limited(cmd, limit, "the local copy").await
     }
 
-    async fn send(&self, peer: &str, db: &str, kept_dir: &Path, term: u64, limit: Duration) -> Result<()> {
+    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()> {
         let db = super::shared::shared_name(db).context("not a shared database")?;
         let mut cmd = self.pin.command()?;
-        cmd.current_dir(kept_dir)
+        cmd.current_dir(dir)
             .arg(db)
             .arg(format!("{HOST_WORD}:{db}"))
             .arg("--ssh")
@@ -179,6 +211,7 @@ impl Transfer for ToolTransfer {
             .env("PATH", format!("{}:/usr/bin:/bin", self.ws.join(BIN_DIR).display()))
             .env(ENV_PEER, peer)
             .env(ENV_TERM, term.to_string())
+            .env(ENV_SHA, sha256)
             .env("NUCLEUS_WORKSPACE_ROOT", &self.ws);
         run_limited(cmd, limit, "the clone transfer").await
     }
@@ -221,33 +254,85 @@ impl<'a> Sender<'a> {
                     continue;
                 }
                 let kept_dir = self.ws.join(SENT_DIR).join(peer);
-                if let Err(e) = self.transfer.copy_local(&path, &kept_dir.join(db), self.limit).await {
-                    out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("{e:#}") });
-                    continue;
-                }
+                let cand_dir = kept_dir.join(CANDIDATE_DIR);
+                let candidate = cand_dir.join(db);
+                let prepared = async {
+                    // The folders, opened without following links (fix
+                    // round M3).
+                    super::receive::secure_dir(&self.ws, &["memory", "swarm", "sent", peer, CANDIDATE_DIR])?;
+                    remove_db_files(&candidate);
+                    self.transfer.copy_local(&path, &candidate, self.limit).await?;
+                    fold_log(&candidate).await?;
+                    let sha = super::receive::content_sha256(&candidate)?;
+                    super::store::record_candidate(&self.ws, peer, db, &sha).await?;
+                    anyhow::Ok(sha)
+                };
+                let sha = match prepared.await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("{e:#}") });
+                        continue;
+                    }
+                };
                 // The permit immediately before the transfer, for its whole
                 // time limit.
                 let permit = match self.permit.permit(self.limit) {
                     Ok(p) => p,
                     Err(r) => {
+                        remove_db_files(&candidate);
                         out.push(Outcome::NoPermit { why: r.text() });
                         return out;
                     }
                 };
-                match self.transfer.send(peer, db, &kept_dir, permit.term, self.limit).await {
+                match self.transfer.send(peer, db, &cand_dir, permit.term, &sha, self.limit).await {
                     Ok(()) => {
+                        // The peer has it: the candidate becomes the kept file.
+                        if let Err(e) = std::fs::rename(&candidate, kept_dir.join(db)) {
+                            out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("the sent candidate could not be kept: {e}") });
+                            continue;
+                        }
+                        remove_db_files(&candidate);
                         self.last.insert((peer.clone(), db), fp.clone());
                         if let Err(e) = super::store::record(&self.ws, peer, db, "sent", permit.term, Some(&fp)).await {
                             tracing::warn!(err = %format!("{e:#}"), "swarm clone: the sent clone was not recorded");
                         }
                         out.push(Outcome::Sent { peer: peer.clone(), db, term: permit.term });
                     }
-                    Err(e) => out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("{e:#}") }),
+                    Err(e) => {
+                        remove_db_files(&candidate);
+                        out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("{e:#}") });
+                    }
                 }
             }
         }
         out
     }
+}
+
+/// Remove a database file and its log files.
+fn remove_db_files(p: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+    }
+}
+
+/// Fold a candidate's log into it, so its file alone is what the peer
+/// receives (its content hash covers everything).
+async fn fold_log(candidate: &Path) -> Result<()> {
+    use sqlx::{ConnectOptions, Connection};
+    use std::str::FromStr;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", candidate.display()))?
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(5))
+        .connect()
+        .await
+        .context("opening the candidate")?;
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut conn).await?;
+    conn.close().await.ok();
+    if std::fs::metadata(format!("{}-wal", candidate.display())).map(|m| m.len()).unwrap_or(0) > 0 {
+        bail!("the candidate's log could not be folded into it");
+    }
+    Ok(())
 }
 
 /// The workers to clone to: the nodes of the stored answer's list other
@@ -286,6 +371,7 @@ mod tests {
     struct Files {
         remote: PathBuf,
         sends: Mutex<Vec<(String, String, u64)>>,
+        fail: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -295,13 +381,29 @@ mod tests {
             std::fs::copy(origin, kept)?;
             Ok(())
         }
-        async fn send(&self, peer: &str, db: &str, kept_dir: &Path, term: u64, _limit: Duration) -> Result<()> {
+        async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, _limit: Duration) -> Result<()> {
+            assert_eq!(super::super::receive::content_sha256(&dir.join(db)).unwrap(), sha256, "the request names the candidate's hash");
+            if *self.fail.lock().unwrap() {
+                bail!("the transfer failed");
+            }
             let to = self.remote.join(peer);
             std::fs::create_dir_all(&to)?;
-            std::fs::copy(kept_dir.join(db), to.join(db))?;
+            std::fs::copy(dir.join(db), to.join(db))?;
             self.sends.lock().unwrap().push((peer.into(), db.into(), term));
             Ok(())
         }
+    }
+
+    /// A small database with `rows` rows.
+    async fn make_db(path: &Path, rows: i64) {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display())).unwrap().create_if_missing(true).connect().await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS t (x INTEGER)").execute(&mut c).await.unwrap();
+        for i in 0..rows {
+            sqlx::query("INSERT INTO t VALUES (?1)").bind(i).execute(&mut c).await.unwrap();
+        }
+        c.close().await.unwrap();
     }
 
     /// Permits: given while `left` > 0, each one counted down.
@@ -326,7 +428,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let remote = d.path().join("remote");
-        (d, Files { remote, sends: Mutex::new(vec![]) })
+        (d, Files { remote, sends: Mutex::new(vec![]), fail: Mutex::new(false) })
     }
 
     /// Changed databases are sent with the permit's term and the kept file
@@ -338,8 +440,8 @@ mod tests {
             let (d, files) = setup();
             let ws = d.path().join("ws");
             std::fs::create_dir_all(ws.join("memory")).unwrap();
-            std::fs::write(ws.join("memory/tasks.db"), b"tasks v1").unwrap();
-            std::fs::write(ws.join("memory/approvals.db"), b"per machine").unwrap();
+            make_db(&ws.join("memory/tasks.db"), 1).await;
+            make_db(&ws.join("memory/approvals.db"), 1).await;
             let permits = Counted { left: Mutex::new(100), asked: Mutex::new(vec![]) };
             let mut s = Sender { ws: ws.clone(), transfer: &files, permit: &permits, limit: Duration::from_secs(30), last: HashMap::new() };
             let peers = vec!["node-b".to_string()];
@@ -353,12 +455,12 @@ mod tests {
             assert_eq!(files.sends.lock().unwrap().len(), 1);
             // A database that appears later, and a change.
             std::thread::sleep(Duration::from_millis(5));
-            std::fs::write(ws.join("memory/work.db"), b"work v1").unwrap();
-            std::fs::write(ws.join("memory/tasks.db"), b"tasks v2 longer").unwrap();
+            make_db(&ws.join("memory/work.db"), 1).await;
+            make_db(&ws.join("memory/tasks.db"), 300).await;
             let out = s.cycle(&peers).await;
             assert!(out.contains(&Outcome::Sent { peer: "node-b".into(), db: "tasks.db", term: 7 }));
             assert!(out.contains(&Outcome::Sent { peer: "node-b".into(), db: "work.db", term: 7 }));
-            assert_eq!(std::fs::read(files.remote.join("node-b/tasks.db")).unwrap(), b"tasks v2 longer");
+            assert_eq!(std::fs::read(files.remote.join("node-b/tasks.db")).unwrap(), std::fs::read(ws.join(SENT_DIR).join("node-b/tasks.db")).unwrap());
             let rec = super::super::store::list(&ws).await.unwrap();
             assert_eq!(rec.len(), 2);
             assert!(rec.iter().all(|r| r.direction == "sent" && r.term == 7));
@@ -376,7 +478,7 @@ mod tests {
             let ws = d.path().join("ws");
             std::fs::create_dir_all(ws.join("memory")).unwrap();
             for db in ["tasks.db", "work.db", "reminders.db"] {
-                std::fs::write(ws.join("memory").join(db), db.as_bytes()).unwrap();
+                make_db(&ws.join("memory").join(db), 1).await;
             }
             let permits = Counted { left: Mutex::new(1), asked: Mutex::new(vec![]) };
             let mut s = Sender { ws: ws.clone(), transfer: &files, permit: &permits, limit: Duration::from_secs(30), last: HashMap::new() };
@@ -386,6 +488,74 @@ mod tests {
         })
         .await
         .expect("time limit");
+    }
+
+    /// M1: the kept file changes only after a completed transfer: after a
+    /// refused permit or a failed transfer it is still what the peer has;
+    /// the candidate's hash is recorded before the transfer (M2).
+    #[tokio::test]
+    async fn the_kept_file_changes_only_after_a_completed_transfer() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (d, files) = setup();
+            let ws = d.path().join("ws");
+            std::fs::create_dir_all(ws.join("memory")).unwrap();
+            let db = ws.join("memory/reminders.db");
+            make_db(&db, 1).await;
+            let kept = ws.join(SENT_DIR).join("node-b/reminders.db");
+            let permits = Counted { left: Mutex::new(1), asked: Mutex::new(vec![]) };
+            let mut s = Sender { ws: ws.clone(), transfer: &files, permit: &permits, limit: Duration::from_secs(30), last: HashMap::new() };
+            let peers = vec!["node-b".to_string()];
+            assert!(matches!(s.cycle(&peers).await.as_slice(), [Outcome::Sent { .. }]));
+            let sent = std::fs::read(&kept).unwrap();
+            // A reminder fires: the permit is refused.
+            make_db(&db, 5).await;
+            assert!(matches!(s.cycle(&peers).await.last(), Some(Outcome::NoPermit { .. })));
+            assert_eq!(std::fs::read(&kept).unwrap(), sent, "a refused permit leaves the kept file");
+            // A failed transfer.
+            *permits.left.lock().unwrap() = 5;
+            *files.fail.lock().unwrap() = true;
+            assert!(matches!(s.cycle(&peers).await.as_slice(), [Outcome::Failed { .. }]));
+            assert_eq!(std::fs::read(&kept).unwrap(), sent, "a failed transfer leaves the kept file");
+            assert!(!ws.join(SENT_DIR).join("node-b").join(CANDIDATE_DIR).join("reminders.db").exists(), "no candidate left");
+            // A completed one: the kept file is the new candidate, recorded.
+            *files.fail.lock().unwrap() = false;
+            assert!(matches!(s.cycle(&peers).await.as_slice(), [Outcome::Sent { .. }]));
+            assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(files.remote.join("node-b/reminders.db")).unwrap());
+            assert_ne!(std::fs::read(&kept).unwrap(), sent);
+            let pool = super::super::store::open(&ws).await.unwrap();
+            let sha: String = sqlx::query_scalar("SELECT sha256 FROM candidates WHERE peer = 'node-b' AND db = 'reminders.db'").fetch_one(&pool).await.unwrap();
+            pool.close().await;
+            assert_eq!(sha, super::super::receive::content_sha256(&kept).unwrap());
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Review L3: a write that keeps the sizes and the modification times
+    /// still changes the fingerprint (the file's and the log's headers).
+    #[test]
+    fn the_fingerprint_sees_a_change_of_the_headers() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("tasks.db");
+        let wal = d.path().join("tasks.db-wal");
+        std::fs::write(&db, vec![1u8; 4096]).unwrap();
+        std::fs::write(&wal, vec![1u8; 64]).unwrap();
+        let fp = fingerprint(&db).unwrap();
+        let (m, w) = (std::fs::metadata(&db).unwrap(), std::fs::metadata(&wal).unwrap());
+        let mut b = vec![1u8; 64];
+        b[16] = 9;
+        std::fs::write(&wal, &b).unwrap();
+        // The same modification times as before.
+        let set = |p: &Path, s: i64, ns: i64| {
+            let t = libc::timespec { tv_sec: s, tv_nsec: ns };
+            let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+            // SAFETY: a valid path and two timespecs.
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), 0) };
+        };
+        set(&db, m.mtime(), m.mtime_nsec());
+        set(&wal, w.mtime(), w.mtime_nsec());
+        assert_ne!(fingerprint(&db).unwrap(), fp);
     }
 
     #[test]
@@ -420,7 +590,11 @@ mod tests {
             // Not canonical (a path through `..`).
             cfg.rsync_bin = format!("{}/../{}/sqlite3_rsync", dir.display(), dir.file_name().unwrap().to_string_lossy());
             assert!(format!("{:#}", tool(&cfg).unwrap_err()).contains("canonical"));
-            // Changed after pinning: refused before the start.
+            // Changed after pinning, with a date that is still valid: the
+            // hash check before the start refuses it (review section C).
+            std::fs::write(&bin, "#!/bin/sh\necho '2026-11-01 00:00:00 changed'\n").unwrap();
+            assert!(check_version(&pin).await.is_err(), "a changed binary with a valid date");
+            assert!(pin.command().is_err());
             std::fs::write(&bin, "#!/bin/sh\necho '2025-04-01 00:00:00 old'\n").unwrap();
             assert!(check_version(&pin).await.is_err());
             cfg.rsync_bin = bin.display().to_string();
@@ -477,7 +651,12 @@ mod tests {
             let t = ToolTransfer { pin, ws: ws.clone() };
             let kept_dir = ws.join(SENT_DIR).join("node-b");
             t.copy_local(&origin, &kept_dir.join("tasks.db"), Duration::from_secs(20)).await.unwrap();
-            t.send("node-b", "tasks.db", &kept_dir, 7, Duration::from_secs(20)).await.unwrap();
+            fold_log(&kept_dir.join("tasks.db")).await.unwrap();
+            let sha = crate::swarm::receive::content_sha256(&kept_dir.join("tasks.db")).unwrap();
+            t.send("node-b", "tasks.db", &kept_dir, 7, &sha, Duration::from_secs(20)).await.unwrap();
+            // The replica the real protocol wrote has the candidate's
+            // content hash (what the receiver confirms).
+            assert_eq!(crate::swarm::receive::content_sha256(&remote.join("tasks.db")).unwrap(), sha);
             let words: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(String::from).collect();
             assert_eq!(crate::swarm::receive::transport_db(&words).unwrap(), "tasks.db", "{words:?}");
             assert!(words.iter().all(|w| !w.contains("node-b") && !w.contains(&ws.display().to_string())), "no peer name or path on the command line: {words:?}");

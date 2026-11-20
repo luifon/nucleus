@@ -5,18 +5,19 @@
 //! /v1/swarm/clone` (`crate::node::server`), signed with the node protocol
 //! (instance kind included) by the sending node. The route checks the
 //! request ([`check`]) and starts `nucleus swarm receive <db> --sender
-//! <node> --term <t>` with an argument list (no shell); the receiver checks
-//! again and runs the pinned `sqlite3_rsync`'s replica side into a staging
-//! file in the same folder as the replica, then checkpoints it, runs
-//! `quick_check`, and renames it over the replica. A refused, interrupted
-//! or failed clone leaves the previous replica byte for byte.
+//! <node> --term <t> --sha256 <hash>` with an argument list (no shell); the
+//! receiver ([`receive`]) checks again, runs the pinned `sqlite3_rsync`'s
+//! replica side into a staging file of its own, confirms the sender's
+//! content hash, checks the file, and installs it in a final step under the
+//! role lock that checks everything again. A refused, interrupted or failed
+//! clone leaves the previous replica as it was.
 //!
 //! The safety half ([`check`]): refused when the swarm is off, when the
 //! database is not in this node's shared list, when this node holds a
-//! permit (it is the primary), when the sender is not the primary named in
-//! this node's stored answer (signature checked), when the sender's term is
-//! lower than the highest term this node has seen, and while a return check
-//! runs ([`return_check_running`], package S10's hook).
+//! permit (it is the primary), while this node is returning
+//! (`swarm::state`), when the sender is not the primary named in this
+//! node's stored answer (signature checked), and when the sender's term is
+//! lower than the highest term this node has seen.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,10 +28,6 @@ use swarm_proto::clock::Clock;
 use super::gate::{self, Action, ActionKind};
 use super::role::{self, Local};
 
-/// The staging file's name prefix, in the replica's own folder (`memory/`),
-/// so the rename is atomic.
-pub const STAGING_PREFIX: &str = ".swarm-staging-";
-
 /// Why this node refuses a clone (code-owned texts, [`Refusal::text`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -40,7 +37,9 @@ pub enum Refusal {
     NoAnswer,
     NotThePrimary { sender: String, primary: Option<String> },
     LowerTerm { term: u64, highest: u64 },
-    ReturnCheck,
+    /// This node wrote shared databases as primary and has not completed
+    /// its return (fix round H1), or that state cannot be read.
+    Returning,
 }
 
 impl Refusal {
@@ -55,15 +54,9 @@ impl Refusal {
                 None => format!("clone-refused: {sender} is not the primary this node knows (the decider names nobody)"),
             },
             Self::LowerTerm { term, highest } => format!("clone-refused: the sender's term {term} is lower than the highest term this node has seen, {highest}"),
-            Self::ReturnCheck => "clone-refused: a return check runs on this node".into(),
+            Self::Returning => "clone-refused: this node is returning; its local changes are not yet compared, so no clone may overwrite them".into(),
         }
     }
-}
-
-/// Package S10's hook: whether a return check runs on this node (its
-/// replicas are compared, so no clone may change them). Until S10 none runs.
-pub fn return_check_running(_ws: &Path) -> bool {
-    false
 }
 
 /// The receiver's checks for a clone of `db` from `sender` in `term`; the
@@ -75,6 +68,9 @@ pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str
     let name = super::shared::shared_name(db).ok_or(Refusal::NotShared)?;
     if let Ok(p) = gate::permit_with(ws, local, clock, &Action { kind: ActionKind::StatusProbe, max: Duration::ZERO }) {
         return Err(Refusal::HoldsPermit { term: p.term });
+    }
+    if !matches!(super::state::returning(ws), Ok(None)) {
+        return Err(Refusal::Returning);
     }
     let stored = role::load(ws).ok().flatten().ok_or(Refusal::NoAnswer)?;
     if !swarm_proto::keys::valid_public_key(&local.cfg.decider_key) {
@@ -91,21 +87,74 @@ pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str
     if term < highest {
         return Err(Refusal::LowerTerm { term, highest });
     }
-    if return_check_running(ws) {
-        return Err(Refusal::ReturnCheck);
-    }
     Ok(name)
 }
 
-/// The staging file of `db` (a name from the shared list).
-pub fn staging_path(ws: &Path, db: &str) -> PathBuf {
-    ws.join("memory").join(format!("{STAGING_PREFIX}{db}"))
+/// The folder of the staging files and the per-database locks: under
+/// `memory/swarm` (the sandbox's deny list for every session kind,
+/// `crate::sandbox`, `crate::swarm::SWARM_DIR`), on the replicas' file
+/// system so the rename is atomic.
+pub const STAGING_DIR: &str = "memory/swarm/staging";
+
+/// The staging files of `db` left in the staging folder (a receive that
+/// stopped; the next receive of `db` removes them).
+pub fn staging_files(ws: &Path, db: &str) -> Vec<PathBuf> {
+    let prefix = format!("{db}.recv-");
+    std::fs::read_dir(ws.join(STAGING_DIR))
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix))).collect())
+        .unwrap_or_default()
 }
 
-fn remove_with_logs(p: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+/// The SHA-256 of a database file with the header fields that a copy
+/// changes zeroed (the file change counter, bytes 24–27, the
+/// version-valid-for number, bytes 92–95, and the version of the library
+/// that last wrote the file, bytes 96–99): `sqlite3_rsync` makes the
+/// replica equal to the origin in every other byte, so equal hashes confirm
+/// a complete transfer. Hex.
+pub fn content_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut head = vec![0u8; 100];
+    let n = f.read(&mut head)?;
+    head.truncate(n);
+    for i in (24..28).chain(92..100) {
+        if let Some(b) = head.get_mut(i) {
+            *b = 0;
+        }
     }
+    h.update(&head);
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A folder opened without following links, one component at a time from
+/// the workspace (created when missing); a link or another file type is
+/// refused.
+pub(crate) fn secure_dir(ws: &Path, components: &[&str]) -> Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = rustix::fs::open(ws, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).with_context(|| format!("opening {}", ws.display()))?;
+    for c in components {
+        let next = match rustix::fs::openat(&cur, *c, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                rustix::fs::mkdirat(&cur, *c, Mode::from_raw_mode(0o700)).with_context(|| format!("creating {c}"))?;
+                rustix::fs::openat(&cur, *c, flags, Mode::empty()).with_context(|| format!("opening {c}"))?
+            }
+            Err(e) => bail!("{c} under {} is not a folder that can be opened without following links: {e}", ws.display()),
+        };
+        cur = next;
+    }
+    Ok(cur)
 }
 
 /// Runs the replica side of the tool into `staging` (production: the
@@ -141,41 +190,158 @@ impl ReplicaSide for ToolReplica {
     }
 }
 
-/// Receive one database: stage, sync, checkpoint, check, rename. Any
-/// failure removes the staging file and leaves the replica as it was.
-pub async fn receive(ws: &Path, db: &'static str, side: &dyn ReplicaSide, limit: Duration) -> Result<()> {
+/// One incoming clone: the database, the authenticated sender, its term,
+/// the content hash of the candidate it recorded, and the time limit.
+#[derive(Debug, Clone)]
+pub struct Incoming<'a> {
+    pub db: &'static str,
+    pub sender: &'a str,
+    pub term: u64,
+    pub sha256: &'a str,
+    pub limit: Duration,
+}
+
+/// Receive one database. One receive per database at a time (a lock per
+/// database held for the whole receive; a second one is refused); a staging
+/// file unique to this transfer under [`STAGING_DIR`], created relative to
+/// that folder's descriptor without following links. After the tool, the
+/// staging file must have the sender's content hash (a cut transfer whose
+/// replica side ended with status 0 is refused), then it is checkpointed,
+/// put in rollback-journal mode and checked. The final step holds the role
+/// lock and checks again (the restore gate, every refusal of [`check`], the
+/// time limit), empties the old replica's write-ahead log, and renames: at
+/// every point the replica is the complete old or the complete new state.
+pub async fn receive(ws: &Path, local: &Local, clock: &dyn Clock, inc: &Incoming<'_>, side: &dyn ReplicaSide, stops: &dyn super::state::Stops) -> Result<()> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let started = clock.now();
+    let db = inc.db;
     let replica = ws.join("memory").join(db);
     // The restore gate (ADR-043): no clone while a restore holds the root.
     crate::restore_gate::admit_db(&replica)?;
-    let staging = staging_path(ws, db);
-    remove_with_logs(&staging);
-    let staged = async {
-        // Start from the current replica, so only the changed pages travel.
-        // A replica with log content (a database this node wrote before it
-        // was a worker) is not copied: the clone sends it whole.
-        let wal = PathBuf::from(format!("{}-wal", replica.display()));
-        let wal_empty = std::fs::metadata(&wal).map(|m| m.len() == 0).unwrap_or(true);
-        if replica.exists() && wal_empty {
-            std::fs::copy(&replica, &staging).context("copying the replica to the staging file")?;
+    let memory = secure_dir(ws, &["memory"])?;
+    let staging_dir = secure_dir(ws, &["memory", "swarm", "staging"])?;
+    let lock = rustix::fs::openat(&staging_dir, format!("{db}.lock"), OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
+        .context("opening the database's receive lock")?;
+    if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
+        bail!("receive-busy: another clone of {db} is being received on this node");
+    }
+    for old in staging_files(ws, db) {
+        let _ = std::fs::remove_file(old);
+    }
+    let name = format!("{db}.recv-{}", crate::approvals::random_hex(8)?);
+    let staging = ws.join(STAGING_DIR).join(&name);
+    let r = async {
+        {
+            use std::io::Write;
+            let fd = rustix::fs::openat(&staging_dir, &name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
+                .context("creating the staging file")?;
+            let mut out = std::fs::File::from(fd);
+            // Start from the current replica, so only the changed pages
+            // travel; a replica with log content is not copied (the clone
+            // sends it whole). A link in the replica's place is refused.
+            let wal_empty = std::fs::metadata(format!("{}-wal", replica.display())).map(|m| m.len() == 0).unwrap_or(true);
+            match rustix::fs::openat(&memory, db, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+                Ok(fd) => {
+                    let mut src = std::fs::File::from(fd);
+                    if !src.metadata()?.is_file() {
+                        bail!("memory/{db} is not a regular file");
+                    }
+                    if wal_empty {
+                        std::io::copy(&mut src, &mut out).context("copying the replica to the staging file")?;
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => bail!("memory/{db} cannot be opened without following links: {e}"),
+            }
+            out.flush()?;
         }
-        side.run(db, &staging, limit).await?;
-        finish_staging(&staging).await
+        stops.at(super::state::Step::Staged)?;
+        side.run(db, &staging, inc.limit).await?;
+        stops.at(super::state::Step::Transferred)?;
+        let got = content_sha256(&staging)?;
+        if got != inc.sha256 {
+            bail!("clone-incomplete: the received file differs from the candidate {} recorded (the transfer ended early)", inc.sender);
+        }
+        finish_staging(&staging).await?;
+        stops.at(super::state::Step::Checked)?;
+        install(ws, local, clock, inc, started, &memory, &staging_dir, &name, &replica, stops).await
     }
     .await;
-    if let Err(e) = staged {
-        remove_with_logs(&staging);
-        return Err(e);
+    if let Err(e) = &r {
+        if !super::state::is_crash(e) {
+            remove_with_logs(&staging);
+        }
     }
-    std::fs::rename(&staging, &replica).context("renaming the staging file over the replica")?;
-    // The replica is in rollback-journal mode now; logs of its earlier form
-    // are not read again (a reader that has them open keeps its old file).
+    drop(lock);
+    r
+}
+
+/// The final step, under the role lock.
+#[allow(clippy::too_many_arguments)]
+async fn install(
+    ws: &Path,
+    local: &Local,
+    clock: &dyn Clock,
+    inc: &Incoming<'_>,
+    started: Duration,
+    memory: &rustix::fd::OwnedFd,
+    staging_dir: &rustix::fd::OwnedFd,
+    name: &str,
+    replica: &Path,
+    stops: &dyn super::state::Stops,
+) -> Result<()> {
+    use sqlx::{ConnectOptions, Connection};
+    use std::str::FromStr;
+    let _role = super::state::role_lock(ws)?;
+    crate::restore_gate::admit_db(replica)?;
+    check(ws, local, clock, inc.db, inc.sender, inc.term).map_err(|r| anyhow::anyhow!(r.text()))?;
+    if clock.now().saturating_sub(started) > inc.limit {
+        bail!("clone-refused: the receive outlived its time limit of {} s", inc.limit.as_secs());
+    }
+    // Empty the old replica's write-ahead log into it and make it a
+    // rollback-journal database, then hold it exclusively: no log of the
+    // old file can be applied to the new one. A log that cannot be emptied
+    // refuses the clone and keeps the old replica.
+    let mut held = None;
+    if replica.exists() {
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", replica.display()))?
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(2))
+            .connect()
+            .await
+            .context("opening the old replica to empty its log")?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut conn).await.context("checkpointing the old replica")?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE").fetch_one(&mut conn).await?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            bail!("clone-refused: the old replica stays in journal mode {mode} (another process holds it)");
+        }
+        sqlx::query("BEGIN EXCLUSIVE").execute(&mut conn).await.context("locking the old replica")?;
+        held = Some(conn);
+    }
     for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", replica.display()));
+        let p = PathBuf::from(format!("{}{suffix}", replica.display()));
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_file() && m.len() == 0 => std::fs::remove_file(&p)?,
+            Ok(m) if m.is_file() && suffix == "-shm" => std::fs::remove_file(&p)?,
+            Ok(_) => bail!("clone-refused: {} has content or is not a file", p.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    if let Some(dir) = replica.parent() {
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    stops.at(super::state::Step::LogEmptied)?;
+    rustix::fs::renameat(staging_dir, name, memory, inc.db).context("renaming the staging file over the replica")?;
+    rustix::fs::fsync(memory).ok();
+    stops.at(super::state::Step::Renamed)?;
+    if let Some(conn) = held {
+        conn.close().await.ok();
     }
     Ok(())
+}
+
+fn remove_with_logs(p: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+    }
 }
 
 /// Fold the staging file's log into it, make it a rollback-journal
@@ -316,6 +482,15 @@ pub struct CloneRequest {
     pub db: String,
     /// The sender's term (from its permit).
     pub term: u64,
+    /// The content hash of the candidate file the sender's job recorded
+    /// ([`content_sha256`]); the signer signs only a recorded one, the
+    /// receiver installs only a file with this hash.
+    pub sha256: String,
+}
+
+/// A content hash: 64 lowercase hex characters.
+pub fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// What the daemon's clone route does with a request it authenticated.
@@ -325,7 +500,7 @@ pub trait CloneReceiver: Send + Sync {
     /// over: the database's name, or the refusal's text.
     fn check(&self, ws: &Path, db: &str, sender: &str, term: u64) -> std::result::Result<&'static str, String>;
     /// Start the receiver whose standard input and output carry the stream.
-    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64) -> Result<tokio::process::Child>;
+    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64, sha256: &str) -> Result<tokio::process::Child>;
     /// The receiver's time limit.
     fn limit(&self, ws: &Path) -> Duration;
 }
@@ -341,10 +516,13 @@ impl CloneReceiver for ProcessReceiver {
         check(ws, &local, &swarm_proto::clock::SystemClock, db, sender, term).map_err(|r| r.text())
     }
 
-    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64) -> Result<tokio::process::Child> {
+    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64, sha256: &str) -> Result<tokio::process::Child> {
+        if !valid_sha256(sha256) {
+            bail!("the content hash is not 64 lowercase hex characters");
+        }
         let exe = std::env::current_exe().context("this binary's path")?;
         let mut cmd = tokio::process::Command::new(exe);
-        cmd.args(["swarm", "receive", db, "--sender", sender, "--term", &term.to_string()])
+        cmd.args(["swarm", "receive", db, "--sender", sender, "--term", &term.to_string(), "--sha256", sha256])
             .env("NUCLEUS_WORKSPACE_ROOT", ws)
             .current_dir(ws)
             .stdin(std::process::Stdio::piped())
@@ -355,7 +533,7 @@ impl CloneReceiver for ProcessReceiver {
     }
 
     fn limit(&self, ws: &Path) -> Duration {
-        Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.receive_timeout).unwrap_or(Duration::from_secs(60))
+        Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.receive_timeout).unwrap_or(Duration::from_secs(25))
     }
 }
 
@@ -434,52 +612,356 @@ mod tests {
         n
     }
 
+    /// A worker `node-w` whose stored answer names `node-p` in term 3, on a
+    /// fake clock; its database `tasks.db` with 10 rows.
+    struct Worker {
+        dir: tempfile::TempDir,
+        k: swarm_proto::keys::SigningKey,
+        local: Local,
+        clock: swarm_proto::clock::FakeClock,
+    }
+
+    impl Worker {
+        async fn new() -> Worker {
+            let der = swarm_proto::keys::SigningKey::generate().unwrap();
+            let k = swarm_proto::keys::SigningKey::from_pkcs8(&der).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+            std::fs::write(
+                dir.path().join("nucleus.toml"),
+                format!("[swarm]\nenabled = true\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n[nodes]\nname = \"node-w\"\n[instance]\ntest = true\n", k.public_key_b64()),
+            )
+            .unwrap();
+            let local = Local::load(dir.path()).unwrap();
+            let w = Worker { dir, k, local, clock: swarm_proto::clock::FakeClock::new(Duration::from_secs(1000), 1_800_000_000_000) };
+            w.answer(Some("node-p"), 3);
+            make_db(&w.replica(), 10).await;
+            w
+        }
+        fn ws(&self) -> &Path {
+            self.dir.path()
+        }
+        fn replica(&self) -> PathBuf {
+            self.ws().join("memory/tasks.db")
+        }
+        fn answer(&self, primary: Option<&str>, term: u64) {
+            use swarm_proto::clock::Clock;
+            let a = swarm_proto::wire::Answer {
+                to: "node-w".into(),
+                seq: term,
+                instance_kind: swarm_proto::wire::InstanceKind::Test,
+                primary: primary.map(String::from),
+                term,
+                validity_ms: 60_000,
+                list_version: "v".into(),
+                nodes: vec![],
+                as_of_wall: 0,
+                note: None,
+            };
+            let s = role::StoredAnswer {
+                format: role::ANSWER_FORMAT,
+                answer: swarm_proto::wire::seal(&self.k, &a),
+                sent_at_boot_ms: self.clock.now().as_millis() as u64,
+                boot_id: self.clock.boot_id().unwrap(),
+                sent_at_wall: self.clock.wall_ms(),
+                received_at_wall: self.clock.wall_ms(),
+                highest_term: term,
+                named_term: (primary == Some("node-w")).then_some(term),
+            };
+            role::store(self.ws(), &s).unwrap();
+        }
+        async fn receive_with(&self, side: &dyn ReplicaSide, sha: &str, stops: &dyn super::super::state::Stops) -> Result<()> {
+            let inc = Incoming { db: "tasks.db", sender: "node-p", term: 3, sha256: sha, limit: Duration::from_secs(20) };
+            receive(self.ws(), &self.local, &self.clock, &inc, side, stops).await
+        }
+        async fn receive(&self, side: &dyn ReplicaSide, sha: &str) -> Result<()> {
+            self.receive_with(side, sha, &super::super::state::NoStop).await
+        }
+    }
+
+    /// A stop injected at one step, as a crash would.
+    struct StopAt(super::super::state::Step);
+    impl super::super::state::Stops for StopAt {
+        fn at(&self, step: super::super::state::Step) -> Result<()> {
+            if step == self.0 {
+                return Err(anyhow::Error::new(super::super::state::Crash(step)));
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs `f` at one step.
+    struct At<F: Fn() + Send + Sync>(super::super::state::Step, F);
+    impl<F: Fn() + Send + Sync> super::super::state::Stops for At<F> {
+        fn at(&self, step: super::super::state::Step) -> Result<()> {
+            if step == self.0 {
+                (self.1)();
+            }
+            Ok(())
+        }
+    }
+
     /// A completed clone replaces the replica (checked, one file); a failed,
     /// interrupted or damaged one (cut at random points, a full disk, a
-    /// file that is not a database) leaves the replica byte for byte and no
-    /// staging file.
+    /// file that is not a database, a cut transfer reported as complete)
+    /// leaves the replica byte for byte and no staging file.
     #[tokio::test]
     async fn an_interrupted_clone_leaves_the_replica_byte_for_byte() {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let d = tempfile::tempdir().unwrap();
-            let ws = d.path();
-            std::fs::create_dir_all(ws.join("memory")).unwrap();
-            let replica = ws.join("memory/tasks.db");
-            make_db(&replica, 10).await;
-            let source = d.path().join("origin.db");
+            let w = Worker::new().await;
+            let replica = w.replica();
+            let source = w.ws().join("origin.db");
             make_db(&source, 500).await;
+            let sha = content_sha256(&source).unwrap();
             let before = std::fs::read(&replica).unwrap();
             let len = std::fs::metadata(&source).unwrap().len();
-            // Interrupted at points through the file, and a full disk.
             let mut seed = 0x9e3779b97f4a7c15u64;
             for _ in 0..20 {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
                 let cut = seed % len;
-                let r = receive(ws, "tasks.db", &Fake { source: source.clone(), cut: Some(cut), fail: true }, Duration::from_secs(5)).await;
+                let r = w.receive(&Fake { source: source.clone(), cut: Some(cut), fail: true }, &sha).await;
                 assert!(r.is_err());
                 assert_eq!(std::fs::read(&replica).unwrap(), before, "cut at {cut}");
-                assert!(!staging_path(ws, "tasks.db").exists());
+                assert!(staging_files(w.ws(), "tasks.db").is_empty());
             }
-            // A truncated file reported as complete: the check refuses it.
-            let r = receive(ws, "tasks.db", &Fake { source: source.clone(), cut: Some(len / 2), fail: false }, Duration::from_secs(5)).await;
-            assert!(r.is_err());
+            // A cut file whose replica side ended with status 0: the
+            // content hash refuses it.
+            let e = w.receive(&Fake { source: source.clone(), cut: Some(len / 2), fail: false }, &sha).await.unwrap_err();
+            assert!(format!("{e:#}").contains("clone-incomplete"), "{e:#}");
             assert_eq!(std::fs::read(&replica).unwrap(), before);
             // A completed clone.
-            receive(ws, "tasks.db", &Fake { source: source.clone(), cut: None, fail: false }, Duration::from_secs(5)).await.unwrap();
+            w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap();
             assert_eq!(rows(&replica).await, 500);
-            assert!(!staging_path(ws, "tasks.db").exists());
+            assert!(staging_files(w.ws(), "tasks.db").is_empty());
             assert!(!PathBuf::from(format!("{}-wal", replica.display())).exists(), "one file");
         })
         .await
         .expect("time limit");
     }
 
+    /// Plant an old replica of 310 rows: 10 in the file and 300 only in a
+    /// non-empty write-ahead log beside it.
+    async fn plant_logged_replica(replica: &Path) {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", replica.display()));
+        }
+        make_db(replica, 10).await;
+        let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", replica.display()))
+            .unwrap()
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .pragma("wal_autocheckpoint", "0")
+            .connect()
+            .await
+            .unwrap();
+        for i in 0..300 {
+            sqlx::query("INSERT INTO t VALUES (?1, 'log')").bind(i).execute(&mut c).await.unwrap();
+        }
+        // Keep the file and its log as a crash would leave them.
+        let keep = |s: &str| std::fs::copy(format!("{}{s}", replica.display()), format!("{}{s}.keep", replica.display())).unwrap();
+        keep("");
+        keep("-wal");
+        c.close().await.unwrap();
+        for s in ["", "-wal"] {
+            std::fs::rename(format!("{}{s}.keep", replica.display()), format!("{}{s}", replica.display())).unwrap();
+        }
+        let _ = std::fs::remove_file(format!("{}-shm", replica.display()));
+        assert!(std::fs::metadata(format!("{}-wal", replica.display())).unwrap().len() > 0, "a log with content");
+    }
+
+    /// H2: a stop at every step of the receiver, with a stale non-empty log
+    /// beside the old replica: the replica is the complete old state (310
+    /// rows) or the complete new state (500 rows), never a mix; after the
+    /// rename it is the new state, with no log of the old file beside it.
+    /// Without the log handling of the final step this test fails.
+    #[tokio::test]
+    async fn a_stop_at_every_step_leaves_the_old_or_the_new_state() {
+        use super::super::state::Step;
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let w = Worker::new().await;
+            let replica = w.replica();
+            let source = w.ws().join("origin.db");
+            make_db(&source, 500).await;
+            let sha = content_sha256(&source).unwrap();
+            for step in [Step::Staged, Step::Transferred, Step::Checked, Step::LogEmptied, Step::Renamed] {
+                plant_logged_replica(&replica).await;
+                let e = w.receive_with(&Fake { source: source.clone(), cut: None, fail: false }, &sha, &StopAt(step)).await.unwrap_err();
+                assert!(super::super::state::is_crash(&e), "{e:#}");
+                let n = rows_rw(&replica).await;
+                let want = if step == Step::Renamed { 500 } else { 310 };
+                assert_eq!(n, want, "stopped at {step:?}");
+                // The next receive completes.
+                w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap();
+                assert_eq!(rows_rw(&replica).await, 500, "after {step:?}");
+                assert!(staging_files(w.ws(), "tasks.db").is_empty());
+            }
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// H3: an answer stored between the end of the transfer and the rename
+    /// (this node promoted) refuses the rename; so does a receive that
+    /// outlived its limit on the sleep-counting clock. M4: the restore gate
+    /// closed meanwhile refuses it too. The replica is unchanged each time.
+    #[tokio::test]
+    async fn the_final_step_checks_again_under_the_role_lock() {
+        use super::super::state::Step;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let w = Worker::new().await;
+            let replica = w.replica();
+            let source = w.ws().join("origin.db");
+            make_db(&source, 500).await;
+            let sha = content_sha256(&source).unwrap();
+            let before = std::fs::read(&replica).unwrap();
+            let side = || Fake { source: source.clone(), cut: None, fail: false };
+            // Promoted between the transfer and the rename.
+            let promote = At(Step::Checked, || w.answer(Some("node-w"), 4));
+            let e = w.receive_with(&side(), &sha, &promote).await.unwrap_err();
+            assert!(format!("{e:#}").contains("holds a permit"), "{e:#}");
+            assert_eq!(std::fs::read(&replica).unwrap(), before);
+            // Another node named meanwhile.
+            w.answer(Some("node-p"), 4);
+            let other = At(Step::Checked, || w.answer(Some("node-q"), 5));
+            let e = w.receive_with(&side(), &sha, &other).await.unwrap_err();
+            assert!(format!("{e:#}").contains("not the primary this node knows"), "{e:#}");
+            w.answer(Some("node-p"), 5);
+            // The limit passed on the sleep-counting clock.
+            let late = At(Step::Checked, || w.clock.advance(Duration::from_secs(21)));
+            let inc = Incoming { db: "tasks.db", sender: "node-p", term: 5, sha256: &sha, limit: Duration::from_secs(20) };
+            let e = receive(w.ws(), &w.local, &w.clock, &inc, &side(), &late).await.unwrap_err();
+            assert!(format!("{e:#}").contains("outlived its time limit"), "{e:#}");
+            // The restore gate closes meanwhile (and at the start): the
+            // receiver stops (in this crate's tests the stop is a panic).
+            use futures::FutureExt;
+            let gate = w.ws().join(crate::restore_gate::GATE_PATH);
+            let close = At(Step::Checked, || std::fs::write(&gate, "{\"txn\":\"t\",\"since\":\"now\",\"reason\":\"test\"}").unwrap());
+            let inc = Incoming { term: 5, ..inc.clone() };
+            let stopped = std::panic::AssertUnwindSafe(receive(w.ws(), &w.local, &w.clock, &inc, &side(), &close)).catch_unwind().await;
+            assert!(stopped.is_err(), "the closed gate stops the final step");
+            assert_eq!(std::fs::read(&replica).unwrap(), before, "the gate closed before the rename");
+            let stopped = std::panic::AssertUnwindSafe(receive(w.ws(), &w.local, &w.clock, &inc, &side(), &super::super::state::NoStop)).catch_unwind().await;
+            assert!(stopped.is_err(), "the closed gate stops the start");
+            std::fs::remove_file(&gate).unwrap();
+            for f in staging_files(w.ws(), "tasks.db") {
+                std::fs::remove_file(f).unwrap();
+            }
+            assert_eq!(std::fs::read(&replica).unwrap(), before);
+            receive(w.ws(), &w.local, &w.clock, &inc, &side(), &super::super::state::NoStop).await.unwrap();
+            assert_eq!(rows(&replica).await, 500);
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// H5: one receive per database at a time (a second is refused while the
+    /// first runs), each with its own staging file.
+    #[tokio::test]
+    async fn a_second_receive_of_one_database_is_refused() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            struct Slow {
+                source: PathBuf,
+                go: Arc<tokio::sync::Notify>,
+                started: Arc<tokio::sync::Notify>,
+            }
+            #[async_trait::async_trait]
+            impl ReplicaSide for Slow {
+                async fn run(&self, _db: &str, staging: &Path, _limit: Duration) -> Result<()> {
+                    self.started.notify_one();
+                    self.go.notified().await;
+                    std::fs::copy(&self.source, staging)?;
+                    Ok(())
+                }
+            }
+            use std::sync::Arc;
+            let w = Worker::new().await;
+            let source = w.ws().join("origin.db");
+            make_db(&source, 500).await;
+            let sha = content_sha256(&source).unwrap();
+            let (go, started) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+            let slow = Slow { source: source.clone(), go: go.clone(), started: started.clone() };
+            let first = w.receive(&slow, &sha);
+            let second = async {
+                started.notified().await;
+                assert_eq!(staging_files(w.ws(), "tasks.db").len(), 1, "the first receive's own staging file");
+                let e = w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap_err();
+                go.notify_one();
+                e
+            };
+            let (r1, e2) = tokio::join!(first, second);
+            assert!(format!("{e2:#}").contains("receive-busy"), "{e2:#}");
+            r1.unwrap();
+            assert_eq!(rows(&w.replica()).await, 500);
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// M3: a link in place of the staging folder or of the replica is
+    /// refused; nothing is written through it.
+    #[tokio::test]
+    async fn links_in_the_staging_folder_or_the_replica_are_refused() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let w = Worker::new().await;
+            let source = w.ws().join("origin.db");
+            make_db(&source, 50).await;
+            let sha = content_sha256(&source).unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(w.ws().join("memory/swarm")).unwrap();
+            let _ = std::fs::remove_dir_all(w.ws().join(STAGING_DIR));
+            std::os::unix::fs::symlink(elsewhere.path(), w.ws().join(STAGING_DIR)).unwrap();
+            let e = w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap_err();
+            assert!(format!("{e:#}").contains("without following links"), "{e:#}");
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0, "nothing written through the link");
+            std::fs::remove_file(w.ws().join(STAGING_DIR)).unwrap();
+            // The replica itself a link to a protected file.
+            let protected = elsewhere.path().join("settings.json");
+            std::fs::write(&protected, "{}").unwrap();
+            std::fs::remove_file(w.replica()).unwrap();
+            std::os::unix::fs::symlink(&protected, w.replica()).unwrap();
+            let e = w.receive(&Fake { source: source.clone(), cut: None, fail: false }, &sha).await.unwrap_err();
+            assert!(format!("{e:#}").contains("without following links"), "{e:#}");
+            assert_eq!(std::fs::read_to_string(&protected).unwrap(), "{}");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// H1: a returning node refuses every clone (and a state that cannot be
+    /// read refuses too).
+    #[tokio::test]
+    async fn a_returning_node_refuses_every_clone() {
+        let w = Worker::new().await;
+        std::fs::create_dir_all(w.ws().join("memory/swarm")).unwrap();
+        std::fs::write(w.ws().join(super::super::state::RETURNING_FILE), r#"{"since_term":3,"primary":"node-p","wrote_terms":[2],"at_wall":0}"#).unwrap();
+        for db in super::super::shared::shared_names() {
+            assert_eq!(check(w.ws(), &w.local, &w.clock, db, "node-p", 3), Err(Refusal::Returning), "{db}");
+        }
+        std::fs::write(w.ws().join(super::super::state::RETURNING_FILE), "{").unwrap();
+        assert_eq!(check(w.ws(), &w.local, &w.clock, "tasks.db", "node-p", 3), Err(Refusal::Returning));
+        std::fs::remove_file(w.ws().join(super::super::state::RETURNING_FILE)).unwrap();
+        assert_eq!(check(w.ws(), &w.local, &w.clock, "tasks.db", "node-p", 3), Ok("tasks.db"));
+    }
+
+    async fn rows_rw(path: &Path) -> i64 {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display())).unwrap().create_if_missing(false).connect().await.unwrap();
+        let check: String = sqlx::query_scalar("PRAGMA quick_check").fetch_one(&mut c).await.unwrap();
+        assert_eq!(check, "ok");
+        let n = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&mut c).await.unwrap();
+        c.close().await.unwrap();
+        n
+    }
+
     /// The real tool, when it is pinned for the tests
     /// (`NUCLEUS_TEST_SQLITE3_RSYNC` = its path): its replica side writes
     /// the staging file; a run killed at random points leaves the replica
-    /// byte for byte; a full run gives the origin's rows. Skipped otherwise.
+    /// byte for byte; a full run gives the origin's rows, with the
+    /// origin's content hash. Skipped otherwise.
     #[tokio::test]
     async fn the_real_tool_with_kills_at_random_points() {
         let Some(tool) = std::env::var_os("NUCLEUS_TEST_SQLITE3_RSYNC").map(PathBuf::from).filter(|p| p.exists()) else {
@@ -512,24 +994,22 @@ mod tests {
             }
         }
         tokio::time::timeout(Duration::from_secs(120), async {
-            let d = tempfile::tempdir().unwrap();
-            let ws = d.path();
-            std::fs::create_dir_all(ws.join("memory")).unwrap();
-            let replica = ws.join("memory/tasks.db");
-            make_db(&replica, 10).await;
-            let origin = d.path().join("origin.db");
+            let w = Worker::new().await;
+            let replica = w.replica();
+            let origin = w.ws().join("origin.db");
             make_db(&origin, 20_000).await;
+            let sha = content_sha256(&origin).unwrap();
             let before = std::fs::read(&replica).unwrap();
             for ms in [0u64, 1, 2, 5, 10, 20, 40, 80, 120, 160] {
                 let side = Real { tool: tool.clone(), origin: origin.clone(), kill_after: Some(Duration::from_millis(ms)) };
-                if receive(ws, "tasks.db", &side, Duration::from_secs(30)).await.is_ok() {
+                if w.receive(&side, &sha).await.is_ok() {
                     // The run finished before the kill: a complete clone.
                     assert_eq!(rows(&replica).await, 20_000);
                     return;
                 }
                 assert_eq!(std::fs::read(&replica).unwrap(), before, "killed after {ms} ms");
             }
-            receive(ws, "tasks.db", &Real { tool, origin, kill_after: None }, Duration::from_secs(30)).await.unwrap();
+            w.receive(&Real { tool, origin, kill_after: None }, &sha).await.unwrap();
             assert_eq!(rows(&replica).await, 20_000);
         })
         .await

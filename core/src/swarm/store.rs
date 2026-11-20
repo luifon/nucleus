@@ -45,7 +45,67 @@ crate::migrate::Migration {
         )",
     ),
 },
+// Fix round M2: the candidate files the sender job produced, by their
+// content hash; the signer signs a clone request only for a recorded one.
+crate::migrate::Migration {
+    version: 3,
+    name: "adr049-s5-candidates",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE candidates (
+            peer    TEXT NOT NULL,
+            db      TEXT NOT NULL,
+            sha256  TEXT NOT NULL,
+            at_wall INTEGER NOT NULL,
+            PRIMARY KEY (peer, db)
+        )",
+    ),
+},
 ];
+
+/// Record the candidate of `db` for `peer` (the sender job, before it asks
+/// for the clone request's signature).
+pub async fn record_candidate(ws: &Path, peer: &str, db: &str, sha256: &str) -> Result<()> {
+    let pool = open(ws).await?;
+    sqlx::query(
+        "INSERT INTO candidates (peer, db, sha256, at_wall) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(peer, db) DO UPDATE SET sha256 = excluded.sha256, at_wall = excluded.at_wall",
+    )
+    .bind(peer)
+    .bind(db)
+    .bind(sha256)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+    Ok(())
+}
+
+/// Whether `sha256` is the recorded candidate of `db` for `peer` and the
+/// candidate file under `memory/swarm/sent/<peer>/candidate/<db>` still has
+/// it (the signer's check; `memory` is the workspace's `memory/` folder).
+pub async fn candidate_recorded(memory: &Path, peer: &str, db: &str, sha256: &str) -> Result<bool> {
+    use sqlx::{ConnectOptions, Connection};
+    if !super::clone::valid_peer(peer) || super::shared::shared_name(db).is_none() || !super::receive::valid_sha256(sha256) {
+        return Ok(false);
+    }
+    let path = memory.join("swarm.db");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true).connect().await?;
+    let row: Option<String> = sqlx::query_scalar("SELECT sha256 FROM candidates WHERE peer = ?1 AND db = ?2")
+        .bind(peer)
+        .bind(db)
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap_or(None);
+    conn.close().await.ok();
+    if row.as_deref() != Some(sha256) {
+        return Ok(false);
+    }
+    let file = memory.join("swarm/sent").join(peer).join(super::clone::CANDIDATE_DIR).join(db);
+    Ok(super::receive::content_sha256(&file).ok().as_deref() == Some(sha256))
+}
 
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };

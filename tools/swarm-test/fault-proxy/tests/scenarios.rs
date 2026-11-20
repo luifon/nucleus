@@ -294,15 +294,53 @@ async fn a_clone_transfer_cut_at_random_points() {
         eprintln!("NUCLEUS_TEST_SQLITE3_RSYNC is not set: the transfer is a byte stream, not sqlite3_rsync (see the S5 notes)");
     }
     tokio::time::timeout(Duration::from_secs(180), async {
+        // A worker `node-w` whose stored answer names `node-p`.
         let d = tempfile::tempdir().unwrap();
         let ws = d.path();
         std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let (kd, _) = key();
+        std::fs::write(
+            ws.join("nucleus.toml"),
+            format!("[swarm]\nenabled = true\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n[nodes]\nname = \"node-w\"\n[instance]\ntest = true\n", kd.public_key_b64()),
+        )
+        .unwrap();
+        {
+            use swarm_proto::clock::Clock;
+            let clock = SystemClock;
+            let a = swarm_proto::wire::Answer {
+                to: "node-w".into(),
+                seq: 1,
+                instance_kind: swarm_proto::wire::InstanceKind::Test,
+                primary: Some("node-p".into()),
+                term: 3,
+                validity_ms: 60_000,
+                list_version: "v".into(),
+                nodes: vec![],
+                as_of_wall: 0,
+                note: None,
+            };
+            let s = role::StoredAnswer {
+                format: role::ANSWER_FORMAT,
+                answer: swarm_proto::wire::seal(&kd, &a),
+                sent_at_boot_ms: clock.now().as_millis() as u64,
+                boot_id: clock.boot_id().unwrap(),
+                sent_at_wall: clock.wall_ms(),
+                received_at_wall: clock.wall_ms(),
+                highest_term: 3,
+                named_term: None,
+            };
+            role::store(ws, &s).unwrap();
+        }
+        let local = Local::load(ws).unwrap();
         let replica = ws.join("memory/tasks.db");
         make_db(&replica, 10).await;
         let origin = ws.join("origin.db");
         make_db(&origin, 5_000).await;
         let size = std::fs::metadata(&origin).unwrap().len();
-        let mut before = std::fs::read(&replica).unwrap();
+        let before = std::fs::read(&replica).unwrap();
+        let sha = nucleus_core::swarm::receive::content_sha256(&origin).unwrap();
+        let inc = nucleus_core::swarm::receive::Incoming { db: "tasks.db", sender: "node-p", term: 3, sha256: &sha, limit: Duration::from_secs(20) };
+        let none = nucleus_core::swarm::state::NoStop;
         // A fresh listener and proxy per attempt: nothing of a cut
         // attempt reaches the next.
         let tool2 = tool.clone();
@@ -331,23 +369,18 @@ async fn a_clone_transfer_cut_at_random_points() {
         for cut in cuts {
             let (side, _proxy, _control) = side_for(Mode::CutAfter(cut)).await;
             let t = Instant::now();
-            let r = nucleus_core::swarm::receive::receive(ws, "tasks.db", &side, Duration::from_secs(20)).await;
+            let r = nucleus_core::swarm::receive::receive(ws, &local, &SystemClock, &inc, &side, &none).await;
             eprintln!("cut after {cut} bytes: {:?} in {:?}", r.as_ref().err().map(|e| format!("{e:#}")), t.elapsed());
             assert!(t.elapsed() < Duration::from_secs(10), "a cut transfer ends at once, not at the time limit");
-            if r.is_err() {
-                assert_eq!(std::fs::read(&replica).unwrap(), before, "cut after {cut} bytes: the replica is the older state");
-            } else {
-                // The real tool's replica side ends with status 0 when its
-                // input ends early: the staging file is then the old
-                // replica's copy. Old or new, never a mix.
-                let n = rows(&replica).await;
-                assert!(n == 10 || n == 5_000, "cut after {cut} bytes: {n} rows");
-                before = std::fs::read(&replica).unwrap();
-            }
-            assert!(!nucleus_core::swarm::receive::staging_path(ws, "tasks.db").exists(), "no staging file left");
+            // A cut transfer is refused, also when the real tool's replica
+            // side ends with status 0 (the content hash differs): the
+            // replica stays the older state.
+            assert!(r.is_err(), "a transfer cut after {cut} bytes was installed");
+            assert_eq!(std::fs::read(&replica).unwrap(), before, "cut after {cut} bytes: the replica is the older state");
+            assert!(nucleus_core::swarm::receive::staging_files(ws, "tasks.db").is_empty(), "no staging file left");
         }
         let (side, _proxy, _control) = side_for(Mode::Pass).await;
-        nucleus_core::swarm::receive::receive(ws, "tasks.db", &side, Duration::from_secs(20)).await.unwrap();
+        nucleus_core::swarm::receive::receive(ws, &local, &SystemClock, &inc, &side, &none).await.unwrap();
         assert_eq!(rows(&replica).await, 5_000);
     })
     .await

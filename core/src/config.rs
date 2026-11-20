@@ -3076,8 +3076,10 @@ pub struct SwarmConfig {
     /// started).
     #[serde(default = "d_swarm_clone_timeout")]
     pub clone_timeout: String,
-    /// The receiver's time limit for one database (the sender's limit plus
-    /// the time to check and rename).
+    /// The receiver's time limit for one database, from its start to the
+    /// rename. Fix round H3: at most `clone_timeout - send_margin`, so a
+    /// receive ends before the sender's permit for the transfer does
+    /// (checked at load).
     #[serde(default = "d_swarm_receive_timeout")]
     pub receive_timeout: String,
     /// Package S4b: the time limit of one command a worker forwards to the
@@ -3185,7 +3187,7 @@ fn d_swarm_clone_timeout() -> String {
     "30s".into()
 }
 fn d_swarm_receive_timeout() -> String {
-    "60s".into()
+    "25s".into()
 }
 fn d_swarm_forward_timeout() -> String {
     "60s".into()
@@ -3313,8 +3315,11 @@ impl SwarmConfig {
         if t.validity > std::time::Duration::from_millis(swarm_proto::wire::MAX_VALIDITY_MS) {
             bail!("validity must be at most {} s", swarm_proto::wire::MAX_VALIDITY_MS / 1000);
         }
-        if t.clone_timeout.is_zero() || t.clone_every.is_zero() || t.receive_timeout <= t.clone_timeout {
-            bail!("clone_every and clone_timeout must be more than 0, and receive_timeout longer than clone_timeout");
+        if t.clone_timeout.is_zero() || t.clone_every.is_zero() || t.receive_timeout.is_zero() || t.receive_timeout + t.send_margin > t.clone_timeout {
+            bail!(
+                "clone_every, clone_timeout and receive_timeout must be more than 0, and receive_timeout + send_margin at most clone_timeout \
+                 (a receive must end before the sender's permit for the transfer; fix round H3)"
+            );
         }
         if t.forward_timeout.is_zero() || t.forward_keep < t.forward_timeout * 10 {
             bail!("forward_timeout must be more than 0, and forward_keep at least ten times forward_timeout");

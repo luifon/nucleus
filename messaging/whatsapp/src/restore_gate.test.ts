@@ -102,3 +102,50 @@ test("a shared database is refused on a worker and opened as before without the 
   openGatedDb(db).close();
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+// ADR-049 S4 fix round H4: every write checks the role file, at most
+// ROLE_STALE_MS old.
+test("every write to a shared database checks the role, with a bound of one second", async () => {
+  const { sharedWriteRefusal, isWriteSql, WRITES_FILE, ROLE_STALE_MS, SharedWriteRefused } = await import("./restore_gate.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "h4-"));
+  fs.mkdirSync(path.join(root, SWARM_DIR), { recursive: true });
+  const role = (writable: boolean, epoch: number) =>
+    fs.writeFileSync(path.join(root, WRITES_FILE), JSON.stringify({ epoch, writable, primary: writable ? "node-a" : "node-b", term: epoch, returning: false, shared: ["whatsapp.db"] }));
+  role(true, 1);
+  const dbPath = path.join(root, "memory/whatsapp.db");
+  const db = openGatedDb(dbPath);
+  db.exec("CREATE TABLE t (x INTEGER)");
+  const insert = db.prepare("INSERT INTO t VALUES (?)");
+  const count = db.prepare("SELECT COUNT(*) AS n FROM t");
+  insert.run(1);
+  // The node becomes a worker: within ROLE_STALE_MS every write is refused.
+  role(false, 2);
+  await new Promise((r) => setTimeout(r, ROLE_STALE_MS + 50));
+  assert.throws(() => insert.run(2), SharedWriteRefused);
+  assert.throws(() => db.exec("INSERT INTO t VALUES (3)"), SharedWriteRefused);
+  assert.equal((count.get() as { n: number }).n, 1, "reads go on");
+  // A per-machine database is not asked.
+  assert.equal(sharedWriteRefusal(root, path.join(root, "memory/usage.db")), null);
+  // A role file that cannot be read refuses.
+  fs.writeFileSync(path.join(root, WRITES_FILE), "{");
+  assert.match(sharedWriteRefusal(root, dbPath, Date.now() + 10 * ROLE_STALE_MS) ?? "", /cannot be parsed/);
+  // Primary again.
+  role(true, 3);
+  assert.equal(sharedWriteRefusal(root, dbPath, Date.now() + 20 * ROLE_STALE_MS), null);
+  for (const [sql, w] of [
+    ["SELECT 1", false],
+    ["  -- c\n select x from t", false],
+    ["PRAGMA journal_mode", false],
+    ["PRAGMA journal_mode = WAL", true],
+    ["WITH a AS (SELECT 1) SELECT * FROM a", false],
+    ["WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", true],
+    ["INSERT INTO t VALUES (1)", true],
+    ["BEGIN IMMEDIATE", true],
+    ["COMMIT", false],
+    ["ROLLBACK", false],
+  ] as const) {
+    assert.equal(isWriteSql(sql), w, sql);
+  }
+  db.close();
+  fs.rmSync(root, { recursive: true, force: true });
+});

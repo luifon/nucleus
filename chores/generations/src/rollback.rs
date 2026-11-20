@@ -754,6 +754,15 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                 continue;
             }
             let live = l.root.join(r.steps[i].action.db());
+            // ADR-049 S5 fix round M4: on a node that may not write the
+            // shared databases, a rollback restores only per-machine stores;
+            // the shared ones come from the primary's next clone.
+            if left_to_clone(&l.root, &live) {
+                tracing::info!(db = %r.steps[i].action.db(), "rollback: a shared database is left to the clone on this worker");
+                r.steps[i].done = true;
+                save(l, t, r)?;
+                continue;
+            }
             match &r.steps[i].action {
                 DbAction::Restore { db, snapshot, .. } => {
                     snapshot::restore(snapshot, &live).with_context(|| format!("restoring {db}"))?;
@@ -916,4 +925,32 @@ pub fn describe_lost(lost: &[DbDiff]) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// ADR-049 S5 fix round M4: whether a rollback leaves the database at
+/// `live` to the clone: a shared database on a node that may not write the
+/// shared databases.
+pub fn left_to_clone(root: &std::path::Path, live: &std::path::Path) -> bool {
+    nucleus_core::swarm::shared::is_shared(live) && nucleus_core::swarm::role::shared_writes(root).is_err()
+}
+
+#[cfg(test)]
+mod left_to_clone_tests {
+    /// On a worker a shared database is left to the clone and a per-machine
+    /// one is restored; with the swarm off everything is restored.
+    #[test]
+    fn a_worker_restores_only_per_machine_stores() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        std::fs::write(root.join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
+        assert!(!super::left_to_clone(root, &root.join("memory/tasks.db")));
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        // The swarm on with no stored answer: not the writer.
+        std::fs::write(root.join("nucleus.toml"), "[swarm]\nenabled = true\ndecider_key = \"\"\n[nodes]\nname = \"node-w\"\n").unwrap();
+        assert!(super::left_to_clone(root, &root.join("memory/tasks.db")));
+        assert!(!super::left_to_clone(root, &root.join("memory/approvals.db")));
+    }
 }

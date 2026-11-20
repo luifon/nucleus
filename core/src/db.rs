@@ -49,20 +49,23 @@ pub enum Admitted {
 pub async fn admit_as(path: &Path, mode: Mode) -> Result<Admitted> {
     crate::restore_gate::admit_db(path)?;
     crate::migrate::fence_file(path).await?;
-    Ok(match (mode, role_refusal(path)) {
-        (Mode::Write, Some(np)) => Admitted::ReadOnly(np),
-        _ => Admitted::Writable,
+    // Only a write open asks the role (and records the write mark).
+    Ok(match matches!(mode, Mode::Write).then(|| role_refusal(path)).flatten() {
+        Some(np) => Admitted::ReadOnly(np),
+        None => Admitted::Writable,
     })
 }
 
 /// Why the shared database at `path` may not be written here, or `None`
-/// (not shared, outside a workspace, or this node may write it).
+/// (not shared, outside a workspace, or this node may write it). A write
+/// open that is allowed records the durable mark "wrote as primary in this
+/// term" under the role lock first (fix round H1, `swarm::state`).
 fn role_refusal(path: &Path) -> Option<crate::swarm::role::NotPrimary> {
     if !crate::swarm::shared::is_shared(path) {
         return None;
     }
     let root = crate::restore_gate::root_of_db(path)?;
-    crate::swarm::role::shared_writes(&root).err()
+    crate::swarm::state::admit_write(&root).err()
 }
 
 /// Pool options that admit every connection through the restore gate

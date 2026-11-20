@@ -1,0 +1,279 @@
+//! The node's takeover state guarded by the role lock (ADR-049 packages S4
+//! and S5, fix round).
+//!
+//! **The role lock** (`memory/swarm/role.lock`, an exclusive `flock`) is
+//! taken by every step that changes or depends on who may write and who may
+//! be overwritten:
+//!
+//! - storing a decider answer ([`store_answer`]; storing one that names this
+//!   node is the promotion), which also enters "returning" and writes the
+//!   role file for the WhatsApp package ([`WRITES_FILE`]);
+//! - the first write open of a shared database in a term ([`admit_write`]),
+//!   which records the durable mark "wrote as primary in term t";
+//! - the receiver's final step (`swarm::receive`): check again, then rename;
+//! - clearing "returning" (package S10's completed return; until S10, the
+//!   test-instance command [`discard_local`]).
+//!
+//! **Returning.** A node that wrote shared databases as primary (a mark in
+//! [`WROTE_FILE`]) and then stores an answer that does not let it write
+//! them is returning: its copies hold rows no other node has. The state is
+//! written before the answer, under the lock, so no answer is ever stored
+//! alone. While a node is returning its receiver refuses every clone. Only
+//! the completed return of package S10 clears it.
+
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use super::role::{self, Local, NotPrimary, StoredAnswer};
+
+pub const ROLE_LOCK: &str = "memory/swarm/role.lock";
+pub const WROTE_FILE: &str = "memory/swarm/wrote.json";
+pub const RETURNING_FILE: &str = "memory/swarm/returning.json";
+/// The role as the WhatsApp package reads it before each write transaction.
+pub const WRITES_FILE: &str = "memory/swarm/writes.json";
+
+/// The held role lock; released when dropped.
+pub struct RoleLock {
+    _file: std::fs::File,
+}
+
+/// Take the role lock of the workspace at `ws` (blocks while another
+/// process holds it; every holder keeps it for one short step).
+pub fn role_lock(ws: &Path) -> Result<RoleLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = ws.join(super::SWARM_DIR);
+    std::fs::create_dir_all(&dir)?;
+    if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+        bail!("{} is a link; the role lock is not taken through it", dir.display());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(ws.join(ROLE_LOCK))
+        .context("opening the role lock")?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).context("taking the role lock")?;
+    Ok(RoleLock { _file: file })
+}
+
+/// A point at which a step can stop (tests inject a stop there, as a crash
+/// would: no cleanup runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// [`store_answer`]: the returning state is written, the answer not yet.
+    ReturningStored,
+    /// [`store_answer`]: the answer is written, the role file not yet.
+    AnswerStored,
+    /// The receiver: the staging file holds the old replica's copy.
+    Staged,
+    /// The receiver: the tool's replica side ended.
+    Transferred,
+    /// The receiver: the staging file is checked and in rollback mode.
+    Checked,
+    /// The receiver, under the role lock: the old replica's log is emptied.
+    LogEmptied,
+    /// The receiver, under the role lock: the rename is done.
+    Renamed,
+}
+
+/// Where a step stops. Production: [`NoStop`].
+pub trait Stops: Send + Sync {
+    fn at(&self, step: Step) -> Result<()>;
+}
+
+pub struct NoStop;
+
+impl Stops for NoStop {
+    fn at(&self, _step: Step) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// An injected stop: the caller returns without cleanup, as after a crash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crash(pub Step);
+
+impl std::fmt::Display for Crash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped at {:?}", self.0)
+    }
+}
+
+impl std::error::Error for Crash {}
+
+pub fn is_crash(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Crash>().is_some()
+}
+
+// ── the durable marks ───────────────────────────────────────────────────
+
+/// The terms in which this node opened a shared database for writing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wrote {
+    pub terms: Vec<u64>,
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("{} cannot be read", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub fn wrote(ws: &Path) -> Result<Wrote> {
+    Ok(read_json(&ws.join(WROTE_FILE))?.unwrap_or_default())
+}
+
+/// The term of the stored answer, when its signature verifies for this node.
+fn answer_term(local: &Local, s: &StoredAnswer) -> Option<u64> {
+    swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &s.answer).ok().map(|a| a.term)
+}
+
+/// The admission of a write open of a shared database (called by
+/// `crate::db::admit_as`): `Ok` when this node may write the shared
+/// databases (S4's rule), after the durable mark for the current term is
+/// recorded under the role lock. With `[swarm]` off: `Ok` with no mark.
+pub fn admit_write(ws: &Path) -> std::result::Result<(), NotPrimary> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static MARKED: OnceLock<Mutex<HashSet<(std::path::PathBuf, u64)>>> = OnceLock::new();
+    let np = |why: String| NotPrimary { primary: None, why };
+    let local = match role::local_for(ws) {
+        Ok(None) => return Ok(()),
+        Ok(Some(l)) => l,
+        Err(e) => return Err(np(format!("the [swarm] settings cannot be read: {e:#}"))),
+    };
+    role::shared_writes_with(ws, &local)?;
+    let term = role::load(ws).ok().flatten().and_then(|s| answer_term(&local, &s)).ok_or_else(|| np("the stored answer cannot be read".into()))?;
+    let marked = MARKED.get_or_init(|| Mutex::new(HashSet::new()));
+    if marked.lock().unwrap_or_else(|e| e.into_inner()).contains(&(ws.to_path_buf(), term)) {
+        return Ok(());
+    }
+    let _lock = role_lock(ws).map_err(|e| np(format!("{e:#}")))?;
+    // Again under the lock: an answer stored meanwhile decides.
+    role::shared_writes_with(ws, &local)?;
+    let term = role::load(ws).ok().flatten().and_then(|s| answer_term(&local, &s)).ok_or_else(|| np("the stored answer cannot be read".into()))?;
+    let mut w = wrote(ws).map_err(|e| np(format!("{e:#}")))?;
+    if !w.terms.contains(&term) {
+        w.terms.push(term);
+        role::write_private(&ws.join(WROTE_FILE), &serde_json::to_vec(&w).unwrap_or_default()).map_err(|e| np(format!("the write mark cannot be recorded: {e:#}")))?;
+    }
+    marked.lock().unwrap_or_else(|e| e.into_inner()).insert((ws.to_path_buf(), term));
+    Ok(())
+}
+
+// ── returning ───────────────────────────────────────────────────────────
+
+/// A node that wrote shared databases as primary and then stored an answer
+/// that does not let it write them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Returning {
+    /// The term of the answer that started it.
+    pub since_term: u64,
+    /// The primary that answer names.
+    pub primary: Option<String>,
+    /// The terms in which this node wrote as primary.
+    pub wrote_terms: Vec<u64>,
+    pub at_wall: i64,
+}
+
+/// The returning state; an unreadable file is an error (callers refuse).
+pub fn returning(ws: &Path) -> Result<Option<Returning>> {
+    read_json(&ws.join(RETURNING_FILE))
+}
+
+/// The role file the WhatsApp package reads before each write transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writes {
+    /// Grows at every write of the file.
+    pub epoch: u64,
+    /// This node may write the shared databases (S4's rule).
+    pub writable: bool,
+    pub primary: Option<String>,
+    pub term: u64,
+    pub returning: bool,
+    /// The shared databases' file names.
+    pub shared: Vec<String>,
+}
+
+fn write_writes(ws: &Path, local: &Local, s: Option<&StoredAnswer>) -> Result<()> {
+    let prev: Option<Writes> = read_json(&ws.join(WRITES_FILE)).ok().flatten();
+    let opened = s.and_then(|s| swarm_proto::wire::open::<swarm_proto::wire::Answer>(&local.cfg.decider_key, local.instance, &s.answer).ok());
+    let w = Writes {
+        epoch: prev.map(|p| p.epoch + 1).unwrap_or(1),
+        writable: s.is_some_and(|s| role::writes_with_stored(local, s).is_ok()),
+        primary: opened.as_ref().and_then(|a| a.primary.clone()),
+        term: opened.map(|a| a.term).unwrap_or(0),
+        returning: returning(ws).map(|r| r.is_some()).unwrap_or(true),
+        shared: super::shared::shared_names().map(String::from).collect(),
+    };
+    role::write_private(&ws.join(WRITES_FILE), &serde_json::to_vec(&w)?)
+}
+
+/// Store a decider answer (the reporter's one way to store one). Under the
+/// role lock: when the answer does not let this node write the shared
+/// databases and it wrote them as primary, the returning state is written
+/// first; then the answer; then the role file.
+pub fn store_answer(ws: &Path, local: &Local, s: &StoredAnswer) -> Result<()> {
+    store_answer_with(ws, local, s, &NoStop)
+}
+
+pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn Stops) -> Result<()> {
+    let _lock = role_lock(ws)?;
+    if let Err(np) = role::writes_with_stored(local, s) {
+        let w = wrote(ws)?;
+        if !w.terms.is_empty() && returning(ws)?.is_none() {
+            let r = Returning {
+                since_term: answer_term(local, s).unwrap_or(s.highest_term),
+                primary: np.primary,
+                wrote_terms: w.terms,
+                at_wall: chrono::Utc::now().timestamp_millis(),
+            };
+            role::write_private(&ws.join(RETURNING_FILE), &serde_json::to_vec(&r)?)?;
+        }
+    }
+    stop.at(Step::ReturningStored)?;
+    role::store(ws, s)?;
+    stop.at(Step::AnswerStored)?;
+    write_writes(ws, local, Some(s))
+}
+
+/// The status line of the returning state (`nucleus swarm status`).
+pub fn returning_line(ws: &Path) -> Option<String> {
+    match returning(ws) {
+        Ok(Some(r)) => Some(format!(
+            "returning: local changes not yet compared (since term {}, wrote as primary in term(s) {})",
+            r.since_term,
+            r.wrote_terms.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+        Ok(None) => None,
+        Err(e) => Some(format!("returning: the state cannot be read ({e:#}); clones are refused")),
+    }
+}
+
+/// Test instances only: discard the local differences of a returning node
+/// (its copies are overwritten by the next clone) and clear the state and
+/// the marks. Refused on a live instance: there only package S10's
+/// completed return clears it.
+pub fn discard_local(ws: &Path, local: &Local) -> Result<()> {
+    if local.instance != swarm_proto::wire::InstanceKind::Test {
+        bail!(
+            "discard-refused: this is a live instance; the local changes of a returning node are compared and kept by package S10's return, never discarded by hand"
+        );
+    }
+    let _lock = role_lock(ws)?;
+    for f in [RETURNING_FILE, WROTE_FILE] {
+        match std::fs::remove_file(ws.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {f}")),
+        }
+    }
+    let stored = role::load(ws).ok().flatten();
+    write_writes(ws, local, stored.as_ref())
+}

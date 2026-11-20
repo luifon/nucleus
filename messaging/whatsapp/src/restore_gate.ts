@@ -111,8 +111,107 @@ export function swarmRefusal(workspaceRoot: string, dbPath: string): string | nu
   }
 }
 
+/** The role file the Rust side writes in the same locked step that stores
+ *  a decider answer (`swarm::state`, fix round H4). */
+export const WRITES_FILE = "memory/swarm/writes.json";
+/** The longest time a write may rely on a role read earlier: the bound on
+ *  a write after this node stopped being the writer (fix round H4). */
+export const ROLE_STALE_MS = 1000;
+
+const roleCache = new Map<string, { at: number; refusal: string | null }>();
+
+/** The role of one database from the role file; without the file (a node
+ *  whose reporter has not stored an answer since the upgrade) the Rust
+ *  binary decides, as at open. */
+function readRole(workspaceRoot: string, name: string): string | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(workspaceRoot, WRITES_FILE), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return swarmRefusal(workspaceRoot, path.join(workspaceRoot, "memory", name));
+    return "the role file cannot be read";
+  }
+  let w: { writable?: unknown; primary?: unknown; term?: unknown; shared?: unknown };
+  try {
+    w = JSON.parse(text) as typeof w;
+  } catch {
+    return "the role file cannot be parsed";
+  }
+  if (!Array.isArray(w.shared)) return "the role file has no shared list";
+  if (!w.shared.includes(name)) return null;
+  if (w.writable === true) return null;
+  return `this node is a worker; the primary is ${typeof w.primary === "string" ? w.primary : "nobody"} (term ${String(w.term ?? "?")}): shared databases are read-only here`;
+}
+
+/** ADR-049 S4 fix round H4: the one check of every write to a database
+ *  of the workspace: why this node may not write it now, or null. With no
+ *  `memory/swarm` folder the swarm never ran here (null). The role is read
+ *  at most `ROLE_STALE_MS` before the write. */
+export function sharedWriteRefusal(workspaceRoot: string, dbPath: string, now: number = Date.now(), fresh = false): string | null {
+  if (!fs.existsSync(path.join(workspaceRoot, SWARM_DIR))) return null;
+  const name = path.basename(dbPath);
+  const key = `${workspaceRoot}\0${name}`;
+  const cached = roleCache.get(key);
+  if (!fresh && cached !== undefined && now - cached.at < ROLE_STALE_MS && now >= cached.at) return cached.refusal;
+  const refusal = readRole(workspaceRoot, name);
+  roleCache.set(key, { at: now, refusal });
+  return refusal;
+}
+
+/** A write refused because this node may not write the database. */
+export class SharedWriteRefused extends Error {}
+
+/** Whether a statement may write: everything but a read (SELECT, EXPLAIN,
+ *  a PRAGMA without `=`, a WITH without a writing keyword) and the end of a
+ *  transaction (COMMIT, ROLLBACK, END, RELEASE), which must always run. */
+export function isWriteSql(sql: string): boolean {
+  const text = sql.replace(/--[^\n]*\n?/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim().toLowerCase();
+  const first = text.split(/[\s(;]+/, 1)[0] ?? "";
+  if (first === "select" || first === "explain" || first === "values") return false;
+  if (["commit", "rollback", "end", "release"].includes(first)) return false;
+  if (first === "pragma") return text.includes("=");
+  if (first === "with") return /\b(insert|update|delete|replace)\b/.test(text);
+  return first !== "";
+}
+
+/** Make every writing statement of `db` ask `sharedWriteRefusal` before it
+ *  runs (each run of a prepared statement, each `exec`). */
+export function guardWrites(db: DatabaseSync, workspaceRoot: string, dbPath: string): DatabaseSync {
+  const check = (): void => {
+    const why = sharedWriteRefusal(workspaceRoot, dbPath);
+    if (why !== null) throw new SharedWriteRefused(`${path.basename(dbPath)} is not written: ${why}`);
+  };
+  const prepare = db.prepare.bind(db);
+  const exec = db.exec.bind(db);
+  const guarded = db as unknown as { prepare: (sql: string) => unknown; exec: (sql: string) => void };
+  guarded.prepare = (sql: string) => {
+    const st = prepare(sql);
+    if (!isWriteSql(sql)) return st;
+    return new Proxy(st, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target) as unknown;
+        if (typeof v !== "function") return v;
+        const f = v as (...a: unknown[]) => unknown;
+        if (prop === "run" || prop === "get" || prop === "all" || prop === "iterate") {
+          return (...a: unknown[]) => {
+            check();
+            return f.apply(target, a);
+          };
+        }
+        return f.bind(target);
+      },
+    });
+  };
+  guarded.exec = (sql: string) => {
+    if (isWriteSql(sql)) check();
+    exec(sql);
+  };
+  return db;
+}
+
 /** Open a database, then check the gate of its workspace (review M1) and,
- *  ADR-049 S4, the node's role for a shared database. */
+ *  ADR-049 S4, the node's role for a shared database; every later write
+ *  checks the role again (fix round H4). */
 export function openGatedDb(
   dbPath: string,
   onClosed: (why: string) => never = (why) => {
@@ -122,7 +221,7 @@ export function openGatedDb(
 ): DatabaseSync {
   const root = rootOfDb(dbPath);
   // The role first, before the open can create the file.
-  const role = root === null ? null : swarmRefusal(root, dbPath);
+  const role = root === null ? null : sharedWriteRefusal(root, dbPath, Date.now(), true);
   if (role !== null) onClosed(role);
   const db = new DatabaseSync(dbPath);
   const why = root === null ? null : gateClosed(root);
@@ -130,5 +229,5 @@ export function openGatedDb(
     db.close();
     onClosed(why);
   }
-  return db;
+  return root === null ? db : guardWrites(db, root, dbPath);
 }

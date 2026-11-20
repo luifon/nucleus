@@ -703,6 +703,12 @@ impl Sandbox {
             // runs. A session that could write it could change a node's
             // permit or self-check.
             ws.join(crate::swarm::SWARM_DIR),
+            // Its clone and candidate record (review L4): the signer trusts
+            // the recorded candidates.
+            ws.join(crate::swarm::store::DB_PATH),
+            ws.join(format!("{}-wal", crate::swarm::store::DB_PATH)),
+            ws.join(format!("{}-shm", crate::swarm::store::DB_PATH)),
+            ws.join(format!("{}-journal", crate::swarm::store::DB_PATH)),
             // The workspace configuration (ADR-040 refuses writes to it until
             // the settings are sealed).
             ws.join("nucleus.toml"),

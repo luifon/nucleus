@@ -884,7 +884,9 @@ fn s5_the_receiver_refuses_each_case() {
     // This node is the primary (holds a permit): never overwritten.
     store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
     assert_eq!(c("tasks.db", "node-b", 4), Err(R::HoldsPermit { term: 3 }));
-    // A worker of node-b in term 4.
+    // A worker of node-b in term 4. This node held the role in term 3 but
+    // never opened a shared database for writing (no write mark), so it is
+    // not returning (the returning cases: `fix_round::h1_*`).
     store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 2, InstanceKind::Test), &f.clock, 4, Some(3));
     assert_eq!(c("tasks.db", "node-b", 4), Ok("tasks.db"));
     assert_eq!(c("tasks.db", "node-b", 9), Ok("tasks.db"), "a higher term is not refused");
@@ -1301,5 +1303,196 @@ mod s4b {
                 assert!(seen.insert(c), "{c:?} twice");
             }
         }
+    }
+}
+
+// ── packages S4 and S5, fix round ──────────────────────────────────────────
+
+mod fix_round {
+    use super::*;
+    use crate::swarm::receive::{check, Refusal as R};
+    use crate::swarm::state;
+
+    fn stored(f: &Fx, primary: Option<&str>, term: u64, named: Option<u64>) -> StoredAnswer {
+        StoredAnswer {
+            format: role::ANSWER_FORMAT,
+            answer: wire::seal(&f.k, &answer("node-a", primary, term, term, InstanceKind::Test)),
+            sent_at_boot_ms: f.clock.now().as_millis() as u64,
+            boot_id: f.clock.boot_id().unwrap(),
+            sent_at_wall: f.clock.wall_ms(),
+            received_at_wall: f.clock.wall_ms(),
+            highest_term: term,
+            named_term: named,
+        }
+    }
+
+    fn writes(f: &Fx) -> state::Writes {
+        serde_json::from_slice(&std::fs::read(f.ws.path().join(state::WRITES_FILE)).unwrap()).unwrap()
+    }
+
+    /// H1, the review's timeline: P (node-a) is primary in term 3 and
+    /// writes its copy; the decider names node-b in term 4; P stores that
+    /// answer and is returning in the same locked step; node-b's clone is
+    /// refused for every shared database; the status says so. Only the
+    /// test-instance discard clears it (refused on a live instance).
+    #[tokio::test]
+    async fn h1_the_review_timeline() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let f = fx();
+            let ws = f.ws.path();
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-a"), 3, Some(3))).unwrap();
+            assert!(writes(&f).writable);
+            // P writes rows that only P has.
+            let pool = crate::db::open(&ws.join("memory/tasks.db")).await.unwrap();
+            sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await.unwrap();
+            pool.close().await;
+            assert_eq!(state::wrote(ws).unwrap().terms, vec![3], "the durable mark of term 3");
+            // The decider names node-b in term 4; P stores it.
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-b"), 4, Some(3))).unwrap();
+            let r = state::returning(ws).unwrap().expect("returning");
+            assert_eq!((r.since_term, r.primary.as_deref(), r.wrote_terms.clone()), (4, Some("node-b"), vec![3]));
+            assert!(!writes(&f).writable && writes(&f).returning);
+            for db in crate::swarm::shared::shared_names() {
+                assert_eq!(check(ws, &f.local, &f.clock, db, "node-b", 4), Err(R::Returning), "{db}");
+            }
+            assert!(crate::cmd::swarm::status_text(ws, &f.clock).contains("returning: local changes not yet compared"));
+            // A later answer keeps it.
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-b"), 5, Some(3))).unwrap();
+            assert_eq!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 5), Err(R::Returning));
+            // A live instance may not discard it.
+            let live = Local { instance: InstanceKind::Live, ..f.local.clone() };
+            let e = state::discard_local(ws, &live).unwrap_err();
+            assert!(format!("{e:#}").contains("discard-refused"), "{e:#}");
+            assert!(state::returning(ws).unwrap().is_some());
+            // A test instance may.
+            state::discard_local(ws, &f.local).unwrap();
+            assert!(state::returning(ws).unwrap().is_none() && state::wrote(ws).unwrap().terms.is_empty());
+            assert_eq!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 5), Ok("tasks.db"));
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// H1: a node that was never primary is not returning.
+    #[tokio::test]
+    async fn h1_a_node_never_primary_is_not_returning() {
+        let f = fx();
+        let ws = f.ws.path();
+        state::store_answer(ws, &f.local, &stored(&f, Some("node-b"), 2, None)).unwrap();
+        // Its opens are read-only and record no mark.
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        {
+            use sqlx::{ConnectOptions, Connection};
+            use std::str::FromStr;
+            let c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", ws.join("memory/tasks.db").display())).unwrap().create_if_missing(true).connect().await.unwrap();
+            c.close().await.unwrap();
+        }
+        crate::db::open(&ws.join("memory/tasks.db")).await.unwrap().close().await;
+        assert!(state::wrote(ws).unwrap().terms.is_empty());
+        state::store_answer(ws, &f.local, &stored(&f, Some("node-b"), 3, None)).unwrap();
+        assert!(state::returning(ws).unwrap().is_none());
+        assert_eq!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 3), Ok("tasks.db"));
+    }
+
+    struct StopAt(state::Step);
+    impl state::Stops for StopAt {
+        fn at(&self, step: state::Step) -> anyhow::Result<()> {
+            if step == self.0 {
+                return Err(anyhow::Error::new(state::Crash(step)));
+            }
+            Ok(())
+        }
+    }
+
+    /// H1: a crash between the mark and the answer. The mark is recorded
+    /// at the write open, before any write; a stop after the returning
+    /// state and before the answer leaves the node refusing clones (the
+    /// returning state first, never the answer alone); the next store
+    /// completes and keeps it.
+    #[tokio::test]
+    async fn h1_a_crash_between_the_mark_and_the_answer() {
+        let f = fx();
+        let ws = f.ws.path();
+        state::store_answer(ws, &f.local, &stored(&f, Some("node-a"), 3, Some(3))).unwrap();
+        state::admit_write(ws).unwrap();
+        assert_eq!(state::wrote(ws).unwrap().terms, vec![3]);
+        let next = stored(&f, Some("node-b"), 4, Some(3));
+        let e = state::store_answer_with(ws, &f.local, &next, &StopAt(state::Step::ReturningStored)).unwrap_err();
+        assert!(state::is_crash(&e));
+        assert!(state::returning(ws).unwrap().is_some(), "the state first");
+        assert_eq!(role::load(ws).unwrap().unwrap().highest_term, 3, "the answer not yet");
+        assert!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 4).is_err());
+        // A stop after the answer, before the role file: the next store
+        // writes it.
+        let e = state::store_answer_with(ws, &f.local, &next, &StopAt(state::Step::AnswerStored)).unwrap_err();
+        assert!(state::is_crash(&e));
+        assert_eq!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 4), Err(R::Returning));
+        state::store_answer(ws, &f.local, &next).unwrap();
+        assert!(!writes(&f).writable && writes(&f).returning);
+        assert_eq!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 4), Err(R::Returning));
+    }
+
+    /// H4 (the Rust side): a connection a process holds across the role
+    /// change keeps writing until it is returned to its pool (the write
+    /// window is the holder's own time); the next hand-out is query-only.
+    #[tokio::test]
+    async fn h4_a_held_connection_writes_until_it_is_returned() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let f = fx();
+            let ws = f.ws.path();
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-a"), 3, Some(3))).unwrap();
+            let pool = crate::db::open(&ws.join("memory/tasks.db")).await.unwrap();
+            sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
+            let mut held = pool.acquire().await.unwrap();
+            state::store_answer(ws, &f.local, &stored(&f, Some("node-b"), 4, Some(3))).unwrap();
+            sqlx::query("INSERT INTO t VALUES (1)").execute(&mut *held).await.unwrap();
+            drop(held);
+            let e = sqlx::query("INSERT INTO t VALUES (2)").execute(&pool).await.unwrap_err();
+            assert!(e.to_string().contains("readonly"), "{e}");
+            pool.close().await;
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Review L5: with `[swarm]` off, settings that cannot be parsed leave
+    /// every database writable; with the switch on they refuse.
+    #[test]
+    fn l5_unparsable_settings_with_the_swarm_off() {
+        assert!(role::swarm_switch_on("[swarm\nenabled = true\n"), "a broken header that names the table counts as on");
+        assert!(!role::swarm_switch_on("[swarm]\nenabled = false\n[x]\nenabled = true\n"));
+        assert!(role::swarm_switch_on("[swarm]\n# c\nenabled = true # on\n"));
+        assert!(role::swarm_switch_on("[swarm]\nenabled=tru\n"), "a value that is not false counts as on");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("nucleus.toml"), "[nodes]\nname = \"x\"\nbroken = [\n").unwrap();
+        assert!(role::shared_writes(d.path()).is_ok());
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\nbroken = [\n").unwrap();
+        assert!(role::shared_writes(d.path()).is_err());
+    }
+
+    /// Review section C: a worker whose replica lacks a migration the binary
+    /// has opens it read-only and skips the step (it writes nothing).
+    #[tokio::test]
+    async fn c_the_migration_skip_on_a_worker() {
+        use crate::migrate::{Migration, Schema, Step};
+        const ONE: Migration = Migration { version: 1, name: "one", step: Step::Sql("CREATE TABLE one (x INTEGER)") };
+        const TWO: Migration = Migration { version: 2, name: "two", step: Step::Sql("CREATE TABLE two (x INTEGER)") };
+        const OLD: Schema = Schema { db: "memory/tasks.db", migrations: &[ONE] };
+        const NEW: Schema = Schema { db: "memory/tasks.db", migrations: &[ONE, TWO] };
+        let f = fx();
+        let ws = f.ws.path();
+        state::store_answer(ws, &f.local, &stored(&f, Some("node-a"), 3, Some(3))).unwrap();
+        let pool = crate::db::open(&ws.join("memory/tasks.db")).await.unwrap();
+        crate::migrate::migrate(&pool, &OLD).await.unwrap();
+        pool.close().await;
+        // Now a worker: the newer binary's migration is skipped.
+        store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 4, InstanceKind::Test), &f.clock, 4, Some(3));
+        let pool = crate::db::open(&ws.join("memory/tasks.db")).await.unwrap();
+        crate::migrate::migrate(&pool, &NEW).await.unwrap();
+        let two: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'two'").fetch_one(&pool).await.unwrap();
+        assert_eq!(two, 0, "nothing written on the replica");
+        pool.close().await;
     }
 }

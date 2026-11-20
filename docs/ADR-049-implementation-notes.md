@@ -9585,3 +9585,86 @@ What the scenario found in S5:
   stays the older state, but `receive` returns success, so the cut transfer
   counts as a completed clone. For the fix round of S4 and S5: a receive
   counts as completed only when the sender confirms it.
+
+## Packages S4 and S5, fix round
+
+The one review of S4 and S5 (5 high, 4 medium, 6 low findings, four
+mutations not caught) and the clone scenario of the fault proxy. Every
+finding was confirmed against the code; all are fixed.
+
+**Who may write and who may be overwritten, after the fixes.** A node
+writes the shared databases only while the decider's last stored answer
+(signature checked, for this node, of the highest term it has seen) names
+it, or names nobody in a term in which it was named; it is overwritten by a
+clone only while it holds no permit, is not returning, its stored answer
+names the sender and the sender's term is the highest it has seen, checked
+again under the role lock immediately before the rename.
+
+### The role lock
+
+`memory/swarm/role.lock`, an exclusive `flock` (`swarm::state::role_lock`).
+Taken by:
+
+- storing a decider answer (`swarm::state::store_answer`, the reporter's
+  only way to store one; an answer that names this node is the promotion),
+  which in the same step enters "returning" and writes the role file
+  `memory/swarm/writes.json`;
+- the first write open of a shared database in a term
+  (`swarm::state::admit_write`, called by `db::admit_as`), which records the
+  durable mark "wrote as primary in term t" in `memory/swarm/wrote.json`
+  after checking S4's rule again under the lock;
+- the receiver's final step (`swarm::receive::install`);
+- clearing "returning" (`nucleus swarm discard-local`, test instances only;
+  package S10's completed return later).
+
+### High and medium findings
+
+| Finding | Fix | Test (fails without the fix) |
+|---|---|---|
+| H1 | A node with a write mark that stores an answer that does not let it write is "returning": `memory/swarm/returning.json` is written before the answer, under the role lock. Its receiver refuses every clone (`Refusal::Returning`; an unreadable state refuses too). `nucleus swarm status` shows "returning: local changes not yet compared". Only S10 clears it; until then `nucleus swarm discard-local` clears it on a test instance and is refused on a live one ("discard-refused"). The S5 test that asserted the opposite now states that a node with no write mark is not returning. | `swarm::tests::fix_round::h1_the_review_timeline`, `h1_a_node_never_primary_is_not_returning`, `h1_a_crash_between_the_mark_and_the_answer`, `swarm::receive::tests::a_returning_node_refuses_every_clone` |
+| H2 | The final step opens the old replica, folds its log into it (`wal_checkpoint(TRUNCATE)`), switches it to `journal_mode = DELETE`, holds it with `BEGIN EXCLUSIVE`, removes the empty `-wal` and the `-shm`, refuses when a `-wal` with content remains, and only then renames. The new file is installed in rollback-journal mode (no `-wal`); S4's read-only open is `SQLITE_OPEN_READONLY` (`db::connect_read_only`), which cannot create a `-wal` or `-shm`. | `swarm::receive::tests::a_stop_at_every_step_leaves_the_old_or_the_new_state` (a stale non-empty `-wal` planted, a stop at each of five steps; the mutation "skip the log handling" fails it) |
+| H3 | The final step takes the role lock and checks again: the restore gate, every refusal of `check` (no permit, not returning, the answer names the sender, the term is the highest), and the receive's time limit on the sleep-counting clock. A promotion stores its answer under the same lock, so a rename and a promotion cannot interleave. `receive_timeout + send_margin <= clone_timeout` is enforced at load (default `receive_timeout` now 25 s). | `swarm::receive::tests::the_final_step_checks_again_under_the_role_lock` (fake clock; an answer stored between the transfer and the rename) |
+| H4 | The WhatsApp package: every write (each run of a writing prepared statement, each writing `exec`) asks one function, `sharedWriteRefusal` (`restore_gate.ts`, `guardWrites` applied by `openGatedDb`), which reads the role file written in the same locked step as the answer. **Bound: a write relies on a role read at most 1 s earlier** (`ROLE_STALE_MS`). The Rust side: a pool connection is made query-only at its next hand-out; **the write window after a role change is the time a process holds one connection** (one statement or one transaction for every holder in Nucleus's code; a connection held longer writes until it is returned). | `restore_gate.test.ts` "every write to a shared database checks the role, with a bound of one second"; `swarm::tests::fix_round::h4_a_held_connection_writes_until_it_is_returned` |
+| H5 | One receive per database at a time (`memory/swarm/staging/<db>.lock`, a non-blocking `flock` held for the whole receive; a second one is refused with "receive-busy"), and a staging file unique per transfer (`<db>.recv-<random>`, created with `O_EXCL`). | `swarm::receive::tests::a_second_receive_of_one_database_is_refused` |
+| M1 | The sender copies into a candidate (`memory/swarm/sent/<peer>/candidate/<db>`) and renames it to the kept file only after the transfer completed; a refused permit or a failed transfer leaves the kept file. | `swarm::clone::tests::the_kept_file_changes_only_after_a_completed_transfer` |
+| M2 | The sender records the candidate's content hash in `memory/swarm.db` (`candidates`, migration 3) before the transfer; the clone request carries it; the signer broker signs `SwarmClone` only for a recorded candidate whose file still has that hash (`SqliteLedger::clone_candidate`). The transport refuses a session, a worker task and a turn that read an agent message (`transport_caller_allowed`, from the process tree; ADR-033: not isolation) and runs only with a permit. The receiver installs only a file with that hash. | `node::signer::tests::a_clone_request_only_for_a_recorded_candidate`, `cmd::swarm::transport_tests::the_transport_refuses_sessions_workers_and_agent_turns` |
+| M3 | Staging and lock files are under `memory/swarm/staging/`, inside `memory/swarm`, which the sandbox denies for writing to every session kind (`sandbox::mod`'s deny list, `crate::swarm::SWARM_DIR`). The folders are opened one component at a time with `O_NOFOLLOW` (`receive::secure_dir`); the staging file, the lock and the copy of the replica are opened relative to those descriptors; the rename is `renameat`. A link in place of the folder or the replica is refused. Candidate folders are opened the same way. | `swarm::receive::tests::links_in_the_staging_folder_or_the_replica_are_refused` |
+| M4 | On a node that may not write the shared databases a rollback restores only per-machine stores (`generations::rollback::left_to_clone`); the shared ones come from the next clone. The receiver checks the restore gate at its start and again in the final locked step. | `generations::rollback::left_to_clone_tests`, `swarm::receive::tests::the_final_step_checks_again_under_the_role_lock` |
+
+**The content hash.** `receive::content_sha256`: SHA-256 of the file with
+the header fields that a copy changes zeroed (the change counter, bytes
+24–27; the version-valid-for number, 92–95; the version of the last writing
+library, 96–99). `sqlite3_rsync` makes the replica equal to the origin in
+every other byte (checked with the real tool over its own protocol in
+`clone::tests::the_real_tool_passes_only_closed_words_to_the_transport`).
+This also closes the case the fault proxy found: the real tool's replica
+side ends with status 0 when its input ends early, and the cut transfer is
+now refused ("clone-incomplete").
+
+### Low findings
+
+- L1: the tool runs in its own process group and the whole group is killed
+  at the limit; the transport has the transfer's limit itself.
+- L2: stated above (H4, the Rust side), with its test.
+- L3: the fingerprint includes the file's header and the log's header.
+- L4: `memory/swarm.db` and its journal files are on the sandbox's deny list.
+- L5: with no `[swarm]` table that turns the switch on, settings that
+  cannot be parsed leave every database writable (`role::swarm_switch_on`);
+  a broken header that names the table counts as on.
+- L6, the four mutations: the hash check before the tool starts
+  (`the_tool_is_pinned_and_its_version_checked`, a changed binary with a
+  valid date), the log handling (H2's test), the migration skip on a
+  query-only pool (`fix_round::c_the_migration_skip_on_a_worker`), the
+  restore gate in the receiver (H3/M4's test).
+
+Mutations applied after the fixes: removing H1's refusal, H2's log handling,
+H3's check in the final step and H5's lock each make their tests fail.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. With it on: `receive_timeout` must
+satisfy `receive_timeout + send_margin <= clone_timeout` (new default 25 s);
+`memory/swarm.db` migration 3; new files under `memory/swarm/` (`role.lock`,
+`wrote.json`, `returning.json`, `writes.json`, `staging/`); the clone
+request and `nucleus swarm receive` carry the content hash, so both nodes
+need this build.
