@@ -318,6 +318,11 @@ async fn install(
     // and readers that have it open finish on it. A replica still in
     // write-ahead-log mode, a link in its place, or a log with content
     // beside it refuses the clone and keeps the old replica.
+    // Fix round of S6, N4: a replica found in that mode here is converted
+    // under this lock first; one that stays in it is refused by name.
+    if super::state::in_wal_mode(replica) {
+        let _ = super::state::leave_wal(ws);
+    }
     match std::fs::symlink_metadata(replica) {
         Ok(m) if !m.file_type().is_file() => bail!("clone-refused: memory/{} is not a regular file", inc.db),
         Ok(_) if super::state::in_wal_mode(replica) => {
@@ -477,7 +482,7 @@ mod pump_tests {
 /// Sign and record this node's result for one transfer: installed, or the
 /// named refusal. Signed with the reporter key (`[swarm] key_file`), whose
 /// public key the decider's list carries.
-pub async fn record_receipt(ws: &Path, local: &Local, sender: &str, db: &str, sha256: &str, term: u64, refusal: Option<String>) -> Result<()> {
+pub async fn record_receipt(ws: &Path, local: &Local, sender: &str, db: &str, sha256: &str, term: u64, nonce: &str, refusal: Option<String>) -> Result<()> {
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg).context("the reporter key signs the receipt")?;
     let r = swarm_proto::wire::CloneReceipt {
         node: local.node.clone(),
@@ -486,22 +491,23 @@ pub async fn record_receipt(ws: &Path, local: &Local, sender: &str, db: &str, sh
         db: db.to_string(),
         sha256: sha256.to_string(),
         term,
+        nonce: nonce.to_string(),
         installed: refusal.is_none(),
         refusal: refusal.map(|t| t.chars().take(500).collect()),
         at_wall: chrono::Utc::now().timestamp_millis(),
     };
     let signed = serde_json::to_string(&swarm_proto::wire::seal(&key, &r))?;
-    super::store::record_receipt(ws, sender, db, sha256, &signed).await
+    super::store::record_receipt(ws, sender, db, sha256, nonce, &signed).await
 }
 
 /// The sender's check of a receipt: signed by `peer`'s key from this node's
 /// stored answer (`role::verified`'s node list), for this node, this
 /// database and this hash, and installed. `Err` names why not.
-pub fn confirmed(local: &Local, stored: &role::StoredAnswer, peer: &str, db: &str, sha256: &str, signed: &swarm_proto::wire::Signed) -> std::result::Result<(), String> {
+pub fn confirmed(local: &Local, stored: &role::StoredAnswer, peer: &str, db: &str, sha256: &str, nonce: &str, signed: &swarm_proto::wire::Signed) -> std::result::Result<(), String> {
     let a = role::verified(local, stored).map_err(|e| e.why)?;
     let key = a.nodes.iter().find(|n| n.name == peer).map(|n| n.public_key.clone()).ok_or_else(|| format!("{peer} is not in the decider's list"))?;
     let r: swarm_proto::wire::CloneReceipt = swarm_proto::wire::open(&key, local.instance, signed).map_err(|e| format!("the receipt: {e}"))?;
-    if r.node != peer || r.to != local.node || r.db != db || r.sha256 != sha256 {
+    if r.node != peer || r.to != local.node || r.db != db || r.sha256 != sha256 || r.nonce != nonce {
         return Err("the receipt is for another transfer".into());
     }
     match (r.installed, r.refusal) {
@@ -517,6 +523,7 @@ pub fn confirmed(local: &Local, stored: &role::StoredAnswer, peer: &str, db: &st
 pub struct ReceiptRequest {
     pub db: String,
     pub sha256: String,
+    pub nonce: String,
 }
 
 // ── the daemon's side (`POST /v1/swarm/clone`) ──────────────────────────────
@@ -536,6 +543,14 @@ pub struct CloneRequest {
     /// ([`content_sha256`]); the signer signs only a recorded one, the
     /// receiver installs only a file with this hash.
     pub sha256: String,
+    /// Fix round of S6 (L2): the sender's random value for this transfer,
+    /// signed into the receipt.
+    pub nonce: String,
+}
+
+/// A transfer's nonce: 32 lowercase hex characters.
+pub fn valid_nonce(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A content hash: 64 lowercase hex characters.
@@ -550,7 +565,7 @@ pub trait CloneReceiver: Send + Sync {
     /// over: the database's name, or the refusal's text.
     fn check(&self, ws: &Path, db: &str, sender: &str, term: u64) -> std::result::Result<&'static str, String>;
     /// Start the receiver whose standard input and output carry the stream.
-    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64, sha256: &str) -> Result<tokio::process::Child>;
+    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64, sha256: &str, nonce: &str) -> Result<tokio::process::Child>;
     /// The receiver's time limit.
     fn limit(&self, ws: &Path) -> Duration;
 }
@@ -566,13 +581,13 @@ impl CloneReceiver for ProcessReceiver {
         check(ws, &local, &swarm_proto::clock::SystemClock, db, sender, term).map_err(|r| r.text())
     }
 
-    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64, sha256: &str) -> Result<tokio::process::Child> {
-        if !valid_sha256(sha256) {
-            bail!("the content hash is not 64 lowercase hex characters");
+    fn start(&self, ws: &Path, db: &'static str, sender: &str, term: u64, sha256: &str, nonce: &str) -> Result<tokio::process::Child> {
+        if !valid_sha256(sha256) || !valid_nonce(nonce) {
+            bail!("the content hash or the nonce is not one");
         }
         let exe = std::env::current_exe().context("this binary's path")?;
         let mut cmd = tokio::process::Command::new(exe);
-        cmd.args(["swarm", "receive", db, "--sender", sender, "--term", &term.to_string(), "--sha256", sha256])
+        cmd.args(["swarm", "receive", db, "--sender", sender, "--term", &term.to_string(), "--sha256", sha256, "--nonce", nonce])
             .env("NUCLEUS_WORKSPACE_ROOT", ws)
             .current_dir(ws)
             .stdin(std::process::Stdio::piped())
@@ -968,17 +983,23 @@ mod tests {
             db: "tasks.db".into(),
             sha256: sha.clone(),
             term: 3,
+            nonce: N.into(),
             installed,
             refusal: refusal.map(String::from),
             at_wall: 0,
         };
+        const N: &str = "0123456789abcdef0123456789abcdef";
         let ok = swarm_proto::wire::seal(&kpeer, &receipt(true, None));
-        assert_eq!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, &ok), Ok(()));
-        assert!(confirmed(&local, &stored, "node-w", "work.db", &sha, &ok).is_err(), "another database");
+        assert_eq!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, N, &ok), Ok(()));
+        assert!(confirmed(&local, &stored, "node-w", "work.db", &sha, N, &ok).is_err(), "another database");
+        // Review L6: the hash comparison; review L2: an old installed
+        // receipt for identical content does not confirm a new transfer.
+        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &"b".repeat(64), N, &ok).is_err(), "another hash");
+        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, "ffffffffffffffffffffffffffffffff", &ok).is_err(), "another transfer");
         let refused = swarm_proto::wire::seal(&kpeer, &receipt(false, Some("clone-refused: holds a permit")));
-        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, &refused).unwrap_err().contains("holds a permit"));
+        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, N, &refused).unwrap_err().contains("holds a permit"));
         let forged = swarm_proto::wire::seal(&kother, &receipt(true, None));
-        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, &forged).is_err(), "another key");
+        assert!(confirmed(&local, &stored, "node-w", "tasks.db", &sha, N, &forged).is_err(), "another key");
     }
 
     /// H3: an answer stored between the end of the transfer and the rename

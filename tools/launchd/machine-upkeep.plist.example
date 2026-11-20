@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control node
+  nucleus-swarm: every-node
+  Nucleus upkeep of this machine's own stores (ADR-049)
+
+  ADR-049 fix round of S6, N3: the session-search index and the usage refresh
+  read only this machine's transcripts and write only its own stores
+  (memory/session_index.db, memory/usage.db). With [swarm] on the distiller is
+  a control job (the primary only), so this job runs them on every node at the
+  distiller's time. With [swarm] off the distiller runs them as before and this
+  command does nothing.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>__LAUNCHD_PREFIX__.machine-upkeep</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
+        <string>machine-upkeep</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__WORKSPACE_ROOT__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TZ</key>
+        <string>__TZ__</string>
+        <key>NUCLEUS_LOG</key>
+        <string>info</string>
+        <key>PATH</key>
+        <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+    </array>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__WORKSPACE_ROOT__/memory/machine-upkeep.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WORKSPACE_ROOT__/memory/machine-upkeep.log</string>
+</dict>
+</plist>

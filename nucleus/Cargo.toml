@@ -28,6 +28,9 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 
 [dev-dependencies]
+# The swarm's integration tests run live-instance fixtures with [swarm] on
+# before the takeover half is complete (ADR-049 fix round of S6, N2).
+nucleus-core = { workspace = true, features = ["test-swarm-incomplete"] }
 sqlx = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

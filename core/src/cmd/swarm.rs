@@ -66,6 +66,9 @@ pub enum Cmd {
         /// The content hash of the sender's recorded candidate.
         #[arg(long)]
         sha256: String,
+        /// The sender's nonce for this transfer (signed into the receipt).
+        #[arg(long)]
+        nonce: String,
     },
     /// Test instances only: discard the local changes of a returning node
     /// and clear the returning state (fix round H1; refused on a live
@@ -126,11 +129,14 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
         Cmd::Report => report::run(ws).await,
         Cmd::Clock { .. } => unreachable!("handled before the settings load"),
         Cmd::Transport { .. } | Cmd::Clone { cmd: CloneCmd::Run } => anyhow::bail!("needs the settings (run through `nucleus swarm`)"),
-        Cmd::Receive { db, sender, term, sha256 } => {
+        Cmd::Receive { db, sender, term, sha256, nonce } => {
             use crate::swarm::receive;
             let local = Local::load(ws)?;
             let clock = swarm_proto::clock::SystemClock;
             let name = receive::check(ws, &local, &clock, &db, &sender, term).map_err(|r| anyhow::anyhow!(r.text()))?;
+            if !receive::valid_nonce(&nonce) {
+                anyhow::bail!("the transfer's nonce is not 32 lowercase hex characters");
+            }
             if !receive::valid_sha256(&sha256) {
                 anyhow::bail!("the content hash is not 64 lowercase hex characters");
             }
@@ -141,7 +147,7 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             let inc = receive::Incoming { db: name, sender: &sender, term, sha256: &sha256, limit, into_compare };
             let r = receive::receive(ws, &local, &clock, &inc, &receive::ToolReplica { pin }, &crate::swarm::state::NoStop).await;
             // Fix round of S4b, F2: the signed result the sender reads.
-            receive::record_receipt(ws, &local, &sender, name, &sha256, term, r.as_ref().err().map(|e| format!("{e:#}"))).await?;
+            receive::record_receipt(ws, &local, &sender, name, &sha256, term, &nonce, r.as_ref().err().map(|e| format!("{e:#}"))).await?;
             r?;
             if !into_compare {
                 // Package S10: a database moved aside at the end of a return
@@ -300,7 +306,7 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
 /// (a closed form, `receive::transport_db`), the peer and term from the
 /// environment the sender set, the stream over the peer's clone route.
 async fn transport(settings: &crate::config::Settings, words: &[String]) -> Result<()> {
-    use crate::swarm::clone::{ENV_PEER, ENV_SHA, ENV_TERM};
+    use crate::swarm::clone::{ENV_NONCE, ENV_PEER, ENV_SHA, ENV_TERM};
     let ws = settings.workspace_root()?;
     // Fix round M2: the transport carries only the sender job's clones. A
     // session, a worker task or a turn that read an agent message is refused
@@ -315,6 +321,7 @@ async fn transport(settings: &crate::config::Settings, words: &[String]) -> Resu
     let peer = std::env::var(ENV_PEER).context("the transport program needs its peer")?;
     let term: u64 = std::env::var(ENV_TERM).context("the transport program needs its term")?.parse().context("the term is a number")?;
     let sha256 = std::env::var(ENV_SHA).context("the transport program needs the candidate's hash")?;
+    let nonce = std::env::var(ENV_NONCE).context("the transport program needs the transfer's nonce")?;
     // Review L1: the transport ends at the transfer's limit, with the tool.
     let limit = settings.swarm.timing()?.clone_timeout;
     // And only while this node holds a permit for it.
@@ -324,7 +331,7 @@ async fn transport(settings: &crate::config::Settings, words: &[String]) -> Resu
         .find(|c| c.node() == peer)
         .with_context(|| format!("{peer} is not a peer in [nodes] peers"))?;
     let carry = async {
-        let up = client.clone_stream(db, term, &sha256).await?;
+        let up = client.clone_stream(db, term, &sha256, &nonce).await?;
         crate::swarm::receive::pump(up, tokio::io::stdin(), tokio::io::stdout()).await.context("carrying the clone")
     };
     tokio::time::timeout(limit, carry).await.map_err(|_| anyhow::anyhow!("the clone transport took longer than clone_timeout"))?

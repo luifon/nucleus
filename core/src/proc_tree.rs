@@ -88,6 +88,9 @@ pub const SESSION_VARS: &[&str] = &[
     ENV_AUTOMATION,
     ENV_NODE_WORKER,
     ENV_FORWARDED,
+    // Fix round of S6 (L3): a forwarded command's request id.
+    crate::swarm::forward::ENV_FORWARD_ID,
+    crate::swarm::forward::ENV_FORWARD_COMMAND,
 ];
 
 /// One process of the tree, as the classifier needs it.

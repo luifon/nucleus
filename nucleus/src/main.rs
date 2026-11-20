@@ -86,12 +86,11 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
     bail!("nucleus {name} takes no arguments (got: {})", extra.join(" "));
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Package S3: an outward act that waited at the send gate is not a
-    // failure of the command (a job's run, a CLI call): the wait is printed
-    // and the process exits 0.
-    match run_main().await {
+fn main() -> Result<()> {
+    // Keep the forwarded id before the runtime starts a thread.
+    nucleus_core::swarm::forward::take_forward_env();
+    let result = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_main());
+    match result {
         Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
             eprintln!("{e:#}");
             Ok(())
@@ -280,6 +279,10 @@ async fn run_main() -> Result<()> {
         "distiller" => {
             no_args(&name, &sub, "run one daily diary distillation pass")?;
             distiller::run(sub).await
+        }
+        "machine-upkeep" => {
+            no_args(&name, &sub, "refresh this machine's session index and usage records (with [swarm] on)")?;
+            distiller::machine_upkeep(sub).await
         }
         "discord" => {
             no_args(&name, &sub, "run the Discord bot daemon")?;

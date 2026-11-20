@@ -404,8 +404,8 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
     }
     if matches!(route, Route::SwarmCloneReceipt) {
         let r: crate::swarm::receive::ReceiptRequest = serde_json::from_str(&req.body).context("the receipt request is not one")?;
-        if crate::swarm::shared::shared_name(&r.db).is_none() || !crate::swarm::receive::valid_sha256(&r.sha256) {
-            bail!("the receipt request names no shared database and content hash");
+        if crate::swarm::shared::shared_name(&r.db).is_none() || !crate::swarm::receive::valid_sha256(&r.sha256) || !crate::swarm::receive::valid_nonce(&r.nonce) {
+            bail!("the receipt request names no shared database, content hash and nonce");
         }
         return Ok(());
     }
@@ -414,8 +414,8 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
         if crate::swarm::shared::shared_name(&r.db).is_none() {
             bail!("{} is not a shared database", r.db);
         }
-        if !crate::swarm::receive::valid_sha256(&r.sha256) {
-            bail!("the clone request's content hash is not one");
+        if !crate::swarm::receive::valid_sha256(&r.sha256) || !crate::swarm::receive::valid_nonce(&r.nonce) {
+            bail!("the clone request's content hash or nonce is not one");
         }
         return Ok(());
     }
@@ -820,7 +820,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(cand.parent().unwrap()).unwrap();
         std::fs::write(&cand, vec![7u8; 4096]).unwrap();
         let sha = crate::swarm::receive::content_sha256(&cand).unwrap();
-        let body = |sha: &str| serde_json::json!({"db": "tasks.db", "term": 3, "sha256": sha}).to_string();
+        let body = |sha: &str| serde_json::json!({"db": "tasks.db", "term": 3, "sha256": sha, "nonce": "0123456789abcdef0123456789abcdef"}).to_string();
         let sign = |b: String| {
             let p = &p;
             let key = &key;

@@ -206,7 +206,7 @@ impl Reporter<'_> {
         rs.last_seq = seq;
         rs.last_attempt_wall = Some(self.clock.wall_ms());
         save_state(&self.ws, &rs)?;
-        let list_version = stored.as_ref().and_then(|s| wire::open::<Answer>(&self.local.cfg.decider_key, self.local.instance, &s.answer).ok()).map(|a| a.list_version);
+        let list_version = stored.as_ref().and_then(|s| role::verified(&self.local, s).ok()).map(|a| a.list_version);
         let report = Report {
             node: self.local.node.clone(),
             instance_kind: self.local.instance,
@@ -255,7 +255,7 @@ impl Reporter<'_> {
         // S2-02: when this node has been named since, in this term and boot.
         let names_me = a.primary.as_deref() == Some(self.local.node.as_str());
         let earlier = prev.filter(|p| p.boot_id == boot_id).and_then(|p| {
-            let pa: Answer = wire::open(&self.local.cfg.decider_key, self.local.instance, &p.answer).ok()?;
+            let pa: Answer = role::verified(&self.local, p).ok()?;
             (pa.term == a.term && pa.primary.as_deref() == Some(self.local.node.as_str())).then_some(p.named_since_boot_ms).flatten()
         });
         let named_since_boot_ms = names_me.then(|| earlier.unwrap_or(sent_at.as_millis() as u64));

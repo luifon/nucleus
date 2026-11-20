@@ -10527,3 +10527,149 @@ changes format, so the first dashboard visit after the update needs one
 unlock; `nucleus.toml` with `promise_for` above `validity` is refused at
 load; set `NUCLEUS_TAILNET_SUFFIX` in `.env` for service checks of tailnet
 names to run on a worker.
+
+## Package S6, fix round
+
+The one review of the join (f30618f5), package S6 (1195dc4a) and the S4b fix
+round (9d99a0ac) found 2 high, 2 medium and 6 low findings. Every one was
+confirmed by reading the code at 9d99a0ac; none was wrong. One more defect
+was found while running `nucleus/tests/forward_it.rs` for package S10 (below,
+"Request ids on a new database").
+
+| Finding | Fix | Test (fails without the fix) |
+|---|---|---|
+| N1 (high) | `forward::send`: a send whose answer was lost (any failure other than a connection that was never made) is retried only at the node that received it; when that node then answers "not primary", or does not answer, the command ends with `forward-outcome-unknown`: the outcome of request `<id>` is unknown because the primary changed during the request, and the caller is told to look with the family's list command (`Command::list_command`, e.g. `nucleus reminders list`) on the new primary before running it again. The request never moves after a lost answer. A first send refused before any effect (the node answered "not primary" to the first send itself) still moves once | `swarm::tests::s4b::a_lost_answer_never_moves_the_request` (the review's timeline with two test daemons: `homelab` writes the effect, the answer is lost, the decider names `node-c`; error, `node-c` runs nothing; without the fix `node-c` runs it); `a_first_send_refusal_still_moves_once`; `every_forwarded_command_names_a_local_list_command` |
+| N2 (high) | (a) the interlock `swarm::TAKEOVER_COMPLETE` (false until the last package of the takeover half sets it; that package's acceptance flips it). While it is false, `[swarm] enabled = true` on a workspace that is not a test instance is refused at load with `swarm-incomplete: this build's takeover half is incomplete …` (`swarm::check_takeover`, called by `config::Settings::load` and `config::load_swarm`, so every command and every role check refuses). A test instance may enable it. The swarm's own tests run live-instance fixtures: core's unit tests (`cfg(test)`) and the feature `nucleus-core/test-swarm-incomplete`, which only `[dev-dependencies]` enable (the `nucleus` crate and the fault proxy); a release build does not activate it and `tools/build.sh` refuses it by name. Checked by hand with a non-test build of `nucleus` on a scratch workspace: `nucleus swarm status` and `nucleus reminders list` fail with that error. (b) the list below | `swarm::tests::s6::the_interlock_refuses_the_swarm_on_a_live_instance` |
+| N3 (medium) | (a) and (c) done, (b) open: below | the regenerated templates (`cargo test -p deploy`, drift) |
+| N4 (medium) | `db::open` no longer puts `journal_mode = WAL` in the connect options of a shared database; `gated`'s `after_connect` sets it only on the branch where the role check allowed writing (`query_only = OFF`). A node that may not write a database never sets the mode, and a pool that turns query-only stops setting it for its new connections. A read-only open carries no journal-mode setting (unchanged). The receiver's final locked step converts a replica it finds in write-ahead-log mode (`state::leave_wal`) and refuses the install by name if it stays in that mode; it never installs beside a live `-wal` | `swarm::tests::s4b::an_old_pool_does_not_put_a_replica_back_in_wal_mode` (the dashboard's open path `db::open`: pool opened as primary, its connections closed, `store_answer` naming another node, one query on the old pool: the file stays in rollback mode; it also fails when the conversion in `store_answer` is removed) |
+
+### Request ids on a new database
+
+`forward_it.rs` failed in two of three runs at 9d99a0ac (before S10): the
+repeated id ran a second time. `db.rs` installed the request-id triggers in
+`after_connect` only, before the owning module's migrations, so on a
+database the forwarded command creates (the first `reminders add` creates
+`reminders.db`) the table had no trigger and the request id was not
+written; the run passed only when the write happened on a connection opened
+after the migration. The review's L3 names the same gap. Fix: `before_acquire`
+creates the triggers again (`CREATE TEMP TRIGGER IF NOT EXISTS`) on every
+hand-out that may write, so a table created on a connection gets its trigger
+before that connection's next write. Test:
+`swarm::tests::s4b::a_forwarded_write_carries_its_id_on_a_new_database` (one
+connection creates the table, is returned and writes; the row is beside the
+effect; fails without the fix); `forward_it.rs` passes.
+
+### The low findings
+
+- L1: `promise::key_from_answer`, `promise::names_me_at_or_above`, the list
+  version in the report and the previous answer's "named since" read the
+  stored answer through `role::verified` (signature, this node, highest
+  term). `report.rs`'s check of a new answer from the decider reads that
+  answer, not the stored file, and stays.
+- L2: each transfer carries a random nonce (`clone::ENV_NONCE` to the
+  transport, `CloneRequest.nonce`, `swarm receive --nonce`); the receiver
+  signs it into `CloneReceipt.nonce` and stores it (`memory/swarm.db`
+  migration 6); the receipt route and `receive::confirmed` accept only the
+  receipt with the transfer's own nonce, so an old installed receipt for
+  identical content does not confirm a refused transfer. The signer refuses
+  a clone or receipt request without a nonce of 32 hex characters. Test:
+  `swarm::receive::tests` (`confirmed` with another hash and with another
+  nonce: refused).
+- L3: the binary reads `NUCLEUS_FORWARD_ID` and `NUCLEUS_FORWARD_COMMAND` once
+  at the start of `main`, before the runtime starts a thread, and removes
+  both from its environment (`forward::take_forward_env`); both are also in
+  `proc_tree::SESSION_VARS`, which the task worker and every session remove.
+  No process a forwarded command starts records the id.
+- L4: not changed in this round, as the review says: the permit's deadline
+  is passed to the control tick with package S3 (the send gate), which ends
+  the tick at the next unit of work.
+- L5: stated, not changed (package S7): after an install by rename, a
+  connection opened before it reads the replaced file until it is closed:
+  on a worker the dashboard's pool connections at most sqlx's
+  `max_lifetime` of 30 minutes (`idle_timeout` 10 minutes), the WhatsApp
+  package's connections for the life of the process.
+- L6: the four mutations that no test caught now fail a test: a job's class
+  flipped (`swarm::tests::s6::the_control_jobs_are_these`, a fixed list of
+  the control jobs), the receipt's hash check (`swarm::receive::tests`), the
+  conversion in `store_answer` (`an_old_pool_does_not_put_a_replica_back_in_wal_mode`),
+  the role lock in `admit_write` (`swarm::tests::s4b::admit_write_waits_for_the_role_lock`:
+  a hand-out started while another holder keeps the lock and stores an
+  answer naming another node is refused). The trigger removal is caught in
+  core now (`a_forwarded_write_carries_its_id_on_a_new_database`). The
+  mutations of the lock, the conversion, the trigger step and the hash check
+  were applied and the named test failed; the class flip changes the
+  generated list, which the fixed list compares in full.
+
+### N2 (b): what a worker does wrongly on this branch with `[swarm]` on
+
+The interlock keeps a live instance from turning the swarm on. With it on (a
+test instance), a worker on this branch:
+
+1. installs and starts every job, also `discord`, `whatsapp`,
+   `nucleus-dashboard` and `bot-restart`, which a node install without the
+   swarm does not install;
+2. runs `discord`: it connects to the gateway with the primary's token,
+   answers every message it handles (each message gets two replies and two
+   Claude sessions, one per node) and starts sessions; its `venue_turns`
+   write fails on the read-only replica and only logs a warning;
+3. runs `whatsapp`: it starts, and connects when that node has its own
+   linked-device state; S4 refuses its writes, so the outbound drain fails at
+   `claimForSend` before any send, and an inbound handler that writes first
+   fails;
+4. runs `nucleus-dashboard`: on a node that was never primary it opens the
+   shared databases read-only and its write routes fail with S4's error;
+5. runs `bot-restart`, which restarts the worker's running bots every day;
+6. lets a control tick that started with a permit act until it ends (L4).
+
+Items 1–3 and 5 are closed by package S7 (resident processes: the bots run
+only on the primary) and item 2's and 3's sends also by the send gate
+(package S3, on the main branch); item 6 by package S3. The main builder
+verifies each at the join.
+
+### N3: work of this machine and work of the primary
+
+The distiller's steps:
+
+| Step | Reads | Writes | Runs |
+|---|---|---|---|
+| metabolism | the diaries, T2 memory | T2 memory, the vault, `chore_state.db` (watermarks) | control (the primary) |
+| contemplation | the diaries | the vault | control |
+| session index maintenance | this machine's transcripts | `memory/session_index.db` (per machine) | every node: the `machine-upkeep` job |
+| usage refresh | this machine's transcripts and logs | `memory/usage.db` (per machine) | every node: the `machine-upkeep` job |
+
+`machine-upkeep` (`tools/jobs.toml`, `swarm = "every-node"`, roles control
+and node, calendar 04:00, the distiller's time) runs `nucleus
+machine-upkeep`, the last two steps. With `[swarm]` off the distiller runs
+them after contemplation exactly as before and `nucleus machine-upkeep`
+does nothing (one line); with it on the distiller skips them and the job
+runs them on every node at 04:00.
+
+The skill learner's passes:
+
+| Pass | Reads | Writes | Runs |
+|---|---|---|---|
+| transcript sweep (live and backfill) | this machine's session transcripts | suggestions and the review ledger (which turns were reviewed) in `skill_learner.db` | needed on every node; control only on this branch (open item) |
+| candidate workflows (promote) | candidates in `skill_learner.db` | suggestions | control |
+| automatic transitions, skill use retention | `skill_learner.db`, the skill files | the skill files, `skill_learner.db` | control (the skill files are the primary's) |
+| gap detection | the primary's diaries | suggestions | control |
+| curator | the agent-created skills | suggestions | control |
+| knowledge reviews (ADR-042): work log | the profiles' pipeline results | knowledge suggestions | control |
+| knowledge reviews (ADR-042): the operator's own sessions | this machine's transcripts in repositories with an engineer | knowledge suggestions | needed on every node; control only on this branch (open item) |
+
+Open item (N3 b): the transcript sweep and the operator-session knowledge
+review need to run on every node. Their suggestions could go through S4b's
+forwarded `skills suggest` and `agents knowledge suggest`, but the sweep also
+writes its review ledger and its candidate rows into the shared
+`skill_learner.db`, which no forwarded command writes. It needs a new
+forwarded family (or a per-machine ledger and a forwarded filing of the
+candidates). Until then a worker's sessions are not reviewed; after the move
+of the operator's sessions to a worker (ruling D-S4.1) that loses their
+suggestions.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: the new job `machine-upkeep` is installed on
+every machine and does nothing; the distiller runs as before; the receipt
+store's migration 6 runs only where the swarm store is opened. A live
+instance with `[swarm] enabled = true` no longer loads (the interlock).
+Both nodes need this build for the clone nonce.

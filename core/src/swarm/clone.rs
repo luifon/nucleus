@@ -53,6 +53,8 @@ pub const ENV_PEER: &str = "NUCLEUS_CLONE_PEER";
 pub const ENV_TERM: &str = "NUCLEUS_CLONE_TERM";
 /// The candidate's content hash, for the transport's request.
 pub const ENV_SHA: &str = "NUCLEUS_CLONE_SHA256";
+/// Fix round of S6 (L2): the transfer's nonce, for the transport program.
+pub const ENV_NONCE: &str = "NUCLEUS_CLONE_NONCE";
 /// The candidate folder's name under `memory/swarm/sent/<peer>/`.
 pub const CANDIDATE_DIR: &str = "candidate";
 /// The release date of SQLite 3.50.0, the first version whose
@@ -139,10 +141,10 @@ pub trait Transfer: Send + Sync {
     async fn copy_local(&self, origin: &Path, kept: &Path, limit: Duration) -> Result<()>;
     /// Sync `<dir>/<db>` (the candidate) with content hash `sha256` to
     /// `peer` within `limit`.
-    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()>;
+    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, nonce: &str, limit: Duration) -> Result<()>;
     /// The peer's signed receipt that it installed `db` with `sha256`
     /// (fix round of S4b, F2); `Err` names why not (a refusal, no receipt).
-    async fn confirm(&self, peer: &str, db: &str, sha256: &str) -> Result<()>;
+    async fn confirm(&self, peer: &str, db: &str, sha256: &str, nonce: &str) -> Result<()>;
 }
 
 /// The pinned tool and the transport program.
@@ -203,7 +205,7 @@ impl Transfer for ToolTransfer {
         run_limited(cmd, limit, "the local copy").await
     }
 
-    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, limit: Duration) -> Result<()> {
+    async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, nonce: &str, limit: Duration) -> Result<()> {
         let db = super::shared::shared_name(db).context("not a shared database")?;
         let mut cmd = self.pin.command()?;
         cmd.current_dir(dir)
@@ -217,16 +219,17 @@ impl Transfer for ToolTransfer {
             .env(ENV_PEER, peer)
             .env(ENV_TERM, term.to_string())
             .env(ENV_SHA, sha256)
+            .env(ENV_NONCE, nonce)
             .env("NUCLEUS_WORKSPACE_ROOT", &self.ws);
         run_limited(cmd, limit, "the clone transfer").await
     }
 
-    async fn confirm(&self, peer: &str, db: &str, sha256: &str) -> Result<()> {
+    async fn confirm(&self, peer: &str, db: &str, sha256: &str, nonce: &str) -> Result<()> {
         let client = self.clients.iter().find(|c| c.node() == peer).with_context(|| format!("{peer} is not in [nodes] peers"))?;
-        let signed = client.clone_receipt(db, sha256).await?.with_context(|| format!("{peer} recorded no receipt for this transfer"))?;
+        let signed = client.clone_receipt(db, sha256, nonce).await?.with_context(|| format!("{peer} recorded no receipt for this transfer"))?;
         let local = super::role::Local::load(&self.ws)?;
         let stored = super::role::load(&self.ws).map_err(anyhow::Error::msg)?.context("no stored answer")?;
-        super::receive::confirmed(&local, &stored, peer, db, sha256, &signed).map_err(anyhow::Error::msg)
+        super::receive::confirmed(&local, &stored, peer, db, sha256, nonce, &signed).map_err(anyhow::Error::msg)
     }
 }
 
@@ -297,10 +300,13 @@ impl<'a> Sender<'a> {
                         return out;
                     }
                 };
-                let sent = match self.transfer.send(peer, db, &cand_dir, permit.term(), &sha, self.limit).await {
+                // A new nonce per transfer: only this transfer's receipt
+                // confirms it (fix round of S6, L2).
+                let nonce = crate::approvals::random_hex(16).unwrap_or_default();
+                let sent = match self.transfer.send(peer, db, &cand_dir, permit.term(), &sha, &nonce, self.limit).await {
                     // Only the receiver's installed receipt makes the
                     // candidate what the peer has (fix round of S4b, F2).
-                    Ok(()) => self.transfer.confirm(peer, db, &sha).await,
+                    Ok(()) => self.transfer.confirm(peer, db, &sha, &nonce).await,
                     Err(e) => Err(e),
                 };
                 match sent {
@@ -402,7 +408,7 @@ mod tests {
             std::fs::copy(origin, kept)?;
             Ok(())
         }
-        async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, _limit: Duration) -> Result<()> {
+        async fn send(&self, peer: &str, db: &str, dir: &Path, term: u64, sha256: &str, _nonce: &str, _limit: Duration) -> Result<()> {
             assert_eq!(super::super::receive::content_sha256(&dir.join(db)).unwrap(), sha256, "the request names the candidate's hash");
             if *self.fail.lock().unwrap() {
                 bail!("the transfer failed");
@@ -413,7 +419,7 @@ mod tests {
             self.sends.lock().unwrap().push((peer.into(), db.into(), term));
             Ok(())
         }
-        async fn confirm(&self, _peer: &str, _db: &str, _sha256: &str) -> Result<()> {
+        async fn confirm(&self, _peer: &str, _db: &str, _sha256: &str, _nonce: &str) -> Result<()> {
             match self.refuse.lock().unwrap().clone() {
                 Some(why) => bail!("the receiver refused: {why}"),
                 None => Ok(()),
@@ -709,7 +715,7 @@ mod tests {
             t.copy_local(&origin, &kept_dir.join("tasks.db"), Duration::from_secs(20)).await.unwrap();
             fold_log(&kept_dir.join("tasks.db")).await.unwrap();
             let sha = crate::swarm::receive::content_sha256(&kept_dir.join("tasks.db")).unwrap();
-            t.send("node-b", "tasks.db", &kept_dir, 7, &sha, Duration::from_secs(20)).await.unwrap();
+            t.send("node-b", "tasks.db", &kept_dir, 7, &sha, &"0".repeat(32), Duration::from_secs(20)).await.unwrap();
             // The replica the real protocol wrote has the candidate's
             // content hash (what the receiver confirms).
             assert_eq!(crate::swarm::receive::content_sha256(&remote.join("tasks.db")).unwrap(), sha);

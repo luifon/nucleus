@@ -158,6 +158,22 @@ calendar = [{ hour = 4, minute = 0 }]
 log = "distiller.log"
 
 [[job]]
+name = "machine-upkeep"
+description = "Nucleus upkeep of this machine's own stores (ADR-049)"
+roles = ["control", "node"]
+swarm = "every-node"
+notes = """
+ADR-049 fix round of S6, N3: the session-search index and the usage refresh
+read only this machine's transcripts and write only its own stores
+(memory/session_index.db, memory/usage.db). With [swarm] on the distiller is
+a control job (the primary only), so this job runs them on every node at the
+distiller's time. With [swarm] off the distiller runs them as before and this
+command does nothing."""
+command = ["{bin}", "machine-upkeep"]
+calendar = [{ hour = 4, minute = 0 }]
+log = "machine-upkeep.log"
+
+[[job]]
 name = "skill-gap-learner"
 description = "Nucleus skill-gap learner (ADR-017)"
 roles = ["control"]

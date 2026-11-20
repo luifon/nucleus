@@ -516,6 +516,9 @@ pub struct CloneReceipt {
     pub db: String,
     pub sha256: String,
     pub term: u64,
+    /// Fix round of S6 (L2): the sender's random value for this transfer;
+    /// a receipt confirms only the transfer that carried it.
+    pub nonce: String,
     pub installed: bool,
     pub refusal: Option<String>,
     pub at_wall: i64,

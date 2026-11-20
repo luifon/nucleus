@@ -1213,7 +1213,7 @@ async fn swarm_clone(State(state): State<Arc<NodeState>>, axum::Extension(Caller
             return err(StatusCode::FORBIDDEN, why);
         }
     };
-    let mut child = match state.clone_receiver.start(&ws, db, &caller, r.term, &r.sha256) {
+    let mut child = match state.clone_receiver.start(&ws, db, &caller, r.term, &r.sha256, &r.nonce) {
         Ok(c) => c,
         Err(e) => return internal(e),
     };
@@ -1271,14 +1271,14 @@ async fn swarm_clone_receipt(
     axum::Extension(CallerName(caller)): axum::Extension<CallerName>,
     body: axum::body::Bytes,
 ) -> Response {
-    use crate::swarm::receive::{valid_sha256, ReceiptRequest};
+    use crate::swarm::receive::{valid_nonce, valid_sha256, ReceiptRequest};
     let Ok(r) = serde_json::from_slice::<ReceiptRequest>(&body) else {
         return err(StatusCode::BAD_REQUEST, "not a receipt request");
     };
-    if crate::swarm::shared::shared_name(&r.db).is_none() || !valid_sha256(&r.sha256) {
-        return err(StatusCode::BAD_REQUEST, "not a shared database and a content hash");
+    if crate::swarm::shared::shared_name(&r.db).is_none() || !valid_sha256(&r.sha256) || !valid_nonce(&r.nonce) {
+        return err(StatusCode::BAD_REQUEST, "not a shared database, a content hash and a nonce");
     }
-    match crate::swarm::store::receipt(&state.workspace_root, &caller, &r.db, &r.sha256).await {
+    match crate::swarm::store::receipt(&state.workspace_root, &caller, &r.db, &r.sha256, &r.nonce).await {
         Ok(Some(text)) => match serde_json::from_str::<crate::swarm::wire::Signed>(&text) {
             Ok(s) => Json(serde_json::json!({ "signed": s })).into_response(),
             Err(e) => internal(e.into()),

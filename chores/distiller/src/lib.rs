@@ -156,8 +156,36 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 
     metabolism(&workspace_root, &diary_root, &settings).await?;
     contemplation(&workspace_root, &diary_root, &settings).await?;
-    session_index_maintenance(&workspace_root, &settings).await;
-    usage_maintenance(&workspace_root, &settings).await;
+    // ADR-049 fix round of S6, N3: the upkeep of this machine's own stores.
+    // With [swarm] off it runs here, as before; with it on the distiller is
+    // a control job (the primary only) and the every-node `machine-upkeep`
+    // job runs it on each node at the same time.
+    if !settings.swarm.enabled {
+        machine_steps(&workspace_root, &settings).await;
+    }
+    Ok(())
+}
+
+/// The steps that read only this machine's files and write only its own
+/// stores: the session-search index (`memory/session_index.db`) and the
+/// usage refresh (`memory/usage.db`).
+async fn machine_steps(workspace_root: &Path, settings: &Settings) {
+    session_index_maintenance(workspace_root, settings).await;
+    usage_maintenance(workspace_root, settings).await;
+}
+
+/// `nucleus machine-upkeep` (the every-node `machine-upkeep` job, ADR-049
+/// fix round of S6, N3): this machine's own upkeep when `[swarm]` is on.
+/// With it off the distiller runs these steps and this command does nothing.
+pub async fn machine_upkeep(_args: Vec<std::ffi::OsString>) -> Result<()> {
+    nucleus_core::init_tracing();
+    let settings = Settings::load().context("loading settings")?;
+    if !settings.swarm.enabled {
+        eprintln!("machine-upkeep: [swarm] is off; the distiller runs this machine's upkeep");
+        return Ok(());
+    }
+    let workspace_root = settings.workspace_root()?;
+    machine_steps(&workspace_root, &settings).await;
     Ok(())
 }
 

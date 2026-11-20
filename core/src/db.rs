@@ -97,20 +97,30 @@ fn gated(path: &Path, writes_shared: bool) -> Result<SqlitePoolOptions> {
         }
     };
     let (r1, r2) = (root.clone(), root);
+    let (path1, path2) = (path.to_path_buf(), path.to_path_buf());
     Ok(SqlitePoolOptions::new()
         .after_connect(move |conn, _| {
             let r = check(&r1);
             let root = r1.clone();
+            let root2 = r1.clone();
+            let p1 = path1.clone();
             Box::pin(async move {
                 r?;
                 if writes_shared {
                     let mode = role(root).await;
                     sqlx::query(&format!("PRAGMA query_only = {mode}")).execute(&mut *conn).await?;
-                    // Fix round of S4b, F1: a forwarded command's writes
-                    // carry its request id in the same transaction.
                     if mode == "OFF" {
-                        if let Some((id, command)) = crate::swarm::forward::forwarded_id() {
-                            crate::swarm::forward::record_writes(conn, &id, &command).await?;
+                        // Fix round of S6, N4: the write-ahead log is set
+                        // only by a connection that may write; a node that
+                        // may not write never puts a replica back in it.
+                        sqlx::query("PRAGMA journal_mode = WAL").execute(&mut *conn).await?;
+                        // Fix round of S4b, F1: a forwarded command's
+                        // writes carry its request id in the same
+                        // transaction.
+                        if let Some((id, command)) = crate::swarm::forward::forwarded_id(&root2) {
+                            if !crate::swarm::forward::is_migrating(&p1) {
+                                crate::swarm::forward::record_writes(conn, &id, &command).await?;
+                            }
                         }
                     }
                 }
@@ -120,11 +130,26 @@ fn gated(path: &Path, writes_shared: bool) -> Result<SqlitePoolOptions> {
         .before_acquire(move |conn, _| {
             let r = check(&r2);
             let root = r2.clone();
+            let root2 = r2.clone();
+            let p2 = path2.clone();
             Box::pin(async move {
                 r?;
                 if writes_shared {
                     let mode = role(root).await;
                     sqlx::query(&format!("PRAGMA query_only = {mode}")).execute(&mut *conn).await?;
+                    // Fix round of S6 (L3): the tables a store created on
+                    // this connection after it opened (its first use)
+                    // get their request-id triggers too, before the next
+                    // write.
+                    if mode == "OFF" {
+                        if let Some((id, command)) = crate::swarm::forward::forwarded_id(&root2) {
+                            if crate::swarm::forward::is_migrating(&p2) {
+                                crate::swarm::forward::drop_record_triggers(conn).await?;
+                            } else {
+                                crate::swarm::forward::record_writes(conn, &id, &command).await?;
+                            }
+                        }
+                    }
                 }
                 Ok(true)
             })
@@ -154,12 +179,17 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         tracing::debug!(db = %path.display(), why = %np, "db: a shared database opens read-only on this node");
         return connect_read_only(path, true).await;
     }
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+    let shared = crate::swarm::shared::is_shared(path);
+    let mut opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .create_if_missing(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = gated(path, crate::swarm::shared::is_shared(path))?.connect_with(opts).await?;
+    // Fix round of S6, N4: a shared database's journal mode is set in
+    // `gated`'s hook, only on a connection that may write it.
+    if !shared || crate::restore_gate::root_of_db(path).is_none() {
+        opts = opts.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+    }
+    let pool = gated(path, shared)?.connect_with(opts).await?;
     Ok(pool)
 }
 

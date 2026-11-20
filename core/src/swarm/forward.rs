@@ -97,6 +97,25 @@ pub enum Command {
     AgentsKnowledgeAcceptAuto,
 }
 
+impl Command {
+    /// The family's command that lists what this command changes (named in
+    /// the "outcome unknown" error, N1).
+    pub fn list_command(&self) -> &'static str {
+        use Command::*;
+        match self {
+            RemindersAdd | RemindersSetCondition | RemindersSetFallback | RemindersSetTitle | RemindersCancel | RemindersPause | RemindersResume => "nucleus reminders list",
+            TasksStart | TasksCancel => "nucleus tasks list",
+            WorkStart | WorkReply | WorkApprovePlan | WorkCancel | WorkRetry | WorkRelease => "nucleus work list",
+            IntakeWords => "nucleus intake latest",
+            SkillsSuggest | SkillsRevert | SkillsAccept | SkillsReject | SkillsEdit => "nucleus skills suggestions list",
+            AgentsKnowledgeAccept | AgentsKnowledgeReject | AgentsKnowledgeEdit | AgentsKnowledgeSuggest | AgentsKnowledgeAcceptAuto => "nucleus agents knowledge list",
+            AgentsReviewDecide => "nucleus agents review list",
+            EventsEmit => "nucleus events list",
+            ModelsRecommendationDismiss => "nucleus models recommendation show",
+        }
+    }
+}
+
 /// How one subcommand runs on a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -543,18 +562,59 @@ pub const ENV_FORWARD_ID: &str = "NUCLEUS_FORWARD_ID";
 /// The forwarded command's name ([`Command`]'s serialized form).
 pub const ENV_FORWARD_COMMAND: &str = "NUCLEUS_FORWARD_COMMAND";
 
-/// The forwarded request id of this process, when it is a forwarded
-/// command's process (`crate::db` asks it at each write connection).
-pub fn forwarded_id() -> Option<(String, String)> {
+fn read_forward_env() -> Option<(String, String)> {
     let id = std::env::var(ENV_FORWARD_ID).ok().filter(|i| valid_id(i))?;
     let cmd = std::env::var(ENV_FORWARD_COMMAND).ok().filter(|c| !c.is_empty() && c.chars().all(|x| x.is_ascii_lowercase() || x == '-'))?;
     Some((id, cmd))
+}
+
+static FORWARDED: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+
+/// Fix round of S6 (L3): at the start of the binary, before any thread or
+/// child process: keep this process's forwarded request id and remove both
+/// variables from its environment, so no process it starts (the task
+/// worker of a forwarded `tasks start`, a session) records the id with its
+/// own writes.
+pub fn take_forward_env() {
+    let _ = FORWARDED.set(read_forward_env());
+    std::env::remove_var(ENV_FORWARD_ID);
+    std::env::remove_var(ENV_FORWARD_COMMAND);
+}
+
+#[cfg(test)]
+static TEST_FORWARDED: std::sync::Mutex<Vec<(PathBuf, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: the forwarded request id of the databases under `root`.
+#[cfg(test)]
+pub fn set_forwarded_for_test(root: &Path, id: &str, command: &str) {
+    TEST_FORWARDED.lock().unwrap().push((root.to_path_buf(), id.into(), command.into()));
+}
+
+/// The forwarded request id of this process, when it is a forwarded
+/// command's process (`crate::db` asks it at each write connection of a
+/// database under `root`).
+pub fn forwarded_id(root: &Path) -> Option<(String, String)> {
+    #[cfg(test)]
+    if let Some((_, i, c)) = TEST_FORWARDED.lock().unwrap().iter().find(|(r, _, _)| r == root) {
+        return Some((i.clone(), c.clone()));
+    }
+    let _ = root;
+    FORWARDED.get_or_init(read_forward_env).clone()
 }
 
 /// On a writable connection of a forwarded command's process: create the
 /// request table and a temporary trigger per table and operation that
 /// records the id with the write.
 pub async fn record_writes(conn: &mut sqlx::SqliteConnection, id: &str, command: &str) -> sqlx::Result<()> {
+    // A trigger whose table was dropped since is removed first.
+    let orphans: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE 'swarm_fwd_%' AND tbl_name NOT IN (SELECT name FROM main.sqlite_master WHERE type = 'table')",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for t in orphans {
+        sqlx::query(&format!("DROP TRIGGER IF EXISTS temp.\"{t}\"")).execute(&mut *conn).await?;
+    }
     sqlx::query(&format!(
         "CREATE TABLE IF NOT EXISTS main.{REQUEST_TABLE} (id TEXT PRIMARY KEY, command TEXT NOT NULL, at_wall INTEGER NOT NULL, outcome TEXT)"
     ))
@@ -580,6 +640,42 @@ pub async fn record_writes(conn: &mut sqlx::SqliteConnection, id: &str, command:
             .execute(&mut *conn)
             .await?;
         }
+    }
+    Ok(())
+}
+
+static MIGRATING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While the value lives, the database at `path` migrates in this process
+/// (`crate::migrate::migrate_steps`).
+pub struct Migrating(PathBuf);
+
+impl Drop for Migrating {
+    fn drop(&mut self) {
+        let mut m = MIGRATING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = m.iter().position(|p| *p == self.0) {
+            m.remove(i);
+        }
+    }
+}
+
+/// Mark the database at `path` as migrating in this process.
+pub fn migrating(path: &Path) -> Migrating {
+    MIGRATING.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf());
+    Migrating(path.to_path_buf())
+}
+
+/// Whether the database at `path` migrates in this process now.
+pub fn is_migrating(path: &Path) -> bool {
+    MIGRATING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path)
+}
+
+/// Drop every request-id trigger on this connection (during a migration;
+/// `crate::migrate`, `crate::db`).
+pub async fn drop_record_triggers(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<()> {
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE 'swarm_fwd_%'").fetch_all(&mut *conn).await?;
+    for t in names {
+        sqlx::query(&format!("DROP TRIGGER IF EXISTS temp.\"{t}\"")).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -1005,6 +1101,10 @@ pub enum ForwardError {
     PrimaryRefused { primary: String, why: String },
     /// A forwarded command's own process is never forwarded again.
     Chained,
+    /// Fix round of S6, N1: the answer to a send was lost and the node that
+    /// received it no longer answers as primary (or not at all): the command
+    /// may have run there. The request is never moved to another node.
+    OutcomeUnknown { asked: String, id: String, list: &'static str, why: String },
 }
 
 impl std::fmt::Display for ForwardError {
@@ -1022,6 +1122,10 @@ impl std::fmt::Display for ForwardError {
             Self::InProgress(p) => write!(f, "forward-in-progress: {p} runs this request or ended it without an outcome; it is not run again"),
             Self::PrimaryRefused { primary, why } => write!(f, "forward-refused: the primary {primary} refused the command: {why}"),
             Self::Chained => write!(f, "forward-refused: this node is not the primary and a forwarded command is not forwarded again"),
+            Self::OutcomeUnknown { asked, id, list, why } => write!(
+                f,
+                "forward-outcome-unknown: the outcome of request {id} is unknown because the primary changed during the request: {asked} received it, its answer was lost, and it now answers {why}; the command may have run there. Look with `{list}` on the new primary before you run it again"
+            ),
         }
     }
 }
@@ -1117,13 +1221,18 @@ pub fn named_primary(ws: &Path) -> std::result::Result<String, ForwardError> {
 pub async fn send(r: &Request, primary: &str, clients: &[crate::node::client::NodeClient], limit: Duration) -> std::result::Result<Answer, ForwardError> {
     use crate::node::client::NodeAnswered;
     let mut target = primary.to_string();
-    let (mut moved, mut resent) = (false, false);
+    let (mut moved, mut resent, mut lost) = (false, false, false);
+    let unknown = |asked: &str, why: String| ForwardError::OutcomeUnknown { asked: asked.to_string(), id: r.id.clone(), list: r.command.list_command(), why };
     loop {
         let client = clients.iter().find(|c| c.node() == target).ok_or_else(|| ForwardError::NotAPeer(target.clone()))?;
         match client.forward(r, limit + Duration::from_secs(15)).await {
             Ok(a) => return Ok(a),
             Err(e) => match e.downcast_ref::<NodeAnswered>() {
                 Some(n) if n.status == 409 && n.message.starts_with(IN_PROGRESS) => return Err(ForwardError::InProgress(target)),
+                // N1: a send whose answer was lost is retried only at the
+                // node that received it; that node no longer being primary
+                // leaves the outcome unknown, and the request does not move.
+                Some(n) if n.status == 409 && lost => return Err(unknown(&target, format!("\"{}\"", n.message))),
                 Some(n) if n.status == 409 => match parse_not_primary(&n.message) {
                     Some(Some(other)) if !moved && other != target => {
                         moved = true;
@@ -1134,12 +1243,22 @@ pub async fn send(r: &Request, primary: &str, clients: &[crate::node::client::No
                 Some(n) => return Err(ForwardError::PrimaryRefused { primary: target, why: n.message.clone() }),
                 None if !resent => {
                     resent = true;
+                    // A connection that was never made delivered nothing;
+                    // any other failure may have lost the answer of a run.
+                    lost = !never_connected(&e);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
+                None if lost || !never_connected(&e) => return Err(unknown(&target, format!("nothing ({e:#})"))),
                 None => return Err(ForwardError::Unreachable { primary: target, why: format!("{e:#}") }),
             },
         }
     }
+}
+
+/// Whether a failed call never reached the node (the connection itself
+/// failed), so the request was not delivered.
+fn never_connected(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect()))
 }
 
 /// At the start of `nucleus <family> <args…>`: run as usual, run on the

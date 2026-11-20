@@ -22,6 +22,30 @@ pub mod promise;
 pub mod report;
 pub mod role;
 pub mod shared;
+/// ADR-049 fix round of S6, N2: whether this build's takeover half is
+/// complete. False until the last package of the takeover half sets it (its
+/// acceptance flips it). While it is false, `[swarm] enabled = true` is
+/// refused at load on a workspace that is not a test instance
+/// ([`check_takeover`]): with a partial build a worker would still run the
+/// resident control jobs (the bots) with no role gate.
+pub const TAKEOVER_COMPLETE: bool = false;
+
+/// The load check of [`TAKEOVER_COMPLETE`]. `test_build`: core's own unit
+/// tests and the `test-swarm-incomplete` feature (dev-dependencies only).
+pub fn check_takeover(enabled: bool, test_instance: bool, complete: bool, test_build: bool) -> anyhow::Result<()> {
+    if enabled && !test_instance && !complete && !test_build {
+        anyhow::bail!(
+            "swarm-incomplete: this build's takeover half is incomplete; [swarm] enabled = true is refused on a workspace that is not a test instance ([instance] test = true)"
+        );
+    }
+    Ok(())
+}
+
+/// [`check_takeover`] for this build.
+pub fn check_takeover_here(enabled: bool, test_instance: bool) -> anyhow::Result<()> {
+    check_takeover(enabled, test_instance, TAKEOVER_COMPLETE, cfg!(any(test, feature = "test-swarm-incomplete")))
+}
+
 pub mod rules;
 pub mod compare;
 pub mod changes;
@@ -61,4 +85,5 @@ mod s2b_tests;
 #[cfg(test)]
 mod sim_tests;
 #[cfg(test)]
+#[path = "s10/tests.rs"]
 mod s10_tests;

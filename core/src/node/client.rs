@@ -266,13 +266,13 @@ impl NodeClient {
     /// over the connection: the bytes the tool's replica side exchanges.
     /// The request is signed like every call; the node answers 101 or a
     /// refusal with its reason.
-    pub async fn clone_stream(&self, db: &str, term: u64, sha256: &str) -> Result<reqwest::Upgraded> {
+    pub async fn clone_stream(&self, db: &str, term: u64, sha256: &str, nonce: &str) -> Result<reqwest::Upgraded> {
         use crate::swarm::receive::{CloneRequest, UPGRADE_PROTOCOL};
         let path = "/v1/swarm/clone";
         let addr = self.addr()?;
         self.verify_peer(addr).await?;
         self.require_same_instance().await?;
-        let bytes = serde_json::to_vec(&CloneRequest { db: db.to_string(), term, sha256: sha256.to_string() })?;
+        let bytes = serde_json::to_vec(&CloneRequest { db: db.to_string(), term, sha256: sha256.to_string(), nonce: nonce.to_string() })?;
         let signed = self
             .signer
             .sign(&SignRequest {
@@ -326,12 +326,12 @@ impl NodeClient {
 
     /// ADR-049 S5, fix round of S4b F2: this node's signed result for our
     /// transfer of `db` with `sha256` (None when it recorded none).
-    pub async fn clone_receipt(&self, db: &str, sha256: &str) -> Result<Option<crate::swarm::wire::Signed>> {
+    pub async fn clone_receipt(&self, db: &str, sha256: &str, nonce: &str) -> Result<Option<crate::swarm::wire::Signed>> {
         #[derive(serde::Deserialize)]
         struct Back {
             signed: Option<crate::swarm::wire::Signed>,
         }
-        let r = crate::swarm::receive::ReceiptRequest { db: db.to_string(), sha256: sha256.to_string() };
+        let r = crate::swarm::receive::ReceiptRequest { db: db.to_string(), sha256: sha256.to_string(), nonce: nonce.to_string() };
         let back: Option<Back> = self.call(reqwest::Method::POST, "/v1/swarm/clone/receipt", Some(serde_json::to_value(&r)?), Duration::from_secs(15)).await?;
         Ok(back.and_then(|b| b.signed))
     }
@@ -737,6 +737,18 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    /// [`client`] for a node other than `homelab` (its peer name is the
+    /// first label of `node_identity`).
+    pub(crate) fn client_named(addr: SocketAddr, signer: Arc<Signer>, node_identity: &str, caller: &str) -> NodeClient {
+        let mut ids = Fixed::default();
+        let host: String = node_identity.split('.').next().unwrap().into();
+        ids.peers.insert(addr.ip(), PeerIdentity { node: node_identity.into(), stable_id: String::new(), host: host.clone(), login: Some(OPERATOR_LOGIN.into()), tags: vec![] });
+        let mut peer = test_peer(addr);
+        peer.name = host;
+        peer.tailscale_node = node_identity.into();
+        NodeClient::new(peer, caller.into(), Arc::new(LocalKey(signer)), Arc::new(ids)).unwrap().allow_any_address()
+    }
+
     /// ADR-049 S5: the clone route through the signed client. A refused
     /// request gets the receiver's reason and starts nothing; an accepted
     /// one takes over the connection and carries the bytes both ways (a
@@ -754,7 +766,7 @@ pub(crate) mod tests {
                 }
                 crate::swarm::shared::shared_name(db).ok_or_else(|| "clone-refused: not shared".to_string())
             }
-            fn start(&self, _ws: &std::path::Path, db: &'static str, sender: &str, term: u64, _sha256: &str) -> Result<tokio::process::Child> {
+            fn start(&self, _ws: &std::path::Path, db: &'static str, sender: &str, term: u64, _sha256: &str, _nonce: &str) -> Result<tokio::process::Child> {
                 self.started.lock().unwrap().push((db.into(), sender.into(), term));
                 Ok(tokio::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn()?)
             }
@@ -770,14 +782,14 @@ pub(crate) mod tests {
             let addr = start(state.with_clone_receiver(echo.clone())).await;
             let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
             // Refused: the reason, and nothing started.
-            let e = c.clone_stream("tasks.db", 3, &"a".repeat(64)).await.unwrap_err();
+            let e = c.clone_stream("tasks.db", 3, &"a".repeat(64), &"0".repeat(32)).await.unwrap_err();
             let answered = e.downcast_ref::<NodeAnswered>().unwrap();
             assert_eq!(answered.status, 403);
             assert!(answered.message.contains("lower than 4"), "{}", answered.message);
-            assert!(c.clone_stream("approvals.db", 9, &"a".repeat(64)).await.is_err());
+            assert!(c.clone_stream("approvals.db", 9, &"a".repeat(64), &"0".repeat(32)).await.is_err());
             assert!(echo.started.lock().unwrap().is_empty());
             // Accepted: the bytes go there and back.
-            let mut up = c.clone_stream("tasks.db", 5, &"a".repeat(64)).await.unwrap();
+            let mut up = c.clone_stream("tasks.db", 5, &"a".repeat(64), &"0".repeat(32)).await.unwrap();
             let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
             let (mut r, mut w) = tokio::io::split(&mut up);
             let send = async {

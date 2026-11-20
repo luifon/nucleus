@@ -962,6 +962,10 @@ mod s4b {
     /// Store an answer to `to` naming `primary`, sent now on this machine's
     /// clocks (the primary's permit is checked on them).
     fn answer_now(ws: &Path, k: &SigningKey, to: &str, primary: Option<&str>, term: u64) {
+        role::store(ws, &stored_now(k, to, primary, term)).unwrap();
+    }
+
+    fn stored_now(k: &SigningKey, to: &str, primary: Option<&str>, term: u64) -> StoredAnswer {
         let clock = swarm_proto::clock::SystemClock;
         let mut a = answer(to, primary, term, term, InstanceKind::Live);
         a.validity_ms = 600_000;
@@ -976,7 +980,142 @@ mod s4b {
             named_term: (primary == Some(to)).then_some(term),
             named_since_boot_ms: None,
         };
-        role::store(ws, &s).unwrap();
+        s
+    }
+
+    /// Review L6: `admit_write` takes the role lock to record the mark. A
+    /// hand-out that starts while another process holds the lock and stores
+    /// an answer naming another node is decided by that answer: refused, no
+    /// mark (without the lock it would be admitted on the old answer).
+    #[test]
+    fn admit_write_waits_for_the_role_lock() {
+        let (k, _) = key();
+        let w = ws_of("homelab", true, &k.public_key_b64());
+        let ws = w.path().to_path_buf();
+        answer_now(&ws, &k, "homelab", Some("homelab"), 3);
+        let lock = crate::swarm::state::role_lock(&ws).unwrap();
+        let b = {
+            let ws = ws.clone();
+            std::thread::spawn(move || crate::swarm::state::admit_write(&ws))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!b.is_finished(), "the hand-out waits for the lock");
+        role::store(&ws, &stored_now(&k, "homelab", Some("node-c"), 4)).unwrap();
+        drop(lock);
+        assert!(b.join().unwrap().is_err(), "decided by the answer stored under the lock");
+        assert!(!crate::swarm::state::wrote(&ws).unwrap().terms.contains(&3));
+    }
+
+    /// Fix round of S6 (L3, L6): a forwarded command's write carries its
+    /// request id on a database the command creates (the table did not
+    /// exist when the connection opened: the store's first use), through
+    /// `db::open`'s own hooks; a write of another workspace in the same
+    /// process carries none. The task worker and every session drop the
+    /// two variables (`SESSION_VARS`).
+    #[tokio::test]
+    async fn a_forwarded_write_carries_its_id_on_a_new_database() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (k, _) = key();
+            let w = ws_of("homelab", true, &k.public_key_b64());
+            answer_now(w.path(), &k, "homelab", Some("homelab"), 3);
+            forward::set_forwarded_for_test(w.path(), ID, "reminders-add");
+            let pool = crate::db::open(&w.path().join("memory/reminders.db")).await.unwrap();
+            // One connection: the store migrates on it, returns it, and its
+            // next hand-out writes.
+            let mut c = pool.acquire().await.unwrap();
+            assert_eq!(pool.size(), 1);
+            sqlx::query("CREATE TABLE fresh (x TEXT)").execute(&mut *c).await.unwrap();
+            drop(c);
+            while pool.num_idle() < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut c = pool.acquire().await.unwrap();
+            assert_eq!(pool.size(), 1, "the same connection");
+            sqlx::query("INSERT INTO fresh VALUES ('effect')").execute(&mut *c).await.unwrap();
+            drop(c);
+            pool.close().await;
+            assert_eq!(forward::recorded(w.path(), ID).await.map(|r| r.0).as_deref(), Some("reminders-add"));
+            let other = ws_of("homelab", true, &k.public_key_b64());
+            answer_now(other.path(), &k, "homelab", Some("homelab"), 3);
+            let pool = crate::db::open(&other.path().join("memory/reminders.db")).await.unwrap();
+            sqlx::query("CREATE TABLE fresh (x TEXT)").execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO fresh VALUES ('effect')").execute(&pool).await.unwrap();
+            pool.close().await;
+            assert!(forward::recorded(other.path(), ID).await.is_none());
+            for v in [forward::ENV_FORWARD_ID, forward::ENV_FORWARD_COMMAND] {
+                assert!(crate::proc_tree::SESSION_VARS.contains(&v), "{v}");
+            }
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Fix round of S6: a forwarded command that creates a store migrates it
+    /// whole (the request-id triggers are not on the connection during a
+    /// migration step that drops or rebuilds tables), and its later write
+    /// carries the id.
+    #[tokio::test]
+    async fn a_forwarded_command_migrates_a_new_store() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (k, _) = key();
+            let w = ws_of("homelab", true, &k.public_key_b64());
+            answer_now(w.path(), &k, "homelab", Some("homelab"), 3);
+            forward::set_forwarded_for_test(w.path(), ID, "work-start");
+            let pool = crate::work::store::open(w.path()).await.unwrap();
+            pool.close().await;
+            let pool = crate::tasks::open(w.path()).await.unwrap();
+            sqlx::query("INSERT INTO tasks (id, title, brief, origin, requested_by, kind, status, created_at) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 't', 'b', 'cli', 'operator', 'general', 'queued', 'now')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+            let tasks = crate::db::open_read_only(&w.path().join("memory/tasks.db")).await.unwrap();
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {} WHERE id = ?1", forward::REQUEST_TABLE)).bind(ID).fetch_one(&tasks).await.unwrap();
+            tasks.close().await;
+            assert_eq!(n, 1, "the write after the migration carries the id");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Fix round of S6, N4, with the dashboard's open path (`db::open`, the
+    /// pools `nucleus-dashboard` keeps for its life): a pool opened while
+    /// this node was primary; its connection closed; an answer naming
+    /// another node converts the replica (`store_answer`); the next query on
+    /// the old pool opens a new connection, which leaves the file in
+    /// rollback-journal mode. Also the mutation "no conversion in
+    /// `store_answer`" (review L6).
+    #[tokio::test]
+    async fn an_old_pool_does_not_put_a_replica_back_in_wal_mode() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (k, _) = key();
+            let w = ws_of("homelab", true, &k.public_key_b64());
+            let ws = w.path();
+            let local = role::Local::load(ws).unwrap();
+            crate::swarm::state::store_answer(ws, &local, &stored_now(&k, "homelab", Some("homelab"), 3)).unwrap();
+            let db = ws.join("memory/reminders.db");
+            let pool = crate::db::open(&db).await.unwrap();
+            sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
+            assert!(crate::swarm::state::in_wal_mode(&db), "the primary writes in write-ahead-log mode");
+            // Close the pool's connections and keep the pool.
+            for _ in 0..10 {
+                if pool.size() == 0 {
+                    break;
+                }
+                let c = pool.acquire().await.unwrap().detach();
+                sqlx::Connection::close(c).await.unwrap();
+            }
+            crate::swarm::state::store_answer(ws, &local, &stored_now(&k, "homelab", Some("node-c"), 4)).unwrap();
+            assert!(!crate::swarm::state::in_wal_mode(&db), "store_answer converts the replica");
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&pool).await.unwrap();
+            assert_eq!(n, 0);
+            pool.close().await;
+            assert!(!crate::swarm::state::in_wal_mode(&db), "a new connection of the old pool does not set the log mode");
+            // The receiver's final step would accept it (no log beside it).
+            assert!(!ws.join("memory/reminders.db-wal").exists() || std::fs::metadata(ws.join("memory/reminders.db-wal")).unwrap().len() == 0);
+        })
+        .await
+        .expect("time limit");
     }
 
     /// Records each job and its statement, writes its effect into the
@@ -988,6 +1127,8 @@ mod s4b {
         runs: Mutex<Vec<(Job, RunStatement, bool)>>,
         hold: Option<Arc<tokio::sync::Notify>>,
         slow: Option<Duration>,
+        /// Waits after the effect is written, until notified.
+        after: Option<Arc<tokio::sync::Notify>>,
     }
 
     pub(super) async fn effect(ws: &Path, id: &str, command: &str) {
@@ -1011,6 +1152,9 @@ mod s4b {
             }
             let command = serde_json::to_value(job.command).unwrap().as_str().unwrap().to_string();
             effect(ws, &st.id, &command).await;
+            if let Some(h) = &self.after {
+                h.notified().await;
+            }
             if let Some(d) = self.slow {
                 tokio::time::sleep(d).await;
             }
@@ -1400,6 +1544,96 @@ mod s4b {
         .expect("time limit");
     }
 
+    /// A second daemon, `node-c`, primary in term 4 under the same decider
+    /// key, and the worker's client of it.
+    async fn node_c(k: &SigningKey) -> (tempfile::TempDir, tempfile::TempDir, Arc<Recorder>, crate::node::client::NodeClient) {
+        let ws = ws_of("node-c", true, &k.public_key_b64());
+        answer_now(ws.path(), k, "node-c", Some("node-c"), 4);
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, _host) = test_node_cfg(dir.path(), ws.path(), &signer, 2, false, |c| c.name = "node-c".into());
+        let rec = Arc::new(Recorder::default());
+        let addr = start(state.with_forward_runner(rec.clone())).await;
+        let c = crate::node::client::tests::client_named(addr, signer, "node-c.example-tailnet.ts.net", "mac");
+        (ws, dir, rec, c)
+    }
+
+    /// Fix round of S6, N1 (the review's timeline): `homelab` runs the
+    /// request and writes its effect; the worker's answer is lost; the
+    /// decider names `node-c`, which has no copy of the row; the worker
+    /// resends to `homelab`, which answers "not primary, primary=node-c".
+    /// The worker does not move the request: the named "outcome unknown"
+    /// error with the request id and the list command; `node-c` runs
+    /// nothing.
+    #[tokio::test]
+    async fn a_lost_answer_never_moves_the_request() {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let after = Arc::new(tokio::sync::Notify::new());
+            let p = pair_with(Arc::new(Recorder { after: Some(after.clone()), ..Default::default() })).await;
+            let (_cws, _cdir, crec, cc) = node_c(&p.k).await;
+            let clients = vec![p.c.clone(), cc];
+            let worker = {
+                let clients = clients.clone();
+                // limit 0: the call waits 15 s for the answer, then resends.
+                tokio::spawn(async move { forward::send(&request(ID, operator("mac")), "homelab", &clients, Duration::ZERO).await })
+            };
+            while p.rec.runs.lock().unwrap().is_empty() || forward::recorded(p.primary.path(), ID).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The effect is committed; the decider names node-c.
+            answer_now(p.primary.path(), &p.k, "homelab", Some("node-c"), 4);
+            // The run ends after the worker gave up on the first answer.
+            tokio::time::sleep(Duration::from_millis(15_300)).await;
+            after.notify_one();
+            match worker.await.unwrap().unwrap_err() {
+                ForwardError::OutcomeUnknown { asked, id, list, .. } => {
+                    assert_eq!((asked.as_str(), id.as_str(), list), ("homelab", ID, "nucleus reminders list"));
+                }
+                e => panic!("{e}"),
+            }
+            assert_eq!(p.rec.runs.lock().unwrap().len(), 1);
+            assert!(crec.runs.lock().unwrap().is_empty(), "node-c runs nothing");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// N1: a first send refused before any effect (the node answers "not
+    /// primary" to the first send itself) still moves once, and the request
+    /// runs once on the named primary; the error text of an unknown outcome
+    /// names the request and the list command.
+    #[tokio::test]
+    async fn a_first_send_refusal_still_moves_once() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let p = pair().await;
+            answer_now(p.primary.path(), &p.k, "homelab", Some("node-c"), 4);
+            let (_cws, _cdir, crec, cc) = node_c(&p.k).await;
+            let mut r = request(ID, operator("mac"));
+            r.term = 4;
+            let a = forward::send(&r, "homelab", &[p.c.clone(), cc], LIMIT).await.unwrap();
+            assert_eq!(a.primary, "node-c");
+            assert!(p.rec.runs.lock().unwrap().is_empty());
+            assert_eq!(crec.runs.lock().unwrap().len(), 1, "run once on node-c");
+            let text = ForwardError::OutcomeUnknown { asked: "homelab".into(), id: ID.into(), list: "nucleus reminders list", why: "x".into() }.to_string();
+            assert!(text.starts_with("forward-outcome-unknown:") && text.contains(ID) && text.contains("`nucleus reminders list` on the new primary"), "{text}");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// Every forwarded command names a list command of its own family that
+    /// runs on the replica.
+    #[test]
+    fn every_forwarded_command_names_a_local_list_command() {
+        for e in forward::TABLE {
+            if let forward::Class::Forward(c) = e.class {
+                let words: Vec<&str> = c.list_command().split(' ').skip(1).collect();
+                assert_eq!(words[0], e.family, "{c:?}");
+                assert!(forward::TABLE.iter().any(|x| x.family == words[0] && x.path == &words[1..] && x.class == forward::Class::Local), "{c:?}: {words:?}");
+            }
+        }
+    }
+
     /// Review F3: the default act maximum fits a 60 s answer; a maximum that
     /// can never get a permit is refused at load.
     #[test]
@@ -1727,6 +1961,42 @@ mod s6 {
 
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Fix round of S6, N2: while the takeover half is incomplete, a
+    /// workspace that is not a test instance refuses `[swarm] enabled =
+    /// true` at load, by name; a test instance, a build of the swarm's own
+    /// tests and a complete takeover half accept it; with the swarm off
+    /// nothing is refused.
+    #[test]
+    fn the_interlock_refuses_the_swarm_on_a_live_instance() {
+        use crate::swarm::check_takeover;
+        let e = check_takeover(true, false, false, false).unwrap_err().to_string();
+        assert!(e.starts_with("swarm-incomplete: this build's takeover half is incomplete"), "{e}");
+        assert!(check_takeover(true, true, false, false).is_ok(), "a test instance");
+        assert!(check_takeover(true, false, false, true).is_ok(), "the swarm's own tests");
+        assert!(check_takeover(true, false, true, false).is_ok(), "complete");
+        assert!(check_takeover(false, false, false, false).is_ok(), "off");
+        assert!(!crate::swarm::TAKEOVER_COMPLETE, "the last package of the takeover half flips it");
+    }
+
+    /// Review L6: the control jobs, as a fixed list here (every job that
+    /// sends, acts outward or writes the primary's stores): a job whose
+    /// class is flipped in `tools/jobs.toml` and regenerated fails this test.
+    #[test]
+    fn the_control_jobs_are_these() {
+        let want: &[&[&str]] = &[
+            &["distiller"],
+            &["gmail-metabolism"],
+            &["models", "check"],
+            &["news-fetcher"],
+            &["reminders", "due"],
+            &["services", "check"],
+            &["skill-gap-learner", "learn"],
+            &["vault-check", "--scheduled"],
+            &["work", "tick"],
+        ];
+        assert_eq!(crate::swarm::control_jobs::CONTROL_JOB_COMMANDS, want);
     }
 
     /// The generated list's commands match by their words; other commands

@@ -404,8 +404,6 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
 /// the file's foreign keys) now refer to the new one, and the mapping is
 /// recorded.
 async fn rewrite_references(ws: &Path, pool: &sqlx::SqlitePool, rec: &ChangeRecord, old: &str, new: &str) -> Result<()> {
-    use sqlx::ConnectOptions;
-    use std::str::FromStr;
     sqlx::query("INSERT OR REPLACE INTO id_map (db, tbl, old_id, new_id, at_wall) VALUES (?1, ?2, ?3, ?4, ?5)")
         .bind(&rec.db)
         .bind(&rec.table)
@@ -414,17 +412,19 @@ async fn rewrite_references(ws: &Path, pool: &sqlx::SqlitePool, rec: &ChangeReco
         .bind(chrono::Utc::now().timestamp_millis())
         .execute(pool)
         .await?;
-    let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", ws.join("memory").join(&rec.db).display()))?.read_only(true).connect().await?;
+    let file = crate::db::open_read_only(&ws.join("memory").join(&rec.db)).await?;
+    let mut conn = file.acquire().await?;
     let mut refs: Vec<(String, String)> = Vec::new();
     for t in compare::tables(&mut conn).await? {
-        let fks: Vec<(String, String)> = sqlx::query_as(&format!("SELECT \"table\", \"from\" FROM pragma_foreign_key_list('{t}')")).fetch_all(&mut conn).await.unwrap_or_default();
+        let fks: Vec<(String, String)> = sqlx::query_as(&format!("SELECT \"table\", \"from\" FROM pragma_foreign_key_list('{t}')")).fetch_all(&mut *conn).await.unwrap_or_default();
         for (parent, from) in fks {
             if parent == rec.table {
                 refs.push((t.clone(), from));
             }
         }
     }
-    sqlx::Connection::close(conn).await.ok();
+    drop(conn);
+    file.close().await;
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, record FROM change_records WHERE db = ?1 AND state IN ('open', 'waiting')").bind(&rec.db).fetch_all(pool).await?;
     for (id, text) in rows {
         let mut r: ChangeRecord = serde_json::from_str(&text)?;

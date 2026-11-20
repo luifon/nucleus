@@ -145,7 +145,8 @@ pub const MAX_PROMISE: Duration = Duration::from_millis(swarm_proto::wire::MAX_P
 /// for `node` (the one source of the peers' keys).
 fn key_from_answer(ws: &Path, local: &Local, node: &str) -> Result<(Answer, String)> {
     let stored = role::load(ws).map_err(anyhow::Error::msg)?.context("no stored answer: no list of the nodes' keys")?;
-    let a: Answer = wire::open(&local.cfg.decider_key, local.instance, &stored.answer).map_err(|e| anyhow::anyhow!("the stored answer: {e}"))?;
+    // Fix round of S6 (L1): the one validity-independent reading.
+    let a: Answer = role::verified(local, &stored).map_err(|e| anyhow::anyhow!("the stored answer: {}", e.why))?;
     let key = a.nodes.iter().find(|n| n.name == node).map(|n| n.public_key.clone()).with_context(|| format!("{node} is not in the list"))?;
     Ok((a, key))
 }
@@ -234,8 +235,8 @@ where
 fn names_me_at_or_above(ws: &Path, local: &Local, clock: &dyn Clock, term: u64) -> bool {
     let Ok(Some(stored)) = role::load(ws) else { return false };
     let _ = clock;
-    match wire::open::<Answer>(&local.cfg.decider_key, local.instance, &stored.answer) {
-        Ok(a) => a.to == local.node && a.primary.as_deref() == Some(local.node.as_str()) && a.term >= term,
+    match role::verified(local, &stored) {
+        Ok(a) => a.primary.as_deref() == Some(local.node.as_str()) && a.term >= term,
         Err(_) => false,
     }
 }
