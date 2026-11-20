@@ -124,6 +124,35 @@ async fn knowledge_accept_needs_the_adr_040_confirmation_and_reject_works() {
     assert_eq!(code, StatusCode::CONFLICT, "already decided");
 }
 
+/// ADR-049 C10 fix round: the route needs the operator confirmation and
+/// moves the automatic knowledge into the accepted file.
+#[tokio::test]
+async fn accepting_automatic_knowledge_needs_the_confirmation_and_moves_it() {
+    let (d, _) = fixture().await;
+    let ws = d.path();
+    let pool = nucleus_core::skill_learner::open(ws).await.unwrap();
+    let dir = ws.join(".nucleus/agents/widget");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("knowledge-auto.md"), "Run the probe twice.\n").unwrap();
+    nucleus_core::agents::trust::record(
+        &pool,
+        &nucleus_core::agents::trust::auto_knowledge_key("widget"),
+        &nucleus_core::agents::trust::sha256_hex(b"Run the probe twice.\n"),
+        nucleus_core::agents::trust::BY_AUTO,
+    )
+    .await
+    .unwrap();
+    let app = router(state(ws, false).await);
+    let (code, _) = call(&app, "POST", "/knowledge/accept-auto", Some(serde_json::json!({"profile": "widget"}))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let confirmed = router(state(ws, true).await);
+    let (code, out) = call(&confirmed, "POST", "/knowledge/accept-auto", Some(serde_json::json!({"profile": "widget"}))).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert!(out["commit"].is_string(), "{out}");
+    assert_eq!(std::fs::read_to_string(dir.join("knowledge.md")).unwrap(), "Run the probe twice.\n");
+    assert_eq!(std::fs::read_to_string(dir.join("knowledge-auto.md")).unwrap(), "");
+}
+
 #[tokio::test]
 async fn the_page_lists_the_newest_automatic_edits() {
     // ADR-046: `/agents?auto_edit=N` points into this list.

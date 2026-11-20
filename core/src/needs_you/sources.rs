@@ -175,18 +175,14 @@ impl Source for SkillSuggestions {
         let list = suggestions::list(&pool, &[SuggestionStatus::Pending]).await;
         let waits = wait_reasons(&pool, "suggestions").await;
         pool.close().await;
+        // One line for all of them (C10 fix round, ruling C10 (c)), dated by
+        // the oldest; the page lists each with its reason.
         let read = list.and_then(|l| {
             let waits = waits?;
-            Ok(l.into_iter()
-                .filter_map(|s| {
-                    let why = *waits.get(&s.id)?;
-                    Some(
-                        Entry::new(Pending::SkillSuggestion { id: s.id, patch: s.kind == SuggestionKind::Patch, why })
-                            .with_source_text(s.rationale)
-                            .since(s.created_at),
-                    )
-                })
-                .collect())
+            let waiting: Vec<_> = l.into_iter().filter(|s| waits.contains_key(&s.id)).collect();
+            let Some(oldest) = waiting.iter().map(|s| s.created_at.clone()).min() else { return Ok(Vec::new()) };
+            let patches = waiting.iter().filter(|s| s.kind == SuggestionKind::Patch).count() as i64;
+            Ok(vec![Entry::new(Pending::SkillSuggestion { waiting: waiting.len() as i64, patches }).since(oldest)])
         });
         behind_is_empty(&self.workspace_root, behind, read).await
     }
@@ -343,12 +339,9 @@ impl Source for KnowledgeSuggestions {
         pool.close().await;
         let read = list.map_err(anyhow::Error::from).and_then(|l| {
             let waits = waits?;
-            Ok(l.into_iter()
-                .filter_map(|k| {
-                    let why = *waits.get(&k.id)?;
-                    Some(Entry::new(Pending::KnowledgeSuggestion { id: k.id, why }).with_source_text(k.rationale).since(k.created_at))
-                })
-                .collect())
+            let waiting: Vec<_> = l.into_iter().filter(|k| waits.contains_key(&k.id)).collect();
+            let Some(oldest) = waiting.iter().map(|k| k.created_at.clone()).min() else { return Ok(Vec::new()) };
+            Ok(vec![Entry::new(Pending::KnowledgeSuggestion { waiting: waiting.len() as i64 }).since(oldest)])
         });
         behind_is_empty(&self.workspace_root, behind, read).await
     }
@@ -623,13 +616,17 @@ mod tests {
         let list = collect(&sources, &CredentialRules::default()).await;
         assert_eq!(list.lines.len(), 1, "not #{c}");
         let l = &list.lines[0];
-        assert_eq!(
-            l.text,
-            format!("skill suggestion #{a} · new skill waits: it comes from a pipeline or agent-message session → accept or reject suggestion #{a}")
-        );
-        assert_eq!(l.route, format!("/skills?suggestion={a}"));
-        assert_eq!(l.source_text.as_deref(), Some("MODEL-RATIONALE-TEXT"));
-        assert!(l.source_label.is_some());
+        // C10 fix round: one line with the number, no rationale on it.
+        assert_eq!(l.text, "skill suggestion · 1 learned skill change waits for you (0 patches, 1 new skill) → accept or reject them on the skills page");
+        assert_eq!(l.route, "/skills");
+        assert_eq!(l.source_text, None);
+        // A second waiting suggestion adds no line.
+        let pool = skill_learner::open(&tmp.path().join("ws")).await.unwrap();
+        sqlx::query("UPDATE suggestions SET wait_reason = 'setting' WHERE id = ?1").bind(c).execute(&pool).await.unwrap();
+        pool.close().await;
+        let list = collect(&vec![Box::new(SkillSuggestions { workspace_root: tmp.path().join("ws") }) as Box<dyn Source>], &CredentialRules::default()).await;
+        assert_eq!(list.lines.len(), 1);
+        assert!(list.lines[0].text.starts_with("skill suggestion · 2 learned skill changes wait for you"), "{}", list.lines[0].text);
         assert!(!l.text.contains("model-named-skill") && !l.text.contains("MODEL"));
     }
 }
@@ -920,8 +917,9 @@ mod connected_tests {
         let by = |kind: Kind| list.lines.iter().filter(|l| l.kind == kind).collect::<Vec<_>>();
         let ks = by(Kind::KnowledgeSuggestion);
         assert_eq!(ks.len(), 1);
-        assert_eq!(ks[0].number, k);
-        assert_eq!(ks[0].source_text.as_deref(), Some("KNOWLEDGE-RATIONALE"));
+        let _ = k;
+        assert_eq!(ks[0].number, 1, "the number of waiting knowledge changes");
+        assert_eq!(ks[0].source_text, None);
         let rs = by(Kind::AgentReview);
         assert_eq!(rs.len(), 1);
         assert_eq!(rs[0].number, reviews[0]);

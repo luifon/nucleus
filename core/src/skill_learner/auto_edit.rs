@@ -572,28 +572,61 @@ pub async fn revert(ws: &Path, pool: &SqlitePool, edit_id: i64) -> Result<String
     revert_as(ws, pool, edit_id, RevertBy::Operator).await
 }
 
-/// Revert learned change `edit_id`: the file must still have the change's
-/// text; the previous text is written back (a new skill's folder is
-/// removed) and committed in `.nucleus/` (no commit, no revert: the file is
-/// put back). A reverted change is not applied by itself again
-/// (`apply::held_by_revert`).
+/// The text of `current` without the lines `new_text` added to `previous`
+/// (one occurrence each): `None` when one of them is no longer there.
+/// Review C10-6: an automatic knowledge change with later automatic
+/// changes on top is reverted by removing its own lines.
+pub fn without_own_lines(previous: &str, new_text: &str, current: &str) -> Option<String> {
+    let mut before: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for l in previous.lines() {
+        *before.entry(l).or_default() += 1;
+    }
+    let mut added: Vec<&str> = Vec::new();
+    for l in new_text.lines() {
+        match before.get_mut(l) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => added.push(l),
+        }
+    }
+    let mut out: Vec<&str> = current.lines().collect();
+    for a in added.iter().filter(|a| !a.trim().is_empty()) {
+        let i = out.iter().position(|l| l == a)?;
+        out.remove(i);
+    }
+    let text = out.join("\n");
+    let text = text.trim();
+    Some(if text.is_empty() { String::new() } else { format!("{text}\n") })
+}
+
+/// Revert learned change `edit_id`. Only automatic text is touched: for
+/// knowledge, the profile's automatic file (accepted knowledge is another
+/// file); a change the operator accepted since is not reverted. When the
+/// file still has the change's text, the previous text is written back (a
+/// new skill's folder is removed); when later automatic knowledge changes
+/// lie on top, the change's own lines are removed; otherwise nothing is
+/// written and the revert waits for the operator. The result is committed
+/// in `.nucleus/` (no commit, no revert: the file is put back). A reverted
+/// change is not applied by itself again (`apply::held_by_revert`).
 pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy) -> Result<String> {
     let _auto = auto::lock(ws).await?;
-    let row: Option<(String, String, String, Option<String>, String, Option<String>)> = sqlx::query_as(
-        "SELECT target_kind, name, path, previous_text, new_text, reverted_at FROM auto_edits WHERE id = ?1",
+    let row: Option<(String, String, String, Option<String>, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT target_kind, name, path, previous_text, new_text, reverted_at, accepted_at FROM auto_edits WHERE id = ?1",
     )
     .bind(edit_id)
     .fetch_optional(pool)
     .await?;
-    let Some((kind, name, path, previous, new_text, reverted)) = row else { bail!("there is no automatic edit {edit_id}") };
+    let Some((kind, name, path, previous, new_text, reverted, accepted)) = row else { bail!("there is no automatic edit {edit_id}") };
     if reverted.is_some() {
         bail!("learned change {edit_id} was already reverted");
     }
+    if accepted.is_some() {
+        bail!("learned change {edit_id} was accepted by the operator; it is his text now and is not reverted");
+    }
     let kind = TargetKind::parse(&kind).context("unknown target kind")?;
     let path = PathBuf::from(path);
-    // The path must be the target's own file under .nucleus/.
+    // The path must be the target's own automatic file under .nucleus/.
     let expected = match kind {
-        TargetKind::Knowledge => profiles::profile_dir(ws, &name).join(profiles::KNOWLEDGE_FILE),
+        TargetKind::Knowledge => profiles::profile_dir(ws, &name).join(profiles::AUTO_KNOWLEDGE_FILE),
         TargetKind::Skill => crate::skills::personal_skills_root(ws).join(&name).join(crate::skills::SKILL_FILE),
     };
     if path != expected {
@@ -604,13 +637,21 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
         bail!("{} is not a git repository; a revert is a commit there", private.display());
     }
     let current = profiles::read_regular(&path, 1 << 20)?.unwrap_or_default();
-    if current != new_text {
-        bail!("{} changed after automatic edit {edit_id}; revert it by hand", path.display());
-    }
     let created = previous.as_deref().is_some_and(str::is_empty) && kind == TargetKind::Skill;
     let previous = previous.unwrap_or_default();
+    let restored = if current == new_text {
+        previous.clone()
+    } else if kind == TargetKind::Knowledge {
+        match without_own_lines(&previous, &new_text, &current) {
+            Some(t) => t,
+            None => bail!("{} changed after automatic edit {edit_id} and no longer has its lines; it waits for you", path.display()),
+        }
+    } else {
+        bail!("{} changed after automatic edit {edit_id}; it waits for you (a later change is not undone)", path.display());
+    };
+    let created = created && current == new_text;
     let (rel, lock) = match kind {
-        TargetKind::Knowledge => (format!("{}/{name}/{}", profiles::AGENTS_DIR, profiles::KNOWLEDGE_FILE), None),
+        TargetKind::Knowledge => (format!("{}/{name}/{}", profiles::AGENTS_DIR, profiles::AUTO_KNOWLEDGE_FILE), None),
         TargetKind::Skill => (format!(".claude/skills/{name}"), Some(super::library_lock(ws, Duration::from_secs(10)).await?)),
     };
     if created {
@@ -619,7 +660,7 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
             std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
         }
     } else {
-        profiles::write_atomic(&path, &previous)?;
+        profiles::write_atomic(&path, &restored)?;
     }
     let commit = match private_git::commit_paths(&private, &[&rel], &format!("revert learned change {edit_id} of {} `{name}`", kind.as_str())) {
         Ok(private_git::Committed::Sha(s)) => s,
@@ -633,11 +674,12 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
     };
     drop(lock);
     if kind == TargetKind::Knowledge {
+        // The restored text is automatic knowledge too (review C10-7).
         crate::agents::trust::record(
             pool,
-            &crate::agents::trust::knowledge_key(&name),
-            &crate::agents::trust::sha256_hex(previous.as_bytes()),
-            crate::agents::trust::BY_OPERATOR,
+            &crate::agents::trust::auto_knowledge_key(&name),
+            &crate::agents::trust::sha256_hex(restored.as_bytes()),
+            crate::agents::trust::BY_AUTO,
         )
         .await?;
     }

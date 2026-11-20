@@ -2860,10 +2860,12 @@ async fn run_engineer(ctx: &Ctx, run: &Run) -> Result<Option<crate::agents::prof
 async fn engineer_agent(ctx: &Ctx, run: &Run) -> Result<Option<tasks::TaskAgent>> {
     let Some(p) = run_engineer(ctx, run).await? else { return Ok(None) };
     let pool = crate::skill_learner::open(&ctx.ws).await?;
-    let k = crate::agents::trust::trusted_knowledge(&ctx.ws, Some(&pool), &p).await;
+    // The accepted knowledge and, only here (the profile's own pipeline
+    // sessions), its automatic knowledge (ADR-049 C10 fix round, C10-4).
+    let k = crate::agents::trust::pipeline_knowledge(&ctx.ws, Some(&pool), &p).await;
     pool.close().await;
     let k = k?;
-    let context = crate::agents::profiles::knowledge_context(&p, &k.text, k.recorded_by.as_deref()).unwrap_or_default();
+    let context = crate::agents::profiles::pipeline_context(&p, &k).unwrap_or_default();
     Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
 }
 

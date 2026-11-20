@@ -121,8 +121,8 @@ describe("learned-change labels (ADR-049 C10)", () => {
   test("wait reasons and source kinds are code-owned words", () => {
     expect(waitReasonText("source")).toBe("it comes from a pipeline or agent-message session");
     expect(waitReasonText("reverted")).toBe("a change of the same target was reverted");
-    expect(sourceKindLabel("pipeline-builder", false)).toBe("pipeline builder");
-    expect(sourceKindLabel("operator", true)).toBe("operator, read an agent message");
-    expect(sourceKindLabel("chat", null)).toBe("chat, agent messages not checked");
+    expect(sourceKindLabel("pipeline-builder", false)).toBe("pipeline builder (not verified)");
+    expect(sourceKindLabel("operator", true)).toBe("operator, read an agent message (not verified)");
+    expect(sourceKindLabel("chat", null)).toBe("chat, agent messages not checked (not verified)");
   });
 });

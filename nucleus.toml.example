@@ -578,7 +578,8 @@ max_runtime_hours = 12
 # [agents]
 # knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
 # size_review_percent = 80      # a file at this share of its limit gets a size review
-# auto_apply_operator_session_knowledge = false  # knowledge learned from your own sessions applies without your accept (after the checks and the second review); off: it waits for you
+# auto_apply_operator_session_knowledge = false  # knowledge learned from your own sessions is applied without your accept (after the checks and the second review) into the profile's automatic knowledge, which only its pipeline sessions load; off: it waits for you
+# auto_apply_private_skills = false  # RISK: on, a learned patch of a private skill is applied without your accept (after the checks and the second review). The source of a learned change cannot be proven, so text a session read from outside you (a web page, a mail, a contact's message, an issue) can become instructions in your own sessions. Off: every learned skill change waits for you. A new skill always waits.
 # auto_daily_limit = 3          # learned changes applied by themselves per target per day
 # auto_max_diff_chars = 2000    # largest change of an existing file a learned change may make by itself
 # claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose

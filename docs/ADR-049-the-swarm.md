@@ -372,6 +372,16 @@ own sessions are never held back.
   the private skills repository, so that it can be undone; and a change that
   later causes a failed item is reverted by itself and reported once. The
   needs-you list shows only a learned change that failed its check.
+  **Amended by the C10 fix round (2026-11-19).** The source of a learned
+  change cannot be proven, so by default every skill change waits for the
+  operator (`[agents] auto_apply_private_skills`, default off, turns the
+  automatic path on for patches; a new skill always waits). Only knowledge
+  a profile learned from its own work applies by itself, into an automatic
+  knowledge file that only that profile's pipeline sessions load; the
+  operator's accept moves it into the accepted knowledge. No automatic
+  change may change frontmatter or add a command or import line. The
+  needs-you list has one line per kind with the number of waiting changes.
+  Details: CLAUDE.md Rule 11, `docs/ADR-049-implementation-notes.md`.
 - **The operator's own sessions** get the shared skills and, inside a
   repository, that repository's engineer skills. One flag loads everything.
 

@@ -1,24 +1,29 @@
 //! Learned changes applied without the operator's accept (ADR-049 §4.4
 //! "Learning", package C10, with the coordinator's rulings of 2026-11-19).
 //!
-//! A learned change is text that later sessions load as instructions. What
-//! may apply by itself depends on who loads it and where it came from:
+//! A learned change is text that later sessions load as instructions. The
+//! C10 review showed that the source of a change cannot be proven (the
+//! records of provenance are files sessions can write, and every source
+//! kind can read text from outside the operator), so the fix round's
+//! rulings decide by who loads the text:
 //!
-//! | change | source | applies by itself when | else |
+//! | change | applies by itself when | where it goes | else |
 //! |---|---|---|---|
-//! | knowledge of a profile | its work log (pipeline results) | the code checks pass | waits |
-//! | knowledge of a profile | the operator's own sessions | `[agents] auto_apply_operator_session_knowledge` is on, the code checks pass and the second review accepts | waits |
-//! | knowledge of a profile | a first file, the size review, a session's or the operator's filing | never | waits |
-//! | private skill, create or patch | sessions outside the pipeline, none of which read an agent message ([`super::provenance::allows_auto`]) | the code checks pass and the second review accepts | waits |
-//! | private skill | any pipeline, unknown or agent-message source; `nucleus skills suggest` from such a caller | never | waits |
-//! | private skill, consolidation (retires skills) | any | never | waits |
+//! | knowledge of a profile, from its work log | the code checks pass | the profile's automatic knowledge, loaded only by its own pipeline sessions | waits |
+//! | knowledge of a profile, from the operator's own sessions | `[agents] auto_apply_operator_session_knowledge` is on, the code checks pass and the second review accepts | the same | waits |
+//! | knowledge: a first file, the size review, a session's or the operator's filing, a draft that changes accepted text | never | — | waits |
+//! | private skill, patch | `[agents] auto_apply_private_skills` is on (default off), the source rule ([`super::provenance::allows_auto`]), the code checks and the second review | the skill | waits |
+//! | private skill, create; consolidation | never | — | waits |
 //!
-//! The code checks ([`super::auto_edit::code_checks`] and the stores'
-//! accept checks): the SKILL.md contract with `# Failure modes` or the
-//! knowledge size limit, `tools/check-secrets.sh`, the diff-size limit (for
-//! a change of an existing file), no heading removed. At most
+//! The code checks ([`super::auto_edit::code_checks`], the stores' accept
+//! checks and [`super::line_check`]): the SKILL.md contract with `# Failure
+//! modes` or the knowledge size limit, `tools/check-secrets.sh`, the
+//! diff-size limit (for a change of an existing file), no heading removed,
+//! no frontmatter change and no added command or import line. At most
 //! `[agents] auto_daily_limit` automatic changes per target per day: over
-//! it, the suggestion is tried again on the next run.
+//! it, the suggestion is tried again on the next run. The stored
+//! provenance is shown with each suggestion as information, labelled not
+//! verified.
 //!
 //! A change to a target that had a change reverted (by the operator or by
 //! a failure) never applies by itself again when its text equals a
@@ -82,6 +87,9 @@ pub enum WaitReason {
     Always,
     /// Filed before learned changes applied by themselves (C10 migration).
     Earlier,
+    /// `[agents] auto_apply_private_skills` is off (the default): every
+    /// learned skill change waits (C10 fix round).
+    Setting,
 }
 
 impl WaitReason {
@@ -95,6 +103,7 @@ impl WaitReason {
             Self::OperatorSessions => "operator-sessions",
             Self::Always => "always",
             Self::Earlier => "earlier",
+            Self::Setting => "setting",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -107,6 +116,7 @@ impl WaitReason {
             "operator-sessions" => Self::OperatorSessions,
             "always" => Self::Always,
             "earlier" => Self::Earlier,
+            "setting" => Self::Setting,
             _ => return None,
         })
     }
@@ -121,6 +131,7 @@ impl WaitReason {
             Self::OperatorSessions => "it was learned from your own sessions",
             Self::Always => "this kind of change always waits",
             Self::Earlier => "filed before automatic application",
+            Self::Setting => "learned skill changes wait for you (auto_apply_private_skills is off)",
         }
     }
 }
@@ -269,6 +280,15 @@ pub async fn decide_skill(
     if !s.retires.is_empty() {
         return wait(pool, Table::Skill, id, WaitReason::Always, "a consolidation retires skills").await;
     }
+    // C10 fix round (ruling C10-3): a new skill file never applies by itself.
+    if s.kind == SuggestionKind::Create {
+        return wait(pool, Table::Skill, id, WaitReason::Always, "a new skill always waits").await;
+    }
+    // Ruling C10-1/C10-2: the automatic skill path runs only when the
+    // operator turned it on.
+    if !cfg.auto_apply_private_skills {
+        return wait(pool, Table::Skill, id, WaitReason::Setting, "[agents] auto_apply_private_skills is off").await;
+    }
     let sources = skill_sources(pool, id).await?;
     if !provenance::allows_auto(&sources) {
         let why = if s.origin == SuggestionOrigin::Manual { WaitReason::Caller } else { WaitReason::Source };
@@ -291,6 +311,9 @@ pub async fn decide_skill(
     let current = review.live.as_ref().and_then(|l| l.text.clone()).unwrap_or_default();
     let mut issues = review.accept_blockers.clone();
     issues.extend(auto_edit::code_checks(ws, cfg, &current, &s.draft, s.kind == SuggestionKind::Patch).await);
+    // The stored draft carries the code-set keys already (`prepare_draft`
+    // at filing); those keys are not counted as a change.
+    issues.extend(super::line_check::check_skill(&current, &s.draft).into_iter().map(|r| r.text()));
     if !issues.is_empty() {
         return wait(pool, Table::Skill, id, WaitReason::Check, &issues.join("; ")).await;
     }
@@ -322,23 +345,30 @@ pub async fn decide_skill(
     let commit = match committed {
         Ok(private_git::Committed::Sha(sha)) => sha,
         other => {
-            // No commit, no change: the file and the suggestion go back.
-            let path = Path::new(&out.path);
-            match s.kind {
-                SuggestionKind::Patch => {
-                    let _ = profiles::write_atomic(path, &current);
-                }
-                SuggestionKind::Create => {
-                    if let Some(dir) = path.parent().filter(|d| d.starts_with(&roots.personal)) {
-                        let _ = std::fs::remove_dir_all(dir);
-                    }
-                }
-            }
+            // No commit, no change: the file and the suggestion go back. Only
+            // a patch gets here (a create always waits).
+            let _ = profiles::write_atomic(Path::new(&out.path), &current);
+            // The index entry the failed commit staged goes too, and the
+            // suggestions this accept marked superseded are pending again
+            // (review C10-8).
+            let _ = private_git::unstage(&crate::skills::private_dir(ws), &[&rel]);
+            let now = crate::timestamp::now();
             sqlx::query("UPDATE suggestions SET status = 'pending', decided_at = NULL, updated_at = ?2 WHERE id = ?1")
                 .bind(id)
-                .bind(crate::timestamp::now())
+                .bind(&now)
                 .execute(pool)
                 .await?;
+            for sid in &out.superseded {
+                sqlx::query(
+                    "UPDATE suggestions SET status = 'pending', superseded_by = NULL, decided_at = NULL, updated_at = ?3
+                      WHERE id = ?1 AND status = 'superseded' AND superseded_by = ?2",
+                )
+                .bind(sid)
+                .bind(id)
+                .bind(&now)
+                .execute(pool)
+                .await?;
+            }
             drop(library);
             let why = match other {
                 Err(e) => format!("{e:#}"),
@@ -391,22 +421,28 @@ pub async fn decide_knowledge(
         }
         (_, o) => return wait(pool, Table::Knowledge, id, WaitReason::Always, &format!("origin {}", o.as_str())).await,
     };
-    if held_by_revert(pool, k, &profile.name, &s.draft).await? {
-        return wait(pool, Table::Knowledge, id, WaitReason::Reverted, "a change of this knowledge was reverted").await;
-    }
     if auto_edit::edits_today(pool, k, &profile.name).await? >= cfg.auto_daily_limit as i64 {
         return Ok(Decision::Later(format!("the daily limit of {} automatic changes is reached", cfg.auto_daily_limit)));
     }
     if let Some(why) = inputs_ready(ws, pool, k).await {
         return wait(pool, Table::Knowledge, id, WaitReason::Check, &why).await;
     }
-    let live = match crate::agents::trust::trusted_knowledge(ws, Some(pool), profile).await {
-        Ok(t) => t.text,
+    let (accepted, live) = match crate::agents::trust::pipeline_knowledge(ws, Some(pool), profile).await {
+        Ok(k) => (k.accepted.text.clone(), knowledge::combine(&k.accepted.text, &k.automatic)),
         Err(e) => return wait(pool, Table::Knowledge, id, WaitReason::Check, &format!("{e:#}")).await,
     };
+    // Ruling C10-4: an automatic change writes only the automatic file and
+    // never changes accepted text.
+    let Some(new_auto) = knowledge::auto_part(&accepted, &s.draft) else {
+        return wait(pool, Table::Knowledge, id, WaitReason::Check, "the change changes or removes knowledge you accepted").await;
+    };
+    if held_by_revert(pool, k, &profile.name, &new_auto).await? {
+        return wait(pool, Table::Knowledge, id, WaitReason::Reverted, "a change of this knowledge was reverted").await;
+    }
     let review = knowledge::review(pool, ws, cfg.knowledge_max_chars, Some(profile), id).await?.context("vanished")?;
     let mut issues = review.accept_blockers.clone();
     issues.extend(auto_edit::code_checks(ws, cfg, &live, &s.draft, true).await);
+    issues.extend(super::line_check::check_knowledge(&live, &s.draft).into_iter().map(|r| r.text()));
     if !issues.is_empty() {
         return wait(pool, Table::Knowledge, id, WaitReason::Check, &issues.join("; ")).await;
     }
@@ -445,9 +481,9 @@ pub async fn decide_knowledge(
             kind: k,
             name: &profile.name,
             suggestion: id,
-            path: &profile.knowledge_path(ws),
+            path: &profile.auto_knowledge_path(ws),
             previous: Some(&a.previous),
-            new_text: &s.draft,
+            new_text: &new_auto,
             commit: Some(&commit),
             reviewer: &who,
             review_json: &answer,
@@ -532,7 +568,8 @@ pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<Strin
     let since = (chrono::Utc::now() - chrono::Duration::days(FAILURE_WINDOW_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut out = Vec::new();
     let skills: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, name, applied_at FROM auto_edits WHERE target_kind = 'skill' AND reverted_at IS NULL AND applied_at >= ?1 ORDER BY id",
+        "SELECT id, name, applied_at FROM auto_edits WHERE target_kind = 'skill' AND reverted_at IS NULL AND accepted_at IS NULL
+           AND applied_at >= ?1 ORDER BY id",
     )
     .bind(&since)
     .fetch_all(pool)
@@ -559,8 +596,8 @@ pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<Strin
         }
     }
     let knowledge: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM auto_edits WHERE target_kind = 'knowledge' AND reverted_at IS NULL AND applied_at >= ?1
-           AND repository = ?2 ORDER BY id",
+        "SELECT id FROM auto_edits WHERE target_kind = 'knowledge' AND reverted_at IS NULL AND accepted_at IS NULL
+           AND applied_at >= ?1 AND repository = ?2 ORDER BY id",
     )
     .bind(&since)
     .bind(repo.to_ascii_lowercase())
@@ -585,7 +622,10 @@ pub async fn revert_on_failure(ws: &Path, tasks: &SqlitePool, f: FailedItem<'_>)
     let builders = builder_sessions(tasks, &f).await?;
     let reference = format!("run {} item {}", f.run_id, f.item_seq);
     let mut lines = Vec::new();
-    for id in linked_changes(&pool, &builders, f.repo).await? {
+    // Newest first (review C10-6): each revert then finds its own text.
+    let mut ids = linked_changes(&pool, &builders, f.repo).await?;
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    for id in ids {
         match auto_edit::revert_as(ws, &pool, id, auto_edit::RevertBy::Failure(reference.clone())).await {
             Ok(_) => lines.push(format!("learned change {id} reverted after a failed item ({reference})")),
             Err(e) => {

@@ -38,6 +38,7 @@ pub mod auto;
 pub mod auto_edit;
 pub mod candidates;
 pub mod knowledge;
+pub mod line_check;
 pub mod ledger;
 pub mod provenance;
 pub mod skill_text;
@@ -453,6 +454,13 @@ crate::migrate::Migration {
         UPDATE knowledge_suggestions SET wait_reason = 'earlier' WHERE status = 'pending';
         DROP TABLE IF EXISTS auto_targets",
     ),
+}, crate::migrate::Migration {
+    version: 15,
+    name: "adr049-c10-fix-round",
+    // `accepted_at`: the operator accepted the automatic change (its text is
+    // his now; no revert reaches it). Suggestions that wait only because
+    // they were not decided keep their state.
+    step: crate::migrate::Step::Sql("ALTER TABLE auto_edits ADD COLUMN accepted_at TEXT"),
 }];
 
 /// This database and its migrations (ADR-043).

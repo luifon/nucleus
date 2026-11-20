@@ -162,11 +162,14 @@ pub enum Pending {
     /// The lead of a work run asked and waits for the
     /// operator's reply (ADR-036): a session's open question.
     WorkQuestion { item: i64 },
-    /// ADR-038, ADR-049 C10: a learned skill change that waits for the
-    /// operator (`patch` for a patch of an existing skill), and why.
-    SkillSuggestion { id: i64, patch: bool, why: crate::skill_learner::apply::WaitReason },
-    /// ADR-042, ADR-049 C10: a learned knowledge change that waits, and why.
-    KnowledgeSuggestion { id: i64, why: crate::skill_learner::apply::WaitReason },
+    /// ADR-038, ADR-049 C10 fix round: the learned skill changes that wait
+    /// for the operator, as one line with their number (`patches` of them
+    /// patch an existing skill). Before C10 the list had one line per
+    /// pending suggestion; now it has one line in all.
+    SkillSuggestion { waiting: i64, patches: i64 },
+    /// ADR-042, ADR-049 C10 fix round: the learned knowledge changes that
+    /// wait, as one line with their number.
+    KnowledgeSuggestion { waiting: i64 },
     /// ADR-042: a monthly review recommendation waiting for a decision.
     AgentReview { id: i64, verdict: ReviewVerdict },
     /// ADR-049 C10 (rule D10.3): learned change `id` was reverted after a
@@ -319,18 +322,30 @@ impl Pending {
                 format!("answer on work item #{item}"),
                 format!("/work?item={item}"),
             ),
-            Pending::SkillSuggestion { id, patch, why } => w(
-                id,
-                format!("{} waits: {}", if patch { "skill patch" } else { "new skill" }, why.text()),
-                format!("accept or reject suggestion #{id}"),
-                format!("/skills?suggestion={id}"),
-            ),
-            Pending::KnowledgeSuggestion { id, why } => w(
-                id,
-                format!("knowledge change waits: {}", why.text()),
-                format!("accept or reject knowledge suggestion #{id}"),
-                format!("/agents?knowledge={id}"),
-            ),
+            Pending::SkillSuggestion { waiting, patches } => Written {
+                numbered: false,
+                ..w(
+                    waiting,
+                    format!(
+                        "{} {} for you ({}, {})",
+                        plural(waiting, "learned skill change", "learned skill changes"),
+                        if waiting == 1 { "waits" } else { "wait" },
+                        plural(patches, "patch", "patches"),
+                        plural(waiting - patches, "new skill", "new skills")
+                    ),
+                    "accept or reject them on the skills page".into(),
+                    "/skills".into(),
+                )
+            },
+            Pending::KnowledgeSuggestion { waiting } => Written {
+                numbered: false,
+                ..w(
+                    waiting,
+                    format!("{} {} for you", plural(waiting, "learned knowledge change", "learned knowledge changes"), if waiting == 1 { "waits" } else { "wait" }),
+                    "accept or reject them on the agents page".into(),
+                    "/agents".into(),
+                )
+            },
             Pending::AgentReview { id, verdict } => w(
                 id,
                 format!("monthly review recommends {}", verdict.as_str()),
@@ -700,12 +715,12 @@ mod tests {
                 "question #16 · the lead waits for your reply → answer on work item #16",
             ),
             (
-                Pending::SkillSuggestion { id: 7, patch: false, why: crate::skill_learner::apply::WaitReason::Source },
-                "skill suggestion #7 · new skill waits: it comes from a pipeline or agent-message session → accept or reject suggestion #7",
+                Pending::SkillSuggestion { waiting: 3, patches: 2 },
+                "skill suggestion · 3 learned skill changes wait for you (2 patches, 1 new skill) → accept or reject them on the skills page",
             ),
             (
-                Pending::KnowledgeSuggestion { id: 8, why: crate::skill_learner::apply::WaitReason::Check },
-                "knowledge suggestion #8 · knowledge change waits: a check failed → accept or reject knowledge suggestion #8",
+                Pending::KnowledgeSuggestion { waiting: 1 },
+                "knowledge suggestion · 1 learned knowledge change waits for you → accept or reject them on the agents page",
             ),
             (
                 Pending::AgentReview { id: 9, verdict: ReviewVerdict::Merge },
@@ -808,19 +823,19 @@ mod tests {
         let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
             "s",
             vec![
-                Entry::new(Pending::SkillSuggestion { id: 3, patch: true, why: crate::skill_learner::apply::WaitReason::Review }).with_source_text(long),
+                Entry::new(Pending::AgentReview { id: 3, verdict: ReviewVerdict::Merge }).with_source_text(long),
                 // A kind without a source label never shows source text.
                 Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }).with_source_text("MODEL TEXT"),
             ],
         ))];
         let list = collect(&sources, &rules).await;
-        let skill = list.lines.iter().find(|l| l.kind == Kind::SkillSuggestion).unwrap();
+        let skill = list.lines.iter().find(|l| l.kind == Kind::AgentReview).unwrap();
         let text = skill.source_text.as_deref().unwrap();
         assert!(!text.contains("supersecretvalue123"));
         assert!(text.contains("[redacted]"));
         assert!(text.chars().count() <= SOURCE_TEXT_CHARS);
         assert!(text.ends_with('…'));
-        assert!(skill.source_label.as_deref().unwrap().contains("rationale"));
+        assert!(skill.source_label.as_deref().unwrap().contains("recommendation"));
         assert!(!skill.text.contains("Use it daily"), "the line never carries source text");
         let work = list.lines.iter().find(|l| l.kind == Kind::WorkItem).unwrap();
         assert_eq!((work.source_text.as_deref(), work.source_label.as_deref()), (None, None));

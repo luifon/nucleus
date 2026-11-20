@@ -242,7 +242,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Err(_) => failed(skill_learner::uses::EXIT_DEADLINE, "deadline"),
         }
     }
-    let ws = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
+    let settings = crate::config::Settings::load().context("loading settings")?;
+    let ws = settings.workspace_root()?;
     let roots = LibraryRoots::for_workspace(&ws);
     match cli.cmd {
         Cmd::Suggestions { cmd } => suggestions_cmd(&ws, &roots, cmd).await,
@@ -356,10 +357,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 retires: vec![],
             };
             let id = suggestions::create(&pool, &ws, &roots, &s).await?;
-            let next = if skill_learner::provenance::allows_auto(std::slice::from_ref(&from)) {
+            let auto = settings.agents.auto_apply_private_skills && s.kind == SuggestionKind::Patch;
+            let next = if auto && skill_learner::provenance::allows_auto(std::slice::from_ref(&from)) {
                 "The learner's next run applies it when its checks and the second review pass; otherwise it waits for the operator"
             } else {
-                "It waits for the operator (a pipeline or agent-message caller)"
+                "It waits for the operator"
             };
             println!("filed suggestion #{id} ({} {}). {next}: nucleus skills suggestions show {id}", s.kind.as_str(), s.name);
             Ok(())
@@ -492,13 +494,21 @@ async fn suggestions_cmd(ws: &Path, roots: &LibraryRoots, cmd: SuggestionsCmd) -
                 println!("accept also moves these merged skills to .archive/: {}", s.retires.join(", "));
             }
             println!("\nrationale: {}\n", s.rationale);
-            println!("evidence:");
+            // The stored provenance is information, not proof (C10 fix round:
+            // sessions can write the files it is read from).
+            println!("evidence (source kinds as recorded, not verified):");
             for e in &s.evidence {
                 println!(
-                    "  - {} {}{}{}",
+                    "  - {} {}{} · {}{}{}",
                     e.source.as_str(),
                     e.session_id.as_deref().unwrap_or("(no session)"),
                     e.agent.as_deref().map(|a| format!(" [{a}]")).unwrap_or_default(),
+                    e.session_kind.as_str(),
+                    match e.agent_message {
+                        Some(true) => ", read an agent message",
+                        Some(false) => "",
+                        None => ", agent messages not checked",
+                    },
                     if e.note.is_empty() { String::new() } else { format!(": {}", e.note) }
                 );
                 for q in &e.quotes {
@@ -524,8 +534,8 @@ async fn suggestions_cmd(ws: &Path, roots: &LibraryRoots, cmd: SuggestionsCmd) -
             let caller = caller::detect(ws).await?;
             require_operator(&caller, "accept")?;
             let pool = skill_learner::open(ws).await?;
-            // Only the operator at a terminal builds the automatic-mode
-            // streak (ADR-042 §6.5).
+            // The operator's terminal accepts as the operator; his session
+            // accepts through the session path (the store records which).
             let out = if caller.is_human_terminal() {
                 suggestions::accept(&pool, ws, roots, id, &draft_hash).await?
             } else {

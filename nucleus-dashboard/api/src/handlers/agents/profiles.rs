@@ -7,6 +7,9 @@
 //!   GET  /agents/api/knowledge/detail?id=     → `KnowledgeReview`
 //!   POST /agents/api/knowledge/reject {id, reason} → `KnowledgeReview`
 //!   POST /agents/api/knowledge/accept {id, draft_hash} → `KnowledgeAccepted`
+//!   POST /agents/api/knowledge/accept-auto {profile} → `AutoKnowledgeAccepted`
+//!        (ADR-049 C10 fix round: the profile's automatic knowledge moves
+//!        into its accepted knowledge)
 //!
 //! Every count comes from `nucleus_core::agents::track_record`; every
 //! decision goes through `nucleus_core::skill_learner::knowledge`. Accept
@@ -42,6 +45,21 @@ pub struct KnowledgeAcceptReq {
     #[ts(type = "number")]
     pub id: i64,
     pub draft_hash: String,
+}
+
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AutoKnowledgeAcceptReq {
+    pub profile: String,
+}
+
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AutoKnowledgeAccepted {
+    pub profile: String,
+    /// The commit in `.nucleus/`; `None` when there was no automatic
+    /// knowledge.
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -200,4 +218,24 @@ pub(super) async fn knowledge_accept(
         .await
         .map_err(|e| ProfilesError::Conflict(format!("{e:#}")))?;
     Ok(Json(accepted))
+}
+
+/// The operator accepts a profile's automatic knowledge as it is (ADR-049
+/// C10 fix round): an operator-mutation route behind the ADR-040 §6 gate.
+pub(super) async fn knowledge_accept_auto(
+    State(s): State<Arc<AgentsState>>,
+    headers: HeaderMap,
+    payload: Result<Json<AutoKnowledgeAcceptReq>, JsonRejection>,
+) -> Result<Json<AutoKnowledgeAccepted>, ProfilesError> {
+    same_origin(&headers)?;
+    s.gate.check(&headers).map_err(ProfilesError::Gate)?;
+    let Json(req) = payload?;
+    let _guard = s.write_lock.lock().await;
+    let all = load(&s)?;
+    let p = all.iter().find(|p| p.name == req.profile).ok_or_else(|| ProfilesError::NotFound(format!("there is no profile `{}`", req.profile)))?;
+    let pool = skill_learner::open(&s.workspace_root).await.map_err(io)?;
+    let commit = knowledge::accept_automatic(&pool, &s.workspace_root, s.agents.knowledge_max_chars, p)
+        .await
+        .map_err(|e| ProfilesError::Conflict(format!("{e:#}")))?;
+    Ok(Json(AutoKnowledgeAccepted { profile: p.name.clone(), commit }))
 }

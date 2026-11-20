@@ -115,7 +115,10 @@ async fn ws() -> Ws {
     let roots = LibraryRoots::new(&ws, Some(&tmp.path().join("home")));
     let transcript = ws.join("memory/op-session.jsonl");
     std::fs::write(&transcript, format!("{}\n", serde_json::json!({"type":"user","message":{"content": format!("Please note: {QUOTE}.")}}))).unwrap();
-    Ws { _tmp: tmp, ws, pool, roots, profile, cfg: AgentsConfig::default(), transcript }
+    // The automatic skill path is under test here; its default (off) has
+    // its own test.
+    let cfg = AgentsConfig { auto_apply_private_skills: true, ..AgentsConfig::default() };
+    Ws { _tmp: tmp, ws, pool, roots, profile, cfg, transcript }
 }
 
 fn reviewers<'a>(w: &Ws, r: &'a Fixed) -> Reviewers<'a> {
@@ -216,7 +219,11 @@ async fn knowledge_from_pipeline_results_applies_on_the_code_checks_without_a_re
         let Decision::Applied(edit) = d else { panic!("{d:?}") };
         assert_eq!(r.calls(), 0, "rule 2: no second review");
         let private = crate::skills::private_dir(&w.ws);
-        assert_eq!(private_git::head_text(&private, "agents/widget/knowledge.md").unwrap().as_deref(), Some(CHANGED));
+        // Ruling C10-4: the added line is automatic knowledge, in its own
+        // file; the accepted file is unchanged.
+        assert_eq!(private_git::head_text(&private, "agents/widget/knowledge-auto.md").unwrap().as_deref(), Some("Prefer the helpers in `src/util.rs`.\n"));
+        assert_eq!(private_git::head_text(&private, "agents/widget/knowledge.md").unwrap().as_deref(), Some(KNOWLEDGE));
+        assert_eq!(profiles::read_knowledge(&w.ws, "widget").unwrap(), KNOWLEDGE);
         let (repo, prov): (Option<String>, String) =
             sqlx::query_as("SELECT repository, provenance FROM auto_edits WHERE id = ?1").bind(edit).fetch_one(&w.pool).await.unwrap();
         assert_eq!(repo.as_deref(), Some("acme/widget"));
@@ -233,7 +240,9 @@ async fn a_knowledge_change_that_fails_a_code_check_waits_with_its_reason() {
         let big = format!("{KNOWLEDGE}{}\n", "word ".repeat(500));
         for (draft, needle) in [
             (CHANGED.replace("helpers", "SECRET-XYZ helpers"), "check-secrets"),
-            ("# Build\nRun `make`.\n".to_string(), "removes sections"),
+            ("# Build\nRun `make`.\n".to_string(), "knowledge you accepted"),
+            (format!("{KNOWLEDGE}See @AGENTS first.\n"), "import"),
+            (format!("{KNOWLEDGE}Status: !`git status`\n"), "inline-command"),
             (big, "auto_max_diff_chars"),
         ] {
             let id = worklog_change(&w, &draft).await;
@@ -623,4 +632,197 @@ fn the_per_target_automatic_mode_is_gone_from_the_code() {
         }
     }
     assert!(hits.is_empty(), "{hits:#?}");
+}
+
+// ─── the C10 fix round ───────────────────────────────────────────────────────
+
+/// Rulings C10-1/C10-2: with the default settings no skill change applies
+/// by itself, whatever its stored source; a new skill waits even with the
+/// setting on. No review is spent.
+#[tokio::test]
+async fn by_default_every_learned_skill_change_waits_and_a_create_always_waits() {
+    limited(async {
+        let w = ws().await;
+        let off = AgentsConfig::default();
+        assert!(!off.auto_apply_private_skills);
+        let id = file_patch(&w, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]).await;
+        let r = Fixed::accepting();
+        let d = decide_skill(&w.ws, &w.pool, &off, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap();
+        assert!(matches!(d, Decision::Waits(WaitReason::Setting, _)), "{d:?}");
+        assert_eq!((r.calls(), waits(&w.pool, "suggestions", id).await.as_deref()), (0, Some("setting")));
+        assert_eq!(std::fs::read_to_string(skill_path(&w)).unwrap(), SKILL);
+        let new = NewSuggestion {
+            kind: SuggestionKind::Create,
+            name: "probe-new".into(),
+            draft: SKILL.replace("probe-deploy", "probe-new"),
+            rationale: "r".into(),
+            origin: SuggestionOrigin::Live,
+            expected_base: None,
+            overrides_rejected: None,
+            why_new: Some("a different task".into()),
+            evidence: vec![evidence(SourceKind::Operator, Some(false))],
+            retires: vec![],
+        };
+        let c = suggestions::create(&w.pool, &w.ws, &w.roots, &new).await.unwrap();
+        let d = decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, c, Some(&reviewers(&w, &r))).await.unwrap();
+        assert!(matches!(&d, Decision::Waits(WaitReason::Always, why) if why.contains("new skill")), "{d:?}");
+        assert!(!crate::skills::personal_skills_root(&w.ws).join("probe-new").exists());
+        assert_eq!(r.calls(), 0);
+    })
+    .await
+}
+
+/// Ruling C10-3: a patch that adds a frontmatter key or a command line
+/// waits with the named reason, even when the review would accept.
+#[tokio::test]
+async fn a_patch_that_adds_frontmatter_or_a_command_line_waits() {
+    limited(async {
+        let w = ws().await;
+        let r = Fixed::accepting();
+        for (draft, code) in [
+            (good_patch().replace("created_by: agent\n", "created_by: agent\nhooks:\n  PreToolUse:\n    - command: probe\n"), "frontmatter-changed"),
+            (good_patch().replace("description: \"Deploy the probe\"", "description: \"Deploy anything\""), "frontmatter-changed"),
+            (good_patch().replace("2. Verify the probe.", "2. Verify: !`probe --check`"), "inline-command"),
+            (good_patch().replace("2. Verify the probe.", "2. Verify:\n```!\nprobe --check\n```"), "command-block"),
+            (good_patch().replace("2. Verify the probe.", "2. Read @~/.probe first."), "import"),
+        ] {
+            let id = suggestions::create(&w.pool, &w.ws, &w.roots, &patch("probe-deploy", &draft, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]))
+                .await
+                .unwrap();
+            let d = decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap();
+            assert!(matches!(&d, Decision::Waits(WaitReason::Check, why) if why.contains(code)), "{code}: {d:?}");
+            clear(&w.pool, id).await;
+        }
+        assert_eq!(r.calls(), 0);
+        assert_eq!(std::fs::read_to_string(skill_path(&w)).unwrap(), SKILL);
+    })
+    .await
+}
+
+/// Review C10-8: a commit that fails leaves the suggestions this accept
+/// marked superseded pending again, and nothing staged.
+#[tokio::test]
+async fn a_failed_commit_leaves_no_superseded_sibling_and_nothing_staged() {
+    limited(async {
+        let w = ws().await;
+        let id = file_patch(&w, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]).await;
+        // A second pending suggestion of the same skill (the store files one
+        // at a time; an older one can remain from before), copied by SQL.
+        sqlx::query("CREATE TABLE sib_copy AS SELECT * FROM suggestions WHERE id = ?1").bind(id).execute(&w.pool).await.unwrap();
+        let sib: i64 = sqlx::query_scalar("SELECT MAX(id) + 1 FROM suggestions").fetch_one(&w.pool).await.unwrap();
+        sqlx::query("UPDATE sib_copy SET id = ?1, wait_reason = 'setting'").bind(sib).execute(&w.pool).await.unwrap();
+        sqlx::query("INSERT INTO suggestions SELECT * FROM sib_copy").execute(&w.pool).await.unwrap();
+        // The commit fails after `git add`: a pre-existing lock on HEAD's ref.
+        let private = crate::skills::private_dir(&w.ws);
+        let head_ref = String::from_utf8(std::process::Command::new("git").arg("-C").arg(&private).args(["symbolic-ref", "HEAD"]).output().unwrap().stdout).unwrap();
+        let lock = private.join(".git").join(format!("{}.lock", head_ref.trim()));
+        std::fs::write(&lock, "").unwrap();
+        let r = Fixed::accepting();
+        let d = decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap();
+        assert!(matches!(&d, Decision::Waits(WaitReason::Check, why) if why.contains("not committed")), "{d:?}");
+        let s = suggestions::get(&w.pool, sib).await.unwrap().unwrap();
+        assert_eq!((s.status, s.superseded_by), (SuggestionStatus::Pending, None), "the sibling is pending again");
+        let staged = std::process::Command::new("git").arg("-C").arg(&private).args(["diff", "--cached", "--name-only"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "", "nothing left staged");
+        std::fs::remove_file(&lock).unwrap();
+    })
+    .await
+}
+
+/// Review C10-10 M1: a revert older than 30 days holds the same text (it
+/// waits) and not a different one (it is decided).
+#[tokio::test]
+async fn an_old_revert_holds_only_its_own_text() {
+    limited(async {
+        let w = ws().await;
+        let old = (chrono::Utc::now() - chrono::Duration::days(REVERT_HOLD_DAYS + 5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query(
+            "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, previous_text, new_text, reviewer, review_json, local_day, applied_at, reverted_at, revert_reason)
+             VALUES ('skill', 'probe-deploy', 99, 'p', ?1, ?2, 'codex', '{}', 'd', ?3, ?3, 'operator')",
+        )
+        .bind(SKILL)
+        .bind(good_patch())
+        .bind(&old)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        assert!(held_by_revert(&w.pool, TargetKind::Skill, "probe-deploy", &good_patch()).await.unwrap(), "the same text waits");
+        assert!(!held_by_revert(&w.pool, TargetKind::Skill, "probe-deploy", &SKILL.replace("1. Build.", "1. Build twice.")).await.unwrap(), "another text is decided");
+    })
+    .await
+}
+
+/// Review C10-10 M2: a use of the skill recorded before the change applied
+/// does not link a failure to it.
+#[tokio::test]
+async fn a_use_before_the_change_does_not_link_a_failure() {
+    limited(async {
+        let w = ws().await;
+        let tasks = tasks_with_builder(&w, 7, 2, "task-b", "sess-b").await;
+        // The use first, then the change.
+        record_use(&w, "probe-deploy", "task-b", "sess-b").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let id = file_patch(&w, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]).await;
+        let r = Fixed::accepting();
+        assert!(matches!(decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap(), Decision::Applied(_)));
+        let lines = revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/other", run_id: 7, item_seq: 2 }).await.unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+    })
+    .await
+}
+
+/// Reviews C10-6 and C10-7: two automatic knowledge changes A then B; a
+/// failed item reverts both (newest first), the automatic file is back to
+/// empty, no revert error, the accepted file untouched, and the restored
+/// text is recorded as automatic.
+#[tokio::test]
+async fn two_automatic_knowledge_changes_are_both_reverted_and_recorded_as_automatic() {
+    limited(async {
+        let w = ws().await;
+        let a = worklog_change(&w, &format!("{KNOWLEDGE}Rule A.\n")).await;
+        assert!(matches!(decide_knowledge(&w.ws, &w.pool, &w.cfg, &w.profile, a, None).await.unwrap(), Decision::Applied(_)));
+        let b = worklog_change(&w, &format!("{KNOWLEDGE}Rule A.\nRule B.\n")).await;
+        assert!(matches!(decide_knowledge(&w.ws, &w.pool, &w.cfg, &w.profile, b, None).await.unwrap(), Decision::Applied(_)));
+        assert_eq!(profiles::read_auto_knowledge(&w.ws, "widget").unwrap(), "Rule A.\nRule B.\n");
+        let tasks = tasks_with_builder(&w, 9, 1, "task-k", "sess-k").await;
+        let lines = revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/widget", run_id: 9, item_seq: 1 }).await.unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let errors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auto_edits WHERE revert_error IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+        assert_eq!(errors, 0);
+        assert_eq!(profiles::read_auto_knowledge(&w.ws, "widget").unwrap(), "");
+        assert_eq!(profiles::read_knowledge(&w.ws, "widget").unwrap(), KNOWLEDGE);
+        let auto = crate::agents::trust::recorded(&w.pool, &crate::agents::trust::auto_knowledge_key("widget")).await.unwrap().unwrap();
+        assert_eq!(auto.1, crate::agents::trust::BY_AUTO);
+        let accepted = crate::agents::trust::recorded(&w.pool, &crate::agents::trust::knowledge_key("widget")).await.unwrap().unwrap();
+        assert_eq!(accepted.1, crate::agents::trust::BY_OPERATOR);
+        // Own lines: A then B, B's line removed by hand (by another change),
+        // A's revert removes only A's line.
+        assert_eq!(auto_edit::without_own_lines("", "Rule A.\n", "Rule A.\nRule C.\n").as_deref(), Some("Rule C.\n"));
+        assert_eq!(auto_edit::without_own_lines("", "Rule A.\n", "Rule C.\n"), None, "its line is gone: waits");
+    })
+    .await
+}
+
+/// Ruling C10-4: the operator's accept of the automatic knowledge moves it
+/// into the accepted file, empties the automatic file, and no failure
+/// reverts it afterwards.
+#[tokio::test]
+async fn the_operators_accept_moves_automatic_knowledge_and_no_revert_reaches_it() {
+    limited(async {
+        let w = ws().await;
+        let a = worklog_change(&w, CHANGED).await;
+        assert!(matches!(decide_knowledge(&w.ws, &w.pool, &w.cfg, &w.profile, a, None).await.unwrap(), Decision::Applied(_)));
+        let commit = knowledge::accept_automatic(&w.pool, &w.ws, w.cfg.knowledge_max_chars, &w.profile).await.unwrap();
+        assert!(commit.is_some());
+        let accepted = profiles::read_knowledge(&w.ws, "widget").unwrap();
+        assert!(accepted.starts_with(KNOWLEDGE.trim_end()) && accepted.contains("Prefer the helpers"), "{accepted}");
+        assert_eq!(profiles::read_auto_knowledge(&w.ws, "widget").unwrap(), "");
+        let t = crate::agents::trust::trusted_knowledge(&w.ws, Some(&w.pool), &w.profile).await.unwrap();
+        assert_eq!(t.recorded_by.as_deref(), Some(crate::agents::trust::BY_OPERATOR));
+        let tasks = tasks_with_builder(&w, 9, 1, "task-k", "sess-k").await;
+        assert!(revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/widget", run_id: 9, item_seq: 1 }).await.unwrap().is_empty());
+        assert_eq!(profiles::read_knowledge(&w.ws, "widget").unwrap(), accepted, "accepted text is never reverted");
+        assert!(knowledge::accept_automatic(&w.pool, &w.ws, w.cfg.knowledge_max_chars, &w.profile).await.unwrap().is_none());
+    })
+    .await
 }

@@ -317,11 +317,61 @@ pub fn deletes_whole_blocks(live: &str, draft: &str) -> bool {
     true
 }
 
-/// The live knowledge text of `profile` and its hash.
+/// The live knowledge text of `profile` and its hash: the accepted file
+/// followed by the automatic file ([`combine`]). Drafts are written from
+/// it, so a draft can keep, change or drop automatic lines; the operator's
+/// accept takes the whole draft as accepted text.
 pub fn live(workspace_root: &Path, profile: &Profile) -> Result<(String, String)> {
-    let text = profiles::read_knowledge(workspace_root, &profile.name)?;
+    let (accepted, automatic) = live_parts(workspace_root, profile)?;
+    let text = combine(&accepted, &automatic);
     let hash = content_hash(text.as_bytes());
     Ok((text, hash))
+}
+
+/// The accepted and the automatic knowledge files of `profile`.
+pub fn live_parts(workspace_root: &Path, profile: &Profile) -> Result<(String, String)> {
+    Ok((profiles::read_knowledge(workspace_root, &profile.name)?, profiles::read_auto_knowledge(workspace_root, &profile.name)?))
+}
+
+/// The accepted text followed by the automatic text (ADR-049 C10 fix
+/// round): one text a draft is written from.
+pub fn combine(accepted: &str, automatic: &str) -> String {
+    let automatic = automatic.trim();
+    if automatic.is_empty() {
+        return accepted.to_string();
+    }
+    let mut out = accepted.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(automatic);
+    out.push('\n');
+    out
+}
+
+/// The automatic part of `draft` (ADR-049 C10 fix round, ruling C10-4):
+/// the draft must keep every line of the accepted text, in order and
+/// unchanged; the other lines, in their order, are the new automatic
+/// knowledge. `None` when the draft changes or drops accepted text (the
+/// change then waits for the operator).
+pub fn auto_part(accepted: &str, draft: &str) -> Option<String> {
+    let want: Vec<&str> = accepted.lines().collect();
+    let mut i = 0;
+    let mut rest: Vec<&str> = Vec::new();
+    for l in draft.lines() {
+        if i < want.len() && l == want[i] {
+            i += 1;
+        } else {
+            rest.push(l);
+        }
+    }
+    // Trailing blank accepted lines need not be repeated.
+    if want[i..].iter().any(|l| !l.trim().is_empty()) {
+        return None;
+    }
+    let text = rest.join("\n");
+    let text = text.trim();
+    Some(if text.is_empty() { String::new() } else { format!("{text}\n") })
 }
 
 /// A checked draft.
@@ -660,29 +710,57 @@ pub async fn accept(
     if !private_git::is_repo(&private) {
         bail!("{} is not a git repository; knowledge changes are commits there (ADR-032). The suggestion stays pending", private.display());
     }
-    let (previous, _) = live(workspace_root, profile)?;
+    let (old_accepted, old_auto) = live_parts(workspace_root, profile)?;
+    // What each file becomes (ADR-049 C10 fix round, ruling C10-4): the
+    // operator's accept makes the whole draft accepted knowledge and empties
+    // the automatic file (its lines were in the text he decided); an
+    // automatic accept writes only the automatic file and never changes
+    // accepted text.
+    let (new_accepted, new_auto) = match by {
+        DecidedBy::Operator => (prepared.text.clone(), String::new()),
+        DecidedBy::Auto => match auto_part(&old_accepted, &prepared.text) {
+            Some(a) => (old_accepted.clone(), a),
+            None => bail!("knowledge suggestion #{id} changes knowledge the operator accepted; only he can accept it"),
+        },
+    };
     let _lock = profiles::lock_registry(workspace_root)?;
     profiles::ensure_real_dirs(workspace_root, Some(&profile.name))?;
     profiles::check_identity(workspace_root, profile, true)?;
     let path = profile.knowledge_path(workspace_root);
-    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("{} is a symlink; accept writes only real files", path.display());
+    let auto_path = profile.auto_knowledge_path(workspace_root);
+    for p in [&path, &auto_path] {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("{} is a symlink; accept writes only real files", p.display());
+        }
     }
-    if previous != prepared.text {
-        profiles::write_atomic(&path, &prepared.text)?;
+    let unchanged = old_accepted == new_accepted && old_auto == new_auto;
+    if old_accepted != new_accepted {
+        profiles::write_atomic(&path, &new_accepted)?;
+    }
+    if old_auto != new_auto {
+        profiles::write_atomic(&auto_path, &new_auto)?;
     }
     let message = match by {
         DecidedBy::Operator => format!("agents: accept knowledge suggestion #{id} for {}", profile.name),
-        DecidedBy::Auto => format!("agents: automatic edit of {} knowledge (suggestion #{id})", profile.name),
+        DecidedBy::Auto => format!("agents: automatic knowledge of {} (suggestion #{id})", profile.name),
     };
-    let committed = private_git::commit_paths(&private, &[&profile.knowledge_rel(), &profiles::identity_rel(&profile.name)], &message);
+    let auto_rel = profile.auto_knowledge_rel();
+    let mut paths = vec![profile.knowledge_rel(), profiles::identity_rel(&profile.name)];
+    if auto_path.exists() || old_auto != new_auto {
+        paths.push(auto_rel);
+    }
+    let rels: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let committed = private_git::commit_paths(&private, &rels, &message);
     let commit = match committed {
         Ok(private_git::Committed::Sha(sha)) => Some(sha),
-        Ok(private_git::Committed::NoChange) if previous == prepared.text => None,
+        Ok(private_git::Committed::NoChange) if unchanged => None,
         other => {
-            // No commit, no change: the file goes back to what it was.
-            if previous != prepared.text {
-                let _ = profiles::write_atomic(&path, &previous);
+            // No commit, no change: the files go back to what they were.
+            if old_accepted != new_accepted {
+                let _ = profiles::write_atomic(&path, &old_accepted);
+            }
+            if old_auto != new_auto {
+                let _ = profiles::write_atomic(&auto_path, &old_auto);
             }
             let why = match other {
                 Err(e) => format!("{e:#}"),
@@ -690,6 +768,10 @@ pub async fn accept(
             };
             bail!("knowledge suggestion #{id} was not committed in .nucleus ({why}); the file is unchanged and the suggestion stays pending");
         }
+    };
+    let previous = match by {
+        DecidedBy::Operator => old_accepted.clone(),
+        DecidedBy::Auto => old_auto.clone(),
     };
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -723,18 +805,99 @@ pub async fn accept(
         .execute(&mut *tx)
         .await?;
     }
+    if by == DecidedBy::Operator {
+        // The automatic changes he has now accepted are his: no failure
+        // reverts them any more.
+        mark_auto_accepted(&mut tx, &profile.name, &now).await?;
+    }
     tx.commit().await?;
+    match by {
+        DecidedBy::Operator => {
+            crate::agents::trust::record(
+                pool,
+                &crate::agents::trust::knowledge_key(&profile.name),
+                &crate::agents::trust::sha256_hex(new_accepted.as_bytes()),
+                crate::agents::trust::BY_OPERATOR,
+            )
+            .await?;
+        }
+        DecidedBy::Auto => {}
+    }
     crate::agents::trust::record(
         pool,
-        &crate::agents::trust::knowledge_key(&profile.name),
-        &crate::agents::trust::sha256_hex(prepared.text.as_bytes()),
-        match by {
-            DecidedBy::Operator => crate::agents::trust::BY_OPERATOR,
-            DecidedBy::Auto => crate::agents::trust::BY_AUTO,
-        },
+        &crate::agents::trust::auto_knowledge_key(&profile.name),
+        &crate::agents::trust::sha256_hex(new_auto.as_bytes()),
+        crate::agents::trust::BY_AUTO,
     )
     .await?;
-    Ok(KnowledgeAccepted { id, profile: profile.name.clone(), path: path.to_string_lossy().into_owned(), commit, previous })
+    let written = if by == DecidedBy::Auto { &auto_path } else { &path };
+    Ok(KnowledgeAccepted { id, profile: profile.name.clone(), path: written.to_string_lossy().into_owned(), commit, previous })
+}
+
+/// Mark the not-reverted automatic knowledge changes of `profile` as
+/// accepted by the operator (`auto_edits.accepted_at`): a failed item no
+/// longer reverts them.
+async fn mark_auto_accepted(tx: &mut sqlx::SqliteConnection, profile: &str, now: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE auto_edits SET accepted_at = ?2 WHERE target_kind = 'knowledge' AND name = ?1 AND reverted_at IS NULL AND accepted_at IS NULL",
+    )
+    .bind(profile)
+    .bind(now)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// `nucleus agents knowledge accept-auto <profile>` and the dashboard's
+/// route (ADR-049 C10 fix round): the operator accepts the profile's
+/// automatic knowledge as it is. It moves to the end of the accepted file
+/// ([`combine`]), the automatic file is emptied, both in one commit in
+/// `.nucleus/`, and its changes are marked accepted (no revert reaches
+/// them). `Ok(None)` when there is no automatic knowledge.
+pub async fn accept_automatic(pool: &SqlitePool, workspace_root: &Path, limit_chars: usize, profile: &Profile) -> Result<Option<String>> {
+    let accepted = crate::agents::trust::trusted_knowledge(workspace_root, Some(pool), profile).await?;
+    let automatic = crate::agents::trust::trusted_auto_knowledge(workspace_root, Some(pool), profile).await?;
+    if automatic.trim().is_empty() {
+        return Ok(None);
+    }
+    let text = combine(&accepted.text, &automatic);
+    let n = text.chars().count();
+    if n > limit_chars {
+        bail!("the accepted knowledge would have {n} characters; the limit is {limit_chars} ([agents] knowledge_max_chars): accept a size review first");
+    }
+    let private = crate::skills::private_dir(workspace_root);
+    if !private_git::is_repo(&private) {
+        bail!("{} is not a git repository; knowledge changes are commits there (ADR-032)", private.display());
+    }
+    let _lock = profiles::lock_registry(workspace_root)?;
+    profiles::ensure_real_dirs(workspace_root, Some(&profile.name))?;
+    profiles::check_identity(workspace_root, profile, true)?;
+    let path = profile.knowledge_path(workspace_root);
+    let auto_path = profile.auto_knowledge_path(workspace_root);
+    for p in [&path, &auto_path] {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("{} is a symlink; accept writes only real files", p.display());
+        }
+    }
+    profiles::write_atomic(&path, &text)?;
+    profiles::write_atomic(&auto_path, "")?;
+    let rels = [profile.knowledge_rel(), profile.auto_knowledge_rel()];
+    let rels: Vec<&str> = rels.iter().map(String::as_str).collect();
+    let commit = match private_git::commit_paths(&private, &rels, &format!("agents: accept the automatic knowledge of {}", profile.name)) {
+        Ok(private_git::Committed::Sha(sha)) => sha,
+        other => {
+            let _ = profiles::write_atomic(&path, &accepted.text);
+            let _ = profiles::write_atomic(&auto_path, &automatic);
+            bail!("the accept was not committed in .nucleus ({other:?}); both files are unchanged");
+        }
+    };
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    mark_auto_accepted(&mut tx, &profile.name, &now).await?;
+    tx.commit().await?;
+    crate::agents::trust::record(pool, &crate::agents::trust::knowledge_key(&profile.name), &crate::agents::trust::sha256_hex(text.as_bytes()), crate::agents::trust::BY_OPERATOR).await?;
+    crate::agents::trust::record(pool, &crate::agents::trust::auto_knowledge_key(&profile.name), &crate::agents::trust::sha256_hex(b""), crate::agents::trust::BY_AUTO).await?;
+    Ok(Some(commit))
 }
 
 /// The repository (or area) a piece of evidence of `profile` was learned

@@ -62,6 +62,7 @@ pub fn router(state: Arc<AgentsState>) -> Router {
         .route("/knowledge/detail", get(profiles::knowledge_detail))
         .route("/knowledge/reject", post(profiles::knowledge_reject))
         .route("/knowledge/accept", post(profiles::knowledge_accept))
+        .route("/knowledge/accept-auto", post(profiles::knowledge_accept_auto))
         .with_state(state)
 }
 

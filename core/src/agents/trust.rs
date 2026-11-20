@@ -16,7 +16,10 @@
 //! rewrites the record is not stopped. Only an OS boundary closes that.
 //!
 //! Keys:
-//! - `knowledge:<profile>` — a profile's knowledge file;
+//! - `knowledge:<profile>` — a profile's knowledge file (accepted by the
+//!   operator);
+//! - `knowledge-auto:<profile>` — its automatic knowledge file (ADR-049 C10
+//!   fix round), always recorded by `auto`;
 //! - `registry` — `.nucleus/agents/registry.toml`;
 //! - `reviewer:codex:<canonical path>` — the second reviewer's binary.
 
@@ -30,6 +33,9 @@ pub const BY_AUTO: &str = "auto";
 
 pub fn knowledge_key(profile: &str) -> String {
     format!("knowledge:{profile}")
+}
+pub fn auto_knowledge_key(profile: &str) -> String {
+    format!("knowledge-auto:{profile}")
 }
 pub const REGISTRY_KEY: &str = "registry";
 pub fn reviewer_key(path: &Path) -> String {
@@ -112,6 +118,49 @@ pub async fn trusted_knowledge(
             profile.name
         ),
     }
+}
+
+/// The automatic knowledge of `profile` (ADR-049 C10 fix round, ruling
+/// C10-4) when the file is what code last wrote; an empty file without a
+/// record is none; an error otherwise. Only the profile's pipeline
+/// sessions load it ([`pipeline_knowledge`]).
+pub async fn trusted_auto_knowledge(workspace_root: &Path, pool: Option<&SqlitePool>, profile: &super::profiles::Profile) -> Result<String> {
+    super::profiles::check_identity(workspace_root, profile, false)?;
+    let text = super::profiles::read_auto_knowledge(workspace_root, &profile.name)?;
+    let rec = match pool {
+        Some(p) => recorded(p, &auto_knowledge_key(&profile.name)).await?,
+        None => None,
+    };
+    match rec {
+        Some((sha, _)) if sha == sha256_hex(text.as_bytes()) => Ok(text),
+        None if text.trim().is_empty() => Ok(text),
+        _ => bail!(
+            "the automatic knowledge file of `{0}` is not the text Nucleus last wrote (it was changed outside \
+             Nucleus); check it, then accept it (`nucleus agents knowledge accept-auto {0}`) or remove it",
+            profile.name
+        ),
+    }
+}
+
+/// What a profile's pipeline sessions (its lead, builders and reviewer)
+/// load: the accepted knowledge and the automatic knowledge, each checked.
+pub struct PipelineKnowledge {
+    pub accepted: TrustedKnowledge,
+    pub automatic: String,
+}
+
+pub async fn pipeline_knowledge(workspace_root: &Path, pool: Option<&SqlitePool>, profile: &super::profiles::Profile) -> Result<PipelineKnowledge> {
+    let accepted = trusted_knowledge(workspace_root, pool, profile).await?;
+    let automatic = trusted_auto_knowledge(workspace_root, pool, profile).await?;
+    Ok(PipelineKnowledge { accepted, automatic })
+}
+
+/// The text a knowledge draft of `profile` is written from: the accepted
+/// and the automatic knowledge, each checked, as one text
+/// (`skill_learner::knowledge::combine`). Its hash is the draft's base.
+pub async fn drafting_base(workspace_root: &Path, pool: Option<&SqlitePool>, profile: &super::profiles::Profile) -> Result<String> {
+    let k = pipeline_knowledge(workspace_root, pool, profile).await?;
+    Ok(crate::skill_learner::knowledge::combine(&k.accepted.text, &k.automatic))
 }
 
 /// Record the knowledge file of `profile` as it is now.

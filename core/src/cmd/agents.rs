@@ -81,6 +81,10 @@ enum KnowledgeCmd {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Accept a profile's automatic knowledge as it is (ADR-049 C10 fix
+    /// round): it moves into the accepted knowledge file, which every
+    /// session of the profile and your own sessions load.
+    AcceptAuto { profile: String },
     /// Replace the draft of a pending suggestion; `--file -` reads stdin.
     Edit {
         id: i64,
@@ -296,6 +300,15 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
                     p.name,
                     eng.github.as_deref().unwrap_or("its repository")
                 );
+            }
+            Ok(())
+        }
+        KnowledgeCmd::AcceptAuto { profile: name } => {
+            require_human(&caller::detect(&e.ws).await?, "accept automatic knowledge")?;
+            let p = profile(e, &name)?;
+            match knowledge::accept_automatic(&pool, &e.ws, limit, p).await? {
+                Some(c) => println!("accepted the automatic knowledge of `{name}` (commit {c})"),
+                None => println!("`{name}` has no automatic knowledge"),
             }
             Ok(())
         }

@@ -6,7 +6,19 @@
 //! (`crate::work::tools::git_pin`, its SHA-256 checked right before each
 //! start) and runs without the system or global configuration, without
 //! hooks and with an explicit identity, so a commit works on a machine with
-//! no git configuration and runs no code from a configuration file.
+//! no git configuration.
+//!
+//! The repository's own `.git/config` is still read by git, and a key there
+//! can name a program (a `filter.<x>.clean` driver runs at `git add`, a
+//! `diff.<x>.command` or `diff.external` at a diff, an `include.path` adds
+//! another file). Any session that can write `.nucleus/.git/config` could
+//! then run a program through the learner's commit, outside every sandbox
+//! (review C10-9). So before each git command the file is read as data
+//! (`git config --file … --no-includes --list`) and every key outside
+//! [`ALLOWED_CONFIG`] refuses the command with the key names; and the
+//! command runs with these values set on the command line: `core.hooksPath
+//! = /dev/null`, `core.fsmonitor = false`, `core.attributesFile =
+//! /dev/null`, `commit.gpgSign = false`, `user.name`, `user.email`.
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -23,9 +35,85 @@ pub enum Committed {
     NotARepo,
 }
 
+/// The keys `.nucleus/.git/config` may hold (lowercase; `*` is one name
+/// part): none of them names a program or another configuration file.
+pub const ALLOWED_CONFIG: &[&str] = &[
+    "core.repositoryformatversion",
+    "core.filemode",
+    "core.bare",
+    "core.logallrefupdates",
+    "core.ignorecase",
+    "core.precomposeunicode",
+    "core.symlinks",
+    "extensions.objectformat",
+    "init.defaultbranch",
+    "user.name",
+    "user.email",
+    "branch.*.remote",
+    "branch.*.merge",
+    "remote.*.url",
+    "remote.*.fetch",
+];
+
+fn allowed_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let parts: Vec<&str> = k.splitn(2, '.').collect();
+    let (Some(first), Some(rest)) = (parts.first(), parts.get(1)) else { return false };
+    ALLOWED_CONFIG.iter().any(|a| {
+        let ap: Vec<&str> = a.split('.').collect();
+        match ap.as_slice() {
+            [s, n] => *s == *first && *n == *rest,
+            // section.<subsection>.name: the subsection may hold dots.
+            [s, "*", n] => *s == *first && rest.rsplit_once('.').is_some_and(|(sub, name)| !sub.is_empty() && name == *n),
+            _ => false,
+        }
+    })
+}
+
+/// The keys of `repo`'s `.git/config` outside [`ALLOWED_CONFIG`], read as
+/// data (no include followed). A config that cannot be read is an error.
+pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
+    let pin = crate::work::tools::git_pin()?;
+    pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
+    let file = repo.join(".git").join("config");
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| !m.file_type().is_file()) {
+        bail!("{} is not a regular file", file.display());
+    }
+    if !file.exists() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = Command::new(&pin.path);
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if k.starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["config", "--file"])
+        .arg(&file)
+        .args(["--no-includes", "--list", "--name-only"])
+        .output()
+        .context("reading .nucleus/.git/config")?;
+    if !out.status.success() {
+        bail!("{} cannot be read: {}", file.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|k| !k.is_empty() && !allowed_key(k)).map(str::to_string).collect())
+}
+
 fn git(repo: &Path) -> Result<Command> {
     let pin = crate::work::tools::git_pin()?;
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
+    let bad = unexpected_config(repo)?;
+    if !bad.is_empty() {
+        bail!(
+            "{}/.git/config has keys Nucleus does not run git with ({}); remove them, then try again",
+            repo.display(),
+            bad.join(", ")
+        );
+    }
     let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
@@ -43,6 +131,8 @@ fn git(repo: &Path) -> Result<Command> {
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
             "-c",
             "commit.gpgsign=false",
             "-c",
@@ -95,6 +185,21 @@ pub fn commit_paths(repo: &Path, paths: &[&str], message: &str) -> Result<Commit
     Ok(Committed::Sha(String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
+/// Remove `paths` from the index again (after a commit that failed), so no
+/// staged change is left for a later commit to include.
+pub fn unstage(repo: &Path, paths: &[&str]) -> Result<()> {
+    if !is_repo(repo) {
+        return Ok(());
+    }
+    let mut args = vec!["reset", "-q", "--"];
+    args.extend_from_slice(paths);
+    let out = run(repo, &args)?;
+    if !out.status.success() {
+        bail!("git reset failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// The committed text of `path` (relative to `repo`) at HEAD; `None` when
 /// HEAD does not have it or there is no commit yet.
 pub fn head_text(repo: &Path, path: &str) -> Result<Option<String>> {
@@ -145,6 +250,29 @@ mod tests {
         assert_eq!(head_text(d.path(), "agents/a.md").unwrap().as_deref(), Some("a"));
         assert_eq!(head_text(d.path(), "other.md").unwrap(), None);
         assert_eq!(commit_paths(d.path(), &["agents"], "again").unwrap(), Committed::NoChange);
+    }
+
+    /// Review C10-9: a filter driver configured in the repository would run
+    /// at `git add`; the commit is refused before git runs, and the program
+    /// never runs.
+    #[test]
+    fn a_program_named_in_the_repository_config_never_runs() {
+        let d = tempfile::tempdir().unwrap();
+        init_for_test(d.path());
+        let marker = d.path().join("ran");
+        let cfg = d.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!("[filter \"probe\"]\n\tclean = touch {}\n", marker.display()));
+        std::fs::write(&cfg, text).unwrap();
+        std::fs::write(d.path().join(".gitattributes"), "*.md filter=probe\n").unwrap();
+        std::fs::write(d.path().join("a.md"), "a").unwrap();
+        let e = commit_paths(d.path(), &["a.md", ".gitattributes"], "m").unwrap_err();
+        assert!(format!("{e:#}").contains("filter.probe.clean"), "{e:#}");
+        assert!(!marker.exists(), "the filter program did not run");
+        assert!(allowed_key("remote.origin.url") && allowed_key("branch.feat.x.merge") && allowed_key("core.bare"));
+        for k in ["include.path", "includeif.gitdir:/x.path", "diff.external", "diff.x.textconv", "core.sshcommand", "core.pager", "extensions.worktreeconfig", "remote.origin.uploadpack"] {
+            assert!(!allowed_key(k), "{k}");
+        }
     }
 
     #[test]

@@ -4680,3 +4680,66 @@ async fn the_independent_review_and_the_merge_push_read_the_issue_again() {
         assert_eq!(remote_git(&f, &["rev-parse", "main"]), main, "{want}: nothing merged");
     }
 }
+
+/// ADR-049 C10 fix round, ruling C10-4: automatic knowledge reaches only
+/// the profile's own pipeline sessions. Each loading path: the SessionStart
+/// hook of the operator's sessions, `CLAUDE.local.md` and the files written
+/// into his checkout, an engineer question task, the text a draft PR
+/// proposes (none of them has it), and the run's lead task (it has it,
+/// inside its own data fence).
+#[tokio::test]
+async fn automatic_knowledge_reaches_only_the_profiles_pipeline_sessions() {
+    tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        let f = fixture().await;
+        let checkout = tempfile::tempdir().unwrap();
+        let c = checkout.path().canonicalize().unwrap();
+        sh(&c, "git init -q && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m root && git remote add upstream https://github.com/acme/widget.git");
+        let (pool, p) = engineer_with(&f, "local", &format!("checkout = \"{}\"\n", c.display()), KNOWLEDGE).await;
+        const AUTO: &str = "AUTO-LINE: run the probe twice.\n";
+        std::fs::write(p.auto_knowledge_path(&f.ctx.ws), AUTO).unwrap();
+        crate::agents::trust::record(&pool, &crate::agents::trust::auto_knowledge_key("widget"), &crate::agents::trust::sha256_hex(AUTO.as_bytes()), crate::agents::trust::BY_AUTO)
+            .await
+            .unwrap();
+        let profiles = vec![p.clone()];
+        // The operator's own sessions in a checkout (SessionStart hook).
+        let hook = crate::agents::session_hook::context_for(&f.ctx.ws, &profiles, &c).await.unwrap().unwrap();
+        assert!(hook.contains("make check") && !hook.contains("AUTO-LINE"), "{hook}");
+        // CLAUDE.local.md and the generated files in his checkout.
+        crate::agents::repo_output::write_local(&f.ctx.ws, &pool, &profiles, &p).await.unwrap();
+        let mut stack = vec![c.clone()];
+        let mut written = 0;
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let path = e.unwrap().path();
+                if path.ends_with(".git") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    written += 1;
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    assert!(!text.contains("AUTO-LINE"), "{}", path.display());
+                }
+            }
+        }
+        assert!(written > 0 && std::fs::read_to_string(c.join("CLAUDE.local.md")).unwrap().contains("make check"));
+        // An engineer question task (not a pipeline session).
+        let q = crate::agents::profile_task::engineer_question(&f.ctx.ws, &pool, &profiles, &p, "How are the tests run?").await.unwrap();
+        assert!(q.agent.context.contains("make check") && !q.agent.context.contains("AUTO-LINE"));
+        // The text a draft PR proposes.
+        let proposed = crate::agents::repo_output::accepted_knowledge(&f.ctx.ws, &pool, &p).await.unwrap();
+        assert!(!proposed.text.contains("AUTO-LINE"));
+        pool.close().await;
+        // The run's lead: its own pipeline session has it, in its fence.
+        accept(&f, 1).await;
+        tick(&f).await;
+        let ctx: Option<String> = sqlx::query_scalar("SELECT agent_context FROM tasks WHERE kind = 'work-lead'").fetch_one(&f.ctx.tasks_db).await.unwrap();
+        let ctx = ctx.unwrap_or_default();
+        let at = ctx.find("AUTO-LINE").unwrap_or_else(|| panic!("{ctx}"));
+        assert!(ctx[..at].contains(crate::agents::profiles::AUTO_KNOWLEDGE_LABEL) && ctx.contains("not reviewed by the operator"), "{ctx}");
+        assert!(ctx.contains("make check"));
+    })
+    .await
+    .expect("time limit");
+}

@@ -107,16 +107,19 @@ export function waitReasonText(w: WaitReason): string {
       return "this kind of change always waits";
     case "earlier":
       return "filed before automatic application";
+    case "setting":
+      return "learned skill changes wait for you (auto_apply_private_skills is off)";
   }
 }
 
-/** The stored kind of an evidence session, with whether it read an agent
- *  message (null: not checked). */
+/** The stored source of a piece of evidence (ADR-049 C10 fix round): what
+ *  code recorded, from files sessions can write, so it is labelled as not
+ *  verified. */
 export function sourceKindLabel(kind: SourceKind, agentMessage: boolean | null): string {
   const k = kind.replace(/-/g, " ");
-  if (agentMessage === true) return `${k}, read an agent message`;
-  if (agentMessage === null) return `${k}, agent messages not checked`;
-  return k;
+  if (agentMessage === true) return `${k}, read an agent message (not verified)`;
+  if (agentMessage === null) return `${k}, agent messages not checked (not verified)`;
+  return `${k} (not verified)`;
 }
 
 export function evidenceSourceLabel(source: EvidenceSource): string {

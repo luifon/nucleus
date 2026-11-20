@@ -317,6 +317,19 @@ failed item of the profile's repository, reverts the change and reports it
 once; a later change of a reverted target waits. Points 1, 2, 4 and 6 stand
 as amended; the text below is the record of the first design.
 
+**Amended by the C10 fix round (2026-11-19).** Automatically applied
+knowledge is stored apart from accepted knowledge, in
+`.nucleus/agents/<profile>/knowledge-auto.md` with its own trust record
+(`knowledge-auto:<profile>`, always `auto`), and only the profile's own
+pipeline sessions load it (§3.6, in a separate data fence). The
+SessionStart hook, `CLAUDE.local.md`, generated skills, draft PR proposals
+and engineer question tasks load only `knowledge.md`. A draft that changes
+or removes accepted text waits; the operator's accept of a knowledge
+suggestion, or `nucleus agents knowledge accept-auto`, moves the automatic
+text into `knowledge.md`. A skill patch applies by itself only with
+`[agents] auto_apply_private_skills` on (default off); a create always
+waits. A revert touches only automatic text.
+
 
 1. **Default.** Every change to a skill or a knowledge file is a
    suggestion.

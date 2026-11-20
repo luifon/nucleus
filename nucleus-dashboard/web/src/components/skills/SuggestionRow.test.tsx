@@ -91,7 +91,7 @@ describe("a pending suggestion", () => {
   test("a waiting change shows why it waits and each source's stored kind (ADR-049 C10)", () => {
     const html = screen(review({ wait_reason: "source" }));
     expect(html).toContain("waits for you: it comes from a pipeline or agent-message session");
-    expect(html).toContain(">operator<");
+    expect(html).toContain(">operator (not verified)<");
     const builder = screen(
       review({
         evidence: [
@@ -99,7 +99,7 @@ describe("a pending suggestion", () => {
         ],
       }),
     );
-    expect(builder).toContain("pipeline builder, agent messages not checked");
+    expect(builder).toContain("pipeline builder, agent messages not checked (not verified)");
   });
 
   test("the raw view shows the SKILL.md text as stored", () => {

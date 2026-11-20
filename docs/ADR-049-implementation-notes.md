@@ -7684,3 +7684,110 @@ work.db `meta` (`usagewait:<run>`), `Pending::WorkUsageWait`, the run page
   `max_reading_age_minutes` if the instance has few readings. The dashboard
   web build must be deployed for the run page line (`WorkRunView` has two new
   fields).
+
+## Package C10, fix round
+
+The review of C10 (4 high, 7 low) and the changed rulings of 2026-11-19
+("C10 rulings changed again"). The source of a learned change cannot be
+proven: provenance is read from transcripts and `memory/skill_learner.db`,
+which sessions can write, and every allowed source kind can read text from
+outside the operator. So the design now decides by who loads the text.
+
+- **C10-1, C10-2 (skills).** `[agents] auto_apply_private_skills`, default
+  false. Off: every skill suggestion waits with reason `setting` before any
+  source check or review (`apply::decide_skill`). On: the C10 path (source
+  rule, code checks, second review) runs for patches only. A create always
+  waits (`always`, "a new skill always waits"); the restore of a create's
+  folder after a failed commit is removed with it (a create never reaches
+  the commit). The example file states the risk. The stored provenance is
+  shown with each suggestion labelled "not verified" (`nucleus skills
+  suggestions show`, the dashboard's evidence row). Test
+  `by_default_every_learned_skill_change_waits_and_a_create_always_waits`.
+- **C10-4 (knowledge).** Automatic knowledge is a separate file,
+  `.nucleus/agents/<profile>/knowledge-auto.md`, with its own trust record
+  `knowledge-auto:<profile>` (always `auto`). An automatic change writes only
+  that file: the draft must keep every line of `knowledge.md` in order and
+  unchanged (`knowledge::auto_part`), else it waits (`check`). Drafts are
+  written from the accepted text followed by the automatic text
+  (`knowledge::combine`, `trust::drafting_base`); the draft's base hash is
+  that text's. Loading paths: only `pipeline::engineer_agent` (the lead's
+  turns, each builder and the reviewer of that repository's
+  runs) reads it, through `trust::pipeline_knowledge` and
+  `profiles::pipeline_context`, in its own data fence labelled "automatic
+  profile knowledge" and "not reviewed by the operator". `trust::trusted_knowledge`
+  (accepted only) stays the source of the SessionStart hook
+  (`session_hook::context_for`), `repo_output` (`CLAUDE.local.md`, generated
+  `nucleus-*` skills and rules, draft PR proposals through
+  `accepted_knowledge`), engineer question tasks (`profile_task`) and the
+  knowledge printout. The bots, interpreters and other profiles read no
+  profile knowledge. The operator's accept of a knowledge suggestion writes
+  the whole draft into `knowledge.md` and empties the automatic file;
+  `nucleus agents knowledge accept-auto <profile>` and `POST
+  /agents/api/knowledge/accept-auto` (behind the ADR-040 §6 gate) move the
+  automatic text to the end of `knowledge.md` as it is. Either marks the
+  profile's automatic changes `accepted_at` (skill_learner.db migration 15):
+  no revert reaches them. Knowledge from the operator's own sessions with
+  `auto_apply_operator_session_knowledge` on goes to the same automatic file.
+  Tests: `automatic_knowledge_reaches_only_the_profiles_pipeline_sessions`
+  (each path), `knowledge_from_pipeline_results_applies_on_the_code_checks_without_a_review`,
+  `the_operators_accept_moves_automatic_knowledge_and_no_revert_reaches_it`,
+  the dashboard's `accepting_automatic_knowledge_needs_the_confirmation_and_moves_it`.
+- **C10-3 (frontmatter and lines).** `skill_learner::line_check`, a closed
+  check with named reasons, from the vendor pages read 2026-11-19
+  (code.claude.com/docs/en/skills "Frontmatter reference", "Inject dynamic
+  context", the synced-skill section; code.claude.com/docs/en/memory
+  "Import additional files"). Refused for every automatic change:
+  `frontmatter-changed` (any key added, removed or changed, whatever its
+  name: `hooks`, `allowed-tools`, `disallowed-tools`, `model`, `effort`,
+  `context`, `agent`, `background`, `shell`, `paths`, `description`,
+  `when_to_use`, `arguments`, `argument-hint`, `disable-model-invocation`,
+  `user-invocable`, `metadata`, `license`, `compatibility` and unknown keys;
+  only the code-set `name`, `flavor`, `created_by`, `pinned` are not
+  counted), `frontmatter-unreadable`, `inline-command` (`` !` `` at the start
+  of a line or after whitespace), `command-block` (a fence whose info starts
+  with `!`), `import` (`@` followed by a non-space at the start or after
+  whitespace, outside code spans and fences), `unclassified-line` (an
+  unclosed code span with `!` or `@`, a fence info with `!`, `` ` `` or `@`).
+  Only added lines are checked. Knowledge drafts get the same line checks
+  and may not add a frontmatter block. Test
+  `a_patch_that_adds_frontmatter_or_a_command_line_waits` and the module's
+  own tests.
+- **(c) the needs-you list.** Before C10 it had one line per pending
+  suggestion. Now `Pending::SkillSuggestion { waiting, patches }` and
+  `Pending::KnowledgeSuggestion { waiting }`: one line per kind with the
+  number waiting, dated by the oldest, linking to the page (the daily
+  message carries the list once a day).
+- **Lows.** C10-5: only rows in `auto_edits` that are not `accepted_at` are
+  reverted, so a false skill-use row can revert only an automatic change;
+  with the skill setting off there is none (kept as stated otherwise).
+  C10-6: reverts run newest first, and a knowledge revert with later
+  automatic changes on top removes its own lines
+  (`auto_edit::without_own_lines`) or waits; a skill revert writes only when
+  the file still has its text. C10-7: a revert records the automatic file
+  with `auto`; accepted text is another file. C10-8: a failed commit
+  unstages the path (`private_git::unstage`) and sets the suggestions that
+  accept marked superseded back to pending. C10-9: before every git command
+  `private_git` reads `.nucleus/.git/config` as data (`git config --file …
+  --no-includes --list --name-only`) and refuses any key outside
+  `ALLOWED_CONFIG` (`core.repositoryformatversion`, `core.filemode`,
+  `core.bare`, `core.logallrefupdates`, `core.ignorecase`,
+  `core.precomposeunicode`, `core.symlinks`, `extensions.objectformat`,
+  `init.defaultbranch`, `user.name`, `user.email`, `branch.*.remote`,
+  `branch.*.merge`, `remote.*.url`, `remote.*.fetch`); overridden on the
+  command line: `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
+  `core.attributesFile=/dev/null`, `commit.gpgsign=false`, `user.name`,
+  `user.email`; system and global config off. C10-10: tests for M1
+  (`an_old_revert_holds_only_its_own_text`), M2
+  (`a_use_before_the_change_does_not_link_a_failure`), M3 is moot (a create
+  never applies by itself; the restore code is removed). C4-12: the sandbox
+  test now has a program inside the working folder with the sandbox on
+  (not protected); with the working-folder clause removed it fails
+  (measured).
+- **Changes for a live instance.** skill_learner.db migration 15 adds
+  `auto_edits.accepted_at`. With the defaults, skill suggestions that the
+  C10 path would have applied now wait (`setting`). If `.nucleus/.git/config`
+  holds a key outside the list (a remote's `pushurl`, `core.autocrlf`, an
+  editor), every commit in `.nucleus/` is refused with the key names until
+  it is removed. A profile's automatic knowledge appears only after the
+  next automatic change; nothing moves at the upgrade. The dashboard web
+  build must be deployed for the "not verified" labels.

@@ -63,6 +63,14 @@ is reverted after a failed pipeline item whose builder used it (14 days).
 The text below describes the suggestions as before; "waits for the
 operator" holds for the suggestions the rule above does not apply.
 
+**Amended again by the C10 fix round (2026-11-19).** By default every
+suggestion waits for the operator, as before C10: a patch applies by itself
+only with `[agents] auto_apply_private_skills` on (default off), and then
+only under the rule above and when it changes no frontmatter and adds no
+command or import line; a new skill always waits. The stored source kinds
+are shown with each suggestion as information, labelled not verified. The
+needs-you list carries one line with the number of waiting suggestions.
+
 A suggestion is a proposed change to the skill library that waits for the
 operator. It is the only way a model pass changes the library: the
 sweep, the backfill, candidate promotion, the diary gap pass and the

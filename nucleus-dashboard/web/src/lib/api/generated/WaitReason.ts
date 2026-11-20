@@ -3,4 +3,4 @@
 /**
  * Why a learned change waits for the operator (code-owned, closed list).
  */
-export type WaitReason = "check" | "review" | "source" | "caller" | "reverted" | "operator-sessions" | "always" | "earlier";
+export type WaitReason = "check" | "review" | "source" | "caller" | "reverted" | "operator-sessions" | "always" | "earlier" | "setting";

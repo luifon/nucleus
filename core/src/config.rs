@@ -1429,6 +1429,15 @@ pub struct AgentsConfig {
     /// accept, after the code checks and the second review. Off: they wait
     /// for him.
     pub auto_apply_operator_session_knowledge: bool,
+    /// ADR-049 C10 fix round (ruling C10-1/C10-2): a learned patch of a
+    /// private skill applies without the operator's accept (after the
+    /// source rule, the code checks and the second review). Off (the
+    /// default): every learned skill change waits for him. With it on, text
+    /// that a session read from outside the operator (a web page, a mail,
+    /// a contact's message, an issue) can become instructions in his own
+    /// sessions; the source of a change cannot be proven. A new skill
+    /// always waits.
+    pub auto_apply_private_skills: bool,
     /// Most learned changes applied by themselves per target per local day.
     pub auto_daily_limit: u32,
     /// Largest change an automatic edit may make: the characters removed
@@ -1480,6 +1489,7 @@ impl Default for AgentsConfig {
             knowledge_max_chars: 12_000,
             size_review_percent: 80,
             auto_apply_operator_session_knowledge: false,
+            auto_apply_private_skills: false,
             auto_daily_limit: 3,
             auto_max_diff_chars: 2_000,
             claude_md_max_chars: 8_000,

@@ -284,6 +284,17 @@ fn the_program_path_is_not_writable_by_any_session_kind_that_gets_it() {
                     assert!(protected(Some(&v), program, &clone, no_tools), "{name} in a clone");
                 }
             }
+            // Review C4-12: a program inside the session's working folder is
+            // writable by it (the working folder is writable): not protected.
+            // The first assertion shows the program is outside the profile's
+            // writable and denied folders, so only the working-folder clause
+            // decides the second.
+            if v.pointer("/sandbox/enabled").and_then(|e| e.as_bool()) == Some(true) && !no_tools {
+                let folder = f.home.join("work-folder");
+                let inside = folder.join("nucleus");
+                assert!(protected(Some(&v), &inside, &f.ws, false), "{name}: the folder is not otherwise writable");
+                assert!(!protected(Some(&v), &inside, &folder, false), "{name}: the program in the working folder");
+            }
             let _ = profile;
         }
         let (pool, _) = interactive_pool(&ctx, "persona".into(), std::time::Duration::from_secs(60));

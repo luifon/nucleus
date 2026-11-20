@@ -244,7 +244,7 @@ pub async fn size_review(
     if let Some(o) = refuse_if_pending(pool, profile).await? {
         return Ok(o);
     }
-    let live = crate::agents::trust::trusted_knowledge(ws, Some(pool), profile).await?.text;
+    let live = crate::agents::trust::drafting_base(ws, Some(pool), profile).await?;
     let base = crate::skill_learner::content_hash(live.as_bytes());
     if live.trim().is_empty() {
         return Ok(ReviewOutcome::Skipped("no knowledge file".into()));
@@ -369,7 +369,7 @@ pub async fn worklog_review(
     let Some(last) = entries.last().map(|e| e.key.clone()) else {
         return Ok(ReviewOutcome::Skipped("no new work-log entries".into()));
     };
-    let live = crate::agents::trust::trusted_knowledge(ws, Some(pool), profile).await?.text;
+    let live = crate::agents::trust::drafting_base(ws, Some(pool), profile).await?;
     let base = crate::skill_learner::content_hash(live.as_bytes());
     let run = knowledge::start_review(pool, &profile.name, "worklog").await?;
     let prompt = worklog_prompt(profile, &live, &entries, cfg.knowledge_max_chars);
@@ -543,7 +543,7 @@ pub async fn session_review(
         set_session_mark(pool, &t.session_id, &profile.name, lines, t.size, "no-operator-turn").await?;
         return Ok(ReviewOutcome::Skipped(format!("session {}: no new operator turn", t.session_id)));
     }
-    let live = crate::agents::trust::trusted_knowledge(ws, Some(pool), profile).await?.text;
+    let live = crate::agents::trust::drafting_base(ws, Some(pool), profile).await?;
     let base = crate::skill_learner::content_hash(live.as_bytes());
     let run = knowledge::start_review(pool, &profile.name, "sessions").await?;
     let fence = Fence::new();
