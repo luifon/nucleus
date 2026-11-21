@@ -1709,7 +1709,10 @@ pub(crate) fn split_rotation_reply(reply: &str) -> (String, Option<String>) {
 /// `NUCLEUS_TZ` is always set (the launchd plist + dotenv populate it),
 /// so the fallback only ever fires in tests.
 pub fn nucleus_tz() -> chrono_tz::Tz {
-    let candidates = [std::env::var("NUCLEUS_TZ").ok(), std::env::var("TZ").ok()];
+    nucleus_tz_from([std::env::var("NUCLEUS_TZ").ok(), std::env::var("TZ").ok()])
+}
+
+fn nucleus_tz_from(candidates: [Option<String>; 2]) -> chrono_tz::Tz {
     for c in candidates.iter().flatten() {
         if c.is_empty() {
             continue;
@@ -2116,6 +2119,7 @@ const AUTO_NOTICE_MAX: Duration = Duration::from_secs(15);
 /// (a resumed conversation on screen can quote their texts). The notice
 /// takes no key, and nothing is typed or pressed here.
 async fn wait_out_auto_mode_notice(target: &str, appear: Duration, settle: Duration, max: Duration) -> Result<bool> {
+    #[cfg(test)] tests::start_event("auto-enter");
     let start = Instant::now();
     let mut seen = false;
     let mut last = String::new();
@@ -2132,10 +2136,12 @@ async fn wait_out_auto_mode_notice(target: &str, appear: Duration, settle: Durat
             last_change = Instant::now();
         }
         if !seen && crate::runner::start_screens::shows_auto_mode_notice(&last) {
+            #[cfg(test)] tests::start_event("auto-seen");
             seen = true;
             last_change = Instant::now();
         }
         if seen && last_change.elapsed() >= settle {
+            #[cfg(test)] tests::start_event("auto-settled");
             return Ok(true);
         }
         if !seen && start.elapsed() >= appear {
@@ -3044,6 +3050,7 @@ async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
         last_pane = pane;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    #[cfg(test)] tests::start_event("ready-timeout");
     // The screen goes to the local log only (review R2): it can hold an
     // account, a URL with a credential or restored conversation text.
     tracing::warn!(
@@ -3650,6 +3657,7 @@ mod tests {
     /// 0 for a missing window id, which is why `is_alive` lists the windows.
     #[tokio::test]
     async fn window_exists_is_false_after_kill() {
+        if isolated_tmux("window_exists_is_false_after_kill") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4192,6 +4200,61 @@ mod tests {
         assert_eq!(fallback_model(d.path()), None);
     }
 
+
+    static START_EVENTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    pub(super) fn start_event(event: &'static str) {
+        START_EVENTS.lock().unwrap().push(event);
+    }
+
+    /// Each tmux integration test runs in a child with its own socket root,
+    /// account environment, UTF-8 server and no user tmux configuration.
+    /// No process-wide environment changes leak into sibling tests.
+    fn isolated_tmux(name: &str) -> bool {
+        const CASE: &str = "NUCLEUS_ISOLATED_SESSION_TEST";
+        if std::env::var(CASE).as_deref() == Ok(name) { return false; }
+        let dir = tempfile::tempdir().unwrap();
+        let configure = |cmd: &mut std::process::Command| {
+            cmd.env_remove("TMUX").env("TMUX_TMPDIR", dir.path())
+                .env("LANG", "en_US.UTF-8").env("LC_ALL", "en_US.UTF-8");
+            if let Some(account) = crate::runner::account::account_name() {
+                cmd.env("USER", &account).env("LOGNAME", account);
+            }
+        };
+        let mut server = std::process::Command::new("tmux");
+        configure(&mut server);
+        let server = server.args(["-f", "/dev/null", "new-session", "-d", "-s", "harness", "sleep 180"]).output().expect("test tmux server");
+        assert!(server.status.success(), "{}", String::from_utf8_lossy(&server.stderr));
+        let log = std::fs::File::create(dir.path().join("test.log")).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        configure(&mut cmd);
+        let mut child = cmd.env(CASE, name)
+            .args(["--exact", &format!("claude_session::tests::{name}"), "--nocapture", "--test-threads=1"])
+            .stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() { break Some(s); }
+            if Instant::now() >= deadline {
+                let _ = child.kill(); let _ = child.wait(); break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut cleanup = std::process::Command::new("tmux");
+        configure(&mut cleanup);
+        let _ = cleanup.arg("kill-server").output();
+        let output = std::fs::read_to_string(dir.path().join("test.log")).unwrap();
+        assert!(status.is_some_and(|s|s.success()), "waiting for isolated tmux test {name} (180-second safety limit):\n{output}");
+        true
+    }
+
+    async fn wait_pane(target: &str, wanted: &str) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if pane_content(target).await.contains(wanted) { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap_or_else(|_|panic!("waiting for test pane {target} to show {wanted:?}"));
+    }
+
     async fn tmux_kill(session: &str) {
         let _ = Command::new("tmux")
             .args(["kill-session", "-t", session])
@@ -4215,6 +4278,7 @@ mod tests {
     /// budget).
     #[tokio::test]
     async fn wait_for_tui_ready_auto_dismisses_resume_picker() {
+        if isolated_tmux("wait_for_tui_ready_auto_dismisses_resume_picker") { return; }
         let session = "nucleus-tui-ready-test";
         tmux_kill(session).await;
 
@@ -4237,14 +4301,14 @@ mod tests {
             .output()
             .await;
         // Give tmux a moment to render before we start polling.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        wait_pane(&target, "Resume from summary?").await;
 
         // Background task: once the pane shows the dismissal keystrokes
         // (the test pane will literally echo "1\n" because cat is the
         // process), rewrite the pane with a ready-looking screen.
         let target_clone = target.clone();
         let painter = tokio::spawn(async move {
-            for _ in 0..40 {
+            loop {
                 let pane = pane_content(&target_clone).await;
                 if pane.contains("1\n") || pane.contains("\n1\n") {
                     // Replace pane content: clear, then write a ready frame.
@@ -4267,7 +4331,7 @@ mod tests {
             }
         });
 
-        let res = wait_for_tui_ready(&target, Duration::from_secs(8)).await;
+        let res = wait_for_tui_ready(&target, Duration::from_secs(60)).await;
         let _ = painter.await;
         tmux_kill(session).await;
 
@@ -4283,6 +4347,7 @@ mod tests {
     /// still bails as before.
     #[tokio::test]
     async fn wait_for_tui_ready_times_out_on_unknown_prompt() {
+        if isolated_tmux("wait_for_tui_ready_times_out_on_unknown_prompt") { return; }
         let session = "nucleus-tui-ready-test-2";
         tmux_kill(session).await;
         let out = Command::new("tmux")
@@ -4375,6 +4440,7 @@ mod tests {
     /// Package S3: a start that waits opens no window.
     #[tokio::test]
     async fn a_session_start_that_waits_opens_no_window() {
+        if isolated_tmux("a_session_start_that_waits_opens_no_window") { return; }
         use crate::swarm::test_support::{waits_code, ws, Gate};
         let w = ws(Gate::NotPrimary);
         let mut o = args_test_opts(w.path(), vec![]);
@@ -4391,7 +4457,7 @@ mod tests {
         let mut o = args_test_opts(ws, vec![]);
         o.tmux_session = session.into();
         o.program = Some(program);
-        o.ready_timeout = Duration::from_secs(2);
+        o.ready_timeout = Duration::from_secs(60);
         o
     }
 
@@ -4408,6 +4474,7 @@ mod tests {
     /// without a level relaunches on the fallback (and here fails again).
     #[tokio::test]
     async fn a_recorded_choice_is_not_relaunched_on_the_fallback_model() {
+        if isolated_tmux("a_recorded_choice_is_not_relaunched_on_the_fallback_model") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4424,7 +4491,7 @@ mod tests {
             let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), &screen, 0, ""));
             o.model = Some("m-a".into());
             o.recorded_choice = recorded;
-            o.ready_timeout = Duration::from_secs(20);
+            o.ready_timeout = Duration::from_secs(60);
             let e = Session::spawn(o).await.err().expect("the start must fail");
             let _ = Command::new("tmux").args(["kill-session", "-t", &session]).output().await;
             assert!(format!("{e:#}").contains(want), "recorded {recorded}: {e:#}");
@@ -4435,6 +4502,7 @@ mod tests {
     /// named error, before the readiness timeout, and closes the window.
     #[tokio::test]
     async fn not_logged_in_fails_the_start_at_once_and_closes_the_window() {
+        if isolated_tmux("not_logged_in_fails_the_start_at_once_and_closes_the_window") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4443,9 +4511,8 @@ mod tests {
         let screen = "❯ \n  Not logged in · Please run /login\n⏵⏵ auto mode on (shift+tab to cycle)";
         let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
         o.ready_timeout = Duration::from_secs(30);
-        let t = Instant::now();
         let e = Session::spawn(o).await.err().expect("the start must fail");
-        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert!(!START_EVENTS.lock().unwrap().contains(&"ready-timeout"), "the long readiness wait was never exhausted");
         assert_eq!(crate::runner::start_error(&e), Some(&StartError::NotLoggedIn), "{e:#}");
         assert_eq!(window_count(&session).await, 1, "only the session's first window is left");
         tmux_kill(&session).await;
@@ -4455,16 +4522,17 @@ mod tests {
     /// timeout with the screen's first lines, and the window is closed.
     #[tokio::test]
     async fn an_unknown_screen_fails_at_the_timeout_with_its_first_lines() {
+        if isolated_tmux("an_unknown_screen_fails_at_the_timeout_with_its_first_lines") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
         let ws = tempfile::tempdir().unwrap();
         let session = format!("nucleus-test-runner-unk-{}", std::process::id());
         let screen = "Choose the credential to use:\n  1. account-a SECRET_SENTINEL\n  2. account-b";
-        let o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
-        let t = Instant::now();
+        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
+        o.ready_timeout = Duration::from_millis(800);
         let e = Session::spawn(o).await.err().expect("the start must fail");
-        assert!(t.elapsed() >= Duration::from_secs(2), "not before the readiness timeout: {:?}", t.elapsed());
+        assert!(START_EVENTS.lock().unwrap().contains(&"ready-timeout"), "the unknown screen exhausted readiness");
         assert!(matches!(crate::runner::start_error(&e), Some(StartError::NotReady { .. })), "{e:#}");
         // Review R2: no screen text in the error chain (what reminders,
         // tasks, the node daemon and the logs of their callers show and
@@ -4484,6 +4552,7 @@ mod tests {
     /// quoted line), beside a ready input prompt, starts normally.
     #[tokio::test]
     async fn a_resumed_conversation_quoting_failing_screens_starts() {
+        if isolated_tmux("a_resumed_conversation_quoting_failing_screens_starts") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4502,6 +4571,7 @@ mod tests {
     /// Package "runner": the added-directory confirmation fails at once.
     #[tokio::test]
     async fn the_added_directory_confirmation_fails_at_once() {
+        if isolated_tmux("the_added_directory_confirmation_fails_at_once") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4510,9 +4580,8 @@ mod tests {
         let screen = " Adding a new directory:\n\n ❯ 1. Yes, add it\n   2. No, leave it out";
         let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
         o.ready_timeout = Duration::from_secs(30);
-        let t = Instant::now();
         let e = Session::spawn(o).await.err().expect("the start must fail");
-        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert!(!START_EVENTS.lock().unwrap().contains(&"ready-timeout"), "the long readiness wait was never exhausted");
         assert_eq!(crate::runner::start_error(&e), Some(&StartError::AddedFolderConfirmation), "{e:#}");
         assert_eq!(window_count(&session).await, 1);
         tmux_kill(&session).await;
@@ -4523,6 +4592,7 @@ mod tests {
     /// screen is still; a configuration folder that recorded it does not wait.
     #[tokio::test]
     async fn the_auto_mode_notice_is_waited_out_without_a_key() {
+        if isolated_tmux("the_auto_mode_notice_is_waited_out_without_a_key") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4542,19 +4612,18 @@ mod tests {
             let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), READY_FRAME, pause, &redrawn));
             o.permission_mode = Some(PermissionMode::Auto);
             o.env = vec![("CLAUDE_CONFIG_DIR".into(), conf.to_string_lossy().into_owned())];
-            let t = Instant::now();
+            START_EVENTS.lock().unwrap().clear();
             let s = Session::spawn(o).await.expect("the start succeeds");
-            let took = t.elapsed();
             let pane = pane_content(s.tmux_target().unwrap()).await;
+            let events = START_EVENTS.lock().unwrap().clone();
             if seen {
-                assert!(!pane.contains("Auto mode lets"), "no wait when the notice was recorded: {took:?}");
-                assert!(took < Duration::from_secs(3), "the recorded notice adds no wait: {took:?}");
+                assert!(!events.contains(&"auto-enter"), "a recorded notice enters no notice wait: {events:?}");
             } else {
-                assert!(pane.contains("Auto mode lets"), "returned before the notice: {took:?}");
-                // Appears at 3 s, then the screen must be still for 1 s.
-                assert!(took >= Duration::from_secs(4), "{took:?}");
-                assert!(took < Duration::from_secs(8), "{took:?}");
+                assert!(pane.contains("Auto mode lets"), "returned before the notice");
+                assert_eq!(events, ["auto-enter", "auto-seen", "auto-settled"], "notice appeared and settled before return");
             }
+            // Retain the original input-observation settling interval; it
+            // is not a wall-clock assertion about the runner's speed.
             tokio::time::sleep(Duration::from_millis(300)).await;
             let keys = std::fs::read(ws.path().join("keys")).unwrap_or_default();
             assert!(keys.is_empty(), "no key was sent: {keys:?}");
@@ -4568,6 +4637,7 @@ mod tests {
     /// carries them.
     #[tokio::test]
     async fn a_tmux_server_started_without_user_gets_it() {
+        if isolated_tmux("a_tmux_server_started_without_user_gets_it") { return; }
         if Command::new("tmux").arg("-V").output().await.is_err() {
             return;
         }
@@ -4598,14 +4668,13 @@ mod tests {
         let file = dir.path().join("user");
         let cmd = format!("printf '%s' \"$USER\" > '{}'; sleep 5", file.display());
         Command::new("tmux").args(server).args(["new-window", "-t", "s", &cmd]).output().await.unwrap();
-        let mut got = String::new();
-        for _ in 0..50 {
-            got = std::fs::read_to_string(&file).unwrap_or_default();
-            if !got.is_empty() {
-                break;
+        let got = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let got = std::fs::read_to_string(&file).unwrap_or_default();
+                if !got.is_empty() { break got; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        }).await.expect("waiting for new tmux window to write its USER");
         let _ = Command::new("tmux").args(server).arg("kill-server").output().await;
         assert_eq!(got, account);
     }
@@ -4778,7 +4847,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(700)).await;
             f.write_all(b"pe\":\"compact_boundary\",\"compactMetadata\":{\"trigger\":\"manual\"}}\n").unwrap();
         });
-        assert!(wait_for_compaction(&p, from, Duration::from_secs(5)).await);
+        assert!(wait_for_compaction(&p, from, Duration::from_secs(60)).await);
         writer.await.unwrap();
     }
 
@@ -4837,38 +4906,12 @@ mod tests {
     }
 
     /// nucleus_tz honors NUCLEUS_TZ when set, falls back to UTC otherwise.
-    /// Saves/restores the env var so test order doesn't matter.
+    /// Uses explicit environment values; no sibling test observes a temporary timezone.
     #[test]
     fn nucleus_tz_reads_env() {
-        let saved_tz = std::env::var("NUCLEUS_TZ").ok();
-        let saved_posix = std::env::var("TZ").ok();
-        // SAFETY: tests run single-threaded by default for env mutation;
-        // we restore at the end. The known-good IANA name here is just
-        // for the env round-trip — chrono_tz parses any valid IANA id.
-        unsafe {
-            std::env::set_var("NUCLEUS_TZ", "Europe/Berlin");
-            std::env::remove_var("TZ");
-        }
-        let tz = nucleus_tz();
-        assert_eq!(tz, chrono_tz::Europe::Berlin);
-
-        unsafe {
-            std::env::remove_var("NUCLEUS_TZ");
-        }
-        let tz = nucleus_tz();
-        assert_eq!(tz, chrono_tz::UTC);
-
-        // Restore.
-        unsafe {
-            match saved_tz {
-                Some(v) => std::env::set_var("NUCLEUS_TZ", v),
-                None => std::env::remove_var("NUCLEUS_TZ"),
-            }
-            match saved_posix {
-                Some(v) => std::env::set_var("TZ", v),
-                None => std::env::remove_var("TZ"),
-            }
-        }
+        assert_eq!(nucleus_tz_from([Some("Europe/Berlin".into()), None]), chrono_tz::Europe::Berlin);
+        assert_eq!(nucleus_tz_from([None, None]), chrono_tz::UTC);
+        assert_eq!(nucleus_tz_from([Some("invalid".into()), Some("Europe/Berlin".into())]), chrono_tz::Europe::Berlin);
     }
 
     fn write_jsonl(name: &str, lines: &[&str]) -> std::path::PathBuf {
@@ -5155,6 +5198,7 @@ mod tests {
     /// live row clears.
     #[tokio::test]
     async fn wait_for_draft_gone_detects_stuck_then_cleared() {
+        if isolated_tmux("wait_for_draft_gone_detects_stuck_then_cleared") { return; }
         let session = "nucleus-draft-gone-test";
         tmux_kill(session).await;
         let out = Command::new("tmux")
@@ -5171,7 +5215,7 @@ mod tests {
             .args(["send-keys", "-t", &target, "-l", "❯ remind me tomorrow at 9am"])
             .output()
             .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_pane(&target, "remind me tomorrow at 9am").await;
 
         let stuck_result =
             wait_for_draft_gone(
@@ -5200,7 +5244,7 @@ mod tests {
                 &target,
                 "remind me tomorrow at 9",
                 "remind me tomorrow at 9",
-                Duration::from_secs(5),
+                Duration::from_secs(60),
             )
             .await;
         assert!(gone_result, "cleared live row must report gone");

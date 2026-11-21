@@ -612,9 +612,15 @@ mod tests {
         migrate_steps(&pool, &[Migration { version: 3, name: "newer", step: Step::Sql("ALTER TABLE t ADD COLUMN v TEXT") }])
             .await
             .unwrap();
-        pool.close().await;
+        close_fixture(pool).await;
         closed(&path).await;
         path
+    }
+
+    async fn close_fixture(pool: SqlitePool) {
+        let conn = pool.acquire().await.unwrap().detach();
+        pool.close().await;
+        sqlx::Connection::close(conn).await.unwrap();
     }
 
     /// Wait until the last connection's close has removed the log files
@@ -661,7 +667,7 @@ mod tests {
             .await
             .unwrap();
             migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
-            pool.close().await;
+            close_fixture(pool).await;
             closed(&known).await;
             fence_file_as(&known, &FENCE_SCHEMA).await.unwrap();
             assert_eq!(sidecars(&known), (false, false), "the fence created no file");

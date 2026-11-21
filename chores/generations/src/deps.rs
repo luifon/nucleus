@@ -410,6 +410,22 @@ fn kill_group(pgid: u32) {
 /// timeout, and also after a normal exit, the whole process group is killed,
 /// so no descendant of the check is left running.
 pub fn run_with_timeout(program: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Result<CmdOutput> {
+    run_with_timeout_clock(program, args, cwd, timeout, &mut WallCommandClock(Instant::now()))
+}
+
+trait CommandClock {
+    fn begin(&mut self);
+    fn elapsed(&self) -> Duration;
+    fn poll(&mut self);
+}
+struct WallCommandClock(Instant);
+impl CommandClock for WallCommandClock {
+    fn begin(&mut self) { self.0 = Instant::now(); }
+    fn elapsed(&self) -> Duration { self.0.elapsed() }
+    fn poll(&mut self) { std::thread::sleep(Duration::from_millis(20)); }
+}
+
+fn run_with_timeout_clock(program: &Path, args: &[String], cwd: &Path, timeout: Duration, clock: &mut impl CommandClock) -> Result<CmdOutput> {
     use std::os::unix::process::CommandExt;
     let mut child = Command::new(program)
         .args(args)
@@ -431,17 +447,17 @@ pub fn run_with_timeout(program: &Path, args: &[String], cwd: &Path, timeout: Du
     std::thread::spawn(move || {
         let _ = tx_err.send(read_bounded(err));
     });
-    let started = Instant::now();
+    clock.begin();
     let (ok, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
             break (status.success(), false);
         }
-        if started.elapsed() >= timeout {
+        if clock.elapsed() >= timeout {
             kill_group(pgid);
             let _ = child.wait();
             break (false, true);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        clock.poll();
     };
     // Descendants that outlive the check are killed with it.
     kill_group(pgid);
@@ -708,12 +724,33 @@ mod tests {
 
     #[test]
     fn a_hung_command_is_killed_at_the_deadline() {
+        // Time advances only after the child announced startup, rather
+        // than assuming the OS schedules it within half a wall second.
+        struct Clock { elapsed: Duration, ready: PathBuf, safety: Instant }
+        impl CommandClock for Clock {
+            fn begin(&mut self) { self.elapsed = Duration::ZERO; self.safety = Instant::now(); }
+            fn elapsed(&self) -> Duration { self.elapsed }
+            fn poll(&mut self) {
+                if std::fs::read_to_string(&self.ready).ok().and_then(|s|s.parse::<i32>().ok()).is_some() || self.safety.elapsed() >= Duration::from_secs(60) {
+                    self.elapsed += Duration::from_millis(100);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         let t = tempfile::tempdir().unwrap();
-        let s = script(t.path(), "hang.sh", "echo started\nsleep 30");
-        let started = Instant::now();
-        let out = run_with_timeout(&s, &[], t.path(), Duration::from_millis(500)).unwrap();
+        let ready = t.path().join("ready");
+        let s = script(t.path(), "hang.sh", r#"echo started
+printf '%s' "$$" > ready
+sleep 300
+echo finished > finished"#);
+        let mut clock = Clock { elapsed: Duration::ZERO, ready: ready.clone(), safety: Instant::now() };
+        let timeout = Duration::from_millis(500);
+        let out = run_with_timeout_clock(&s, &[], t.path(), timeout, &mut clock).unwrap();
         assert!(out.timed_out && !out.ok);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(clock.elapsed, timeout, "the deadline, not the child's normal exit, ended the command");
+        let pid: i32 = std::fs::read_to_string(ready).expect("waiting for child startup (60-second safety limit)").parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the hung parent was killed and reaped");
+        assert!(!t.path().join("finished").exists(), "the long sleep never finished");
         assert!(out.tail.contains("started"));
     }
 

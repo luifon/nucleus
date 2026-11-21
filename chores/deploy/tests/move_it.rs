@@ -68,13 +68,13 @@ fn source(dir: &Path) -> PathBuf {
             .unwrap();
     }
     wa.execute("INSERT INTO chat_turns (status) VALUES ('done')", []).unwrap();
-    // The connection is leaked, not closed: closing the last connection
-    // would checkpoint the WAL into the main file, and the test wants rows
-    // that are only in the -wal file. It stays open in this process, which
-    // the open-file check skips (its own pid); the refusal for another
-    // process holding a database is `refuses_while_a_process_holds_the_state_open`.
+    // Keep the uncheckpointed WAL without leaking a connection into
+    // sibling tests' fork/exec helpers. A fork temporarily inherits every
+    // open SQLite descriptor; lsof correctly reports that other process
+    // as a holder, even when it belongs to this test binary.
+    wa.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+    drop(wa);
     assert!(root.join("memory/whatsapp.db-wal").exists());
-    std::mem::forget(wa);
     let tasks = Connection::open(root.join("memory/tasks.db")).unwrap();
     tasks.execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT); INSERT INTO tasks VALUES ('a', 'done');").unwrap();
     drop(tasks);
@@ -123,6 +123,71 @@ fn import(root: &Path, bundle: &Path, set_aside: bool) -> (moving::BundleManifes
     let code = confirm(&m, &r);
     go_live(root, &m.move_id, &code).unwrap();
     (m, aside)
+}
+
+/// Only async-signal-safe calls run in this child after fork. The parent
+/// owns and reaps it, including when an assertion fails.
+struct ParkedFork(i32);
+impl ParkedFork {
+    fn new() -> Self {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "forking the fixture descriptor check");
+        if pid == 0 {
+            unsafe { libc::sleep(60); libc::_exit(0); }
+        }
+        Self(pid)
+    }
+}
+impl Drop for ParkedFork {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGKILL); libc::waitpid(self.0, std::ptr::null_mut(), 0); }
+    }
+}
+
+#[test]
+fn a_wal_fixture_is_closed_before_helpers_can_inherit_it() {
+    // The deliberate fork must inherit only this test's descriptors, not
+    // another thread's active SQLite fixture. Run the probe in its own
+    // process while keeping the real lsof/proc holder assertions below.
+    const CASE: &str = "NUCLEUS_DEPLOY_DESCRIPTOR_PROBE";
+    if std::env::var_os(CASE).is_none() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::fs::File::create(dir.path().join("probe.log")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_wal_fixture_is_closed_before_helpers_can_inherit_it", "--nocapture", "--test-threads=1"])
+            .env_clear().env(CASE, "1").env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", dir.path()).env("TMPDIR", dir.path())
+            .stdout(log.try_clone().unwrap()).stderr(log).process_group(0).spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {break Some(status);}
+            if std::time::Instant::now() >= deadline {
+                unsafe {libc::kill(-(child.id() as i32), libc::SIGKILL);}
+                let _ = child.wait(); break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let output = std::fs::read_to_string(dir.path().join("probe.log")).unwrap();
+        assert!(status.is_some_and(|s|s.success()), "waiting for the private descriptor probe (180-second safety limit): {output}");
+        return;
+    }
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let root = source(t.path());
+    let dirs = [root.join("memory")];
+    {
+        let child = ParkedFork::new();
+        let held = deploy::holders::under(&dirs).unwrap();
+        assert!(!held.iter().any(|h|h.pid == child.0), "the closed fixture left no database descriptor to inherit: {held:?}");
+    }
+    let connection = Connection::open(root.join("memory/whatsapp.db")).unwrap();
+    assert_eq!(connection.query_row("SELECT COUNT(*) FROM outbound_queue", [], |r|r.get::<_,i64>(0)).unwrap(), 200);
+    {
+        let child = ParkedFork::new();
+        assert!(deploy::holders::under(&dirs).unwrap().iter().any(|h|h.pid == child.0), "an actually inherited open database still refuses the move");
+    }
+    drop(connection);
 }
 
 #[test]

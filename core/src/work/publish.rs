@@ -363,11 +363,11 @@ mod tests {
         let root = d.path().canonicalize().unwrap();
         let (ws, marker) = promisor_workspace(&root);
         sh(&ws, "git config protocol.file.allow always && git config protocol.allow always");
-        // A safe value, so other tests running at the same time are not
-        // affected; before the fix its removal also removed the one set.
-        std::env::set_var("GIT_NO_LAZY_FETCH", "1");
-        let out = crate::work::git::git(&ws, &["ls-tree", "-r", "HEAD"]).await.unwrap();
-        assert!(!out.ok, "the missing tree is not fetched");
+        // Inject the inherited value before the real command builder
+        // sanitises it. Sibling fixture commands never see this variable.
+        let mut cmd = crate::work::git::git_command_inherited(&ws, &[], &["ls-tree", "-r", "HEAD"], &[], None, &[("GIT_NO_LAZY_FETCH", "1")]).unwrap();
+        let out = cmd.output().await.unwrap();
+        assert!(!out.status.success(), "the missing tree is not fetched");
         assert!(!marker.exists(), "the promisor's upload-pack was started");
     }
 

@@ -353,6 +353,12 @@ fn network_remote<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// network subcommand to a remote that is not a local path is refused
 /// without one.
 fn git_command_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>) -> Result<tokio::process::Command> {
+    git_command_inherited(cwd, pre, args, env, net, &[])
+}
+
+/// Inject inherited values before the normal builder sanitises them. Tests
+/// use a child's environment, never the process-wide environment.
+pub(super) fn git_command_inherited(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>, inherited: &[(&str, &str)]) -> Result<tokio::process::Command> {
     check_live_folders(cwd, pre, args, env)?;
     // The test instance's spawn guard stays first (Pin::start), then the
     // send gate's permit (package S3).
@@ -363,12 +369,9 @@ fn git_command_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str
     // The environment, in this order (review P5-01): every inherited `GIT_*`
     // variable is removed first, then the final values are set, so an
     // inherited variable can never remove one of them.
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy().into_owned();
-        if k.starts_with("GIT_") {
-            cmd.env_remove(k);
-        }
-    }
+    for (key, value) in inherited { cmd.env(key, value); }
+    clear_inherited_git(&mut cmd, std::env::vars_os().map(|(key,_)|key)
+        .chain(inherited.iter().map(|(key,_)|std::ffi::OsString::from(key))));
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -393,6 +396,15 @@ fn git_command_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str
     }
     cmd.current_dir(cwd).args(HARDENING).args(&extra).args(pre).args(args).kill_on_drop(true);
     Ok(cmd)
+}
+
+/// Clear only the child's inherited Git environment. The iterator also
+/// lets the security test inject a hostile environment without mutating
+/// the test binary's environment (and unrelated fixture commands).
+fn clear_inherited_git(cmd: &mut tokio::process::Command, keys: impl Iterator<Item = std::ffi::OsString>) {
+    for key in keys {
+        if key.to_string_lossy().starts_with("GIT_") { cmd.env_remove(key); }
+    }
 }
 
 /// The settings that deny every transport to a command that is not a
@@ -2621,10 +2633,10 @@ mod tests {
         std::fs::create_dir_all(root.join("live/sub")).unwrap();
         assert!(refused(git(&root.join("live/sub"), &["status"]).await.unwrap_err()), "discovery from below the live folder");
         // Inherited GIT_DIR does not reach git.
-        std::env::set_var("GIT_WORK_TREE", &live_s);
-        let o = git(&safe, &["rev-parse", "--show-toplevel"]).await.unwrap();
-        assert_eq!(Path::new(o.stdout.trim()).canonicalize().unwrap(), safe);
-        std::env::remove_var("GIT_WORK_TREE");
+        let mut cmd = git_command_inherited(&safe, &[], &["rev-parse", "--show-toplevel"], &[], None, &[("GIT_WORK_TREE", &live_s)]).unwrap();
+        let o = cmd.output().await.unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(Path::new(String::from_utf8_lossy(&o.stdout).trim()).canonicalize().unwrap(), safe);
     }
 
     /// Review P9-03: a background process of the command ends when the

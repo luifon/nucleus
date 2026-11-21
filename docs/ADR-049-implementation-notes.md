@@ -11903,3 +11903,238 @@ verification worker. Existing tests changed only for required struct fields
 includes the new guarded start/prompt, and web filter assertions now include
 the third runner. Existing Claude Code/Codex argument and environment
 assertions are unchanged.
+
+
+## Tests made independent of machine load
+
+These changes preserve the live argument/environment byte fixtures and the
+start-screen strings. No readiness, sandbox, schema or Git security rule was
+relaxed. All measurements use prebuilt binaries: no build is used as load.
+`tools/tests/repeat-under-load.py` runs each selected exact test in its own
+process twenty times alone, then twenty times with six nice-10 CPU loops.
+The loops run from the task's scratch folder, have an absolute deadline and
+are ended/reaped by the harness; each test has a 240-second outer limit,
+and isolated tmux children have a 180-second safety limit.
+
+### Causes measured before the changes
+
+The first core measurements ran each of fifteen suspects once alone and
+once under six CPU loops, with a 120-second limit per test. The auto-notice
+case failed alone because its correctly skipped notice wait still took
+6.030 wall seconds through tmux, exceeding the test's three-second bound;
+under load it failed the two-second readiness deadline. Added-directory
+refusal exceeded its ten-second elapsed assertion under load. The C1
+no-new-log fixture failed both alone and under load: WAL sidecars remained
+after the pool reported closed, so its assumed initial state was false.
+Other baseline suspects passed in these two samples; this is not a claim
+that a single pass proves their shared resources safe.
+
+The separate baseline generations deadline test passed alone and loaded;
+its five-second elapsed assertion nevertheless measured scheduler time,
+not the deadline decision. The unmodified deploy `move_it` binary passed
+41 tests alone (90.34 seconds) and with the loops (111.41 seconds). Its
+fixture deliberately leaked a SQLite connection to retain WAL data: every
+fork in that binary could inherit its descriptors until exec. The added
+fork regression reproduces that resource boundary directly: an open
+SQLite descriptor inherited by another process must still block the move,
+whereas the closed WAL fixture leaves no descriptor for it. The production
+`lsof`/`/proc` refusal is unchanged. The first loaded six-thread full run
+also caught a flaw in the new probe: its deliberate parked fork inherited
+sibling tests' currently open databases, causing three other cases to
+correctly refuse (39 passed, 3 failed). The comparison with that probe
+excluded runs the other 41 unchanged assertions. The probe now runs in its
+own child process with explicit environment and a 180-second safety limit,
+so its deliberate inheritance covers only its own fixture; the real holder
+refusal remains required. Fixture WAL data is now retained through
+`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, then the connection is closed.
+
+The Git failure has a specific cross-test cause: the test
+`work::git::tests::the_guard_sees_every_way_into_a_live_folder` set the
+**test binary's** `GIT_WORK_TREE` to its own temporary `live` folder.
+A sibling fixture's `sh` child, although its current folder was that
+fixture's own root/seed, inherited that variable; the `git` it started
+therefore addressed the guard test's folder. Already-spawned children kept
+that value after the guard restored the parent environment and deleted its
+folder. This explains Git reporting another test's removed temporary
+folder. The guard now poisons only one explicit child and invokes the same
+command builder production uses, injecting the value before its clearing
+step; no process-wide variable is
+changed. The clone-security test retains every hook/filter/remote rewrite
+assertion; the partial/shallow test still asks real guarded Git.
+
+The session module was read beyond the six reported names. Tmux integration
+tests now have their own socket root, a server started with `/dev/null`
+configuration, explicit UTF-8/account environment, and an owning parent
+that ends it after success, failure or the safety limit. Thus another
+binary/test's server options, locale and environment cannot affect a pane.
+Readiness/echo/compaction waits use event polling with a generous safety
+limit. Test-only readiness/notice events replace elapsed assertions:
+login/directory refusal must never exhaust readiness; an unknown screen
+must exhaust it; the unrecorded notice must enter/appear/settle in order;
+a recorded notice must enter no notice wait. Production timing is unchanged.
+The timezone test also stopped mutating the process environment, testing
+explicit inputs through the same selector instead.
+
+The generations check uses the production command runner with a small
+clock interface. Production uses the same monotonic start and 20 ms poll
+as before. The test advances its clock only after reading the fake child's
+complete numeric startup PID, then asserts timeout at exactly 500 virtual milliseconds, that
+the hung parent was killed/reaped, and that its long sleep never finished.
+Its startup barrier has a separate 60-second wall-clock safety limit.
+
+### One line per affected test
+
+Primary cause classes: (a) elapsed-time assertions, (b) short event polls
+or a missing awaited completion event, (c) resources shared between tests.
+There is no observed production timing defect (d) hidden by these changes.
+Secondary socket isolation applies to all twelve tmux integration tests.
+
+| Test | Class; resource/time; fix |
+| --- | --- |
+| `claude_session::tests::window_exists_is_false_after_kill` | c; shared default tmux server; private server/socket/config/environment |
+| `claude_session::tests::wait_for_tui_ready_auto_dismisses_resume_picker` | b; 150 ms paint sleep and finite painter loop; wait for painted/dismissed events with safety limit |
+| `claude_session::tests::wait_for_tui_ready_times_out_on_unknown_prompt` | c; fixed session on shared tmux server; isolated socket; unknown-screen timeout still required |
+| `claude_session::tests::a_session_start_that_waits_opens_no_window` | c; shared tmux server; isolated socket; send-gate refusal still opens no window |
+| `claude_session::tests::a_recorded_choice_is_not_relaunched_on_the_fallback_model` | b; short fake-program readiness; generous event wait; recorded choice still never retries |
+| `claude_session::tests::not_logged_in_fails_the_start_at_once_and_closes_the_window` | a; ten wall seconds; named failure and no readiness-timeout event, with window cleanup |
+| `claude_session::tests::an_unknown_screen_fails_at_the_timeout_with_its_first_lines` | a; elapsed lower bound; require readiness-timeout event and retain redaction/window assertions |
+| `claude_session::tests::a_resumed_conversation_quoting_failing_screens_starts` | b; two-second fake-program readiness; generous event wait with identical screen text |
+| `claude_session::tests::the_added_directory_confirmation_fails_at_once` | a; ten wall seconds; named directory failure and no readiness-timeout event, with cleanup |
+| `claude_session::tests::the_auto_mode_notice_is_waited_out_without_a_key` | a; three/eight wall seconds; notice enter/seen/settled order or no notice wait, and no typed keys |
+| `claude_session::tests::a_tmux_server_started_without_user_gets_it` | b; five-second file poll; wait for the window to write its account value; same USER/LOGNAME assertions |
+| `claude_session::tests::wait_for_draft_gone_detects_stuck_then_cleared` | b; fixed paint sleep/five-second clear; wait for paint and clearing; stuck draft still false |
+| `claude_session::tests::wait_for_compaction_sees_only_a_boundary_after_the_offset` | b; five-second writer/read race; generous event wait; offset and split-record assertions unchanged |
+| `claude_session::tests::nucleus_tz_reads_env` | c; process-wide NUCLEUS_TZ/TZ mutation; explicit inputs to the same selector |
+| `work::git::tests::the_guard_sees_every_way_into_a_live_folder` | c; process-global GIT_WORK_TREE from the guard; poison only its explicit child, leaving sibling fixture environments intact |
+| `work::git::tests::the_agent_clone_is_never_run_as_a_repository` | c; process-global GIT_WORK_TREE from the guard; poison only its explicit child, leaving sibling fixture environments intact |
+| `work::git::tests::partial_and_shallow_are_decided_by_git_not_by_text` | c; process-global GIT_WORK_TREE from the guard; poison only its explicit child, leaving sibling fixture environments intact |
+| `work::publish::tests::an_inherited_variable_and_a_per_protocol_allowance_start_no_transport` | c; process-global GIT_NO_LAZY_FETCH could reach sibling partial-clone fixtures; inject it before the real child builder sanitises its environment |
+| `migrate::tests::c1_the_fence_refuses_a_newer_database_without_writing_or_creating_a_log` | b; the ten-second WAL-close poll followed pool teardown without owning the worker completion event; await one explicitly owned connection close before the unchanged sidecar assertions; its database path was already private |
+| `runner.test.ts`: `runner: a tmux server started without USER gets it, and later windows carry it` | b; five-second account-file poll failed in the full bot suite while compilation ran; wait for the event with a 60-second safety limit, assert the window opened and retain account equality |
+| `deps::tests::a_hung_command_is_killed_at_the_deadline` (generations) | a; wall bound and child scheduling; exact virtual deadline plus killed/reaped child and unfinished long sleep |
+| `move_it::moves_every_message_once_and_fences_the_source` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::refuses_while_anything_is_in_flight` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::a_damaged_or_crafted_bundle_is_refused` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::a_target_with_its_own_state_is_refused_or_set_aside` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::reopen_undoes_an_export_when_the_target_never_ran` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::the_reverse_move_rolls_back_with_the_targets_new_state` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::an_import_interrupted_half_way_is_finished_by_running_it_again` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::retire_sets_the_stale_state_aside_and_lets_the_source_run_as_a_node` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::the_fence_survives_a_rollback_and_a_move_waits_for_an_update_window` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::an_older_bundle_is_refused` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::live_follows_the_move_records` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::a_row_written_during_the_copy_fails_the_export` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::a_failure_while_fencing_puts_the_login_state_back` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::local_databases_stay_claims_block_and_wal_only_databases_move` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::an_export_names_its_target` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::the_import_reports_unverified_rules_and_keeps_the_signer_acl` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_a_reopened_exports_bundle_is_never_imported` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_live_state_after_a_reopen_a_retire_and_a_closed_gate` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_a_retired_machine_refuses_control_writes` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_an_interrupted_move_is_cleared_by_abort` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_the_import_checks_the_sequence_again_under_the_lock` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_retire_and_reopen_wait_for_an_update_window` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r2_a_returning_import_deletes_the_stale_login_copy` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r3_only_the_live_control_plane_exports_and_a_live_one_never_imports` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r3_a_refused_import_leaves_the_plain_reopen` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r4_m1_only_the_sources_signature_makes_a_target_live` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r4_m2_one_bundle_on_two_targets_only_one_goes_live` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r4_l1_a_retire_before_the_go_live_strands_nothing` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r4_l2_an_interrupted_decision_leaves_no_empty_file` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r4_l3_per_machine_databases_stay_on_their_machine` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r4_a_changed_standby_state_does_not_go_live` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r3_a_login_left_in_the_workspace_is_never_handed_over` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r3_a_stuck_export_names_abort` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r5_m1_discarding_a_returning_import_puts_the_export_fence_back` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r5_m1_a_damaged_fence_copy_refuses_the_discard` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r5_m2_a_target_lost_after_the_confirm_comes_back_as_the_runbook_says` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r5_l1_a_discard_after_the_confirm_is_undone_by_importing_again` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+| `move_it::r5_l2_status_prints_the_receipts_machine_id` | c; shared leaked SQLite fixture descriptors inherited by helpers; retain WAL on close and close the fixture connection |
+
+The unchanged `c1_the_fence_reads_a_version_that_is_only_in_the_log`, the new
+fork regression, and the other three macOS `move_it` cases are included in
+the repeat proof as regressions. Linux-only open-holder tests are not
+claimed as run on macOS. Primary totals are **a: 5, b: 8, c: 46** affected
+tests (including the two Git victims whose assertions did not change).
+
+### Commands and results
+
+Build only the needed binaries first, with the required private target:
+
+```sh
+CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache CARGO_TARGET_DIR="$HOME/nucleus-wt-target-c7" CARGO_BUILD_JOBS=6 TMPDIR=/tmp/swarm-c7-scratch CARGO_NET_OFFLINE=true nice -n 10 cargo test -p nucleus-core -p generations -p deploy --lib -j 6 --no-run
+CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache CARGO_TARGET_DIR="$HOME/nucleus-wt-target-c7" CARGO_BUILD_JOBS=6 TMPDIR=/tmp/swarm-c7-scratch CARGO_NET_OFFLINE=true nice -n 10 cargo test -p deploy --test move_it -j 6 --no-run
+```
+
+Use the emitted core/generations/deploy test executable paths with
+`python3 tools/tests/repeat-under-load.py --scratch /tmp/swarm-c7-scratch/proof --repeat 20 --workers 6 --total-seconds 18000`:
+pass one `--case BINARY=FULL_TEST_NAME` for the twenty core names in this
+section (including the unchanged C1 WAL reader), one for the generations
+name, and `--suite BINARY` for all 42 macOS deploy `move_it` cases. The
+harness starts each exact test alone in its own process, captures each
+attempt, stops on a failure, and emits the phase/name/iteration/status/time.
+No cargo or other build runs during these repetitions.
+
+The bot build also found the pre-existing `checkPromise` return variant
+`promise-unreadable` missing from `swarm_gate.ts`'s `Refusal` type. Listing
+that existing value fixes the type check without changing runtime behavior.
+
+The TypeScript account-window test also exceeded its old five-second poll
+in a full bot run while Rust compilation was active. One baseline attempt
+alone and one with six CPU loops passed (1.96 seconds alone), so that
+particular failure is not claimed reproduced by those two samples. Its
+window-start status is now checked and the same account assertion polls
+for the file with a 60-second safety limit and a 120-second test limit.
+The modified test passed **20 alone + 20 loaded**; the shared harness can
+repeat it with:
+
+```sh
+python3 tools/tests/repeat-under-load.py --scratch /tmp/swarm-c7-scratch/ts-proof --repeat 20 --total-seconds 1200 --command-case 'ts-account=["messaging/whatsapp/node_modules/.bin/tsx","--test","--test-timeout=120000","--test-name-pattern=a tmux server started without USER","messaging/whatsapp/src/runner.test.ts"]'
+```
+
+The coordinator's cleanup loop removed the deploy executable during the
+first Rust proof after **733 passing attempts**; the next launch returned
+127, with no assertion executed. The coordinator stopped that cleanup for
+this target and ruled the completed attempts count. The resumed proof
+imports only successful attempts with `--resume-from`; the three Git
+cases are repeated after the final builder injection change, rather than
+reusing their earlier results. No target cleanup happens during a proof.
+
+Initial modified core filter: **64 passed**. Clock/fork probes: both passed
+once alone and once with six loops. The complete core library, run once
+while the six proof CPU loops ran, passed **1,749 tests, 18 ignored,
+zero failures** (1,516.66 seconds, six test threads, 3,000-second safety
+limit). This included the model-table, outward-site and spawn-site
+invariants.
+
+A concurrent deploy diagnostic initially passed 39 and failed three:
+the new deliberately parked fork inherited sibling test threads' open
+WhatsApp/tasks/reminders databases. Removing only that new probe from
+the same concurrent loaded suite passed the original 41 cases. The probe
+now runs in its own process, with explicit environment and a private
+folder, so it can intentionally inherit only its own fixture descriptors.
+Its real negative and positive holder assertions are unchanged. The final
+isolated probe and the concurrent suite are checked again below.
+
+Final Rust repetition proof: **63 cases × (20 alone + 20 loaded) = 2,520
+passing attempts, zero assertion failures**. The final private-process
+holder probe separately passed **20 + 20**; the complete concurrent deploy
+suite then passed **42/42** under six CPU loops (77.21 seconds, six test
+threads, 1,000-second safety limit). Its fixture close and the inherited-open
+negative control both remain exercised.
+
+The final notice fixture (including its original no-key observation
+interval) and the final generations fixture (including the complete-PID
+startup barrier) each separately passed **20 alone + 20 loaded**. Together
+with the main matrix and the TypeScript account case, **64 distinct cases
+have 20+20 passing attempts on their final versions**; these additional
+runs supersede the earlier versions, without inflating the unique count.
+
+The final touched core/session/fence/Git and tree-invariant filter passed
+**69/69** (22.81 seconds, four threads, 300-second limit). The bot's build
+passed; its complete suite, with the independent group-mode changes saved
+out and restored afterward, passed **347, skipped 5, failed 0** (352 total,
+94.89 seconds; 120-second per-test and 1,800-second suite limits). The
+staged diff passed `tools/check-secrets.sh`; `git diff --cached --check`
+was clean. The final tree's complete core run under load is also recorded
+with the later C7 review fixes, after these repetition proofs.
