@@ -94,6 +94,8 @@ pub struct PassReport {
     pub pass: &'static str,
     pub sessions: usize,
     pub skipped_agent: usize,
+    /// Sessions that ran on another machine (fix round of S11, M8).
+    pub other_machine: usize,
     pub parts_filtered: usize,
     pub reviewed: usize,
     pub failed: usize,
@@ -399,7 +401,19 @@ async fn run_pass_into(
         None => Vec::new(),
     };
     let live_start = live_start(env.ws, env.now, !opts.dry_run).await?;
-    let inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &index_sessions, live_start);
+    let mut inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &index_sessions, live_start);
+    // ADR-049 fix round of S11, M8: only the machine a session ran on
+    // reviews it (a transcript synced from another machine started in that
+    // machine's workspace).
+    let here = |c: &source::Candidate| {
+        let cwd = index_sessions.iter().find(|s| s.session_id == c.session_id).and_then(|s| s.start_cwd.clone()).or_else(|| session_index::start_cwd(&c.path));
+        session_index::ran_here(env.ws, cwd.as_deref())
+    };
+    let before = inv.live.len() + inv.backfill.len() + inv.skipped.len();
+    inv.live.retain(here);
+    inv.backfill.retain(here);
+    inv.skipped.retain(here);
+    report.other_machine = before - (inv.live.len() + inv.backfill.len() + inv.skipped.len());
     report.skipped_agent = inv.skipped.len();
     if !opts.dry_run {
         for c in &inv.skipped {

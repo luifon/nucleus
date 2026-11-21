@@ -28,6 +28,17 @@
 //! return (`needs_you`'s swarm source), decided with `nucleus swarm return
 //! decide` from his terminal ([`decide`]); the dashboard page and routes are
 //! added at the join (see the implementation notes).
+//!
+//! Fix round of S11. A multi-row object (a work run with its rows, an intake
+//! arrival with its assignment, a document, an automatic edit with its
+//! review) is decided by code rules, never by the agent ([`object_rule`]):
+//! one only on the returning node is added whole (a run blocked with the
+//! reason [`RETURNED_REASON`]); one on both nodes keeps the primary's version
+//! and the returning node's version is stored as bounded evidence with its
+//! facts, listed in the return's item. The agent is a one-shot session with
+//! no tools ([`SessionRunner`]). Each decision is written to the target
+//! database (`swarm_decisions`, cloned with it) before it is applied, so a
+//! stop after the action and a new primary both continue from it.
 
 use std::path::Path;
 
@@ -99,13 +110,41 @@ pub const OPERATOR: &str = "operator";
 pub const DECIDED: &str = "decided";
 pub const APPLIED: &str = "applied";
 
+/// Fix round of S11, H1: the code-owned reason of a run added from a
+/// returning node (it is added blocked; the operator retries or cancels it).
+pub const RETURNED_REASON: &str = "returned from another node";
+
+/// Fix round of S11, M2 and M4: the decisions of held records, in the target
+/// database (cloned with the rows they changed): a stop after the action and
+/// a new primary read them.
+pub const DECISIONS_TABLE: &str = "swarm_decisions";
+
+/// Fix round of S11, H5: the largest brief of one agent run.
+pub const BRIEF_MAX: usize = crate::tasks::MAX_BRIEF_CHARS;
+
+/// Fix round of S11, M5: at most this many pending records of one return are
+/// read per step.
+const READ_MAX: i64 = 500;
+
+/// The evidence of a kept version is cut to this many characters.
+const EVIDENCE_MAX: usize = 4_000;
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The open return of `node`, or a new one.
-async fn return_of(pool: &sqlx::SqlitePool, node: &str) -> Result<i64> {
-    if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM returns WHERE node = ?1 AND closed_at IS NULL ORDER BY id DESC LIMIT 1")
+/// The return of `node` that began in `term` (one row for the return's whole
+/// life, reopened when a record arrives after it closed); with no term (an
+/// older sender), the open return or a new one.
+async fn return_of(pool: &sqlx::SqlitePool, node: &str, term: Option<u64>) -> Result<i64> {
+    if let Some(t) = term {
+        if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM returns WHERE node = ?1 AND term = ?2 ORDER BY id DESC LIMIT 1").bind(node).bind(t as i64).fetch_optional(pool).await? {
+            sqlx::query("UPDATE returns SET closed_at = NULL WHERE id = ?1").bind(id).execute(pool).await?;
+            return Ok(id);
+        }
+        return Ok(sqlx::query("INSERT INTO returns (node, opened_at, term) VALUES (?1, ?2, ?3)").bind(node).bind(now_ms()).bind(t as i64).execute(pool).await?.last_insert_rowid());
+    }
+    if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM returns WHERE node = ?1 AND term IS NULL AND closed_at IS NULL ORDER BY id DESC LIMIT 1")
         .bind(node)
         .fetch_optional(pool)
         .await?
@@ -115,19 +154,86 @@ async fn return_of(pool: &sqlx::SqlitePool, node: &str) -> Result<i64> {
     Ok(sqlx::query("INSERT INTO returns (node, opened_at) VALUES (?1, ?2)").bind(node).bind(now_ms()).execute(pool).await?.last_insert_rowid())
 }
 
+/// The stored decision of record `id` in the target database, if one.
+async fn stored_decision(ws: &Path, db: &str, id: &str) -> Option<(String, Option<String>, String)> {
+    let path = ws.join("memory").join(db);
+    if !path.exists() {
+        return None;
+    }
+    let pool = crate::db::open_read_only(&path).await.ok()?;
+    let r = sqlx::query_as::<_, (String, Option<String>, String)>(&format!("SELECT action, new_id, decided_by FROM {DECISIONS_TABLE} WHERE record = ?1"))
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+    pool.close().await;
+    r
+}
+
+/// Write the decision of record `id` into its target database (before the
+/// action is applied).
+async fn store_decision(ws: &Path, db: &str, id: &str, node: &str, plan: &Plan, by: &str) -> Result<()> {
+    let pool = crate::db::open(&ws.join("memory").join(db)).await?;
+    let r = async {
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {DECISIONS_TABLE} (record TEXT PRIMARY KEY, node TEXT NOT NULL, action TEXT NOT NULL, decided_by TEXT NOT NULL,
+               forward TEXT, inverse TEXT, new_id TEXT, at_wall INTEGER NOT NULL)"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::query(&format!(
+            "INSERT INTO {DECISIONS_TABLE} (record, node, action, decided_by, forward, inverse, new_id, at_wall) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(record) DO UPDATE SET action = excluded.action, decided_by = excluded.decided_by, forward = excluded.forward,
+               inverse = excluded.inverse, new_id = excluded.new_id, at_wall = excluded.at_wall"
+        ))
+        .bind(id)
+        .bind(node)
+        .bind(plan.action.word())
+        .bind(by)
+        .bind(plan.forward.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(plan.inverse.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(plan.new_id.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(now_ms())
+        .execute(&pool)
+        .await?;
+        anyhow::Ok(())
+    }
+    .await;
+    pool.close().await;
+    r
+}
+
+/// Remove the decision of record `id` from its target database (an undo).
+async fn forget_decision(ws: &Path, db: &str, id: &str) -> Result<()> {
+    let pool = crate::db::open(&ws.join("memory").join(db)).await?;
+    let _ = sqlx::query(&format!("DELETE FROM {DECISIONS_TABLE} WHERE record = ?1")).bind(id).execute(&pool).await;
+    pool.close().await;
+    Ok(())
+}
+
 /// The route's side on the primary: keep `rec` of `from` for a decision,
-/// or answer its decision. Idempotent by the record's id.
+/// or answer its decision. Idempotent by the record's id. A record decided
+/// by an earlier primary (its decision is in the target database, cloned
+/// here) is answered from that decision, never decided again (M4).
 pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
+    let earlier = stored_decision(ws, &rec.db, &rec.id).await;
     let pool = super::store::open(ws).await?;
     let r = async {
         let row: Option<(String, Option<String>, Option<String>)> =
             sqlx::query_as("SELECT state, action, new_id FROM held_records WHERE id = ?1").bind(&rec.id).fetch_optional(&pool).await?;
         Ok(match row {
             None => {
-                let ret = return_of(&pool, from).await?;
+                let ret = return_of(&pool, from, rec.return_term).await?;
+                let (state, action, new_id, by) = match &earlier {
+                    // Applied by an earlier primary when the decision is
+                    // there; `decided` is settled by the next step (M2).
+                    Some((a, n, b)) => (DECIDED, Some(a.clone()), n.clone(), Some(b.clone())),
+                    None => (PENDING, None, None, None),
+                };
                 sqlx::query(
-                    "INSERT INTO held_records (id, return_id, node, db, tbl, op, record, state, at_wall)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING",
+                    "INSERT INTO held_records (id, return_id, node, db, tbl, op, record, state, action, new_id, decided_by, at_wall)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(id) DO NOTHING",
                 )
                 .bind(&rec.id)
                 .bind(ret)
@@ -136,7 +242,10 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
                 .bind(&rec.table)
                 .bind(rec.op.word())
                 .bind(serde_json::to_string(rec)?)
-                .bind(if rec.operator_only {OPERATOR} else {PENDING})
+                .bind(if rec.operator_only && state == PENDING { OPERATOR } else { state })
+                .bind(action)
+                .bind(new_id)
+                .bind(by)
                 .bind(now_ms())
                 .execute(&pool)
                 .await?;
@@ -151,7 +260,18 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
                     .bind(&rec.id).bind(serde_json::to_string(rec)?).execute(&pool).await?;
                 Held::Waiting
             },
-            Some(_) => Held::Waiting,
+            Some((state, _, _)) => {
+                // A resend before the decision replaces the stored record
+                // (its references may be rewritten since).
+                if state == PENDING || state == OPERATOR {
+                    sqlx::query("UPDATE held_records SET record = ?2 WHERE id = ?1 AND state IN ('pending', 'operator')")
+                        .bind(&rec.id)
+                        .bind(serde_json::to_string(rec)?)
+                        .execute(&pool)
+                        .await?;
+                }
+                Held::Waiting
+            }
         })
     }
     .await;
@@ -250,6 +370,8 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             origin: if what == "forward" { rec.origin.clone() } else { None },
             refs: if what == "forward" { rec.refs.clone() } else { Vec::new() },
             here: None,
+            return_term: None,
+            no_base: false,
         };
         match &row {
             // The key is free here: insert under it; undo by deleting it.
@@ -380,10 +502,28 @@ fn normalize_group(rec:&mut ChangeRecord) {
 /// Store `plan` (its inverse first) for held record `id`, then apply it
 /// through the owning module. On a failed application the record waits for
 /// the operator with the error. `evidence`: the record, the primary's row
-/// at the decision and who decided (stored with the decision).
+/// at the decision and who decided (stored with the decision). The decision
+/// is written to the target database before the action (M2, M4).
 pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence: &Value) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let r = async {
+        let (db, node): (String, String) = sqlx::query_as("SELECT db, node FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
+        // H3: the inverse applies only while the row is what the action
+        // wrote (its before-image is the action's after-image).
+        let mut plan = plan.clone();
+        if let (Some(inv), Some(fwd)) = (plan.inverse.as_mut(), plan.forward.as_ref()) {
+            inv.before = fwd.after.clone();
+        }
+        // Each decision's changes have their own ids: a record decided again
+        // after an undo is applied again (the owning module answers a
+        // repeated id from its stored outcome).
+        let nonce = now_ms();
+        if let Some(f) = plan.forward.as_mut() {
+            f.id = derived_id(id, &format!("forward:{nonce}"));
+        }
+        if let Some(i) = plan.inverse.as_mut() {
+            i.id = derived_id(id, &format!("inverse:{nonce}"));
+        }
         // The inverse is stored before the action is applied.
         let n = sqlx::query(
             "UPDATE held_records SET state = 'decided', action = ?2, decided_by = ?3, evidence = ?4, inverse = ?5, forward = ?6, new_id = ?7, decided_at = ?8, cannot_undo = ?9, error = NULL
@@ -404,35 +544,43 @@ pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence
         if n == 0 {
             bail!("record {id} is not waiting for a decision");
         }
-        let applied = match &plan.forward {
-            None => Ok(Applied::Already),
-            Some(f) => changes::apply_record_group(ws, f, false).await,
-        };
-        match applied {
-            Ok(_) => {
-                sqlx::query("UPDATE held_records SET state = 'applied', applied_at = ?2 WHERE id = ?1").bind(id).bind(now_ms()).execute(&pool).await?;
-                Ok(())
-            }
-            Err(why) => {
-                let why=if let Some(forward)=&plan.forward {
-                    if group_has_outcome(ws,forward).await? {format!("{why}; committed group members are retained: keep-primary acknowledges them and closes this record, or retry the original action") }else{why}
-                }else{why};
-                sqlx::query("UPDATE held_records SET state = 'operator', error = ?2 WHERE id = ?1").bind(id).bind(why.chars().take(500).collect::<String>()).execute(&pool).await?;
-                bail!("the decision could not be applied: {why}")
-            }
-        }
+        store_decision(ws, &db, id, &node, &plan, by).await?;
+        settle_decided(ws, &pool, id).await
     }
     .await;
     pool.close().await;
     r
 }
 
+/// Apply the stored forward of a `decided` record (again: the owning module
+/// answers a forward applied before from its stored outcome) and mark it
+/// applied, or give it to the operator with the error (M2).
+async fn settle_decided(ws: &Path, pool: &sqlx::SqlitePool, id: &str) -> Result<()> {
+    let forward: Option<String> = sqlx::query_scalar("SELECT forward FROM held_records WHERE id = ?1 AND state = 'decided'").bind(id).fetch_optional(pool).await?.flatten();
+    let applied = match forward {
+        None => Ok(Applied::Already),
+        Some(f) => changes::apply_record_group(ws, &serde_json::from_str(&f)?, false).await,
+    };
+    match applied {
+        Ok(_) => {
+            sqlx::query("UPDATE held_records SET state = 'applied', applied_at = ?2 WHERE id = ?1 AND state = 'decided'").bind(id).bind(now_ms()).execute(pool).await?;
+            Ok(())
+        }
+        Err(why) => {
+            sqlx::query("UPDATE held_records SET state = 'operator', error = ?2 WHERE id = ?1").bind(id).bind(why.chars().take(500).collect::<String>()).execute(pool).await?;
+            bail!("the decision could not be applied: {why}")
+        }
+    }
+}
+
 /// Undo the applied decision of held record `id` with its stored inverse
-/// (the record then waits for the operator again).
+/// (the record then waits for the operator again). H3: only while the row
+/// is exactly what the decision wrote; otherwise refused with
+/// [`changes::ROW_CHANGED`] or [`changes::ROW_GONE`], and nothing changes.
 pub async fn undo(ws: &Path, id: &str) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let r = async {
-        let (state, inverse, cannot_undo): (String, Option<String>, Option<String>) = sqlx::query_as("SELECT state, inverse, cannot_undo FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
+        let (state, inverse, cannot_undo, db, ret): (String, Option<String>, Option<String>, String, i64) = sqlx::query_as("SELECT state, inverse, cannot_undo, db, return_id FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
         if state != APPLIED {
             bail!("record {id} has no applied decision");
         }
@@ -441,10 +589,13 @@ pub async fn undo(ws: &Path, id: &str) -> Result<()> {
             let inv: ChangeRecord = serde_json::from_str(&inv)?;
             changes::apply_record_group(ws, &inv, true).await.map_err(anyhow::Error::msg)?;
         }
+        forget_decision(ws, &db, id).await?;
         sqlx::query("UPDATE held_records SET state = 'operator', action = NULL, decided_by = NULL, applied_at = NULL, error = 'undone' WHERE id = ?1")
             .bind(id)
             .execute(&pool)
             .await?;
+        // L1: the record waits in an open return (its item lists it).
+        sqlx::query("UPDATE returns SET closed_at = NULL WHERE id = ?1").bind(ret).execute(&pool).await?;
         Ok(())
     }
     .await;
@@ -551,15 +702,14 @@ pub fn parse_answer(text: &str, offered: &[(String, Vec<Action>)]) -> std::resul
 
 // ── the runs ────────────────────────────────────────────────────────────
 
-/// How an agent run starts and is read. Production: [`TaskRunner`].
+/// How an agent run starts and is read. Production: [`SessionRunner`].
 #[async_trait::async_trait]
 pub trait Runner: Send + Sync {
-    /// Start a run with `brief`: its task id, or `None` when it cannot start
-    /// now (no model of the level can start, the usage guard holds it); it
-    /// is tried again at the next step and does not count.
-    async fn start(&self, ws: &Path, title: &str, brief: &str) -> Result<Option<String>>;
+    /// Start a run with `brief`: its run id. An error counts as a run that
+    /// ended without an answer (H5).
+    async fn start(&self, ws: &Path, title: &str, brief: &str) -> Result<String>;
     /// The run's state.
-    async fn poll(&self, ws: &Path, task: &str) -> Result<Polled>;
+    async fn poll(&self, ws: &Path, run: &str) -> Result<Polled>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,80 +721,103 @@ pub enum Polled {
     Ended(String),
 }
 
-/// The runs as ADR-033 tasks: level `hard` through the table of models and
-/// the usage guard (`models::table_at`, `usage::ingest_limits`,
-/// `usage::guard::verdict_at`, `models::choose`), created with
-/// `tasks::create_dispatched` (the choice in its links) with the read-only
-/// profile in an empty working folder, launched with `tasks::launch_worker`.
-pub struct TaskRunner;
+/// Fix round of S11, H2: the runs as one-shot sessions with no tools
+/// ([`session_profile`]): the session reads the brief and answers in text and
+/// can do nothing else (no built-in tool, no MCP server, no skill, no added
+/// directory). It runs in this process; its answer is written to
+/// `memory/swarm/agent-work/<run>.json`. A run whose process ended before
+/// the answer is read as ended.
+pub struct SessionRunner {
+    pub claude: crate::config::ClaudeConfig,
+}
 
 pub const TASK_KIND: &str = "swarm-reconcile";
 const WORK_DIR: &str = "memory/swarm/agent-work";
+const RECONCILE_TMUX: &str = "nucleus-reconcile";
+
+/// The reconcile session's profile: `one_shot_no_tools` (tested by its
+/// arguments).
+pub fn session_profile(ctx: &crate::session_profile::ProfileContext) -> crate::session_profile::SessionProfile {
+    crate::session_profile::SessionProfile::one_shot_no_tools(ctx).max_wait(std::time::Duration::from_secs(600))
+}
+
+fn live_runs() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    LIVE.get_or_init(Default::default)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RunFile {
+    Done(String),
+    Ended(String),
+}
 
 #[async_trait::async_trait]
-impl Runner for TaskRunner {
-    async fn start(&self, ws: &Path, title: &str, brief: &str) -> Result<Option<String>> {
-        let table = crate::models::table_at(ws)?;
-        if let Err(e) = crate::usage::ingest_limits(ws).await {
-            tracing::warn!(err = %format!("{e:#}"), "swarm agent: the limit readings were not stored before the guard's decision");
-        }
-        let guard = crate::usage::guard::verdict_at(ws, chrono::Utc::now()).await.ok().map(|(_, v)| v);
-        let pool = crate::tasks::open(ws).await?;
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
-              WHERE l.rel = ?1 AND t.status IN ('queued','running') GROUP BY l.target",
-        )
-        .bind(crate::models::PROVIDER_LINK)
-        .fetch_all(&pool)
-        .await?;
-        let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard };
-        let choice = match crate::models::choose(&table, "hard", &facts, &[]) {
-            crate::models::Chosen::Use(c) => c,
-            other => {
-                tracing::info!(chosen = ?std::mem::discriminant(&other), "swarm agent: no session of level hard can start now");
-                pool.close().await;
-                return Ok(None);
-            }
-        };
+impl Runner for SessionRunner {
+    async fn start(&self, ws: &Path, _title: &str, brief: &str) -> Result<String> {
         let _permit = super::gate::act(ws, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max: crate::claude_session::SESSION_START_MAX })?;
         let dir = ws.join(WORK_DIR);
         std::fs::create_dir_all(&dir)?;
-        let t = crate::tasks::create_dispatched(
-            &pool,
-            crate::tasks::NewTask {
-                kind: TASK_KIND.into(),
-                title: title.into(),
-                brief: brief.into(),
-                origin: "pipeline".into(),
-                origin_ref: None,
-                parent_id: None,
-                requested_by: "pipeline".into(),
-                links: vec![],
-                workdir: Some(dir),
-                profile: crate::tasks::WorkerProfile::ReadOnly,
-                agent: None,
-                host_pin: None,
-                requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
-            },
-            &choice.links("hard"),
-        )
-        .await?;
-        crate::tasks::launch_worker(ws, &pool, &t.id).await?;
-        pool.close().await;
-        Ok(Some(t.id))
+        let run = derived_id(&format!("{}-{}", now_ms(), std::process::id()), brief);
+        live_runs().lock().unwrap_or_else(|e| e.into_inner()).insert(run.clone());
+        let (ws, claude, brief, id) = (ws.to_path_buf(), self.claude.clone(), brief.to_string(), run.clone());
+        tokio::spawn(async move {
+            let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: RECONCILE_TMUX, agent_label: TASK_KIND };
+            let out = match session_profile(&ctx).state_root(&ws).window_name("reconcile").run_one_shot(&brief).await {
+                Ok(o) if o.ended_clean => RunFile::Done(o.reply),
+                Ok(_) => RunFile::Ended("the session did not end with a clean reply".into()),
+                Err(e) => RunFile::Ended(format!("{e:#}").chars().take(300).collect()),
+            };
+            let path = ws.join(WORK_DIR).join(format!("{id}.json"));
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, serde_json::to_vec(&out).unwrap_or_default()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            live_runs().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        });
+        Ok(run)
     }
 
-    async fn poll(&self, ws: &Path, task: &str) -> Result<Polled> {
-        let pool = crate::tasks::open_read_only(ws).await?;
-        let t = crate::tasks::get(&pool, task, &crate::tasks::Scope::Operator).await;
-        pool.close().await;
-        let t = t?;
-        Ok(match crate::tasks::TaskStatus::parse(&t.status) {
-            Some(crate::tasks::TaskStatus::Done) => Polled::Done(t.result.unwrap_or_default()),
-            Some(s) if s.is_terminal() => Polled::Ended(format!("the task ended as {}", s.as_str())),
-            _ => Polled::Running,
-        })
+    async fn poll(&self, ws: &Path, run: &str) -> Result<Polled> {
+        let path = ws.join(WORK_DIR).join(format!("{run}.json"));
+        if let Ok(b) = std::fs::read(&path) {
+            let _ = std::fs::remove_file(&path);
+            return Ok(match serde_json::from_slice(&b) {
+                Ok(RunFile::Done(t)) => Polled::Done(t),
+                Ok(RunFile::Ended(w)) => Polled::Ended(w),
+                Err(_) => Polled::Ended("the run's answer file does not parse".into()),
+            });
+        }
+        if live_runs().lock().unwrap_or_else(|e| e.into_inner()).contains(run) {
+            return Ok(Polled::Running);
+        }
+        Ok(Polled::Ended("the process that ran the session ended before its answer".into()))
     }
+}
+
+/// Fix round of S11, M5: run [`step`] as its own unit, outside the report
+/// loop: at most one at a time, ended after `[swarm] act_max` × 10 (every
+/// decision takes its own permit, so none is applied after the term ends).
+pub fn spawn_step(ws: &Path, local: &super::role::Local) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let (ws, local) = (ws.to_path_buf(), local.clone());
+    tokio::spawn(async move {
+        let max = local.cfg.timing().map(|t| t.act_max * 10).unwrap_or(std::time::Duration::from_secs(400));
+        let claude = crate::config::Settings::load().map(|s| s.claude).ok();
+        match claude {
+            Some(claude) => match tokio::time::timeout(max, step(&ws, &local, &SessionRunner { claude })).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln!("swarm report: the agent step: {e:#}"),
+                Err(_) => eprintln!("swarm report: the agent step reached its time limit; the next round continues it"),
+            },
+            None => eprintln!("swarm report: the agent step: the settings cannot be read"),
+        }
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 /// What one step did (tests).
@@ -654,121 +827,260 @@ pub struct Stepped {
     pub decided: u32,
     pub to_operator: u32,
     pub closed_returns: u32,
+    /// Records decided by an object rule (H1).
+    pub by_code: u32,
 }
 
-/// One step on the primary: for every open return, read its running run or
-/// start the next, apply the decisions, give what is left to the operator
-/// after the last run, close a return whose records are all applied.
-/// Nothing is done without a permit.
+impl Stepped {
+    fn add(&mut self, o: Stepped) {
+        self.started += o.started;
+        self.decided += o.decided;
+        self.to_operator += o.to_operator;
+        self.closed_returns += o.closed_returns;
+        self.by_code += o.by_code;
+    }
+}
+
+fn permit(ws: &Path, local: &super::role::Local) -> std::result::Result<(), String> {
+    let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(std::time::Duration::from_secs(40));
+    super::gate::permit_with(ws, local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max })
+        .map(|_| ())
+        .map_err(|r| r.text())
+}
+
+/// One step on the primary: for every open return, settle decided records,
+/// apply the object rules, read its running runs or start the next pass,
+/// give what is left to the operator after the last pass, close a return
+/// whose records are all applied. Every decision is applied under a permit
+/// taken for it (M5); one return's error never stops another's step (H5).
 pub async fn step(ws: &Path, local: &super::role::Local, runner: &dyn Runner) -> Result<Stepped> {
     let mut out = Stepped::default();
-    let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(std::time::Duration::from_secs(40));
-    if let Err(r) = super::gate::permit_with(
-        ws,
-        local,
-        &swarm_proto::clock::SystemClock,
-        &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max },
-    ) {
-        tracing::debug!(why = %r.text(), "swarm agent: no permit; the step waits");
+    if let Err(why) = permit(ws, local) {
+        tracing::debug!(why = %why, "swarm agent: no permit; the step waits");
         return Ok(out);
     }
-    let limit = local.cfg.reconcile_agent_runs as i64;
     let pool = super::store::open(ws).await?;
     let returns: Vec<(i64, String)> = sqlx::query_as("SELECT id, node FROM returns WHERE closed_at IS NULL ORDER BY id").fetch_all(&pool).await?;
     for (ret, node) in returns {
-        // A running run.
-        let running: Option<(i64, String, String)> =
-            sqlx::query_as("SELECT id, task_id, records FROM agent_runs WHERE return_id = ?1 AND state = 'running' ORDER BY id DESC LIMIT 1")
-                .bind(ret)
-                .fetch_optional(&pool)
-                .await?;
-        if let Some((run, task, recs)) = running {
-            let offered: Vec<(String, Vec<Action>)> = serde_json::from_str(&recs)?;
-            match runner.poll(ws, &task).await? {
-                Polled::Running => continue,
-                Polled::Done(text) => match parse_answer(&text, &offered) {
-                    Ok(decisions) => {
-                        end_run(&pool, run, "done", None).await?;
-                        for (id, action) in decisions {
-                            if action == Action::AskOperator {
-                                to_operator(&pool, &id, "the agent asked the operator").await?;
-                                out.to_operator += 1;
-                                continue;
-                            }
-                            match decide_inner(ws, &pool, &id, action, "agent", Some(&task)).await {
-                                Ok(()) => out.decided += 1,
-                                Err(e) => {
-                                    tracing::warn!(record = %id, err = %format!("{e:#}"), "swarm agent: a decision was not applied");
-                                    out.to_operator += 1;
-                                }
-                            }
-                        }
-                    }
-                    Err(Refused(why)) => {
-                        end_run(&pool, run, "refused", Some(&why)).await?;
-                        out.to_operator += run_to_operator(&pool, &offered, &format!("the agent's answer was refused: {why}")).await?;
-                    }
-                },
-                Polled::Ended(why) => {
-                    end_run(&pool, run, "failed", Some(&why)).await?;
-                    out.to_operator += run_to_operator(&pool, &offered, &format!("the agent run ended without an answer: {why}")).await?;
-                }
-            }
-        }
-        // The next run, or the operator.
-        let pending: Vec<String> =
-            sqlx::query_scalar("SELECT record FROM held_records WHERE return_id = ?1 AND state = 'pending' ORDER BY at_wall, id").bind(ret).fetch_all(&pool).await?;
-        if !pending.is_empty() {
-            let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_runs WHERE return_id = ?1").bind(ret).fetch_one(&pool).await?;
-            if runs >= limit {
-                for text in &pending {
-                    let rec: ChangeRecord = serde_json::from_str(text)?;
-                    to_operator(&pool, &rec.id, "the agent's runs for this return are used up").await?;
-                    out.to_operator += 1;
-                }
-            } else {
-                let mut offered = Vec::new();
-                for text in &pending {
-                    let rec: ChangeRecord = serde_json::from_str(text)?;
-                    let plans = options(ws, &rec, true).await?;
-                    if plans.iter().all(|p|p.action==Action::AskOperator) {
-                        to_operator(&pool,&rec.id,"a forward final-state decision cannot be undone; only the operator may apply it").await?;
-                        out.to_operator+=1;continue;
-                    }
-                    let primary=primary_for_record(ws,&rec).await?;
-                    offered.push(Offered { actions: plans.iter().map(|p| p.action).collect(), rec, primary });
-                }
-                if offered.is_empty(){continue;}
-                let title = format!("Reconcile {} record(s) of a node's return", offered.len());
-                if let Some(task) = runner.start(ws, &title, &brief(&offered)).await? {
-                    let list: Vec<(String, Vec<Action>)> = offered.iter().map(|o| (o.rec.id.clone(), o.actions.clone())).collect();
-                    let run = sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at) VALUES (?1, ?2, 'running', ?3, ?4)")
-                        .bind(ret)
-                        .bind(&task)
-                        .bind(serde_json::to_string(&list)?)
-                        .bind(now_ms())
-                        .execute(&pool)
-                        .await?
-                        .last_insert_rowid();
-                    for (id, _) in &list {
-                        sqlx::query("UPDATE held_records SET state = 'in_run', run_id = ?2 WHERE id = ?1 AND state = 'pending'").bind(id).bind(run).execute(&pool).await?;
-                    }
-                    out.started += 1;
-                }
-            }
-        }
-        // A return whose records are all applied is closed (the returning
-        // node closes its own records when it asks again).
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1 AND state <> 'applied'").bind(ret).fetch_one(&pool).await?;
-        let any: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1").bind(ret).fetch_one(&pool).await?;
-        if left == 0 && any > 0 {
-            sqlx::query("UPDATE returns SET closed_at = ?2 WHERE id = ?1").bind(ret).bind(now_ms()).execute(&pool).await?;
-            out.closed_returns += 1;
-            tracing::info!(node = %node, "swarm agent: every held record of the return is applied");
+        match step_return(ws, local, runner, &pool, ret).await {
+            Ok(o) => out.add(o),
+            Err(e) => tracing::warn!(node = %node, ret, err = %format!("{e:#}"), "swarm agent: a return's step failed; the others go on"),
         }
     }
     pool.close().await;
     Ok(out)
+}
+
+async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner, pool: &sqlx::SqlitePool, ret: i64) -> Result<Stepped> {
+    let mut out = Stepped::default();
+    // M2: a decision written but not marked applied (a stop after the
+    // action, or a decision of an earlier primary).
+    let decided: Vec<String> = sqlx::query_scalar("SELECT id FROM held_records WHERE return_id = ?1 AND state = 'decided'").bind(ret).fetch_all(pool).await?;
+    for id in decided {
+        if permit(ws, local).is_err() {
+            return Ok(out);
+        }
+        let has_forward: bool = sqlx::query_scalar::<_, Option<String>>("SELECT forward FROM held_records WHERE id = ?1").bind(&id).fetch_one(pool).await?.is_some();
+        let (db, action): (String, Option<String>) = sqlx::query_as("SELECT db, action FROM held_records WHERE id = ?1").bind(&id).fetch_one(pool).await?;
+        // A decision of an earlier primary carries no forward here: the
+        // cloned decision table has it.
+        if !has_forward && action.as_deref() != Some(Action::KeepPrimary.word()) {
+            if let Some(f) = stored_forward(ws, &db, &id).await {
+                sqlx::query("UPDATE held_records SET forward = ?2 WHERE id = ?1").bind(&id).bind(f).execute(pool).await?;
+            }
+        }
+        if let Err(e) = settle_decided(ws, pool, &id).await {
+            tracing::warn!(record = %id, err = %format!("{e:#}"), "swarm agent: a decided record went to the operator");
+            out.to_operator += 1;
+        }
+    }
+    // A running run.
+    let running: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT id, task_id, records FROM agent_runs WHERE return_id = ?1 AND state = 'running' ORDER BY id").bind(ret).fetch_all(pool).await?;
+    for (run, task, recs) in running {
+        let offered: Vec<(String, Vec<Action>)> = serde_json::from_str(&recs)?;
+        match runner.poll(ws, &task).await? {
+            Polled::Running => continue,
+            Polled::Done(text) => match parse_answer(&text, &offered) {
+                Ok(decisions) => {
+                    end_run(pool, run, "done", None).await?;
+                    for (id, action) in decisions {
+                        if action == Action::AskOperator {
+                            to_operator(pool, &id, "the agent asked the operator").await?;
+                            out.to_operator += 1;
+                            continue;
+                        }
+                        if let Err(why) = permit(ws, local) {
+                            // No permit: the record waits for the operator
+                            // (the run's answer is not kept past the term).
+                            to_operator(pool, &id, &format!("the agent's decision was not applied: no permit ({why})")).await?;
+                            out.to_operator += 1;
+                            continue;
+                        }
+                        match decide_inner(ws, pool, &id, action, "agent", Some(&task)).await {
+                            Ok(()) => out.decided += 1,
+                            Err(e) => {
+                                // M1: never left in the run.
+                                to_operator(pool, &id, &format!("the agent's decision was not applied: {}", format!("{e:#}").chars().take(300).collect::<String>())).await?;
+                                out.to_operator += 1;
+                            }
+                        }
+                    }
+                }
+                Err(Refused(why)) => {
+                    end_run(pool, run, "refused", Some(&why)).await?;
+                    out.to_operator += run_to_operator(pool, &offered, &format!("the agent's answer was refused: {why}")).await?;
+                }
+            },
+            Polled::Ended(why) => {
+                end_run(pool, run, "failed", Some(&why)).await?;
+                out.to_operator += run_to_operator(pool, &offered, &format!("the agent run ended without an answer: {why}")).await?;
+            }
+        }
+    }
+    let node: String = sqlx::query_scalar("SELECT node FROM returns WHERE id = ?1").bind(ret).fetch_one(pool).await?;
+    // H1: the object rules decide multi-row objects by code.
+    let pending: Vec<String> = sqlx::query_scalar("SELECT record FROM held_records WHERE return_id = ?1 AND state = 'pending' ORDER BY at_wall, id LIMIT ?2")
+        .bind(ret)
+        .bind(READ_MAX)
+        .fetch_all(pool)
+        .await?;
+    let mut for_agent = Vec::new();
+    for text in pending {
+        let rec: ChangeRecord = serde_json::from_str(&text)?;
+        if object_of(&rec.db, &rec.table).is_none() {
+            for_agent.push(rec);
+            continue;
+        }
+        if permit(ws, local).is_err() {
+            return Ok(out);
+        }
+        // With no certain base an object's row is the operator's.
+        if rec.no_base {
+            to_operator(pool, &rec.id, "no certain base for this return: an object's row is not added or kept by a rule").await?;
+            out.to_operator += 1;
+            continue;
+        }
+        match object_rule(ws, pool, ret, &node, &rec).await? {
+            ObjectDecision::Wait => {}
+            ObjectDecision::Apply { plan, facts } => {
+                let evidence = serde_json::json!({ "record": rec, "decided_by": "code", "facts": facts });
+                if let Some(f) = &facts {
+                    sqlx::query("UPDATE held_records SET facts = ?2 WHERE id = ?1").bind(&rec.id).bind(f.to_string()).execute(pool).await?;
+                }
+                match apply_decision(ws, &rec.id, &plan, "code", &evidence).await {
+                    Ok(()) => out.by_code += 1,
+                    Err(e) => {
+                        tracing::warn!(record = %rec.id, err = %format!("{e:#}"), "swarm agent: an object rule's decision went to the operator");
+                        out.to_operator += 1;
+                    }
+                }
+            }
+        }
+    }
+    // The next pass, or the operator. M3: a pass starts only when no record
+    // of the return arrived for the quiet time, so a pass covers the whole
+    // return; the limit counts passes over the return.
+    if !for_agent.is_empty() {
+        let quiet = local.cfg.timing().map(|t| t.held_every * 3).unwrap_or(std::time::Duration::from_secs(90)).as_millis() as i64;
+        let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(at_wall), 0) FROM held_records WHERE return_id = ?1").bind(ret).fetch_one(pool).await?;
+        let any_running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_runs WHERE return_id = ?1 AND state = 'running'").bind(ret).fetch_one(pool).await?;
+        let passes: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(pass), 0) FROM agent_runs WHERE return_id = ?1").bind(ret).fetch_one(pool).await?;
+        let limit = local.cfg.reconcile_agent_runs as i64;
+        if passes >= limit {
+            for rec in &for_agent {
+                to_operator(pool, &rec.id, "the agent's passes over this return are used up").await?;
+                out.to_operator += 1;
+            }
+        } else if any_running == 0 && now_ms() - newest >= quiet {
+            let pass = passes + 1;
+            let (batches, too_large) = batches(ws, for_agent).await?;
+            for id in too_large {
+                to_operator(pool, &id, "the record does not fit in one agent brief").await?;
+                out.to_operator += 1;
+            }
+            for batch in batches {
+                let list: Vec<(String, Vec<Action>)> = batch.iter().map(|o| (o.rec.id.clone(), o.actions.clone())).collect();
+                let title = format!("Reconcile {} record(s) of a node's return", batch.len());
+                match runner.start(ws, &title, &brief(&batch)).await {
+                    Ok(task) => {
+                        let run = sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, pass) VALUES (?1, ?2, 'running', ?3, ?4, ?5)")
+                            .bind(ret)
+                            .bind(&task)
+                            .bind(serde_json::to_string(&list)?)
+                            .bind(now_ms())
+                            .bind(pass)
+                            .execute(pool)
+                            .await?
+                            .last_insert_rowid();
+                        for (id, _) in &list {
+                            sqlx::query("UPDATE held_records SET state = 'in_run', run_id = ?2 WHERE id = ?1 AND state = 'pending'").bind(id).bind(run).execute(pool).await?;
+                        }
+                        out.started += 1;
+                    }
+                    // H5: a failed start counts as a run; its records go to
+                    // the operator.
+                    Err(e) => {
+                        let why = format!("the agent run could not start: {}", format!("{e:#}").chars().take(300).collect::<String>());
+                        sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, ended_at, why, pass) VALUES (?1, '', 'failed', ?2, ?3, ?3, ?4, ?5)")
+                            .bind(ret)
+                            .bind(serde_json::to_string(&list)?)
+                            .bind(now_ms())
+                            .bind(&why)
+                            .bind(pass)
+                            .execute(pool)
+                            .await?;
+                        out.to_operator += run_to_operator(pool, &list, &why).await?;
+                    }
+                }
+            }
+        }
+    }
+    // A return whose records are all applied is closed (the returning node
+    // closes its own records when it asks again); a later record of the same
+    // return reopens it.
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1 AND state <> 'applied'").bind(ret).fetch_one(pool).await?;
+    let any: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1").bind(ret).fetch_one(pool).await?;
+    if left == 0 && any > 0 {
+        sqlx::query("UPDATE returns SET closed_at = ?2 WHERE id = ?1").bind(ret).bind(now_ms()).execute(pool).await?;
+        out.closed_returns += 1;
+        tracing::info!(node = %node, "swarm agent: every held record of the return is applied");
+    }
+    Ok(out)
+}
+
+/// H5: the records split into briefs of at most [`BRIEF_MAX`] characters, in
+/// order; a record whose brief alone is over it is returned apart.
+async fn batches(ws: &Path, recs: Vec<ChangeRecord>) -> Result<(Vec<Vec<Offered>>, Vec<String>)> {
+    let mut out: Vec<Vec<Offered>> = Vec::new();
+    let mut too_large = Vec::new();
+    let mut cur: Vec<Offered> = Vec::new();
+    for rec in recs {
+        let plans = options(ws, &rec, true).await?;
+        let (primary, _, _) = primary_row(ws, &rec).await?;
+        let o = Offered { actions: plans.iter().map(|p| p.action).collect(), rec, primary };
+        if brief(std::slice::from_ref(&o)).chars().count() > BRIEF_MAX {
+            too_large.push(o.rec.id.clone());
+            continue;
+        }
+        cur.push(o);
+        if brief(&cur).chars().count() > BRIEF_MAX {
+            let last = cur.pop().expect("just pushed");
+            out.push(std::mem::take(&mut cur));
+            cur.push(last);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok((out, too_large))
+}
+
+async fn stored_forward(ws: &Path, db: &str, id: &str) -> Option<String> {
+    let pool = crate::db::open_read_only(&ws.join("memory").join(db)).await.ok()?;
+    let f: Option<String> = sqlx::query_scalar(&format!("SELECT forward FROM {DECISIONS_TABLE} WHERE record = ?1")).bind(id).fetch_optional(&pool).await.ok().flatten().flatten();
+    pool.close().await;
+    f
 }
 
 async fn end_run(pool: &sqlx::SqlitePool, run: i64, state: &str, why: Option<&str>) -> Result<()> {
@@ -788,6 +1100,176 @@ async fn run_to_operator(pool: &sqlx::SqlitePool, offered: &[(String, Vec<Action
         n += 1;
     }
     Ok(n)
+}
+
+// ── the object rules (fix round of S11, H1) ─────────────────────────────
+
+/// A multi-row object's table: its parent column (`None` for the object's
+/// root row). The work run's 14 tables, an intake arrival with its
+/// assignment, a document, an automatic edit with its review (both name
+/// their suggestion).
+pub const OBJECTS: &[(&str, &str, Option<&str>)] = &[
+    ("work.db", "runs", None),
+    ("work.db", "run_transitions", Some("run_id")),
+    ("work.db", "run_messages", Some("run_id")),
+    ("work.db", "run_comments", Some("run_id")),
+    ("work.db", "run_reviews", Some("run_id")),
+    ("work.db", "run_tasks", Some("run_id")),
+    ("work.db", "items", Some("run_id")),
+    ("work.db", "item_transitions", Some("item_id")),
+    ("work.db", "item_deps", Some("item_id")),
+    ("work.db", "plan_versions", Some("run_id")),
+    ("work.db", "inbound_commands", Some("item_key")),
+    ("work.db", "join_intents", Some("run_id")),
+    ("work.db", "rejoin_intents", Some("run_id")),
+    ("work.db", "level_choices", Some("run_id")),
+    ("intake.db", "arrivals", None),
+    ("intake.db", "assignments", Some("arrival_id")),
+    ("documents.db", "documents", None),
+    ("skill_learner.db", "auto_edits", Some("suggestion_id")),
+    ("skill_learner.db", "auto_reviews", Some("suggestion_id")),
+];
+
+pub fn object_of(db: &str, table: &str) -> Option<Option<&'static str>> {
+    OBJECTS.iter().find(|(d, t, _)| *d == db && *t == table).map(|(_, _, p)| *p)
+}
+
+/// What an object rule decided for one record.
+pub enum ObjectDecision {
+    /// Its parent is still waiting for its own decision.
+    Wait,
+    /// Apply `plan`; `facts`: the evidence of a kept version (H1 b).
+    Apply { plan: Plan, facts: Option<Value> },
+}
+
+fn keep(facts: Option<Value>) -> ObjectDecision {
+    ObjectDecision::Apply { plan: Plan { action: Action::KeepPrimary, forward: None, inverse: None, new_id: None }, facts }
+}
+
+fn bounded(v: &Option<Map<String, Value>>) -> Value {
+    let t = serde_json::to_string(v).unwrap_or_default();
+    Value::from(if t.chars().count() > EVIDENCE_MAX { format!("{}…", t.chars().take(EVIDENCE_MAX).collect::<String>()) } else { t })
+}
+
+/// The facts of a kept version: for a run, its two states, whether the
+/// returning node pushed a commit or opened a pull request the primary's run
+/// does not record, and the place of its clone; for every object, the
+/// returning node's version, cut to [`EVIDENCE_MAX`] characters.
+fn facts_of(rec: &ChangeRecord, primary: &Option<Map<String, Value>>) -> Value {
+    let a = rec.after.clone().unwrap_or_default();
+    let p = primary.clone().unwrap_or_default();
+    let text = |m: &Map<String, Value>, c: &str| m.get(c).and_then(|v| v.as_str()).map(String::from);
+    let mut f = serde_json::json!({ "table": rec.table, "returning_version": bounded(&rec.after) });
+    if rec.table == "runs" {
+        let differs = |c: &str| text(&a, c).is_some() && text(&a, c) != text(&p, c);
+        f["returning_state"] = text(&a, "stage").map(Value::from).unwrap_or(Value::Null);
+        f["primary_state"] = text(&p, "stage").map(Value::from).unwrap_or(Value::Null);
+        f["pushed_unrecorded"] = Value::from(differs("pushed_sha"));
+        f["pr_unrecorded"] = Value::from(differs("pr_url"));
+        f["clone"] = text(&a, "worktree").map(Value::from).unwrap_or(Value::Null);
+    }
+    f
+}
+
+/// The object rule of `rec` (a table of [`OBJECTS`]), on the primary:
+/// - a root row only on the returning node is added whole (a new id when its
+///   id is taken; a run blocked with [`RETURNED_REASON`]);
+/// - a root row on both nodes keeps the primary's version; the returning
+///   node's version is kept as evidence with its facts;
+/// - a child row follows its root: added when the root was added from the
+///   returning node; dropped (the primary's object stands) when the root is
+///   on both nodes or was not added; it waits while its root waits.
+pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &str, rec: &ChangeRecord) -> Result<ObjectDecision> {
+    let Some(parent) = object_of(&rec.db, &rec.table) else { bail!("{}:{} is not an object table", rec.db, rec.table) };
+    let insert_as_new = |plans: Vec<Plan>| plans.into_iter().find(|p| p.action == Action::InsertAsNew);
+    match parent {
+        None => {
+            let on_both = match &rec.origin {
+                Some(o) => {
+                    let pk = o.key.values().next().cloned().unwrap_or(Value::Null);
+                    changes::local_key_of(ws, &rec.db, &rec.table, &o.node, &pk).await.is_some()
+                }
+                None => false,
+            };
+            if rec.op != Op::Insert || on_both {
+                let (primary, _, _) = primary_row(ws, rec).await?;
+                let facts = (rec.op != Op::Delete).then(|| facts_of(rec, &primary));
+                return Ok(keep(facts));
+            }
+            let Some(mut plan) = insert_as_new(options(ws, rec, false).await?) else {
+                let (primary, _, _) = primary_row(ws, rec).await?;
+                return Ok(keep(Some(facts_of(rec, &primary))));
+            };
+            if rec.db == "work.db" && rec.table == "runs" {
+                if let Some(a) = plan.forward.as_mut().and_then(|f| f.after.as_mut()) {
+                    let stage = a.get("stage").cloned().unwrap_or(Value::Null);
+                    a.insert("failed_stage".into(), stage);
+                    a.insert("stage".into(), Value::from("blocked"));
+                    a.insert("error".into(), Value::from(RETURNED_REASON));
+                    a.insert("current_task_id".into(), Value::Null);
+                }
+            }
+            Ok(ObjectDecision::Apply { plan, facts: None })
+        }
+        Some(column) => {
+            if rec.op != Op::Insert {
+                return Ok(keep(None));
+            }
+            let r = rec.refs.iter().find(|r| r.column == column);
+            let ident = r.and_then(|r| r.idents.first().map(|i| (r, i)));
+            let added = match ident {
+                // No parent: nothing to keep consistent; the row is added.
+                None => true,
+                Some((_, changes::Ident::Base { .. })) => false,
+                Some((r, changes::Ident::Node { node: n, key })) => {
+                    if changes::local_key_of(ws, &r.target_db, &r.target_table, n, key).await.is_some() {
+                        // The parent row is here: added from the returning
+                        // node by its own decision, or the primary's own.
+                        parent_added_from(pool, ret, &r.target_db, &r.target_table, n, key, node).await?
+                    } else if parent_waits(pool, ret, &r.target_db, &r.target_table, key).await? {
+                        return Ok(ObjectDecision::Wait);
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !added {
+                return Ok(keep(None));
+            }
+            Ok(match insert_as_new(options(ws, rec, false).await?) {
+                Some(plan) => ObjectDecision::Apply { plan, facts: None },
+                None => keep(None),
+            })
+        }
+    }
+}
+
+/// Whether the parent `db`:`table` row of key `key` of node identity
+/// `ident` was added on this node from the returning node `node` (a decision
+/// of this return inserted it; the node's own rows were never added).
+async fn parent_added_from(pool: &sqlx::SqlitePool, ret: i64, db: &str, table: &str, ident: &str, key: &Value, node: &str) -> Result<bool> {
+    if !ident.starts_with(&format!("{node}@")) {
+        return Ok(false);
+    }
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT record FROM held_records WHERE return_id = ?1 AND db = ?2 AND tbl = ?3 AND state = 'applied' AND action = 'insert-as-new'")
+        .bind(ret)
+        .bind(db)
+        .bind(table)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().any(|(t,)| serde_json::from_str::<ChangeRecord>(t).ok().is_some_and(|r| r.key.values().next() == Some(key))))
+}
+
+/// Whether the parent row of key `key` is held in this return and not yet
+/// decided.
+async fn parent_waits(pool: &sqlx::SqlitePool, ret: i64, db: &str, table: &str, key: &Value) -> Result<bool> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT record FROM held_records WHERE return_id = ?1 AND db = ?2 AND tbl = ?3 AND state IN ('pending', 'decided')")
+        .bind(ret)
+        .bind(db)
+        .bind(table)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().any(|(t,)| serde_json::from_str::<ChangeRecord>(t).ok().is_some_and(|r| r.key.values().next() == Some(key))))
 }
 
 /// Decide held record `id` with `action` (the options are computed again
@@ -908,26 +1390,72 @@ pub async fn decide(ws: &Path, id: &str, action: Action) -> Result<()> {
     r
 }
 
-/// The needs-you count: per open return with records waiting for the
-/// operator, the node and how many (one item per return).
-pub async fn waiting_returns(ws: &Path) -> Result<Vec<(String, i64, i64)>> {
+/// The needs-you items: one per return (keyed by its id for the return's
+/// whole life) while records of it wait for the operator or versions it kept
+/// from the primary are not marked seen: the return, the node, when it
+/// opened, how many records wait, how many versions were kept.
+pub async fn waiting_returns(ws: &Path) -> Result<Vec<(i64, String, i64, i64, i64)>> {
     if !ws.join(super::store::DB_PATH).exists() {
         return Ok(Vec::new());
     }
     let pool = crate::db::open_read_only(&ws.join(super::store::DB_PATH)).await?;
     let ok: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE name = 'held_records'").fetch_one(&pool).await.map(|n| n > 0).unwrap_or(false);
-    let rows: Vec<(String, i64, i64)> = if ok {
+    let rows: Vec<(i64, String, i64, i64, i64)> = if ok {
         sqlx::query_as(
-            "SELECT r.node, r.opened_at, COUNT(h.id) FROM returns r JOIN held_records h ON h.return_id = r.id
-              WHERE r.closed_at IS NULL AND h.state = 'operator' GROUP BY r.id ORDER BY r.id",
+            "SELECT r.id, r.node, r.opened_at,
+                    (SELECT COUNT(*) FROM held_records h WHERE h.return_id = r.id AND h.state = 'operator'),
+                    CASE WHEN r.seen_at IS NULL THEN (SELECT COUNT(*) FROM held_records h WHERE h.return_id = r.id AND h.facts IS NOT NULL) ELSE 0 END
+               FROM returns r ORDER BY r.id",
         )
         .fetch_all(&pool)
         .await?
+        .into_iter()
+        .filter(|(_, _, _, w, k): &(i64, String, i64, i64, i64)| *w > 0 || *k > 0)
+        .collect()
     } else {
         Vec::new()
     };
     pool.close().await;
     Ok(rows)
+}
+
+/// One version a return kept from the primary (H1 b), with its facts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KeptVersion {
+    pub return_id: i64,
+    pub record: String,
+    pub node: String,
+    pub db: String,
+    pub table: String,
+    pub facts: Value,
+}
+
+/// The kept versions of returns the operator has not marked seen.
+pub async fn kept_versions(ws: &Path) -> Result<Vec<KeptVersion>> {
+    if !ws.join(super::store::DB_PATH).exists() {
+        return Ok(Vec::new());
+    }
+    let pool = crate::db::open_read_only(&ws.join(super::store::DB_PATH)).await?;
+    let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT h.return_id, h.id, h.node, h.db, h.tbl, h.facts FROM held_records h JOIN returns r ON r.id = h.return_id
+          WHERE h.facts IS NOT NULL AND r.seen_at IS NULL ORDER BY h.return_id, h.at_wall, h.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+    pool.close().await;
+    Ok(rows.into_iter().map(|(return_id, record, node, db, table, f)| KeptVersion { return_id, record, node, db, table, facts: serde_json::from_str(&f).unwrap_or(Value::Null) }).collect())
+}
+
+/// The operator marks the kept versions of return `id` seen (his terminal).
+pub async fn mark_seen(ws: &Path, id: i64) -> Result<()> {
+    let pool = super::store::open(ws).await?;
+    let n = sqlx::query("UPDATE returns SET seen_at = ?2 WHERE id = ?1").bind(id).bind(now_ms()).execute(&pool).await?.rows_affected();
+    pool.close().await;
+    if n == 0 {
+        bail!("no return {id}");
+    }
+    Ok(())
 }
 
 /// The rule used to apply a decision (for the owning modules).

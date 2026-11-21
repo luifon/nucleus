@@ -90,6 +90,10 @@ pub enum WaitReason {
     /// `[agents] auto_apply_private_skills` is off (the default): every
     /// learned skill change waits (C10 fix round).
     Setting,
+    /// ADR-049 fix round of S11, H4: filed from another node through the
+    /// forwarded family; its claims (provenance, session kinds) are not
+    /// verified here, so it never applies by itself.
+    Forwarded,
 }
 
 impl WaitReason {
@@ -104,6 +108,7 @@ impl WaitReason {
             Self::Always => "always",
             Self::Earlier => "earlier",
             Self::Setting => "setting",
+            Self::Forwarded => "forwarded",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -117,6 +122,7 @@ impl WaitReason {
             "always" => Self::Always,
             "earlier" => Self::Earlier,
             "setting" => Self::Setting,
+            "forwarded" => Self::Forwarded,
             _ => return None,
         })
     }
@@ -132,6 +138,7 @@ impl WaitReason {
             Self::Always => "this kind of change always waits",
             Self::Earlier => "filed before automatic application",
             Self::Setting => "learned skill changes wait for you (auto_apply_private_skills is off)",
+            Self::Forwarded => "it was filed from another node; its claims are not verified",
         }
     }
 }
@@ -174,6 +181,11 @@ async fn wait(pool: &SqlitePool, t: Table, id: i64, why: WaitReason, detail: &st
     .execute(pool)
     .await?;
     Ok(Decision::Waits(why, detail.to_string()))
+}
+
+/// The node a forwarded filing came from (ADR-049 fix round of S11, H4).
+async fn filed_from(pool: &SqlitePool, t: Table, id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(&format!("SELECT from_machine FROM {} WHERE id = ?1", t.name())).bind(id).fetch_optional(pool).await?.flatten())
 }
 
 async fn undecided(pool: &SqlitePool, t: Table, id: i64) -> Result<bool> {
@@ -279,6 +291,9 @@ pub async fn decide_skill(
     let Some(s) = suggestions::get(pool, id).await? else { anyhow::bail!("there is no suggestion #{id}") };
     if s.status != SuggestionStatus::Pending || !undecided(pool, Table::Skill, id).await? {
         return Ok(Decision::Later("not an undecided pending suggestion".into()));
+    }
+    if let Some(n) = filed_from(pool, Table::Skill, id).await? {
+        return wait(pool, Table::Skill, id, WaitReason::Forwarded, &format!("filed from node {n}; its claims are not verified")).await;
     }
     if !s.retires.is_empty() {
         return wait(pool, Table::Skill, id, WaitReason::Always, "a consolidation retires skills").await;
@@ -414,6 +429,9 @@ pub async fn decide_knowledge(
     let Some(s) = knowledge::get(pool, id).await? else { anyhow::bail!("there is no knowledge suggestion #{id}") };
     if s.status != SuggestionStatus::Pending || s.profile != profile.name || !undecided(pool, Table::Knowledge, id).await? {
         return Ok(Decision::Later("not an undecided pending suggestion of this profile".into()));
+    }
+    if let Some(n) = filed_from(pool, Table::Knowledge, id).await? {
+        return wait(pool, Table::Knowledge, id, WaitReason::Forwarded, &format!("filed from node {n}; its claims are not verified")).await;
     }
     let needs_review = match (s.kind, s.origin) {
         (KnowledgeKind::First, _) => return wait(pool, Table::Knowledge, id, WaitReason::Always, "a first knowledge file").await,

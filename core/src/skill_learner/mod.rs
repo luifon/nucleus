@@ -472,6 +472,25 @@ crate::migrate::Migration {
         "ALTER TABLE suggestions ADD COLUMN from_machine TEXT;
          ALTER TABLE knowledge_suggestions ADD COLUMN from_machine TEXT",
     ),
+}, crate::migrate::Migration {
+    version: 17,
+    name: "adr049-s11fix-filing-journal",
+    // ADR-049 fix round of S11, M6: the replay journal of a forwarded
+    // filing: each write's index in its window, the placeholder id it had on
+    // the worker and the id it got here; a resent window resumes after the
+    // last journalled write with the journalled ids.
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE learner_filings (
+            machine TEXT NOT NULL,
+            window  TEXT NOT NULL,
+            idx     INTEGER NOT NULL,
+            ph      INTEGER,
+            ret     INTEGER,
+            ok      INTEGER NOT NULL,
+            at      TEXT NOT NULL,
+            PRIMARY KEY (machine, window, idx)
+        )",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

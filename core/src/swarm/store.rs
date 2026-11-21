@@ -186,6 +186,45 @@ crate::migrate::Migration {
     name: "adr049-s10-second-refusals",
     step: crate::migrate::Step::Sql("ALTER TABLE change_records ADD COLUMN refusals INTEGER NOT NULL DEFAULT 0; ALTER TABLE held_records ADD COLUMN cannot_undo TEXT"),
 },
+// Fix round of S11: a return keyed by its node and the term it began in
+// (M3), the time the operator saw its kept versions, the pass of each agent
+// run, decisions by code (H1) and the facts of a kept version.
+crate::migrate::Migration {
+    version: 10,
+    name: "adr049-s11fix-objects",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE returns ADD COLUMN term INTEGER;
+        ALTER TABLE returns ADD COLUMN seen_at INTEGER;
+        ALTER TABLE agent_runs ADD COLUMN pass INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE held_records_new (
+            id         TEXT PRIMARY KEY,
+            return_id  INTEGER NOT NULL REFERENCES returns(id),
+            node       TEXT NOT NULL,
+            db         TEXT NOT NULL,
+            tbl        TEXT NOT NULL,
+            op         TEXT NOT NULL,
+            record     TEXT NOT NULL,
+            state      TEXT NOT NULL CHECK (state IN ('pending', 'in_run', 'operator', 'decided', 'applied')),
+            run_id     INTEGER,
+            action     TEXT,
+            decided_by TEXT CHECK (decided_by IN ('agent', 'operator', 'code')),
+            evidence   TEXT,
+            forward    TEXT,
+            inverse    TEXT,
+            new_id     TEXT,
+            error      TEXT,
+            at_wall    INTEGER NOT NULL,
+            decided_at INTEGER,
+            applied_at INTEGER,
+            facts      TEXT,
+            cannot_undo TEXT
+        );
+        INSERT INTO held_records_new (id, return_id, node, db, tbl, op, record, state, run_id, action, decided_by, evidence, forward, inverse, new_id, error, at_wall, decided_at, applied_at, cannot_undo)
+          SELECT id, return_id, node, db, tbl, op, record, state, run_id, action, decided_by, evidence, forward, inverse, new_id, error, at_wall, decided_at, applied_at, cannot_undo FROM held_records;
+        DROP TABLE held_records;
+        ALTER TABLE held_records_new RENAME TO held_records",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

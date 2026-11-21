@@ -83,7 +83,19 @@ pub enum Write {
     KnowledgeStart { profile: String, pass: String },
     KnowledgeCreate { profile: String, s: NewKnowledgeSuggestion },
     KnowledgeFinish { run: i64, outcome: String, suggestion: Option<i64>, cursor: Option<String>, detail: Option<String> },
+    /// ADR-049 fix round of S11, M7: a window the primary refused
+    /// [`MAX_TRIES`] times is skipped; the primary records it (a review run
+    /// of pass [`SKIPPED_PASS`], one needs-you line for the skipped windows).
+    WindowSkipped { key: String, tries: i64, why: String },
 }
+
+/// Fix round of S11, M7: a window's filing is split into parts of at most
+/// this many bytes (under the forward's 160 KiB standard-input bound).
+pub const PART_MAX_BYTES: usize = 120 * 1024;
+/// A window the primary refused this many times is skipped.
+pub const MAX_TRIES: i64 = 3;
+/// The review-run pass of a skipped window.
+pub const SKIPPED_PASS: &str = "window-skipped";
 
 /// What a write gave back.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +128,12 @@ pub trait Filer: Send + Sync {
     async fn end_window(&self, key: &str) -> Result<()>;
     /// Whether the writes go to another node.
     fn forwards(&self) -> bool;
+    /// Fix round of S11, M6/M7: send again the windows this machine kept
+    /// because the primary did not take them (forwarding filers; the pass
+    /// stops when one is still not taken).
+    async fn resend_pending(&self) -> Result<()> {
+        Ok(())
+    }
     /// This machine's own copy of a ledger position it filed (forwarding
     /// filers; the later of it and the replica's row is used).
     async fn own_position(&self, _session_id: &str) -> Option<(i64, Option<i64>)> {
@@ -201,6 +219,12 @@ async fn apply_one(
             knowledge::finish_review(pool, *run, outcome, *suggestion, cursor.as_deref(), detail.as_deref()).await?;
             Ret::None
         }
+        Write::WindowSkipped { key, tries, why } => {
+            let run = ledger::start_run(pool, &ledger::RunStart { pass: SKIPPED_PASS, session_id: None, source: None, from_pos: None, to_pos: None, candidate_id: None }).await?;
+            let detail = format!("window {key}: refused {tries} times ({})", why.chars().take(300).collect::<String>());
+            ledger::finish_run(pool, run, "skipped", None, 0, 0, Some(&detail)).await?;
+            Ret::Id(run)
+        }
     })
 }
 
@@ -213,6 +237,63 @@ pub struct Filing {
     /// The window (`<pass>:<session>:<from>..<to>`), for the logs.
     pub key: String,
     pub writes: Vec<Write>,
+    /// Fix round of S11, M7: this part's number and the window's number of
+    /// parts; the index of its first write in the window and the
+    /// placeholder its first id-returning write had (the parts of one window
+    /// share one placeholder map on the primary).
+    #[serde(default)]
+    pub part: u32,
+    #[serde(default = "one")]
+    pub parts: u32,
+    #[serde(default)]
+    pub first_index: usize,
+    #[serde(default = "minus_one")]
+    pub first_ph: i64,
+}
+
+fn one() -> u32 {
+    1
+}
+fn minus_one() -> i64 {
+    -1
+}
+
+/// Whether a write gets a placeholder id on the worker.
+fn takes_placeholder(w: &Write) -> bool {
+    matches!(w, Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } | Write::KnowledgeStart { .. } | Write::KnowledgeCreate { .. } | Write::CandidateRecord { .. })
+}
+
+/// Fix round of S11, M7: a window's writes as parts of at most
+/// [`PART_MAX_BYTES`] each (a single larger write is a part of its own).
+pub fn split(key: &str, writes: Vec<Write>) -> Vec<Filing> {
+    let mut parts: Vec<Filing> = Vec::new();
+    let mut cur: Vec<Write> = Vec::new();
+    let (mut first_index, mut first_ph, mut idx, mut ph) = (0usize, -1i64, 0usize, -1i64);
+    let mut size = 0usize;
+    for w in writes {
+        let n = serde_json::to_string(&w).map(|t| t.len()).unwrap_or(0);
+        if !cur.is_empty() && size + n > PART_MAX_BYTES {
+            parts.push(Filing { key: key.into(), writes: std::mem::take(&mut cur), part: 0, parts: 0, first_index, first_ph });
+            first_index = idx;
+            first_ph = ph;
+            size = 0;
+        }
+        if takes_placeholder(&w) {
+            ph -= 1;
+        }
+        size += n;
+        idx += 1;
+        cur.push(w);
+    }
+    if !cur.is_empty() {
+        parts.push(Filing { key: key.into(), writes: cur, part: 0, parts: 0, first_index, first_ph });
+    }
+    let total = parts.len() as u32;
+    for (i, p) in parts.iter_mut().enumerate() {
+        p.part = i as u32;
+        p.parts = total;
+    }
+    parts
 }
 
 /// Sends a filing; production: [`send_filing`] (S4b's `forward::send`).
@@ -247,13 +328,79 @@ impl<'a> Forward<'a> {
     }
 }
 
+/// A window's parts kept until the primary took all of them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    key: String,
+    parts: Vec<Filing>,
+    /// How many times the primary refused the window.
+    tries: i64,
+}
+
+fn pending_key(window: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("learner.filing.{}", Sha256::digest(window.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+impl Forward<'_> {
+    /// Send a kept window's parts in order. A primary that does not answer
+    /// stops the pass (the window stays kept); a refusal counts a try, and
+    /// after [`MAX_TRIES`] the window is skipped: the primary records it,
+    /// this machine moves its position past it.
+    async fn send_pending(&self, mut p: Pending) -> Result<()> {
+        for part in &p.parts {
+            let id = filing_id(self.node, &format!("{}#{}", p.key, part.part), p.tries);
+            let a = self.sender.send(&id, part).await?;
+            let refused = if a.repeated && a.outcome.stderr.contains("ran this request earlier") {
+                Some("the primary ran an earlier send of this part but kept no outcome".to_string())
+            } else if a.outcome.code != 0 {
+                Some(a.outcome.stderr.trim().chars().take(300).collect())
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                p.tries += 1;
+                if p.tries >= MAX_TRIES {
+                    let skip = Filing { key: p.key.clone(), writes: vec![Write::WindowSkipped { key: p.key.clone(), tries: p.tries, why: why.clone() }], part: 0, parts: 1, first_index: 0, first_ph: -1 };
+                    let id = filing_id(self.node, &format!("{}#skipped", p.key), 0);
+                    let a = self.sender.send(&id, &skip).await?;
+                    if a.outcome.code != 0 && !a.repeated {
+                        bail!("the primary refused the record of skipped window {}: {}", p.key, a.outcome.stderr.trim());
+                    }
+                    self.keep_positions(&p).await?;
+                    crate::chore_state::delete_watermark(self.ws, &pending_key(&p.key)).await?;
+                    return Ok(());
+                }
+                crate::chore_state::set_watermark(self.ws, &pending_key(&p.key), &serde_json::to_string(&p)?).await?;
+                bail!("the primary refused window {} ({why}); it is sent again at the next run (try {} of {MAX_TRIES})", p.key, p.tries);
+            }
+        }
+        self.keep_positions(&p).await?;
+        crate::chore_state::delete_watermark(self.ws, &pending_key(&p.key)).await?;
+        Ok(())
+    }
+
+    /// This machine's own copy of the positions a window's writes carry.
+    async fn keep_positions(&self, p: &Pending) -> Result<()> {
+        for w in p.parts.iter().flat_map(|f| f.writes.iter()) {
+            match w {
+                Write::LedgerAdvance { session_id, .. } => {
+                    crate::chore_state::set_watermark(self.ws, &pos_key(session_id), &serde_json::to_string(w)?).await?;
+                }
+                Write::SessionMark { session_id, lines, size, .. } => {
+                    crate::chore_state::set_watermark(self.ws, &format!("learner.kmark.{session_id}"), &serde_json::to_string(&(lines, size))?).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The watermark keys of a worker's own positions.
 fn pos_key(session: &str) -> String {
     format!("learner.pos.{session}")
-}
-fn attempt_key(window: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!("learner.attempt.{}", Sha256::digest(window.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 /// The request id of a window's filing: the same window and attempt give
@@ -285,31 +432,29 @@ impl Filer for Forward<'_> {
         if writes.is_empty() {
             return Ok(());
         }
-        let attempt: i64 = crate::chore_state::watermark(self.ws, &attempt_key(key)).await?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        let id = filing_id(self.node, key, attempt);
-        let filing = Filing { key: key.to_string(), writes };
-        let a = self.sender.send(&id, &filing).await?;
-        // A request that ran on the primary but whose outcome was not kept
-        // (it stopped in the middle) is filed again under a new attempt at
-        // the next run; the position stays.
-        if a.repeated && a.outcome.stderr.contains("ran this request earlier") {
-            crate::chore_state::set_watermark(self.ws, &attempt_key(key), &(attempt + 1).to_string()).await?;
-            bail!("the primary ran filing {id} earlier but kept no outcome; the window is filed again at the next run");
+        // M6, M7: the window's parts are kept on this machine until the
+        // primary took all of them; a later run sends the same parts again
+        // (the primary resumes from its journal), never a new review.
+        let tries = match crate::chore_state::watermark(self.ws, &pending_key(key)).await? {
+            Some(v) => serde_json::from_str::<Pending>(&v).map(|p| p.tries).unwrap_or(0),
+            None => 0,
+        };
+        let pending = Pending { key: key.to_string(), parts: split(key, writes), tries };
+        crate::chore_state::set_watermark(self.ws, &pending_key(key), &serde_json::to_string(&pending)?).await?;
+        self.send_pending(pending).await
+    }
+
+    async fn resend_pending(&self) -> Result<()> {
+        let path = self.ws.join(crate::chore_state::MACHINE_DB_PATH);
+        if !path.exists() {
+            return Ok(());
         }
-        if a.outcome.code != 0 {
-            bail!("the primary refused filing {id}: {}", a.outcome.stderr.trim());
-        }
-        // This machine's own copy of the positions the primary now has.
-        for w in &filing.writes {
-            match w {
-                Write::LedgerAdvance { session_id, .. } => {
-                    crate::chore_state::set_watermark(self.ws, &pos_key(session_id), &serde_json::to_string(w)?).await?;
-                }
-                Write::SessionMark { session_id, lines, size, .. } => {
-                    crate::chore_state::set_watermark(self.ws, &format!("learner.kmark.{session_id}"), &serde_json::to_string(&(lines, size))?).await?;
-                }
-                _ => {}
-            }
+        let pool = crate::db::open_read_only(&path).await?;
+        let rows: Vec<String> = sqlx::query_scalar("SELECT value FROM watermarks WHERE key LIKE 'learner.filing.%' ORDER BY key").fetch_all(&pool).await.unwrap_or_default();
+        pool.close().await;
+        for v in rows {
+            let Ok(p) = serde_json::from_str::<Pending>(&v) else { continue };
+            self.send_pending(p).await?;
         }
         Ok(())
     }
@@ -384,9 +529,43 @@ pub struct Replayed {
     pub failed: Vec<String>,
 }
 
-/// Replay `filing` on this node (the primary) in order: each placeholder id
-/// becomes the id its write got here; a write that names a placeholder
-/// whose write failed is skipped; a suggestion records `from_machine`.
+/// Fix round of S11, H4 and L6: a write a worker's passes cannot produce is
+/// refused, and the claims a worker makes about its sessions are stored as
+/// not verified. `None`: the write as it is stored.
+fn checked(w: &Write) -> std::result::Result<Write, String> {
+    let mut w = w.clone();
+    let unverified = |ev: &mut NewEvidence| {
+        ev.session_kind = super::provenance::SourceKind::Unknown;
+        ev.agent_message = None;
+    };
+    match &mut w {
+        Write::SuggestionCreate { s } | Write::SuggestionRevise { s, .. } => s.evidence.iter_mut().for_each(unverified),
+        Write::SuggestionEvidence { ev, .. } => unverified(ev),
+        Write::KnowledgeCreate { s, .. } => {
+            if s.origin != super::knowledge::KnowledgeOrigin::Learner {
+                return Err(format!("a worker's pass files knowledge only with origin learner, not {}", s.origin.as_str()));
+            }
+            if s.evidence.iter().any(|e| e.source != super::knowledge::KnowledgeSource::Transcript) {
+                return Err("a worker's pass files knowledge evidence only from transcripts".into());
+            }
+        }
+        // L6: a run a filing finishes is one it started (a placeholder).
+        Write::RunFinish { run, .. } | Write::KnowledgeFinish { run, .. } if *run >= 0 => {
+            return Err("the write names a review run the filing did not start".into());
+        }
+        _ => {}
+    }
+    Ok(w)
+}
+
+/// Replay `filing` (one part of a window) on this node (the primary) in
+/// order: each placeholder id becomes the id its write got here; a write
+/// that names a placeholder whose write failed is skipped; a suggestion
+/// records `from_machine` (it then waits for the operator: H4). M6: each
+/// write's result is journalled (`learner_filings`, by the machine, the
+/// window and the write's index); a part sent again skips the journalled
+/// writes and uses their ids, so a stop in the middle repeats at most the
+/// one write whose journal row it did not reach.
 pub async fn apply_filing(
     pool: &SqlitePool,
     ws: &Path,
@@ -397,19 +576,54 @@ pub async fn apply_filing(
     from_machine: &str,
 ) -> Result<Replayed> {
     let mut map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    let mut failed_ph: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    let mut ph = -1i64;
+    let journal: Vec<(i64, Option<i64>, Option<i64>, i64)> = sqlx::query_as("SELECT idx, ph, ret, ok FROM learner_filings WHERE machine = ?1 AND window = ?2")
+        .bind(from_machine)
+        .bind(&filing.key)
+        .fetch_all(pool)
+        .await?;
+    for (_, ph, ret, ok) in &journal {
+        if let (Some(p), Some(r), 1) = (ph, ret, ok) {
+            map.insert(*p, *r);
+        }
+    }
+    let mut ph = filing.first_ph;
     let mut out = Replayed::default();
-    for w in &filing.writes {
+    for (i, w) in filing.writes.iter().enumerate() {
+        let idx = (filing.first_index + i) as i64;
         crate::swarm::gate::control_unit(ws).map_err(|refusal| crate::swarm::gate::Waits { kind: crate::swarm::gate::ActionKind::ControlTick, refusal })?;
         // The placeholder this write would have got on the worker.
-        let own = matches!(w, Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } | Write::KnowledgeStart { .. } | Write::KnowledgeCreate { .. } | Write::CandidateRecord { .. })
-            .then(|| {
-                let v = ph;
-                ph -= 1;
-                v
-            });
-        let mut w = w.clone();
+        let own = takes_placeholder(w).then(|| {
+            let v = ph;
+            ph -= 1;
+            v
+        });
+        if let Some((_, _, _, ok)) = journal.iter().find(|(x, ..)| *x == idx) {
+            if *ok == 1 {
+                out.applied += 1;
+            } else {
+                out.failed.push(format!("{}: failed at an earlier send", kind(w)));
+            }
+            continue;
+        }
+        let note = |ok: bool, ret: Option<i64>| {
+            sqlx::query("INSERT OR IGNORE INTO learner_filings (machine, window, idx, ph, ret, ok, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+                .bind(from_machine)
+                .bind(&filing.key)
+                .bind(idx)
+                .bind(own)
+                .bind(ret)
+                .bind(ok as i64)
+                .bind(crate::timestamp::now())
+                .execute(pool)
+        };
+        let mut w = match checked(w) {
+            Ok(w) => w,
+            Err(why) => {
+                note(false, None).await?;
+                out.failed.push(format!("{}: {why}", kind(w)));
+                continue;
+            }
+        };
         let mut named_failed = false;
         {
             let fix = |id: &mut i64, failed: &mut bool| {
@@ -435,9 +649,7 @@ pub async fn apply_filing(
             }
         }
         if named_failed {
-            if let Some(p) = own {
-                failed_ph.insert(p);
-            }
+            note(false, None).await?;
             out.failed.push(format!("{}: names a write that failed", kind(&w)));
             continue;
         }
@@ -456,16 +668,14 @@ pub async fn apply_filing(
                     }
                     _ => {}
                 }
+                note(true, own.map(|_| r.id())).await?;
             }
             Err(e) => {
-                if let Some(p) = own {
-                    failed_ph.insert(p);
-                }
+                note(false, None).await?;
                 out.failed.push(format!("{}: {e:#}", kind(&w)));
             }
         }
     }
-    let _ = failed_ph;
     Ok(out)
 }
 
@@ -792,7 +1002,7 @@ mod tests {
             f.end_window("live:s2:0..7").await.unwrap();
             let sent = fake.sent.lock().unwrap();
             assert_ne!(sent[2].0, sent[3].0, "filed again under a new attempt");
-            assert_eq!(filing_id("node-w", "live:s2:0..7", 1), sent[3].0);
+            assert_eq!(filing_id("node-w", "live:s2:0..7#0", 1), sent[3].0);
         })
         .await
         .expect("time limit");

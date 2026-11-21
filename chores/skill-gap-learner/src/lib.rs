@@ -139,15 +139,24 @@ const MAX_FILING_BYTES: usize = 4 * 1024 * 1024;
 /// worker's filing (`skill_learner::filing::apply_filing`), recording the
 /// node it came from. Only a worker's learner job, forwarded (the caller
 /// is the authenticated sender's job: a detached process).
-async fn file_filing(workspace_root: &Path, settings: &Settings, arg: &str) -> Result<()> {
-    use nucleus_core::skill_learner::filing;
-    let caller = nucleus_core::caller::detect(workspace_root).await?;
+/// The caller check of `file` (the second of the family's two: the
+/// forwarded family's `forward::check` is the first): a forwarded request
+/// from a worker's learner job (a detached process); its node's name. The
+/// checks decide from the process tree and are not isolation (ADR-033).
+pub fn filing_caller(caller: &nucleus_core::caller::Caller) -> Result<String> {
     let Some(from) = caller.forwarded_from.clone() else {
         bail!("a learner filing is taken only from a worker's learner job (a forwarded request)");
     };
     if caller.role != nucleus_core::caller::Role::Detached {
         bail!("a learner filing comes only from the learner job (caller: {:?})", caller.role);
     }
+    Ok(from)
+}
+
+async fn file_filing(workspace_root: &Path, settings: &Settings, arg: &str) -> Result<()> {
+    use nucleus_core::skill_learner::filing;
+    let caller = nucleus_core::caller::detect(workspace_root).await?;
+    let from = filing_caller(&caller)?;
     if arg != "-" {
         bail!("give the filing on standard input (--filing -)");
     }
@@ -206,6 +215,13 @@ async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
     let summary = summary_fn(workspace_root);
     let cfg = &settings.skill_learner;
     let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: true };
+
+    // ADR-049 fix round of S11, M6/M7: the windows the primary did not take
+    // at an earlier run go first, unchanged (never reviewed again).
+    if let Err(e) = filing::Filer::resend_pending(&filer).await {
+        println!("skill-learner-machine: a kept window was not taken: {e:#}");
+        return Err(e);
+    }
     let mut failed = None;
     for (pass, opts) in [
         (sweep::Pass::Live, sweep::PassOptions { limit: cfg.live_max_reviews, dry_run: false, daily_cap: false }),
@@ -1410,5 +1426,23 @@ mod tests {
         let cut = read_all_diaries(ws, "diary", 7, 800);
         assert!(cut.text.contains("ALPHA-TODAY") && !cut.text.contains("ALPHA-OLD"), "{}", cut.text);
         assert!(cut.window.contains("left out for length"), "{}", cut.window);
+    }
+}
+
+#[cfg(test)]
+mod s11_fix_tests {
+    //! ADR-049 fix round of S11, L7: the learner's own caller check alone
+    //! (the forwarded family's check is tested in core).
+    use nucleus_core::caller::{Caller, Role};
+
+    fn caller(role: Role, from: Option<&str>) -> Caller {
+        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: from.map(String::from) }
+    }
+
+    #[test]
+    fn the_filing_caller_check_alone() {
+        assert_eq!(super::filing_caller(&caller(Role::Detached, Some("node-w"))).unwrap(), "node-w");
+        assert!(super::filing_caller(&caller(Role::Detached, None)).is_err(), "not forwarded");
+        assert!(super::filing_caller(&caller(Role::Operator, Some("node-w"))).is_err(), "a person's command");
     }
 }

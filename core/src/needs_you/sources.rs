@@ -1005,10 +1005,40 @@ impl Source for SwarmReturns {
 
     async fn pending(&self) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
-        for (node, opened_at, records) in crate::swarm::agent::waiting_returns(&self.workspace_root).await? {
+        for (id, node, opened_at, records, kept) in crate::swarm::agent::waiting_returns(&self.workspace_root).await? {
             let since = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(opened_at).map(|t| t.to_rfc3339()).unwrap_or_default();
-            out.push(Entry::new(Pending::SwarmReturn { records }).with_source_text(node).since(since));
+            out.push(Entry::new(Pending::SwarmReturn { id, records, kept }).with_source_text(node).since(since));
         }
         Ok(out)
+    }
+}
+
+/// ADR-049 fix round of S11, M7: the learner windows of other nodes this node
+/// refused three times and recorded as skipped (one line).
+pub struct LearnerSkipped {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for LearnerSkipped {
+    fn name(&self) -> &'static str {
+        "skipped learner windows"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        let path = self.workspace_root.join(crate::skill_learner::DB_PATH);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let pool = crate::db::open_read_only(&path).await?;
+        let since = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs WHERE pass = ?1 AND started_at >= ?2")
+            .bind(crate::skill_learner::filing::SKIPPED_PASS)
+            .bind(since)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+        pool.close().await;
+        Ok(if n > 0 { vec![Entry::new(Pending::LearnerSkipped { windows: n })] } else { Vec::new() })
     }
 }

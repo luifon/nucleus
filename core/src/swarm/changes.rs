@@ -132,6 +132,17 @@ pub struct ChangeRecord {
     /// The applying node's name (set by the primary; never on the wire).
     #[serde(skip)]
     pub here: Option<String>,
+    /// Fix round of S11, M3: the term the returning node's return began in
+    /// (its returning state's `since_term`), set by that node when it sends;
+    /// the primary keys one return by the node and this term for the
+    /// return's whole life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_term: Option<u64>,
+    /// Fix round of S11: the record was made with no certain base (H4 of
+    /// S10): no rule, object rule or agent adds it by itself; it waits for
+    /// the operator when it is an object's row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_base: bool,
 }
 
 /// A row's origin: the node that wrote it first and its key there. `node`
@@ -183,6 +194,8 @@ impl ChangeRecord {
             origin: None,
             refs: Vec::new(),
             here: None,
+            return_term: None,
+            no_base: false,
         }
     }
 }
@@ -504,6 +517,7 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             let mut rule = if (certain && !uncertain) || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
             rec.for_agent = rule == Rule::Agent;
             rec.operator_only = uncertain && table_rule.sends() && d.table != super::forward::REQUEST_TABLE;
+            rec.no_base = !certain && rule == Rule::Agent;
             let (state, reason) = match rule {
                 Rule::PrimaryWins => (CLOSED, Some("primary wins: not sent".to_string())),
                 Rule::BothKept | Rule::KeptBy(_) if d.op != Op::Insert => (CLOSED, Some("kept from both: an update or delete is not sent".to_string())),
@@ -743,7 +757,8 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
     .await?;
     let mut sent = 0;
     for text in open {
-        let rec: ChangeRecord = serde_json::from_str(&text)?;
+        let mut rec: ChangeRecord = serde_json::from_str(&text)?;
+        rec.return_term = Some(returning.since_term);
         if sent > 0 {
             tokio::time::sleep(Duration::from_millis(1000 / rate as u64)).await;
         }
@@ -1435,6 +1450,18 @@ pub async fn apply_with_floor(
             };
         }
         if rule == Rule::Exact {
+            // Fix round of S11, H3: a record with a before-image (an undo)
+            // applies only while the row is exactly that image (the row the
+            // decision wrote), checked in this transaction.
+            if let Some(b) = &rec.before {
+                let local = rules::machine_local(&rec.db, &rec.table);
+                let same_image = |row: &Map<String, Value>| b.iter().filter(|(c, _)| !local.contains(&c.as_str()) && row.contains_key(*c)).all(|(c, v)| row.get(c) == Some(v));
+                match &existing {
+                    Some(row) if same_image(row) => {}
+                    Some(_) => return Err(ROW_CHANGED.into()),
+                    None => return Err(ROW_GONE.into()),
+                }
+            }
             return match (rec.op, existing) {
                 (Op::Insert, None) => {
                     insert_row(&mut conn, &rec.table, &after, &names, None).await.map_err(err)?;
@@ -1711,6 +1738,23 @@ pub async fn prepare(conn: &mut sqlx::SqliteConnection, mem_dir: Option<&Path>, 
     Ok(true)
 }
 
+/// Fix round of S11, H1: this node's key value of `db`:`table`'s row whose
+/// origin is `node`'s key `key` (the node itself names its own rows).
+pub async fn local_key_of(ws: &Path, db: &str, table: &str, node: &str, key: &Value) -> Option<Value> {
+    let path = ws.join("memory").join(db);
+    let pk = target_pk(&path, table).await?;
+    if Local::load(ws).ok().map(|l| identity(ws, &l.node)).as_deref() == Some(node) {
+        return Some(key.clone());
+    }
+    let mut k = Map::new();
+    k.insert(pk.clone(), key.clone());
+    let mut c = compare::open_ro(&path).await.ok()?;
+    let m = mapped(&mut c, table, &Origin { node: node.to_string(), key: k }).await.ok().flatten();
+    use sqlx::Connection;
+    c.close().await.ok();
+    m.and_then(|m| m.get(&pk).cloned())
+}
+
 async fn target_pk(path: &Path, table: &str) -> Option<String> {
     let mut c = compare::open_ro(path).await.ok()?;
     let pk: Vec<String> = sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}') WHERE pk > 0")).fetch_all(&mut c).await.ok()?;
@@ -1718,6 +1762,10 @@ async fn target_pk(path: &Path, table: &str) -> Option<String> {
     c.close().await.ok();
     (pk.len() == 1).then(|| pk[0].clone())
 }
+
+/// Fix round of S11, H3: why an undo is refused.
+pub const ROW_CHANGED: &str = "the row changed since the decision";
+pub const ROW_GONE: &str = "the row the decision wrote is gone";
 
 /// The prefix of a change record's outcome in the request table (a
 /// forwarded command's outcome is a `forward::Outcome`).

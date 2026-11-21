@@ -69,7 +69,35 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration
             tokenize = 'porter unicode61'
         )",
     ),
+}, crate::migrate::Migration {
+    version: 2,
+    name: "adr049-s11fix-start-cwd",
+    // ADR-049 fix round of S11, M8: the folder the session started in (the
+    // transcript's first `cwd`): a session whose transcript reached this
+    // machine from another (a synced projects folder) started in that
+    // machine's workspace, and only the machine it ran on reviews it.
+    step: crate::migrate::Step::Sql("ALTER TABLE indexed_sessions ADD COLUMN start_cwd TEXT"),
 }];
+
+/// The folder a transcript's session started in: the `cwd` of its first
+/// line that has one (read from the first 64 KiB); `None` when none is
+/// found.
+pub fn start_cwd(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf).lines().find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?.get("cwd")?.as_str().map(String::from))
+}
+
+/// Whether a session that started in `cwd` ran on this machine: its start
+/// folder is this workspace (or unknown: an older index row or a transcript
+/// without one). Two machines whose workspaces have the same path cannot be
+/// told apart this way.
+pub fn ran_here(workspace_root: &Path, cwd: Option<&str>) -> bool {
+    let Some(c) = cwd else { return true };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(Path::new(c)) == canon(workspace_root)
+}
 
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
@@ -101,24 +129,27 @@ pub struct IndexedSession {
     /// Transcript mtime (unix seconds) when it was last indexed.
     pub mtime: i64,
     pub turn_count: i64,
+    /// The folder the session started in (fix round of S11, M8).
+    pub start_cwd: Option<String>,
 }
 
 /// Every eligible session in the index, oldest first.
 pub async fn eligible_sessions(pool: &SqlitePool) -> Result<Vec<IndexedSession>> {
-    let rows: Vec<(String, String, Option<String>, i64, i64)> = sqlx::query_as(
-        "SELECT session_id, path, agent, mtime, turn_count FROM indexed_sessions
+    let rows: Vec<(String, String, Option<String>, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT session_id, path, agent, mtime, turn_count, start_cwd FROM indexed_sessions
           WHERE eligible = 1 ORDER BY mtime, session_id",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(session_id, path, agent, mtime, turn_count)| IndexedSession {
+        .map(|(session_id, path, agent, mtime, turn_count, start_cwd)| IndexedSession {
             session_id,
             path,
             agent: agent.filter(|a| !a.is_empty()),
             mtime,
             turn_count,
+            start_cwd,
         })
         .collect())
 }
@@ -297,12 +328,13 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
         }
         sqlx::query(
             "INSERT INTO indexed_sessions
-                (session_id, path, agent, mtime, size, eligible, turn_count, indexed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                (session_id, path, agent, mtime, size, eligible, turn_count, indexed_at, start_cwd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(session_id) DO UPDATE SET
                 path=excluded.path, agent=excluded.agent, mtime=excluded.mtime,
                 size=excluded.size, eligible=excluded.eligible,
-                turn_count=excluded.turn_count, indexed_at=excluded.indexed_at",
+                turn_count=excluded.turn_count, indexed_at=excluded.indexed_at,
+                start_cwd=COALESCE(excluded.start_cwd, indexed_sessions.start_cwd)",
         )
         .bind(&session_id)
         .bind(path.to_string_lossy().as_ref())
@@ -312,6 +344,7 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
         .bind(eligible as i64)
         .bind(turns.len() as i64)
         .bind(chrono::Utc::now().to_rfc3339())
+        .bind(start_cwd(&path))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

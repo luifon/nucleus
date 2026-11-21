@@ -115,12 +115,32 @@ pub enum ReturnCmd {
     /// Decide one record (your terminal only): `insert-as-new`,
     /// `keep-primary` or `apply-update`, as the list offers it.
     Decide { record: String, action: String },
+    /// Mark the versions return <id> kept from the primary as read (your
+    /// terminal only); its needs-you line then counts only waiting records.
+    Seen { id: i64 },
+}
+
+/// Fix round of S11, L3: a row printed by the list is cut to this many
+/// characters.
+const ROW_PRINT_MAX: usize = 2_000;
+
+fn cut(text: String) -> String {
+    if text.chars().count() > ROW_PRINT_MAX {
+        format!("{}… (cut; {} characters)", text.chars().take(ROW_PRINT_MAX).collect::<String>(), text.chars().count())
+    } else {
+        text
+    }
 }
 
 /// `nucleus swarm return list`: plain text; a row's values are printed as
 /// JSON text, never interpreted.
 async fn return_list(ws: &Path) -> Result<()> {
     let open = crate::swarm::agent::open_records(ws).await?;
+    let kept = crate::swarm::agent::kept_versions(ws).await?;
+    for k in &kept {
+        println!("return {}  from {}  {}:{} kept the primary's version (record {})", k.return_id, k.node, k.db, k.table, k.record);
+        println!("  facts: {}", cut(serde_json::to_string(&k.facts).unwrap_or_default()));
+    }
     if open.is_empty() {
         println!("No record of a node's return waits for you.");
         return Ok(());
@@ -130,8 +150,8 @@ async fn return_list(ws: &Path) -> Result<()> {
         if let Some(why) = &r.why {
             println!("  why: {why}");
         }
-        println!("  the returning node's row: {}", serde_json::to_string(&r.returning_after).unwrap_or_default());
-        println!("  this node's row now:      {}", serde_json::to_string(&r.primary_now).unwrap_or_default());
+        println!("  the returning node's row: {}", cut(serde_json::to_string(&r.returning_after).unwrap_or_default()));
+        println!("  this node's row now:      {}", cut(serde_json::to_string(&r.primary_now).unwrap_or_default()));
         for a in r.options {
             println!("  - {}: {}", a.word(), a.meaning());
         }
@@ -173,6 +193,15 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             let a = crate::swarm::agent::Action::parse(&action).with_context(|| format!("{action} is not an action (insert-as-new, keep-primary, apply-update)"))?;
             crate::swarm::agent::decide(ws, &record, a).await?;
             println!("record {record}: {} applied", a.word());
+            Ok(())
+        }
+        Cmd::Return { cmd: ReturnCmd::Seen { id } } => {
+            let caller = crate::caller::detect(ws).await?;
+            if !(caller.role == crate::caller::Role::Operator && caller.is_human_terminal()) {
+                anyhow::bail!("swarm return seen runs only in the operator's own terminal (caller: {:?})", caller.role);
+            }
+            crate::swarm::agent::mark_seen(ws, id).await?;
+            println!("return {id}: its kept versions are marked read");
             Ok(())
         }
         Cmd::Status => {

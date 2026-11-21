@@ -196,6 +196,13 @@ pub async fn set_watermark(workspace_root: &Path, key: &str, value: &str) -> Res
     Ok(())
 }
 
+/// Remove watermark `key` (no row: nothing to do).
+pub async fn delete_watermark(workspace_root: &Path, key: &str) -> Result<()> {
+    let pool = open_schema(workspace_root, schema_for_key(key)).await?;
+    sqlx::query("DELETE FROM watermarks WHERE key = ?1").bind(key).execute(&pool).await?;
+    Ok(())
+}
+
 /// The first local date a date-keyed job must process: the day after its
 /// watermark, or `default_days_back` days ago when it has never run (or the
 /// watermark is unparsable). Never later than today.

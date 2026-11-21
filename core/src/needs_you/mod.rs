@@ -77,6 +77,9 @@ pub enum Kind {
     /// ADR-049 S11: records of a node's return that wait for the operator
     /// (one line per return).
     SwarmReturn,
+    /// ADR-049 fix round of S11, M7: learner windows of a worker that the
+    /// primary refused and that were skipped.
+    LearnerSkipped,
 }
 
 impl Kind {
@@ -99,6 +102,7 @@ impl Kind {
             Kind::ModelPin => "model pin",
             Kind::ModelFallback => "model fallback",
             Kind::SwarmReturn => "node return",
+            Kind::LearnerSkipped => "learner window",
         }
     }
 }
@@ -225,10 +229,15 @@ pub enum Pending {
     /// ADR-049 C11 (review C11-04): intake arrival `id` whose start failed
     /// three times.
     IntakeFailed { id: i64 },
-    /// ADR-049 S11: `records` records of one return of a node wait for the
-    /// operator's decision (one line per return, not per record or per
-    /// agent run). The node's name is the entry's source text.
-    SwarmReturn { records: i64 },
+    /// ADR-049 S11: return `id` of a node: `records` records wait for the
+    /// operator's decision and `kept` versions the return kept from the
+    /// primary are not marked seen (one line per return for its whole life,
+    /// not per record or per agent run). The node's name is the entry's
+    /// source text.
+    SwarmReturn { id: i64, records: i64, kept: i64 },
+    /// ADR-049 fix round of S11, M7: `windows` learner windows of other
+    /// nodes were skipped in the last 7 days (refused by this node).
+    LearnerSkipped { windows: i64 },
 }
 
 /// A line's code-written parts.
@@ -270,6 +279,7 @@ impl Pending {
             Pending::ModelPin { .. } => Kind::ModelPin,
             Pending::ModelFallback { .. } => Kind::ModelFallback,
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
+            Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
             Pending::ModelRecommendation { .. } => Kind::Model,
             Pending::UnlistedModel { .. } => Kind::Model,
             Pending::IntakeFailed { .. } => Kind::WorkItem,
@@ -488,13 +498,30 @@ impl Pending {
                 format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
-            Pending::SwarmReturn { records } => Written {
+            Pending::SwarmReturn { id, records, kept } => Written {
                 numbered: false,
                 ..w(
-                    records,
-                    format!("{} of a node's return wait for your decision; the node stays returning until they are decided", plural(records, "record", "records")),
-                    "review the returning node and choose a decision on the primary".into(),
+                    id,
+                    if records > 0 {
+                        format!(
+                            "{} of a node's return wait for your decision; the node stays returning until they are decided{}",
+                            plural(records, "record", "records"),
+                            if kept > 0 { format!("; {} of the returning node kept from the primary", plural(kept, "version", "versions")) } else { String::new() }
+                        )
+                    } else {
+                        format!("a node's return kept {} of the primary over the returning node's; read the facts", plural(kept, "version", "versions"))
+                    },
+                    format!("nucleus swarm return list on the primary; decide a record with nucleus swarm return decide <record> <action>; after reading the kept versions, nucleus swarm return seen {id}"),
                     "/swarm/returns".into(),
+                )
+            },
+            Pending::LearnerSkipped { windows } => Written {
+                numbered: false,
+                ..w(
+                    0,
+                    format!("{} of another node's learner refused 3 times and skipped in the last 7 days", plural(windows, "window was", "windows were")),
+                    "their sessions are not reviewed; the review runs of pass window-skipped in skill_learner.db name each window and why it was refused".into(),
+                    "/needs-you".into(),
                 )
             },
             Pending::IntakeFailed { id } => w(
@@ -711,6 +738,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::ModelTable { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SwarmReturns { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::LearnerSkipped { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -742,6 +770,7 @@ mod tests {
                 "off-site backup",
                 "model table",
                 "node returns",
+                "skipped learner windows",
                 "job applications"
             ]
         );

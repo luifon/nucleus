@@ -423,11 +423,10 @@ pub async fn run(ws: &Path) -> Result<()> {
                 super::switch::kick(ws, &local);
                 // Package S10: the return check after every answer.
                 return_step(ws, &local, &peers.clients).await;
-                // Package S11: on the primary, the agent's runs and the
-                // decisions of the records held for it.
-                if let Err(e) = super::agent::step(ws, &local, &super::agent::TaskRunner).await {
-                    eprintln!("swarm report: the agent step: {e:#}");
-                }
+                // Package S11 (fix round, M5): on the primary, the agent's
+                // runs and the decisions of the records held for it, as its
+                // own time-limited unit outside this loop.
+                super::agent::spawn_step(ws, &local);
             }
             Ok(Round::Failed(w)) => {
                 eprintln!("swarm report: {w}");

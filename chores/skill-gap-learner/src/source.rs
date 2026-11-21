@@ -295,6 +295,7 @@ mod tests {
         ]
         .into();
         let idx = |sid: &str, turns: i64, mtime: i64| IndexedSession {
+            start_cwd: None,
             session_id: sid.into(),
             path: dir.join(format!("{sid}.jsonl")).to_string_lossy().into_owned(),
             agent: None,

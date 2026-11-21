@@ -1964,6 +1964,8 @@ mod s10_tests {
             origin: None,
             refs: Vec::new(),
             here: None,
+            return_term: None,
+            no_base: false,
         }
     }
 
@@ -2058,6 +2060,8 @@ mod s10_fix_tests {
             origin: None,
             refs: Vec::new(),
             here: Some("node-q@0".into()),
+            return_term: None,
+            no_base: false,
         }
     }
 

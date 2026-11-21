@@ -362,6 +362,7 @@ pub const EVERY_DB: &[TableRule] = &[
     r("*", super::forward::REQUEST_TABLE, Rule::BothKept, "two rows with the same request id are one request: keep one"),
     r("*", ALIASES_TABLE, Rule::PrimaryWins, "all origins that name a shared row, cloned with it"),
     r("*", ORIGINS_TABLE, Rule::PrimaryWins, "each node's own record of where the rows it applied came from; a record carries its row's origin"),
+    r("*", super::agent::DECISIONS_TABLE, Rule::PrimaryWins, "the primary's decisions of held records, cloned with the rows they changed; never sent back"),
 ];
 
 // Fix round of S10, M1: from the tasks store's own states. `interrupted` is
@@ -381,9 +382,9 @@ const JOB_OPEN: &[&str] = &["running"];
 
 const NOT_PRIMARY_STATE: &str = "this node's own view, rebuilt from the primary's clone";
 const DERIVED: &str = "derived from other rows or from outside data; the primary computes its own";
-const PIPELINE: &str = "a run of the work pipeline and the rows that name it by its integer id, which collides between nodes: \
-     one run is decided as a whole (which node's progress stands, and whether a branch or comment it published is kept) by \
-     the agent, then the operator";
+const PIPELINE: &str = "a run of the work pipeline and the rows that name it: decided as one object by code rules \
+     (agent::object_rule): a run only on the returning node is added whole, blocked; a run on both keeps the primary's \
+     version, and the returning node's version is kept as evidence with its facts";
 const DECISIONS: &str = "a suggestion waiting for the operator: one only the returning node filed is added; a status \
      the operator changed on the returning node (accepted, rejected) is two versions of one row, for the agent";
 
@@ -427,15 +428,15 @@ pub const RULES: &[TableRule] = &[
     // discord.db
     r("discord.db", "channel_sessions", Rule::PrimaryWins, "the old primary's Discord sessions"),
     // documents.db (the WhatsApp package)
-    r("documents.db", "documents", Rule::Agent, "a row names a file stored only on the node that received it; whether and how the file reaches the primary needs a judgment"),
+    r("documents.db", "documents", Rule::Agent, "an object decided by code rules (agent::object_rule): a document only on the returning node is added; one on both keeps the primary's row, the other kept as evidence"),
     r("documents.db", "doc_audit", Rule::BothKept, "the audit of both nodes"),
     // gmail.db
     r("gmail.db", "killlist_senders", Rule::BothKept, "the union of the kill list (a sender is the key); a removal on the returning node is not sent"),
     r("gmail.db", "sender_hits", Rule::PrimaryWins, DERIVED),
     r("gmail.db", "watermark", Rule::PrimaryWins, "the mail pass's progress mark"),
     // intake.db
-    r("intake.db", "arrivals", Rule::Agent, "an arrival that started work on the returning node may have started it on the primary too, or not yet: whether to start it, and which start stands, is a judgment"),
-    r("intake.db", "assignments", Rule::Agent, "decided with its arrival (it names the arrival by its integer id)"),
+    r("intake.db", "arrivals", Rule::Agent, "an object with its assignment, decided by code rules (agent::object_rule): an arrival only on the returning node is added with its assignment; one on both keeps the primary's"),
+    r("intake.db", "assignments", Rule::Agent, "follows its arrival (agent::object_rule)"),
     // jobs.db (the WhatsApp package)
     r("jobs.db", "jobs", Rule::LaterState(Order::Settled { column: "status", open: JOB_OPEN }), "document jobs of both nodes; a running job arrives orphaned, as the bot marks it at a restart"),
     // models.db
@@ -462,8 +463,8 @@ pub const RULES: &[TableRule] = &[
     r("skill_learner.db", "knowledge_suggestions", Rule::KeptElseAgent(&[]), DECISIONS),
     r("skill_learner.db", "agent_review_items", Rule::KeptElseAgent(&["month", "profile"]), "a monthly review item waiting for the operator (one per month and profile); a decision made on the returning node is for the agent"),
     r("skill_learner.db", "agent_corrections", Rule::KeptBy(&["profile", "session_id", "quote"]), "an append-only log of corrections"),
-    r("skill_learner.db", "auto_edits", Rule::Agent, "an automatic change applied to a file on the returning node only; carrying it, or its revert, to the primary needs a judgment"),
-    r("skill_learner.db", "auto_reviews", Rule::Agent, "names a suggestion of either kind by its integer id with no declared reference; decided with its automatic change"),
+    r("skill_learner.db", "auto_edits", Rule::Agent, "follows its suggestion (agent::object_rule): added with a suggestion only the returning node filed; dropped when the primary has the suggestion"),
+    r("skill_learner.db", "auto_reviews", Rule::Agent, "follows its suggestion with its automatic change (agent::object_rule)"),
     r("skill_learner.db", "knowledge_reviews", Rule::PrimaryWins, "the review positions in the primary's own work log; the returning node reviewed its own copy (its suggestions are kept)"),
     r("skill_learner.db", "review_runs", Rule::BothKept, "an append-only log of transcript reviews; each node reviewed its own transcripts"),
     r("skill_learner.db", "trusted_files", Rule::BothKept, "a path only the returning node recorded is added; for a path both have, the primary's record stays (a record for other content fails the check, which is safe)"),
@@ -479,6 +480,7 @@ pub const RULES: &[TableRule] = &[
     r("skill_learner.db", "repo_outputs", Rule::PrimaryWins, DERIVED),
     r("skill_learner.db", "work_log", Rule::PrimaryWins, "the learner's own run log"),
     r("skill_learner.db", "store_meta", Rule::PrimaryWins, "the store's own settings rows"),
+    r("skill_learner.db", "learner_filings", Rule::PrimaryWins, "the primary's replay journal of forwarded filings"),
     // work.db
     r("work.db", "events", Rule::BothKept, "events of both nodes (the store deduplicates by source and id)"),
     r("work.db", "runs", Rule::Agent, PIPELINE),
