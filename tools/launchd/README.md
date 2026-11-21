@@ -38,20 +38,18 @@ truth for every background job on both platforms; the systemd units in
 `tools/systemd/` come from the same entries. Edit the manifest, then
 `./target/release/nucleus deploy units write`; never edit a plist template by
 hand (`nucleus deploy units check` and `cargo test -p deploy` fail on drift).
-`./target/release/nucleus deploy units list --role control` lists the jobs.
+`./target/release/nucleus deploy units list` lists the jobs.
 
-Each template names its roles on a `nucleus-roles:` line. With
-`NUCLEUS_MACHINE_ROLE` in `.env` (`control` or `node`), `install.sh` installs
-only that role's jobs and boots out and removes an installed job of another
-role; `install.sh --dry-run` shows what a full run would do. On the Mac in
-the final layout (role `node`) that removes the bots, the ticks and the
-dashboard, and the Caddy daemon when it serves nothing else.
+Every supported template is installed on every node. The `nucleus-swarm:`
+header declares whether a job acts only on the primary or on every node;
+control jobs take the takeover permit. `install.sh --dry-run` shows the
+changes; orphan templates are pruned within the instance's own prefix.
 
-| Job | Roles | Trigger |
+| Job | Swarm kind | Trigger |
 |-----|-------|---------|
 | `discord` | control | KeepAlive |
-| `whatsapp` | control | KeepAlive |
-| `nucleus-dashboard` | control | KeepAlive |
+| `whatsapp` | every-node | KeepAlive |
+| `nucleus-dashboard` | every-node | KeepAlive |
 | `reminders-tick` | control | StartInterval 60 |
 | `work-tick` | control | StartInterval 60 |
 | `distiller` | control | 04:00 |
@@ -59,11 +57,11 @@ dashboard, and the Caddy daemon when it serves nothing else.
 | `gmail-metabolism` | control | StartInterval 3600 |
 | `news-fetcher` | control | 09:00 and 19:00 |
 | `vault-check` | control | StartInterval 3600 (runs when `[vault_check] cron` is due) |
-| `bot-restart` | control | 04:00 |
-| `backup` | control, node | :00/:15/:30/:45 (runs when `[backup] cron` is due) |
-| `generations-supervisor` | control, node | StartInterval 60, at load |
-| `vault-sync` | control, node | KeepAlive |
-| `node` | node | KeepAlive (root-owned binary in `/usr/local/lib/nucleus-node`) |
+| `bot-restart` | every-node | 04:00 |
+| `backup` | every-node | :00/:15/:30/:45 (runs when `[backup] cron` is due) |
+| `generations-supervisor` | every-node | StartInterval 60, at load |
+| `vault-sync` | every-node | KeepAlive |
+| `node` | every-node | KeepAlive (root-owned binary in `/usr/local/lib/nucleus-node`) |
 
 ## Checking the jobs: `check.sh`
 

@@ -142,13 +142,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Cmd::Offsite { cmd: OffsiteCmd::Run { config } } = &cli.cmd {
         // It runs as the consumer user outside the workspace, so only the
         // process environment can say that this machine is a node.
-        offsite::refuse_on_node(std::env::var("NUCLEUS_MACHINE_ROLE").ok().as_deref(), "the off-site job")?;
         return offsite::run_job(config).await;
     }
     let settings = Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let cfg = settings.backup.clone();
-    let role = nucleus_core::config::machine_role(&ws);
 
     if let Cmd::Status = cli.cmd {
         return print_status(&ws).await;
@@ -158,7 +156,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         let loc = offsite::status_location(setting, cfg.repository.as_deref())?;
         return match cmd {
             OffsiteCmd::Report => {
-                offsite::refuse_on_node(role.as_deref(), "the off-site status report")?;
                 let alerts = Alerts::from_config(&cfg);
                 let n = offsite::report(&ws, &loc, &cfg, &alerts, Utc::now()).await?;
                 for i in nucleus_core::backup_offsite::open_items(&ws).await? {
@@ -186,7 +183,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         // The off-site report runs on every wake, whatever this machine's
         // own backup does; its failure never stops the backup. Only the
         // control plane reports it (ADR-047).
-        if let Some(setting) = offsite::scheduled_report_setting(&cfg, role.as_deref()) {
+        if let Some(setting) = offsite::scheduled_report_setting(&cfg) {
             let alerts = Alerts::from_config(&cfg);
             let res = async {
                 let loc = offsite::status_location(setting, cfg.repository.as_deref())?;
@@ -739,9 +736,7 @@ pub struct Alerts {
     pub enabled: bool,
     /// The operator's WhatsApp DM (first `WHATSAPP_ALLOWED_DM_JIDS` entry).
     pub target: Option<String>,
-    /// `[backup] alert_channels`: `whatsapp-dm` and/or `ntfy`. On a
-    /// retired machine (an ADR-047 node) `whatsapp-dm` goes to `ntfy`
-    /// (`restore_gate::alert_channels_here`, review r4 M3).
+    /// Configured channels when the swarm is off; otherwise S13 reports the problem.
     pub channels: Vec<String>,
     /// `NUCLEUS_NTFY_*`, when set.
     pub ntfy: Option<nucleus_core::ntfy::NtfyConfig>,
@@ -869,7 +864,7 @@ async fn notify(ws: &Path, alerts: &Alerts, source: &str, text: &str) -> Result<
         return Ok(false);
     }
     let mut sent = false;
-    for ch in nucleus_core::restore_gate::alert_channels_here(ws, &alerts.channels) {
+    for ch in alerts.channels.iter().fold(Vec::new(), |mut out, ch| { if !out.contains(ch) { out.push(ch.clone()); } out }) {
         let r = match ch.as_str() {
             "whatsapp-dm" => notify_whatsapp(ws, alerts, source, text).await,
             "ntfy" => notify_ntfy(ws, alerts, source, text).await,
@@ -1139,62 +1134,6 @@ mod tests {
         assert_eq!(rows[0].0, format!("backup:{}", occ.to_rfc3339()));
         assert!(rows[0].1.starts_with("⚠️ Nucleus backup failed: HDD guard refused: x."));
         assert_eq!(rows[1].0, format!("backup:{}:recovered", occ.to_rfc3339()));
-    }
-
-    /// A fake ntfy server: records every published body.
-    async fn fake_ntfy() -> (nucleus_core::ntfy::NtfyConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let s2 = seen.clone();
-        let app = axum::Router::new().route(
-            "/",
-            axum::routing::post(move |body: String| {
-                let s = s2.clone();
-                async move {
-                    s.lock().unwrap().push(body);
-                    r#"{"id":"m1"}"#
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (nucleus_core::ntfy::NtfyConfig { url: format!("http://{addr}"), topic: "nucleus".into(), token: "tk_test".into() }, seen)
-    }
-
-    /// ADR-047 review r4 M3: on a retired machine (a node) the WhatsApp
-    /// queue is refused; the backup's alert goes out through ntfy, once per
-    /// occurrence, and the run fails with the backup's own reason, not the
-    /// gate's. With no ntfy configured the alert is logged and the run still
-    /// fails with its own reason.
-    #[tokio::test]
-    async fn r4_a_retired_node_alerts_through_ntfy_and_keeps_the_runs_reason() {
-        let t = workspace();
-        let ws = t.path();
-        nucleus_core::restore_gate::set_elsewhere(
-            ws,
-            &nucleus_core::restore_gate::Elsewhere { move_id: "m1".into(), peer: "homelab".into(), since: "now".into() },
-        )
-        .unwrap();
-        let occ = Utc.with_ymd_and_hms(2026, 11, 3, 5, 30, 0).unwrap();
-        let failed = RunReport { failures: vec![Failure::Guard { reason: "x".into() }], ..Default::default() };
-        // No ntfy: the alert cannot go out, the run's reason stays.
-        let e = format!("{:#}", finish_scheduled(ws, &alerts(), occ, &failed, occ).await.unwrap_err());
-        assert!(e.contains("backup failed") && !e.contains("runs on homelab"), "{e}");
-        // With ntfy: published once for the occurrence, not again on a retry.
-        let (cfg, seen) = fake_ntfy().await;
-        let a = Alerts { ntfy: Some(cfg), ..alerts() };
-        let e = format!("{:#}", finish_scheduled(ws, &a, occ, &failed, occ + Duration::hours(1)).await.unwrap_err());
-        assert!(e.contains("backup failed") && !e.contains("runs on homelab"), "{e}");
-        assert!(finish_scheduled(ws, &a, occ, &failed, occ + Duration::hours(2)).await.is_err());
-        finish_scheduled(ws, &a, occ, &RunReport::default(), occ + Duration::hours(3)).await.unwrap();
-        let bodies = seen.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 2, "one alert and one recovery note: {bodies:?}");
-        assert!(bodies[0].contains("Nucleus backup failed"), "{}", bodies[0]);
-        assert!(bodies[1].contains("recovered"), "{}", bodies[1]);
-        assert!(!ws.join("memory/whatsapp.db").exists(), "nothing was written to the moved WhatsApp queue");
-        nucleus_core::restore_gate::release_shared(ws);
     }
 
     /// An alert on one day and the next success on a later occurrence: the

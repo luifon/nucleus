@@ -6,7 +6,7 @@
 //! entry, `check` compares every generated template with the committed one,
 //! and the crate's tests run that check against the checkout.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,6 @@ use std::path::{Path, PathBuf};
 pub const MANIFEST: &str = "tools/jobs.toml";
 /// The first line of every generated template's header.
 pub const GENERATED: &str = "GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.";
-/// The header line that names a job's roles (read by the install scripts).
-pub const ROLES_TAG: &str = "nucleus-roles:";
 /// ADR-049 S6: the template line naming the job's kind in a swarm.
 pub const SWARM_TAG: &str = "nucleus-swarm:";
 /// ADR-049 S6: the kinds of `swarm = "…"` (ruling D-S6.1: every job is
@@ -32,10 +30,6 @@ pub const ROOT: &str = "__WORKSPACE_ROOT__";
 const CLAUDE_BIN: &str = "__USER_HOME__/.local/bin/claude";
 const MAC_PATH: &str = "__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 const LINUX_PATH: &str = "__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin";
-
-pub const ROLES: &[&str] = &["control", "node"];
-/// The generated node allow list of the restore gate (review r4 M3).
-pub const NODE_JOBS_RS: &str = "core/src/restore_gate_node_jobs.rs";
 /// ADR-049 S6: the generated list of the control jobs' commands (the role
 /// gate at the start of every command a control job runs).
 pub const CONTROL_JOBS_RS: &str = "core/src/swarm/control_jobs.rs";
@@ -58,7 +52,6 @@ pub struct At {
 pub struct Job {
     pub name: String,
     pub description: String,
-    pub roles: Vec<String>,
     /// ADR-049 S6: `control` (acts only on the primary) or `every-node`.
     /// Required: the generator refuses a job without it.
     #[serde(default)]
@@ -97,12 +90,6 @@ pub struct Job {
     /// (review L11: the bots' daily recycle).
     #[serde(default = "yes")]
     pub persistent: bool,
-    /// The `nucleus` command the job runs, as the restore gate names it
-    /// (`restore_gate::check`). Default: the word after `{bin}` in
-    /// `command`. Needed for a node job that starts the binary another way
-    /// (review r4 M3: the node allow list is generated from these).
-    #[serde(default)]
-    pub gate: Option<String>,
 }
 
 fn yes() -> bool {
@@ -139,20 +126,6 @@ impl Job {
         if self.name.starts_with("nucleus-") { self.name.clone() } else { format!("nucleus-{}", self.name) }
     }
 
-    /// The command the restore gate sees when this job runs: `gate`, or
-    /// the word after `{bin}` (or after another path to a `nucleus` binary).
-    pub fn gate_command(&self) -> Option<String> {
-        if let Some(g) = &self.gate {
-            return Some(g.clone());
-        }
-        match self.command.as_deref() {
-            // `{bin}`, or another copy of the binary (the node daemon's
-            // root-owned one).
-            Some([bin, cmd, ..]) if bin == "{bin}" || Path::new(bin).file_name().is_some_and(|n| n == "nucleus") => Some(cmd.clone()),
-            _ => None,
-        }
-    }
-
     fn workdir(&self) -> String {
         subst(self.workdir.as_deref().unwrap_or("{root}"))
     }
@@ -177,7 +150,8 @@ impl Job {
     }
 
     fn env(&self, p: Platform) -> Vec<(String, String)> {
-        let mut env = vec![("TZ".to_string(), "__TZ__".to_string()), ("NUCLEUS_LOG".into(), "info".into())];
+        let mut env = vec![("TZ".to_string(), "__TZ__".to_string()), ("NUCLEUS_LOG".into(), "info".into()),
+        ];
         if self.claude {
             env.push(("NUCLEUS_CLAUDE_BIN".into(), CLAUDE_BIN.into()));
         }
@@ -195,7 +169,6 @@ impl Job {
     fn header_lines(&self) -> Vec<String> {
         let mut out = vec![
             GENERATED.to_string(),
-            format!("{ROLES_TAG} {}", self.roles.join(" ")),
             format!("{SWARM_TAG} {}", self.swarm.as_deref().unwrap_or("")),
             self.description.clone(),
         ];
@@ -238,9 +211,6 @@ impl Manifest {
                 Some(k) => bail!("job {}: swarm = {k:?}; give one of {:?} (ADR-049 S6)", j.name, SWARM_KINDS),
                 None => bail!("job {}: give swarm = \"control\" or \"every-node\" (ADR-049 S6: whether it acts only on the primary)", j.name),
             }
-            if j.roles.is_empty() || j.roles.iter().any(|r| !ROLES.contains(&r.as_str())) {
-                bail!("job {}: roles must be a non-empty list of {:?}", j.name, ROLES);
-            }
             if j.command.is_some() == j.shell.is_some() {
                 bail!("job {}: give exactly one of command or shell", j.name);
             }
@@ -259,18 +229,10 @@ impl Manifest {
                 }
             }
             j.schedule()?;
-            if let Some(g) = &j.gate {
-                if g.is_empty() || !g.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
-                    bail!("job {}: gate is a command name (lower-case letters and `-`)", j.name);
-                }
-            }
             // ADR-049 S6: the role gate covers a control job only when it
             // runs the binary directly.
             if j.swarm.as_deref() == Some("control") && !j.keep_alive && !j.command.as_deref().is_some_and(|c| c.len() > 1 && c[0] == "{bin}") {
                 bail!("job {}: a control job that starts, runs and ends runs `{{bin}} <command>` (the role gate is at the start of that command)", j.name);
-            }
-            if j.roles.iter().any(|r| r == "node") && j.gate_command().is_none() {
-                bail!("job {}: a node job names the nucleus command it runs (`gate = \"<command>\"`), for the retired node's allow list", j.name);
             }
             for l in j.header_lines() {
                 if l.contains("--") {
@@ -283,23 +245,6 @@ impl Manifest {
 
     pub fn job(&self, name: &str) -> Option<&Job> {
         self.job.iter().find(|j| j.name == name)
-    }
-
-    /// The restore-gate commands of the node role's jobs, sorted.
-    pub fn node_job_commands(&self) -> Vec<String> {
-        let set: std::collections::BTreeSet<String> =
-            self.job.iter().filter(|j| j.roles.iter().any(|r| r == "node")).filter_map(Job::gate_command).collect();
-        set.into_iter().collect()
-    }
-
-    /// `core/src/restore_gate_node_jobs.rs`: the node allow list's jobs part
-    /// (review r4 M3), so a node job of `tools/jobs.toml` always runs on a
-    /// retired machine.
-    pub fn node_jobs_rs(&self) -> String {
-        let list = self.node_job_commands().iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-        format!(
-            "// {GENERATED}\n\n/// The restore-gate command of every job whose roles include `node` in\n/// `tools/jobs.toml`: each runs on a retired machine (ADR-047 review r4 M3).\npub const NODE_JOB_COMMANDS: &[&str] = &[{list}];\n"
-        )
     }
 
     /// ADR-049 S6: the command words (after the binary) of every control job
@@ -326,7 +271,9 @@ impl Manifest {
         let list = self
             .control_job_commands()
             .iter()
-            .map(|c| format!("&[{}]", c.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ")))
+            .map(|c| {
+                format!("&[{}]", c.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", "))
+            })
             .collect::<Vec<_>>()
             .join(", ");
         format!(
@@ -337,16 +284,18 @@ impl Manifest {
     /// Every generated template: path relative to the workspace root → text.
     pub fn render_all(&self) -> Result<BTreeMap<PathBuf, String>> {
         let mut out = BTreeMap::new();
-        out.insert(PathBuf::from(NODE_JOBS_RS), self.node_jobs_rs());
         out.insert(PathBuf::from(CONTROL_JOBS_RS), self.control_jobs_rs());
         for j in &self.job {
             if j.launchd {
-                out.insert(PathBuf::from(format!("tools/launchd/{}.plist.example", j.name)), plist(j)?);
+                out.insert(PathBuf::from(format!("tools/launchd/{}.plist.example", j.name)), plist(j)?,
+                );
             }
             if j.systemd {
-                out.insert(PathBuf::from(format!("tools/systemd/{}.service.example", j.unit())), service(j)?);
+                out.insert(PathBuf::from(format!("tools/systemd/{}.service.example", j.unit())), service(j)?,
+                );
                 if let Some(t) = timer(j)? {
-                    out.insert(PathBuf::from(format!("tools/systemd/{}.timer.example", j.unit())), t);
+                    out.insert(PathBuf::from(format!("tools/systemd/{}.timer.example", j.unit())), t,
+                    );
                 }
             }
         }
@@ -389,12 +338,14 @@ pub fn plist(j: &Job) -> Result<String> {
         Schedule::KeepAlive => {}
         Schedule::Interval(n) => s.push_str(&format!("    <key>StartInterval</key>\n    <integer>{n}</integer>\n")),
         Schedule::Calendar(c) => {
-            let entry = |a: &At| match a.hour {
+            let entry = |a: &At| {
+                match a.hour {
                 Some(h) => format!(
                     "<dict><key>Hour</key><integer>{h}</integer><key>Minute</key><integer>{}</integer></dict>",
                     a.minute
                 ),
                 None => format!("<dict><key>Minute</key><integer>{}</integer></dict>", a.minute),
+            }
             };
             s.push_str("    <key>StartCalendarInterval</key>\n    <array>\n");
             for a in &c {
@@ -508,14 +459,6 @@ pub fn timer(j: &Job) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
-/// The roles named in a generated template's header, if it has one.
-pub fn roles_of(text: &str) -> Option<Vec<String>> {
-    text.lines().find_map(|l| {
-        let i = l.find(ROLES_TAG)?;
-        Some(l[i + ROLES_TAG.len()..].split_whitespace().map(str::to_string).collect())
-    })
-}
-
 /// A difference between the manifest and the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drift {
@@ -538,7 +481,8 @@ impl std::fmt::Display for Drift {
 fn generated_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for dir in ["tools/launchd", "tools/systemd"] {
-        let Ok(entries) = std::fs::read_dir(root.join(dir)) else { continue };
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else { continue;
+        };
         for e in entries.flatten() {
             let p = e.path();
             if !p.to_string_lossy().ends_with(".example") {
@@ -607,14 +551,17 @@ mod tests {
     /// manifest's control jobs.
     #[test]
     fn the_swarm_key_is_required_and_the_control_list_is_generated() {
-        let job = |extra: &str| format!("[[job]]\nname = \"x\"\ndescription = \"d\"\nroles = [\"control\"]\n{extra}\nlog = \"x.log\"\ninterval = 60\n");
+        let job = |extra: &str| {
+            format!("[[job]]\nname = \"x\"\ndescription = \"d\"\n{extra}\nlog = \"x.log\"\ninterval = 60\n")
+        };
         let e = Manifest::parse(&job("command = [\"{bin}\", \"x\"]")).unwrap_err();
         assert!(format!("{e:#}").contains("give swarm = \"control\" or \"every-node\""), "{e:#}");
         let e = Manifest::parse(&job("swarm = \"primary\"\ncommand = [\"{bin}\", \"x\"]")).unwrap_err();
         assert!(format!("{e:#}").contains("swarm = \"primary\""), "{e:#}");
         let e = Manifest::parse(&job("swarm = \"control\"\nshell = \"exec true\"")).unwrap_err();
         assert!(format!("{e:#}").contains("a control job that starts, runs and ends runs"), "{e:#}");
-        let m = Manifest::parse(&job("swarm = \"control\"\ncommand = [\"{bin}\", \"x\", \"run\"]")).unwrap();
+        let m = Manifest::parse(&job("swarm = \"control\"\ncommand = [\"{bin}\", \"x\", \"run\"]",
+        )).unwrap();
         assert_eq!(m.control_job_commands(), vec![vec!["x".to_string(), "run".to_string()]]);
         assert!(m.control_jobs_rs().contains("&[\"x\", \"run\"]"));
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -666,7 +613,9 @@ mod tests {
         let launchd: Vec<String> = std::fs::read_dir(repo().join("tools/launchd"))
             .unwrap()
             .flatten()
-            .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".plist.example").map(str::to_string))
+            .filter_map(|e| {
+                e.file_name().to_string_lossy().strip_suffix(".plist.example").map(str::to_string)
+            })
             .collect();
         for name in launchd {
             assert!(m.job(&name).is_some(), "tools/launchd/{name}.plist.example is not generated from tools/jobs.toml");
@@ -677,7 +626,6 @@ mod tests {
 [[job]]
 name = "tick"
 description = "A tick"
-roles = ["control"]
 swarm = "every-node"
 command = ["{bin}", "reminders", "due"]
 interval = 60
@@ -686,9 +634,7 @@ log = "tick.log"
 [[job]]
 name = "bot"
 description = "A bot"
-roles = ["control", "node"]
 swarm = "every-node"
-gate = "bot"
 shell = "cd {root}/x && exec npm start"
 claude = true
 keep_alive = true
@@ -699,9 +645,7 @@ log = "bot.log"
 [[job]]
 name = "daily"
 description = "Daily"
-roles = ["node"]
 swarm = "every-node"
-gate = "daily"
 command = ["/bin/sh", "-c", "a=\"$HOME\"; echo 100%"]
 calendar = [{ hour = 4, minute = 30 }, { minute = 15 }]
 log = "daily.log"
@@ -714,7 +658,6 @@ log = "daily.log"
         let p = &all[Path::new("tools/launchd/tick.plist.example")];
         assert!(p.contains("<string>__WORKSPACE_ROOT__/target/release/nucleus</string>"));
         assert!(p.contains("<key>StartInterval</key>\n    <integer>60</integer>"));
-        assert_eq!(roles_of(p).unwrap(), vec!["control"]);
         let u = &all[Path::new("tools/systemd/nucleus-tick.service.example")];
         assert!(u.contains("ExecStart=__WORKSPACE_ROOT__/target/release/nucleus reminders due"));
         assert!(u.contains("Type=oneshot"));
@@ -730,7 +673,6 @@ log = "daily.log"
         assert!(bu.contains("Restart=always\nRestartSec=15"));
         assert!(bu.contains("WantedBy=default.target"));
         assert!(!all.contains_key(Path::new("tools/systemd/nucleus-bot.timer.example")));
-        assert_eq!(roles_of(bu).unwrap(), vec!["control", "node"]);
 
         let du = &all[Path::new("tools/systemd/nucleus-daily.service.example")];
         assert!(du.contains(r#""a=\"$$HOME\"; echo 100%%""#), "{du}");
@@ -747,21 +689,21 @@ log = "daily.log"
 
     #[test]
     fn refuses_bad_entries() {
-        let bad = |extra: &str| Manifest::parse(&format!("[[job]]\nname = \"x\"\ndescription = \"d\"\nlog = \"x.log\"\n{extra}")).is_err();
-        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]"), "no schedule");
-        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nkeep_alive = true"), "two schedules");
-        assert!(bad("roles = [\"laptop\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"), "unknown role");
-        assert!(bad("roles = []\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"), "no role");
-        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ninterval = 60"), "no command");
-        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\nshell = \"b\"\ninterval = 60"), "both");
-        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
-        assert!(bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
-        assert!(!bad("roles = [\"control\"]\nswarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"));
-        // Review r4 M3: a node job names its gate command.
-        assert!(bad("roles = [\"node\"]\nswarm = \"every-node\"\nshell = \"a\"\ninterval = 60"), "a node job without a gate");
-        assert!(bad("roles = [\"node\"]\nswarm = \"every-node\"\ncommand = [\"{bin}\", \"x\"]\ninterval = 60\ngate = \"Bad Name\""), "a bad gate");
-        assert!(!bad("roles = [\"node\"]\nswarm = \"every-node\"\nshell = \"a\"\ninterval = 60\ngate = \"a\""));
-        assert!(!bad("roles = [\"node\"]\nswarm = \"every-node\"\ncommand = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"));
+        let bad = |extra: &str| {
+            Manifest::parse(&format!("[[job]]\nname = \"x\"\ndescription = \"d\"\nlog = \"x.log\"\n{extra}")).is_err()
+        };
+        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]"), "no schedule");
+        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nkeep_alive = true"), "two schedules");
+        assert!(bad("swarm = \"every-node\"\ninterval = 60"), "no command");
+        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\nshell = \"b\"\ninterval = 60"), "both");
+        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
+        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
+        assert!(!bad(
+            "swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"
+        ));
+        assert!(!bad(
+            "swarm = \"every-node\"\ncommand = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"
+        ));
     }
 
     #[test]
@@ -770,12 +712,15 @@ log = "daily.log"
         let m = Manifest::parse(ONE).unwrap();
         write(t.path(), &m).unwrap();
         assert!(check(t.path(), &m).unwrap().is_empty());
-        std::fs::write(t.path().join("tools/systemd/nucleus-tick.service.example"), "edited by hand").unwrap();
+        std::fs::write(t.path().join("tools/systemd/nucleus-tick.service.example"), "edited by hand",
+        ).unwrap();
         std::fs::remove_file(t.path().join("tools/launchd/bot.plist.example")).unwrap();
         let stale = format!("# {GENERATED}\n");
-        std::fs::write(t.path().join("tools/systemd/nucleus-gone.service.example"), stale).unwrap();
+        std::fs::write(t.path().join("tools/systemd/nucleus-gone.service.example"), stale,
+        ).unwrap();
         // A hand-written template there is not the generator's.
-        std::fs::write(t.path().join("tools/systemd/backup-offsite.toml.example"), "hand").unwrap();
+        std::fs::write(t.path().join("tools/systemd/backup-offsite.toml.example"), "hand",
+        ).unwrap();
         let d = check(t.path(), &m).unwrap();
         assert!(d.contains(&Drift::Differs("tools/systemd/nucleus-tick.service.example".into())));
         assert!(d.contains(&Drift::Missing("tools/launchd/bot.plist.example".into())));

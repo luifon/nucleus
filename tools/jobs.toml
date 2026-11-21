@@ -17,17 +17,8 @@
 # __TZ__. `{bin}` below is the workspace's nucleus binary, `{root}` the
 # workspace root (__WORKSPACE_ROOT__).
 #
-# roles (ADR-047 final state): which machine runs the job.
-#   control  the control plane (the homelab): the databases, the bots, the
-#            reminder tick, the work pipeline, the dashboard and the chores.
-#   node     a node (the Mac): Mac-only work and the operator's sessions.
-# The install scripts read NUCLEUS_MACHINE_ROLE from .env and install only
-# the jobs of that role; an installed job of another role is removed. With no
-# role set, every job with a template for the platform is installed (the
-# single-machine layout).
-#
 # swarm (ADR-049 S6, required): the job's kind in a swarm (ruling D-S6.1:
-# with [swarm] enabled every job is installed and started on every node).
+# every supported job is installed and started on every node).
 #   control     acts only on the primary: a job that starts, runs and ends
 #               runs `{bin} <command>`, and that command exits 0 at once with
 #               one log line on a node without a control permit (generated
@@ -50,18 +41,11 @@
 # template for that platform), systemd_service (extra [Service] lines),
 # persistent (systemd calendar timers: run a slot missed while the machine
 # was off once at boot; default true), notes (comment text in both
-# templates), gate (the nucleus command the job runs, as the restore gate
-# names it; default the word after {bin} or another path to a nucleus
-# binary; a node job needs one).
-#
-# The node role's gate commands are also generated into
-# core/src/restore_gate_node_jobs.rs: a retired control plane (a node, ADR-047)
-# runs exactly these jobs plus the operator's node tools.
+# templates). Every supported job is installed on every node.
 
 [[job]]
 name = "discord"
 description = "Nucleus Discord bot"
-roles = ["control"]
 swarm = "control"
 command = ["{bin}", "discord"]
 claude = true
@@ -72,7 +56,6 @@ log = "discord.log"
 [[job]]
 name = "whatsapp"
 description = "Nucleus WhatsApp bot"
-roles = ["control"]
 swarm = "every-node"
 notes = """
 Run through a login shell so the node version manager's PATH is set up;
@@ -90,7 +73,6 @@ log = "whatsapp.log"
 [[job]]
 name = "nucleus-dashboard"
 description = "Nucleus dashboard and API"
-roles = ["control"]
 swarm = "every-node"
 command = ["{bin}", "dashboard"]
 claude = true
@@ -103,7 +85,6 @@ log = "nucleus-dashboard.log"
 [[job]]
 name = "reminders-tick"
 description = "Nucleus reminders tick (ADR-006)"
-roles = ["control"]
 swarm = "control"
 command = ["{bin}", "reminders", "due"]
 notes = """
@@ -116,7 +97,6 @@ log = "reminders.log"
 [[job]]
 name = "work-tick"
 description = "Nucleus issue pipeline tick (ADR-036)"
-roles = ["control"]
 swarm = "control"
 notes = """
 ADR-036 issue pipeline driver: `nucleus work tick` once a minute. It polls
@@ -132,7 +112,6 @@ log = "work.log"
 [[job]]
 name = "services-check"
 description = "Nucleus service watch (ADR-049 C13)"
-roles = ["control"]
 swarm = "control"
 notes = """
 ADR-049 C13 service watch: `nucleus services check` once a minute. Checks
@@ -146,7 +125,6 @@ log = "services.log"
 [[job]]
 name = "distiller"
 description = "Nucleus daily diary distillation"
-roles = ["control"]
 swarm = "control"
 notes = """
 ADR-016: consolidated single daily pass (was distiller-hourly +
@@ -160,7 +138,6 @@ log = "distiller.log"
 [[job]]
 name = "machine-upkeep"
 description = "Nucleus upkeep of this machine's own stores (ADR-049)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-049 fix round of S6, N3: the session-search index and the usage refresh
@@ -176,7 +153,6 @@ log = "machine-upkeep.log"
 [[job]]
 name = "skill-gap-learner"
 description = "Nucleus skill-gap learner (ADR-017)"
-roles = ["control"]
 swarm = "control"
 notes = """
 ADR-017: the periodic arm. `learn` proposes missing skills across all agent
@@ -190,7 +166,6 @@ log = "skill-gap-learner.log"
 [[job]]
 name = "skill-learner-machine"
 description = "Nucleus skill learner: this machine's own sessions (ADR-049)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-049 fix round of S6 (N3 b): the operator's sessions run on a worker after
@@ -207,7 +182,6 @@ log = "skill-learner-machine.log"
 [[job]]
 name = "gmail-metabolism"
 description = "Nucleus inbox sweep"
-roles = ["control"]
 swarm = "control"
 command = ["{bin}", "gmail-metabolism"]
 claude = true
@@ -217,7 +191,6 @@ log = "gmail-metabolism.log"
 [[job]]
 name = "news-fetcher"
 description = "Nucleus news fetcher (ADR-031)"
-roles = ["control"]
 swarm = "control"
 notes = """
 Two runs a day (ADR-031). The widget shows a rolling 24h window, so the
@@ -232,7 +205,6 @@ log = "news-fetcher.log"
 [[job]]
 name = "vault-check"
 description = "Nucleus weekly vault check (ADR-035)"
-roles = ["control"]
 swarm = "control"
 notes = """
 ADR-035: the weekly vault check. The service manager wakes it hourly; the
@@ -247,7 +219,6 @@ log = "vault-check.log"
 [[job]]
 name = "backup"
 description = "Nucleus daily encrypted backup (ADR-039)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-039: the daily encrypted backup. The service manager wakes it every 15
@@ -263,7 +234,6 @@ log = "backup.log"
 [[job]]
 name = "bot-restart"
 description = "Nucleus daily recycle of the resident bots"
-roles = ["control"]
 swarm = "every-node"
 notes = """
 Daily recycle of the resident bots at 04:00 local. Resident workers
@@ -281,7 +251,6 @@ log = "bot-restart.log"
 [[job]]
 name = "generations-supervisor"
 description = "Nucleus update window supervisor (ADR-043)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-043 window supervisor. The install starts the supervisor itself; this
@@ -296,7 +265,6 @@ supervisor exits at once (supervisor.lock); with no open window and no
 transaction the supervisor exits 0. Before the first install there is no
 location file and the job exits 0. KillMode=process: when the job ends,
 systemd does not kill a supervisor the install started."""
-gate = "generations"
 command = ["/bin/sh", "-c", "root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; exec \"$sup\" generations supervise --root \"$root\" --dir \"$dir\""]
 interval = 60
 run_at_load = true
@@ -307,7 +275,6 @@ log = "generations-supervisor.log"
 [[job]]
 name = "vault-sync"
 description = "Nucleus vault sync gate, monitor and resolver (ADR-047 §5)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-047 §5: `nucleus vault-sync run`, the sync gate and the monitor on every
@@ -324,7 +291,6 @@ log = "vault-sync.log"
 [[job]]
 name = "swarm-report"
 description = "Nucleus swarm reporter (ADR-049 S2)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-049 package S2: `nucleus swarm report`, resident on every node of the
@@ -343,7 +309,6 @@ log = "swarm-report.log"
 [[job]]
 name = "swarm-clone"
 description = "Nucleus data clone sender (ADR-049 S5)"
-roles = ["control", "node"]
 swarm = "every-node"
 notes = """
 ADR-049 package S5: `nucleus swarm clone run`, resident on every node of the
@@ -361,7 +326,6 @@ log = "swarm-clone.log"
 [[job]]
 name = "node"
 description = "Nucleus node daemon (ADR-047)"
-roles = ["node"]
 swarm = "every-node"
 notes = """
 ADR-047 node daemon: `nucleus node serve` on this machine's tailnet address.
@@ -392,7 +356,6 @@ log = "node.log"
 [[job]]
 name = "models-check"
 description = "Nucleus daily read of the providers' model lists (ADR-049 C6)"
-roles = ["control"]
 swarm = "control"
 notes = """
 ADR-049 §4.2: each provider's model list is read once a day from the source

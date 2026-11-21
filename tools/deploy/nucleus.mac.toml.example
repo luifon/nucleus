@@ -7,17 +7,16 @@
 # here; the values below are placeholders (100.64.0.10 is the Mac,
 # 100.64.0.20 the homelab).
 #
-# .env on this machine:   NUCLEUS_MACHINE_ROLE=node
 #                         NUCLEUS_NTFY_URL, NUCLEUS_NTFY_TOPIC, NUCLEUS_NTFY_TOKEN
-#                           (the node's alerts: the WhatsApp queue is on the homelab)
+#                           (optional direct channel with the swarm off)
 #                         NUCLEUS_BACKUP_REPOSITORY=sftp:<homelab>:/<backup disk>/<mac repository>
 #                         NUCLEUS_BACKUP_HDD_UUID=<the HDD's filesystem UUID>
 #                         NUCLEUS_SYNCTHING_API_KEY=<from tools/syncthing/setup.sh>
 #
-# With NUCLEUS_MACHINE_ROLE=node, tools/launchd/install.sh installs only the
-# node's jobs (the node daemon, vault sync, backup, the update supervisor)
-# and removes the bots, the ticks and the dashboard (they run on the
-# homelab), and the Mac's Caddy no longer serves the dashboard.
+# Every supported job is installed on this node; the swarm permit decides
+# control work. This node serves its own configured dashboard, and reports
+# its alerts to the primary. The ntfy settings apply only with swarm off.
+
 
 # ── the node daemon: Mac-only work for the control plane ─────────────────
 [nodes]

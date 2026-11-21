@@ -110,11 +110,10 @@ The same holds for the systemd user units on Linux (ADR-047). Both sets of
 templates are generated from `tools/jobs.toml`: edit a job there, run
 `./target/release/nucleus deploy units write`, and never edit a
 `tools/launchd/*.plist.example` or generated `tools/systemd/nucleus-*`
-template by hand (`cargo test -p deploy` fails on drift). Each machine's
-`NUCLEUS_MACHINE_ROLE` (`control` / `node`) decides which jobs its install
-script installs. Every job also names `swarm = "control" | "every-node"`;
-with `[swarm]` on every job is installed on every node and a control job's
-command exits 0 at once on a node without a control permit (ADR-049 S6).
+template by hand (`cargo test -p deploy` fails on drift). Every job names `swarm = "control" | "every-node"` and every supported job
+is installed on every node. A control job's command exits 0 at once on a
+node without a control permit (ADR-049 S6); there is no fixed machine role.
+
 
 `USER` and `LOGNAME`: launchd and systemd set `USER` for their jobs; a
 process started by hand from an environment without it does not have it.

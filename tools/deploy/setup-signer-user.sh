@@ -44,7 +44,7 @@
 #      key_file in the workspace's nucleus.toml as printed, then copy it to the
 #      configuration directory again (rerun this script with --apply).
 #
-# After a control-plane move (nucleus deploy move import) run it again with
+# After this machine’s signer configuration changes, run it again with
 # --apply: the import installs tasks.db as a new file (the import keeps the
 # ACL of the file it replaced on Linux, but not on its -wal/-shm).
 #

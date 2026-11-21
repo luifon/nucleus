@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for tools/caddy/install.sh and the ADR-047 machine role (ADR-045
+# Tests for tools/caddy/install.sh and per-node configured sites (ADR-045
 # notes, "Logins dashboard deployment"). The script and its templates are
 # copied into a scratch workspace, so it reads no real .env and writes only
 # there; `tailscale` is a stand-in that prints a test address. Nothing is
@@ -37,7 +37,7 @@ run() {
   RC=$?
 }
 
-case_ "control (empty role): the dashboard site and the logins site"
+case_ "configured dashboard: the dashboard site and the logins site"
 rm -f "$CADDYFILE"
 run NUCLEUS_PUBLIC_URL=https://dash.example.test NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
@@ -45,9 +45,9 @@ grep -q '^dash.example.test {' "$CADDYFILE" || fail "no dashboard site: $(cat "$
 grep -q '^logins.example.test {' "$CADDYFILE" || fail "no logins site"
 grep -q 'reverse_proxy unix//var/db/nucleus-logins-dashboard/run/proxy.sock' "$CADDYFILE" || fail "logins socket"
 
-case_ "node with the logins URL: only the logins site, no dashboard URL needed"
+case_ "node configured with the logins URL: only the logins site, no dashboard URL needed"
 rm -f "$CADDYFILE"
-run NUCLEUS_MACHINE_ROLE=node NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test
+run NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 head -1 "$CADDYFILE" | grep -q '^# ' || fail "the Caddyfile does not start with a comment line"
 grep -q '^logins.example.test {' "$CADDYFILE" || fail "no logins site: $(cat "$CADDYFILE")"
@@ -56,16 +56,16 @@ if grep -q '__NUCLEUS_HOSTNAME__\|reverse_proxy localhost:' "$CADDYFILE"; then f
 [ "$(grep -c ' {$' "$CADDYFILE")" -ge 1 ] || fail "no site"
 [ -f "$WS/tools/caddy/dev.nucleus.caddy.plist" ] || fail "no plist"
 
-case_ "node with extra services only: those sites, no dashboard site"
+case_ "node configured with extra services only: those sites, no dashboard site"
 rm -f "$CADDYFILE"
-run NUCLEUS_MACHINE_ROLE=node NUCLEUS_EXTRA_TAILNET_SERVICES=svc.example.test=8080
+run NUCLEUS_EXTRA_TAILNET_SERVICES=svc.example.test=8080
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 grep -q '^svc.example.test {' "$CADDYFILE" || fail "no extra site"
 if grep -q 'logins' "$CADDYFILE"; then fail "a logins site without the URL"; fi
 
-case_ "node with nothing to serve: the Caddyfile is listed, deleted, exit 3"
+case_ "node configured with nothing to serve: the Caddyfile is listed, deleted, exit 3"
 echo "old.example.test { }" > "$CADDYFILE"
-run NUCLEUS_MACHINE_ROLE=node NUCLEUS_PUBLIC_URL=https://dash.example.test
+run
 [ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
 [ ! -e "$CADDYFILE" ] || fail "the Caddyfile is still there"
 echo "$OUT" | grep -qF "deleting $CADDYFILE" || fail "the deletion was not listed: $OUT"
@@ -74,7 +74,7 @@ echo "$OUT" | grep -qF "old.example.test" || fail "the deleted content was not s
 # Review round 2 N6.
 case_ "--dry-run lists the delete and deletes nothing"
 echo "old.example.test { }" > "$CADDYFILE"
-OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin NUCLEUS_MACHINE_ROLE=node bash "$WS/tools/caddy/install.sh" --dry-run 2>&1)"; RC=$?
+OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin bash "$WS/tools/caddy/install.sh" --dry-run 2>&1)"; RC=$?
 [ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
 [ -e "$CADDYFILE" ] || fail "the dry run deleted the Caddyfile"
 echo "$OUT" | grep -qF "would delete $CADDYFILE" || fail "the delete was not listed: $OUT"
@@ -102,7 +102,7 @@ ls "$WS/tools/caddy/" | grep -q '\.new$' && fail "a .new file was left"
 
 case_ "a URL without a host is refused, not read as no site"
 echo "old.example.test { }" > "$CADDYFILE"
-run NUCLEUS_MACHINE_ROLE=node NUCLEUS_LOGINS_PUBLIC_URL=https://
+run NUCLEUS_LOGINS_PUBLIC_URL=https://
 [ "$RC" -eq 2 ] || fail "exit $RC: $OUT"
 [ -e "$CADDYFILE" ] || fail "the Caddyfile was deleted"
 
@@ -111,21 +111,6 @@ echo "old.example.test { }" > "$CADDYFILE"
 run NUCLEUS_PUBLIC_URL=https://same.example.test NUCLEUS_LOGINS_PUBLIC_URL=https://same.example.test
 [ "$RC" -eq 2 ] || fail "exit $RC: $OUT"
 [ "$(cat "$CADDYFILE")" = "old.example.test { }" ] || fail "the Caddyfile changed"
-
-case_ "an empty role in .env does not replace the environment's role"
-printf 'NUCLEUS_MACHINE_ROLE=\nNUCLEUS_PUBLIC_URL=https://dash.example.test\n' > "$WS/.env"
-rm -f "$CADDYFILE"
-run NUCLEUS_MACHINE_ROLE=node NUCLEUS_EXTRA_TAILNET_SERVICES=svc.example.test=8080
-[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
-if grep -q '^dash.example.test {' "$CADDYFILE"; then fail "the dashboard site was written on a node: $(cat "$CADDYFILE")"; fi
-printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$WS/.env"
-run NUCLEUS_MACHINE_ROLE=node NUCLEUS_PUBLIC_URL=https://dash.example.test
-[ "$RC" -eq 2 ] || fail "different roles were accepted ($RC): $OUT"
-rm -f "$WS/.env"
-
-case_ "another role value is refused"
-run NUCLEUS_MACHINE_ROLE=worker NUCLEUS_PUBLIC_URL=https://dash.example.test
-[ "$RC" -eq 2 ] || fail "exit $RC: $OUT"
 
 # ── Linux: one site file for the system Caddy ──────────────────────────────
 SYS="$SCRATCH/etc-caddy"
@@ -288,9 +273,9 @@ ARGS=--apply run_linux "$DASH"
 [ -e "$SITE" ] && fail "a site file was installed"
 rm -f "$CONF_D/tunnel.caddy"
 
-case_ "linux node with nothing to serve: exit 3, the installed site file named with its removal"
+case_ "linux node configured with nothing to serve: exit 3, the installed site file named with its removal"
 printf '%s\n' "$OLD" > "$SITE"
-run_linux NUCLEUS_MACHINE_ROLE=node "$DASH"
+run_linux
 [ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
 [ -e "$SITE" ] || fail "the system file was deleted without root"
 echo "$OUT" | grep -qF "sudo rm $SITE" || fail "the removal was not named: $OUT"

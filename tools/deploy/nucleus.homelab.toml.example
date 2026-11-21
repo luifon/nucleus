@@ -8,7 +8,6 @@
 # untracked nucleus.toml, never here; the values below are placeholders
 # (100.64.0.20 is the homelab, 100.64.0.10 the Mac).
 #
-# .env on this machine:   NUCLEUS_MACHINE_ROLE=control
 #                         NUCLEUS_BACKUP_REPOSITORY=/<backup disk>/<nucleus repository>   (local: ADR-047)
 #                         NUCLEUS_BACKUP_HDD_UUID=<the HDD's filesystem UUID>
 #                         NUCLEUS_SYNCTHING_API_KEY=<from tools/syncthing/setup.sh>

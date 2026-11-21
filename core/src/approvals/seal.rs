@@ -40,12 +40,6 @@ use std::sync::OnceLock;
 pub const KEY_FILE: &str = ".config/nucleus/approvals-key";
 /// Relative to `$HOME`.
 pub const SEAL_FILE: &str = ".config/nucleus/approvals-settings.seal";
-/// Relative to the workspace: the records of `nucleus deploy move` exports
-/// (ADR-047 review r4 M1). Each export's folder holds the move's one-time
-/// Ed25519 private key (`hand-over.key`) until the source signs the
-/// target's go-live code, and the stale copy of the WhatsApp login; the hook
-/// refuses reads and writes of it like the other secrets here.
-pub const MOVED_OUT_DIR: &str = "memory/moved-out";
 /// Relative to `$HOME`: private copies of the files an approved action reads
 /// (review M3).
 pub const COPIES_DIR: &str = ".config/nucleus/approved-files";
@@ -411,7 +405,7 @@ impl Protected {
             no_write.push(ws.join("nucleus.toml"));
             no_write.push(ws.join(".env"));
         }
-        let mut no_read = vec![ws.join(MOVED_OUT_DIR)];
+        let mut no_read = Vec::new();
         if let Ok(h) = home() {
             no_write.push(h.join(HOOK_DIR));
             no_write.push(h.join(".config/git/hooks"));

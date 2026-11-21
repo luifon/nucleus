@@ -305,15 +305,5 @@ mod tests {
         assert!(out.contains(r#"input={"cwd":"/somewhere"}"#), "{out}");
         assert_eq!(run(Some("chat")), "", "a bot session gets nothing");
         assert_eq!(run(Some("worker")), "");
-        // ADR-047 review r4 L4: on a retired node the hook says why there is
-        // no engineer knowledge instead of printing nothing, and does not run
-        // the refused command.
-        std::fs::create_dir_all(ws.join("memory")).unwrap();
-        std::fs::write(ws.join("memory/control-plane-elsewhere.json"), r#"{"move_id":"m","peer":"homelab","since":"now"}"#).unwrap();
-        let out = run(None);
-        assert!(!out.contains("args="), "the refused command is not run: {out}");
-        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
-        let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-        assert!(ctx.contains("node") && ctx.contains("engineer"), "{ctx}");
     }
 }

@@ -1,5 +1,4 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
-# nucleus-roles: control node
 # nucleus-swarm: every-node
 # Nucleus swarm reporter (ADR-049 S2)
 #

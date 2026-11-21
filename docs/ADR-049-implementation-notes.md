@@ -12958,8 +12958,120 @@ integration; a multi-day regression proves no duplicate daily swarm path.
 The final focused run passes all eight notice tests and the multi-day daily
 digest regression with the other needs-you tests. The bot production build
 and suite pass (376 passed, six skipped); all eleven shell suites pass
-(208 wrapper cases, including the Python watchdog suite), as do the web
+(188 wrapper cases, including the Python watchdog suite), as do the web
 production build and final `npm run check:api`. All verification commands
 used time limits, niceness 19, at most three build/test workers, offline
 Cargo and the dedicated worktree target; no real send or remote service
 was used. The secret guard also checked the staged diff before commit.
+
+## Package S8
+
+The ADR-047 manual move is removed: its CLI, copy/sign/receipt machinery,
+process holders and service-control module, fixed machine-role parsing,
+retired-node allow lists, generated node-job list, marker state readers,
+private export constant, hook message and all install/check/recycle standby
+branches. The manifest's `roles` and move-only `gate` keys are gone; `swarm`
+remains authoritative. Every supported job is installed on every node.
+Configured dashboard sites are served on workers too; other sites retain
+independent configuration. A deliberately disabled bot stays paused during
+the daily recycle, and the systemd check treats disabled jobs as failures.
+
+The direct SQLite-opener invariant is moved from the deleted move test to
+`chores/deploy/tests/sqlite_openers.rs`, with the parsed production scanner
+and all workspace members. Its exception inventory retains every gate or
+read-only/copy reason and adds the decider's private push store explicitly.
+The clone's independent `swarm::shared::STORES` classification already holds
+all shared and machine stores it needs; no obsolete move list is imported
+or duplicated. A new removed-name regression covers production Rust,
+current scripts, templates, manifest and removed module paths. It deliberately
+allows the two historical filenames in the compatibility refusal only.
+
+The restore gate, install gate, writer lock and registry, and schema fence
+keep their functions and tests. The one compatibility check uses file
+presence (including invalid data or a dangling symlink), never JSON state;
+`LegacyMoveState` names the file and the required operator check. It runs
+before startup exemptions, at database admission and before taking an
+exclusive restore lock; the bot applies the same named refusal. It neither
+removes files nor restores the retired-node behavior. Deployment template
+writes also check their explicitly selected root.
+
+### changes for a live instance
+
+Before upgrading, identify the actual writer and reconcile any unfinished
+old transfer with the operator's records; do not infer the correct copy
+from a stale marker or start a second live instance. Privately archive old
+export bundles, stale device copies and one-time transfer keys outside
+session-readable folders, then remove the old export directories when safe.
+After checking the data and writer, remove any `memory/move-fence.json` or
+`memory/control-plane-elsewhere.json` by hand; each remaining filename causes
+`LegacyMoveState` at start. Do not clear a genuine restore/install gate as
+part of this step. Remove `NUCLEUS_MACHINE_ROLE` from each instance's private environment. Regenerate and review units, then inspect installer
+dry runs: every supported job is now installed and enabled, with its swarm
+permit deciding control work. Keep the live rollout interlock closed until
+S14's tests and operator rollout; this builder changed no running job.
+Off-site jobs/reporting use only this machine's own backup configuration.
+
+Current manuals and ADR-047's status, fixed-layout section and install
+sequence now point to the takeover. The old implementation notes remain
+explicitly labelled audit history, following the plan's more specific
+"ADR-047 text marked amended" rule; they are not an operational runbook.
+No functions in `core/src/tasks.rs`, `core/src/node/server.rs`,
+`core/src/node/client.rs` or the work pipeline are changed by S8.
+
+The focused deployment test caught stale fixed-role comments in the machine
+examples; the removed-name scan now passes after their correction. Two
+node golden outputs intentionally lose only the obsolete role header; the
+Caddy deletion fixture now selects no configured site. Existing unit
+commands, paths, signer manifests and instance-isolation checks stay covered.
+S13 was amended to label every write of a format-1/2 decider state as format
+3, preserving notice identity across upgrades; its 44 decider tests pass.
+
+A former retired live node must not be restarted by a standalone S8 upgrade:
+fixed-role filtering is gone while the live swarm interlock stays closed
+until S14. Keep that node on its prior release or fully stopped, and retain
+the refusal markers until the reviewed S14 rollout provides valid swarm
+permits. Only then, after checking the actual writer and data, remove the
+named files by hand. Do not start both former roles with the swarm off.
+Old export records under `memory/moved-out/`, bundles and stale device copies
+must be privately archived before upgrading: the removed export feature no
+longer contributes a special secret-folder rule for that old directory.
+
+S8's one complete workspace run executed 26 integration binaries and 62
+harnesses: 2,656 passed, one failed, 28 ignored. The core result was 1,897
+passed, one failed, 18 ignored. Both the 84 directed boundary schedules and
+the six randomized schedules passed at their normal counts, as did the
+three-node reconciliation property. The one failure still expected an old
+export key under `memory/moved-out/` to be protected after its feature and
+`MOVED_OUT_DIR` rule were deliberately removed. That test now checks read,
+write and copy denial of the current protected push-secret folder instead;
+its other approval/security assertions remain. The unused `roots` fixture
+left by removing the fence half of the owner test was also removed.
+
+For joining branches: no functions in the tasks module, node server/client
+or work pipeline were changed. S13 touches `Reporter::round` and `run` in
+`core/src/swarm/report.rs`, adds swarm-store migration 10, and makes the
+test-only Git helpers `tests::sh` and `out` clear `FOLDER_ENV`. S8 additionally
+updates only `calls_on_the_files_approvals_depend_on_are_refused` in the
+approval-hook tests; the production send-gate hook is unchanged. The seal's
+`Protected::for_workspace` gains current push protection in S13 and loses
+the obsolete export-directory entry in S8.
+
+Final S8 verification: the corrected approval-hook suite passes, as do the
+restore-gate suite and final `npm run check:api`. Web tests pass (309) and
+production build passes; the bot build and full suite pass (375 passed,
+six skipped). All eleven shell suites pass (175 wrapper cases). The earlier
+S13 shell-wrapper total is corrected here to 188; it was a summing error,
+not a missing suite. No known load-sensitive test failed in this run.
+The complete run is not repeated, following the one-run-per-commit rule;
+the one stale assertion is corrected and verified by its focused suite.
+
+`s8-final-approvals__hook__tests`: 18 passed, 0 failed, 0 ignored.
+
+`s8-final-restore_gate__`: 7 passed, 0 failed, 0 ignored.
+
+Secret verification passed on the staged S8 diff and on every added line
+and new path in both packages: 84 bounded diff chunks for S13, 108 for S8.
+The bounded inputs also avoid the existing guard helper's early `grep -q`
+pipe closure, which printed `Broken pipe` in S13's commit hook; no guard
+code or user settings were changed. The final notes delta is checked again
+before committing. Scratch logs are removed at the end as requested.

@@ -1,12 +1,11 @@
 # ADR-047 — Multi-machine Nucleus: nodes, placement and vault sync
 
 Date: 2026-11-11
-Status: accepted; implemented 2026-11-12 (code, templates, scripts and
-tests), not installed: the operator runs the install order of §8. The end
-state is deployed directly: the control plane runs on the homelab, the Mac
-is a node, placement and vault sync are on. Open: the review of unusual
-vault changes (§5, footnote 3). What is built is in
-[[ADR-047-implementation-notes]]; the runbook is `tools/deploy/README.md`.
+Status: amended by ADR-049. Kept: node daemons, declared capabilities,
+placement, per-machine pins, the job manifest, generated units and vault
+sync. Replaced: the fixed control plane and its operator-confirmed manual
+transfer. The takeover design and rollout are ADR-049 §2 and its S14
+acceptance procedure; `tools/deploy/README.md` describes current tooling.
 
 **Relates to:**
 - [[ADR-011]] — the tailnet perimeter. Nodes talk only over the tailnet. The
@@ -104,38 +103,15 @@ daemon, 2026-11-11).
 ADR-036 pins `git` and `gh` by SHA-256. The pins become per machine: each
 node resolves and pins its own executables.
 
-### 4. The end state
+### 4. The end state (amended by ADR-049)
 
-The operator chose to build and install the end state directly instead of
-moving the control plane in stages (2026-11-11).
-
-| Machine | Role | Runs |
-|---|---|---|
-| Homelab | **control plane** | the databases (all of `memory/`), the WhatsApp and Discord bots, the dashboard (behind its own Caddy on its tailnet address), the reminder tick, the work pipeline and its tasks, every chore (distiller, skill-gap learner, inbox sweep, news fetcher, vault check, bot recycle), the backup to its HDD and the off-site copy, the signer broker, the vault-sync primary |
-| Mac | **node** | Mac-only work (Apple Mail, EventKit, the notch widget, browser logins), the operator's interactive sessions, the node daemon, vault sync, its own backup |
-
-- **Placement is on** (`[nodes] enabled` on both machines). A task without a
-  requirement or a pin runs on the control plane; a task that needs the Mac
-  declares it (`app:Mail`, `login:browser`, `needs:mac`) and the control
-  plane places it on the Mac's daemon.
-- **Vault sync is on**, the homelab is the primary (footnote 2 is decided).
-- **One manifest for the jobs.** `tools/jobs.toml` lists every background
-  job once, with its schedule and its role (`control`, `node` or both).
-  The launchd plists and the systemd user units are generated from it and a
-  test fails when a template drifts. Each machine sets its role in `.env`
-  (`NUCLEUS_MACHINE_ROLE`); the install scripts install that role's jobs and
-  remove the others.
-- **systemd user units** run the jobs on Linux as the worker user, with
-  linger on. System services on the homelab: Caddy, the signer broker, the
-  off-site backup, Tailscale.
-- Mac-only parts stay on the Mac: Hammerspoon, Apple Mail, EventKit, the
-  notch widget, code signing (ADR-030). The news fetcher runs on the
-  homelab (it owns `news.db`); the widget's feed folder is synced to the
-  Mac.
-
-The homelab as a build-worker machine (§6) and the node daemon were built
-before this decision. More machines are what the design is built for: each
-one is a node with its own role and capabilities.
+Every node has its own settings, credentials and declared capabilities.
+The decider and the takeover protocol select the primary; data clones and
+reconciliation replace the manual transfer. Every supported job is installed
+on every node; `swarm = "control"` requires the primary's permit, while
+`swarm = "every-node"` runs locally. The manifest and generated launchd and
+systemd templates remain authoritative. Each node serves its own private
+network dashboard; Mac-only capabilities and placement remain as declared.
 
 ### 5. The vault on every node
 
@@ -209,56 +185,13 @@ state the node daemon's port (homelab → Mac only) and Syncthing (both
 directions, TCP and UDP 22000) are added; the snippet is in the
 implementation notes ("Tailnet policy").
 
-### 8. Install order
+### 8. Install order (superseded)
 
-The homelab first, and tested; then the dashboard moves off the Mac; then
-the Mac. Each step has a rollback, and none removes the old path before the
-new one is proven (the ADR-011 rule).
-
-1. **The homelab, tested.** The worker user (§6) and linger; the checkout,
-   built with `cargo build --release`; the homelab's `nucleus.toml` (the
-   final example) and `.env` (`NUCLEUS_MACHINE_ROLE=control`); the signer
-   user and broker; Syncthing (vault and news feed folders), with the vault
-   sync gate passing; the backup's password file and a first manual backup
-   and restore test; Caddy rendered and started on the homelab's tailnet
-   address, checked with the hostname pinned to that address. The jobs are
-   installed but the bots, the ticks and the dashboard are not enabled (a
-   reboot starts none of them) until the move goes live there. Gate: `tools/systemd/check.sh` passes, the
-   heartbeat's service watcher fires on a stopped test unit and stops firing
-   when it is back, a restore from the homelab's own repository succeeds.
-2. **The move.** On the Mac, `nucleus deploy move export --stop` stops the
-   control plane's jobs and disables them, refuses while anything is in
-   flight, copies the databases with the SQLite backup API and the WhatsApp
-   login state into a bundle, and fences the Mac (a fence file that no
-   rollback removes; the login state leaves the workspace). The bundle is
-   copied to the homelab over the tailnet. Three commands follow, each
-   typed in a terminal of its own machine: `nucleus deploy move import
-   --from <bundle> --move-id <id>` on the homelab verifies the bundle, takes
-   it only if it is the newest move, installs it in standby (still fenced)
-   and prints a receipt; `nucleus deploy move hand-over confirm --move-id
-   <id> --receipt <receipt>` on the Mac records the hand-over to that one
-   machine and signs a go-live code with a key made for this move, which
-   never leaves the Mac; `nucleus deploy move live --move-id <id> --start`
-   on the homelab verifies the code for its own machine id and installed
-   state, starts a new authorization epoch, lifts its fence and enables and
-   starts the jobs. Nothing secret travels between the machines. Rollback
-   before the confirm: `nucleus deploy move discard` on the homelab and
-   `nucleus deploy move reopen` on the Mac. After it: the same move in
-   reverse.
-3. **The dashboard moves off the Mac.** The hostname's DNS record is pointed
-   at the homelab's tailnet address (`tools/caddy/dns-point.sh`, dry run
-   first). Rollback: the same script with the Mac's address.
-4. **The Mac.** `NUCLEUS_MACHINE_ROLE=node` and the Mac's final
-   `nucleus.toml`; `tools/launchd/install.sh` installs the node jobs and
-   removes the bots, the ticks and the dashboard, and removes the Mac's
-   Caddy when it serves nothing else; then, once the homelab runs, `nucleus
-   deploy move retire` (refused while a control job is still installed)
-   sets the Mac's stale copy of the state aside and lifts the fence, so the
-   node's own jobs can start; `tools/cloudflared/remove-route.sh`
-   removes any route to the dashboard left in the Mac's tunnel config; the
-   node daemon is installed root-owned and its `[[nodes.callers]]` names the
-   homelab's key. Gate: a placed Mac-only task runs on the Mac and its
-   transcript returns to the homelab.
+The former manual-transfer sequence is removed. Follow ADR-049's isolated
+instance setup, acceptance harness and operator rollout, and the current
+`tools/deploy/README.md`. Existing deployments must perform the checks in
+Package S8's "changes for a live instance" before removing obsolete markers.
+No automatic upgrade changes the running services or chooses a new writer.
 
 ## Consequences
 

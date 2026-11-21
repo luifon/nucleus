@@ -665,7 +665,7 @@ tail -f memory/backup.log
 # Update generations (ADR-043) and the machines (ADR-047)
 ./target/release/nucleus generations status             # keep / rollback-now during a check window
 ./target/release/nucleus deploy units check             # templates equal tools/jobs.toml
-./target/release/nucleus deploy move status             # fenced? the moves this machine took part in
+./target/release/nucleus swarm status                   # this node’s role and current answer
 ./target/release/nucleus vault-sync status
 
 # One-shot WhatsApp send (uses the paired session)

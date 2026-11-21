@@ -121,6 +121,6 @@ Rollback: `sudo rm /etc/caddy/conf.d/nucleus.caddy && sudo
 /usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --adapter
 caddyfile`, and `dns-point.sh` back to the Mac's address.
 
-On the Mac with `NUCLEUS_MACHINE_ROLE=node`, `install.sh` leaves the
-dashboard block out; with no `NUCLEUS_EXTRA_TAILNET_SERVICES` it exits 3 and
-`tools/launchd/install.sh` removes the Mac's Caddy daemon.
+Every node with `NUCLEUS_PUBLIC_URL` serves its own dashboard, including
+workers. Without that URL it serves only independently configured sites;
+with no site configured it exits 3 and prints the removal plan.

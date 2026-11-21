@@ -35,36 +35,15 @@
 # folder) and moved into place only when the whole run succeeded: a run that
 # fails leaves the old files as they were.
 #
-# Requires in .env (or the environment):
-#   NUCLEUS_PUBLIC_URL   — e.g. https://nucleus.<yourdomain> (not on a node)
+# Site settings in .env (or the environment):
+#   NUCLEUS_PUBLIC_URL   — e.g. https://nucleus.<yourdomain>
 #   CF_API_TOKEN         — macOS only: Cloudflare token with Zone:DNS:Edit
 # Optional:
-#   NUCLEUS_MACHINE_ROLE — control (default when empty) or node (ADR-047), from
-#     the environment or .env; set in both with different values, the script
-#     exits 2. A node serves no dashboard site; its Caddy stays only for the
-#     sites it still serves: NUCLEUS_EXTRA_TAILNET_SERVICES and the logins
-#     dashboard (NUCLEUS_LOGINS_PUBLIC_URL; browser logins are a Mac
-#     capability). A node with neither gets no Caddyfile: an existing one is
-#     deleted (--dry-run only lists it) and the script exits 3, which
-#     tools/launchd/install.sh reads as "remove this machine's Caddy". Any
-#     other role value exits 2. A URL without a host, or a logins host equal
-#     to the dashboard host or an extra service's host, exits 2 and changes
-#     nothing.
-#   NUCLEUS_LAUNCHD_PREFIX (default dev.nucleus)
-#   NUCLEUS_EXTRA_TAILNET_SERVICES — extra host=port services to front on the
-#     tailnet, same perimeter as nucleus (comma/space/newline separated)
-#   NUCLEUS_LOGINS_PUBLIC_URL — the ADR-045 logins dashboard's URL; its site
-#     proxies to NUCLEUS_LOGINS_DASHBOARD_SOCKET (default
-#     /var/db/nucleus-logins-dashboard/run/proxy.sock). On Linux the site is
-#     written only when NUCLEUS_LOGINS_DASHBOARD_SOCKET is set too: that is
-#     how this machine says it runs the logins dashboard. Without it the URL
-#     only builds links and the site stays with the machine that runs it.
-#   Linux paths (tests point them at temporary folders and fakes):
-#     NUCLEUS_CADDY_CONF_D     the imported site folder [/etc/caddy/conf.d]
-#     NUCLEUS_CADDY_CONFIG     the system Caddyfile [/etc/caddy/Caddyfile]
-#     NUCLEUS_CADDY_BIN        the Caddy with caddy-dns/cloudflare [/usr/local/bin/caddy]
-#     NUCLEUS_CADDY_ENV_FILE   the service's token file [/etc/caddy/cloudflare.env]
-#     NUCLEUS_DASHBOARD_PORT   the dashboard's local port [8092, as Caddyfile.example]
+#   Each configured site is served on this node, including a worker.
+#   NUCLEUS_LOGINS_PUBLIC_URL, NUCLEUS_LOGINS_DASHBOARD_SOCKET — logins site
+#   NUCLEUS_EXTRA_TAILNET_SERVICES — additional host=port sites
+#   NUCLEUS_TAILNET_IP — this machine's address (else tailscale ip -4)
+#   NUCLEUS_CADDY_CONF_D / _CONFIG / _BIN / _ENV_FILE — Linux system paths
 #
 # Output (gitignored):
 #   tools/caddy/Caddyfile, tools/caddy/<prefix>.caddy.plist   (macOS)
@@ -83,22 +62,12 @@ case "${1:-}" in
   *) echo "usage: $0 [--apply|--dry-run]" >&2; exit 2 ;;
 esac
 
-# The role may come from the environment or from .env (review round 2 N6:
-# .env was sourced last, so an empty value there replaced `node` from the
-# environment). A value set in both must agree.
-env_role="${NUCLEUS_MACHINE_ROLE:-}"
 if [ -f "$WORKSPACE_ROOT/.env" ]; then
   set -a
   # shellcheck disable=SC1091
   source "$WORKSPACE_ROOT/.env"
   set +a
 fi
-file_role="${NUCLEUS_MACHINE_ROLE:-}"
-if [ -n "$env_role" ] && [ -n "$file_role" ] && [ "$env_role" != "$file_role" ]; then
-  echo "NUCLEUS_MACHINE_ROLE is '$env_role' in the environment and '$file_role' in .env; set one" >&2
-  exit 2
-fi
-ROLE="${env_role:-$file_role}"
 OS="${NUCLEUS_FAKE_OS:-$(uname -s)}"
 
 host_from_url() { echo "${1:-}" | sed -E 's#^[a-z]+://##; s#/.*$##'; }
@@ -115,12 +84,9 @@ url_host() {
   printf '%s' "$host"
 }
 
-# ADR-047: the machine's role. A node serves no dashboard site.
-case "$ROLE" in
-  ""|control) SERVE_DASHBOARD=1 ;;
-  node) SERVE_DASHBOARD=0 ;;
-  *) echo "NUCLEUS_MACHINE_ROLE must be control or node, not '$ROLE'" >&2; exit 2 ;;
-esac
+# A configured dashboard is served on every node, including a worker.
+SERVE_DASHBOARD=0
+[ -z "${NUCLEUS_PUBLIC_URL:-}" ] || SERVE_DASHBOARD=1
 
 # The logins dashboard (ADR-045) is a site of its own: browser logins are a
 # Mac capability, so a node that is the Mac keeps it. On Linux the site
@@ -158,7 +124,7 @@ if [ "$SERVE_DASHBOARD" -eq 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ] 
     echo "the system Caddy still serves $SITE_FILE; remove it as root:"
     echo "  sudo rm $SITE_FILE && sudo ${NUCLEUS_CADDY_BIN:-/usr/local/bin/caddy} reload --config ${NUCLEUS_CADDY_CONFIG:-/etc/caddy/Caddyfile} --adapter caddyfile"
   fi
-  echo "role node with no site to serve: no $(basename "$OUT_FILE") (exit 3: remove this machine's Caddy)"
+  echo "no configured site to serve: no $(basename "$OUT_FILE") (exit 3: remove this machine's Caddy)"
   exit 3
 fi
 
@@ -300,7 +266,7 @@ HEAD
     if [ "$SERVE_DASHBOARD" -eq 1 ]; then
       echo "wrote $OUT_FILE (host=$NUCLEUS_HOSTNAME, bind=$TAILNET_IP, for $SITE_FILE)"
     else
-      echo "wrote $OUT_FILE (role node: no dashboard site, bind=$TAILNET_IP, for $SITE_FILE)"
+      echo "wrote $OUT_FILE (no dashboard URL configured, bind=$TAILNET_IP, for $SITE_FILE)"
     fi
     echo
     echo "next, as root (installs it, validates the whole configuration, reloads the system Caddy):"
@@ -488,7 +454,7 @@ mv -f "$NEW_CADDYFILE" "$CADDYFILE"
 if [ "$SERVE_DASHBOARD" -eq 1 ]; then
   echo "wrote $CADDYFILE (host=$NUCLEUS_HOSTNAME, bind=$TAILNET_IP)"
 else
-  echo "wrote $CADDYFILE (role node: no dashboard site, bind=$TAILNET_IP)"
+  echo "wrote $CADDYFILE (no dashboard URL configured, bind=$TAILNET_IP)"
 fi
 
 mv -f "$NEW_PLIST" "$PLIST"

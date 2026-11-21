@@ -1142,9 +1142,7 @@ pub struct BackupConfig {
     #[serde(default = "default_true_bool")]
     pub notify: bool,
     /// Where the backup's alerts go: `whatsapp-dm` and/or `ntfy` (ADR-037).
-    /// Default `["whatsapp-dm"]`. On a machine the control plane moved away
-    /// from (an ADR-047 node) the WhatsApp queue is not reachable, and
-    /// `whatsapp-dm` is sent through `ntfy` (review r4 M3).
+    /// Default `["whatsapp-dm"]`; with the swarm on, problems go through S13.
     #[serde(default = "default_alert_channels")]
     pub alert_channels: Vec<String>,
     /// Where the off-site job's status file is (ADR-039 amendment): an
@@ -3871,25 +3869,6 @@ pub fn logins_url_of(workspace_root: &Path) -> Option<String> {
     env_file_value(&workspace_root.join(".env"), "NUCLEUS_LOGINS_PUBLIC_URL").or_else(|| public_url_of(workspace_root))
 }
 
-/// This machine's ADR-047 role (`NUCLEUS_MACHINE_ROLE`: `control` or
-/// `node`): the process environment first, else the last value in
-/// `<workspace_root>/.env`. None when neither sets it (a single-machine
-/// install, which runs every job).
-pub fn machine_role(workspace_root: &Path) -> Option<String> {
-    machine_role_from(env_optional("NUCLEUS_MACHINE_ROLE"), workspace_root)
-}
-
-/// [`machine_role`] with the environment value given (tests).
-pub fn machine_role_from(environment: Option<String>, workspace_root: &Path) -> Option<String> {
-    environment
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .or_else(|| env_file_value(&workspace_root.join(".env"), "NUCLEUS_MACHINE_ROLE"))
-}
-
-/// The role value of a node.
-pub const NODE_ROLE: &str = "node";
-
 /// The last value of `key` in the dotenv file at `path`; empty is none.
 pub(crate) fn env_file_value(path: &Path, key: &str) -> Option<String> {
     let iter = dotenvy::from_path_iter(path).ok()?;
@@ -4581,21 +4560,6 @@ mod approvals_strict_tests {
         let cfg = load_approvals_strict(dir.path()).unwrap();
         assert_eq!(cfg.dashboard.confirmation, "totp");
         assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/nucleus-logins-dashboard/totp/operator-totp");
-    }
-}
-
-#[cfg(test)]
-mod machine_role_tests {
-    use super::*;
-
-    #[test]
-    fn the_machine_role_comes_from_the_environment_then_dot_env() {
-        let t = tempfile::tempdir().unwrap();
-        assert_eq!(machine_role_from(None, t.path()), None);
-        std::fs::write(t.path().join(".env"), "A=1\nNUCLEUS_MACHINE_ROLE=control\nNUCLEUS_MACHINE_ROLE=\"node\"\n").unwrap();
-        assert_eq!(machine_role_from(None, t.path()).as_deref(), Some(NODE_ROLE));
-        assert_eq!(machine_role_from(Some(" control ".into()), t.path()).as_deref(), Some("control"));
-        assert_eq!(machine_role_from(Some(" ".into()), t.path()).as_deref(), Some(NODE_ROLE));
     }
 }
 

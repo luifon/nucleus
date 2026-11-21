@@ -25,28 +25,6 @@
 # ~/.local/bin/caddy present), so installs on non-perimeter hosts are
 # unaffected.
 #
-# Machine role (ADR-047): every template is generated from tools/jobs.toml
-# and names its roles on a `nucleus-roles:` line. With NUCLEUS_MACHINE_ROLE
-# set in .env (control or node), only the jobs of that role are installed,
-# and an installed job of another role is booted out and removed like an
-# orphan: on the Mac in the final layout (role node) the next full install
-# removes the bots, the ticks and the dashboard that moved to the homelab.
-# Unset: every template is installed (the single-machine layout).
-#
-# Standby (ADR-047 review H4, M-B): whenever the control-only jobs are
-# installed (role control, or no role set), they are written but disabled
-# (`launchctl disable`, not bootstrapped) until this machine holds the
-# control plane by its move records (`nucleus deploy move live`); `nucleus
-# deploy move live --move-id <id> --start` enables them. A login or a reboot then loads
-# none of them. The machine that runs the control plane and never moved it
-# records that once with `nucleus deploy move init --first-control-plane`
-# (the genesis record), and reads live from then on. The state is read
-# through tools/deploy/control-state.sh, as by every ADR-047 script (review
-# N-M2): in standby, a control job that is loaded makes the script refuse
-# before any change (it never boots out a running control plane), and so
-# does a state it cannot read. With role node it refuses to remove control
-# jobs from a machine that is live.
-#
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
 #   ./tools/launchd/install.sh --dry-run         # print what a full install would do
@@ -82,35 +60,6 @@ PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 # shellcheck source=tools/deploy/instance-names.sh
 . "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
 instance_names "$WORKSPACE_ROOT" macos || { echo "error: the instance's names (see above); nothing changed" >&2; exit 2; }
-ROLE="${NUCLEUS_MACHINE_ROLE:-}"
-case "$ROLE" in
-  ""|control|node) ;;
-  *) echo "NUCLEUS_MACHINE_ROLE must be control or node, got '$ROLE'" >&2; exit 2 ;;
-esac
-
-# ADR-049 S6 (ruling D-S6.1): with [swarm] enabled every job of
-# tools/jobs.toml is installed and started on every node of the list,
-# whatever NUCLEUS_MACHINE_ROLE says; a control job acts only on the primary
-# (the role gate at the start of its command), and the move records' standby
-# path is not read. Off, or settings that cannot be read: as before.
-SWARM_ON=0
-if [ -x "$NUCLEUS_BIN" ] && NUCLEUS_WORKSPACE_ROOT="$WORKSPACE_ROOT" "$NUCLEUS_BIN" swarm enabled >/dev/null 2>&1; then
-  SWARM_ON=1
-fi
-
-# Does the template at $1 belong on this machine? Templates name their roles
-# on a `nucleus-roles:` line (tools/jobs.toml); one without the line, or no
-# role set, belongs everywhere.
-for_this_role() {
-  [ "$SWARM_ON" = 1 ] && return 0
-  [ -z "$ROLE" ] && return 0
-  local roles
-  roles="$(sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1)"
-  [ -z "$roles" ] && return 0
-  case " $roles " in *" $ROLE "*) return 0 ;; esac
-  return 1
-}
-
 # Resolve the timezone for plists' StartCalendarInterval scheduling.
 # launchd locks in the timezone when it loads a plist — if you change
 # /etc/localtime later, scheduled jobs keep firing on the OLD timezone
@@ -151,11 +100,9 @@ install_caddy() {
   local rc=0
   "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null || rc=$?
   if [ "$rc" = 3 ]; then
-    # ADR-047: a node with no site to serve (the dashboard moved to the
-    # control plane and no logins site is configured here). tools/caddy/
-    # install.sh removed the Caddyfile; the loaded Caddy (KeepAlive) goes too.
+    # No site is configured; the loaded Caddy (KeepAlive) goes too.
     if [ -f "$CADDY_SYS" ]; then
-      echo "removing ${PREFIX}.caddy: this node serves no Caddy site (NUCLEUS_MACHINE_ROLE=node) — sudo required"
+      echo "removing ${PREFIX}.caddy: this node serves no Caddy site — sudo required"
       sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true
       sudo rm -f "$CADDY_SYS"
     fi
@@ -211,8 +158,6 @@ prune_orphans() {
     fi
     if [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; then
       echo "pruning orphan $base (no template — removed service)"
-    elif ! for_this_role "$SCRIPT_DIR/$service.plist.example"; then
-      echo "removing $base (not a job of role $ROLE on this machine — ADR-047)"
     else
       continue
     fi
@@ -269,71 +214,6 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 [ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
 
-# A job of role control only (not one that also runs on a node).
-control_only() {
-  local roles
-  roles="$(sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1)"
-  case " $roles " in *" node "*) return 1 ;; *" control "*) return 0 ;; esac
-  return 1
-}
-
-# shellcheck source=tools/deploy/control-state.sh
-. "$WORKSPACE_ROOT/tools/deploy/control-state.sh"
-
-refuse() {
-  if [ "$DRY_RUN" = 1 ]; then echo "would refuse: $*"; echo "dry run: nothing changed"; else echo "refused: $*; nothing changed" >&2; fi
-  exit 1
-}
-
-# Installed control-only jobs whose plist is present and which are loaded.
-loaded_control_jobs() {
-  local plist service out=""
-  for plist in "$DEST/${PREFIX}".*.plist; do
-    [ -f "$plist" ] || continue
-    service="$(basename "$plist" .plist)"; service="${service#"${PREFIX}".}"
-    [ -f "$SCRIPT_DIR/$service.plist.example" ] || continue
-    control_only "$SCRIPT_DIR/$service.plist.example" || continue
-    if launchctl print "$DOMAIN/${PREFIX}.${service}" >/dev/null 2>&1; then out="$out ${PREFIX}.${service}"; fi
-  done
-  printf '%s' "${out# }"
-}
-
-# Control-only jobs are installed with role control and with no role set
-# (every job, review M-B): both read the live state.
-STANDBY=0
-if [ "$SWARM_ON" = 1 ]; then
-  echo "swarm: on; every job is installed and started on this node (a control job acts only on the primary)"
-elif [ "$ROLE" != node ]; then
-  control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
-  case "$CONTROL_STATE" in
-    live) ;;
-    standby)
-      STANDBY=1
-      busy_jobs="$(loaded_control_jobs)"
-      if [ -n "$busy_jobs" ]; then
-        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_jobs is loaded. If this is the control plane and it never moved, record that once (nucleus deploy move init --first-control-plane) and run again; on a standby machine boot it out by hand"
-      fi
-      echo "standby: this machine does not hold the control plane ($CONTROL_REASON); the control jobs are written but disabled until \`nucleus deploy move live --move-id <id> --start\`"
-      ;;
-    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end" ;;
-  esac
-elif [ "$ROLE" = node ] && [ -z "$FILTER" ]; then
-  has_control=""
-  for plist in "$DEST/${PREFIX}".*.plist; do
-    [ -f "$plist" ] || continue
-    service="$(basename "$plist" .plist)"; service="${service#"${PREFIX}".}"
-    [ -f "$SCRIPT_DIR/$service.plist.example" ] && control_only "$SCRIPT_DIR/$service.plist.example" && has_control="$has_control ${PREFIX}.${service}"
-  done
-  if [ -n "$has_control" ]; then
-    control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
-    case "$CONTROL_STATE" in
-      standby) ;;
-      live) refuse "role node would remove${has_control}, but this machine holds the control plane ($CONTROL_REASON); move it first (nucleus deploy move export/import, then retire here)" ;;
-      *) refuse "role node would remove${has_control}, and it cannot be told whether this machine holds the control plane ($CONTROL_REASON)" ;;
-    esac
-  fi
-fi
-
 [ -z "$FILTER" ] && prune_orphans
 
 for template in "$SCRIPT_DIR"/*.plist.example; do
@@ -341,14 +221,9 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
   if [ -n "$FILTER" ] && [[ "$service" != *"$FILTER"* ]]; then
     continue
   fi
-  if ! for_this_role "$template"; then
-    continue
-  fi
   dest="$DEST/${PREFIX}.${service}.plist"
-  hold=0
-  if [ "$STANDBY" = 1 ] && control_only "$template"; then hold=1; fi
   if [ "$DRY_RUN" = 1 ]; then
-    if [ "$hold" = 1 ]; then echo "would install ${PREFIX}.${service} (standby: disabled)"; else echo "would install ${PREFIX}.${service}"; fi
+    echo "would install ${PREFIX}.${service}"
     [ -f "$dest" ] && echo "  would overwrite $dest"
     continue
   fi
@@ -358,13 +233,6 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
     -e "s|__TZ__|$NUCLEUS_TZ|g" \
     "$template" | render_instance_job plist > "$dest"
-  if [ "$hold" = 1 ]; then
-    # Written, disabled, not loaded (review H4); checked above not to be
-    # loaded (N-M2), so nothing running is booted out here.
-    launchctl disable "$DOMAIN/${PREFIX}.${service}" 2>/dev/null || true
-    echo "standby ${PREFIX}.${service} (disabled until the import)"
-    continue
-  fi
   # `launchctl disable` is sticky: it lives in launchd's override database,
   # survives bootout and outlives the plist itself. A label disabled months
   # ago refuses every later bootstrap with a bare "Input/output error" (EIO,
@@ -389,8 +257,8 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "would install the log-rotation policy $NEWSYSLOG_SYS (sudo, overwrites it when its content differs)"
   fi
   if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; } && caddy_configured; then
-    if [ "$ROLE" = node ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
-      [ -f "$CADDY_SYS" ] && echo "would remove $CADDY_SYS (sudo launchctl bootout + rm: the dashboard is served by the control plane)"
+    if [ -z "${NUCLEUS_PUBLIC_URL:-}${NUCLEUS_LOGINS_PUBLIC_URL:-}${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
+      [ -f "$CADDY_SYS" ] && echo "would remove $CADDY_SYS (sudo launchctl bootout + rm: no site is configured)"
       [ -f "$WORKSPACE_ROOT/tools/caddy/Caddyfile" ] && echo "would delete $WORKSPACE_ROOT/tools/caddy/Caddyfile"
     else
       echo "would re-render the Caddy perimeter (tools/caddy/install.sh) and overwrite $CADDY_SYS (sudo)"

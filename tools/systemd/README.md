@@ -22,10 +22,9 @@ sudo loginctl enable-linger "$USER"    # once: the jobs run without a login
 ./tools/systemd/check.sh               # PASS / WARN / FAIL per unit
 ```
 
-`install.sh` reads `NUCLEUS_MACHINE_ROLE` from `.env` (`control` on the
-homelab, `node` on a Linux node) and installs only that role's jobs; an
-installed unit of another role, or one whose template is gone, is stopped,
-disabled and removed. A scheduled job is enabled through its timer, a
+`install.sh` installs every supported job on each node. Its `swarm` kind
+controls whether it needs the primary's permit. Orphan units are stopped,
+disabled and removed within this instance's prefix. A scheduled job is enabled through its timer, a
 resident one through its service. `__USER_HOME__`, `__WORKSPACE_ROOT__`
 (the checkout the script runs from: the units' `WorkingDirectory`, binary
 and logs; refused when `.env`'s `NUCLEUS_WORKSPACE_ROOT` names another

@@ -1086,30 +1086,9 @@ pub async fn read_status_text(loc: &StatusLocation, connect_timeout_secs: u32) -
     }
 }
 
-/// ADR-047: only the control plane runs the off-site job and reports its
-/// status. On a machine whose role is `node`, [`run_job`] and `report` are
-/// refused, so a `nucleus.toml` copied from the control plane cannot copy
-/// the repositories twice or send every off-site alert twice.
-pub fn refuse_on_node(role: Option<&str>, what: &str) -> Result<()> {
-    if role.map(str::trim) == Some(nucleus_core::config::NODE_ROLE) {
-        bail!(
-            "{what} runs only on the control plane (ADR-047); this machine's NUCLEUS_MACHINE_ROLE is `node`. \
-             Remove [backup] offsite_status from this machine's nucleus.toml"
-        );
-    }
-    Ok(())
-}
-
-/// The `[backup] offsite_status` setting the scheduled ADR-039 job reports
-/// from on this machine: none on a node (see [`refuse_on_node`]), where a
-/// set value is ignored with a warning.
-pub fn scheduled_report_setting<'a>(cfg: &'a nucleus_core::config::BackupConfig, role: Option<&str>) -> Option<&'a str> {
-    let setting = cfg.offsite_status.as_deref()?;
-    if refuse_on_node(role, "the off-site status report").is_err() {
-        tracing::warn!("backup: [backup] offsite_status is set on a node; it is ignored, the control plane reports the off-site copy");
-        return None;
-    }
-    Some(setting)
+/// The scheduled status source belongs to this machine's own configuration.
+pub fn scheduled_report_setting(cfg: &nucleus_core::config::BackupConfig) -> Option<&str> {
+    cfg.offsite_status.as_deref()
 }
 
 /// The workspace side: read the status, update the items, queue the

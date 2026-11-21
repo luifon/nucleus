@@ -22,19 +22,10 @@
 # live lock is left: a lock whose pid is dead, or that is older than
 # COMPACTION_MAX_AGE_SECS, is stale and ignored. It waits at most that long.
 #
-# On Linux (ADR-047: the homelab runs the bots as systemd user units
-# generated from tools/jobs.toml) the same targets are restarted with
+# On Linux the bots run as systemd user units generated from
+# tools/jobs.toml; the same targets are restarted with
 # `systemctl --user restart nucleus-<service>` (the label dev.nucleus.<service>
 # maps to that unit; nucleus-dashboard stays nucleus-dashboard).
-#
-# A restart never starts a control job that is not already meant to run
-# (ADR-047 review N-M1). The machine's state comes from `nucleus deploy move
-# live`, read through tools/deploy/control-state.sh like every ADR-047
-# script: on the live control plane a disabled unit is skipped (as the
-# update window's restart skips it); on a standby machine (a homelab before
-# its import, a fenced or retired Mac), or when the state cannot be read, a
-# control-only job is restarted only if it is running now, so the restart
-# never adds a second control plane.
 #
 # Usage:  ./tools/restart-bots.sh [--dry-run] [--force]
 #   --dry-run  print what would happen, change nothing
@@ -54,8 +45,6 @@ OS="${NUCLEUS_FAKE_OS:-$(uname -s)}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 UNITS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$REPO/target/release/nucleus}"
-# shellcheck source=tools/deploy/control-state.sh
-. "$REPO/tools/deploy/control-state.sh"
 
 # The systemd unit of a launchd label: <prefix>.<service> → <unit prefix>-<service>,
 # where the unit prefix is `nucleus` for the live instance and the prefix with
@@ -153,22 +142,7 @@ if [ "$FORCE" -eq 0 ]; then
   fi
 fi
 
-control_state "$NUCLEUS_BIN" "$REPO" >/dev/null
-log "STATE $CONTROL_STATE — $CONTROL_REASON"
-
-# Whether a control-only job runs now (it may be restarted on any machine).
-running_now() {  # <label> <unit>
-  if [ "$OS" = Linux ]; then
-    [ "$("$SYSTEMCTL" --user show "$2.service" -p ActiveState --value 2>/dev/null)" = active ]
-  else
-    local p
-    p="$(launchctl list 2>/dev/null | awk -v l="$1" '$3==l{print $1}')"
-    [ -n "$p" ] && [ "$p" != "-" ]
-  fi
-}
-
-# Whether a launchd job is disabled (`launchctl disable`, the standby
-# install's and the move's state): bootstrap refuses it. Old launchd prints
+# Whether a launchd job is disabled: bootstrap refuses it. Old launchd prints
 # `=> true` for a disabled job, current launchd `=> disabled`.
 launchd_disabled() {  # <label>
   launchctl print-disabled "$DOMAIN" 2>/dev/null \
@@ -191,21 +165,14 @@ for label in $TARGETS; do
     skipped_n=$((skipped_n+1)); continue
   fi
 
-  if [ "$OS" = Linux ]; then unit_file="$UNITS_DIR/$unit.service"; else unit_file="$plist"; fi
-  if control_only_file "$unit_file"; then
-    if [ "$CONTROL_STATE" = live ]; then
-      if [ "$OS" = Linux ] && [ "$("$SYSTEMCTL" --user show "$unit.service" -p UnitFileState --value 2>/dev/null)" != enabled ]; then
-        log "SKIP  $unit — not enabled (a restart would start it)"
-        skipped_n=$((skipped_n+1)); continue
-      fi
-      if [ "$OS" != Linux ] && launchd_disabled "$label"; then
-        log "SKIP  $label — disabled (launchctl enable it to run it here)"
-        skipped_n=$((skipped_n+1)); continue
-      fi
-    elif ! running_now "$label" "$unit"; then
-      log "SKIP  $label — not running, and this machine does not hold the control plane ($CONTROL_STATE: $CONTROL_REASON)"
-      skipped_n=$((skipped_n+1)); continue
-    fi
+  # An intentionally disabled job stays paused across the daily recycle.
+  if [ "$OS" = Linux ] && [ "$("$SYSTEMCTL" --user show "$unit.service" -p UnitFileState --value 2>/dev/null)" != enabled ]; then
+    log "SKIP  $unit — not enabled (a restart would start it)"
+    skipped_n=$((skipped_n+1)); continue
+  fi
+  if [ "$OS" != Linux ] && launchd_disabled "$label"; then
+    log "SKIP  $label — disabled (launchctl enable it to run it here)"
+    skipped_n=$((skipped_n+1)); continue
   fi
 
   if [ "$FORCE" -eq 0 ] && [ "$label" = "${PREFIX}.whatsapp" ] && whatsapp_busy; then

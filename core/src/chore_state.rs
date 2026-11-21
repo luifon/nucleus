@@ -17,7 +17,7 @@
 //! window — it is never backed up.
 //!
 //! **Per-machine watermarks** (ADR-047 review r4 L3). `chore_state.db` moves
-//! with the control plane (`nucleus deploy move`). The watermarks of the jobs
+//! with the shared data clone (ADR-049). The watermarks of the jobs
 //! every machine runs for itself (the backup, vault sync: keys starting with
 //! one of [`MACHINE_KEY_PREFIXES`]) live in `memory/machine_state.db`
 //! instead, which never moves: after a move the target's backup reads its own

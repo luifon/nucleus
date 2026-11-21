@@ -1,5 +1,10 @@
 # ADR-047 — implementation notes (the node daemon, vault sync, the final-state deployment)
 
+Historical implementation record: the fixed-role and manual-transfer parts
+are superseded and removed by ADR-049 Package S8. They are audit history,
+not current operator instructions; use `tools/deploy/README.md` and the S8
+live-instance changes for current deployment.
+
 Date: 2026-11-11 (review fixes the same day: see "Review fixes")
 Scope: [[ADR-047-multi-machine-nodes]]: `nucleus node`, caller
 authentication, capabilities, placement and the task `host`; the Nucleus

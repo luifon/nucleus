@@ -1,27 +1,5 @@
-// The ADR-043 restore gate and the ADR-047 move fence, as the WhatsApp
-// scripts see them.
-//
-// `memory/restore-in-progress.json` exists while a rollback restores the
-// databases (or a control-plane move copies them); `memory/move-fence.json`
-// exists on a machine the control plane moved out of, or that an import is
-// moving into (`nucleus deploy move`): that machine is fenced. The Rust
-// binary refuses its commands at start (`restore_gate::check`); the bot and
-// every WhatsApp script do the same here, so a bot started by mistake on the
-// old machine neither writes the moved databases nor connects (it would have
-// no login state there either: the move takes it along).
-//
-// A machine the control plane left for good (`nucleus deploy move retire`)
-// carries `memory/control-plane-elsewhere.json` (ADR-047 review N-M4). The
-// WhatsApp package is all control plane, so that marker counts as a closed
-// gate here too: a script run on the retired node fails loudly instead of
-// queueing a message nothing would ever send.
-//
-// Every database the package opens under `<root>/memory/` goes through
-// `openGatedDb`, which checks the gate AFTER the file is open (review M1): a
-// process that saw the gate open had the file open before the gate closed,
-// so the move's open-file check, or its data_version check after the copy,
-// sees it. A process that sees the gate closed exits at once with 75, as the
-// Rust writers do.
+// The restore/install gate and the takeover writer checks.
+// Obsolete deployment markers refuse start by presence alone (ADR-049 S8).
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -29,8 +7,6 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const GATE_PATH = "memory/restore-in-progress.json";
-export const FENCE_PATH = "memory/move-fence.json";
-export const ELSEWHERE_PATH = "memory/control-plane-elsewhere.json";
 /** EX_TEMPFAIL, as the Rust writers exit when the gate closes. */
 export const STOPPED_BY_GATE = 75;
 
@@ -49,18 +25,19 @@ function readMarker(p: string, describe: (v: Record<string, unknown>) => string)
   }
 }
 
-/** The reason the gate (or the move fence) is closed under `workspaceRoot`, or null when both are open. */
+/** A named refusal for either obsolete deployment file; never interpret its contents. */
 export function gateClosed(workspaceRoot: string): string | null {
-  const gate = readMarker(path.join(workspaceRoot, GATE_PATH), (g) =>
+  for (const name of ["memory/move-fence.json", "memory/control-plane-elsewhere.json"]) {
+    const file = path.join(workspaceRoot, name);
+    try {
+      fs.lstatSync(file);
+      return `LegacyMoveState: ${file} remains; check the old deployment and remove this file before starting Nucleus`;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return `LegacyMoveState: cannot check ${file}`;
+    }
+  }
+  return readMarker(path.join(workspaceRoot, GATE_PATH), (g) =>
     `${g.txn ?? "unknown"} since ${g.since ?? "?"}: ${g.reason ?? ""}`.trim(),
-  );
-  if (gate !== null) return gate;
-  const fence = readMarker(path.join(workspaceRoot, FENCE_PATH), (f) =>
-    `move-${f.direction ?? "unknown"}-${f.move_id ?? "unknown"} since ${f.since ?? "?"}: ${f.reason ?? ""}`.trim(),
-  );
-  if (fence !== null) return fence;
-  return readMarker(path.join(workspaceRoot, ELSEWHERE_PATH), (e) =>
-    `the control plane runs on ${e.peer ?? "unknown"} since move ${e.move_id ?? "unknown"}; run this there`,
   );
 }
 
