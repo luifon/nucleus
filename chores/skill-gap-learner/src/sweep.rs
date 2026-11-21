@@ -405,12 +405,19 @@ async fn run_pass_into(
     };
     let live_start = live_start(env.ws, env.now, !opts.dry_run).await?;
     let mut inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &index_sessions, live_start);
-    // ADR-049 fix round of S11, M8: only the machine a session ran on
-    // reviews it (a transcript synced from another machine started in that
-    // machine's workspace).
-    let here = |c: &source::Candidate| {
-        let cwd = index_sessions.iter().find(|s| s.session_id == c.session_id).and_then(|s| s.start_cwd.clone()).or_else(|| session_index::start_cwd(&c.path));
-        session_index::ran_here(env.ws, cwd.as_deref())
+    let machine = session_index::machine(env.ws, env.index).await?;
+    let owners: std::collections::HashMap<_, _> = index_sessions
+        .iter()
+        .map(|session| (session.session_id.as_str(), session.machine.as_deref()))
+        .collect();
+    let here = |c: &source::Candidate| match owners.get(c.session_id.as_str()) {
+        Some(Some(owner)) => machine.as_deref() == Some(*owner),
+        // Legacy rows belong to the machine holding this per-machine index.
+        Some(None) => true,
+        None => {
+            let cwd = session_index::start_cwd(&c.path);
+            session_index::ran_here(env.ws, cwd.as_deref())
+        }
     };
     let before = inv.live.len() + inv.backfill.len() + inv.skipped.len();
     inv.live.retain(here);
@@ -867,6 +874,49 @@ mod tests {
         assert_eq!((report.other_machine, report.sessions), (1, 1));
         assert_eq!(fake.prompts().len(), 1);
         assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-foreign"));
+    }
+
+    #[tokio::test]
+    async fn identical_workspace_paths_use_the_indexed_machine() {
+        let a = world().await;
+        let mut b = world().await;
+        let a_index = session_index::open(&a.ws).await.unwrap();
+        let b_index = session_index::open(&b.ws).await.unwrap();
+
+        // Both machines see the same file paths, but each keeps its own
+        // index identity and review ledger.
+        b.ws = a.ws.clone();
+        b.dir = a.dir.clone();
+        let first = json!({"type": "user", "cwd": a.ws, "message": {"role": "user", "content": "release the build"}}).to_string();
+        let lines = [first, asst("Pushed it."), user("no, run the tests first"), asst("Running them now.")];
+        transcript(&a, "s-a", &lines, 10 * 86_400);
+        transcript(&a, "s-b", &lines, 10 * 86_400);
+
+        for (w, index, machine, own, foreign) in [
+            (&a, &a_index, "machine-a", "s-a", "s-b"),
+            (&b, &b_index, "machine-b", "s-b", "s-a"),
+        ] {
+            sqlx::query("INSERT INTO session_index_machine VALUES (1, ?1)")
+                .bind(machine)
+                .execute(index).await.unwrap();
+            for (id, owner) in [("s-a", "machine-a"), ("s-b", "machine-b")] {
+                sqlx::query("INSERT INTO indexed_sessions
+                    (session_id, path, mtime, size, eligible, turn_count, indexed_at, start_cwd, machine)
+                    VALUES (?1, ?2, 0, 0, 1, 4, '', ?3, ?4)")
+                    .bind(id)
+                    .bind(w.dir.join(format!("{id}.jsonl")).to_string_lossy().as_ref())
+                    .bind(w.ws.to_string_lossy().as_ref())
+                    .bind(owner)
+                    .execute(index).await.unwrap();
+            }
+
+            let fake = Fake::with(&[&reply(vec![])]);
+            let report = pass(w, Some(index), Pass::Backfill, opts(5), &fake).await;
+            assert_eq!((report.other_machine, report.sessions), (1, 1));
+            let ledger = ledger::all(&w.pool).await.unwrap();
+            assert!(ledger.contains_key(own));
+            assert!(!ledger.contains_key(foreign));
+        }
     }
 
     #[tokio::test]

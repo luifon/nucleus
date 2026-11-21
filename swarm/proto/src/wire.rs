@@ -57,6 +57,7 @@ pub enum Kind {
     CloneReceipt,
     /// The primary's answer to a change record of a returning node (S10).
     ChangeAnswer,
+    ReturnAck,
     TakeOver,
 }
 
@@ -80,6 +81,8 @@ pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
         (Kind::CloneReceipt, Test) => "nucleus-swarm-clone-receipt-test-v1",
         (Kind::ChangeAnswer, Live) => "nucleus-swarm-change-answer-v1",
         (Kind::ChangeAnswer, Test) => "nucleus-swarm-change-answer-test-v1",
+        (Kind::ReturnAck, Live) => "nucleus-swarm-return-ack-v1",
+        (Kind::ReturnAck, Test) => "nucleus-swarm-return-ack-test-v1",
         (Kind::TakeOver, Live) => "nucleus-swarm-take-over-v1",
         (Kind::TakeOver, Test) => "nucleus-swarm-take-over-test-v1",
     }
@@ -557,6 +560,25 @@ pub struct ChangeAnswer {
 
 impl Message for ChangeAnswer {
     const KIND: Kind = Kind::ChangeAnswer;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// A primary's signed acknowledgement that it holds the completed return.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnAck {
+    pub node: String,
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    pub return_term: u64,
+    pub completion: std::collections::BTreeMap<String, String>,
+}
+
+impl Message for ReturnAck {
+    const KIND: Kind = Kind::ReturnAck;
+
     fn instance_kind(&self) -> InstanceKind {
         self.instance_kind
     }

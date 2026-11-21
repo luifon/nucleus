@@ -11089,13 +11089,25 @@ unavailable, operator → applied, applied → operator after undo, and
 decided → applied after a restart. The return test exercises reopening
 under the same node and term. Needs-you uses that return ID.
 
-The object rules keep the primary version of a shared run and save the
-returning version as evidence. A returning-only run is blocked with
-“returned from another node” and its child references follow the mapped
-IDs. Rows still arrive separately, so a blocked root may be visible
-before its children. The same limitation applies to other objects
-handled by row decisions. A child whose parent cannot be identified in
-ten minutes goes to the operator.
+Returning-only runs and intake arrivals write their stopped heads together
+with a transfer journal in the owning database (`swarm_object_transfers`).
+The run lookup, run tick selection and intake act reads hide those heads
+during transfer. A verified return
+completion advances the journal and sets the final stopped reason in the
+same transaction. The existing record outcomes preserve the allocated ids
+on retries. Cross-database task rows still use their independent replay
+path. Automatic edits and reviews lack an unambiguous edit-to-review
+reference. The document database records metadata and audit rows, while the
+payload lives in the bot's document directory. Atomic transfer across those
+remaining rows and files is open.
+
+The returning node sends its return term and per-database digest of closed,
+acknowledged record ids to the current primary. The primary checks its
+receipts in each shared database (`swarm_return_receipts`), closes its held
+return and signs the acknowledgement. The returning node keeps refusing clones until it verifies
+that acknowledgement. A new primary whose replica has the corresponding
+receipts can answer. A mismatch keeps the return open. A return with kept
+versions keeps its operator item until the operator marks the evidence seen.
 
 A worker keeps a window and sends its parts in order. The primary stages
 the parts, then applies the writes, source stamps and replay journal in
@@ -11108,22 +11120,27 @@ finishes use the ID from the matching start in the same window. A
 repeated filing uses the journal and does not add evidence or repeat a
 review run.
 
-Keep session transcripts and their index on the machine where the
-session ran. The sweep compares the recorded start directory with its
-workspace and skips a transcript from a different workspace. Identical
-paths and older transcripts without a start directory do not identify
-the machine. Profile-session discovery also depends on local transcript
-storage.
+The session index records its machine identifier on insert. Swarm nodes
+use the node name from instance settings. A standalone index creates a
+durable identifier once. The sweep uses recorded ownership for indexed
+sessions and treats a legacy index row as belonging to its local index.
+With raw transcripts that arrive before a local index can establish
+ownership, the start directory still provides the only hint. Identical
+paths remain ambiguous in that case.
 
 ### Linux verification
 
-The full workspace command stopped at
-`backup::guard::tests::local_probe_refuses_the_root_filesystem`. All
-three isolated attempts hit `error[E0308]: expected &Policy, found &str`.
-The test is compiled only on Linux.
+The Linux-only backup test
+`backup::guard::tests::local_probe_refuses_the_root_filesystem` was still
+passing a UUID string after `guard::check` switched to `&Policy`. The fixture
+now passes `&Policy::Hdd { uuid: HDD.into() }`. The Linux test passed in the
+workspace run. That run stopped at the new run-transfer test because its
+signed peer list omitted the returning node. The fixture now includes that
+node and exercises a restart with the shared parent decision and no local
+held parent. The other 2,200 tests that ran passed and 26 were ignored.
 
-The run excluding `backup` ran all core and dashboard integration
-binaries. The generations process-table test failed once with
+The preceding fix round ran all core and dashboard integration binaries
+with `backup` excluded. The generations process-table test failed once with
 `ExecutableFileBusy (Text file busy)` and passed all three isolated
 attempts. The timing failure was observed on Linux.
 
@@ -11131,6 +11148,14 @@ Six work pipeline fixtures failed on all three isolated attempts with
 `usage: git update-ref` and an empty object ID. They all passed after
 setting a temporary Git author and committer identity for the test
 process. The fixtures use Git on both Linux and macOS.
+
+The follow-up passed 138 swarm tests, including the 25-case property
+run of 30 steps per case, and 132 tests across 22 integration binaries
+with 10 ignored. The dashboard API passed 201 tests after removing a
+temporary Git identity that had overridden the dashboard's fixture
+identity. The web build and 299 web tests passed. The WhatsApp bot
+passed 341 tests with 5 skipped. API binding generation and the
+diff's secret scan were clean.
 
 ## Join of the final S6, S10 and S11 commits with S3 and S7
 

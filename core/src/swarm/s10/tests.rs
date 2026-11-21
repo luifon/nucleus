@@ -168,7 +168,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
     let k: Map<String, Value> = serde_json::from_value(key).unwrap();
     let a: Option<Map<String, Value>> = after.map(|v| serde_json::from_value(v).unwrap());
     let id: String = format!("{:032x}", rand_u128());
-    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false }
+    ChangeRecord { id, transfer: None, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false }
 }
 
 fn rand_u128() -> u128 {
@@ -392,6 +392,7 @@ async fn fold(path: &Path) {
 struct Direct {
     primaries: Vec<(String, PathBuf)>,
     lose: Mutex<u32>,
+    lose_completion: Mutex<bool>,
     sent: Mutex<Vec<(String, String)>>,
 }
 
@@ -408,6 +409,16 @@ impl Sender for Direct {
         }
         Ok(signed)
     }
+    async fn complete(&self, primary: &str, completion: &changes::Completion) -> anyhow::Result<wire::Signed> {
+        let ws = self.primaries.iter().find(|(n, _)| n == primary).map(|(_, w)| w).ok_or_else(|| anyhow::anyhow!("unknown primary"))?;
+        let answer = changes::serve_completion(ws, "node-p", completion.clone()).await.map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))?;
+        if std::mem::take(&mut *self.lose_completion.lock().unwrap()) {
+            let replay = changes::serve_completion(ws, "node-p", completion.clone()).await.unwrap();
+            assert_eq!(answer, replay);
+            anyhow::bail!("the completion acknowledgement was lost");
+        }
+        Ok(answer)
+    }
     async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
         let ws = self.primaries.iter().find(|(n, _)| n == primary).map(|(_, w)| w.clone()).ok_or_else(|| anyhow::anyhow!("unknown primary"))?;
         changes::take_over_answer(&ws, "node-p").map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))
@@ -415,7 +426,7 @@ impl Sender for Direct {
 }
 
 fn direct(pair: &Pair) -> Direct {
-    Direct { primaries: vec![("node-q".into(), pair.q.path().to_path_buf())], lose: Mutex::new(0), sent: Mutex::new(vec![]) }
+    Direct { primaries: vec![("node-q".into(), pair.q.path().to_path_buf())], lose: Mutex::new(0), lose_completion: Mutex::new(false), sent: Mutex::new(vec![]) }
 }
 
 /// The finished task of the returning node is finished on the primary; a
@@ -436,6 +447,10 @@ async fn a_return_closes_every_record_once_and_ends() {
         // First step: the first answer is lost; the record stays open.
         let first = changes::step(p, &local, &sender, 100).await.unwrap();
         assert!(matches!(first, Stepped::Sent { .. }), "{first:?}");
+        *sender.lose_completion.lock().unwrap() = true;
+        let error = changes::step(p, &local, &sender, 100).await.unwrap_err();
+        assert!(format!("{error:#}").contains("completion acknowledgement was lost"));
+        assert!(state::returning(p).unwrap().is_some(), "the returning node must receive the acknowledgement");
         let mut ended = false;
         for _ in 0..5 {
             if changes::step(p, &local, &sender, 100).await.unwrap() == Stepped::Ended {
@@ -506,6 +521,7 @@ async fn the_primary_changes_during_the_return() {
         let sender = direct(&pair);
         assert!(matches!(changes::step(p, &local, &sender, 2).await.unwrap(), Stepped::Sent { sent: 2, .. }));
         // node-r takes over with node-q's file (two of the four applied).
+        fold(&pair.q.path().join("memory/tasks.db")).await;
         let (r, kr) = node_ws("node-r", &pair.kd, 50);
         std::fs::copy(pair.q.path().join("memory/tasks.db"), r.path().join("memory/tasks.db")).unwrap();
         let nodes = vec![("node-p", &pair.kp), ("node-q", &pair.kq), ("node-r", &kr)];
@@ -513,7 +529,7 @@ async fn the_primary_changes_during_the_return() {
         super::beat::record(r.path(), super::beat::Beat::Generations);
         record_take_over(r.path());
         role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-r"), 6, &nodes)).unwrap();
-        let sender = Direct { primaries: vec![("node-r".into(), r.path().to_path_buf())], lose: Mutex::new(0), sent: Mutex::new(vec![]) };
+        let sender = Direct { primaries: vec![("node-r".into(), r.path().to_path_buf())], lose: Mutex::new(0), lose_completion: Mutex::new(false), sent: Mutex::new(vec![]) };
         let mut ended = false;
         for _ in 0..5 {
             if changes::step(p, &local, &sender, 100).await.unwrap() == Stepped::Ended {
@@ -917,6 +933,10 @@ impl Sender for Sim {
     async fn send(&self, primary: &str, r: &ChangeRecord) -> anyhow::Result<wire::Signed> {
         let ws = self.nodes.iter().find(|(n, _)| n == primary).map(|(_, w)| w.clone()).ok_or_else(|| anyhow::anyhow!("unknown"))?;
         changes::serve(&ws, &self.from, r.clone()).await.map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))
+    }
+    async fn complete(&self, primary: &str, completion: &changes::Completion) -> anyhow::Result<wire::Signed> {
+        let ws = self.nodes.iter().find(|(n, _)| n == primary).map(|(_, w)| w).ok_or_else(|| anyhow::anyhow!("unknown primary"))?;
+        changes::serve_completion(ws, &self.from, completion.clone()).await.map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))
     }
     async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
         let ws = self.nodes.iter().find(|(n, _)| n == primary).map(|(_, w)| w.clone()).ok_or_else(|| anyhow::anyhow!("unknown"))?;

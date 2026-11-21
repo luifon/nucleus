@@ -234,16 +234,18 @@ pub async fn arrive(pool: &SqlitePool, a: &NewArrival<'_>) -> Result<(i64, bool)
 
 /// The arrival `(source, external_id)`, if it exists.
 pub async fn arrival_by_ref(pool: &SqlitePool, source: &str, external_id: &str) -> Result<Option<Arrival>> {
-    Ok(sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE source = ?1 AND external_id = ?2"))
+    Ok(sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE source = ?1 AND external_id = ?2 AND note IS NOT ?3"))
         .bind(source)
         .bind(external_id)
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_optional(pool)
         .await?)
 }
 
 pub async fn arrival(pool: &SqlitePool, id: i64) -> Result<Arrival> {
-    sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE id = ?1"))
+    sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE id = ?1 AND note IS NOT ?2"))
         .bind(id)
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_optional(pool)
         .await?
         .with_context(|| format!("no arrival #{id}"))
@@ -381,7 +383,7 @@ pub async fn start_failed(pool: &SqlitePool, id: i64, limit: i64, note: &str) ->
 
 /// Arrivals that failed for good, oldest first (the needs-you lines).
 pub async fn failed_arrivals(pool: &SqlitePool) -> Result<Vec<Arrival>> {
-    Ok(sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE state = 'failed' ORDER BY id")).fetch_all(pool).await?)
+    Ok(sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE state = 'failed' AND note IS NOT ?1 ORDER BY id")).bind(crate::swarm::changes::TRANSFER_PENDING).fetch_all(pool).await?)
 }
 
 /// Settle the operator's words left `new` before `before` (review C11-05):

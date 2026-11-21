@@ -323,6 +323,15 @@ impl NodeClient {
         back.map(|b| b.signed).with_context(|| format!("node {} answered no take-over hashes", self.peer.name))
     }
 
+    pub async fn swarm_return_complete(&self, completion: &crate::swarm::changes::Completion) -> Result<crate::swarm::wire::Signed> {
+        #[derive(serde::Deserialize)]
+        struct Back {
+            signed: crate::swarm::wire::Signed,
+        }
+        let back: Option<Back> = self.call(reqwest::Method::POST, crate::swarm::changes::COMPLETE_ROUTE, Some(serde_json::to_value(completion)?), Duration::from_secs(30)).await?;
+        back.map(|b| b.signed).with_context(|| format!("node {} answered no return acknowledgement", self.peer.name))
+    }
+
     /// ADR-049 S10: send one change record of our return to this node (the
     /// primary); its signed answer.
     pub async fn swarm_change(&self, rec: &crate::swarm::changes::ChangeRecord) -> Result<crate::swarm::wire::Signed> {

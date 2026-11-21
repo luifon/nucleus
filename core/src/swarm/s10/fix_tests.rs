@@ -16,6 +16,7 @@ fn obj(v: Value) -> Map<String, Value> {
 
 fn record(id: &str, db: &str, table: &str, op: Op, key: Value, after: Value) -> ChangeRecord {
     ChangeRecord {
+        transfer: None,
         id: id.into(),
         db: db.into(),
         table: table.into(),

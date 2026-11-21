@@ -77,7 +77,38 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration
     // machine from another (a synced projects folder) started in that
     // machine's workspace, and only the machine it ran on reviews it.
     step: crate::migrate::Step::Sql("ALTER TABLE indexed_sessions ADD COLUMN start_cwd TEXT"),
+}, crate::migrate::Migration {
+    version: 3,
+    name: "adr049-session-machine",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE indexed_sessions ADD COLUMN machine TEXT;
+         CREATE TABLE session_index_machine (
+             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+             id TEXT NOT NULL
+         )",
+    ),
 }];
+
+/// The node name in a swarm, or a local ID stored in this machine's index.
+/// A reader of an older index can still read its legacy rows.
+pub async fn machine(workspace_root: &Path, pool: Option<&SqlitePool>) -> Result<Option<String>> {
+    let (swarm, node, _) = crate::config::load_swarm(workspace_root)?;
+    if swarm.enabled {
+        return Ok(Some(node));
+    }
+    let Some(pool) = pool else { return Ok(None) };
+    let has_identity: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'session_index_machine')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !has_identity {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar("SELECT id FROM session_index_machine WHERE singleton = 1")
+        .fetch_optional(pool)
+        .await?)
+}
 
 /// The folder a transcript's session started in: the `cwd` of its first
 /// line that has one (read from the first 64 KiB); `None` when none is
@@ -131,6 +162,7 @@ pub struct IndexedSession {
     pub turn_count: i64,
     /// The folder the session started in (fix round of S11, M8).
     pub start_cwd: Option<String>,
+    pub machine: Option<String>,
 }
 
 /// Every eligible session in the index, oldest first.
@@ -139,21 +171,26 @@ pub async fn eligible_sessions(pool: &SqlitePool) -> Result<Vec<IndexedSession>>
         .fetch_one(pool)
         .await?;
     let start_cwd = if has_start_cwd { "start_cwd" } else { "NULL" };
-    let rows: Vec<(String, String, Option<String>, i64, i64, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT session_id, path, agent, mtime, turn_count, {start_cwd} FROM indexed_sessions
+    let has_machine: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('indexed_sessions') WHERE name = 'machine')")
+        .fetch_one(pool)
+        .await?;
+    let machine = if has_machine { "machine" } else { "NULL" };
+    let rows: Vec<(String, String, Option<String>, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT session_id, path, agent, mtime, turn_count, {start_cwd}, {machine} FROM indexed_sessions
           WHERE eligible = 1 ORDER BY mtime, session_id"
     ))
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(session_id, path, agent, mtime, turn_count, start_cwd)| IndexedSession {
+        .map(|(session_id, path, agent, mtime, turn_count, start_cwd, machine)| IndexedSession {
             session_id,
             path,
             agent: agent.filter(|a| !a.is_empty()),
             mtime,
             turn_count,
             start_cwd,
+            machine,
         })
         .collect())
 }
@@ -249,6 +286,19 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
     let mut stats = UpdateStats::default();
     let dir = transcripts_dir(workspace_root);
     let agent_map = load_agent_map(workspace_root);
+    let owner = match machine(workspace_root, Some(pool)).await? {
+        Some(id) => id,
+        None => {
+            sqlx::query(
+                "INSERT INTO session_index_machine (singleton, id) VALUES (1, ?1)
+                 ON CONFLICT(singleton) DO NOTHING",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .execute(pool)
+            .await?;
+            machine(workspace_root, Some(pool)).await?.context("session index machine ID missing")?
+        }
+    };
 
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
@@ -272,13 +322,16 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
         let size = meta.len() as i64;
         stats.scanned += 1;
 
-        let existing: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT mtime, size FROM indexed_sessions WHERE session_id = ?1",
+        let existing: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT mtime, size, machine FROM indexed_sessions WHERE session_id = ?1",
         )
         .bind(&session_id)
         .fetch_optional(pool)
         .await?;
-        if existing == Some((mtime, size)) {
+        if existing.as_ref().is_some_and(|(old_mtime, old_size, machine)| {
+            machine.as_deref().is_some_and(|id| id != owner)
+                || (*old_mtime, *old_size) == (mtime, size)
+        }) {
             stats.skipped_unchanged += 1;
             continue;
         }
@@ -300,6 +353,10 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
                 continue;
             }
         };
+        let cwd = start_cwd(&path);
+        if existing.is_none() && !ran_here(workspace_root, cwd.as_deref()) {
+            continue;
+        }
         let agent = agent_map.get(&session_id).cloned();
         let eligible = is_substantive(&turns, agent.as_deref());
         let session_ts = chrono::DateTime::from_timestamp(mtime, 0)
@@ -332,8 +389,8 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
         }
         sqlx::query(
             "INSERT INTO indexed_sessions
-                (session_id, path, agent, mtime, size, eligible, turn_count, indexed_at, start_cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                (session_id, path, agent, mtime, size, eligible, turn_count, indexed_at, start_cwd, machine)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(session_id) DO UPDATE SET
                 path=excluded.path, agent=excluded.agent, mtime=excluded.mtime,
                 size=excluded.size, eligible=excluded.eligible,
@@ -348,7 +405,8 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
         .bind(eligible as i64)
         .bind(turns.len() as i64)
         .bind(chrono::Utc::now().to_rfc3339())
-        .bind(start_cwd(&path))
+        .bind(cwd)
+        .bind(&owner)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

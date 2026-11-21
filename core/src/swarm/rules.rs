@@ -398,6 +398,8 @@ pub const EVERY_DB: &[TableRule] = &[
     r("*", "sqlite_sequence", Rule::PrimaryWins, "SQLite's counters; a new id is taken on the primary"),
     r("*", super::forward::REQUEST_TABLE, Rule::BothKept, "two rows with the same request id are one request: keep one"),
     r("*", ALIASES_TABLE, Rule::PrimaryWins, "all origins that name a shared row, cloned with it"),
+    r("*", super::changes::RECEIPTS, Rule::PrimaryWins, "completion receipts travel with the primary's shared database"),
+    r("*", super::changes::TRANSFERS, Rule::PrimaryWins, "transfer journals travel with their head rows"),
     r("*", ORIGINS_TABLE, Rule::PrimaryWins, "each node's own record of where the rows it applied came from; a record carries its row's origin"),
     r("*", super::agent::DECISIONS_TABLE, Rule::PrimaryWins, "the primary's decisions of held records, cloned with the rows they changed; never sent back"),
 ];

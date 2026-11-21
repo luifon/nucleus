@@ -372,6 +372,7 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
     let revision=uuid::Uuid::new_v4().simple().to_string();
     if let (Some(after), true) = (rec.after.clone(), keyed && !(identity.is_some() && row.is_none())) {
         let at = |key: Map<String, Value>, after: Map<String, Value>, op: Op, what: &str| ChangeRecord {
+            transfer: None,
             id: derived_id(&format!("{}|{revision}",rec.id), what),
             db: rec.db.clone(),
             table: rec.table.clone(),
@@ -388,7 +389,7 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             origin: if what == "forward" { rec.origin.clone() } else { None },
             refs: if what == "forward" { rec.refs.clone() } else { Vec::new() },
             here: None,
-            return_term: None,
+            return_term: rec.return_term,
             no_base: false,
         };
         match &row {
@@ -1118,17 +1119,30 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
             }
         }
     }
-    // A return whose records are all applied is closed (the returning node
-    // closes its own records when it asks again); a later record of the same
-    // return reopens it.
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1 AND state <> 'applied'").bind(ret).fetch_one(pool).await?;
-    let any: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1").bind(ret).fetch_one(pool).await?;
-    if left == 0 && any > 0 {
-        sqlx::query("UPDATE returns SET closed_at = ?2 WHERE id = ?1").bind(ret).bind(now_ms()).execute(pool).await?;
-        out.closed_returns += 1;
-        tracing::info!(node = %node, "swarm agent: every held record of the return is applied");
-    }
+    let closed = sqlx::query(
+        "UPDATE returns SET closed_at = ?2 WHERE id = ?1 AND term IS NULL
+         AND EXISTS (SELECT 1 FROM held_records WHERE return_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM held_records WHERE return_id = ?1 AND state <> 'applied')",
+    ).bind(ret).bind(now_ms()).execute(pool).await?;
+    out.closed_returns += closed.rows_affected() as u32;
     Ok(out)
+}
+
+pub async fn complete_return(ws: &Path, node: &str, term: i64) -> Result<()> {
+    let pool = super::store::open(ws).await?;
+    let result = sqlx::query(
+        "UPDATE returns SET closed_at = COALESCE(closed_at, ?3)
+          WHERE node = ?1 AND term = ?2
+            AND NOT EXISTS (SELECT 1 FROM held_records WHERE return_id = returns.id AND state <> 'applied')",
+    ).bind(node).bind(term).bind(now_ms()).execute(&pool).await?;
+    if result.rows_affected() == 0 {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM returns WHERE node = ?1 AND term = ?2)")
+            .bind(node).bind(term).fetch_one(&pool).await?;
+        if exists {
+            bail!("return-still-held: records are waiting for a decision");
+        }
+    }
+    Ok(())
 }
 
 /// H5: the records split into briefs of at most [`BRIEF_MAX`] characters, in
@@ -1287,9 +1301,23 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
                     let stage = a.get("stage").cloned().unwrap_or(Value::Null);
                     a.insert("failed_stage".into(), stage);
                     a.insert("stage".into(), Value::from("blocked"));
-                    a.insert("error".into(), Value::from(RETURNED_REASON));
+                    let reason = if rec.return_term.is_some() { changes::TRANSFER_PENDING } else { RETURNED_REASON };
+                    a.insert("error".into(), Value::from(reason));
                     a.insert("current_task_id".into(), Value::Null);
                 }
+            }
+            if let Some(term) = rec.return_term {
+                let forward = plan.forward.as_mut().context("object insert missing its forward record")?;
+                match (rec.db.as_str(), rec.table.as_str()) {
+                    ("work.db", "runs") => {}
+                    ("intake.db", "arrivals") => {
+                        let after = forward.after.as_mut().context("object insert missing its row")?;
+                        after.insert("state".into(), Value::from("failed"));
+                        after.insert("note".into(), Value::from(changes::TRANSFER_PENDING));
+                    }
+                    _ => return Ok(ObjectDecision::Apply { plan, facts: None }),
+                }
+                forward.transfer = Some(changes::Transfer { node: node.into(), term });
             }
             Ok(ObjectDecision::Apply { plan, facts: None })
         }
@@ -1305,7 +1333,14 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
                 let Some(local) = changes::local_key_of(ws, &r.target_db, &r.target_table, n, key).await else {
                     return Ok(ObjectDecision::Wait);
                 };
-                if !parent_added_from(pool, ret, &r.target_db, &r.target_table, n, key, node).await? {
+                let applied_here = parent_added_from(pool, ret, &r.target_db, &r.target_table, n, key, node).await?;
+                let applied_before = match rec.return_term {
+                    Some(term) if !applied_here && n.starts_with(&format!("{node}@")) => {
+                        cloned_object_parent(ws, r, n, key, node, term).await?
+                    }
+                    _ => false,
+                };
+                if !applied_here && !applied_before {
                     return Ok(keep(None));
                 }
                 // A referencing key is the parent's resolved key. It has no
@@ -1339,6 +1374,28 @@ async fn parent_added_from(pool: &sqlx::SqlitePool, ret: i64, db: &str, table: &
         .fetch_all(pool)
         .await?;
     Ok(rows.iter().any(|(t,)| serde_json::from_str::<ChangeRecord>(t).ok().is_some_and(|r| r.key.values().next() == Some(key))))
+}
+
+/// A returning node may have closed its parent's record before failover.
+/// Both the origin and the decision must identify this return.
+async fn cloned_object_parent(ws: &Path, reference: &changes::RefVal, origin: &str, key: &Value, node: &str, term: u64) -> Result<bool> {
+    let pool = crate::db::open_read_only(&ws.join("memory").join(&reference.target_db)).await?;
+    let origins = rules::ORIGINS_TABLE;
+    let tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name IN (?1, ?2)")
+        .bind(origins).bind(DECISIONS_TABLE).fetch_one(&pool).await?;
+    if tables != 2 {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT EXISTS(
+            SELECT 1 FROM {origins} o
+              JOIN {DECISIONS_TABLE} d ON json_extract(d.forward, '$.id') = o.record
+              JOIN json_each(o.origin_key) k
+             WHERE o.tbl = ?1 AND o.origin_node = ?2 AND json_quote(k.value) = ?3
+               AND d.node = ?4 AND json_extract(d.forward, '$.return_term') = ?5
+               AND d.action = 'insert-as-new')"
+    )).bind(&reference.target_table).bind(origin).bind(key.to_string())
+      .bind(node).bind(i64::try_from(term)?).fetch_one(&pool).await?)
 }
 
 /// Decide held record `id` with `action` (the options are computed again

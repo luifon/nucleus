@@ -197,6 +197,7 @@ pub enum Route {
     SwarmCloneReceipt,
     /// ADR-049 S10: a returning node's change record.
     SwarmChanges,
+    SwarmReturnComplete,
     /// ADR-049 fix round of S10, H4: the primary's take-over hashes.
     SwarmTakeOver,
     /// ADR-049 S4b: a worker's command forwarded to the primary.
@@ -279,6 +280,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("POST", "/v1/swarm/promise") => return Some(Route::SwarmPromise),
         ("POST", "/v1/swarm/clone") => return Some(Route::SwarmClone),
         ("POST", "/v1/swarm/clone/receipt") => return Some(Route::SwarmCloneReceipt),
+        ("POST", crate::swarm::changes::COMPLETE_ROUTE) => return Some(Route::SwarmReturnComplete),
         ("POST", crate::swarm::changes::ROUTE) => return Some(Route::SwarmChanges),
         ("POST", crate::swarm::changes::TAKE_OVER_ROUTE) => return Some(Route::SwarmTakeOver),
         ("POST", crate::swarm::forward::ROUTE) => return Some(Route::SwarmForward),
@@ -445,6 +447,15 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
     if matches!(route, Route::SwarmTakeOver) {
         if req.body.trim() != "{}" || req.task_id.is_some() {
             bail!("the take-over request carries nothing");
+        }
+        return Ok(());
+    }
+    if matches!(route, Route::SwarmReturnComplete) {
+        let r: crate::swarm::changes::Completion = serde_json::from_str(&req.body).context("invalid return completion")?;
+        if req.task_id.is_some() || r.databases.iter().any(|(db, hash)| {
+            crate::swarm::shared::shared_name(db).is_none() || !crate::swarm::receive::valid_sha256(hash)
+        }) {
+            bail!("invalid return completion");
         }
         return Ok(());
     }

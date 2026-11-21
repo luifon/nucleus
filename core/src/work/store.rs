@@ -1341,7 +1341,7 @@ pub async fn create_run(pool: &SqlitePool, n: &NewRun<'_>) -> Result<Option<Run>
 }
 
 pub async fn run(pool: &SqlitePool, id: i64) -> Result<Run> {
-    sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"))
+    sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1 AND error IS NOT '{pending}'", pending = crate::swarm::changes::TRANSFER_PENDING))
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -1368,7 +1368,8 @@ pub async fn runs_for_event(pool: &SqlitePool, event_id: i64) -> Result<Vec<Run>
 
 /// Ids of the runs a tick advances (not in a terminal stage).
 pub async fn active_run_ids(pool: &SqlitePool) -> Result<Vec<i64>> {
-    Ok(sqlx::query_scalar(&format!("SELECT id FROM runs WHERE stage NOT IN {} ORDER BY id", RunState::terminal_sql()))
+    Ok(sqlx::query_scalar(&format!("SELECT id FROM runs WHERE stage NOT IN {} AND error IS NOT ?1 ORDER BY id", RunState::terminal_sql()))
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_all(pool)
         .await?)
 }
@@ -2088,7 +2089,8 @@ pub const OPERATOR_STAGES: [RunState; 4] = [RunState::Planning, RunState::Held, 
 /// Every run in one of [`OPERATOR_STAGES`], oldest first, without a cap.
 pub async fn runs_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Run>> {
     let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(",");
-    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE stage IN ({stages}) ORDER BY id"))
+    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE stage IN ({stages}) AND error IS NOT ?1 ORDER BY id"))
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_all(pool)
         .await?)
 }

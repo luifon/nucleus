@@ -55,6 +55,93 @@ pub const TAKE_OVER_FILE: &str = "memory/swarm/take-over.json";
 /// The route of the take-over hashes.
 pub const TAKE_OVER_ROUTE: &str = "/v1/swarm/take-over";
 
+pub const COMPLETE_ROUTE: &str = "/v1/swarm/return-complete";
+
+/// The sending node and its return term identify the return. Each database
+/// contributes the digest of its sorted closed record IDs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completion {
+    pub return_term: u64,
+    pub databases: std::collections::BTreeMap<String, String>,
+}
+
+pub(super) const RECEIPTS: &str = "swarm_return_receipts";
+
+pub(super) fn completion_digests(rows: impl IntoIterator<Item = (String, String)>) -> std::collections::BTreeMap<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut grouped = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (db, id) in rows {
+        grouped.entry(db).or_default().push(id);
+    }
+    grouped.into_iter().map(|(db, mut ids)| {
+        ids.sort_unstable();
+        (db, format!("{:x}", Sha256::digest(ids.join("\n"))))
+    }).collect()
+}
+
+async fn receipt(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<()> {
+    let Some(term) = rec.return_term else { return Ok(()) };
+    let pool = crate::db::open(&ws.join("memory").join(&rec.db)).await?;
+    sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {RECEIPTS} (
+         node TEXT NOT NULL, term INTEGER NOT NULL, record TEXT NOT NULL,
+         PRIMARY KEY (node, term, record))")).execute(&pool).await?;
+    sqlx::query(&format!("INSERT OR IGNORE INTO {RECEIPTS} VALUES (?1, ?2, ?3)"))
+        .bind(from).bind(i64::try_from(term)?).bind(&rec.id).execute(&pool).await?;
+    Ok(())
+}
+
+pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> std::result::Result<swarm_proto::wire::Signed, (u16, String)> {
+    let local = Local::load(ws).map_err(|e| (403, e.to_string()))?;
+    if !local.cfg.enabled {
+        return Err((403, "swarm-off".into()));
+    }
+    let stored = super::role::load(ws).ok().flatten().ok_or((409, "no stored answer".into()))?;
+    let a = super::role::verified(&local, &stored).map_err(|e| (409, e.why))?;
+    if !a.nodes.iter().any(|n| n.name == from) {
+        return Err((403, "unknown returning node".into()));
+    }
+    let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
+    let _permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })
+        .map_err(|r| (409, format!("not-primary: {}", r.text())))?;
+    let term = i64::try_from(completion.return_term).map_err(|_| (400, "invalid return term".into()))?;
+    for db in completion.databases.keys() {
+        if super::shared::shared_name(db).is_none() {
+            return Err((400, "unknown shared database".into()));
+        }
+    }
+    let internal = |e: anyhow::Error| (500, e.to_string());
+    let mut records = Vec::new();
+    for db in super::shared::shared_names() {
+        let path = ws.join("memory").join(db);
+        if !path.exists() {
+            continue;
+        }
+        let pool = crate::db::open_read_only(&path).await.map_err(internal)?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
+            .bind(RECEIPTS).fetch_one(&pool).await.map_err(|e| internal(e.into()))?;
+        if exists {
+            let ids: Vec<String> = sqlx::query_scalar(&format!("SELECT record FROM {RECEIPTS} WHERE node = ?1 AND term = ?2"))
+                .bind(from).bind(term).fetch_all(&pool).await.map_err(|e| internal(e.into()))?;
+            records.extend(ids.into_iter().map(|id| (db.to_string(), id)));
+        }
+    }
+    if completion_digests(records) != completion.databases {
+        return Err((409, "return-completion-mismatch: this primary does not hold the same applied records".into()));
+    }
+    super::agent::complete_return(ws, from, term).await.map_err(|e| (409, e.to_string()))?;
+    finalize_transfers(ws, from, term).await.map_err(internal)?;
+    let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file))
+        .map_err(|e| (500, format!("the reporter key: {e}")))?;
+    Ok(swarm_proto::wire::seal(&key, &swarm_proto::wire::ReturnAck {
+        node: local.node,
+        to: from.to_string(),
+        instance_kind: local.instance,
+        return_term: completion.return_term,
+        completion: completion.databases,
+    }))
+}
+
 /// The journal of the last step of a return (fix round of S10, M4).
 pub const END_JOURNAL: &str = "memory/swarm/return-end.json";
 /// The marker of a database with no certain base: its next clone is
@@ -92,12 +179,48 @@ pub fn save_promotion(ws:&Path, manifest:&TakeOverManifest)->Result<()> {
     super::role::write_private(&ws.join(TAKE_OVER_FILE),&serde_json::to_vec(manifest)?)
 }
 
+pub const TRANSFER_PENDING: &str = "return transfer in progress";
+pub(super) const TRANSFERS: &str = "swarm_object_transfers";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transfer {
+    pub node: String,
+    pub term: u64,
+}
+
+async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Result<()> {
+    use sqlx::Connection;
+    for (db, table, reason) in [("work.db", "runs", "error"), ("intake.db", "arrivals", "note")] {
+        let path = ws.join("memory").join(db);
+        if !path.exists() {
+            continue;
+        }
+        let pool = crate::db::open(&path).await?;
+        let mut conn = pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
+            .bind(TRANSFERS).fetch_one(&mut *tx).await?;
+        if exists {
+            sqlx::query(&format!("UPDATE {table} SET {reason} = ?3 WHERE id IN
+                (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
+                .bind(node).bind(term).bind(super::agent::RETURNED_REASON).execute(&mut *tx).await?;
+            sqlx::query(&format!("UPDATE {TRANSFERS} SET completed_at = ?3 WHERE node = ?1 AND term = ?2 AND completed_at IS NULL"))
+                .bind(node).bind(term).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 /// One change of the returning node, as it travels to the primary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRecord {
     /// 32 hex: a hash of the change (the same change has the same id).
     pub id: String,
+    // Set only on the primary's internal head insertion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<Transfer>,
     pub db: String,
     pub table: String,
     pub op: Op,
@@ -182,6 +305,7 @@ impl ChangeRecord {
         let id: String = Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();
         ChangeRecord {
             id,
+            transfer: None,
             db: db.to_string(),
             table: d.table.clone(),
             op: d.op,
@@ -630,6 +754,7 @@ pub trait Sender: Send + Sync {
     /// Fix round of S10, H4: the content hashes of the files `primary` took
     /// over with, signed by it (`wire::TakeOver`).
     async fn take_over(&self, primary: &str) -> Result<swarm_proto::wire::Signed>;
+    async fn complete(&self, primary: &str, completion: &Completion) -> Result<swarm_proto::wire::Signed>;
 }
 
 /// The node daemons of `[nodes] peers`.
@@ -643,6 +768,11 @@ impl Sender for NodeSender<'_> {
         let c = self.clients.iter().find(|c| c.node() == primary).with_context(|| format!("{primary} is not in [nodes] peers"))?;
         c.swarm_change(rec).await
     }
+    async fn complete(&self, primary: &str, completion: &Completion) -> Result<swarm_proto::wire::Signed> {
+        let c = self.clients.iter().find(|c| c.node() == primary).with_context(|| format!("{primary} is not in [nodes] peers"))?;
+        c.swarm_return_complete(completion).await
+    }
+
     async fn take_over(&self, primary: &str) -> Result<swarm_proto::wire::Signed> {
         let c = self.clients.iter().find(|c| c.node() == primary).with_context(|| format!("{primary} is not in [nodes] peers"))?;
         c.swarm_take_over().await
@@ -689,7 +819,7 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         return Ok(Stepped::Superseded { closed });
     }
     if ws.join(END_JOURNAL).exists() {
-        return Ok(if finish(ws,local,stop).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
+        return Ok(if finish(ws,local,stop,None).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
     }
     let Some(primary) = a.primary.clone() else { return Ok(Stepped::Holding) };
     // A closed answer belongs to its recipient. When a third node takes
@@ -785,14 +915,14 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         }
         match ans.outcome.as_str() {
             "applied" | "already" => {
+                if let Some((old, new)) = &ans.new_id {
+                    rewrite_references(ws, &pool, &rec, old, new).await?;
+                }
                 sqlx::query("UPDATE change_records SET state = 'closed', answer = ?2, reason = NULL WHERE id = ?1")
                     .bind(&rec.id)
                     .bind(serde_json::to_string(&signed)?)
                     .execute(&pool)
                     .await?;
-                if let Some((old, new)) = &ans.new_id {
-                    rewrite_references(ws, &pool, &rec, old, new).await?;
-                }
             }
             HELD => {
                 sqlx::query("UPDATE change_records SET state = 'waiting', reason = ?2, attempted_at = ?3 WHERE id = ?1")
@@ -820,11 +950,23 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
             }
         }
     }
-    pool.close().await;
     let left = counts(ws).await;
     if left.open == 0 && left.waiting == 0 {
-        return Ok(if finish(ws,local,stop).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
+        let records: Vec<(String, String)> = sqlx::query_as(
+            "SELECT db, id FROM change_records WHERE state = 'closed' AND answer IS NOT NULL"
+        ).fetch_all(&pool).await?;
+        pool.close().await;
+        let completion = Completion { return_term: returning.since_term, databases: completion_digests(records) };
+        let signed = sender.complete(&primary, &completion).await.context("the return completion was not acknowledged")?;
+        let key = a.nodes.iter().find(|n| n.name == primary).map(|n| n.public_key.clone()).unwrap_or_default();
+        let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&key, local.instance, &signed)
+            .map_err(|e| anyhow::anyhow!("the return acknowledgement does not verify: {e}"))?;
+        if ack.node != primary || ack.to != local.node || ack.return_term != completion.return_term || ack.completion != completion.databases {
+            anyhow::bail!("the acknowledgement names a different return");
+        }
+        return Ok(if finish(ws,local,stop,Some((&primary,a.term))).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
     }
+    pool.close().await;
     Ok(Stepped::Sent { sent, left })
 }
 
@@ -930,13 +1072,13 @@ fn value_text(v: &Value) -> String {
 /// The end of the return, under the role lock: the old files moved aside,
 /// the returning state and the marks cleared, the moved databases listed as
 /// waiting for their next clone.
-async fn finish(ws: &Path, local: &Local, stop: &(dyn Fn(EndStep) -> Result<()> + Send + Sync)) -> Result<bool> {
+async fn finish(ws: &Path, local: &Local, stop: &(dyn Fn(EndStep) -> Result<()> + Send + Sync), acknowledged: Option<(&str,u64)>) -> Result<bool> {
     let pool = super::store::open(ws).await?;
     pool.close().await;
-    finish_locked(ws, local, stop)
+    finish_locked(ws, local, stop, acknowledged)
 }
 
-fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>) -> Result<bool> {
+fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>, acknowledged: Option<(&str,u64)>) -> Result<bool> {
     // Fix round of S10, M4: the last step is journalled. Before the first
     // rename, under the role lock, the journal names the folder and every
     // database to move, and the awaiting list gets them (merged, never
@@ -957,6 +1099,12 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>)
     let j: Journal = match std::fs::read(&jpath).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
         Some(j) => j,
         None => {
+            let (primary, term) = acknowledged.context("missing return acknowledgement")?;
+            let stored = super::role::load(ws).map_err(anyhow::Error::msg)?.context("missing current role answer")?;
+            let answer = super::role::verified(local, &stored).map_err(|e| anyhow::anyhow!(e.why))?;
+            if answer.term != term || answer.primary.as_deref() != Some(primary) {
+                anyhow::bail!("the primary changed before the return could finish");
+            }
             let j = Journal {
                 stamp: format!("{}-{}",chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),uuid::Uuid::new_v4().simple()),
                 dbs: super::shared::shared_names().filter(|db| ws.join("memory").join(db).exists()).map(String::from).collect(),
@@ -1227,7 +1375,7 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     if let Err(r) = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max }) {
         return Err((409, format!("not-primary: this node has no permit: {}", r.text())));
     }
-    if !super::forward::valid_id(&rec.id) || super::shared::shared_name(&rec.db).is_none() {
+    if rec.transfer.is_some() || !super::forward::valid_id(&rec.id) || super::shared::shared_name(&rec.db).is_none() {
         return Err((403, "not a change record of a shared database".into()));
     }
     let Some(table_rule) = rules::rule_of(&rec.db, &rec.table).map(|r| r.rule).filter(|r| r.sends()) else {
@@ -1264,6 +1412,9 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
         }
     };
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(|e| (500, format!("the reporter key: {e}")))?;
+    if matches!(outcome, "applied" | "already") {
+        receipt(ws, from, &rec).await.map_err(|e| (500, format!("could not record the return receipt: {e:#}")))?;
+    }
     let ans = swarm_proto::wire::ChangeAnswer {
         node: local.node.clone(),
         to: from.to_string(),
@@ -1617,6 +1768,22 @@ pub async fn apply_with_floor(
                         .bind(serde_json::to_string(&rec.key).map_err(|e| e.to_string())?)
                         .execute(&mut *conn).await.map_err(err)?;
                 }
+            }
+            if let Some(transfer) = &rec.transfer {
+                if rule != Rule::Exact || rec.op != Op::Insert || *a != Applied::Applied
+                    || !matches!((rec.db.as_str(), rec.table.as_str()), ("work.db", "runs") | ("intake.db", "arrivals"))
+                {
+                    return Err("invalid object transfer head".into());
+                }
+                let id = rec.key.get("id").and_then(Value::as_i64).ok_or("invalid transfer head id")?;
+                let term = i64::try_from(transfer.term).map_err(|e| e.to_string())?;
+                sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {TRANSFERS} (
+                    head INTEGER PRIMARY KEY, node TEXT NOT NULL, term INTEGER NOT NULL,
+                    record TEXT NOT NULL UNIQUE, completed_at INTEGER)"))
+                    .execute(&mut *conn).await.map_err(err)?;
+                sqlx::query(&format!("INSERT INTO {TRANSFERS} (head, node, term, record) VALUES (?1, ?2, ?3, ?4)"))
+                    .bind(id).bind(&transfer.node).bind(term).bind(&rec.id)
+                    .execute(&mut *conn).await.map_err(err)?;
             }
             store_outcome(&mut conn, &rec.id, a).await.map_err(err)?;
             conn.commit().await.map_err(err)?;

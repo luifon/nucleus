@@ -150,6 +150,7 @@ fn review(id: i64, verdict: &str) -> Map<String, Value> {
 
 fn rec(id: &str, op: Op, key: i64, after: Option<Map<String, Value>>) -> ChangeRecord {
     ChangeRecord {
+        transfer: None,
         id: id.into(),
         db: "skill_learner.db".into(),
         table: "agent_review_items".into(),
@@ -498,7 +499,7 @@ async fn a_return_decided_by_the_agent_and_the_operator() {
         // The decision history with its evidence and inverse.
         let hist = rows(&h.path().join("memory/swarm.db"), "SELECT COUNT(*), group_concat(decided_by) FROM held_records WHERE state = 'applied' AND evidence IS NOT NULL").await;
         assert_eq!(hist[0].0, 2);
-        assert_eq!(step_q(h.path(), &lh, &fake).await.closed_returns, 1);
+        assert_eq!(step_q(h.path(), &lh, &fake).await.closed_returns, 0);
         // mac asks again, closes both, ends its return.
         tokio::time::sleep(Duration::from_millis(1_100)).await;
         assert_eq!(changes::step(m.path(), &lm, &sender, 100).await.unwrap(), Stepped::Ended);
@@ -538,6 +539,7 @@ async fn the_rules_that_replace_the_agent() {
         .await;
         let rule = |t: &str| super::rules::rule_of("whatsapp.db", t).unwrap().rule;
         let r = |table: &str, op: Op, key: Value, after: Value| ChangeRecord {
+            transfer: None,
             id: format!("{:032x}", rand_id()),
             db: "whatsapp.db".into(),
             table: table.into(),
@@ -644,6 +646,7 @@ async fn family_dump(path: &Path) -> String {
 
 fn work_rec(id: &str, table: &str, op: Op, key: Value, after: Value, refs: Vec<changes::RefVal>, origin: Option<changes::Origin>) -> ChangeRecord {
     ChangeRecord {
+        transfer: None,
         id: id.into(),
         db: "work.db".into(),
         table: table.into(),
@@ -731,22 +734,47 @@ async fn h1_a_run_changed_on_both_sides_leaves_the_primarys_run_unchanged() {
 #[tokio::test]
 async fn h1_a_run_only_on_the_returning_node_is_added_whole_and_blocked() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let (h, _kd, _kh) = work_primary().await;
+        let (h, kd, kh) = work_primary().await;
         let ws = h.path();
+        let mac = key();
+        role::store(ws, &stored(&kd, "homelab", "homelab", 10, &[("homelab", &kh), ("mac", &mac)])).unwrap();
         let local = Local::load(ws).unwrap();
         let db = ws.join("memory/work.db");
         let origin = |k: Value| Some(changes::Origin { node: "mac@0".into(), key: serde_json::from_value(k).unwrap() });
         let theirs = changes::Ident::Node { node: "mac@0".into(), key: json!(7) };
         let event = changes::RefVal { column: "event_id".into(), target_db: "work.db".into(), target_table: "events".into(), idents: vec![changes::Ident::Base { key: json!(2) }] };
-        // The child first: it waits for its run.
-        agent::hold(ws, "mac", &work_rec(&"52".repeat(16), "items", Op::Insert, json!({"id": 12}), json!({"id": 12, "run_id": 7, "seq": 1, "key": "build", "kind": "plan", "title": "Build", "goal": "Build", "level": "hard", "state": "queued", "created_at": "now", "updated_at": "now"}), vec![run_ref("run_id", "runs", theirs.clone())], origin(json!({"id": 12})))).await.unwrap();
+        let head = work_rec(&"51".repeat(16), "runs", Op::Insert, json!({"id": 7}), json!({"id": 7, "event_id": 2, "stage": "reviewing", "repo": "acme/widget", "title": "Returned run", "created_at": "now", "updated_at": "now"}), vec![event], origin(json!({"id": 7})));
+        let item = work_rec(&"52".repeat(16), "items", Op::Insert, json!({"id": 12}), json!({"id": 12, "run_id": 7, "seq": 1, "key": "build", "kind": "plan", "title": "Build", "goal": "Build", "level": "hard", "state": "queued", "created_at": "now", "updated_at": "now"}), vec![run_ref("run_id", "runs", theirs.clone())], origin(json!({"id": 12})));
+        let plan = work_rec(&"53".repeat(16), "plan_versions", Op::Insert, json!({"run_id": 7, "version": 1}), json!({"run_id": 7, "version": 1, "text": "their plan", "proposed_at": "now"}), vec![run_ref("run_id", "runs", theirs)], None);
         let fake = Fake::default();
-        assert_eq!(step_q(ws, &local, &fake).await.by_code, 0, "the item waits for its run");
-        agent::hold(ws, "mac", &work_rec(&"51".repeat(16), "runs", Op::Insert, json!({"id": 7}), json!({"id": 7, "event_id": 2, "stage": "reviewing", "repo": "acme/widget", "title": "Returned run", "created_at": "now", "updated_at": "now"}), vec![event], origin(json!({"id": 7})))).await.unwrap();
-        agent::hold(ws, "mac", &work_rec(&"53".repeat(16), "plan_versions", Op::Insert, json!({"run_id": 7, "version": 1}), json!({"run_id": 7, "version": 1, "text": "their plan", "proposed_at": "now"}), vec![run_ref("run_id", "runs", theirs)], None)).await.unwrap();
-        let s = step_q(ws, &local, &fake).await;
-        assert_eq!(s.by_code, 2, "the run, then its plan version");
-        assert_eq!(step_q(ws, &local, &fake).await.by_code, 1, "the item, now that its run is here");
+        let mut records = Vec::new();
+        for rec in [head, item, plan] {
+            changes::serve(ws, "mac", rec.clone()).await.unwrap();
+            assert_eq!(step_q(ws, &local, &fake).await.by_code, 1);
+            let work = crate::work::store::open(ws).await.unwrap();
+            assert!(!crate::work::store::active_run_ids(&work).await.unwrap().contains(&8));
+            assert!(crate::work::store::run(&work, 8).await.is_err());
+            work.close().await;
+            records.push((rec.db.clone(), rec.id.clone()));
+            let answer = changes::serve(ws, "mac", rec.clone()).await.unwrap();
+            assert_eq!(answer, changes::serve(ws, "mac", rec.clone()).await.unwrap());
+            if rec.table == "runs" {
+                // A new primary can have the shared head and journal while
+                // the old primary's local held record is unavailable.
+                let swarm = super::store::open(ws).await.unwrap();
+                sqlx::query("DELETE FROM held_records WHERE id = ?1")
+                    .bind(rec.id).execute(&swarm).await.unwrap();
+                swarm.close().await;
+            }
+        }
+        let completion = changes::Completion { return_term: 9, databases: changes::completion_digests(records) };
+        let incorrect = changes::Completion { return_term: 9, databases: Default::default() };
+        assert!(changes::serve_completion(ws, "mac", incorrect).await.unwrap_err().1.contains("return-completion-mismatch"));
+        let work = crate::work::store::open(ws).await.unwrap();
+        assert!(crate::work::store::run(&work, 8).await.is_err());
+        let signed = changes::serve_completion(ws, "mac", completion.clone()).await.unwrap();
+        assert_eq!(signed, changes::serve_completion(ws, "mac", completion).await.unwrap());
+        assert!(crate::work::store::run(&work, 8).await.is_ok());
         let run: Vec<(i64, String)> = rows(&db, "SELECT id, stage || '|' || COALESCE(failed_stage, '') || '|' || COALESCE(error, '') FROM runs ORDER BY id").await;
         assert_eq!(run, vec![(7, "building||".to_string()), (8, format!("blocked|reviewing|{}", agent::RETURNED_REASON))]);
         assert_eq!(rows(&db, "SELECT id, CAST(run_id AS TEXT) FROM items ORDER BY id").await, vec![(3, "7".to_string()), (12, "8".to_string())]);

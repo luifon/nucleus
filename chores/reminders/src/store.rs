@@ -1951,6 +1951,7 @@ mod s10_tests {
 
     fn rec(op: Op, id: i64, after: serde_json::Value) -> ChangeRecord {
         ChangeRecord {
+            transfer: None,
             id: format!("{:032x}", id as u128 * 7919 + after.to_string().len() as u128),
             db: "reminders.db".into(),
             table: "reminders".into(),
@@ -2047,6 +2048,7 @@ mod s10_fix_tests {
 
     fn rec(id: &str, table: &str, op: Op, key: serde_json::Value, after: serde_json::Value) -> ChangeRecord {
         ChangeRecord {
+            transfer: None,
             id: id.into(),
             db: "reminders.db".into(),
             table: table.into(),
