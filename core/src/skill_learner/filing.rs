@@ -401,6 +401,7 @@ pub async fn apply_filing(
     let mut ph = -1i64;
     let mut out = Replayed::default();
     for w in &filing.writes {
+        crate::swarm::gate::control_unit(ws).map_err(|refusal| crate::swarm::gate::Waits { kind: crate::swarm::gate::ActionKind::ControlTick, refusal })?;
         // The placeholder this write would have got on the worker.
         let own = matches!(w, Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } | Write::KnowledgeStart { .. } | Write::KnowledgeCreate { .. } | Write::CandidateRecord { .. })
             .then(|| {

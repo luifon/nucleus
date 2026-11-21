@@ -114,6 +114,7 @@ impl Reviewer for CodexReviewer {
         };
         let opts = SpawnOptions {
             placed_by_primary: false,
+            local_review: None,
             recorded_choice: false,
             runner_sandbox: Some(rs),
             runner: RunnerId::Codex,

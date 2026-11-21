@@ -34,6 +34,7 @@ import UsagePage from "./pages/UsagePage";
 import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
 import ApprovalsPage from "./pages/ApprovalsPage";
+import SwarmReturnsPage from "./pages/SwarmReturnsPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
 import LoginsPage from "./pages/LoginsPage";
 import { usePolling } from "./lib/hooks";
@@ -146,6 +147,7 @@ export default function App() {
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/work" element={<WorkPage />} />
               <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/swarm/returns" element={<SwarmReturnsPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
               <Route path="/logins" element={<LoginsPage />} />
               {/* The page was /intake before the rename; WhatsApp notices sent

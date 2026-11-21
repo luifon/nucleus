@@ -365,6 +365,8 @@ pub struct SpawnOptions {
     /// node its stored answer names as primary. Set only by
     /// `node::server` (the invariant test checks).
     pub placed_by_primary: bool,
+    /// Closed text-only local-review class (the invariant lists its callers).
+    pub local_review: Option<crate::swarm::gate::LocalReview>,
     /// The write sandbox of the session's profile (ADR-041 layer 2), passed
     /// as `--settings`. `None` passes nothing, so the session follows the
     /// settings files alone (examples and tests). Every profile sets it:
@@ -1221,6 +1223,7 @@ impl SessionPool {
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
             placed_by_primary: false,
+            local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
             runner: self.config.runner,
@@ -2017,6 +2020,10 @@ pub const SESSION_START_MAX: Duration = Duration::from_secs(10);
 /// The permit of a session's start or prompt (package S3); none for a
 /// session the node daemon starts for the primary (reason (b)).
 pub(crate) fn session_permit(opts: &SpawnOptions, kind: crate::swarm::gate::ActionKind, max: Duration) -> Result<Option<crate::swarm::gate::Permit>> {
+    if opts.local_review.is_some() {
+        anyhow::ensure!(opts.no_tools && opts.runner == RunnerId::ClaudeCode, "a local review must have no tools and keep the approvals hook");
+        return Ok(None);
+    }
     if opts.placed_by_primary {
         return Ok(None);
     }
@@ -3658,6 +3665,7 @@ mod tests {
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
             placed_by_primary: false,
+            local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
             runner: RunnerId::ClaudeCode,
@@ -4331,6 +4339,25 @@ mod tests {
             let w = ws(g);
             assert!(session_permit(&args_test_opts(w.path(), vec![]), ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn local_reviews_are_text_only_and_outward_tools_still_need_a_permit() {
+        use crate::swarm::{gate::{ActionKind, LocalReview}, test_support::{ws, Gate}};
+        let w = ws(Gate::NotPrimary);
+        let mut o = args_test_opts(w.path(), vec![]);
+        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err());
+        o.local_review = Some(LocalReview::MachineSweep);
+        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "tools cannot use the class");
+        o.no_tools = true;
+        for kind in [LocalReview::MachineSweep, LocalReview::OperatorKnowledge] {
+            o.local_review = Some(kind);
+            assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
+            assert!(session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap().is_none());
+            assert!(crate::approvals::outward::refusal(w.path(), "Bash", &serde_json::json!({"command":"git push origin main"})).is_some());
+        }
+        o.local_review = None;
+        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "other jobs still wait");
     }
 
     /// Package S3: a start that waits opens no window.

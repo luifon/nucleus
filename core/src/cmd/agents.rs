@@ -234,7 +234,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Knowledge { cmd } => knowledge_cmd(&e, cmd).await,
         Cmd::Reviews => {
             let pool = skill_learner::open(&e.ws).await?;
-            let model = knowledge_review::SessionModel { claude: e.settings.claude.clone(), workspace_root: e.ws.clone() };
+            let model = knowledge_review::SessionModel { claude: e.settings.claude.clone(), workspace_root: e.ws.clone(), local_machine: false };
             for line in knowledge_review::run_due(&e.ws, &pool, &e.settings.agents, &e.registry.profiles, &model).await {
                 println!("{line}");
             }
@@ -373,7 +373,7 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
             require_operator(&caller::detect(&e.ws).await?, "start a first-knowledge draft")?;
             let p = profile(e, &name)?;
             let dir = knowledge_review::checkout_of(p, checkout.as_deref()).context("give --checkout <a checkout of the repository>")?;
-            let model = knowledge_review::SessionModel { claude: e.settings.claude.clone(), workspace_root: e.ws.clone() };
+            let model = knowledge_review::SessionModel { claude: e.settings.claude.clone(), workspace_root: e.ws.clone(), local_machine: false };
             println!("{:?}", knowledge_review::first_draft(&e.ws, &pool, &e.settings.agents, p, &dir, &model).await?);
             Ok(())
         }
@@ -381,7 +381,7 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
             require_operator(&caller::detect(&e.ws).await?, "start a size review")?;
             let p = profile(e, &name)?;
             let dir = knowledge_review::checkout_of(p, checkout.as_deref());
-            let model = knowledge_review::SessionModel { claude: e.settings.claude.clone(), workspace_root: e.ws.clone() };
+            let model = knowledge_review::SessionModel { claude: e.settings.claude.clone(), workspace_root: e.ws.clone(), local_machine: false };
             println!("{:?}", knowledge_review::size_review(&e.ws, &pool, &e.settings.agents, p, dir.as_deref(), &model).await?);
             Ok(())
         }

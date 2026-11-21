@@ -21,10 +21,12 @@ use swarm_proto::wire::{self, Answer, Note};
 
 use super::role::{self, Local, Role, StoredAnswer};
 
-/// The permit of a control tick (review S2-01): `[swarm] control_tick_max`
-/// through [`permit`]. Review S2-01r: the tick keeps it and checks before
-/// each unit of work that it still covers the unit ([`TickPermit::covers_unit`]);
-/// it ends when it does not.
+/// Text-only reviews of this machine's transcripts, from every-node jobs.
+/// Outputs leave this node only through the primary's forwarded filing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalReview { MachineSweep, OperatorKnowledge }
+
+/// The permit of a control tick; checked again before each unit of work.
 pub fn control_permit(ws: &Path) -> Result<TickPermit, Refusal> {
     let max = Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.control_tick_max).unwrap_or(Duration::from_secs(40));
     permit(ws, &Action { kind: ActionKind::ControlTick, max }).map(|permit| TickPermit { permit, ws: ws.to_path_buf() })

@@ -472,7 +472,7 @@ async fn run_pass_into(
             // ADR-049 S6: each review (one part of one session and the
             // suggestions it files) runs only while this node holds a
             // control permit; the ledger stays at the last reviewed part.
-            if !opts.dry_run && !nucleus_core::swarm::gate::unit_continues(env.ws, "skill-gap-learner") {
+            if !opts.dry_run && env.filer.is_none() && !nucleus_core::swarm::gate::unit_continues(env.ws, "skill-gap-learner") {
                 break 'sessions;
             }
             let size = if k + 1 == count && !loaded.deferred { c.size } else { None };

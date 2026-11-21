@@ -26,6 +26,8 @@ act POST /skills/api/restore
 act POST /skills/api/suggestions/accept
 act POST /skills/api/suggestions/edit
 act POST /skills/api/suggestions/reject
+act POST /swarm/api/returns/decide
+act POST /swarm/api/returns/undo
 act POST /tasks/api/cancel
 act POST /usage/api/refresh
 act POST /work/api/answer
@@ -82,6 +84,7 @@ read GET /skills/api/body
 read GET /skills/api/list
 read GET /skills/api/suggestions
 read GET /skills/api/suggestions/detail
+read GET /swarm/api/returns
 read GET /tasks/api/detail
 read GET /tasks/api/list
 read GET /tasks/api/turns

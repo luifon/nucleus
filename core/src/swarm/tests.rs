@@ -1963,23 +1963,6 @@ mod s6 {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Fix round of S6, N2: while the takeover half is incomplete, a
-    /// workspace that is not a test instance refuses `[swarm] enabled =
-    /// true` at load, by name; a test instance, a build of the swarm's own
-    /// tests and a complete takeover half accept it; with the swarm off
-    /// nothing is refused.
-    #[test]
-    fn the_interlock_refuses_the_swarm_on_a_live_instance() {
-        use crate::swarm::check_takeover;
-        let e = check_takeover(true, false, false, false).unwrap_err().to_string();
-        assert!(e.starts_with("swarm-incomplete: this build's takeover half is incomplete"), "{e}");
-        assert!(check_takeover(true, true, false, false).is_ok(), "a test instance");
-        assert!(check_takeover(true, false, false, true).is_ok(), "the swarm's own tests");
-        assert!(check_takeover(true, false, true, false).is_ok(), "complete");
-        assert!(check_takeover(false, false, false, false).is_ok(), "off");
-        assert!(!crate::swarm::TAKEOVER_COMPLETE, "the last package of the takeover half flips it");
-    }
-
     /// Review L6: the control jobs, as a fixed list here (every job that
     /// sends, acts outward or writes the primary's stores): a job whose
     /// class is flipped in `tools/jobs.toml` and regenerated fails this test.

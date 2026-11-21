@@ -493,8 +493,8 @@ impl Pending {
                 ..w(
                     records,
                     format!("{} of a node's return wait for your decision; the node stays returning until they are decided", plural(records, "record", "records")),
-                    "decide them: nucleus swarm return list, then nucleus swarm return decide <record> <action> on the primary".into(),
-                    "/needs-you".into(),
+                    "review the returning node and choose a decision on the primary".into(),
+                    "/swarm/returns".into(),
                 )
             },
             Pending::IntakeFailed { id } => w(

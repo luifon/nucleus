@@ -73,6 +73,7 @@ fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
 fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
     SpawnOptions {
         placed_by_primary: false,
+            local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
         runner: RunnerId::ClaudeCode,
@@ -165,6 +166,13 @@ impl SessionProfile {
 
     // ── overrides (chainable). Deliberately absent: await_turn_complete,
     //    and any disallowed_tools *setter* (only the add-only extend). ──
+
+    /// An every-node text-only review. Cannot widen a tool-enabled profile.
+    pub fn local_review(mut self, kind: crate::swarm::gate::LocalReview) -> Self {
+        assert!(self.spawn.no_tools, "local reviews must have no tools");
+        self.spawn.local_review = Some(kind);
+        self
+    }
 
     /// Persona / instructions appended to the system prompt.
     pub fn system_prompt(mut self, p: impl Into<String>) -> Self {

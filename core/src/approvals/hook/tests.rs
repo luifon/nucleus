@@ -678,6 +678,8 @@ async fn an_outward_tool_call_of_a_nucleus_session_takes_a_permit() {
         other => panic!("{other:?}"),
     }
     assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass, "a read is not gated");
+    let local_review = CallerContext { operator: false, agent: "skill-gap-learner".into(), ..chat_ctx() };
+    assert!(matches!(call(send.0, send.1.clone(), local_review).await, Reply::Deny(t) if t.starts_with("not the primary now")));
     let mine = chat_ctx();
     assert_eq!(call(send.0, send.1.clone(), mine).await, Reply::Pass, "the operator's own session (D-S3.1)");
 }

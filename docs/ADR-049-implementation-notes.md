@@ -11044,3 +11044,89 @@ uses; it has no test of its own here.
 With `[swarm] enabled = false`: none. With it on: `memory/swarm.db`
 migration 7; the settings `reconcile_agent_runs` and `held_every`; both
 nodes need this build.
+
+## Join of the final S6, S10 and S11 commits with S3 and S7
+
+Four commits are taken in, in their original order: the S6 fix round, S11,
+the every-node learner, and the S10 fix round. The join keeps S3's send gate
+and S7's resident-role watch.
+
+Resolved by hand: the single config interlock (`SWARM_TAKEOVER_COMPLETE`,
+false, with the load refusal shared by both config loaders); the forward
+request environment is removed before runtime threads start while a gate
+wait still exits successfully; the learner records a gate wait without
+counting a failed review, through its forwarding-aware writer; the deploy
+open-site list includes both the promotion and comparison sites; and
+swarm.db migrations are 6 (S7 history), 7 (receipt nonce), 8 (S11).
+There remains one answer reader, one `memory/swarm/role.lock`, and one
+`act_max`. The takeover-hash route is a worker's read of the primary, reason
+(e); changes and learner filings act under the receiving primary's permit.
+Each filing write takes a new control-unit check. Machine upkeep and the
+machine learner retain `swarm = "every-node"`.
+
+S11 adds `GET /swarm/api/returns` (read), `POST
+/swarm/api/returns/decide` and `POST /swarm/api/returns/undo` (act), through
+`route_policy::Routes`. The deliberately updated class snapshot covers all
+three. `/swarm/returns` uses PageShell and InlineConfirm, displays rows and
+evidence literally, and offers only the code-built options. The list includes
+the stored decision history; the needs-you line links here. Wire DTOs are
+generated, with decision timestamps typed as numbers. The reconciliation
+task takes S3's session-start permit immediately before task creation and
+launch, in addition to its per-step permit.
+
+### The every-node learner's local text reviews
+
+The join exposed a conflict the two branches' separate tests missed: the
+machine sweep forwarded its writes, but S3 refused its local model session
+on a worker. The coordinator ruled a narrow local-review class: only the
+every-node machine sweep and the review of the operator's own local sessions
+may start and receive prompts without a primary permit. Both profiles have
+no tools, no MCP servers, no skills and no added directories. A tool-enabled
+profile cannot use the class. The approvals hook remains in force and still
+refuses any outward tool call without a permit. Other jobs' sessions keep the
+ordinary gate. The source invariant lists the two callers; adding another
+caller fails until it is explicitly listed.
+
+The property protected by the gate is that two nodes never act outward toward
+the operator or the world at overlapping times. A model session that reads
+local text and returns text is not such an act, as with a builder placed on a
+worker by the primary. Its only outside effect is the forwarded filing,
+which the primary accepts or refuses under its own rules. No transcript file
+is sent to another node. This is the coordinator's specific ruling beyond
+the plan's general statement that every session start takes a permit; the
+specific ruling is followed. It changes no automatic-application policy.
+
+Tests cover the real machine backend's no-tools profile starting a fake
+program on a worker, an outward tool refused by the hook for the learner,
+a tool-enabled profile refusing the exception, and other jobs still waiting.
+Verification: `cargo check --workspace --tests` passed. The complete Rust
+suite ran once: 2648 passed, 4 failed, 28 ignored. The three known session
+start-time failures each passed alone three times without a source change.
+The other failure was the schema-fence fixture's last-close check: a
+multi-connection fixture pool intermittently left WAL sidecars after every
+connection closed (also two of three isolated runs). The fixture has one
+schema writer, so its pool is now explicitly limited to one connection;
+all nine migration tests pass, and the failing test passed three additional
+isolated runs (also in the migration filter). The fence's read-only and
+byte-equality assertions are unchanged. This is a test-fixture correction
+beyond the join's original list, not a relaxation of the fence.
+
+Both permit generators passed at normal counts (6 random schedules and 84
+directed schedules), as did S10's 25-case property. The three fault-proxy
+scenarios and every dashboard route-class and worker-act test passed.
+The dashboard has 305 passing web tests and a successful production build;
+the bot has 350 passing tests and 5 skips. All eleven shell test scripts
+pass; the deploy script's initial missing `NUCLEUS_TEST_REAL_BIN` was a
+verification setup error, corrected to use this checkout's built binary
+(49 passing cases), and the real skill-use recorder ran (10 passing cases).
+Generated API types and the secret diff guard are checked before the commit.
+After the operator's load ruling, newly started builds use at most three
+jobs, newly started tests at most three harness threads, and priority 19.
+No complete suite is repeated for this join.
+
+### Changes for a live instance
+
+With `[swarm]` off, the machine jobs remain idle and the nightly jobs retain
+their old work. The live-instance interlock remains false; this join does not
+enable the incomplete takeover half. With it on in a test instance, swarm.db
+reaches migration 8 and the dashboard gains the return decision board.

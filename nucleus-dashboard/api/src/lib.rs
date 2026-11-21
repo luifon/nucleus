@@ -120,6 +120,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     );
 
     let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
+    app = app.nest(handlers::swarm::PREFIX, handlers::swarm::router(workspace_root.clone(), operator_gate.clone()));
 
     if let Some(pool) = news_pool.clone() {
         let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });

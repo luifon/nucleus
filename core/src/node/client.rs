@@ -73,7 +73,7 @@ pub struct NodeClient {
 /// and changes nothing outside this machine; the primary acts on receipt
 /// under its own permit, `ForwardedCommand`). Every route and its class:
 /// `swarm::outward_sites::NODE_ROUTES`.
-pub const UNGATED_ROUTES: &[&str] = &["/v1/capabilities", "/v1/health", "/v1/swarm/promise", crate::swarm::forward::ROUTE, crate::swarm::changes::ROUTE];
+pub const UNGATED_ROUTES: &[&str] = &["/v1/capabilities", "/v1/health", "/v1/swarm/promise", crate::swarm::forward::ROUTE, crate::swarm::changes::ROUTE, crate::swarm::changes::TAKE_OVER_ROUTE];
 
 impl std::fmt::Debug for NodeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -756,7 +756,7 @@ pub(crate) mod tests {
         let mut peer = test_peer(addr);
         peer.name = host;
         peer.tailscale_node = node_identity.into();
-        NodeClient::new(peer, caller.into(), Arc::new(LocalKey(signer)), Arc::new(ids)).unwrap().allow_any_address()
+        NodeClient::new(std::path::PathBuf::new(), peer, caller.into(), Arc::new(LocalKey(signer)), Arc::new(ids)).unwrap().allow_any_address()
     }
 
     /// ADR-049 S5: the clone route through the signed client. A refused

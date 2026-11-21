@@ -40,7 +40,8 @@ use super::compare::Op;
 use super::rules::{self, Rule};
 
 /// The closed set of actions (D-S11.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, rename = "ReconcileAction")]
 #[serde(rename_all = "kebab-case")]
 pub enum Action {
     /// Add the returning node's row as a row of its own (with a new id when
@@ -488,6 +489,7 @@ impl Runner for TaskRunner {
                 return Ok(None);
             }
         };
+        let _permit = super::gate::act(ws, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max: crate::claude_session::SESSION_START_MAX })?;
         let dir = ws.join(WORK_DIR);
         std::fs::create_dir_all(&dir)?;
         let t = crate::tasks::create_dispatched(
@@ -686,7 +688,8 @@ async fn decide_inner(ws: &Path, pool: &sqlx::SqlitePool, id: &str, action: Acti
 // ── the operator's side ─────────────────────────────────────────────────
 
 /// One record waiting for the operator, with the code-built options.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct OpenRecord {
     pub id: String,
     pub node: String,
@@ -696,7 +699,9 @@ pub struct OpenRecord {
     /// Code-owned: why it waits for him.
     pub why: Option<String>,
     pub options: Vec<Action>,
+    #[ts(type = "Record<string, unknown> | null")]
     pub returning_after: Option<Map<String, Value>>,
+    #[ts(type = "Record<string, unknown> | null")]
     pub primary_now: Option<Map<String, Value>>,
 }
 
@@ -764,3 +769,26 @@ pub async fn waiting_returns(ws: &Path) -> Result<Vec<(String, i64, i64)>> {
 
 /// The rule used to apply a decision (for the owning modules).
 pub const DECISION_RULE: Rule = Rule::Exact;
+
+/// Stored decisions and evidence; read without creating any state.
+#[derive(Debug, Serialize, sqlx::FromRow, ts_rs::TS)]
+#[ts(export)]
+pub struct DecisionHistory {
+    pub id: String,
+    pub node: String,
+    pub state: String,
+    pub action: Option<String>,
+    pub decided_by: Option<String>,
+    pub evidence: Option<String>,
+    #[ts(type = "number | null")]
+    pub decided_at: Option<i64>,
+}
+
+pub async fn decision_history(ws: &Path) -> Result<Vec<DecisionHistory>> {
+    let path = ws.join(super::store::DB_PATH);
+    if !path.exists() { return Ok(Vec::new()); }
+    let pool = crate::db::open_read_only(&path).await?;
+    let result = sqlx::query_as("SELECT id, node, state, action, decided_by, evidence, decided_at FROM held_records WHERE decided_at IS NOT NULL ORDER BY decided_at DESC, id LIMIT 200").fetch_all(&pool).await;
+    pool.close().await;
+    Ok(result?)
+}

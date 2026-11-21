@@ -599,7 +599,10 @@ mod tests {
             .filename(&path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-        let pool = SqlitePool::connect_with(opts).await.unwrap();
+        // This fixture has one schema writer. Keep its last close serial,
+        // so concurrent pooled closes cannot race WAL cleanup before the
+        // fence's separate read-only open is tested.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
         migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
         migrate_steps(&pool, &[Migration { version: 3, name: "newer", step: Step::Sql("ALTER TABLE t ADD COLUMN v TEXT") }])
             .await
@@ -647,7 +650,7 @@ mod tests {
 
             // A database this build knows passes.
             let known = t.path().join("known.db");
-            let pool = SqlitePool::connect_with(
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(
                 sqlx::sqlite::SqliteConnectOptions::new().filename(&known).create_if_missing(true).journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
             )
             .await

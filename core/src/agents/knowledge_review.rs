@@ -55,6 +55,8 @@ pub struct SessionModel {
     /// line's and the skill hook's root, ADR-049 C4), whatever folder a
     /// review runs in (a profile's checkout).
     pub workspace_root: std::path::PathBuf,
+    /// Only the every-node operator-session review sets this class.
+    pub local_machine: bool,
 }
 
 /// tmux session of the knowledge reviews.
@@ -72,6 +74,9 @@ impl KnowledgeModel for SessionModel {
         } else {
             SessionProfile::one_shot_no_tools(&ctx).max_wait(std::time::Duration::from_secs(600))
         };
+        let profile = if self.local_machine && !tools && system == SESSIONS_SYSTEM {
+            profile.local_review(crate::swarm::gate::LocalReview::OperatorKnowledge)
+        } else { profile };
         let out = profile.state_root(&self.workspace_root).system_prompt(system).window_name("knowledge").run_one_shot(prompt).await?;
         if !out.ended_clean {
             bail!("the review session did not end with a clean reply");

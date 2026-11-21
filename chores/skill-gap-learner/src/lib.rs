@@ -205,7 +205,7 @@ async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
     let roots = skills::LibraryRoots::for_workspace(workspace_root);
     let summary = summary_fn(workspace_root);
     let cfg = &settings.skill_learner;
-    let backend = ClaudeBackend { workspace_root, settings };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: true };
     let mut failed = None;
     for (pass, opts) in [
         (sweep::Pass::Live, sweep::PassOptions { limit: cfg.live_max_reviews, dry_run: false, daily_cap: false }),
@@ -234,7 +234,7 @@ async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
             nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)),
             nucleus_core::agents::repo_sessions::projects_root(),
         ) {
-            let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf() };
+            let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf(), local_machine: true };
             for line in nucleus_core::agents::knowledge_review::run_session_reviews(
                 workspace_root,
                 &pool,
@@ -370,7 +370,8 @@ fn report_result(r: &sweep::PassReport) -> Result<()> {
 /// tmux session.
 struct ClaudeBackend<'a> {
     workspace_root: &'a Path,
-    settings: &'a Settings,
+    claude: &'a nucleus_core::config::ClaudeConfig,
+    machine: bool,
 }
 
 struct ClaudeReview {
@@ -396,6 +397,16 @@ impl review::ReviewSession for ClaudeReview {
     }
 }
 
+impl ClaudeBackend<'_> {
+    fn profile(&self, window: &str, tmux_session: &str) -> SessionProfile {
+        let profile = SessionProfile::one_shot_no_tools(&ProfileContext {
+            workspace_root: self.workspace_root, claude: self.claude,
+            tmux_session, agent_label: AGENT_NAME,
+        }).window_name(window).max_wait(REVIEW_MAX_WAIT);
+        if self.machine { profile.local_review(nucleus_core::swarm::gate::LocalReview::MachineSweep) } else { profile }
+    }
+}
+
 #[async_trait]
 impl review::Backend for ClaudeBackend<'_> {
     /// A fresh no-tools session per review, not the day's session (ADR-029):
@@ -405,16 +416,8 @@ impl review::Backend for ClaudeBackend<'_> {
     /// and recorded in the ledger as the learner's own, so no sweep reviews
     /// it.
     async fn open(&self, window: &str) -> Result<Box<dyn review::ReviewSession>> {
-        let (session, ask) = SessionProfile::one_shot_no_tools(&ProfileContext {
-            workspace_root: self.workspace_root,
-            claude: &self.settings.claude,
-            tmux_session: TMUX_SESSION,
-            agent_label: AGENT_NAME,
-        })
-        .window_name(window)
-        .max_wait(REVIEW_MAX_WAIT)
-        .spawn()
-        .await?;
+        let profile = self.profile(window, TMUX_SESSION);
+        let (session, ask) = profile.spawn().await?;
         Ok(Box::new(ClaudeReview { session: Some(session), ask }))
     }
 }
@@ -460,7 +463,7 @@ async fn run_one_pass(
         now: chrono::Utc::now().timestamp(),
         filer: None,
     };
-    let backend = ClaudeBackend { workspace_root, settings };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: false };
     // A `PassFailed` keeps the report of what the pass did before its error.
     sweep::run_pass(&env, pass, opts, &backend).await.map_err(anyhow::Error::new)
 }
@@ -482,7 +485,7 @@ async fn run_promote(workspace_root: &Path, settings: &Settings, limit: u32, dry
         now: chrono::Utc::now().timestamp(),
         filer: None,
     };
-    let backend = ClaudeBackend { workspace_root, settings };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: false };
     promote::run(&env, limit, dry_run, &backend).await
 }
 
@@ -650,7 +653,7 @@ async fn library_review(
     use skill_learner::ledger;
     let pool = skill_learner::open(workspace_root).await?;
     let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    let backend = ClaudeBackend { workspace_root, settings };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: false };
     let run_id = ledger::start_run(&pool, &ledger::RunStart { pass, ..ledger::RunStart::default() }).await?;
     let lib = review::Library::load(&pool, &roots, summary_fn(workspace_root)()).await?;
     match review::review(&backend, &pool, nucleus_core::skill_learner::filing::Writer::direct(&pool), workspace_root, &roots, &lib, task, origin).await {
@@ -882,7 +885,7 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
             return;
         }
     };
-    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf() };
+    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf(), local_machine: false };
     let lines =
         nucleus_core::agents::knowledge_review::run_due(workspace_root, &pool, &settings.agents, &registry.profiles, &model).await;
     for line in lines {
@@ -1137,6 +1140,26 @@ fn read_all_diaries(workspace_root: &Path, diary_root_rel: &str, days: i64, budg
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn machine_backend_starts_a_local_text_review_on_a_worker() {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            use std::os::unix::fs::PermissionsExt;
+            use nucleus_core::swarm::test_support::{ws, Gate};
+            let w = ws(Gate::NotPrimary);
+            let program = w.path().join("fake-reviewer");
+            std::fs::write(&program, "#!/bin/sh\nstty -icanon -echo min 1\nprintf '❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)\n'\nexec cat >/dev/null\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let claude = nucleus_core::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+            let backend = ClaudeBackend { workspace_root: w.path(), claude: &claude, machine: true };
+            let tmux = format!("nucleus-test-machine-review-{}", std::process::id());
+            let profile = backend.profile("review", &tmux).program(nucleus_core::runner::Program { path: program, sha256: None });
+            assert!(profile.spawn_options().no_tools);
+            let (session, _) = profile.spawn().await.expect("the real backend's profile may start without a primary permit");
+            session.close().await.unwrap();
+            let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &tmux]).output();
+        }).await.expect("time limit");
+    }
+
     /// ADR-046 removed ADR-038's nightly WhatsApp notice: no file of this
     /// crate queues an outbound message any more. Pending suggestions reach
     /// the operator only through the daily "what needs you" message. (A

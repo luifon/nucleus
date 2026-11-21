@@ -138,7 +138,7 @@ crate::migrate::Migration {
 // primary the records held for the agent and the operator, one row per
 // return of a node, and the agent's runs.
 crate::migrate::Migration {
-    version: 7,
+    version: 8,
     name: "adr049-s11-agent",
     step: crate::migrate::Step::Sql(
         "ALTER TABLE change_records ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;

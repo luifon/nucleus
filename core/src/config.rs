@@ -3472,7 +3472,7 @@ pub fn swarm_interlock(enabled: bool, test_instance: bool) -> Result<()> {
     }
     if enabled && !test_instance && !SWARM_TAKEOVER_COMPLETE {
         bail!(
-            "[swarm] enabled = true is refused on a live instance: the takeover half is not complete in this build \
+            "swarm-incomplete: this build's takeover half is incomplete; [swarm] enabled = true is refused on a live instance \
              (the bots on a worker still connect and receive; ADR-049 S7 and S9). Use it only on a test instance ([instance] test = true)."
         );
     }

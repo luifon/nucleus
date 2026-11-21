@@ -14,3 +14,4 @@ pub mod skills;
 pub mod usage;
 pub mod tasks;
 pub mod vault;
+pub mod swarm;

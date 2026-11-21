@@ -163,6 +163,14 @@ pub const SITES: &[Site] = &[
     s("nucleus-dashboard/api/src/handlers/work.rs", "Command::new(exe)", 1, OWN_BINARY),
 ];
 
+/// (f) A text-only model review of machine-local files is not an outward
+/// act toward the operator or world. Only its forwarded filing has an
+/// outside effect; the primary gates that effect. The hook still gates tools.
+pub const LOCAL_REVIEW_CALLERS: &[(&str, Class)] = &[
+    ("chores/skill-gap-learner/src/lib.rs", Reason("(f) the every-node learner's no-tools transcript sweep")),
+    ("core/src/agents/knowledge_review.rs", Reason("(f) the every-node no-tools operator-session knowledge review")),
+];
+
 /// Every gated site that is not found by a form (it is a call through a
 /// listed site's function), with the file and the text that must be there.
 pub const GATED_CALLS: &[(&str, &str)] = &[
@@ -186,6 +194,11 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("core/src/swarm/clone.rs", "gate::permit(&self.0, &Action { kind: ActionKind::CloneTransfer, max })"),
     ("core/src/swarm/forward.rs", "super::gate::ActionKind::ForwardedCommand, max: timing.act_max"),
     ("core/src/swarm/changes.rs", "super::gate::ActionKind::ForwardedCommand, max }"),
+    // Local transcript-only reviews use the closed exception below.
+    ("core/src/claude_session.rs", "opts.local_review.is_some()"),
+    // S11's task and the learner's forwarded filing use the same gate.
+    ("core/src/swarm/agent.rs", "super::gate::act(ws, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask"),
+    ("core/src/skill_learner/filing.rs", "crate::swarm::gate::control_unit(ws)"),
     // S3-08: the news fetcher's feed reads.
     ("news/fetcher/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;"),
     // S3 fix round, S3-01: the approvals hook takes a permit before every
@@ -227,6 +240,7 @@ pub const NODE_ROUTES: &[(&str, Class)] = &[
     // The sender reads the receiver's signed receipt after the transfer.
     ("/v1/swarm/clone/receipt", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/swarm/changes", Reason("(e) a returning node's change record (S10): the primary applies it under its own permit (changes::serve)")),
+    ("/v1/swarm/take-over", Reason("(e) a returning node reads the primary's signed promotion hashes; sends no state")),
     ("/v1/swarm/forward", Reason("(e) a worker's forwarded command (S4b): the primary runs it under its own permit (forward::serve)")),
 ];
 
@@ -384,7 +398,7 @@ mod tests {
             .match_indices(".route(\"/v1")
             .map(|(i, _)| production(&server)[i + 8..].split('"').next().unwrap().to_string())
             .collect();
-        for (konst, path) in [("crate::swarm::changes::ROUTE", super::super::changes::ROUTE), ("crate::swarm::forward::ROUTE", super::super::forward::ROUTE)] {
+        for (konst, path) in [("crate::swarm::changes::ROUTE", super::super::changes::ROUTE), ("crate::swarm::forward::ROUTE", super::super::forward::ROUTE), ("crate::swarm::changes::TAKE_OVER_ROUTE", super::super::changes::TAKE_OVER_ROUTE)] {
             if production(&server).contains(&format!(".route({konst}")) {
                 routes.push(path.to_string());
             }
@@ -439,5 +453,26 @@ mod tests {
             }
         }
         assert_eq!(callers, ["core/src/node/server.rs"]);
+    }
+}
+
+#[cfg(test)]
+mod local_review_invariant {
+    #[test]
+    fn only_the_listed_local_review_callers_skip_the_permit() {
+        let root = super::repo_root();
+        let mut found = Vec::new();
+        for path in crate::source_scan::workspace_sources(&root) {
+            let src = crate::source_scan::production(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for _ in src.match_indices(".local_review(") { found.push(path.strip_prefix(&root).unwrap().to_string_lossy().to_string()); }
+            if src.contains("local_machine: true") {
+                assert!(path.ends_with("chores/skill-gap-learner/src/lib.rs"), "{} opts into a machine review", path.display());
+                assert_eq!(src.matches("local_machine: true").count(), 1);
+            }
+            if src.contains("local_review: Some(") { panic!("{} constructs a review outside the profile", path.display()); }
+            if src.contains("local_review = Some(") { assert!(path.ends_with("core/src/session_profile.rs"), "{} sets the class outside the profile", path.display()); }
+        }
+        found.sort();
+        assert_eq!(found, super::LOCAL_REVIEW_CALLERS.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>());
     }
 }
