@@ -47,7 +47,7 @@ pub const MODEL_DIFFERS: &str = "task-model-differs";
 /// program folder that may not be readable. Like a model that cannot start,
 /// the choice is skipped for the session slot's next dispatch; the item
 /// counts no attempt and no learned change is reverted (the join of C10).
-pub const RUNNER_REFUSALS: &[&str] = &["task-runner-sandbox:", "task-runner-platform:", "task-runner-program-folder:", "task-runner-pin:", "task-runner-version:", "task-runner-provider:", "task-runner-endpoint:"];
+pub const RUNNER_REFUSALS: &[&str] = &["task-runner-sandbox:", "task-runner-platform:", "task-runner-program-folder:", "task-runner-pin:", "task-runner-version:", "task-runner-provider:", "task-runner-endpoint:", "task-runner-allowlist:"];
 /// A node cannot start the recorded choice (review C2-04): not an attempt.
 pub const CHOICE_ON_NODE: &str = "task-choice-on-node";
 
@@ -204,6 +204,9 @@ impl Provider {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoTraining {
+    /// Canonical endpoint host whose terms were checked; required by the third runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
     /// `YYYY-MM-DD`.
     pub checked_on: String,
     pub source: String,

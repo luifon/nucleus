@@ -471,7 +471,7 @@ fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
         endpoint: None,
         key_env: None,
         main_vendor: true,
-        no_training: Some(NoTraining { checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
+        no_training: Some(NoTraining { endpoint_host: None, checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
         allowed: vec!["m-codex".into()],
         allow_default: false,
         max_sessions: 1,
@@ -521,7 +521,7 @@ fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
         endpoint: None,
         key_env: None,
         main_vendor: true,
-        no_training: Some(NoTraining { checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
+        no_training: Some(NoTraining { endpoint_host: None, checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
         allowed: vec!["m-codex".into()],
         allow_default: false,
         max_sessions: 0,
@@ -565,7 +565,8 @@ fn third_runner_is_simple_only_and_its_session_limit_falls_back_or_waits() {
     let mut t=table();
     let mut p=t.providers[0].clone();
     p.name="fictional".into();p.runner="opencode".into();p.main_vendor=false;p.allow_default=false;
-    p.allowed=vec!["model-x".into()];p.max_sessions=1;p.endpoint=Some("http://localhost:12345/v1".into());p.key_env=Some("NUCLEUS_FICTIONAL_API_KEY".into());p.usage_guard=None;
+    p.allowed=vec!["model-x".into()];p.max_sessions=1;p.endpoint=Some("http://localhost:12345/v1".into());p.key_env=Some("NUCLEUS_PROVIDER_FICTIONAL_API_KEY".into());p.usage_guard=None;
+    p.no_training.as_mut().unwrap().endpoint_host=Some("localhost".into());
     t.providers.push(p);
     let simple=t.levels.iter_mut().find(|l|l.level=="simple").unwrap();
     simple.entries.insert(0,Use{provider:"fictional".into(),model:Some("model-x".into()),reason:Some("fixture".into()),review_on:Some("2027-01-01".into())});
@@ -585,4 +586,15 @@ fn third_runner_is_simple_only_and_its_session_limit_falls_back_or_waits() {
     t.providers.last_mut().unwrap().main_vendor=true;
     assert!(matches!(t.validate(),Err(TableError::ThirdRunner(_))));
     assert!(!level_on_main_vendors(&t,"simple"));
+}
+
+
+#[test]
+fn runtime_main_vendor_guard_also_rejects_other_non_main_runners() {
+    let mut table=table();
+    assert!(table.providers.iter().all(|p|p.runner!="opencode"));
+    for p in &mut table.providers {p.main_vendor=false;}
+    for level in ["lead","hard"] {
+        assert_eq!(choose(&table,level,&Facts::default(),&[]),Chosen::UsedUp);
+    }
 }

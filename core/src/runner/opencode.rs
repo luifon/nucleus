@@ -66,7 +66,7 @@ pub fn platform_refusal(os: &str) -> Option<&'static str> {
 
 pub fn validate_provider(p: &crate::models::Provider) -> std::result::Result<(), String> {
     let slug = |s: &str| {
-        !s.is_empty()
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             && s.len() <= 100
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
@@ -90,15 +90,9 @@ pub fn validate_provider(p: &crate::models::Provider) -> std::result::Result<(),
         return Err("a third-runner model id must be 1 to 100 letters, digits, dots, underscores, slashes or hyphens".into());
     }
     let key = p.key_env.as_deref().unwrap_or_default();
-    if !key.starts_with("NUCLEUS_")
-        || !key.ends_with("_API_KEY")
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Err(
-            "key_env must name a NUCLEUS_<PROVIDER>_API_KEY variable in the instance's .env".into(),
-        );
+    let expected_key = format!("NUCLEUS_PROVIDER_{}_API_KEY", p.name.to_ascii_uppercase().replace('-', "_"));
+    if key != expected_key {
+        return Err("task-runner-provider: key_env must be this provider's dedicated NUCLEUS_PROVIDER_<NAME>_API_KEY variable in the instance's .env".into());
     }
     let url = p
         .endpoint
@@ -112,8 +106,11 @@ pub fn validate_provider(p: &crate::models::Provider) -> std::result::Result<(),
                 && u.query().is_none()
                 && u.fragment().is_none()
         });
-    if url.is_none() {
+    let Some(url) = url else {
         return Err("a third-runner provider needs an HTTP(S) endpoint without credentials, query or fragment".into());
+    };
+    if p.no_training.as_ref().and_then(|record|record.endpoint_host.as_deref()) != url.host_str() {
+        return Err("task-runner-provider: no_training.endpoint_host must equal the endpoint's canonical host; read its terms again when the host changes".into());
     }
     Ok(())
 }
@@ -155,8 +152,16 @@ pub fn pinned(settings: &crate::config::AgentsConfig) -> Result<Program> {
     Ok(p)
 }
 
+fn state_root(opts: &SpawnOptions) -> Result<&Path> {
+    opts.state_root.as_deref().context("task-runner-provider: the recorded Nucleus state_root is required; the clone supplies no settings or credentials")
+}
+
+fn config_dir(rs: &crate::sandbox::command::RunnerSandbox) -> Result<PathBuf> {
+    Ok(rs.private.parent().context("task-runner-sandbox: no private configuration parent")?.join("config"))
+}
+
 fn selected(opts: &SpawnOptions) -> Result<crate::models::Provider> {
-    let ws = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
+    let ws = state_root(opts)?;
     let table = crate::models::table_at(ws)?;
     let p = table.providers.into_iter().find(|p| Some(p.name.as_str()) == opts.provider.as_deref() && p.runner == "opencode")
         .context("task-runner-provider: no third-runner provider matches the dispatcher's recorded choice")?;
@@ -197,12 +202,15 @@ pub fn configuration(p: &crate::models::Provider, model: &str, _checkout: &Path)
     permissions.push(json!({"action":"edit","resource":"*","effect":"allow"}));
     // The sandbox is the boundary for shell commands and path traversal.
     let config = json!({
-        "model": format!("{}/{}",p.name,model), "default_agent":"build",
+        "model": {"providerID":p.name,"model":model}, "default_agent":"build",
         "providers": {p.name.clone(): {"name":p.name,"env":[p.key_env],
             "package":"@opencode/ai/providers/openai-compatible",
             "settings":{"baseURL":p.endpoint},"models":{model:{"name":model}}}},
         "plugins":plugins,"policies":policies,"permissions":permissions,
-        "mcp":{"servers":{}},"commands":{},"agents":{},"skills":[],"instructions":[],
+        "mcp":{"servers":{}},"commands":{},"agents":{
+            "general":{"disabled":true},"explore":{"disabled":true},
+            "compaction":{"disabled":true},"title":{"disabled":true},"summary":{"disabled":true}
+        },"skills":[],"instructions":[],
         "update":"disable","share":"disabled","warming":false,"snapshots":false,
         "formatter":false,"lsp":false,"websearch":false,
     });
@@ -229,7 +237,7 @@ fn sandbox_files(
 )> {
     use std::os::unix::fs::DirBuilderExt;
     let p = selected(opts)?;
-    let ws = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
+    let ws = state_root(opts)?;
     let program = opts
         .program
         .as_ref()
@@ -248,10 +256,12 @@ fn sandbox_files(
     let dir = base.join(uuid::Uuid::new_v4().simple().to_string());
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let private = crate::tasks::RunnerPrivate(dir.canonicalize()?);
-    for dir in ["tmp", HOME_DIR, "config", "data", "cache", "state"] {
+    std::fs::DirBuilder::new().mode(0o700).create(private.0.join("run"))?;
+    std::fs::DirBuilder::new().mode(0o700).create(private.0.join("config"))?;
+    for dir in ["tmp", HOME_DIR, "data", "cache", "state"] {
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(private.0.join(dir))?;
+            .create(private.0.join("run").join(dir))?;
     }
     let checkout = opts.workspace_root.canonicalize()?;
     use std::os::unix::fs::PermissionsExt;
@@ -264,9 +274,11 @@ fn sandbox_files(
     Ok((
         crate::sandbox::command::RunnerSandbox {
             checkout,
-            private: private.0.clone(),
-            reads: vec![program_dir.to_path_buf()],
-            ro_files: vec![],
+            private: private.0.join("run"),
+            // Outside the writable run directory. Both C3 mechanisms bind
+            // this directory read-only; no profile argument changes.
+            reads: vec![program_dir.to_path_buf(), private.0.join("config")],
+            ro_files: vec![(private.0.join("config"), private.0.join("config"))],
             checkout_read_only: !crate::runner::codex::writes_checkout(opts),
         },
         private,
@@ -276,15 +288,15 @@ fn sandbox_files(
 /// Every passed variable is listed here. Host HOME, XDG paths, proxy and
 /// provider keys are never inherited. The credential comes only from this
 /// instance's .env through the settings loader's reader.
-fn environment(opts: &SpawnOptions, token: &str) -> Result<Vec<(String, String)>> {
+fn environment(opts: &SpawnOptions, token: &str, with_credential: bool) -> Result<Vec<(String, String)>> {
     let rs = opts
         .runner_sandbox
         .as_ref()
         .context("task-runner-sandbox: the third runner requires Nucleus's command sandbox")?;
     let p = selected(opts)?;
-    let ws = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
+    let ws = state_root(opts)?;
     let expected = configuration(&p, opts.model.as_deref().unwrap_or_default(), &rs.checkout);
-    if std::fs::read_to_string(rs.private.join("config/opencode.json"))
+    if std::fs::read_to_string(config_dir(rs)?.join("opencode.json"))
         .ok()
         .as_deref()
         != Some(expected.as_str())
@@ -294,15 +306,13 @@ fn environment(opts: &SpawnOptions, token: &str) -> Result<Vec<(String, String)>
         );
     }
     let key_env = p.key_env.as_deref().unwrap_or_default();
-    let credential = crate::config::env_file_value(&ws.join(".env"), key_env)
-        .context("task-runner-login: the provider key is absent from this instance's .env")?;
     let mut env: Vec<(String, String)> = [
         ("PATH", "/usr/bin:/bin".to_string()),
         ("HOME", rs.private.join(HOME_DIR).display().to_string()),
         ("TMPDIR", rs.private.join("tmp").display().to_string()),
         (
             "XDG_CONFIG_HOME",
-            rs.private.join("config").display().to_string(),
+            config_dir(rs)?.display().to_string(),
         ),
         (
             "XDG_DATA_HOME",
@@ -318,7 +328,7 @@ fn environment(opts: &SpawnOptions, token: &str) -> Result<Vec<(String, String)>
         ),
         (
             "OPENCODE_CONFIG_DIR",
-            rs.private.join("config").display().to_string(),
+            config_dir(rs)?.display().to_string(),
         ),
         ("OPENCODE_DISABLE_PROJECT_CONFIG", "1".into()),
         ("OPENCODE_DISABLE_CLAUDE_CODE", "1".into()),
@@ -346,7 +356,11 @@ fn environment(opts: &SpawnOptions, token: &str) -> Result<Vec<(String, String)>
             }
         }
     }
-    env.push((key_env.to_string(), credential));
+    if with_credential {
+        let credential = crate::config::env_file_value(&ws.join(".env"), key_env)
+            .context("task-runner-login: the provider key is absent from this instance's .env")?;
+        env.push((key_env.to_string(), credential));
+    }
     Ok(env)
 }
 
@@ -367,7 +381,7 @@ fn args(opts: &SpawnOptions) -> Vec<String> {
 
 /// One guarded start site, also for --version: hash checked immediately
 /// before spawn, no shell, marker and group, identical reduced environment.
-fn spawn(opts: &SpawnOptions, args: &[String], token: &str) -> Result<tokio::process::Child> {
+fn spawn(opts: &SpawnOptions, args: &[String], token: &str, with_credential: bool) -> Result<tokio::process::Child> {
     let rs = opts
         .runner_sandbox
         .as_ref()
@@ -375,11 +389,13 @@ fn spawn(opts: &SpawnOptions, args: &[String], token: &str) -> Result<tokio::pro
     let mechanism = crate::sandbox::command::mechanism()
         .context("task-runner-sandbox: no command sandbox is available")?;
     let wrapper = mechanism.program()?;
-    let env = environment(opts, token)?;
+    let env = environment(opts, token, with_credential)?;
     let pin = opts.program.as_ref().context("task-runner-pin: no pin")?;
     if pin.sha256.is_none() || pin.path.canonicalize().ok().as_ref() != Some(&pin.path) {
         bail!("task-runner-pin: a canonical pinned binary is required");
     }
+    // C7-03 JOIN: this permit covers start only (10 seconds), not the
+    // subsequent runtime. Apply the main branch's long-act windowless rule here.
     let _permit = crate::claude_session::session_permit(
         opts,
         crate::swarm::gate::ActionKind::SessionStart,
@@ -421,20 +437,105 @@ fn end(group: &Option<crate::sandbox::command::CommandRecord>) {
     }
 }
 
+/// Each entry requires re-reading the released source's closed allowlist.
+pub const ACCEPTED_MAJOR_MINOR: &[&str] = &["2.3"];
 pub fn version_ok(text: &str) -> bool {
-    let t = text.trim();
-    let Some(rest) = t.strip_prefix("2.") else {
-        return false;
-    };
-    let mut parts = rest.split('.');
-    parts
-        .next()
-        .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
-        && parts
-            .next()
-            .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
-        && parts.next().is_none()
+    let text = text.trim();
+    let Some((major_minor, patch)) = text.rsplit_once('.') else { return false; };
+    ACCEPTED_MAJOR_MINOR.contains(&major_minor) && !patch.is_empty() && (patch=="0" || !patch.starts_with('0')) && patch.bytes().all(|c|c.is_ascii_digit())
 }
+
+/// The three official V2.3 commands, read at v2.3.2. Every start uses the
+/// same immutable configuration and C3 sandbox, without a provider key.
+const PREFLIGHT_MAX: Duration = Duration::from_secs(30);
+const PREFLIGHT: &[&[&str]] = &[
+    &["api", "plugin.list", "--standalone", "--print-logs"],
+    &["debug", "agents", "--standalone", "--print-logs"],
+    &["debug", "config", "--standalone", "--print-logs"],
+];
+
+async fn preflight_output(opts: &SpawnOptions, args: &[&str]) -> Result<Value> {
+    let token = crate::sandbox::command::new_token();
+    let args: Vec<String> = args.iter().map(|a|(*a).into()).collect();
+    let mut child = spawn(opts, &args, &token, false)?;
+    let group = record(&child, &token);
+    child.stdin.take();
+    let out = child.stdout.take().context("task-runner-allowlist: no inventory output")?;
+    let err = child.stderr.take().context("task-runner-allowlist: no inventory diagnostics")?;
+    let stdout = tokio::spawn(async move {
+        let mut data = Vec::new(); let result = out.take((OUTPUT_MAX_BYTES+1) as u64).read_to_end(&mut data).await;
+        (result.is_ok(), data)
+    });
+    let stderr = tokio::spawn(async move {
+        let mut data = Vec::new(); let result = err.take((OUTPUT_MAX_BYTES+1) as u64).read_to_end(&mut data).await;
+        (result.is_ok(), data)
+    });
+    let status = tokio::time::timeout(PREFLIGHT_MAX, child.wait()).await;
+    end(&group);
+    drop(child);
+    let read = tokio::time::timeout(Duration::from_secs(2), async { Ok::<_,anyhow::Error>((stdout.await?, stderr.await?)) }).await;
+    let Ok(Ok(((true, output), (true, errors)))) = read else {
+        bail!("task-runner-allowlist: the inventory streams did not finish");
+    };
+    if !matches!(status, Ok(Ok(s)) if s.success()) || output.len()>OUTPUT_MAX_BYTES || errors.len()>OUTPUT_MAX_BYTES {
+        bail!("task-runner-allowlist: an inventory command failed, exceeded its time limit or overflowed its output");
+    }
+    // --print-logs includes private-server warnings. Source parseInfo logs
+    // rejected/dropped settings at WARN; unknown silently ignored keys are
+    // caught by comparing the document's complete canonical content below.
+    if String::from_utf8_lossy(&errors).lines().any(|line| {
+        let line=line.to_ascii_lowercase();
+        line.contains("warn") || line.contains("unknown setting") || line.contains("dropped setting") ||
+            (line.contains("configuration normalization diagnostic") && ["invalid","drop","unknown","reject"].iter().any(|word|line.contains(*word)))
+    }) {
+        bail!("task-runner-allowlist: the program warned while loading its controlled configuration");
+    }
+    serde_json::from_slice(&output).map_err(|_|anyhow::anyhow!("task-runner-allowlist: the inventory output was not the expected JSON"))
+}
+
+fn expected_sources(opts: &SpawnOptions) -> Result<Value> {
+    let rs=opts.runner_sandbox.as_ref().context("task-runner-sandbox: no runner profile")?;
+    let dir=config_dir(rs)?;
+    let provider=selected(opts)?;
+    let info:Value=serde_json::from_str(&configuration(&provider,opts.model.as_deref().unwrap_or_default(),&rs.checkout))?;
+    Ok(json!([
+        {"type":"document","path":dir.join("opencode.json"),"info":info},
+        {"type":"directory","path":dir}
+    ]))
+}
+
+fn inventory_matches(kind: usize, actual: &Value, opts: &SpawnOptions) -> Result<bool> {
+    use std::collections::BTreeSet;
+    match kind {
+        0 => {
+            let Some(plugins)=actual.get("data").and_then(Value::as_array) else {return Ok(false)};
+            let mut ids=BTreeSet::new();
+            for plugin in plugins {
+                let Some(id)=plugin.get("id").and_then(Value::as_str) else {return Ok(false)};
+                if plugin.pointer("/state/status").and_then(Value::as_str)!=Some("active") ||
+                    plugin.pointer("/source/type").and_then(Value::as_str)!=Some("builtin") || !ids.insert(id) {return Ok(false)}
+            }
+            Ok(ids==BUILTINS.iter().copied().collect())
+        },
+        1 => {
+            let Some(agents)=actual.as_array() else {return Ok(false)};
+            Ok(agents.len()==1 && agents[0].get("id").and_then(Value::as_str)==Some("build"))
+        },
+        2 => Ok(*actual==expected_sources(opts)?),
+        _ => Ok(false),
+    }
+}
+
+async fn verify_allowlist(opts: &SpawnOptions) -> Result<()> {
+    for (kind, args) in PREFLIGHT.iter().enumerate() {
+        let actual=preflight_output(opts,args).await?;
+        if !inventory_matches(kind,&actual,opts)? {
+            bail!("task-runner-allowlist: the {} inventory differs from the controlled choice", ["active plugin", "agent", "configuration-source"][kind]);
+        }
+    }
+    Ok(())
+}
+
 
 enum State {
     Waiting(tokio::process::Child),
@@ -466,7 +567,7 @@ impl OpenCodeRun {
             .into());
         }
         let token = crate::sandbox::command::new_token();
-        let mut child = spawn(opts, &["--version".into()], &token)?;
+        let mut child = spawn(opts, &["--version".into()], &token, false)?;
         let group = record(&child, &token);
         child.stdin.take();
         let out = child.stdout.take().context("no version pipe")?;
@@ -486,10 +587,11 @@ impl OpenCodeRun {
         if !matches!(status,Ok(Ok(s)) if s.success())
             || !version_ok(&String::from_utf8_lossy(&output))
         {
-            bail!("task-runner-version: the pinned third runner must report a stable V2 version");
+            bail!("task-runner-version: the pinned third runner must report an accepted stable major.minor (2.3); re-read the allowlist for a new pin");
         }
         let token = crate::sandbox::command::new_token();
-        let child = spawn(opts, &args(opts), &token)?;
+        verify_allowlist(opts).await?;
+        let child = spawn(opts, &args(opts), &token, true)?;
         let group = record(&child, &token);
         Ok(Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -637,6 +739,8 @@ impl AgentRun for OpenCodeRun {
     }
     async fn submit(&mut self, prompt: &str, _settle: Duration) -> Result<TurnMark> {
         // As in C3/S3, each submitted prompt has its own maximum-zero permit.
+        // C7-03 JOIN: zero-duration prompt permit; the main branch's
+        // windowless long-act rule must also cover this call site.
         let _permit = crate::claude_session::session_permit(
             &self.opts,
             crate::swarm::gate::ActionKind::SessionPrompt,
@@ -660,6 +764,7 @@ impl AgentRun for OpenCodeRun {
         })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
+        let usage_root=state_root(&self.opts)?.to_path_buf();
         let State::Running(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
             bail!("no third-runner turn is running");
         };
@@ -669,10 +774,7 @@ impl AgentRun for OpenCodeRun {
             self.id.clone(),
             self.opts.model.clone().unwrap_or_default(),
             self.opts.workspace_root.clone(),
-            self.opts
-                .state_root
-                .clone()
-                .unwrap_or_else(|| self.opts.workspace_root.clone()),
+            usage_root,
         ));
         let err = child.stderr.take().context("no stderr")?;
         let errors = tokio::spawn(async move {
@@ -770,21 +872,46 @@ windowless_runners_on_macos = true
 name = "fictional"
 runner = "opencode"
 main_vendor = false
-no_training = { checked_on = "2026-11-20", source = "http://localhost/terms" }
+no_training = { checked_on = "2026-11-20", source = "http://localhost/terms", endpoint_host = "localhost" }
 allowed = ["model-x"]
 max_sessions = 1
 endpoint = "http://localhost:12345/v1"
-key_env = "NUCLEUS_FICTIONAL_API_KEY"
+key_env = "NUCLEUS_PROVIDER_FICTIONAL_API_KEY"
 "#,
         )
         .unwrap();
         std::fs::write(
             ws.path().join(".env"),
-            "NUCLEUS_FICTIONAL_API_KEY=fixture-credential\nNUCLEUS_OTHER_API_KEY=not-passed\n",
+            "NUCLEUS_PROVIDER_FICTIONAL_API_KEY=fixture-credential\nNUCLEUS_OTHER_API_KEY=not-passed\n",
         )
         .unwrap();
         let path = bin.path().join("opencode");
-        std::fs::write(&path,format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.2.3; exit 0; fi\ncat > stdin\nprintf '%s\\n' \"$@\" > args\nenv > env\n{body}\n")).unwrap();
+        let plugins: Vec<Value> = BUILTINS.iter().map(|id|json!({"id":id,"source":{"type":"builtin"},"features":{"server":true},"state":{"status":"active"}})).collect();
+        std::fs::write(bin.path().join("plugins.json"),json!({"data":plugins}).to_string()).unwrap();
+        std::fs::write(bin.path().join("agents.json"),r#"[{"id":"build"}]"#).unwrap();
+        std::fs::write(&path, format!("{}\n{body}\n", r###"#!/bin/sh
+if [ "$1" = --version ]; then env > version-env; echo 2.3.2; exit 0; fi
+bindir=$(/usr/bin/dirname "$0")
+if [ "$1" = api ] || [ "$1" = debug ]; then
+  env > "preflight-env-$1-$2"
+  if [ -f "$bindir/warning" ]; then cat "$bindir/warning" >&2; fi
+  if [ -f "$bindir/fail-preflight" ]; then exit 1; fi
+  if [ "$1/$2" = api/plugin.list ]; then cat "$bindir/plugins.json"; exit 0; fi
+  if [ "$1/$2" = debug/agents ]; then cat "$bindir/agents.json"; exit 0; fi
+  if [ "$1/$2" = debug/config ]; then
+    if [ -f "$bindir/sources.json" ]; then cat "$bindir/sources.json"; exit 0; fi
+    if [ "$OPENCODE_DISABLE_PROJECT_CONFIG" != 1 ] && [ -f opencode.json ]; then cat opencode.json; exit 0; fi
+    printf '[{"type":"document","path":"%s/opencode.json","info":' "$OPENCODE_CONFIG_DIR"
+    cat "$OPENCODE_CONFIG_DIR/opencode.json"
+    printf '},{"type":"directory","path":"%s"}]\n' "$OPENCODE_CONFIG_DIR"
+    exit 0
+  fi
+  exit 2
+fi
+cat > stdin
+printf '%s\n' "$@" > args
+env > env
+"###)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opts = SpawnOptions {
             runner: RunnerId::OpenCode,
@@ -862,7 +989,7 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
                 std::fs::read_to_string(private.0.join("config/opencode.json")).unwrap(),
                 expected
             );
-            let env = environment(&opts, "marker").unwrap();
+            let env = environment(&opts, "marker", true).unwrap();
             let names: std::collections::BTreeSet<_> =
                 env.iter().map(|(k, _)| k.as_str()).collect();
             assert_eq!(
@@ -885,7 +1012,7 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
                     "LOGNAME",
                     "NUCLEUS_SESSION",
                     "NUCLEUS_AGENT",
-                    "NUCLEUS_FICTIONAL_API_KEY"
+                    "NUCLEUS_PROVIDER_FICTIONAL_API_KEY"
                 ]
                 .into_iter()
                 .collect()
@@ -900,6 +1027,10 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
                 std::fs::read_to_string(work.path().join("args")).unwrap(),
                 "run\n--standalone\n--format\njson\n--model\nfictional/model-x\n"
             );
+            for file in ["version-env", "preflight-env-api-plugin.list", "preflight-env-debug-agents", "preflight-env-debug-config"] {
+                let env=std::fs::read_to_string(work.path().join(file)).unwrap();
+                assert!(!env.lines().any(|line|line.starts_with("NUCLEUS_PROVIDER_")),"{file} receives no provider credential");
+            }
             let actual = std::fs::read_to_string(work.path().join("env")).unwrap();
             let mut actual: std::collections::BTreeMap<_, _> =
                 actual.lines().map(|l| l.split_once('=').unwrap()).collect();
@@ -915,7 +1046,7 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
                 assert_eq!(value, "1");
             }
             let token = actual.get("NUCLEUS_WORK_COMMAND").unwrap().to_string();
-            let expected = environment(&opts, &token)
+            let expected = environment(&opts, &token, true)
                 .unwrap()
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>();
@@ -930,9 +1061,17 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
         .await
         .unwrap();
     }
+    async fn wait_files(work: &Path, names: &[&str]) {
+        tokio::time::timeout(Duration::from_secs(60),async {
+            loop {
+                if names.iter().all(|name|std::fs::read_to_string(work.join(name)).is_ok_and(|s|!s.trim().is_empty())) {break;}
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("waiting for the fake runner's startup records");
+    }
     #[tokio::test]
     async fn fake_errors_version_pin_timeout_and_cancel_are_named() {
-        tokio::time::timeout(Duration::from_secs(45),async {
+        tokio::time::timeout(Duration::from_secs(180),async {
             for (message,reason) in [("rate limit exceeded","task-runner-limit:"),("invalid api key","task-runner-login:"),("Model unavailable: fictional/model-x","task-model-unavailable:")] {
                 let body=format!("printf '%s\\n' '{{\"type\":\"error\",\"error\":{{\"message\":\"{message}\"}}}}'\nexit 1");
                 let (_ws,_work,_bin,mut o)=fixture(&body);let(rs,_private)=sandbox_files(&o).unwrap();o.runner_sandbox=Some(rs);
@@ -940,11 +1079,13 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
             }
             let (_ws,work,_bin,mut o)=fixture("echo $$ > pid\nsleep 40 &\necho $! > child\nwait");let(rs,_private)=sandbox_files(&o).unwrap();o.runner_sandbox=Some(rs);
             let mut r=OpenCodeRun::start_checked(&o).await.unwrap();let mark=r.submit("brief",Duration::ZERO).await.unwrap();
+            wait_files(work.path(), &["pid","child"]).await;
             let result=r.wait_turn_end(&mark,TurnWait{max_wait:Duration::from_secs(1),..wait()}).await;
             assert!(matches!(result.unwrap_err().downcast_ref::<OpenCodeError>(),Some(OpenCodeError::TimedOut)));
             assert!(!r.is_alive().await);
-            for name in ["pid","child"] {let pid:i32=std::fs::read_to_string(work.path().join(name)).unwrap().trim().parse().unwrap();for _ in 0..50 {if unsafe{libc::kill(pid,0)}!=0 {break;}tokio::time::sleep(Duration::from_millis(20)).await;}assert_ne!(unsafe{libc::kill(pid,0)},0);}
-            let mut r=OpenCodeRun::start_checked(&o).await.unwrap();r.submit("brief",Duration::ZERO).await.unwrap();tokio::time::sleep(Duration::from_millis(100)).await;r.stop().await;assert!(!r.is_alive().await);
+            for name in ["pid","child"] {let pid:i32=std::fs::read_to_string(work.path().join(name)).unwrap().trim().parse().unwrap();tokio::time::timeout(Duration::from_secs(60),async {while unsafe{libc::kill(pid,0)}==0 {tokio::time::sleep(Duration::from_millis(20)).await;}}).await.expect("waiting for the ended fake runner group to be reaped");}
+            for name in ["pid","child"] {std::fs::remove_file(work.path().join(name)).unwrap();}
+            let mut r=OpenCodeRun::start_checked(&o).await.unwrap();r.submit("brief",Duration::ZERO).await.unwrap();wait_files(work.path(), &["pid","child"]).await;r.stop().await;assert!(!r.is_alive().await);
             let bin=o.program.as_ref().unwrap().path.clone();std::fs::write(&bin,"#!/bin/sh\necho 1.2.3\n").unwrap();
             assert_eq!(super::super::start_error(&OpenCodeRun::start_checked(&o).await.err().unwrap()).unwrap().name(),"program-changed");
             o.program.as_mut().unwrap().sha256=Some(crate::agents::trust::hash_file(&bin).unwrap());
@@ -990,14 +1131,18 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
 
     #[test]
     fn versions_platform_and_local_endpoint_are_closed_lists() {
-        for v in ["2.2.3\n", "2.0.0"] {
+        for v in ["2.3.2\n", "2.3.0"] {
             assert!(version_ok(v));
         }
         for v in [
             "1.2.3",
             "3.0.0",
             "2.2",
-            "opencode 2.2.3",
+            "opencode 2.3.2",
+            "2.2.3",
+            "2.4.0",
+            "2.3.02",
+            "2.3.2+metadata",
             "2.2.3-beta",
             "2.2.3\nextra",
         ] {
@@ -1026,7 +1171,7 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_is_refused_even_with_the_windowless_opt_in() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let (ws, _work, _bin, o) = fixture(answer());
             for setting in [false, true] {
                 let text = std::fs::read_to_string(ws.path().join("nucleus.toml"))
@@ -1052,6 +1197,127 @@ key_env = "NUCLEUS_FICTIONAL_API_KEY"
         .await
         .unwrap();
     }
+    #[test]
+    fn provider_credentials_are_bound_and_every_other_example_name_is_refused() {
+        let (ws,_,_,opts)=fixture(answer());
+        let template=std::fs::read_to_string(ws.path().join("nucleus.toml")).unwrap();
+        assert!(crate::models::table_at(ws.path()).is_ok());
+        for line in include_str!("../../../.env.example").lines() {
+            let Some((name,_))=line.trim().trim_start_matches('#').trim().split_once('=') else {continue};
+            let name=name.trim();
+            if name.is_empty() || !name.bytes().all(|b|b.is_ascii_uppercase() || b.is_ascii_digit() || b==b'_') || name=="NUCLEUS_PROVIDER_FICTIONAL_API_KEY" {continue;}
+            std::fs::write(ws.path().join("nucleus.toml"),template.replace("NUCLEUS_PROVIDER_FICTIONAL_API_KEY",name)).unwrap();
+            let error=crate::models::table_at(ws.path()).unwrap_err();
+            assert!(error.to_string().starts_with("models-opencode:"),"{name}: {error:#}");
+        }
+        std::fs::write(ws.path().join("nucleus.toml"),&template).unwrap();
+        let mut provider=selected(&opts).unwrap();
+        for name in ["-fictional","_fictional"] {
+            provider.name=name.into();
+            provider.key_env=Some(format!("NUCLEUS_PROVIDER_{}_API_KEY",name.to_ascii_uppercase().replace('-',"_")));
+            assert!(validate_provider(&provider).is_err());
+        }
+        provider.name="fictional".into();provider.key_env=Some("NUCLEUS_PROVIDER_FICTIONAL_API_KEY".into());
+        provider.endpoint=Some("https://example.com/v1".into());
+        assert!(validate_provider(&provider).unwrap_err().contains("endpoint_host"));
+        provider.no_training.as_mut().unwrap().endpoint_host=Some("example.com".into());
+        assert_eq!(validate_provider(&provider),Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_public_endpoint_is_refused_before_any_pinned_start_on_a_test_instance() {
+        tokio::time::timeout(Duration::from_secs(30),async {
+            let(ws,work,_bin,mut opts)=fixture(answer());
+            let file=ws.path().join("nucleus.toml");
+            let text=std::fs::read_to_string(&file).unwrap()
+                .replace("http://localhost:12345/v1","https://example.com/v1")
+                .replace("endpoint_host = \"localhost\"","endpoint_host = \"example.com\"");
+            std::fs::write(&file,&text).unwrap();
+            let(rs,_private)=sandbox_files(&opts).unwrap();opts.runner_sandbox=Some(rs);
+            std::fs::write(&file,format!("{text}\n[instance]\ntest=true\n")).unwrap();
+            let error=OpenCodeRun::start_checked(&opts).await.err().unwrap();
+            assert!(error.to_string().starts_with("task-runner-endpoint:"),"{error:#}");
+            assert!(!work.path().join("version-env").exists(),"even --version was not started");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clone_never_supplies_an_absent_recorded_state_root() {
+        tokio::time::timeout(Duration::from_secs(30),async {
+            let(ws,work,_bin,mut opts)=fixture(answer());
+            let(rs,_private)=sandbox_files(&opts).unwrap();opts.runner_sandbox=Some(rs);
+            std::fs::copy(ws.path().join("nucleus.toml"),work.path().join("nucleus.toml")).unwrap();
+            std::fs::write(work.path().join(".env"),"NUCLEUS_PROVIDER_FICTIONAL_API_KEY=clone-trap\n").unwrap();
+            opts.state_root=None;
+            assert!(selected(&opts).unwrap_err().to_string().contains("state_root"));
+            assert!(sandbox_files(&opts).err().unwrap().to_string().contains("state_root"));
+            let error=OpenCodeRun::start_checked(&opts).await.err().unwrap();
+            assert!(error.to_string().contains("state_root"));
+            assert!(!work.path().join("version-env").exists());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preflight_requires_exact_active_plugins_agents_sources_and_no_warnings() {
+        tokio::time::timeout(Duration::from_secs(120),async {
+            for change in ["extra-plugin","missing-plugin","failed-plugin","extra-agent","missing-agent","dropped-key","extra-source","warning","structured-warning","command-failed"] {
+                let(_ws,work,bin,mut opts)=fixture(answer());
+                let(rs,_private)=sandbox_files(&opts).unwrap();opts.runner_sandbox=Some(rs);
+                match change {
+                    "extra-plugin"|"missing-plugin"|"failed-plugin" => {
+                        let path=bin.path().join("plugins.json");let mut value:Value=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                        let plugins=value["data"].as_array_mut().unwrap();
+                        if change=="extra-plugin" {plugins.push(json!({"id":"opencode.tool.webfetch","source":{"type":"builtin"},"state":{"status":"active"}}));}
+                        if change=="missing-plugin" {plugins.pop();}
+                        if change=="failed-plugin" {plugins[0]["state"]["status"]=json!("failed");}
+                        std::fs::write(path,value.to_string()).unwrap();
+                    },
+                    "extra-agent" => {std::fs::write(bin.path().join("agents.json"),r#"[{"id":"build"},{"id":"other"}]"#).unwrap();},
+                    "missing-agent" => {std::fs::write(bin.path().join("agents.json"),"[]").unwrap();},
+                    "dropped-key"|"extra-source" => {
+                        let mut value=expected_sources(&opts).unwrap();
+                        if change=="dropped-key" {value[0]["info"].as_object_mut().unwrap().remove("permissions");}
+                        else {value.as_array_mut().unwrap().push(json!({"type":"document","path":work.path().join("opencode.json"),"info":{}}));}
+                        std::fs::write(bin.path().join("sources.json"),value.to_string()).unwrap();
+                    },
+                    "warning"|"structured-warning" => {
+                        let warning=if change=="warning" {"WARN configuration normalization diagnostic: dropped unknown setting"}
+                            else {r#"{"level":40,"msg":"configuration normalization diagnostic","kind":"invalid","action":"dropped malformed setting"}"#};
+                        std::fs::write(bin.path().join("warning"),warning).unwrap();
+                    },
+                    "command-failed" => {std::fs::write(bin.path().join("fail-preflight"),"").unwrap();},
+                    _ => unreachable!(),
+                }
+                let error=OpenCodeRun::start_checked(&opts).await.err().unwrap();
+                assert!(error.to_string().starts_with("task-runner-allowlist:"),"{change}: {error:#}");
+                assert!(!work.path().join("args").exists(),"{change}: the task process was not started");
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configuration_is_read_only_and_the_clone_contributes_no_configuration() {
+        tokio::time::timeout(Duration::from_secs(60),async {
+            let body=format!(r#"
+if printf changed > "$OPENCODE_CONFIG_DIR/opencode.json"; then echo writable > changed; fi
+if printf changed > "$OPENCODE_CONFIG_DIR/opencode.jsonc"; then echo writable > alternate; fi
+{}"#,answer());
+            let(_ws,work,_bin,mut opts)=fixture(&body);
+            // The fake emits the planted project file only if the project
+            // discovery control is missing; source-entry comparison refuses it.
+            std::fs::write(work.path().join("opencode.json"),r#"{"plugins":["untrusted"]}"#).unwrap();
+            let(rs,private)=sandbox_files(&opts).unwrap();
+            let config=config_dir(&rs).unwrap();
+            assert!(!config.starts_with(&rs.private));assert!(rs.reads.contains(&config));
+            assert!(rs.ro_files.contains(&(config.clone(),config.clone())));
+            let expected=std::fs::read_to_string(config.join("opencode.json")).unwrap();
+            opts.runner_sandbox=Some(rs);
+            assert_eq!(run(&opts).await.unwrap(),"built it");
+            assert_eq!(std::fs::read_to_string(private.0.join("config/opencode.json")).unwrap(),expected);
+            assert!(!work.path().join("changed").exists());assert!(!work.path().join("alternate").exists());
+        }).await.unwrap();
+    }
+
 }
 
 #[cfg(all(test, target_os = "linux"))]

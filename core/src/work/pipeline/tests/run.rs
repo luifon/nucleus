@@ -2313,7 +2313,14 @@ async fn third_runner_plan_waits_for_the_operator() {
     tokio::time::timeout(std::time::Duration::from_secs(45),async {
         let f=fixture().await;write_fallback_table(&f);
         let path=f.ctx.ws.join("nucleus.toml");
-        let text=std::fs::read_to_string(&path).unwrap().replace("name = \"cheap\"\nrunner = \"claude-code\"", "name = \"cheap\"\nrunner = \"opencode\"\nmax_sessions = 1\nendpoint = \"http://localhost:12345/v1\"\nkey_env = \"NUCLEUS_FICTIONAL_API_KEY\"");
+        let text=std::fs::read_to_string(&path).unwrap().replace(r#"name = "cheap"
+runner = "claude-code"
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }"#, r#"name = "cheap"
+runner = "opencode"
+max_sessions = 1
+endpoint = "http://localhost:12345/v1"
+key_env = "NUCLEUS_PROVIDER_CHEAP_API_KEY"
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms", endpoint_host = "localhost" }"#);
         std::fs::write(path,text).unwrap();
         start_run(&f.ctx,"acme/widget",GOAL).await.unwrap();tick(&f).await;
         finish_current(&f,TaskStatus::Done,Some(&lead_plan("simple")),None).await;tick(&f).await;

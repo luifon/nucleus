@@ -11575,8 +11575,9 @@ localhost. The program was not installed on the build machine.
   path; `opencode_sha256` is its lowercase SHA-256. Both are required. The
   runner checks the hash immediately before **each** start, including
   `--version`, whose five-second bounded output must be a stable numeric
-  `2.minor.patch`. Another major or an unrecognized format is
-  `task-runner-version`. A new major requires reading the allowlist again.
+  `2.3.patch` from the closed major.minor list. Another minor, major or
+  unrecognized format is `task-runner-version`. Every new binary pin, even
+  a patch, requires reading its released allowlist again (see the fix round).
 - The process starts with an argument vector, no shell:
   `run --standalone --format json --model <provider>/<recorded-model>`.
   Its one brief (including the system text) goes on **standard input**, which
@@ -11592,7 +11593,7 @@ localhost. The program was not installed on the build machine.
 - No line of `core/src/sandbox/command.rs` changed: **zero sandbox argument
   lines changed**, on Linux or macOS. C3's runner profile is reused without
   widening it. Reads are default-deny (system runtime paths and the pinned
-  program's folder); only the clone and this run's mode-0700 private folder
+  program's folder and immutable config); only the clone and this run's mode-0700 `run/` folder
   are writable, and the temporary folder is private. The instance's `.env`,
   memory, other clones and credential folders are outside that read set.
   Linux still shares host networking and its abstract Unix sockets, the C3
@@ -11607,7 +11608,9 @@ localhost. The program was not installed on the build machine.
 - Each `[[models.provider]]` for it has `runner = "opencode"`,
   `main_vendor = false`, a required `no_training` record, explicit allowed
   model ids, `max_sessions >= 1` (the example starts at one), `endpoint`, and
-  `key_env = "NUCLEUS_<PROVIDER>_API_KEY"`. Default-model selection is refused.
+  `key_env = "NUCLEUS_PROVIDER_<NAME>_API_KEY"`, exactly derived from its
+  slug, and `no_training.endpoint_host` tied to the canonical endpoint host.
+  Default-model selection is refused; absent recorded `state_root` is refused.
   The credential is read only from this instance's `.env` through the
   settings module's dotenv reader; there is no inherited-key fallback.
   The initial protocol is the program's built-in compatible HTTP runtime
@@ -11643,11 +11646,12 @@ localhost. The program was not installed on the build machine.
 `OPENCODE_DISABLE_MODELS_FETCH=1`, `LANG=C.UTF-8`, the group marker,
 `NUCLEUS_SESSION`, optional `NUCLEUS_AGENT`, `USER` and `LOGNAME` through the
 shared account/identity builder, and the selected provider's **one** key
-variable. No host home, config, proxy, alternative credential or arbitrary
+variable on the task start only; version and preflight starts receive no key.
+No host home, config, proxy, alternative credential or arbitrary
 caller variable passes. The fake script's shell sets its own `PWD`, `SHLVL=1` and `_`;
 the test checks these separately from the exact passed environment.
 
-The mode-0600 `config/opencode.json` under the run's private folder has one
+The mode-0600 `config/opencode.json`, read-only outside the writable `run/`, has one
 provider and one model, that provider's endpoint and environment-variable
 name (never the key value). The complete byte fixture is
 `core/testdata/opencode-config.json`. Keys and sources:
@@ -11660,7 +11664,7 @@ name (never the key value). The complete byte fixture is
 | `provider.use` and `integration.use` deny-all then the selected id; `integration.connect` deny-all | No catalog/default/Console provider or new connection | https://opencode.ai/docs/policies/ |
 | `mcp.use`, `skill.use`, `websearch.use` deny-all | No MCP, skill discovery or search | https://opencode.ai/docs/policies/ |
 | `permissions` deny-all then read/edit/shell | No question, subagent, web tools or external-directory permission; the OS sandbox confines shell/files | https://opencode.ai/docs/permissions/ |
-| `mcp.servers = {}`, `commands = {}`, `agents = {}`, `skills = []`, `instructions = []` | No configured servers, custom commands, custom agents or instruction/skill sources | https://opencode.ai/docs/config/ |
+| `mcp.servers = {}`, `commands = {}`, `agents.<id>.disabled = true`, `skills = []`, `instructions = []` | No configured servers, custom commands or instruction/skill sources; disable all built-in agents except build | https://opencode.ai/docs/config/ |
 | `update = "disable"`, `share = "disabled"`, `warming = false` | No update check, sharing or keep-warm requests | https://opencode.ai/config.json and https://opencode.ai/docs/config/ |
 | `snapshots = false`, `formatter = false`, `lsp = false`, `websearch = false` | No snapshot/formatter/language-server/search startup | https://opencode.ai/config.json |
 
@@ -11671,8 +11675,8 @@ The two unavoidable built-ins below are the documented exception to the
 original “no plugins” requirement. The coordinator additionally allowed a
 closed list of V2's built-in machinery: disabling every removable plugin
 also disables the configured provider and the file/shell tools themselves.
-No user plugin or hook is loaded. Program-supplied default agents exist,
-but no custom agent/mode is configured and subagent use is denied.
+No user plugin or hook is loaded. All program-supplied agents except build
+are explicitly disabled, and subagent use is denied; preflight verifies this.
 
 The single allowlist is `runner::opencode::BUILTINS`. All following source
 paths are under the official source tree
@@ -11782,12 +11786,12 @@ Nothing routes to this runner until the operator adds it to the model table.
 There is no migration. Existing Claude Code/Codex starts retain their arguments.
 The new provider limits/endpoint/key fields apply only to the third runner.
 
-1. On the **Linux test instance**, install a current stable V2 program by the
+1. On the **Linux test instance**, install a source-read stable 2.3 program by the
    operator's usual method; inspect `--help`, `run --help` and `--version`
    (V1/V2), record its canonical path and SHA-256 in `[agents] opencode_bin`
-   and `opencode_sha256`; confirm another major/changed file is refused.
+   and `opencode_sha256`; confirm another minor/major or changed file is refused.
 2. Choose the provider (D7.1), read its actual no-training terms and record
-   source/date. Add its entry with `main_vendor = false`, explicit allowed
+   source/date and canonical endpoint host. Add its entry with `main_vendor = false`, explicit allowed
    model ids, `max_sessions = 1`, endpoint and key-variable name; put its
    pinned model first in simple's entries with reason/review date. Keep lead
    and hard on main vendors. First use a **local fake endpoint**, never a
@@ -11801,7 +11805,8 @@ The new provider limits/endpoint/key fields apply only to the third runner.
 5. Before the one simple run, verify the generated private config/environment,
    private disk locations and absence of project/global config, MCP, hooks,
    external plugins, custom commands/agents and Console connection (V5–V8).
-   Check the exact built-in allowlist against this installed V2 release.
+   Check the three real preflight outputs and the exact built-in allowlist
+   against this installed release (fix-round commands below).
 6. Check private server transport/password/401 without credentials (V3/V11),
    ownership-pipe behaviour and marker/group inheritance (V4), and the stated
    process/environment visibility from inside and outside the sandbox (V11).
@@ -11828,7 +11833,7 @@ mandatory exceptions and a closed built-in allowlist. Its authenticated private
 HTTP server contradicts assuming a socket-free windowless process: the
 coordinator ruled Linux-only, with no widening of macOS loopback access.
 The compatible native HTTP runtime, explicit third-runner model/cap fields,
-stable numeric V2 version acceptance, bounded stdout event/usage processing,
+stable numeric 2.3 version acceptance, bounded stdout event/usage processing,
 and token-only accounting are the implementation choices beyond the plan.
 A password is generated by the program per run, not by Nucleus; no password
 is logged or placed in Nucleus's settings, task row or argv.
@@ -12241,3 +12246,213 @@ test-group switches and the private group variable absent. No database
 migration or live auth-folder change is needed.
 Real linking, device budget, group membership/mute state and final S14 runs
 remain operator checks; this package makes none of them itself.
+
+## Package C7, fix round
+
+Review: `69fa3818`, findings C7-01 through C7-10, confirmed against the
+released official `v2.3.2` source on 2026-11-20. No OpenCode executable was
+installed or run and no provider call was made. This section supersedes the
+initial package's general V2 acceptance and writable-configuration account.
+
+| Finding | Disposition |
+| --- | --- |
+| C7-01 high | Confirmed; `key_env` must equal `NUCLEUS_PROVIDER_<NAME>_API_KEY`, with the provider slug uppercased and hyphens replaced by underscores; no Nucleus service key can pass. The load regression scans every variable name declared in `.env.example`. |
+| C7-02 high | Confirmed; accepted major.minor list is exactly `2.3`, and three preflight commands compare active built-ins, the sole build agent and every source-entry key/value before each task start. Mismatch, load warning, command failure, malformed/oversized output or timeout is `task-runner-allowlist`. |
+| C7-03 medium | Confirmed gap; the ten-second start permit ends when spawn returns, and the prompt permit is zero duration; neither covers the following run. Both call sites have `C7-03 JOIN` markers for the main branch's windowless long-act rule. This package does not claim the runtime gate fixed. |
+| C7-04 medium | Confirmed pre-existing; the shared permit helper can read the clone's settings. The main builder owns the fix; this branch changes no shared gate behavior and does not rely on it as runtime coverage. |
+| C7-05 low | Confirmed; the cleanup-owned per-run folder now holds a writable `run/` and a separate `config/` bound read-only. Config cannot be rewritten, supplemented by JSONC or renamed by builder code. |
+| C7-06 low | Confirmed; provider slugs must start with an ASCII alphanumeric character. Model selection remains two separate argument-vector entries, never a shell line. |
+| C7-07 low | Confirmed; an absent recorded `state_root` is refused, with no fallback to the clone's table or `.env`. |
+| C7-08 low | Confirmed; OpenCode requires `no_training.endpoint_host` equal to the parsed endpoint's canonical host. A new host needs a new checked record. Other runners retain compatible records without this optional field. |
+| C7-09 low | Confirmed; version and all three preflight commands receive no provider key. Only the actual task process receives the one dedicated credential. |
+| C7-10 low | Confirmed gaps; regressions cover unrelated key variables at load, public endpoints before any start, the task selector's macOS refusal with either switch value, and the general main-vendor runtime guard using a runner other than OpenCode. |
+
+The specific ruling for C7-03 takes precedence over the general
+regression requirement: it is documented/deferred, with no behavioral fix
+or prose-assertion test claimed here. C7-01/C7-02 and the surviving
+mutations receive behavior regressions.
+
+### Official preflight and its limits
+
+Commands written from source at `v2.3.2`, **to verify on the test instance**:
+
+1. `opencode api plugin.list --standalone --print-logs`: `data` must contain
+   exactly the allowlisted built-in ids, each `active`, with no duplicate,
+   failed, missing or package/local plugin.
+2. `opencode debug agents --standalone --print-logs`: the registered agent
+   set must be exactly `build`.
+3. `opencode debug config --standalone --print-logs`: entries must be
+   exactly the controlled document (canonical keys and values) and its own
+   configuration-directory entry. No extra file, source or dropped key is
+   accepted. MCP servers and custom commands must remain the empty values
+   in that exact document.
+
+Each command has a 30-second safety limit, bounded output and the same
+pinned binary, process-group marker, command sandbox, private home and
+immutable configuration as the task. They run without the provider key.
+The config uses the canonical model object `{providerID, model}`, avoiding
+OpenCode's short-string decode transformation in the equality check.
+`agents.<id>.disabled = true` removes `general`, `explore`, `compaction`,
+`title` and `summary`; the build agent remains. The built-in agent plugin
+otherwise registers those agents even though its task tool is absent.
+
+Source addresses read 2026-11-20:
+
+- [Commands and flags](https://opencode.ai/docs/cli/commands/)
+- [Command definitions](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/commands/commands.ts)
+- [JSON API command](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/commands/handlers/api.ts)
+- [Plugin inventory endpoint](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/server/src/handlers/plugin.ts)
+- [Agent-list command](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/commands/handlers/debug/agents.ts)
+- [Configuration-source command](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/commands/handlers/debug/config.ts)
+- [Configuration entries and warnings](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/core/src/config.ts)
+- [Configuration discovery](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/core/src/config/discovery.ts)
+- [Server environment controls](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/server-process.ts)
+- [Model's canonical representation](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/schema/src/config/model.ts)
+- [Agent override keys](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/schema/src/config/agent.ts)
+- [Disabling configured agents](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/core/src/config/plugin/agent.ts)
+- [Built-in agents](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/core/src/plugin/agent.ts)
+- [Compiled binary startup controls](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/script/build.ts)
+- [Runtime package metadata](https://bun.com/reference/globals/bun/CompileBuildOptions/autoloadPackageJson) and [runtime TypeScript configuration](https://bun.com/reference/globals/bun/CompileBuildOptions/autoloadTsconfig)
+
+Config discovery can merge system settings, global `opencode.json` and
+`opencode.jsonc`, explicit/content settings, direct project files and
+`.opencode` directories; integrations can contribute documents too. This
+run has a fresh home/data database, only the controlled global config
+folder, no explicit/content variable, and `OPENCODE_DISABLE_PROJECT_CONFIG=1`
+plus `OPENCODE_DISABLE_CLAUDE_CODE=1`. The sandbox exposes no system config.
+The official compiled binary sets `autoloadDotenv` and `autoloadBunfig`
+to false. It leaves `autoloadTsconfig` and `autoloadPackageJson` true;
+those runtime-resolution inputs may therefore be read from the clone.
+This is source-written, not verified against an installed program. The clone
+contributes no OpenCode configuration-source entry; that check does not
+claim to disable the compiled runtime's separate module-resolution inputs. A planted clone file in the fake
+regression is emitted as a source if the project-disable control is removed;
+the source comparison then refuses the start. All expected settings must
+survive normalization exactly. The fake tests the successful and rejecting
+paths; it is not evidence that the real program prints those bytes.
+
+A cold location can report an empty or incomplete active inventory before
+plugin activation settles (the official one-shot helper is
+[waitForPlugins](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/services/plugin-startup.ts)).
+The specific ruling requires refusing every differing inventory, so this
+branch refuses that case too; no real startup timing is claimed verified.
+The operator must verify cold starts with the pinned program before enabling
+it.
+
+Residual: no official command lists the individual tools inside each
+allowed built-in plugin. The active plugin set and the source-read
+major.minor list bound them at the granularity the program exposes. Every
+new binary pin, including a patch pin, requires re-reading its released
+allowlist and running the operator verification. The coordinator changed
+its earlier single-resolved-command ruling to these three source-backed
+checks because the single command does not exist.
+
+### Sandbox and permit join
+
+The cleanup root is `memory/runner-private/<random>/`; only its `run/`
+subfolder and the clone are writable. Home/data/cache/state/tmp live in
+`run/`. Its sibling `config/` is a read path outside both writable roots;
+Linux also rebinds that directory through the existing `ro_files` list after
+the writable binds, preserving read-only precedence. A fake program checks rewriting the file and creating JSONC are
+denied. **Runner-profile argument-builder lines changed: zero** in
+`core/src/sandbox/command.rs`; this reuses the existing read-path handling.
+The constructor changes are `core/src/runner/opencode.rs:277` (writable `run/`), `:280` (read paths) and `:281` (read-only config bind). The Linux runtime half remains unverified on this macOS machine. Add
+`runner::opencode::tests::configuration_is_read_only_and_the_clone_contributes_no_configuration`
+and the other `runner::opencode::tests::` filters to the Linux run, along
+with `runner::opencode::linux_tests::` and
+`tasks::tests::linux_third_runner_task_reaches_done_and_cleans_its_private_home`.
+
+C7-03's exact current gap is startup/preflight permits of ten seconds per
+spawn and a zero-duration prompt permit, followed by a runtime bounded by
+`[tasks] max_runtime_hours` (default 12 hours), without a permit retained
+for that runtime. Preflight adds at most three 30-second commands plus
+bounded stream draining; version has its five-second bound. The two
+`C7-03 JOIN` comments in `runner/opencode.rs` identify the shared
+`session_permit` calls that must join the main branch's long-act rule or
+refuse a non-primary start. Until that join, there is no claim of takeover
+safety from these permits. C7-04 remains with the main builder.
+
+Builder code still reads the one credential from its task environment and
+can use the network. This exposes the provider key to builder code: the
+explicit D7.2 cost. It never obtains a Nucleus service key through the
+provider table. Main-vendor-only levels/approval and the ban on automatic
+merge for this networked runner are unchanged.
+
+### Changes for a live instance and operator verification
+
+Keep the runner disabled until the main permit fix is joined. For the
+operator's eventual Linux test-instance run, install and pin a source-read
+2.3 release, use the dedicated provider-key namespace in its own `.env`,
+and add the endpoint's canonical host to its no-training record. The
+invented example remains localhost; no provider is selected by this work.
+The test-instance localhost rule remains in force for D7.3. The operator
+must decide how the explicitly authorized real provider is exposed through
+that local endpoint and verify its upstream routing; this package supplies
+no gateway or public-endpoint exception. Verify all three real preflight
+outputs match the code's expected shape,
+including warning capture and absence of planted project configuration,
+before authorizing one simple task under D7.3. Only then repeat the
+original C7 operator steps with the joined permit rule. No dollar estimate,
+real link, provider call or service change is performed by these tests.
+
+### Verification
+
+The corrected initial touched filter passed **73/73**. Its first run
+passed 69 and failed four fixture setups: three wildcard destructurings
+dropped the fake binary's temporary folder before pin validation, and the
+selector's real settings loader needed the complete example settings. The
+fixtures now retain the binary folder and load that complete example with
+the valid pin inserted; the endpoint/platform/security assertions remain.
+
+An initial API attempt stopped before tests because the shared sccache
+server retained another worker's removed temporary folder. Subsequent
+verification uses the installed sccache's own task-local Unix socket and
+1 GiB local cache under `/tmp/swarm-c7-scratch`, with a private local-only
+configuration and client-side compilation; it is stopped before scratch
+cleanup. Source read 2026-11-20: [server socket](https://github.com/mozilla/sccache/blob/v0.19.0/README.md),
+[local cache](https://github.com/mozilla/sccache/blob/v0.19.0/docs/Local.md), and
+[configuration/client-side mode](https://github.com/mozilla/sccache/blob/v0.19.0/docs/Configuration.md).
+The Cargo wrapper and exclusive target remain in force. A later
+coordinator resource ruling reduced subsequent commands to nice 19,
+`CARGO_BUILD_JOBS=3`/`-j 3`, and at most three test threads; Cargo-driven
+export tests also get `RUST_TEST_THREADS=3`. The in-flight API build was
+interrupted before export tests and restarted with these limits. Remaining
+builds and test runs are sequential, and the final loaded core run uses
+two bounded CPU loops. Earlier completed proofs retain their recorded
+six-loop/nice-10 measurements.
+
+`npm run check:api` passed: **100 core + 98 dashboard + 2 reminders
+exports**, with no generated API diff. The combined mutant compiled and
+all six exact regressions failed their intended behavioral assertions
+(each exit 101, not a compile failure or a zero-test selection):
+
+| Removed/reverted guard | Observed failing behavior |
+| --- | --- |
+| Dedicated provider-key name | the table accepted the existing unrelated service-key name |
+| Endpoint check in `selected` | a marked test-instance start returned a run instead of the endpoint refusal |
+| Platform check in `windowless_program` | the macOS selector returned the valid pinned program |
+| General runtime main-vendor check | lead selected a non-main provider from the fabricated non-OpenCode table |
+| Per-start allowlist preflight | a mismatching inventory returned a run instead of refusal |
+| Closed major.minor predicate | the pure version regression accepted a disallowed minor |
+
+All three source files were restored byte for byte. The restored default
+core build and touched filter passed **73/73** (13.87 seconds, three test
+threads); the API's separate `test-soft` binary is not used as the complete
+core proof. After every final 20+20 proof and the restored build, the
+complete default core library passed **1,759, ignored 18, failed 0** under
+two bounded CPU loops, with three test threads and nice 19 (1,490.85 seconds;
+3,000-second suite limit). Thus none of the load-sensitive session, fence
+or Git cases failed in the final complete run. The existing ignored cases
+remain ignored; Linux-only cases are not claimed as run on macOS.
+
+Final staged secret and whitespace checks are clean. API generation added
+no generated-file diff. No real OpenCode program/provider, WhatsApp device,
+Linux host or live instance was used by this verification. As in C3's fix round, one combined
+mutant is built and six exact regressions run separately. Their triggers
+are disjoint: provider-table load, a marked test endpoint before spawn,
+the macOS task selector, a non-OpenCode provider's runtime level, a
+preflight inventory mismatch, and the pure version predicate. No other
+removed guard can produce the corresponding assertion failure. Compile
+errors and selecting zero tests do not count; each must fail its named
+behavior assertion, then all source files are restored and the final
+filters and complete core run use the restored build.

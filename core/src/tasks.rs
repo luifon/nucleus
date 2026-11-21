@@ -1982,8 +1982,9 @@ pub fn end_run_group(workspace_root: &Path, task_id: &str) -> usize {
 }
 
 /// The pinned program a windowless runner starts (ADR-049 C3, ruling
-/// D3.1): Codex from `[agents] codex_bin` with the operator's recorded
-/// hash.
+/// D3.1): Codex from its recorded agent pin, or the third runner from
+/// its canonical settings pin. The latter refuses unsupported platforms
+/// before validating the pin.
 pub async fn windowless_program(settings: &Settings, workspace_root: &Path, runner: crate::runner::RunnerId) -> Result<crate::runner::Program> {
     match runner {
         crate::runner::RunnerId::Codex => {
@@ -4019,6 +4020,43 @@ mod tests {
             .unwrap()
             .program(program);
         (get(pool, &t.id, &Scope::Operator).await.unwrap(), p)
+    }
+
+    #[cfg(target_os="macos")]
+    #[tokio::test]
+    async fn the_task_program_selector_refuses_the_third_runner_with_either_macos_setting() {
+        tokio::time::timeout(Duration::from_secs(60),async {
+            const CHILD: &str="NUCLEUS_C7_PLATFORM_TEST";
+            if std::env::var_os(CHILD).is_some() {
+                let mut settings=Settings::load().unwrap();
+                // A real canonical pin is valid, so deleting the platform
+                // guard returns a Program and makes this assertion fail.
+                assert!(crate::runner::opencode::pinned(&settings.agents).is_ok());
+                for allowed in [false,true] {
+                    settings.agents.windowless_runners_on_macos=allowed;
+                    let error=windowless_program(&settings,&settings.identity.workspace_root,crate::runner::RunnerId::OpenCode).await.unwrap_err();
+                    assert!(error.to_string().starts_with("task-runner-platform:"),"{error:#}");
+                }
+                return;
+            }
+            let(ws,work,_bin,opts)=crate::runner::opencode::tests::fixture("");
+            let pin=opts.program.as_ref().unwrap();
+            let mut config: toml::Value=toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+            let agents=config.as_table_mut().unwrap().entry("agents")
+                .or_insert_with(||toml::Value::Table(Default::default())).as_table_mut().unwrap();
+            agents.insert("opencode_bin".into(),toml::Value::String(pin.path.to_str().unwrap().into()));
+            agents.insert("opencode_sha256".into(),toml::Value::String(pin.sha256.as_ref().unwrap().clone()));
+            std::fs::write(ws.path().join("nucleus.toml"),toml::to_string(&config).unwrap()).unwrap();
+            let home=ws.path().join("home");std::fs::create_dir(&home).unwrap();
+            let mut child=tokio::process::Command::new(std::env::current_exe().unwrap());
+            let output=child.args(["--exact","tasks::tests::the_task_program_selector_refuses_the_third_runner_with_either_macos_setting","--nocapture"])
+                .env_clear().env(CHILD,"1").env("HOME",home).env("PATH","/usr/bin:/bin")
+                .env("TMPDIR",std::env::temp_dir()).env("NUCLEUS_USER_NAME","fixture")
+                .env("NUCLEUS_WORKSPACE_ROOT",ws.path()).env("NUCLEUS_TIER2_DIR",work.path())
+                .current_dir(ws.path()).kill_on_drop(true).output().await.unwrap();
+            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            assert!(!work.path().join("version-env").exists(),"no runner process was started");
+        }).await.unwrap();
     }
 
     #[cfg(target_os="linux")]

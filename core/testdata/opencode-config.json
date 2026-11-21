@@ -1,5 +1,21 @@
 {
-  "agents": {},
+  "agents": {
+    "compaction": {
+      "disabled": true
+    },
+    "explore": {
+      "disabled": true
+    },
+    "general": {
+      "disabled": true
+    },
+    "summary": {
+      "disabled": true
+    },
+    "title": {
+      "disabled": true
+    }
+  },
   "commands": {},
   "default_agent": "build",
   "formatter": false,
@@ -8,7 +24,10 @@
   "mcp": {
     "servers": {}
   },
-  "model": "fictional/model-x",
+  "model": {
+    "model": "model-x",
+    "providerID": "fictional"
+  },
   "permissions": [
     {
       "action": "*",
@@ -150,7 +169,7 @@
   "providers": {
     "fictional": {
       "env": [
-        "NUCLEUS_FICTIONAL_API_KEY"
+        "NUCLEUS_PROVIDER_FICTIONAL_API_KEY"
       ],
       "models": {
         "model-x": {

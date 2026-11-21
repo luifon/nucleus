@@ -141,11 +141,11 @@ use = [{ provider = "anthropic" }]
 # name = "fictional"
 # runner = "opencode"
 # main_vendor = false
-# no_training = { checked_on = "2026-11-20", source = "http://localhost/terms" }
+# no_training = { checked_on = "2026-11-20", source = "http://localhost/terms", endpoint_host = "localhost" }
 # allowed = ["model-x"]
 # max_sessions = 1
 # endpoint = "http://localhost:12345/v1"
-# key_env = "NUCLEUS_FICTIONAL_API_KEY"
+# key_env = "NUCLEUS_PROVIDER_FICTIONAL_API_KEY"
 # simple use entry: { provider = "fictional", model = "model-x", reason = "operator choice", review_on = "2027-02-18" }
 
 [distiller]
