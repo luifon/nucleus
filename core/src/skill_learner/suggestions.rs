@@ -738,15 +738,26 @@ pub async fn create(
     roots: &LibraryRoots,
     s: &NewSuggestion,
 ) -> Result<i64> {
+    let mut conn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = create_in(&mut conn, workspace_root, roots, s).await?;
+    conn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn create_in(
+    conn: &mut sqlx::SqliteConnection,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    s: &NewSuggestion,
+) -> Result<i64> {
     let prepared = prepare_draft(workspace_root, roots, s.kind, &s.name, &s.draft, s.expected_base.as_deref())
         .map_err(|issues| anyhow!("the draft for `{}` is not valid: {}", s.name, issues.join("; ")))?;
     check_retires(roots, &s.name, &s.retires, RetireCheck::Filing)
         .map_err(|issues| anyhow!("the suggestion for `{}` cannot retire those skills: {}", s.name, issues.join("; ")))?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(id) = pending_for(&mut tx, &s.name).await? {
+    if let Some(id) = pending_for(conn, &s.name).await? {
         bail!("suggestion #{id} for `{}` is already pending; add evidence to it or revise it", s.name);
     }
-    check_rejected(&mut tx, s).await?;
+    check_rejected(conn, s).await?;
     let now = crate::timestamp::now();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO suggestions (kind, name, draft, rationale, base_hash, origin, status,
@@ -763,28 +774,32 @@ pub async fn create(
     .bind(s.why_new.as_deref().map(|w| clip(w, MAX_TEXT_CHARS)))
     .bind(&now)
     .bind(retires_json(&s.retires))
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     for e in &s.evidence {
-        insert_evidence(&mut tx, id, e).await?;
+        insert_evidence(conn, id, e).await?;
     }
-    tx.commit().await?;
     Ok(id)
 }
 
 /// Attach evidence to a pending suggestion.
 pub async fn add_evidence(pool: &SqlitePool, id: i64, e: &NewEvidence) -> Result<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut conn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = add_evidence_in(&mut conn, id, e).await?;
+    conn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn add_evidence_in(conn: &mut sqlx::SqliteConnection, id: i64, e: &NewEvidence) -> Result<()> {
     let touched = sqlx::query("UPDATE suggestions SET updated_at = ?2 WHERE id = ?1 AND status = 'pending'")
         .bind(id)
         .bind(crate::timestamp::now())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     if touched.rows_affected() == 0 {
         bail!("suggestion #{id} is not pending");
     }
-    insert_evidence(&mut tx, id, e).await?;
-    tx.commit().await?;
+    insert_evidence(conn, id, e).await?;
     Ok(())
 }
 
@@ -800,15 +815,27 @@ pub async fn revise(
     old_id: i64,
     s: &NewSuggestion,
 ) -> Result<i64> {
+    let mut conn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = revise_in(&mut conn, workspace_root, roots, old_id, s).await?;
+    conn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn revise_in(
+    conn: &mut sqlx::SqliteConnection,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    old_id: i64,
+    s: &NewSuggestion,
+) -> Result<i64> {
     let prepared = prepare_draft(workspace_root, roots, s.kind, &s.name, &s.draft, s.expected_base.as_deref())
         .map_err(|issues| anyhow!("the revised draft for `{}` is not valid: {}", s.name, issues.join("; ")))?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     #[allow(clippy::type_complexity)]
     let old: Option<(String, String, String, i64, Option<i64>, Option<String>, String)> = sqlx::query_as(
         "SELECT kind, name, status, edited, overrides_rejected, why_new, retires FROM suggestions WHERE id = ?1",
     )
     .bind(old_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((kind, name, status, edited, overrides, why_new, old_retires)) = old else {
         bail!("there is no suggestion #{old_id}");
@@ -842,7 +869,7 @@ pub async fn revise(
     .bind(why_new)
     .bind(&now)
     .bind(retires_json(&retires))
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     sqlx::query(
         "INSERT INTO suggestion_evidence (suggestion_id, session_id, source, agent, note, quotes, created_at, session_kind, agent_message)
@@ -851,10 +878,10 @@ pub async fn revise(
     )
     .bind(old_id)
     .bind(new_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     for e in &s.evidence {
-        insert_evidence(&mut tx, new_id, e).await?;
+        insert_evidence(conn, new_id, e).await?;
     }
     sqlx::query(
         "UPDATE suggestions SET status = 'superseded', superseded_by = ?2, updated_at = ?3, decided_at = ?3
@@ -863,9 +890,8 @@ pub async fn revise(
     .bind(old_id)
     .bind(new_id)
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(new_id)
 }
 

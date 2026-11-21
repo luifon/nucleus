@@ -520,7 +520,7 @@ impl Pending {
                 ..w(
                     0,
                     format!("{} of another node's learner refused 3 times and skipped in the last 7 days", plural(windows, "window was", "windows were")),
-                    "their sessions are not reviewed; the review runs of pass window-skipped in skill_learner.db name each window and why it was refused".into(),
+                    "their sessions are not reviewed; learner_skipped_windows in skill_learner.db names each window and why it was refused".into(),
                     "/needs-you".into(),
                 )
             },

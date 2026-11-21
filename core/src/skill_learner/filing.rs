@@ -37,7 +37,7 @@ use sqlx::SqlitePool;
 use super::candidates::{self, CandidateEvidence, Recorded};
 use super::knowledge::{self, NewKnowledgeSuggestion};
 use super::ledger::{self, Outcome, Source};
-use super::suggestions::{self, NewEvidence, NewSuggestion};
+use super::suggestions::{self, EvidenceSource, NewEvidence, NewSuggestion, SuggestionOrigin};
 
 /// One write of the learner (one store call).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,8 +84,7 @@ pub enum Write {
     KnowledgeCreate { profile: String, s: NewKnowledgeSuggestion },
     KnowledgeFinish { run: i64, outcome: String, suggestion: Option<i64>, cursor: Option<String>, detail: Option<String> },
     /// ADR-049 fix round of S11, M7: a window the primary refused
-    /// [`MAX_TRIES`] times is skipped; the primary records it (a review run
-    /// of pass [`SKIPPED_PASS`], one needs-you line for the skipped windows).
+    /// [`MAX_TRIES`] times is skipped. The primary records it for needs-you.
     WindowSkipped { key: String, tries: i64, why: String },
 }
 
@@ -94,8 +93,6 @@ pub enum Write {
 pub const PART_MAX_BYTES: usize = 120 * 1024;
 /// A window the primary refused this many times is skipped.
 pub const MAX_TRIES: i64 = 3;
-/// The review-run pass of a skipped window.
-pub const SKIPPED_PASS: &str = "window-skipped";
 
 /// What a write gave back.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +125,9 @@ pub trait Filer: Send + Sync {
     async fn end_window(&self, key: &str) -> Result<()>;
     /// Whether the writes go to another node.
     fn forwards(&self) -> bool;
+    fn node(&self) -> Option<&str> {
+        None
+    }
     /// Fix round of S11, M6/M7: send again the windows this machine kept
     /// because the primary did not take them (forwarding filers; the pass
     /// stops when one is still not taken).
@@ -153,7 +153,10 @@ pub struct Direct<'a> {
 #[async_trait::async_trait]
 impl Filer for Direct<'_> {
     async fn file(&self, w: Write) -> Result<Ret> {
-        apply_one(self.pool, self.ws, self.roots, self.profiles, self.knowledge_max_chars, &w).await
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = apply_one(&mut tx, self.ws, self.roots, self.profiles, self.knowledge_max_chars, &w, None).await?;
+        tx.commit().await?;
+        Ok(result)
     }
     async fn end_window(&self, _key: &str) -> Result<()> {
         Ok(())
@@ -164,66 +167,67 @@ impl Filer for Direct<'_> {
 }
 
 async fn apply_one(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     ws: &Path,
     roots: &crate::skills::LibraryRoots,
     profiles: &[crate::agents::profiles::Profile],
     max_chars: usize,
     w: &Write,
+    filed_from: Option<&str>,
 ) -> Result<Ret> {
     Ok(match w {
         Write::LedgerAdvance { session_id, source, agent, position, file_size, head_hash, text_turns, outcome, signals } => {
             let mark = ledger::Mark { position: *position, file_size: *file_size, head_hash: head_hash.as_deref(), text_turns: *text_turns };
-            ledger::advance(pool, session_id, *source, agent.as_deref(), &mark, *outcome, signals.as_deref()).await?;
+            ledger::advance_in(conn, session_id, *source, agent.as_deref(), &mark, *outcome, signals.as_deref()).await?;
             Ret::None
         }
-        Write::LedgerFailure { session_id, source, agent, position } => Ret::Count(ledger::record_failure(pool, session_id, *source, agent.as_deref(), *position).await?),
+        Write::LedgerFailure { session_id, source, agent, position } => Ret::Count(ledger::record_failure_in(conn, session_id, *source, agent.as_deref(), *position).await?),
         Write::LedgerSize { session_id, position, file_size } => {
-            ledger::record_size(pool, session_id, *position, *file_size).await?;
+            ledger::record_size_in(conn, session_id, *position, *file_size).await?;
             Ret::None
         }
         Write::MarkOwn { session_id } => {
-            ledger::mark_own(pool, session_id).await?;
+            ledger::mark_own_in(conn, session_id).await?;
             Ret::None
         }
         Write::RunStart { pass, session_id, source, from_pos, to_pos, candidate_id } => Ret::Id(
-            ledger::start_run(
-                pool,
+            ledger::start_run_in(conn,
                 &ledger::RunStart { pass, session_id: session_id.as_deref(), source: *source, from_pos: *from_pos, to_pos: *to_pos, candidate_id: *candidate_id },
             )
             .await?,
         ),
         Write::RunFinish { run, outcome, review_session_id, created, evidence_added, detail } => {
-            ledger::finish_run(pool, *run, outcome, review_session_id.as_deref(), *created, *evidence_added, detail.as_deref()).await?;
+            ledger::finish_run_in(conn, *run, outcome, review_session_id.as_deref(), *created, *evidence_added, detail.as_deref()).await?;
             Ret::None
         }
-        Write::SuggestionCreate { s } => Ret::Id(suggestions::create(pool, ws, roots, s).await?),
+        Write::SuggestionCreate { s } => Ret::Id(suggestions::create_in(conn, ws, roots, s).await?),
         Write::SuggestionEvidence { id, ev } => {
-            suggestions::add_evidence(pool, *id, ev).await?;
+            suggestions::add_evidence_in(conn, *id, ev).await?;
             Ret::None
         }
-        Write::SuggestionRevise { id, s } => Ret::Id(suggestions::revise(pool, ws, roots, *id, s).await?),
-        Write::CandidateRecord { name, description, skill, ev } => Ret::Recorded(candidates::record(pool, name, description, skill.as_deref(), ev).await?),
-        Write::CandidateEvidence { id, ev } => Ret::Recorded(candidates::add_evidence(pool, *id, ev).await?),
+        Write::SuggestionRevise { id, s } => Ret::Id(suggestions::revise_in(conn, ws, roots, *id, s).await?),
+        Write::CandidateRecord { name, description, skill, ev } => Ret::Recorded(candidates::record_in(conn, name, description, skill.as_deref(), ev).await?),
+        Write::CandidateEvidence { id, ev } => Ret::Recorded(candidates::add_evidence_in(conn, *id, ev).await?),
         Write::SessionMark { session_id, profile, lines, size, outcome } => {
-            crate::agents::knowledge_review::set_session_mark(pool, session_id, profile, *lines as usize, *size as u64, outcome).await?;
+            crate::agents::knowledge_review::set_session_mark_in(conn, session_id, profile, *lines as usize, *size as u64, outcome).await?;
             Ret::None
         }
-        Write::Corrections { profile, session_id, quotes } => Ret::Count(crate::agents::knowledge_review::record_corrections(pool, profile, session_id, quotes).await? as i64),
-        Write::KnowledgeStart { profile, pass } => Ret::Id(knowledge::start_review(pool, profile, pass).await?),
+        Write::Corrections { profile, session_id, quotes } => Ret::Count(crate::agents::knowledge_review::record_corrections_in(conn, profile, session_id, quotes).await? as i64),
+        Write::KnowledgeStart { profile, pass } => Ret::Id(knowledge::start_review_in(conn, profile, pass).await?),
         Write::KnowledgeCreate { profile, s } => {
             let p = profiles.iter().find(|p| &p.name == profile).with_context(|| format!("no profile `{profile}` on this node"))?;
-            Ret::Id(knowledge::create(pool, ws, max_chars, p, s).await?)
+            Ret::Id(knowledge::create_in(conn, ws, max_chars, p, s).await?)
         }
         Write::KnowledgeFinish { run, outcome, suggestion, cursor, detail } => {
-            knowledge::finish_review(pool, *run, outcome, *suggestion, cursor.as_deref(), detail.as_deref()).await?;
+            knowledge::finish_review_in(conn, *run, outcome, *suggestion, cursor.as_deref(), detail.as_deref()).await?;
             Ret::None
         }
         Write::WindowSkipped { key, tries, why } => {
-            let run = ledger::start_run(pool, &ledger::RunStart { pass: SKIPPED_PASS, session_id: None, source: None, from_pos: None, to_pos: None, candidate_id: None }).await?;
-            let detail = format!("window {key}: refused {tries} times ({})", why.chars().take(300).collect::<String>());
-            ledger::finish_run(pool, run, "skipped", None, 0, 0, Some(&detail)).await?;
-            Ret::Id(run)
+            let machine = filed_from.context("only a forwarded filing can record a skipped window")?;
+            sqlx::query("INSERT OR IGNORE INTO learner_skipped_windows (machine, window, tries, reason, skipped_at) VALUES (?1, ?2, ?3, ?4, ?5)")
+                .bind(machine).bind(key).bind(tries).bind(why.chars().take(300).collect::<String>()).bind(crate::timestamp::now())
+                .execute(&mut *conn).await?;
+            Ret::None
         }
     })
 }
@@ -336,6 +340,8 @@ struct Pending {
     parts: Vec<Filing>,
     /// How many times the primary refused the window.
     tries: i64,
+    #[serde(default)]
+    skip_reason: Option<String>,
 }
 
 fn pending_key(window: &str) -> String {
@@ -349,31 +355,44 @@ impl Forward<'_> {
     /// after [`MAX_TRIES`] the window is skipped: the primary records it,
     /// this machine moves its position past it.
     async fn send_pending(&self, mut p: Pending) -> Result<()> {
-        for part in &p.parts {
-            let id = filing_id(self.node, &format!("{}#{}", p.key, part.part), p.tries);
-            let a = self.sender.send(&id, part).await?;
-            let refused = if a.repeated && a.outcome.stderr.contains("ran this request earlier") {
-                Some("the primary ran an earlier send of this part but kept no outcome".to_string())
-            } else if a.outcome.code != 0 {
-                Some(a.outcome.stderr.trim().chars().take(300).collect())
-            } else {
-                None
-            };
-            if let Some(why) = refused {
+        if p.skip_reason.is_none() {
+            for part in &p.parts {
+                let id = filing_id(self.node, &format!("{}#{}", p.key, part.part), p.tries);
+                let refused = if serde_json::to_vec(part)?.len() > crate::swarm::forward::MAX_STDIN_BYTES {
+                    Some("a single write exceeds the forwarding size limit".to_string())
+                } else {
+                    let a = self.sender.send(&id, part).await?;
+                    if a.repeated && a.outcome.stderr.contains("ran this request earlier") {
+                        Some("the primary ran an earlier send of this part but kept no outcome".to_string())
+                    } else if a.outcome.code != 0 {
+                        Some(a.outcome.stderr.trim().chars().take(300).collect())
+                    } else {
+                        None
+                    }
+                };
+                let Some(why) = refused else { continue };
                 p.tries += 1;
                 if p.tries >= MAX_TRIES {
-                    let skip = Filing { key: p.key.clone(), writes: vec![Write::WindowSkipped { key: p.key.clone(), tries: p.tries, why: why.clone() }], part: 0, parts: 1, first_index: 0, first_ph: -1 };
-                    let id = filing_id(self.node, &format!("{}#skipped", p.key), 0);
-                    let a = self.sender.send(&id, &skip).await?;
-                    if a.outcome.code != 0 && !a.repeated {
-                        bail!("the primary refused the record of skipped window {}: {}", p.key, a.outcome.stderr.trim());
-                    }
-                    self.keep_positions(&p).await?;
-                    crate::chore_state::delete_watermark(self.ws, &pending_key(&p.key)).await?;
-                    return Ok(());
+                    p.skip_reason = Some(why.clone());
                 }
                 crate::chore_state::set_watermark(self.ws, &pending_key(&p.key), &serde_json::to_string(&p)?).await?;
-                bail!("the primary refused window {} ({why}); it is sent again at the next run (try {} of {MAX_TRIES})", p.key, p.tries);
+                if p.skip_reason.is_none() {
+                    bail!("the primary refused window {} ({why}); it is sent again at the next run (try {} of {MAX_TRIES})", p.key, p.tries);
+                }
+                break;
+            }
+        }
+        if let Some(why) = &p.skip_reason {
+            let key = format!("{}#skipped", p.key);
+            let skip = Filing {
+                key: key.clone(),
+                writes: vec![Write::WindowSkipped { key: p.key.clone(), tries: p.tries, why: why.clone() }],
+                part: 0, parts: 1, first_index: 0, first_ph: -1,
+            };
+            let id = filing_id(self.node, &key, 0);
+            let a = self.sender.send(&id, &skip).await?;
+            if a.outcome.code != 0 {
+                bail!("the primary refused the record of skipped window {}: {}", p.key, a.outcome.stderr.trim());
             }
         }
         self.keep_positions(&p).await?;
@@ -439,7 +458,7 @@ impl Filer for Forward<'_> {
             Some(v) => serde_json::from_str::<Pending>(&v).map(|p| p.tries).unwrap_or(0),
             None => 0,
         };
-        let pending = Pending { key: key.to_string(), parts: split(key, writes), tries };
+        let pending = Pending { key: key.to_string(), parts: split(key, writes), tries, skip_reason: None };
         crate::chore_state::set_watermark(self.ws, &pending_key(key), &serde_json::to_string(&pending)?).await?;
         self.send_pending(pending).await
     }
@@ -463,6 +482,10 @@ impl Filer for Forward<'_> {
         true
     }
 
+    fn node(&self) -> Option<&str> {
+        Some(self.node)
+    }
+
     async fn own_position(&self, session_id: &str) -> Option<(i64, Option<i64>)> {
         let v = crate::chore_state::watermark(self.ws, &pos_key(session_id)).await.ok().flatten()?;
         match serde_json::from_str::<Write>(&v).ok()? {
@@ -470,6 +493,24 @@ impl Filer for Forward<'_> {
             _ => None,
         }
     }
+}
+
+/// Separate a worker's ledger and review marks from local session IDs.
+pub fn worker_session_id(node: &str, session: &str) -> String {
+    format!("swarm:{}:{node}:{session}", node.len())
+}
+
+pub fn worker_ledger(node: &str, rows: &mut std::collections::HashMap<String, ledger::LedgerRow>) {
+    let prefix = worker_session_id(node, "");
+    let mut scoped = Vec::new();
+    rows.retain(|id, row| {
+        if let Some(session) = id.strip_prefix(&prefix) {
+            row.session_id = session.to_owned();
+            scoped.push((session.to_owned(), row.clone()));
+        }
+        !id.starts_with("swarm:")
+    });
+    rows.extend(scoped);
 }
 
 /// A worker's ledger: the replica's rows with this machine's own copy of
@@ -539,8 +580,21 @@ fn checked(w: &Write) -> std::result::Result<Write, String> {
         ev.agent_message = None;
     };
     match &mut w {
-        Write::SuggestionCreate { s } | Write::SuggestionRevise { s, .. } => s.evidence.iter_mut().for_each(unverified),
-        Write::SuggestionEvidence { ev, .. } => unverified(ev),
+        Write::SuggestionCreate { s } | Write::SuggestionRevise { s, .. } => {
+            if !matches!(s.origin, SuggestionOrigin::Live | SuggestionOrigin::Backfill | SuggestionOrigin::Candidate) {
+                return Err("a worker's pass files skills only from the sweep or candidate workflow".into());
+            }
+            if s.evidence.iter().any(|e| !matches!(e.source, EvidenceSource::Transcript | EvidenceSource::Index)) {
+                return Err("a worker's pass files skill evidence only from transcripts".into());
+            }
+            s.evidence.iter_mut().for_each(unverified);
+        }
+        Write::SuggestionEvidence { ev, .. } => {
+            if !matches!(ev.source, EvidenceSource::Transcript | EvidenceSource::Index) {
+                return Err("a worker's pass files skill evidence only from transcripts".into());
+            }
+            unverified(ev);
+        }
         Write::KnowledgeCreate { s, .. } => {
             if s.origin != super::knowledge::KnowledgeOrigin::Learner {
                 return Err(format!("a worker's pass files knowledge only with origin learner, not {}", s.origin.as_str()));
@@ -558,14 +612,8 @@ fn checked(w: &Write) -> std::result::Result<Write, String> {
     Ok(w)
 }
 
-/// Replay `filing` (one part of a window) on this node (the primary) in
-/// order: each placeholder id becomes the id its write got here; a write
-/// that names a placeholder whose write failed is skipped; a suggestion
-/// records `from_machine` (it then waits for the operator: H4). M6: each
-/// write's result is journalled (`learner_filings`, by the machine, the
-/// window and the write's index); a part sent again skips the journalled
-/// writes and uses their ids, so a stop in the middle repeats at most the
-/// one write whose journal row it did not reach.
+/// Stage the part, then publish the whole window once all parts arrive.
+/// The writes, their provenance and the replay journal commit together.
 pub async fn apply_filing(
     pool: &SqlitePool,
     ws: &Path,
@@ -575,21 +623,69 @@ pub async fn apply_filing(
     filing: &Filing,
     from_machine: &str,
 ) -> Result<Replayed> {
-    let mut map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    use sqlx::Acquire;
+
+    if filing.parts == 0 || filing.part >= filing.parts {
+        bail!("invalid filing part number");
+    }
+    if filing.writes.iter().any(|w| matches!(w, Write::WindowSkipped { .. })) {
+        match filing.writes.as_slice() {
+            [Write::WindowSkipped { key, tries, .. }] if *tries == MAX_TRIES
+                && filing.parts == 1 && filing.key == format!("{key}#skipped") => {}
+            _ => bail!("a skipped window must be its own filing"),
+        }
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let skipped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM learner_skipped_windows WHERE machine = ?1 AND window = ?2)")
+        .bind(from_machine).bind(&filing.key).fetch_one(&mut *tx).await?;
+    if skipped {
+        tx.rollback().await?;
+        return Ok(Replayed::default());
+    }
+    let payload = serde_json::to_string(filing)?;
+    sqlx::query("INSERT OR IGNORE INTO learner_filing_parts (machine, window, part, payload) VALUES (?1, ?2, ?3, ?4)")
+        .bind(from_machine).bind(&filing.key).bind(filing.part).bind(&payload)
+        .execute(&mut *tx).await?;
+    let staged: String = sqlx::query_scalar("SELECT payload FROM learner_filing_parts WHERE machine = ?1 AND window = ?2 AND part = ?3")
+        .bind(from_machine).bind(&filing.key).bind(filing.part).fetch_one(&mut *tx).await?;
+    if staged != payload {
+        bail!("filing disagrees with the staged part");
+    }
+    let parts: Vec<String> = sqlx::query_scalar("SELECT payload FROM learner_filing_parts WHERE machine = ?1 AND window = ?2 ORDER BY part")
+        .bind(from_machine).bind(&filing.key).fetch_all(&mut *tx).await?;
+    if parts.iter().any(|part| serde_json::from_str::<Filing>(part).map_or(true, |p| p.parts != filing.parts))
+    {
+        bail!("filing disagrees with the staged parts");
+    }
+    if parts.len() < filing.parts as usize {
+        tx.commit().await?;
+        return Ok(Replayed::default());
+    }
+    let mut writes = Vec::new();
+    let mut next_ph = -1;
+    for (i, payload) in parts.iter().enumerate() {
+        let part: Filing = serde_json::from_str(payload)?;
+        if part.part as usize != i || part.first_index != writes.len() || part.first_ph != next_ph {
+            bail!("filing parts do not form one window");
+        }
+        next_ph -= part.writes.iter().filter(|w| takes_placeholder(w)).count() as i64;
+        writes.extend(part.writes);
+    }
+    let mut map: std::collections::HashMap<i64, (usize, i64)> = std::collections::HashMap::new();
     let journal: Vec<(i64, Option<i64>, Option<i64>, i64)> = sqlx::query_as("SELECT idx, ph, ret, ok FROM learner_filings WHERE machine = ?1 AND window = ?2")
         .bind(from_machine)
         .bind(&filing.key)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
-    for (_, ph, ret, ok) in &journal {
+    for (idx, ph, ret, ok) in &journal {
         if let (Some(p), Some(r), 1) = (ph, ret, ok) {
-            map.insert(*p, *r);
+            map.insert(*p, (*idx as usize, *r));
         }
     }
-    let mut ph = filing.first_ph;
+    let mut ph = -1;
     let mut out = Replayed::default();
-    for (i, w) in filing.writes.iter().enumerate() {
-        let idx = (filing.first_index + i) as i64;
+    for (i, w) in writes.iter().enumerate() {
+        let idx = i as i64;
         crate::swarm::gate::control_unit(ws).map_err(|refusal| crate::swarm::gate::Waits { kind: crate::swarm::gate::ActionKind::ControlTick, refusal })?;
         // The placeholder this write would have got on the worker.
         let own = takes_placeholder(w).then(|| {
@@ -614,34 +710,44 @@ pub async fn apply_filing(
                 .bind(ret)
                 .bind(ok as i64)
                 .bind(crate::timestamp::now())
-                .execute(pool)
         };
         let mut w = match checked(w) {
             Ok(w) => w,
             Err(why) => {
-                note(false, None).await?;
+                note(false, None).execute(&mut *tx).await?;
                 out.failed.push(format!("{}: {why}", kind(w)));
                 continue;
             }
         };
+        match &mut w {
+            Write::LedgerAdvance { session_id, .. }
+            | Write::LedgerFailure { session_id, .. }
+            | Write::LedgerSize { session_id, .. }
+            | Write::MarkOwn { session_id }
+            | Write::SessionMark { session_id, .. } => *session_id = worker_session_id(from_machine, session_id),
+            _ => {}
+        }
         let mut named_failed = false;
         {
-            let fix = |id: &mut i64, failed: &mut bool| {
+            let fix = |id: &mut i64, failed: &mut bool, accepts: fn(&Write) -> bool| {
                 if *id < 0 {
                     match map.get(id) {
-                        Some(real) => *id = *real,
-                        None => *failed = true,
+                        Some((index, real)) if writes.get(*index).is_some_and(accepts) => *id = *real,
+                        _ => *failed = true,
                     }
                 }
             };
             match &mut w {
-                Write::RunFinish { run, .. } => fix(run, &mut named_failed),
-                Write::SuggestionEvidence { id, .. } | Write::SuggestionRevise { id, .. } | Write::CandidateEvidence { id, .. } => fix(id, &mut named_failed),
+                Write::RunFinish { run, .. } => fix(run, &mut named_failed, |w| matches!(w, Write::RunStart { .. })),
+                Write::SuggestionEvidence { id, .. } | Write::SuggestionRevise { id, .. } => {
+                    fix(id, &mut named_failed, |w| matches!(w, Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. }));
+                }
+                Write::CandidateEvidence { id, .. } => fix(id, &mut named_failed, |w| matches!(w, Write::CandidateRecord { .. })),
                 Write::KnowledgeFinish { run, suggestion, .. } => {
-                    fix(run, &mut named_failed);
+                    fix(run, &mut named_failed, |w| matches!(w, Write::KnowledgeStart { .. }));
                     if let Some(s) = suggestion.as_mut() {
                         if *s < 0 {
-                            *suggestion = map.get(s).copied();
+                            fix(s, &mut named_failed, |w| matches!(w, Write::KnowledgeCreate { .. }));
                         }
                     }
                 }
@@ -649,33 +755,37 @@ pub async fn apply_filing(
             }
         }
         if named_failed {
-            note(false, None).await?;
+            note(false, None).execute(&mut *tx).await?;
             out.failed.push(format!("{}: names a write that failed", kind(&w)));
             continue;
         }
-        match apply_one(pool, ws, roots, profiles, max_chars, &w).await {
+        let mut write = tx.begin().await?;
+        match apply_one(&mut write, ws, roots, profiles, max_chars, &w, Some(from_machine)).await {
             Ok(r) => {
                 out.applied += 1;
                 if let Some(p) = own {
-                    map.insert(p, r.id());
+                    map.insert(p, (i, r.id()));
                 }
                 match (&w, &r) {
                     (Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. }, Ret::Id(id)) => {
-                        sqlx::query("UPDATE suggestions SET from_machine = ?2 WHERE id = ?1").bind(id).bind(from_machine).execute(pool).await?;
+                        sqlx::query("UPDATE suggestions SET from_machine = ?2 WHERE id = ?1").bind(id).bind(from_machine).execute(&mut *write).await?;
                     }
                     (Write::KnowledgeCreate { .. }, Ret::Id(id)) => {
-                        sqlx::query("UPDATE knowledge_suggestions SET from_machine = ?2 WHERE id = ?1").bind(id).bind(from_machine).execute(pool).await?;
+                        sqlx::query("UPDATE knowledge_suggestions SET from_machine = ?2 WHERE id = ?1").bind(id).bind(from_machine).execute(&mut *write).await?;
                     }
                     _ => {}
                 }
-                note(true, own.map(|_| r.id())).await?;
+                write.commit().await?;
+                note(true, own.map(|_| r.id())).execute(&mut *tx).await?;
             }
             Err(e) => {
-                note(false, None).await?;
+                write.rollback().await?;
+                note(false, None).execute(&mut *tx).await?;
                 out.failed.push(format!("{}: {e:#}", kind(&w)));
             }
         }
     }
+    tx.commit().await?;
     Ok(out)
 }
 
@@ -959,7 +1069,7 @@ mod tests {
             assert_eq!(evs, 2, "the evidence went to the real id");
             let runs: Vec<(String, String)> = sqlx::query_as("SELECT session_id, outcome FROM review_runs").fetch_all(&ppool).await.unwrap();
             assert_eq!(runs, vec![("sess-w".to_string(), "ok".to_string())], "the run's end found its start");
-            let pos: i64 = sqlx::query_scalar("SELECT position FROM reviewed_sessions WHERE session_id = 'sess-w'").fetch_one(&ppool).await.unwrap();
+            let pos: i64 = sqlx::query_scalar("SELECT position FROM reviewed_sessions WHERE session_id = ?1").bind(worker_session_id("node-w", "sess-w")).fetch_one(&ppool).await.unwrap();
             assert_eq!(pos, 10);
             assert_eq!(f.own_position("sess-w").await, Some((10, Some(500))), "the worker's own copy");
             // The overlay: a replica without the row still gives the position.
@@ -1006,6 +1116,111 @@ mod tests {
         })
         .await
         .expect("time limit");
+    }
+
+    #[tokio::test]
+    async fn a_filing_publishes_only_after_the_last_part_and_replays_once() {
+        let (_tmp, ws, pool, roots) = store().await;
+        let first = Filing {
+            key: "live:session:0..10".into(),
+            writes: vec![Write::SuggestionCreate { s: sugg("service-deploy") }],
+            part: 0, parts: 2, first_index: 0, first_ph: -1,
+        };
+        let last = Filing {
+            writes: vec![Write::SuggestionEvidence { id: -1, ev: ev("later") }],
+            part: 1, first_index: 1, first_ph: -2,
+            ..first.clone()
+        };
+        async fn counts(pool: &SqlitePool) -> (i64, i64) {
+            sqlx::query_as("SELECT (SELECT COUNT(*) FROM suggestions), (SELECT COUNT(*) FROM suggestion_evidence)")
+                .fetch_one(pool).await.unwrap()
+        }
+        apply_filing(&pool, &ws, &roots, &[], 8_000, &first, "node-w").await.unwrap();
+        assert_eq!(counts(&pool).await, (0, 0));
+        pool.close().await;
+        let pool = super::super::open(&ws).await.unwrap();
+        sqlx::query("CREATE TRIGGER stop_filing BEFORE INSERT ON learner_filings WHEN NEW.idx = 1
+                     BEGIN SELECT RAISE(ABORT, 'stop filing'); END")
+            .execute(&pool).await.unwrap();
+        assert!(apply_filing(&pool, &ws, &roots, &[], 8_000, &last, "node-w").await.is_err());
+        assert_eq!(counts(&pool).await, (0, 0));
+        sqlx::query("DROP TRIGGER stop_filing").execute(&pool).await.unwrap();
+        for part in [&last, &first, &last] {
+            let replay = apply_filing(&pool, &ws, &roots, &[], 8_000, part, "node-w").await.unwrap();
+            assert_eq!(replay.applied, 2);
+            assert!(replay.failed.is_empty());
+            assert_eq!(counts(&pool).await, (1, 2));
+        }
+    }
+
+    #[test]
+    fn a_large_window_is_split_with_contiguous_indexes_and_placeholder_ids() {
+        let mut s = sugg("service-deploy");
+        s.draft = "x".repeat(PART_MAX_BYTES * 2 / 3);
+        let writes = vec![Write::SuggestionCreate { s: s.clone() }, Write::SuggestionCreate { s }];
+        let parts = split("live:s:0..10", writes);
+        assert_eq!(parts.len(), 2);
+        for (i, part) in parts.iter().enumerate() {
+            assert_eq!((part.part, part.parts, part.first_index, part.first_ph), (i as u32, 2, i, -1 - i as i64));
+            assert!(serde_json::to_vec(part).unwrap().len() <= crate::swarm::forward::MAX_STDIN_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_write_is_skipped_once_after_three_tries() {
+        let (_tmp, ws, pool, roots) = store().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake { primary: Some((ws.clone(), pool.clone(), roots)), sent: Mutex::new(vec![]), fail: Mutex::new(false), partial: Mutex::new(false) };
+        let f = Forward::new(tmp.path(), "node-w", &fake, Default::default());
+        let writer = Writer { pool: &pool, filer: Some(&f) };
+        let oversized = Write::Corrections { profile: "p".into(), session_id: "s".into(), quotes: vec!["x".repeat(crate::swarm::forward::MAX_STDIN_BYTES)] };
+        let mark = ledger::Mark { position: 10, file_size: None, head_hash: None, text_turns: None };
+        f.file(oversized).await.unwrap();
+        writer.advance("s", Source::Transcript, None, &mark, Outcome::Reviewed, None).await.unwrap();
+        assert!(f.end_window("live:s:0..10").await.is_err());
+        assert!(f.resend_pending().await.is_err());
+        assert_eq!(f.own_position("s").await, None);
+        f.resend_pending().await.unwrap();
+        f.resend_pending().await.unwrap();
+        assert_eq!(f.own_position("s").await, Some((10, None)));
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM learner_skipped_windows")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 1);
+        use crate::needs_you::Source as _;
+        let skipped = crate::needs_you::sources::LearnerSkipped { workspace_root: ws };
+        assert_eq!(skipped.pending().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_filing_stamps_the_sender_and_clears_evidence_claims() {
+        let (_tmp, ws, pool, roots) = store().await;
+        let part = split("live:s:0..10", vec![Write::SuggestionCreate { s: sugg("service-deploy") }]).pop().unwrap();
+        let replay = apply_filing(&pool, &ws, &roots, &[], 8_000, &part, "node-w").await.unwrap();
+        assert_eq!(replay.applied, 1);
+        let forged = Write::KnowledgeCreate {
+            profile: "project".into(),
+            s: NewKnowledgeSuggestion {
+                profile: "project".into(),
+                kind: knowledge::KnowledgeKind::Change,
+                draft: "draft".into(),
+                rationale: "purported work log".into(),
+                origin: knowledge::KnowledgeOrigin::Worklog,
+                expected_base: None,
+                evidence: vec![],
+            },
+        };
+        let part = split("sessions:s:10", vec![forged]).pop().unwrap();
+        let replay = apply_filing(&pool, &ws, &roots, &[], 8_000, &part, "node-w").await.unwrap();
+        assert_eq!(replay.applied, 0);
+        assert!(replay.failed[0].contains("only with origin learner"));
+        let stamp: (String, String, Option<i64>) = sqlx::query_as(
+            "SELECT s.from_machine, e.session_kind, e.agent_message FROM suggestions s JOIN suggestion_evidence e ON e.suggestion_id = s.id"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(stamp, ("node-w".into(), "unknown".into(), None));
+        let decision = super::super::apply::decide_skill(&ws, &pool, &Default::default(), &roots, 1, None).await.unwrap();
+        assert!(matches!(decision, super::super::apply::Decision::Waits(super::super::apply::WaitReason::Forwarded, reason)
+            if reason.contains("filed from node node-w")));
     }
 
     /// The filing's wire form is closed: an unknown write or field is refused.

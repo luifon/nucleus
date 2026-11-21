@@ -10091,6 +10091,9 @@ message and fires no reminder.
 | skill_learner.db | `trusted_files` | both kept | a path only the returning node recorded is added; for a path both have, the primary's record stays (a record for other content fails the check, which is safe) |
 | skill_learner.db | `skill_uses` | both kept | the record of skill use on either node |
 | skill_learner.db | `skill_use_unknown` | primary wins | derived from other rows or from outside data; the primary computes its own |
+| skill_learner.db | `learner_filing_parts` | primary wins | staged parts of a forwarded learner window |
+| skill_learner.db | `learner_filings` | primary wins | the primary's replay journal for forwarded learner windows |
+| skill_learner.db | `learner_skipped_windows` | primary wins | forwarded learner windows skipped after repeated refusals |
 | skill_learner.db | `reviewed_sessions` | primary wins | the learner's progress over the primary's own transcripts |
 | skill_learner.db | `profile_sessions` | primary wins | derived from other rows or from outside data; the primary computes its own |
 | skill_learner.db | `candidates` | primary wins | candidate workflows the primary's learner rebuilds |
@@ -11064,6 +11067,70 @@ uses; it has no test of its own here.
 With `[swarm] enabled = false`: none. With it on: `memory/swarm.db`
 migration 7; the settings `reconcile_agent_runs` and `held_every`; both
 nodes need this build.
+
+## Package S11, fix round
+
+The reconciliation session uses the one-shot profile with tools, MCP
+servers and slash commands disabled. With a certain base, the agent
+decides only changes to single-row skill suggestions, knowledge
+suggestions and monthly agent review items. A return without a certain
+base goes to the operator. Decisions carry their inverse in the target
+database. Updates check the primary row they were based on. Undo checks
+the complete after-image as it was written, and final states with a known order
+cannot move to an earlier state.
+
+The agent step runs outside the report loop with a timeout. A pass
+groups records into briefs by size. A failed start uses the pass and
+moves the affected records to the operator. The primary starts after a
+quiet interval. If sending pauses longer than that interval, late records
+may use another pass or go directly to the operator. The state walk exercises
+pending → in-run → applied, in-run → operator after an action becomes
+unavailable, operator → applied, applied → operator after undo, and
+decided → applied after a restart. The return test exercises reopening
+under the same node and term. Needs-you uses that return ID.
+
+The object rules keep the primary version of a shared run and save the
+returning version as evidence. A returning-only run is blocked with
+“returned from another node” and its child references follow the mapped
+IDs. Rows still arrive separately, so a blocked root may be visible
+before its children. The same limitation applies to other objects
+handled by row decisions. A child whose parent cannot be identified in
+ten minutes goes to the operator.
+
+A worker keeps a window and sends its parts in order. The primary stages
+the parts, then applies the writes, source stamps and replay journal in
+one SQLite transaction when the final part arrives. The worker advances
+only after the answer or a recorded skip. Three refusals produce one
+skipped-window entry. A suggestion from this path waits for the operator
+with the filing node named and the source claims unverified. Forwarded ledger
+positions and review marks use IDs scoped to the filing node. Review
+finishes use the ID from the matching start in the same window. A
+repeated filing uses the journal and does not add evidence or repeat a
+review run.
+
+Keep session transcripts and their index on the machine where the
+session ran. The sweep compares the recorded start directory with its
+workspace and skips a transcript from a different workspace. Identical
+paths and older transcripts without a start directory do not identify
+the machine. Profile-session discovery also depends on local transcript
+storage.
+
+### Linux verification
+
+The full workspace command stopped at
+`backup::guard::tests::local_probe_refuses_the_root_filesystem`. All
+three isolated attempts hit `error[E0308]: expected &Policy, found &str`.
+The test is compiled only on Linux.
+
+The run excluding `backup` ran all core and dashboard integration
+binaries. The generations process-table test failed once with
+`ExecutableFileBusy (Text file busy)` and passed all three isolated
+attempts. The timing failure was observed on Linux.
+
+Six work pipeline fixtures failed on all three isolated attempts with
+`usage: git update-ref` and an empty object ID. They all passed after
+setting a temporary Git author and committer identity for the test
+process. The fixtures use Git on both Linux and macOS.
 
 ## Join of the final S6, S10 and S11 commits with S3 and S7
 

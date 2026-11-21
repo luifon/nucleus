@@ -497,16 +497,28 @@ pub async fn create(
     profile: &Profile,
     s: &NewKnowledgeSuggestion,
 ) -> Result<i64> {
+    let mut conn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = create_in(&mut conn, workspace_root, limit_chars, profile, s).await?;
+    conn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn create_in(
+    conn: &mut sqlx::SqliteConnection,
+    workspace_root: &Path,
+    limit_chars: usize,
+    profile: &Profile,
+    s: &NewKnowledgeSuggestion,
+) -> Result<i64> {
     if s.profile != profile.name {
         bail!("the suggestion names `{}` but the profile is `{}`", s.profile, profile.name);
     }
     let prepared = prepare(workspace_root, limit_chars, profile, s.kind, &s.draft, s.expected_base.as_deref())
         .map_err(|issues| anyhow!("the knowledge draft for `{}` is not valid: {}", s.profile, issues.join("; ")))?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let pending: Option<i64> =
         sqlx::query_scalar("SELECT id FROM knowledge_suggestions WHERE profile = ?1 AND status = 'pending'")
             .bind(&s.profile)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
     if let Some(id) = pending {
         bail!("knowledge suggestion #{id} for `{}` is already pending", s.profile);
@@ -523,12 +535,11 @@ pub async fn create(
     .bind(&prepared.base_hash)
     .bind(s.origin.as_str())
     .bind(&now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     for e in &s.evidence {
-        insert_evidence(&mut tx, id, e).await?;
+        insert_evidence(conn, id, e).await?;
     }
-    tx.commit().await?;
     Ok(id)
 }
 
@@ -1000,18 +1011,35 @@ pub async fn counts(pool: &SqlitePool, profile: &str) -> Result<Vec<(String, i64
 
 /// Record one knowledge review run; returns its id.
 pub async fn start_review(pool: &SqlitePool, profile: &str, pass: &str) -> Result<i64> {
+    let mut conn = pool.acquire().await?;
+    start_review_in(&mut conn, profile, pass).await
+}
+
+pub(crate) async fn start_review_in(conn: &mut sqlx::SqliteConnection, profile: &str, pass: &str) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "INSERT INTO knowledge_reviews (profile, pass, outcome, started_at) VALUES (?1, ?2, 'running', ?3) RETURNING id",
     )
     .bind(profile)
     .bind(pass)
     .bind(crate::timestamp::now())
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?)
 }
 
 pub async fn finish_review(
     pool: &SqlitePool,
+    run: i64,
+    outcome: &str,
+    suggestion: Option<i64>,
+    cursor: Option<&str>,
+    detail: Option<&str>,
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    finish_review_in(&mut conn, run, outcome, suggestion, cursor, detail).await
+}
+
+pub(crate) async fn finish_review_in(
+    conn: &mut sqlx::SqliteConnection,
     run: i64,
     outcome: &str,
     suggestion: Option<i64>,
@@ -1027,7 +1055,7 @@ pub async fn finish_review(
     .bind(cursor)
     .bind(detail.map(|d| clip(d, 4000)))
     .bind(crate::timestamp::now())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

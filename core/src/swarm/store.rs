@@ -225,6 +225,14 @@ crate::migrate::Migration {
         ALTER TABLE held_records_new RENAME TO held_records",
     ),
 },
+crate::migrate::Migration {
+    version: 11,
+    name: "adr049-s11fix-object-waits-and-pass-cutoff",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE held_records ADD COLUMN missing_parent_since INTEGER;
+         ALTER TABLE agent_runs ADD COLUMN last_record INTEGER NOT NULL DEFAULT 0",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

@@ -1129,7 +1129,12 @@ async fn property_run(seed: u64, ops: usize) {
         if state::returning(p).unwrap().is_some() {
             let pool = crate::db::open_read_only(&p.join(super::store::DB_PATH)).await.unwrap();
             let open: Vec<(String, String, String)> = sqlx::query_as("SELECT tbl, state, COALESCE(reason, '') FROM change_records WHERE state != 'closed' LIMIT 4").fetch_all(&pool).await.unwrap_or_default();
-            panic!("seed {seed}: {} is still returning; open records {open:?}", names[i]);
+            let primary_store = super::store::open(&paths[primary]).await.unwrap();
+            let held: Vec<(String, String, Option<String>)> =
+                sqlx::query_as("SELECT tbl, state, error FROM held_records WHERE state != 'applied' LIMIT 8")
+                    .fetch_all(&primary_store).await.unwrap();
+            primary_store.close().await;
+            panic!("seed {seed}: {} is still returning; open records {open:?}; primary held records {held:?}", names[i]);
         }
     }
     let p = &paths[primary];

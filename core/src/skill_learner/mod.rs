@@ -491,6 +491,26 @@ crate::migrate::Migration {
             PRIMARY KEY (machine, window, idx)
         )",
     ),
+}, crate::migrate::Migration {
+    version: 18,
+    name: "adr049-s11fix-filing-parts",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE learner_filing_parts (
+            machine TEXT NOT NULL,
+            window TEXT NOT NULL,
+            part INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (machine, window, part)
+        );
+        CREATE TABLE learner_skipped_windows (
+            machine TEXT NOT NULL,
+            window TEXT NOT NULL,
+            tries INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            skipped_at TEXT NOT NULL,
+            PRIMARY KEY (machine, window)
+        )",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

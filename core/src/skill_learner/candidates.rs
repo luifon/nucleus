@@ -143,6 +143,19 @@ pub async fn record(
     skill: Option<&str>,
     ev: &CandidateEvidence,
 ) -> Result<Recorded> {
+    let mut conn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = record_in(&mut conn, name, description, skill, ev).await?;
+    conn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn record_in(
+    conn: &mut sqlx::SqliteConnection,
+    name: &str,
+    description: &str,
+    skill: Option<&str>,
+    ev: &CandidateEvidence,
+) -> Result<Recorded> {
     if !valid_name(name) {
         bail!("candidate name {name:?} is not a class-level kebab-case name");
     }
@@ -159,10 +172,9 @@ pub async fn record(
         bail!("evidence date {:?} is not YYYY-MM-DD", ev.local_date);
     }
     let now = crate::timestamp::now();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let open: Option<i64> = sqlx::query_scalar("SELECT id FROM candidates WHERE name = ?1 AND status = 'open'")
         .bind(name)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
     let out = match open {
         Some(id) => {
@@ -170,10 +182,10 @@ pub async fn record(
                 sqlx::query("UPDATE candidates SET skill = ?2 WHERE id = ?1 AND skill IS NULL")
                     .bind(id)
                     .bind(s)
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
             }
-            if insert_evidence(&mut tx, id, ev, &now).await? { Recorded::Evidence(id) } else { Recorded::Unchanged(id) }
+            if insert_evidence(conn, id, ev, &now).await? { Recorded::Evidence(id) } else { Recorded::Unchanged(id) }
         }
         None => {
             let id: i64 = sqlx::query_scalar(
@@ -184,32 +196,36 @@ pub async fn record(
             .bind(&description)
             .bind(skill)
             .bind(&now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?;
-            insert_evidence(&mut tx, id, ev, &now).await?;
+            insert_evidence(conn, id, ev, &now).await?;
             Recorded::Opened(id)
         }
     };
-    tx.commit().await?;
     Ok(out)
 }
 
 /// Add evidence to open candidate `id`. Refused when it is not open.
 pub async fn add_evidence(pool: &SqlitePool, id: i64, ev: &CandidateEvidence) -> Result<Recorded> {
+    let mut conn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = add_evidence_in(&mut conn, id, ev).await?;
+    conn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn add_evidence_in(conn: &mut sqlx::SqliteConnection, id: i64, ev: &CandidateEvidence) -> Result<Recorded> {
     if !valid_date(&ev.local_date) {
         bail!("evidence date {:?} is not YYYY-MM-DD", ev.local_date);
     }
     let now = crate::timestamp::now();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let open: Option<i64> = sqlx::query_scalar("SELECT id FROM candidates WHERE id = ?1 AND status = 'open'")
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
     if open.is_none() {
         bail!("candidate #{id} is not open");
     }
-    let added = insert_evidence(&mut tx, id, ev, &now).await?;
-    tx.commit().await?;
+    let added = insert_evidence(conn, id, ev, &now).await?;
     Ok(if added { Recorded::Evidence(id) } else { Recorded::Unchanged(id) })
 }
 

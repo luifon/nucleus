@@ -143,6 +143,19 @@ pub async fn advance(
     outcome: Outcome,
     signals: Option<&str>,
 ) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    advance_in(&mut conn, session_id, source, agent, mark, outcome, signals).await
+}
+
+pub(crate) async fn advance_in(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    source: Source,
+    agent: Option<&str>,
+    mark: &Mark<'_>,
+    outcome: Outcome,
+    signals: Option<&str>,
+) -> Result<()> {
     debug_assert!(outcome != Outcome::Failed);
     let reviewed = i64::from(outcome == Outcome::Reviewed);
     sqlx::query(
@@ -168,7 +181,7 @@ pub async fn advance(
     .bind(crate::timestamp::now())
     .bind(mark.head_hash)
     .bind(mark.text_turns)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -178,6 +191,17 @@ pub async fn advance(
 /// consecutive failures now recorded.
 pub async fn record_failure(
     pool: &SqlitePool,
+    session_id: &str,
+    source: Source,
+    agent: Option<&str>,
+    position: i64,
+) -> Result<i64> {
+    let mut conn = pool.acquire().await?;
+    record_failure_in(&mut conn, session_id, source, agent, position).await
+}
+
+pub(crate) async fn record_failure_in(
+    conn: &mut sqlx::SqliteConnection,
     session_id: &str,
     source: Source,
     agent: Option<&str>,
@@ -196,7 +220,7 @@ pub async fn record_failure(
     .bind(agent)
     .bind(position)
     .bind(crate::timestamp::now())
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(failures)
 }
@@ -204,6 +228,11 @@ pub async fn record_failure(
 /// Record `session_id` as one of the learner's own review sessions, so no
 /// later sweep reviews it.
 pub async fn mark_own(pool: &SqlitePool, session_id: &str) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    mark_own_in(&mut conn, session_id).await
+}
+
+pub(crate) async fn mark_own_in(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO reviewed_sessions (session_id, source, position, outcome, updated_at)
          VALUES (?1, 'transcript', 0, 'own', ?2)
@@ -211,7 +240,7 @@ pub async fn mark_own(pool: &SqlitePool, session_id: &str) -> Result<()> {
     )
     .bind(session_id)
     .bind(crate::timestamp::now())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -249,6 +278,11 @@ pub async fn forget(pool: &SqlitePool, session_id: &str) -> Result<bool> {
 /// position was handled (`reviewed`, `filtered`, `gave-up`) at `position`
 /// changes.
 pub async fn record_size(pool: &SqlitePool, session_id: &str, position: i64, file_size: i64) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    record_size_in(&mut conn, session_id, position, file_size).await
+}
+
+pub(crate) async fn record_size_in(conn: &mut sqlx::SqliteConnection, session_id: &str, position: i64, file_size: i64) -> Result<()> {
     sqlx::query(
         "UPDATE reviewed_sessions SET file_size = ?3, updated_at = ?4
           WHERE session_id = ?1 AND source = 'transcript' AND position = ?2
@@ -258,7 +292,7 @@ pub async fn record_size(pool: &SqlitePool, session_id: &str, position: i64, fil
     .bind(position)
     .bind(file_size)
     .bind(crate::timestamp::now())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -278,6 +312,11 @@ pub struct RunStart<'a> {
 
 /// Insert a `running` review-run row; returns its id.
 pub async fn start_run(pool: &SqlitePool, r: &RunStart<'_>) -> Result<i64> {
+    let mut conn = pool.acquire().await?;
+    start_run_in(&mut conn, r).await
+}
+
+pub(crate) async fn start_run_in(conn: &mut sqlx::SqliteConnection, r: &RunStart<'_>) -> Result<i64> {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO review_runs (pass, session_id, source, from_pos, to_pos, candidate_id, outcome, started_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7) RETURNING id",
@@ -289,7 +328,7 @@ pub async fn start_run(pool: &SqlitePool, r: &RunStart<'_>) -> Result<i64> {
     .bind(r.to_pos)
     .bind(r.candidate_id)
     .bind(crate::timestamp::now())
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(id)
 }
@@ -297,6 +336,19 @@ pub async fn start_run(pool: &SqlitePool, r: &RunStart<'_>) -> Result<i64> {
 /// Close a review-run row.
 pub async fn finish_run(
     pool: &SqlitePool,
+    id: i64,
+    outcome: &str,
+    review_session_id: Option<&str>,
+    created: i64,
+    evidence_added: i64,
+    detail: Option<&str>,
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    finish_run_in(&mut conn, id, outcome, review_session_id, created, evidence_added, detail).await
+}
+
+pub(crate) async fn finish_run_in(
+    conn: &mut sqlx::SqliteConnection,
     id: i64,
     outcome: &str,
     review_session_id: Option<&str>,
@@ -316,7 +368,7 @@ pub async fn finish_run(
     .bind(evidence_added)
     .bind(detail)
     .bind(crate::timestamp::now())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

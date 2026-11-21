@@ -110,6 +110,7 @@ pub const MACHINE_LOCAL: &[(&str, &str, &[&str])] = &[
 pub const NOT_MACHINE_LOCAL: &[(&str, &str)] = &[
     ("session_id", "outside `tasks` and `jobs`: the id of a transcript a row describes (evidence, a review), kept as provenance"),
     ("review_session_id", "the learner's review session, kept as provenance"),
+    ("window", "the learner filing key, shared so a new primary can resume it"),
     ("resolved_path", "a vault path; the vault is the same on every node"),
     ("path", "a vault or skill path; the same on every node"),
 ];
@@ -327,11 +328,47 @@ pub enum Order {
     /// win (`reminders::store::apply_change`).
     Reminder,
     /// A row whose `column` is not in `open` (settled: ended, resolved)
-    /// wins over one whose value is in `open`; between two settled rows the
-    /// primary's stays. The owning module inserts an open row of the
+    /// wins over one whose value is in `open`. Applied WhatsApp plans also
+    /// supersede expiry. Other settled conflicts keep the primary's row.
+    /// The owning module inserts an open row of the
     /// returning node settled (its process ended), so the primary's bot does
     /// not act on it (package S11).
     Settled { column: &'static str, open: &'static [&'static str] },
+}
+
+/// Whether a reconciliation write would reopen a settled row.
+pub(super) fn reopens_final(
+    db: &str,
+    table: &str,
+    before: &serde_json::Map<String, serde_json::Value>,
+    after: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    let state = |row: &serde_json::Map<String, serde_json::Value>, column: &str| {
+        row.get(column).and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
+    let transition = |column: &str| {
+        let current = state(before, column)?;
+        let replacement = match after {
+            None => None,
+            Some(row) => Some(state(row, column)?),
+        };
+        Some((current, replacement))
+    };
+    if db == "skill_learner.db" && matches!(table, "suggestions" | "knowledge_suggestions" | "agent_review_items") {
+        return transition("status").is_some_and(|(current, next)| current != "pending" && next.as_deref().is_none_or(|s| s == "pending"));
+    }
+    match rule_of(db, table).map(|r| r.rule) {
+        Some(Rule::LaterState(Order::Status { column, states })) => transition(column).is_some_and(|(current, next)| {
+            let old = rank(states, Some(&current));
+            let last = states.len() as i64 - 1;
+            old >= 0 && (old == last || (db == "whatsapp.db" && table == "outbound_queue" && current == "failed"))
+                && rank(states, next.as_deref()) < old
+        }),
+        Some(Rule::LaterState(Order::Settled { column, open })) => transition(column).is_some_and(|(current, next)| {
+            !open.contains(&current.as_str()) && next.as_deref().is_none_or(|s| open.contains(&s))
+        }),
+        _ => false,
+    }
 }
 
 /// One table's rule and its reason (the notes' table is this list).
@@ -480,6 +517,8 @@ pub const RULES: &[TableRule] = &[
     r("skill_learner.db", "repo_outputs", Rule::PrimaryWins, DERIVED),
     r("skill_learner.db", "work_log", Rule::PrimaryWins, "the learner's own run log"),
     r("skill_learner.db", "store_meta", Rule::PrimaryWins, "the store's own settings rows"),
+    r("skill_learner.db", "learner_skipped_windows", Rule::PrimaryWins, "forwarded learner windows skipped after repeated refusals"),
+    r("skill_learner.db", "learner_filing_parts", Rule::PrimaryWins, "staged parts of a forwarded filing"),
     r("skill_learner.db", "learner_filings", Rule::PrimaryWins, "the primary's replay journal of forwarded filings"),
     // work.db
     r("work.db", "events", Rule::BothKept, "events of both nodes (the store deduplicates by source and id)"),

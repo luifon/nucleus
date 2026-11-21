@@ -204,6 +204,16 @@ async fn store_decision(ws: &Path, db: &str, id: &str, node: &str, plan: &Plan, 
     r
 }
 
+async fn stored_inverse(ws: &Path, db: &str, id: &str) -> Result<Option<String>> {
+    let pool = crate::db::open_read_only(&ws.join("memory").join(db)).await?;
+    let inverse = sqlx::query_scalar(&format!("SELECT inverse FROM {DECISIONS_TABLE} WHERE record = ?1"))
+        .bind(id)
+        .fetch_one(&pool)
+        .await;
+    pool.close().await;
+    Ok(inverse?)
+}
+
 /// Remove the decision of record `id` from its target database (an undo).
 async fn forget_decision(ws: &Path, db: &str, id: &str) -> Result<()> {
     let pool = crate::db::open(&ws.join("memory").join(db)).await?;
@@ -319,7 +329,15 @@ async fn primary_row(ws: &Path, rec: &ChangeRecord) -> Result<(Option<Map<String
         let row = if rec.key.contains_key("rowid") || rec.key.is_empty() {
             None
         } else {
-            let by: Vec<(String, Value)> = rec.key.clone().into_iter().collect();
+            let mut key = rec.key.clone();
+            if let (Some(origin), [pk]) = (&rec.origin, pk.as_slice()) {
+                if let Some(remote) = origin.key.get(&pk.0) {
+                    if let Some(local) = changes::local_key_of(ws, &rec.db, &rec.table, &origin.node, remote).await {
+                        key.insert(pk.0.clone(), local);
+                    }
+                }
+            }
+            let by: Vec<(String, Value)> = key.into_iter().collect();
             changes::select_row(&mut c, &rec.table, &by).await?
         };
         anyhow::Ok((row, int_pk, max))
@@ -383,7 +401,10 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             }
             Some(primary) => {
                 // A taken integer key: insert under the next free one.
-                if let (Some(k), Op::Insert | Op::Update, None) = (&int_pk, rec.op, &identity) {
+                let independent_key = int_pk.as_ref().filter(|k| {
+                    !rules::refs_of(&rec.db, &rec.table).any(|reference| reference.column == k.as_str())
+                });
+                if let (Some(k), Op::Insert | Op::Update, None) = (independent_key, rec.op, &identity) {
                     let new = max + 1;
                     let mut key = Map::new();
                     key.insert(k.clone(), Value::from(new));
@@ -399,8 +420,9 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
                     out.push(Plan { action: Action::InsertAsNew, forward: Some(fwd), inverse: Some(inv), cannot_undo: None, new_id: old.map(|o| (o, new.to_string())) });
                 }
                 // Replace the primary's row; undo by writing it back.
-                if rec.op != Op::Delete && primary != &after {
-                    let fwd = at(rec.key.clone(), after.clone(), Op::Update, "forward");
+                if rec.op != Op::Delete && primary != &after && !rules::reopens_final(&rec.db, &rec.table, primary, Some(&after)) {
+                    let mut fwd = at(rec.key.clone(), after.clone(), Op::Update, "forward");
+                    fwd.before = Some(primary.clone());
                     let inv = at(rec.key.clone(), primary.clone(), Op::Update, "inverse");
                     out.push(Plan { action: Action::ApplyUpdate, forward: Some(fwd), inverse: Some(inv), cannot_undo: None, new_id: None });
                 }
@@ -580,7 +602,10 @@ async fn settle_decided(ws: &Path, pool: &sqlx::SqlitePool, id: &str) -> Result<
 pub async fn undo(ws: &Path, id: &str) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let r = async {
-        let (state, inverse, cannot_undo, db, ret): (String, Option<String>, Option<String>, String, i64) = sqlx::query_as("SELECT state, inverse, cannot_undo, db, return_id FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
+        let (state, inverse, cannot_undo, db, ret, table): (String, Option<String>, Option<String>, String, i64, String) = sqlx::query_as("SELECT state, inverse, cannot_undo, db, return_id, tbl FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
+        if object_of(&db, &table).is_some() {
+            bail!("a single row of a multi-row object cannot be undone");
+        }
         if state != APPLIED {
             bail!("record {id} has no applied decision");
         }
@@ -894,6 +919,16 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
             out.to_operator += 1;
         }
     }
+    // A stop after ending a run can leave part of its answer unprocessed.
+    out.to_operator += sqlx::query(
+        "UPDATE held_records SET state = 'operator', error = 'the agent run ended before its decision was applied'
+          WHERE return_id = ?1 AND state = 'in_run'
+            AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE id = held_records.run_id AND state = 'running')",
+    )
+    .bind(ret)
+    .execute(pool)
+    .await?
+    .rows_affected() as u32;
     // A running run.
     let running: Vec<(i64, String, String)> =
         sqlx::query_as("SELECT id, task_id, records FROM agent_runs WHERE return_id = ?1 AND state = 'running' ORDER BY id").bind(ret).fetch_all(pool).await?;
@@ -948,21 +983,38 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
     let mut for_agent = Vec::new();
     for text in pending {
         let rec: ChangeRecord = serde_json::from_str(&text)?;
-        if object_of(&rec.db, &rec.table).is_none() {
-            for_agent.push(rec);
-            continue;
-        }
         if permit(ws, local).is_err() {
             return Ok(out);
         }
-        // With no certain base an object's row is the operator's.
         if rec.no_base {
-            to_operator(pool, &rec.id, "no certain base for this return: an object's row is not added or kept by a rule").await?;
+            to_operator(pool, &rec.id, "no certain base for this return").await?;
             out.to_operator += 1;
             continue;
         }
+        if object_of(&rec.db, &rec.table).is_none() {
+            if rules::rule_of(&rec.db, &rec.table).is_some_and(|r| matches!(r.rule, Rule::KeptElseAgent(_))) {
+                for_agent.push(rec);
+            } else {
+                to_operator(pool, &rec.id, "the table has no single-row agent decision rule").await?;
+                out.to_operator += 1;
+            }
+            continue;
+        }
         match object_rule(ws, pool, ret, &node, &rec).await? {
-            ObjectDecision::Wait => {}
+            ObjectDecision::Wait => {
+                let first: i64 = sqlx::query_scalar(
+                    "UPDATE held_records SET missing_parent_since = COALESCE(missing_parent_since, ?2)
+                      WHERE id = ?1 RETURNING missing_parent_since",
+                )
+                .bind(&rec.id)
+                .bind(now_ms())
+                .fetch_one(pool)
+                .await?;
+                if now_ms().saturating_sub(first) >= 600_000 {
+                    to_operator(pool, &rec.id, "the record's object could not be identified after ten minutes").await?;
+                    out.to_operator += 1;
+                }
+            }
             ObjectDecision::Apply { plan, facts } => {
                 let evidence = serde_json::json!({ "record": rec, "decided_by": "code", "facts": facts });
                 if let Some(f) = &facts {
@@ -985,16 +1037,36 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
         let quiet = local.cfg.timing().map(|t| t.held_every * 3).unwrap_or(std::time::Duration::from_secs(90)).as_millis() as i64;
         let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(at_wall), 0) FROM held_records WHERE return_id = ?1").bind(ret).fetch_one(pool).await?;
         let any_running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_runs WHERE return_id = ?1 AND state = 'running'").bind(ret).fetch_one(pool).await?;
-        let passes: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(pass), 0) FROM agent_runs WHERE return_id = ?1").bind(ret).fetch_one(pool).await?;
+        let (passes, cutoff): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT COALESCE(MAX(pass), 0), (SELECT MAX(last_record) FROM agent_runs
+                WHERE return_id = ?1 AND pass = (SELECT MAX(pass) FROM agent_runs WHERE return_id = ?1))
+               FROM agent_runs WHERE return_id = ?1",
+        )
+        .bind(ret)
+        .fetch_one(pool)
+        .await?;
         let limit = local.cfg.reconcile_agent_runs as i64;
-        if passes >= limit {
+        let in_pass: Vec<ChangeRecord> = if let Some(cutoff) = cutoff {
+            let eligible: std::collections::HashSet<String> = sqlx::query_scalar("SELECT id FROM held_records WHERE return_id = ?1 AND state = 'pending' AND rowid <= ?2 ORDER BY at_wall, id LIMIT ?3")
+                .bind(ret).bind(cutoff).bind(READ_MAX).fetch_all(pool).await?.into_iter().collect();
+            for_agent.iter().filter(|rec| eligible.contains(&rec.id)).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        if passes >= limit && in_pass.is_empty() {
             for rec in &for_agent {
                 to_operator(pool, &rec.id, "the agent's passes over this return are used up").await?;
                 out.to_operator += 1;
             }
-        } else if any_running == 0 && now_ms() - newest >= quiet {
-            let pass = passes + 1;
-            let (batches, too_large) = batches(ws, for_agent).await?;
+        } else if any_running == 0 && (!in_pass.is_empty() || now_ms() - newest >= quiet) {
+            let (pass, records, last_record) = if in_pass.is_empty() {
+                let last_record: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM held_records WHERE return_id = ?1")
+                    .bind(ret).fetch_one(pool).await?;
+                (passes + 1, for_agent, last_record)
+            } else {
+                (passes, in_pass, cutoff.unwrap_or_default())
+            };
+            let (batches, too_large) = batches(ws, records).await?;
             for id in too_large {
                 to_operator(pool, &id, "the record does not fit in one agent brief").await?;
                 out.to_operator += 1;
@@ -1002,14 +1074,23 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
             for batch in batches {
                 let list: Vec<(String, Vec<Action>)> = batch.iter().map(|o| (o.rec.id.clone(), o.actions.clone())).collect();
                 let title = format!("Reconcile {} record(s) of a node's return", batch.len());
-                match runner.start(ws, &title, &brief(&batch)).await {
+                if permit(ws, local).is_err() {
+                    return Ok(out);
+                }
+                let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(std::time::Duration::from_secs(40));
+                let brief = brief(&batch);
+                let start = tokio::time::timeout(max, runner.start(ws, &title, &brief))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the session start timed out")));
+                match start {
                     Ok(task) => {
-                        let run = sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, pass) VALUES (?1, ?2, 'running', ?3, ?4, ?5)")
+                        let run = sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, pass, last_record) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6)")
                             .bind(ret)
                             .bind(&task)
                             .bind(serde_json::to_string(&list)?)
                             .bind(now_ms())
                             .bind(pass)
+                            .bind(last_record)
                             .execute(pool)
                             .await?
                             .last_insert_rowid();
@@ -1022,12 +1103,13 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
                     // the operator.
                     Err(e) => {
                         let why = format!("the agent run could not start: {}", format!("{e:#}").chars().take(300).collect::<String>());
-                        sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, ended_at, why, pass) VALUES (?1, '', 'failed', ?2, ?3, ?3, ?4, ?5)")
+                        sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, ended_at, why, pass, last_record) VALUES (?1, '', 'failed', ?2, ?3, ?3, ?4, ?5, ?6)")
                             .bind(ret)
                             .bind(serde_json::to_string(&list)?)
                             .bind(now_ms())
                             .bind(&why)
                             .bind(pass)
+                            .bind(last_record)
                             .execute(pool)
                             .await?;
                         out.to_operator += run_to_operator(pool, &list, &why).await?;
@@ -1217,26 +1299,25 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
             }
             let r = rec.refs.iter().find(|r| r.column == column);
             let ident = r.and_then(|r| r.idents.first().map(|i| (r, i)));
-            let added = match ident {
-                // No parent: nothing to keep consistent; the row is added.
-                None => true,
-                Some((_, changes::Ident::Base { .. })) => false,
-                Some((r, changes::Ident::Node { node: n, key })) => {
-                    if changes::local_key_of(ws, &r.target_db, &r.target_table, n, key).await.is_some() {
-                        // The parent row is here: added from the returning
-                        // node by its own decision, or the primary's own.
-                        parent_added_from(pool, ret, &r.target_db, &r.target_table, n, key, node).await?
-                    } else if parent_waits(pool, ret, &r.target_db, &r.target_table, key).await? {
-                        return Ok(ObjectDecision::Wait);
-                    } else {
-                        false
-                    }
+            let mut child = rec.clone();
+            if let Some((r, ident)) = ident {
+                let changes::Ident::Node { node: n, key } = ident else { return Ok(keep(None)) };
+                let Some(local) = changes::local_key_of(ws, &r.target_db, &r.target_table, n, key).await else {
+                    return Ok(ObjectDecision::Wait);
+                };
+                if !parent_added_from(pool, ret, &r.target_db, &r.target_table, n, key, node).await? {
+                    return Ok(keep(None));
                 }
-            };
-            if !added {
-                return Ok(keep(None));
+                // A referencing key is the parent's resolved key. It has no
+                // separate integer sequence from which to allocate an id.
+                if let Some(k) = child.key.get_mut(column) {
+                    *k = local.clone();
+                }
+                if let Some(after) = child.after.as_mut() {
+                    after.insert(column.into(), local);
+                }
             }
-            Ok(match insert_as_new(options(ws, rec, false).await?) {
+            Ok(match insert_as_new(options(ws, &child, false).await?) {
                 Some(plan) => ObjectDecision::Apply { plan, facts: None },
                 None => keep(None),
             })
@@ -1260,23 +1341,14 @@ async fn parent_added_from(pool: &sqlx::SqlitePool, ret: i64, db: &str, table: &
     Ok(rows.iter().any(|(t,)| serde_json::from_str::<ChangeRecord>(t).ok().is_some_and(|r| r.key.values().next() == Some(key))))
 }
 
-/// Whether the parent row of key `key` is held in this return and not yet
-/// decided.
-async fn parent_waits(pool: &sqlx::SqlitePool, ret: i64, db: &str, table: &str, key: &Value) -> Result<bool> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT record FROM held_records WHERE return_id = ?1 AND db = ?2 AND tbl = ?3 AND state IN ('pending', 'decided')")
-        .bind(ret)
-        .bind(db)
-        .bind(table)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.iter().any(|(t,)| serde_json::from_str::<ChangeRecord>(t).ok().is_some_and(|r| r.key.values().next() == Some(key))))
-}
-
 /// Decide held record `id` with `action` (the options are computed again
 /// now, so the inverse matches the primary's row at this moment).
 async fn decide_inner(ws: &Path, pool: &sqlx::SqlitePool, id: &str, action: Action, by: &str, task: Option<&str>) -> Result<()> {
     let text: String = sqlx::query_scalar("SELECT record FROM held_records WHERE id = ?1").bind(id).fetch_one(pool).await?;
     let rec: ChangeRecord = serde_json::from_str(&text)?;
+    if object_of(&rec.db, &rec.table).is_some() && (by == "agent" || action != Action::KeepPrimary) {
+        bail!("a row of a multi-row object cannot be decided separately");
+    }
     if by=="agent" && rec.operator_only {bail!("this return record now requires the operator; an earlier agent offer cannot decide it");}
     // A group may have committed a parent before a later owner refused.
     // Retry the exact stored journal, preserving the original inverse.
@@ -1357,7 +1429,7 @@ pub async fn open_records(ws: &Path) -> Result<Vec<OpenRecord>> {
         let rec: ChangeRecord = serde_json::from_str(&text)?;
         let plans=options(ws,&rec,false).await?;
         let cannot_undo=plans.iter().filter_map(|p|p.cannot_undo.as_ref().map(|why|(p.action.word().to_string(),why.clone()))).collect();
-        let options=plans.into_iter().map(|p|p.action).collect();
+        let options=if object_of(&rec.db, &rec.table).is_some() { vec![Action::KeepPrimary] } else { plans.into_iter().map(|p|p.action).collect() };
         let primary=primary_for_record(ws,&rec).await?;
         out.push(OpenRecord { id, node, db: rec.db.clone(), table: rec.table.clone(), op: rec.op.word().into(), why, options, cannot_undo, returning_after: rec.after.clone(), primary_now: primary, dependencies: dependency_views(&rec) });
     }

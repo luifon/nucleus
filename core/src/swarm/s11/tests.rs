@@ -579,6 +579,10 @@ async fn the_rules_that_replace_the_agent() {
         assert_eq!(k.for_op(Op::Insert), super::rules::Rule::KeptBy(&[]));
         assert_eq!(k.for_op(Op::Update), super::rules::Rule::Agent);
         assert_eq!(k.for_op(Op::Delete), super::rules::Rule::Agent);
+        sql(&w, &["UPDATE pending_plans SET status = 'expired' WHERE id = 'p2'"]).await;
+        let applied = r("pending_plans", Op::Update, json!({"id": "p2"}), json!({"id": "p2", "chat_id": "c", "captured_at": "now", "capture_text": "x", "input_kind": "text", "ops_json": "[]", "summary": "s", "confidence": 0.5, "status": "applied"}));
+        assert_eq!(crate::whatsapp_queue::apply_change(ws, &applied, rule("pending_plans")).await.unwrap(), changes::Applied::Applied);
+        assert_eq!(rows(&w, "SELECT COUNT(*), status FROM pending_plans WHERE id = 'p2'").await, vec![(1, "applied".into())]);
     })
     .await
     .expect("time limit");
@@ -667,8 +671,9 @@ async fn work_primary() -> (tempfile::TempDir, SigningKey, SigningKey) {
     crate::work::store::open(h.path()).await.unwrap().close().await;
     let db = h.path().join("memory/work.db");
     seed(&db, "events", json!({"id": 1})).await;
+    seed(&db, "events", json!({"id": 2, "external_id": "returned-event"})).await;
     seed(&db, "runs", json!({"id": 7, "event_id": 1, "stage": "building", "repo": "acme/widget"})).await;
-    seed(&db, "items", json!({"id": 3, "run_id": 7})).await;
+    seed(&db, "items", json!({"id": 3, "run_id": 7, "kind": "plan", "level": "hard"})).await;
     seed(&db, "plan_versions", json!({"run_id": 7, "version": 1, "text": "the primary's plan"})).await;
     (h, kd, kh)
 }
@@ -732,13 +737,13 @@ async fn h1_a_run_only_on_the_returning_node_is_added_whole_and_blocked() {
         let db = ws.join("memory/work.db");
         let origin = |k: Value| Some(changes::Origin { node: "mac@0".into(), key: serde_json::from_value(k).unwrap() });
         let theirs = changes::Ident::Node { node: "mac@0".into(), key: json!(7) };
-        let event = changes::RefVal { column: "event_id".into(), target_db: "work.db".into(), target_table: "events".into(), idents: vec![changes::Ident::Base { key: json!(1) }] };
+        let event = changes::RefVal { column: "event_id".into(), target_db: "work.db".into(), target_table: "events".into(), idents: vec![changes::Ident::Base { key: json!(2) }] };
         // The child first: it waits for its run.
-        agent::hold(ws, "mac", &work_rec(&"52".repeat(16), "items", Op::Insert, json!({"id": 12}), json!({"id": 12, "run_id": 7}), vec![run_ref("run_id", "runs", theirs.clone())], origin(json!({"id": 12})))).await.unwrap();
+        agent::hold(ws, "mac", &work_rec(&"52".repeat(16), "items", Op::Insert, json!({"id": 12}), json!({"id": 12, "run_id": 7, "seq": 1, "key": "build", "kind": "plan", "title": "Build", "goal": "Build", "level": "hard", "state": "queued", "created_at": "now", "updated_at": "now"}), vec![run_ref("run_id", "runs", theirs.clone())], origin(json!({"id": 12})))).await.unwrap();
         let fake = Fake::default();
         assert_eq!(step_q(ws, &local, &fake).await.by_code, 0, "the item waits for its run");
-        agent::hold(ws, "mac", &work_rec(&"51".repeat(16), "runs", Op::Insert, json!({"id": 7}), json!({"id": 7, "event_id": 1, "stage": "reviewing", "repo": "acme/widget"}), vec![event], origin(json!({"id": 7})))).await.unwrap();
-        agent::hold(ws, "mac", &work_rec(&"53".repeat(16), "plan_versions", Op::Insert, json!({"run_id": 7, "version": 1}), json!({"run_id": 7, "version": 1, "text": "their plan"}), vec![run_ref("run_id", "runs", theirs)], None)).await.unwrap();
+        agent::hold(ws, "mac", &work_rec(&"51".repeat(16), "runs", Op::Insert, json!({"id": 7}), json!({"id": 7, "event_id": 2, "stage": "reviewing", "repo": "acme/widget", "title": "Returned run", "created_at": "now", "updated_at": "now"}), vec![event], origin(json!({"id": 7})))).await.unwrap();
+        agent::hold(ws, "mac", &work_rec(&"53".repeat(16), "plan_versions", Op::Insert, json!({"run_id": 7, "version": 1}), json!({"run_id": 7, "version": 1, "text": "their plan", "proposed_at": "now"}), vec![run_ref("run_id", "runs", theirs)], None)).await.unwrap();
         let s = step_q(ws, &local, &fake).await;
         assert_eq!(s.by_code, 2, "the run, then its plan version");
         assert_eq!(step_q(ws, &local, &fake).await.by_code, 1, "the item, now that its run is here");
@@ -769,6 +774,17 @@ async fn an_objects_row_with_no_certain_base_goes_to_the_operator() {
     })
     .await
     .expect("time limit");
+}
+
+#[tokio::test]
+async fn a_colliding_referencing_key_cannot_get_a_new_id() {
+    let (h, _kd, _kh) = work_primary().await;
+    let ws = h.path();
+    let db = ws.join("memory/work.db");
+    seed(&db, "rejoin_intents", json!({"run_id": 7})).await;
+    let row = work_rec(&"62".repeat(16), "rejoin_intents", Op::Insert, json!({"run_id": 7}), json!({"run_id": 7}), vec![], None);
+    let options = agent::options(ws, &row, false).await.unwrap();
+    assert!(options.iter().all(|plan| plan.action != Action::InsertAsNew));
 }
 
 /// H2: the reconcile session is a one-shot session with no tools: no
@@ -819,6 +835,29 @@ async fn h3_an_undo_after_a_later_change_is_refused() {
     })
     .await
     .expect("time limit");
+}
+
+#[tokio::test]
+async fn a_final_decision_cannot_be_reopened_by_apply_or_undo() {
+    let (h, _kd, _kh) = primary(2);
+    let ws = h.path();
+    learner_db_into(&[ws]).await;
+    let db = ws.join("memory/skill_learner.db");
+    let id = "76".repeat(16);
+    let mut final_row = review(1, "final");
+    final_row.insert("status".into(), json!("kept"));
+    agent::hold(ws, "mac", &rec(&id, Op::Update, 1, Some(final_row))).await.unwrap();
+    let pool = super::store::open(ws).await.unwrap();
+    sqlx::query("UPDATE held_records SET state = 'operator'").execute(&pool).await.unwrap();
+    agent::decide(ws, &id, Action::ApplyUpdate).await.unwrap();
+    assert!(agent::undo(ws, &id).await.unwrap_err().to_string().contains("a final state"));
+
+    let pending_id = "77".repeat(16);
+    agent::hold(ws, "mac", &rec(&pending_id, Op::Update, 1, Some(review(1, "pending again")))).await.unwrap();
+    sqlx::query("UPDATE held_records SET state = 'operator' WHERE id = ?1").bind(&pending_id).execute(&pool).await.unwrap();
+    assert!(agent::decide(ws, &pending_id, Action::ApplyUpdate).await.unwrap_err().to_string().contains("is not offered"));
+    assert_eq!(rows(&db, "SELECT id, status FROM agent_review_items WHERE id = 1").await, vec![(1, "kept".into())]);
+    pool.close().await;
 }
 
 /// H5: briefs by size: a record that does not fit alone goes to the
@@ -919,6 +958,19 @@ async fn the_state_walk() {
         step_q(ws, &local, &fake).await;
         assert_eq!(state(a.clone()).await, "applied", "M2: settled by the next step");
         assert_eq!(rows(&db, "SELECT COUNT(*), '' FROM agent_review_items WHERE detail = 'theirs-a'").await[0].0, 1, "applied once");
+        let pool = super::store::open(ws).await.unwrap();
+        let return_state = |pool: sqlx::SqlitePool| async move {
+            sqlx::query_as::<_, (i64, Option<i64>)>("SELECT id, closed_at FROM returns").fetch_one(&pool).await.unwrap()
+        };
+        let (return_id, closed) = return_state(pool.clone()).await;
+        assert!(closed.is_some(), "the applied records close the return");
+        agent::undo(ws, &a).await.unwrap();
+        assert_eq!(return_state(pool.clone()).await, (return_id, None));
+        assert_eq!(agent::waiting_returns(ws).await.unwrap()[0].0, return_id);
+        agent::decide(ws, &a, Action::KeepPrimary).await.unwrap();
+        assert_eq!(step_q(ws, &local, &fake).await.closed_returns, 1);
+        assert!(return_state(pool.clone()).await.1.is_some());
+        pool.close().await;
     })
     .await
     .expect("time limit");

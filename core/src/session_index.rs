@@ -135,10 +135,14 @@ pub struct IndexedSession {
 
 /// Every eligible session in the index, oldest first.
 pub async fn eligible_sessions(pool: &SqlitePool) -> Result<Vec<IndexedSession>> {
-    let rows: Vec<(String, String, Option<String>, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT session_id, path, agent, mtime, turn_count, start_cwd FROM indexed_sessions
-          WHERE eligible = 1 ORDER BY mtime, session_id",
-    )
+    let has_start_cwd: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('indexed_sessions') WHERE name = 'start_cwd')")
+        .fetch_one(pool)
+        .await?;
+    let start_cwd = if has_start_cwd { "start_cwd" } else { "NULL" };
+    let rows: Vec<(String, String, Option<String>, i64, i64, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT session_id, path, agent, mtime, turn_count, {start_cwd} FROM indexed_sessions
+          WHERE eligible = 1 ORDER BY mtime, session_id"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows

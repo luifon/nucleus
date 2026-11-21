@@ -220,11 +220,14 @@ async fn finish_w(w: crate::skill_learner::filing::Writer<'_>, run: i64, result:
 /// A session's review mark: the store's, or on a worker the later of it and
 /// this machine's own copy of the mark it filed.
 async fn mark_of(ws: &Path, pool: &SqlitePool, w: crate::skill_learner::filing::Writer<'_>, session_id: &str) -> Result<Option<(String, i64, Option<i64>)>> {
+    use crate::skill_learner::filing;
     let stored = session_mark(pool, session_id).await?;
-    if !w.filer.is_some_and(|f| f.forwards()) {
+    let Some(node) = w.filer.and_then(|f| f.node()) else {
         return Ok(stored);
-    }
-    Ok(match (stored, crate::skill_learner::filing::own_session_mark(ws, session_id).await) {
+    };
+    let key = filing::worker_session_id(node, session_id);
+    let stored = session_mark(pool, &key).await?.or(stored);
+    Ok(match (stored, filing::own_session_mark(ws, session_id).await) {
         (Some((p, lines, size)), Some((l2, s2))) if l2 > lines || (l2 == lines && Some(s2) != size) => Some((p, l2, Some(s2))),
         (None, Some((l2, s2))) => Some((String::new(), l2, Some(s2))),
         (s, _) => s,
@@ -491,6 +494,11 @@ async fn session_mark(pool: &SqlitePool, session_id: &str) -> Result<Option<(Str
 }
 
 pub async fn set_session_mark(pool: &SqlitePool, session_id: &str, profile: &str, lines: usize, size: u64, outcome: &str) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    set_session_mark_in(&mut conn, session_id, profile, lines, size, outcome).await
+}
+
+pub(crate) async fn set_session_mark_in(conn: &mut sqlx::SqliteConnection, session_id: &str, profile: &str, lines: usize, size: u64, outcome: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO profile_sessions (session_id, profile, lines, file_size, outcome, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(session_id) DO UPDATE SET profile = excluded.profile, lines = excluded.lines,
@@ -502,7 +510,7 @@ pub async fn set_session_mark(pool: &SqlitePool, session_id: &str, profile: &str
     .bind(size as i64)
     .bind(outcome)
     .bind(crate::timestamp::now())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -510,6 +518,11 @@ pub async fn set_session_mark(pool: &SqlitePool, session_id: &str, profile: &str
 /// Record the operator's corrections of `profile` found in a session
 /// (each a verified quote of his typed text); returns how many were new.
 pub async fn record_corrections(pool: &SqlitePool, profile: &str, session_id: &str, quotes: &[String]) -> Result<usize> {
+    let mut conn = pool.acquire().await?;
+    record_corrections_in(&mut conn, profile, session_id, quotes).await
+}
+
+pub(crate) async fn record_corrections_in(conn: &mut sqlx::SqliteConnection, profile: &str, session_id: &str, quotes: &[String]) -> Result<usize> {
     let mut n = 0;
     for q in quotes {
         let r = sqlx::query("INSERT OR IGNORE INTO agent_corrections (profile, session_id, quote, created_at) VALUES (?1, ?2, ?3, ?4)")
@@ -517,7 +530,7 @@ pub async fn record_corrections(pool: &SqlitePool, profile: &str, session_id: &s
             .bind(session_id)
             .bind(q.chars().take(500).collect::<String>())
             .bind(crate::timestamp::now())
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         n += r.rows_affected() as usize;
     }

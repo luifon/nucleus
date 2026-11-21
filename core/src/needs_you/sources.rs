@@ -1032,8 +1032,7 @@ impl Source for LearnerSkipped {
         }
         let pool = crate::db::open_read_only(&path).await?;
         let since = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs WHERE pass = ?1 AND started_at >= ?2")
-            .bind(crate::skill_learner::filing::SKIPPED_PASS)
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM learner_skipped_windows WHERE skipped_at >= ?1")
             .bind(since)
             .fetch_one(&pool)
             .await

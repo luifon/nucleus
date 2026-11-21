@@ -1349,11 +1349,28 @@ pub async fn apply_with_floor(
     // rows, and the row's identity from its origin.
     let mem_dir = pool.connect_options().get_filename().parent().map(Path::to_path_buf);
     ensure_origins(&mut conn).await.map_err(err)?;
+    use sqlx::Connection;
+    let mut conn = conn.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
+    // Fix round of S10, H2 and L6: a record applied before is answered from
+    // its stored outcome (with its id mapping), read inside this
+    // transaction; a new outcome is stored in it.
+    if let Some(done) = stored_outcome(&mut conn, &rec_owned.id).await.map_err(err)? {
+        conn.rollback().await.map_err(err)?;
+        return Ok(done);
+    }
     let identity = prepare(&mut conn, mem_dir.as_deref(), &mut rec_owned, pk.first().map(|p| p.0.as_str())).await?;
     let rec = &rec_owned;
     if let Some(after) = &rec.after {
         validate(after)?;
     }
+    let settled_advances = |row: &Map<String, Value>, after: &Map<String, Value>, column: &str, open: &[&str]| {
+        let was = row.get(column).and_then(Value::as_str);
+        let next = after.get(column).and_then(Value::as_str);
+        next.is_some_and(|v| !open.contains(&v))
+            && (was.is_some_and(|v| open.contains(&v))
+                || (rec.db == "whatsapp.db" && rec.table == "pending_plans"
+                    && was == Some("expired") && matches!(next, Some("applied" | "partial"))))
+    };
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(err)?;
     // Fix round of S10, H2 and L6: a record applied before is answered from
     // its stored outcome (with its id mapping), read inside this
@@ -1380,7 +1397,7 @@ pub async fn apply_with_floor(
         // A row whose origin is this node, or one applied here before from
         // the same origin, is that row (H5): never a new row; the rule
         // decides an update. A row removed here since is not brought back.
-        if identity {
+        if identity && rule != Rule::Exact {
             return match (rule, existing) {
                 (_, None) => Ok(Applied::Already),
                 (Rule::LaterState(Order::Status { column, states }), Some(row)) => {
@@ -1392,8 +1409,7 @@ pub async fn apply_with_floor(
                     }
                 }
                 (Rule::LaterState(Order::Settled { column, open }), Some(row)) => {
-                    let is_open = |m: &Map<String, Value>| m.get(column).and_then(|v| v.as_str()).is_some_and(|v| open.contains(&v));
-                    if is_open(&row) && !is_open(&after) && rec.op != Op::Delete {
+                    if rec.op != Op::Delete && settled_advances(&row, &after, column, open) {
                         update_row(&mut conn, &rec.table, &after, &names, &by).await.map_err(err)?;
                         Ok(Applied::Applied)
                     } else {
@@ -1435,14 +1451,13 @@ pub async fn apply_with_floor(
             };
         }
         if let Rule::LaterState(Order::Settled { column, open }) = rule {
-            let is_open = |m: &Map<String, Value>| m.get(column).and_then(|v| v.as_str()).is_some_and(|v| open.contains(&v));
             return match (rec.op, existing) {
                 (Op::Delete, _) => Ok(Applied::Already),
                 (_, None) => {
                     insert_row(&mut conn, &rec.table, &after, &names, None).await.map_err(err)?;
                     Ok(Applied::Applied)
                 }
-                (_, Some(row)) if is_open(&row) && !is_open(&after) => {
+                (_, Some(row)) if settled_advances(&row, &after, column, open) => {
                     update_row(&mut conn, &rec.table, &after, &names, &by).await.map_err(err)?;
                     Ok(Applied::Applied)
                 }
@@ -1454,13 +1469,16 @@ pub async fn apply_with_floor(
             // applies only while the row is exactly that image (the row the
             // decision wrote), checked in this transaction.
             if let Some(b) = &rec.before {
-                let local = rules::machine_local(&rec.db, &rec.table);
-                let same_image = |row: &Map<String, Value>| b.iter().filter(|(c, _)| !local.contains(&c.as_str()) && row.contains_key(*c)).all(|(c, v)| row.get(c) == Some(v));
                 match &existing {
-                    Some(row) if same_image(row) => {}
+                    Some(row) if row == b => {}
                     Some(_) => return Err(ROW_CHANGED.into()),
                     None => return Err(ROW_GONE.into()),
                 }
+            }
+            if existing.as_ref().is_some_and(|row| {
+                rules::reopens_final(&rec.db, &rec.table, row, (rec.op != Op::Delete).then_some(&after))
+            }) {
+                return Err("a final state cannot be moved back".into());
             }
             return match (rec.op, existing) {
                 (Op::Insert, None) => {
@@ -1584,11 +1602,27 @@ pub async fn apply_with_floor(
                     }
                 }
             }
+            if rule == Rule::Exact && *a == Applied::Applied && rec.op != Op::Delete {
+                let table = super::agent::DECISIONS_TABLE;
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
+                    .bind(table).fetch_one(&mut *conn).await.map_err(err)?;
+                if exists {
+                    let by: Vec<_> = rec.key.clone().into_iter().collect();
+                    let image = select_row(&mut conn, &rec.table, &by).await.map_err(err)?
+                        .ok_or_else(|| "the applied row has no after-image".to_string())?;
+                    sqlx::query(&format!("UPDATE {table} SET inverse = json_set(inverse, '$.before', json(?2), '$.key', json(?3))
+                                          WHERE json_extract(forward, '$.id') = ?1 AND inverse IS NOT NULL"))
+                        .bind(&rec.id)
+                        .bind(serde_json::to_string(&image).map_err(|e| e.to_string())?)
+                        .bind(serde_json::to_string(&rec.key).map_err(|e| e.to_string())?)
+                        .execute(&mut *conn).await.map_err(err)?;
+                }
+            }
             store_outcome(&mut conn, &rec.id, a).await.map_err(err)?;
-            sqlx::query("COMMIT").execute(&mut *conn).await.map_err(err)?;
+            conn.commit().await.map_err(err)?;
         }
         Err(_) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            conn.rollback().await.map_err(err)?;
         }
     }
     r

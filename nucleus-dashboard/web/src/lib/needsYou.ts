@@ -22,6 +22,7 @@ export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "model_pin", label: "model pins to review" },
   { kind: "model_fallback", label: "levels on their fallback" },
   { kind: "swarm_return", label: "node returns" },
+  { kind: "learner_skipped", label: "skipped learner windows" },
 ];
 
 export type KindGroup = { kind: NeedsYouKind; label: string; lines: NeedsYouLine[] };

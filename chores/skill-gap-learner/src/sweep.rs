@@ -393,6 +393,9 @@ async fn run_pass_into(
     #[allow(unused_mut)]
     let mut ledger_rows = ledger::all(env.pool).await?;
     if env.filer.is_some_and(|f| f.forwards()) {
+        if let Some(node) = env.filer.and_then(|f| f.node()) {
+            nucleus_core::skill_learner::filing::worker_ledger(node, &mut ledger_rows);
+        }
         nucleus_core::skill_learner::filing::overlay_ledger(env.ws, &mut ledger_rows).await?;
     }
     let labels = source::labels(env.ws).await;
@@ -853,6 +856,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sweep_skips_a_transcript_from_another_machine() {
+        let w = world().await;
+        let first = |cwd: &std::path::Path| json!({"type": "user", "cwd": cwd, "message": {"role": "user", "content": "release the build"}}).to_string();
+        let lines = |cwd: &std::path::Path| [first(cwd), asst("Pushed it."), user("no, you forgot to run the tests first"), asst("Running them now.")];
+        transcript(&w, "s-foreign", &lines(&w.ws.with_file_name("other-node")), 10 * 86_400);
+        transcript(&w, "s-local", &lines(&w.ws), 10 * 86_400);
+        let fake = Fake::with(&[&reply(vec![])]);
+        let report = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
+        assert_eq!((report.other_machine, report.sessions), (1, 1));
+        assert_eq!(fake.prompts().len(), 1);
+        assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-foreign"));
+    }
+
+    #[tokio::test]
     async fn a_pass_that_fails_after_filing_keeps_the_filed_ids() {
         let w = world().await;
         transcript(
@@ -968,7 +985,7 @@ mod tests {
             assert_eq!(filed.len(), 1);
             let from: Option<String> = sqlx::query_scalar("SELECT from_machine FROM suggestions").fetch_one(&p.pool).await.unwrap();
             assert_eq!(from.as_deref(), Some("node-w"));
-            assert_eq!(ledger::all(&p.pool).await.unwrap()["s-w"].position, 4);
+            assert_eq!(ledger::all(&p.pool).await.unwrap()[&filing::worker_session_id("node-w", "s-w")].position, 4);
             assert!(suggestions::list(&w.pool, &[SuggestionStatus::Pending]).await.unwrap().is_empty(), "the worker's store is not written");
             assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-w"));
             assert_eq!(filer.own_position("s-w").await.map(|p| p.0), Some(4));

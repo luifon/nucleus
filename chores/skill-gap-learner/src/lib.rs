@@ -172,6 +172,9 @@ async fn file_filing(workspace_root: &Path, settings: &Settings, arg: &str) -> R
     let registry = nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings))?;
     let r = filing::apply_filing(&pool, workspace_root, &roots, &registry.profiles, settings.agents.knowledge_max_chars, &f, &from).await?;
     pool.close().await;
+    if matches!(f.writes.as_slice(), [filing::Write::WindowSkipped { .. }]) && r.applied != 1 {
+        bail!("the skipped window could not be recorded: {}", r.failed.join(", "));
+    }
     println!("{}", serde_json::to_string(&r)?);
     Ok(())
 }
@@ -207,7 +210,9 @@ async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
         println!("skill-learner-machine: no replica of the learner's store yet");
         return Ok(());
     };
-    let failures = skill_learner::ledger::all(&pool).await?.into_iter().map(|(k, r)| (k, r.failures)).collect();
+    let mut ledger_rows = skill_learner::ledger::all(&pool).await?;
+    filing::worker_ledger(&settings.nodes.name, &mut ledger_rows);
+    let failures = ledger_rows.into_iter().map(|(k, r)| (k, r.failures)).collect();
     let sender = filing::ForwardSender { ws: workspace_root.to_path_buf() };
     let filer = filing::Forward::new(workspace_root, &settings.nodes.name, &sender, failures);
     let index = nucleus_core::session_index::open_read_only(workspace_root).await?;

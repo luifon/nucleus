@@ -196,7 +196,10 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         let (o, _) = run(&ws, 12, Command::LearnerFile, &["--filing", "-"], Some(filing), caller(StatedRole::Detached, false)).await;
         assert_eq!(o.code, 0, "{o:?}");
         assert!(o.stdout.contains("\"applied\":1"), "{o:?}");
-        assert_eq!(count(&ws.join("memory/skill_learner.db"), "SELECT COUNT(*) FROM reviewed_sessions WHERE session_id = 'sess-w' AND outcome = 'own'").await, 1);
+        let ledger = ws.join("memory/skill_learner.db");
+        let worker_session = nucleus_core::skill_learner::filing::worker_session_id("mac", "sess-w");
+        assert_eq!(count(&ledger, &format!("SELECT COUNT(*) FROM reviewed_sessions WHERE session_id = '{worker_session}' AND outcome = 'own'")).await, 1);
+        assert_eq!(count(&ledger, "SELECT COUNT(*) FROM reviewed_sessions WHERE session_id = 'sess-w'").await, 0);
         let r = Request { id: id(13), command: Command::LearnerFile, args: vec!["--filing".into(), "-".into()], stdin: Some(filing.into()), caller: terminal(), term: 3 };
         match forward::serve(&ws, "mac", r, runner()).await {
             Served::Ok(a) => assert_ne!(a.outcome.code, 0, "{a:?}"),

@@ -109,6 +109,8 @@ export function waitReasonText(w: WaitReason): string {
       return "filed before automatic application";
     case "setting":
       return "learned skill changes wait for you (auto_apply_private_skills is off)";
+    case "forwarded":
+      return "it was filed from another node and its claims are unverified";
   }
 }
 
