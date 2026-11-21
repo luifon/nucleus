@@ -32,6 +32,7 @@ fn record(id: &str, db: &str, table: &str, op: Op, key: Value, after: Value) -> 
         here: Some("node-q@0".into()),
         return_term: None,
         no_base: false,
+        object_member: false,
     }
 }
 

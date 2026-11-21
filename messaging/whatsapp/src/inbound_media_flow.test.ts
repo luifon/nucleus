@@ -11,7 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
-import { DocStore } from "./docstore.js";
+import { DocStore, DocumentTransferPending } from "./docstore.js";
 import { handleInboundMedia, type MediaDeps } from "./inbound_media_flow.js";
 import { JobStore } from "./jobs.js";
 import { DEFAULT_TEXTS } from "./texts.js";
@@ -98,6 +98,22 @@ test("a vault-import message handled again imports nothing again", async () => {
   await handleInboundMedia(t.d, doc("M3", "vault: receipt"), DM, "dm");
   assert.equal(t.calls.import, 1, "the import job is not started again");
   assert.equal(t.rows(), rows);
+});
+
+test("media in a pending transfer leaves the receipt available for replay", async () => {
+  const t = setup();
+  const add = t.d.docStore.add.bind(t.d.docStore);
+  t.d.docStore.add = () => {
+    throw new DocumentTransferPending("transfer pending");
+  };
+  await assert.rejects(handleInboundMedia(t.d, doc("M10", ""), DM, "dm"), DocumentTransferPending);
+  assert.equal(t.rows(), 0);
+  assert.equal(t.jobs(), 0);
+
+  t.d.docStore.add = add;
+  await handleInboundMedia(t.d, doc("M10", ""), DM, "dm");
+  assert.equal(t.rows(), 1);
+  assert.equal(t.jobs(), 1);
 });
 
 test("a download failure handled again queues one note", async () => {

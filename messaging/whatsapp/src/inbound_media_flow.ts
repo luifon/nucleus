@@ -26,7 +26,7 @@ import type { WAMessage } from "@whiskeysockets/baileys";
 import { classifyCaption } from "./caption.js";
 import { importResultLine } from "./doc_jobs.js";
 import type { OutboundQueueStore } from "./db.js";
-import type { DocRecord, DocStore } from "./docstore.js";
+import { DocumentTransferPending, type DocRecord, type DocStore } from "./docstore.js";
 import type { JobOutcome, JobRow, JobStore } from "./jobs.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SendGateWaits } from "./swarm_gate.js";
@@ -134,6 +134,9 @@ export async function handleInboundMedia(
     record = res.record;
     deduped = res.deduped;
   } catch (e) {
+    // Keep the inbound receipt in the received state. A replay after
+    // the transfer can finish its normal durable hand-off.
+    if (e instanceof DocumentTransferPending) throw e;
     d.log.error({ chatId, err: (e as Error).message }, "whatsapp: docstore add failed");
     reply(fill(d.texts.archiveFailed, { error: (e as Error).message }), "media-note", "archive-failed");
     return;

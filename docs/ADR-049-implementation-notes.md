@@ -12744,3 +12744,31 @@ join from surviving recorded item commits and tests the resulting commit.
 Missing join inputs or an unresolved publication intent produce the closed
 takeover stop reason. The swarm interlock and its default setting remain
 disabled.
+
+## Joining S10 and S11 after takeover
+
+A returning node may request the promotion hashes and report its installed
+hashes through the existing signed node protocol. The receiving primary
+takes the ordinary permit before recording completion. A fresh completion
+acknowledgment names the same verified primary and term, returning node,
+return term and hash set that initiated the return. Role journals keep the
+existing lock and recheck the role before attempting recovery.
+
+Object reconciliation marks task rows that belong to transferred work
+runs and audit rows that belong to transferred documents. Ordinary tasks
+and audit rows keep their own return rules, including explicit operator
+decisions on writes with uncertain references. A new intake object can
+be imported by its normal object rule when the current primary's own
+promotion manifest records that intake was absent. Its dependent rows
+still need resolved references.
+Pending transfers are invisible to task adoption, owned-result import,
+signing and approvals. A task in a transferred run also waits for its
+parent run. A WhatsApp attachment whose content hash already identifies a
+pending document leaves its receipt open for normal backlog replay. After
+completion the same bytes follow ordinary deduplication. The attachment
+hash is the link available in both paths.
+Reconciliation uses the tool-free Claude profile. It waits if the hard
+model table and usage guard cannot supply an eligible Claude account.
+Detached reconciliation sessions count conservatively against each
+eligible provider's limit. Their result files remain on the originating
+machine for recovery and operator inspection.

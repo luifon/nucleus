@@ -948,30 +948,57 @@ async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &
     get(pool, &id, &Scope::Operator).await
 }
 
-// A task's local transfer journal is completed before its parent run is
-// revealed. The run's journal is the visibility boundary across both stores.
+/// The task journal and, for a run task, the completed parent run are
+/// both required before a transferred row is available to an actor.
+pub(crate) async fn transfer_hides(conn: &mut sqlx::SqliteConnection, path: &Path, task: &str) -> Result<bool> {
+    let journal: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='swarm_object_transfers')"
+    ).fetch_one(&mut *conn).await?;
+    if !journal {
+        return Ok(false);
+    }
+    let row: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT j.completed_at IS NOT NULL, t.origin, t.origin_ref
+         FROM swarm_object_transfers j LEFT JOIN tasks t ON t.id=j.head WHERE j.head=?1
+         ORDER BY (j.completed_at IS NULL) DESC LIMIT 1",
+    ).bind(task).fetch_optional(&mut *conn).await?;
+    let Some((complete, origin, reference)) = row else { return Ok(false) };
+    if !complete {
+        return Ok(true);
+    }
+    let Some(run_id) = reference.as_deref().and_then(|tag| tag.strip_prefix("work:"))
+        .and_then(|id| id.parse::<i64>().ok()).filter(|_| origin.as_deref() == Some("pipeline")) else {
+        return Ok(false);
+    };
+    let Some(workspace) = path.parent().and_then(Path::parent) else { return Ok(true) };
+    if !workspace.join(crate::work::WORK_DB_PATH).exists() {
+        return Ok(true);
+    }
+    let work = crate::work::store::open_read_only(workspace).await?;
+    Ok(crate::work::store::run(&work, run_id).await.is_err())
+}
+
+pub(crate) async fn session_hidden_by_transfer(workspace: &Path, sid: &str) -> Result<bool> {
+    let path = workspace.join(TASKS_DB_PATH);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let pool = open_read_only(workspace).await?;
+    let mut conn = pool.acquire().await?;
+    let id: Option<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE session_id=?1")
+        .bind(sid).fetch_optional(&mut *conn).await?;
+    match id {
+        Some(id) => transfer_hides(&mut conn, &path, &id).await,
+        None => Ok(false),
+    }
+}
+
 async fn task_transfer_visibility(pool: &SqlitePool, rows: Vec<Task>) -> Result<Vec<Task>> {
     let options = pool.connect_options();
-    let workspace = options.get_filename().parent().and_then(Path::parent);
+    let mut conn = pool.acquire().await?;
     let mut visible = Vec::with_capacity(rows.len());
     for task in rows {
-        let Some(run_id) = task.origin_ref.as_deref().and_then(|tag| tag.strip_prefix("work:"))
-            .and_then(|id| id.parse::<i64>().ok()).filter(|_| task.origin == "pipeline") else {
-            visible.push(task);
-            continue;
-        };
-        let transferred: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_object_transfers WHERE head = ?1)")
-            .bind(&task.id).fetch_one(pool).await?;
-        if !transferred {
-            visible.push(task);
-            continue;
-        }
-        let Some(workspace) = workspace else { continue };
-        if !workspace.join(crate::work::WORK_DB_PATH).exists() {
-            continue;
-        }
-        let work = crate::work::store::open_read_only(workspace).await?;
-        if crate::work::store::run(&work, run_id).await.is_ok() {
+        if !transfer_hides(&mut conn, options.get_filename(), &task.id).await? {
             visible.push(task);
         }
     }
@@ -1275,6 +1302,7 @@ async fn sweep_except(
         sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status IN ('queued','running')"))
             .fetch_all(pool)
             .await?;
+    let candidates = task_transfer_visibility(pool, candidates).await?;
     let mut marked = Vec::new();
     for t in candidates {
         let last = t.heartbeat_at.clone().unwrap_or_else(|| t.created_at.clone());

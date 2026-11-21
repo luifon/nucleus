@@ -391,6 +391,7 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             here: None,
             return_term: rec.return_term,
             no_base: false,
+            object_member: false,
         };
         match &row {
             // The key is free here: insert under it; undo by deleting it.
@@ -733,7 +734,7 @@ pub fn parse_answer(text: &str, offered: &[(String, Vec<Action>)]) -> std::resul
 pub trait Runner: Send + Sync {
     /// Start a run with `brief`: its run id. An error counts as a run that
     /// ended without an answer (H5).
-    async fn start(&self, ws: &Path, title: &str, brief: &str) -> Result<String>;
+    async fn start(&self, ws: &Path, title: &str, brief: &str) -> Result<Option<String>>;
     /// The run's state.
     async fn poll(&self, ws: &Path, run: &str) -> Result<Polled>;
 }
@@ -781,7 +782,29 @@ enum RunFile {
 
 #[async_trait::async_trait]
 impl Runner for SessionRunner {
-    async fn start(&self, ws: &Path, _title: &str, brief: &str) -> Result<String> {
+    async fn start(&self, ws: &Path, _title: &str, brief: &str) -> Result<Option<String>> {
+        let mut table = crate::models::table_at(ws)?;
+        table.providers.retain(|provider| provider.runner == "claude-code");
+        if let Err(error) = crate::usage::ingest_limits(ws).await {
+            tracing::warn!(%error, "swarm agent: current limit readings could not be stored");
+        }
+        let guard = crate::usage::guard::verdict_at(ws, chrono::Utc::now()).await.ok().map(|(_, v)| v);
+        let pool = crate::tasks::open(ws).await?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
+             WHERE l.rel = ?1 AND t.status IN ('queued','running') GROUP BY l.target",
+        ).bind(crate::models::PROVIDER_LINK).fetch_all(&pool).await?;
+        pool.close().await;
+        let live = live_runs().lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+        let mut sessions: std::collections::HashMap<String, u32> = rows.into_iter()
+            .map(|(provider, count)| (provider, (count.max(0) as u32).saturating_add(live))).collect();
+        for provider in &table.providers {
+            sessions.entry(provider.name.clone()).or_insert(live);
+        }
+        let facts = crate::models::Facts { sessions, guard };
+        let crate::models::Chosen::Use(choice) = crate::models::choose(&table, "hard", &facts, &[]) else {
+            return Ok(None);
+        };
         let _permit = super::gate::act(ws, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max: crate::claude_session::SESSION_START_MAX })?;
         let dir = ws.join(WORK_DIR);
         std::fs::create_dir_all(&dir)?;
@@ -790,25 +813,30 @@ impl Runner for SessionRunner {
         let (ws, claude, brief, id) = (ws.to_path_buf(), self.claude.clone(), brief.to_string(), run.clone());
         tokio::spawn(async move {
             let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: RECONCILE_TMUX, agent_label: TASK_KIND };
-            let out = match session_profile(&ctx).state_root(&ws).window_name("reconcile").run_one_shot(&brief).await {
+            let out = match session_profile(&ctx).state_root(&ws).window_name("reconcile")
+                .runner_and_model(choice.runner, choice.model).provider(choice.provider).run_one_shot(&brief).await {
                 Ok(o) if o.ended_clean => RunFile::Done(o.reply),
                 Ok(_) => RunFile::Ended("the session did not end with a clean reply".into()),
                 Err(e) => RunFile::Ended(format!("{e:#}").chars().take(300).collect()),
             };
             let path = ws.join(WORK_DIR).join(format!("{id}.json"));
             let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, serde_json::to_vec(&out).unwrap_or_default()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            let stored = (|| -> Result<()> {
+                std::fs::write(&tmp, serde_json::to_vec(&out)?)?;
+                std::fs::rename(&tmp, &path)?;
+                Ok(())
+            })();
+            if let Err(error) = stored {
+                tracing::warn!(run = %id, %error, "reconciliation reply could not be stored");
             }
             live_runs().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         });
-        Ok(run)
+        Ok(Some(run))
     }
 
     async fn poll(&self, ws: &Path, run: &str) -> Result<Polled> {
         let path = ws.join(WORK_DIR).join(format!("{run}.json"));
         if let Ok(b) = std::fs::read(&path) {
-            let _ = std::fs::remove_file(&path);
             return Ok(match serde_json::from_slice(&b) {
                 Ok(RunFile::Done(t)) => Polled::Done(t),
                 Ok(RunFile::Ended(w)) => Polled::Ended(w),
@@ -886,7 +914,7 @@ pub async fn step(ws: &Path, local: &super::role::Local, runner: &dyn Runner) ->
         return Ok(out);
     }
     let pool = super::store::open(ws).await?;
-    changes::resume_completions(ws, &pool).await?;
+    changes::resume_completions(ws, local, &pool).await?;
     let returns: Vec<(i64, String)> = sqlx::query_as("SELECT id, node FROM returns WHERE closed_at IS NULL ORDER BY id").fetch_all(&pool).await?;
     for (ret, node) in returns {
         match step_return(ws, local, runner, &pool, ret).await {
@@ -988,13 +1016,22 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
         if permit(ws, local).is_err() {
             return Ok(out);
         }
-        if rec.no_base {
+        // A newly introduced intake object has no common file to hash.
+        // The receiving primary's own current manifest can independently
+        // establish absence, and the object rule still verifies its links.
+        let missing_intake_at_promotion = changes::new_intake_at_promotion(ws, local, &rec);
+        if rec.no_base && !missing_intake_at_promotion {
             let why = if rec.db == "documents.db" && rec.table == "documents" {
                 "the document has no certain base or verified payload"
             } else {
                 "no certain base for this return"
             };
             to_operator(pool, &rec.id, why).await?;
+            out.to_operator += 1;
+            continue;
+        }
+        if rec.operator_only && !missing_intake_at_promotion {
+            to_operator(pool, &rec.id, "the primary needs the operator to resolve this record").await?;
             out.to_operator += 1;
             continue;
         }
@@ -1097,7 +1134,8 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("the session start timed out")));
                 match start {
-                    Ok(task) => {
+                    Ok(None) => return Ok(out),
+                    Ok(Some(task)) => {
                         let run = sqlx::query("INSERT INTO agent_runs (return_id, task_id, state, records, started_at, pass, last_record) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6)")
                             .bind(ret)
                             .bind(&task)
@@ -1250,11 +1288,8 @@ pub fn object_of(db: &str, table: &str) -> Option<Option<&'static str>> {
 }
 
 fn object_parent(rec: &ChangeRecord) -> Option<Option<&'static str>> {
-    // Ordinary task and audit records with an uncertain base retain the
-    // single-row operator choices from S10. Only a known return can group
-    // these rows with a newly transferred parent.
     if (rec.db == "tasks.db" || (rec.db == "documents.db" && rec.table == "doc_audit"))
-        && (!rec.for_agent || rec.no_base)
+        && !rec.object_member
     {
         return None;
     }
@@ -1270,7 +1305,7 @@ pub enum ObjectDecision {
 }
 
 fn keep(facts: Option<Value>) -> ObjectDecision {
-    ObjectDecision::Apply { plan: Plan { action: Action::KeepPrimary, forward: None, inverse: None, new_id: None }, facts }
+    ObjectDecision::Apply { plan: Plan { action: Action::KeepPrimary, forward: None, inverse: None, cannot_undo: None, new_id: None }, facts }
 }
 
 fn bounded(v: &Option<Map<String, Value>>) -> Value {

@@ -102,8 +102,22 @@ pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> 
         return Err((403, "unknown returning node".into()));
     }
     let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
-    let _permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })
+    let permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })
         .map_err(|r| (409, format!("not-primary: {}", r.text())))?;
+    if permit.term() != a.term {
+        return Err((409, "the primary term changed while authorizing completion".into()));
+    }
+    tokio::time::timeout(permit.max(), verify_and_finish_completion(ws, from, completion, local, permit.term()))
+        .await.map_err(|_| (503, "the return completion exceeded its time limit".into()))?
+}
+
+async fn verify_and_finish_completion(
+    ws: &Path,
+    from: &str,
+    completion: Completion,
+    local: Local,
+    primary_term: u64,
+) -> std::result::Result<swarm_proto::wire::Signed, (u16, String)> {
     let term = i64::try_from(completion.return_term).map_err(|_| (400, "invalid return term".into()))?;
     for db in completion.databases.keys() {
         if super::shared::shared_name(db).is_none() {
@@ -136,6 +150,7 @@ pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> 
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file))
         .map_err(|e| (500, format!("the reporter key: {e}")))?;
     Ok(swarm_proto::wire::seal(&key, &swarm_proto::wire::ReturnAck {
+        primary_term,
         node: local.node,
         to: from.to_string(),
         instance_kind: local.instance,
@@ -181,6 +196,26 @@ pub fn save_promotion(ws:&Path, manifest:&TakeOverManifest)->Result<()> {
     super::role::write_private(&ws.join(TAKE_OVER_FILE),&serde_json::to_vec(manifest)?)
 }
 
+/// Evidence recorded by this primary for its current promotion. An
+/// unavailable or older manifest does not establish a database's absence.
+pub(super) fn new_intake_at_promotion(ws: &Path, local: &Local, record: &ChangeRecord) -> bool {
+    if record.db != "intake.db" || !matches!(record.table.as_str(), "arrivals" | "assignments")
+        || record.op != Op::Insert || !record.dependencies.is_empty()
+    {
+        return false;
+    }
+    let Some(answer) = super::role::load(ws).ok().flatten()
+        .and_then(|stored| super::role::verified(local, &stored).ok())
+    else { return false };
+    if answer.primary.as_deref() != Some(local.node.as_str()) {
+        return false;
+    }
+    let manifest = std::fs::read(ws.join(TAKE_OVER_FILE)).ok()
+        .and_then(|bytes| serde_json::from_slice::<TakeOverManifest>(&bytes).ok());
+    manifest.is_some_and(|manifest| manifest.term == answer.term
+        && matches!(manifest.databases.get(&record.db), Some(swarm_proto::wire::TakeOverDatabase::Absent)))
+}
+
 pub const TRANSFER_PENDING: &str = "return transfer in progress";
 pub(super) const TRANSFERS: &str = "swarm_object_transfers";
 
@@ -202,11 +237,18 @@ async fn finish_completion(ws: &Path, journal: &sqlx::SqlitePool, node: &str, te
     Ok(())
 }
 
-pub(super) async fn resume_completions(ws: &Path, journal: &sqlx::SqlitePool) -> Result<()> {
+pub(super) async fn resume_completions(ws: &Path, local: &Local, journal: &sqlx::SqlitePool) -> Result<()> {
     let returns: Vec<(String, i64)> = sqlx::query_as("SELECT node, term FROM return_completions").fetch_all(journal).await?;
+    let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
+    let action = super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max };
     for (node, term) in returns {
-        if let Err(err) = finish_completion(ws, journal, &node, term).await {
-            tracing::warn!(%node, term, %err, "could not finish the return");
+        let Ok(permit) = super::gate::permit_with(ws, local, &swarm_proto::clock::SystemClock, &action) else {
+            break;
+        };
+        match tokio::time::timeout(permit.max(), finish_completion(ws, journal, &node, term)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(%node, term, %err, "could not finish the return"),
+            Err(_) => tracing::warn!(%node, term, "return completion exceeded its time limit"),
         }
     }
     Ok(())
@@ -364,6 +406,11 @@ pub struct ChangeRecord {
     /// the operator when it is an object's row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_base: bool,
+    /// The returning task belongs to a run, or the audit belongs to a
+    /// transferred document. An ordinary row in either table keeps its
+    /// independent reconciliation rules.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub object_member: bool,
 }
 
 /// A row's origin: the node that wrote it first and its key there. `node`
@@ -418,6 +465,7 @@ impl ChangeRecord {
             here: None,
             return_term: None,
             no_base: false,
+            object_member: false,
         }
     }
 }
@@ -841,11 +889,12 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             // case (found by the fix round's property test); the request
             // table needs no base either (a request id names one request on
             // every node).
-            let task_object = certain && db == "tasks.db" && task_belongs_to_run(&current, d).await?;
+            let task_object = db == "tasks.db" && task_belongs_to_run(&current, d).await?;
             let document_audit = db == "documents.db" && d.table == "doc_audit"
                 && d.after.as_ref().and_then(|row| row.get("doc_id")).and_then(Value::as_str)
                     .is_some_and(|id| returning_documents.contains(id));
-            let mut rule = if task_object || document_audit { Rule::Agent } else if (certain && !uncertain) || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
+            rec.object_member = task_object || document_audit;
+            let mut rule = if (certain && task_object) || document_audit { Rule::Agent } else if (certain && !uncertain) || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
             rec.for_agent = rule == Rule::Agent;
             rec.operator_only = uncertain && table_rule.sends() && d.table != super::forward::REQUEST_TABLE;
             rec.no_base = !certain && rule == Rule::Agent;
@@ -1174,7 +1223,7 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         let key = a.nodes.iter().find(|n| n.name == primary).map(|n| n.public_key.clone()).unwrap_or_default();
         let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&key, local.instance, &signed)
             .map_err(|e| anyhow::anyhow!("the return acknowledgement does not verify: {e}"))?;
-        if ack.node != primary || ack.to != local.node || ack.return_term != completion.return_term || ack.completion != completion.databases {
+        if ack.primary_term != a.term || ack.node != primary || ack.to != local.node || ack.return_term != completion.return_term || ack.completion != completion.databases {
             anyhow::bail!("the acknowledgement names a different return");
         }
         return Ok(if finish(ws,local,stop,Some((&primary,a.term))).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
@@ -1597,6 +1646,11 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     let rule = table_rule.for_op(rec.op);
     validate_group(&rec,0,&mut 0).map_err(|why|(403,why))?;
     if !rec.dependencies.is_empty(){rec.for_agent=true;rec.operator_only=true;}
+    if rec.operator_only && new_intake_at_promotion(ws, &local, &rec) {
+        // Only the local current promotion can qualify this record for the
+        // intake object rule. Preserve the sender's classification there.
+        rec.operator_only = false;
+    }
     // Fix round of S10, L5: the route's own limit per sending node.
     if !route_allows(from, local.cfg.reconcile_rate.max(1) * 120) {
         return Err((429, "too many change records from this node in the last minute".into()));
@@ -1735,14 +1789,6 @@ pub async fn apply_with_floor(
                 || (rec.db == "whatsapp.db" && rec.table == "pending_plans"
                     && was == Some("expired") && matches!(next, Some("applied" | "partial"))))
     };
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(err)?;
-    // Fix round of S10, H2 and L6: a record applied before is answered from
-    // its stored outcome (with its id mapping), read inside this
-    // transaction; a new outcome is stored in it.
-    if let Some(done) = stored_outcome(&mut conn, &rec.id).await.map_err(err)? {
-        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        return Ok(done);
-    }
     let mut r: std::result::Result<Applied, String> = async {
         // The existing row, by the record's key (or by every column when the
         // key is the rowid, which differs between nodes).

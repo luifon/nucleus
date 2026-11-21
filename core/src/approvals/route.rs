@@ -334,10 +334,10 @@ async fn task_running(workspace_root: &Path, id: &str) -> bool {
         return false;
     }
     let Ok(pool) = crate::tasks::open_read_only(workspace_root).await else { return false };
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1").bind(id).fetch_optional(&pool).await.ok().flatten();
+    let running = crate::tasks::get(&pool, id, &crate::tasks::Scope::Operator).await
+        .is_ok_and(|task| task.status() == crate::tasks::TaskStatus::Running);
     pool.close().await;
-    status.as_deref() == Some("running")
+    running
 }
 
 /// What a session that ended its turn with "waiting for approval #N" is

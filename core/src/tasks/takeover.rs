@@ -191,6 +191,11 @@ async fn remote_claims(pool: &SqlitePool, node: &str) -> Result<Vec<String>> {
     .await?)
 }
 
+async fn hidden(pool: &SqlitePool, task: &str) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    transfer_hides(&mut conn, pool.connect_options().get_filename(), task).await
+}
+
 async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask) -> Result<bool> {
     let source = &record.task;
     anyhow::ensure!(
@@ -199,6 +204,9 @@ async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask) -> Resu
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
+    if transfer_hides(&mut tx, pool.connect_options().get_filename(), &source.id).await? {
+        return Ok(false);
+    }
     let added = sqlx::query(
         "INSERT INTO tasks (id, kind, title, brief, origin, origin_ref, requested_by, status, created_at, started_at, host, profile)
          VALUES (?1,?2,?3,?4,?5,?6,?7,'running',?8,?9,?10,?11)
@@ -278,6 +286,9 @@ async fn offer_session(
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
+    if transfer_hides(&mut tx, pool.connect_options().get_filename(), id).await? {
+        return Ok(());
+    }
     let now = crate::timestamp::now();
     let meta = session.task.as_ref().filter(|task| {
         ORIGINS.contains(&task.origin.as_str())
@@ -338,9 +349,11 @@ async fn offer_session(
 }
 
 async fn claim_driver(pool: &SqlitePool, id: &str, token: &str, pid: u32) -> Result<Task> {
+    anyhow::ensure!(!hidden(pool, id).await?, "this task is still in transfer");
     let armed = sqlx::query(
         "UPDATE tasks SET run_token_sha256=NULL, runner_pid=?3
-         WHERE id=?1 AND status='running' AND run_token_sha256=?2 AND session_id IS NOT NULL AND host IS NOT NULL",
+         WHERE id=?1 AND status='running' AND run_token_sha256=?2 AND session_id IS NOT NULL AND host IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM swarm_object_transfers j WHERE j.head=tasks.id AND j.completed_at IS NULL)",
     )
     .bind(id).bind(crate::caller::scope_token_hash(token.trim())).bind(i64::from(pid))
     .execute(pool).await?.rows_affected();
@@ -429,6 +442,35 @@ pub(crate) async fn run_adopted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_pending_transferred_task_is_unavailable_even_before_its_row_arrives() {
+        let ws = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
+        let pool = open(ws.path()).await.unwrap();
+        let id = "b".repeat(32);
+        let session = SessionOverview {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            task_id: id.clone(),
+            tmux_target: "@2".into(),
+            alive: true,
+            submitted_offset: Some(8),
+            task: None,
+        };
+        sqlx::query("INSERT INTO swarm_object_transfers(head,node,term,record) VALUES (?1,'worker',1,'return-record')")
+            .bind(&id).execute(&pool).await.unwrap();
+        offer_session(&pool, "worker", session.clone(), |_, _| panic!("pending task launched"))
+            .await.unwrap();
+        assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)")
+            .bind(&id).fetch_one(&pool).await.unwrap());
+        sqlx::query("UPDATE swarm_object_transfers SET completed_at=2 WHERE head=?1")
+            .bind(&id).execute(&pool).await.unwrap();
+        let launched = std::cell::Cell::new(false);
+        offer_session(&pool, "worker", session, |_, _| {
+            launched.set(true);
+            Ok(())
+        }).await.unwrap();
+        assert!(launched.get());
+    }
 
     #[tokio::test]
     async fn a_listed_session_without_a_task_row_is_adopted_once() {

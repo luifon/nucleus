@@ -569,6 +569,7 @@ impl Message for ChangeAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReturnAck {
+    pub primary_term: u64,
     pub node: String,
     pub to: String,
     pub instance_kind: InstanceKind,

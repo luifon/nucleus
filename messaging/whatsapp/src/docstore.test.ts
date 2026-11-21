@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { DocStore, extFor, storedName, type ManifestEvent } from "./docstore.js";
+import { DocStore, DocumentTransferPending, extFor, storedName, type ManifestEvent } from "./docstore.js";
 
 function freshStore(onManifestChange?: (ev: ManifestEvent) => void): {
   store: DocStore;
@@ -53,10 +53,11 @@ test("add writes the file atomically and round-trips metadata", () => {
 
 test("a stored payload is delivered only after the journal exposes its document", () => {
   const { store, dir } = freshStore();
-  const { record } = store.add({
+  const incoming = {
     data: Buffer.from("hello docs"), logicalName: "Docs", filename: "test.txt",
-    mimetype: "text/plain", source: "cli", channel: "cli",
-  });
+    mimetype: "text/plain", source: "whatsapp", channel: "whatsapp",
+  };
+  const { record } = store.add(incoming);
   const file = store.pathFor(record);
   fs.unlinkSync(file);
   const db = new DatabaseSync(path.join(dir, "documents.db"));
@@ -65,11 +66,13 @@ test("a stored payload is delivered only after the journal exposes its document"
   for (const [i, bytes] of ["hello", " docs"].entries()) {
     parts.run(record.id, i, Buffer.from(bytes));
     assert.equal(store.get(record.id), null);
+    assert.throws(() => store.add(incoming), DocumentTransferPending);
     assert.equal(store.auditRows().length, 0);
     assert.equal(fs.existsSync(store.pathFor(record)), false);
   }
   db.prepare("UPDATE documents SET status = 'active' WHERE id = ?").run(record.id);
   assert.equal(store.get(record.id)?.id, record.id);
+  assert.equal(store.add(incoming).deduped, true);
   assert.equal(fs.readFileSync(store.pathFor(record), "utf-8"), "hello docs");
   store.remove(record.id, "cli");
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM document_parts").get()?.n, 0);

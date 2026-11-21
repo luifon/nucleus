@@ -140,6 +140,9 @@ function parseJsonArray(raw: string | null | undefined): string[] {
   return [];
 }
 
+/** The original archive is still arriving, so this delivery must retry. */
+export class DocumentTransferPending extends Error {}
+
 export class DocStore {
   private db: DatabaseSync;
   private documentsDir: string;
@@ -268,6 +271,10 @@ export class DocStore {
         at: new Date().toISOString(),
       });
       return { record, deduped: true };
+    }
+
+    if (this.db.prepare("SELECT 1 FROM documents WHERE sha256 = ? AND status = 'return transfer in progress'").get(sha256)) {
+      throw new DocumentTransferPending("the original document transfer is still in progress");
     }
 
     const id = randomUUID();

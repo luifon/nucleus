@@ -304,6 +304,13 @@ where
             let Ok((ws, _)) = &loaded else {
                 return Reply::Deny("The approval hook could not load the settings needed to bound this action.".into());
             };
+            if let Some(sid) = ctx.tree_session.as_deref().or(input.session_id.as_deref()) {
+                match crate::tasks::session_hidden_by_transfer(ws, sid).await {
+                    Ok(false) => {}
+                    Ok(true) => return Reply::Deny("The task's return transfer is still in progress. Retry after it completes.".into()),
+                    Err(error) => return Reply::Deny(format!("The task transfer state could not be checked ({error:#}).")),
+                }
+            }
             match super::outward::authorize(ws, tool, tool_input) {
                 Ok(max) => timeout = max,
                 Err(why) => return Reply::Deny(why),

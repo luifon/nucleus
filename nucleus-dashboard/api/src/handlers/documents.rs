@@ -207,7 +207,7 @@ mod tests {
             INSERT INTO documents VALUES ('aaac0f33-02b7-4533-ae50-c873c0f9a4de', 'pdf', 4, 'return transfer in progress');")
             .execute(&pool).await.unwrap();
         let state = Arc::new(DocumentsState { pool: pool.clone(), root: dir.path().into() });
-        let app = files_router(state);
+        let app = files_router(Some(state), Arc::new(super::super::operator_gate::OperatorGate::open_for_tests()));
         let file = "aaac0f33-02b7-4533-ae50-c873c0f9a4de.pdf";
         let request = || axum::http::Request::get(format!("/{file}")).body(Body::empty()).unwrap();
         std::fs::write(dir.path().join(file), b"abcd").unwrap();

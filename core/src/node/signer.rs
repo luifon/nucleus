@@ -211,7 +211,16 @@ impl Route {
     /// health, makes promise requests, forwards commands and sends change
     /// records.
     pub fn primary_only(&self) -> bool {
-        !matches!(self, Route::Capabilities | Route::Health | Route::SwarmPromise | Route::SwarmForward | Route::SwarmChanges)
+        !matches!(
+            self,
+            Route::Capabilities
+                | Route::Health
+                | Route::SwarmPromise
+                | Route::SwarmForward
+                | Route::SwarmChanges
+                | Route::SwarmTakeOver
+                | Route::SwarmReturnComplete
+        )
     }
 
     /// One of the clone routes.
@@ -366,6 +375,9 @@ impl TaskLedger for SqliteLedger {
         use sqlx::ConnectOptions;
         let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
         let mut conn = opts.connect().await.with_context(|| format!("opening {} read-only", self.path.display()))?;
+        if crate::tasks::transfer_hides(&mut conn, &self.path, id).await? {
+            return Ok(None);
+        }
         #[allow(clippy::type_complexity)]
         let row: Option<(String, Option<i64>, Option<String>, Option<String>, String, String, Option<String>)> =
             sqlx::query_as("SELECT status, runner_pid, host, session_id, origin, kind, finished_at FROM tasks WHERE id = ?1")
@@ -1060,7 +1072,7 @@ pub(crate) mod tests {
         assert!(format!("{e:#}").contains("not the primary now"), "{e:#}");
         assert!(p.handle(&key, 501, Some(77), &req("POST", "/v1/sessions", "{}", Some(TASK))).await.is_err());
         assert!(p.handle(&key, 501, Some(1), &req("GET", "/v1/capabilities", "", None)).await.is_ok());
-        for r in [Route::SwarmPromise, Route::SwarmForward, Route::SwarmChanges, Route::Health] {
+        for r in [Route::SwarmPromise, Route::SwarmForward, Route::SwarmChanges, Route::SwarmTakeOver, Route::SwarmReturnComplete, Route::Health] {
             assert!(!r.primary_only(), "{r:?}");
         }
         for r in [Route::Spawn, Route::SwarmClone, Route::SwarmCloneReceipt, Route::CloneReserve, Route::Close(SID.into())] {

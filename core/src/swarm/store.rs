@@ -234,7 +234,7 @@ crate::migrate::Migration {
     ),
 },
 crate::migrate::Migration {
-    version: 10,
+    version: 12,
     name: "swarm verified return completion journal",
     step: crate::migrate::Step::Sql(
         "CREATE TABLE return_completions (

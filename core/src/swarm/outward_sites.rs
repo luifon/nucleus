@@ -225,6 +225,7 @@ pub const NODE_ROUTES: &[(&str, Class)] = &[
     ("/v1/health", Reason("(d) a read of a tailnet peer's health")),
     ("/v1/sessions", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/submit", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/swarm/return-complete", Reason("(e) a returning node reports installed hashes; the primary records them under its own permit")),
     ("/v1/sessions/{id}/attach", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/ask", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/transcript", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
@@ -454,7 +455,7 @@ mod tests {
             .match_indices(".route(\"/v1")
             .map(|(i, _)| production(&server)[i + 8..].split('"').next().unwrap().to_string())
             .collect();
-        for (konst, path) in [("crate::swarm::changes::ROUTE", super::super::changes::ROUTE), ("crate::swarm::forward::ROUTE", super::super::forward::ROUTE), ("crate::swarm::changes::TAKE_OVER_ROUTE", super::super::changes::TAKE_OVER_ROUTE)] {
+        for (konst, path) in [("crate::swarm::changes::ROUTE", super::super::changes::ROUTE), ("crate::swarm::forward::ROUTE", super::super::forward::ROUTE), ("crate::swarm::changes::TAKE_OVER_ROUTE", super::super::changes::TAKE_OVER_ROUTE), ("crate::swarm::changes::COMPLETE_ROUTE", super::super::changes::COMPLETE_ROUTE)] {
             if production(&server).contains(&format!(".route({konst}")) {
                 routes.push(path.to_string());
             }

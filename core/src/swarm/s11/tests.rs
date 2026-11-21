@@ -166,6 +166,7 @@ fn rec(id: &str, op: Op, key: i64, after: Option<Map<String, Value>>) -> ChangeR
         here: None,
         return_term: None,
         no_base: false,
+        object_member: false,
     }
 }
 
@@ -178,10 +179,10 @@ struct Fake {
 
 #[async_trait::async_trait]
 impl Runner for Fake {
-    async fn start(&self, _ws: &Path, _title: &str, brief: &str) -> anyhow::Result<String> {
+    async fn start(&self, _ws: &Path, _title: &str, brief: &str) -> anyhow::Result<Option<String>> {
         let mut b = self.briefs.lock().unwrap();
         b.push(brief.to_string());
-        Ok(format!("task-{}", b.len()))
+        Ok(Some(format!("task-{}", b.len())))
     }
     async fn poll(&self, _ws: &Path, _task: &str) -> anyhow::Result<Polled> {
         Ok(self.answer.lock().unwrap().clone().unwrap_or(Polled::Running))
@@ -555,6 +556,7 @@ async fn the_rules_that_replace_the_agent() {
             here: None,
             return_term: None,
             no_base: false,
+            object_member: false,
         };
         // The same message received on both nodes (another row id): one row.
         let same = r("work_inbound", Op::Insert, json!({"id": 5}), json!({"id": 5, "item_key": "chat", "chat_id": "c", "wa_msg_id": "w1", "text": "approve", "received_at": "now", "input_kind": "text"}));
@@ -655,11 +657,14 @@ fn work_rec(id: &str, table: &str, op: Op, key: Value, after: Value, refs: Vec<c
         before: None,
         after: Some(serde_json::from_value(after).unwrap()),
         for_agent: true,
+        operator_only: false,
+        dependencies: vec![],
         origin,
         refs,
         here: None,
         return_term: Some(9),
         no_base: false,
+        object_member: false,
     }
 }
 
@@ -918,7 +923,7 @@ async fn h5_briefs_by_size_and_a_failed_start() {
         struct Failing;
         #[async_trait::async_trait]
         impl Runner for Failing {
-            async fn start(&self, _ws: &Path, _t: &str, _b: &str) -> anyhow::Result<String> {
+            async fn start(&self, _ws: &Path, _t: &str, _b: &str) -> anyhow::Result<Option<String>> {
                 anyhow::bail!("the session could not start")
             }
             async fn poll(&self, _ws: &Path, _t: &str) -> anyhow::Result<Polled> {
@@ -1116,6 +1121,7 @@ fn returning_record(db: &str, table: &str, key: Value, row: Value, refs: Vec<cha
     let origin = changes::Origin { node: "mac@0".into(), key: serde_json::from_value(key.clone()).unwrap() };
     let mut rec = work_rec(&format!("{:032x}", rand_id()), table, Op::Insert, key, row, refs, Some(origin));
     rec.db = db.into();
+    rec.object_member = db == "tasks.db" || (db == "documents.db" && table == "doc_audit");
     rec
 }
 

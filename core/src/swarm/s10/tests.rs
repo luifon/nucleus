@@ -168,7 +168,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
     let k: Map<String, Value> = serde_json::from_value(key).unwrap();
     let a: Option<Map<String, Value>> = after.map(|v| serde_json::from_value(v).unwrap());
     let id: String = format!("{:032x}", rand_u128());
-    ChangeRecord { id, transfer: None, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false }
+    ChangeRecord { id, transfer: None, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false, object_member: false }
 }
 
 fn rand_u128() -> u128 {
@@ -949,7 +949,7 @@ struct NoRunner;
 
 #[async_trait::async_trait]
 impl super::agent::Runner for NoRunner {
-    async fn start(&self, _ws: &Path, _t: &str, _b: &str) -> anyhow::Result<String> {
+    async fn start(&self, _ws: &Path, _t: &str, _b: &str) -> anyhow::Result<Option<String>> {
         anyhow::bail!("the agent's runs are 0 in the simulation")
     }
     async fn poll(&self, _ws: &Path, _t: &str) -> anyhow::Result<super::agent::Polled> {
