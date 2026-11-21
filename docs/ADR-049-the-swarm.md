@@ -183,9 +183,18 @@ run in the other direction later.
 ### 2.6 WhatsApp
 
 Each worker has its own linked device of the bot's account. A device connects
-only while its node is primary. At takeover it connects, WhatsApp delivers
-what arrived while it was offline, and the cloned database says which messages
-were already answered.
+only while its node is primary, except for a bounded, receive-only worker
+connection once a week (D-S9.1, configurable). That exception has all
+application and decoded-message handlers disabled, takes no send permit and
+has no send path. It closes without logging the device out. Each machine's
+credentials stay on that machine and are never cloned or synced.
+
+At takeover the primary connects and handles live and offline batches in
+message-time order through the same handlers. The shared seen-message and
+sent-message records suppress messages already answered. A message older
+than 24 hours (or without a reliable timestamp) starts no turn and gets no
+reply; it is recorded for the dashboard (D-S9.2). Diagnostic scripts with
+their own connection run only on the primary with its bot stopped (D-S9.3).
 
 ### 2.7 What is deliberately absent
 

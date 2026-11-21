@@ -851,6 +851,15 @@ reconcile_rate = 5
 reconcile_refusals = 3
 # Local schema migration of one private return snapshot (never a kept file).
 base_migrate_timeout = "60s"
+# S9: old offline messages are listed without a turn or reply (at most 24h).
+whatsapp_backlog_max_age = "24h"
+# A worker briefly authenticates its own device, with no application handlers
+# or sending interface; credentials are never copied between machines.
+whatsapp_keepalive_every = "168h"
+whatsapp_keepalive_for = "10s"
+whatsapp_connect_timeout = "30s"
+whatsapp_link_timeout = "120s"
+whatsapp_stop_timeout = "5s"
 keep_returned = "168h"
 # The role switch (package S7): the resident processes read this node's role
 # from the stored answer every role_watch_every; a demotion waits at most

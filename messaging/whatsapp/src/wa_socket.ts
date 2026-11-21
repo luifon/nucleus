@@ -4,7 +4,15 @@
 // for the call's maximum) or as a read or a local call, with the reason.
 // `outward_sites.test.ts` fails for a socket method call anywhere else.
 
-import type { AnyMessageContent, WAMessage, WASocket } from "@whiskeysockets/baileys";
+import makeWASocket, { DEFAULT_CONNECTION_CONFIG, Browsers, useMultiFileAuthState, type AnyMessageContent, type WAMessage, type WASocket, type BaileysEventMap } from "@whiskeysockets/baileys";
+import { makeSocket } from "@whiskeysockets/baileys/lib/Socket/socket.js";
+import { deserialize, serialize } from "node:v8";
+import { performance } from "node:perf_hooks";
+import type { ClockSource } from "./swarm_gate.js";
+import { binaryClock, connectionRole, permit, readSettings } from "./swarm_gate.js";
+import { deviceDirectory, linkedDevice, tryDeviceGuard } from "./device_guard.js";
+import type { DeviceRun } from "./swarm_role.js";
+import { gateClosed } from "./restore_gate.js";
 import type { Decision, Permit } from "./swarm_gate.js";
 
 /** The send gate (swarm_gate.ts `permit` bound to the workspace). */
@@ -20,6 +28,12 @@ export const SOCKET_METHODS: Record<string, { class: "gated" | "read" | "local";
   groupFetchAllParticipating: { class: "read", why: "reads the groups this account is in; sends no state" },
   onWhatsApp: { class: "read", why: "asks whether a number has WhatsApp; sends no state" },
   end: { class: "local", why: "closes this process's connection" },
+  terminate: { class: "local", why: "cuts this process's transport after end, so a role deadline never waits for a peer's close handshake; it never unlinks the device" },
+  on: { class: "local", why: "registers a handler; it sends nothing" },
+  eventNames: { class: "local", why: "lists local protocol handlers for the silent worker connection" },
+  removeAllListeners: { class: "local", why: "disables decoded protocol handlers before a worker authenticates" },
+  destroy: { class: "local", why: "disables the entire application event buffer and every application handler of a worker connection" },
+  getPNForLID: { class: "read", why: "reads the connection's cached LID/phone mapping" },
 };
 
 export const PRESENCE_MAX_MS = 5_000;
@@ -78,6 +92,105 @@ export function onWhatsApp(sock: WASocket, ...jids: string[]): ReturnType<WASock
   return sock.onWhatsApp(...jids);
 }
 
-export function endSocket(sock: WASocket | null, err?: Error): void {
-  sock?.end(err);
+export function onEvent<K extends keyof BaileysEventMap>(sock:Pick<WASocket,"ev">,event:K,listener:(value:BaileysEventMap[K])=>void):void {
+  sock.ev.on(event,listener);
+}
+export function phoneForLid(sock:WASocket|null,lid:string):Promise<string|null|undefined> {
+  return sock?.signalRepository?.lidMapping?.getPNForLID?.(lid)??Promise.resolve(undefined);
+}
+
+export function endSocket(sock: Pick<WASocket, "end"> | null, err?: Error): void | Promise<void> {
+  return sock?.end(err);
+}
+
+/** S9 deadlines close locally, independent of the peer's close response.
+ * This is the pinned WebSocketClient's transport, not logout. */
+export function disconnectSocket(sock:Pick<WASocket,"end"|"ws">|null,err?:Error):Promise<void> {
+  const pending=endSocket(sock,err);
+  if(sock&&!sock.ws.isClosed){
+    const client=sock.ws as unknown as {socket?:{terminate():void}};
+    client.socket?.terminate();
+  }
+  return Promise.resolve(pending);
+}
+
+export type SocketOptions=Parameters<typeof makeWASocket>[0];
+export interface SocketTiming { now():number; after(ms:number,run:()=>void):()=>void }
+const socketTiming:SocketTiming={now:()=>performance.now(),after:(ms,run)=>{const timer=setTimeout(run,ms);timer.unref();return()=>clearTimeout(timer);}};
+/** A bounded local window; tests inject a clock, never an external transport. */
+export function socketWindow(ms:number,expired:()=>void,timing:SocketTiming=socketTiming):()=>void {
+  if(!Number.isFinite(ms)||ms<=0)throw Error("the socket window must be positive and bounded");
+  return timing.after(ms,expired);
+}
+export interface SocketRuntime { timing:SocketTiming; createPrimary?:(options:SocketOptions)=>WASocket; createReceiveOnly?:(options:Parameters<typeof makeSocket>[0])=>ReturnType<typeof makeSocket> }
+
+const ownedSockets=new Set<Pick<WASocket,"end">>();
+process.once("exit",()=>{for(const owned of ownedSockets){try{endSocket(owned);}catch{}}});
+
+/** Connecting is itself an outward act. Its permit covers the handshake;
+ * the resident's renewable role lease covers the connected lifetime. */
+export async function openSocket(options:SocketOptions,gate:Gate,maxMs:number,runtime:SocketRuntime={timing:socketTiming}):Promise<WASocket> {
+  const started=runtime.timing.now();const grant=await gate(maxMs,"wa-connect");
+  if(!grant.granted)throw new SocketWaits(grant.text);
+  const remaining=grant.deadlineMs===null?Infinity:maxMs-(runtime.timing.now()-started);
+  if(remaining<=0){grant.release();throw new SocketWaits("the connection permit expired before opening");}
+  let sock:WASocket;
+  try{sock=runtime.createPrimary?runtime.createPrimary(options):makeWASocket(options);}catch(error){grant.release();throw error;}
+  ownedSockets.add(sock);
+  onEvent(sock,"connection.update",update=>{if(update.connection==="close")ownedSockets.delete(sock);});
+  if(grant.deadlineMs===null){grant.release();return sock;}
+  let done=false;
+  const release=()=>{if(done)return;done=true;cancelTimer();grant.release();};
+  const cancelTimer=socketWindow(remaining,()=>{void disconnectSocket(sock,new Error("the connection handshake exceeded its permit")).catch(()=>{});release();},runtime.timing);
+  onEvent(sock,"connection.update",update=>{if(update.connection==="open"||update.connection==="close")release();});
+  return sock;
+}
+
+export function openScriptSocket(options:SocketOptions,ws:string,bin:string|null):Promise<WASocket> {
+  const settings=readSettings(ws);
+  return openSocket(options,(max,key)=>permit(ws,binaryClock(bin??"nucleus",ws),max,key),Math.min(settings?.whatsappConnectTimeoutMs??30_000,settings?.actMaxMs??40_000));
+}
+
+type BaseSocket=ReturnType<typeof makeSocket>;
+/** The pinned lower-level socket has no message receiver, but its login
+ * callbacks upload keys, send active/presence frames and store LID state.
+ * Remove every decoded-node callback except local error/close handling,
+ * and its credential-update callback, before the asynchronous handshake.
+ * Only Noise/login and transport keepalive remain. No socket escapes. */
+export function silenceReceiveOnly(sock:BaseSocket):void {
+  for(const event of sock.ws.eventNames()) {
+    if(typeof event==="string"&&event.startsWith("CB:")&&!["CB:stream:error","CB:failure","CB:xmlstreamend"].includes(event))sock.ws.removeAllListeners(event);
+  }
+  sock.ev.destroy();
+}
+
+/** D-S9.1: authenticates an already-linked worker device, with no message,
+ * receipt, read, presence, credential-save or application-storage handler.
+ * There is deliberately no Gate argument and no sending interface. */
+export async function receiveOnlyDevice(ws:string,clock:ClockSource,
+  options:Omit<SocketOptions,"auth"|"version"|"browser">,
+  version:()=>Promise<SocketOptions["version"]>,runtime:SocketRuntime={timing:socketTiming}):Promise<DeviceRun|null> {
+  const settings=readSettings(ws);
+  if(gateClosed(ws)!==null||!settings?.enabled||!linkedDevice(ws)||await connectionRole(ws,clock)!=="worker")return null;
+  const owner=tryDeviceGuard(ws,"device");if(!owner)return null;
+  const started=runtime.timing.now();let ended=false;let sock:BaseSocket|null=null;let closing:Promise<void>|null=null;
+  const stop=():Promise<void>=>{
+    if(closing)return closing;ended=true;
+    closing=(async()=>{try{await disconnectSocket(sock);}finally{owner.release();}})();return closing;
+  };
+  let expireSetup:()=>void=()=>{};
+  const expired=new Promise<null>(resolve=>{expireSetup=()=>resolve(null);});
+  const cancelTimer=socketWindow(settings.whatsappKeepaliveForMs,()=>{void stop().catch(()=>{});expireSetup();},runtime.timing);
+  try {
+    const setup=await Promise.race([(async()=>{const {state}=await useMultiFileAuthState(deviceDirectory(ws));const currentVersion=await version();return {state,currentVersion};})(),expired]);
+    if(setup===null){await stop();return null;}
+    const {state,currentVersion}=setup;
+    if(ended||runtime.timing.now()-started>=settings.whatsappKeepaliveForMs||await connectionRole(ws,clock)!=="worker"){cancelTimer();await stop();return null;}
+    const auth={creds:deserialize(serialize(state.creds)),keys:{get:state.keys.get,set:async()=>{}}};
+    const config={...DEFAULT_CONNECTION_CONFIG,...options,auth,version:currentVersion??DEFAULT_CONNECTION_CONFIG.version,browser:Browsers.macOS("Chrome"),markOnlineOnConnect:false,syncFullHistory:false,
+      connectTimeoutMs:Math.min(settings.whatsappConnectTimeoutMs,settings.whatsappKeepaliveForMs)};
+    sock=runtime.createReceiveOnly?runtime.createReceiveOnly(config):makeSocket(config);
+    silenceReceiveOnly(sock);
+    return {alive:()=>!ended&&!sock!.ws.isClosed,end:async()=>{cancelTimer();await stop();}};
+  }catch(error){cancelTimer();await stop();throw error;}
 }

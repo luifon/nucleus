@@ -226,6 +226,17 @@ export class ChatSessionStore {
         PRIMARY KEY (chat_id, wa_msg_id)
       );
 
+      -- S9: admitted offline messages which start no turn (D-S9.2).
+      CREATE TABLE IF NOT EXISTS whatsapp_backlog (
+        chat_id TEXT NOT NULL,
+        wa_msg_id TEXT NOT NULL,
+        wa_timestamp INTEGER,
+        received_at TEXT NOT NULL,
+        text_preview TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY(chat_id,wa_msg_id)
+      );
+
       -- ADR-033: task scopes. Each DM chat session runs with
       -- NUCLEUS_TASK_SCOPE=<random token>; the tasks CLI maps sha256(token)
       -- to the chat and limits the session to that chat's tasks. Cleared at
@@ -652,6 +663,9 @@ export class OutboundQueueStore {
   constructor(dbPath: string) {
     this.db = openGatedDb(dbPath);
   }
+
+  /** End this owner connection when its runtime is stopped. */
+  close():void {this.db.close();}
 
   /** Insert a new pending row. Returns the auto-assigned id. `target` is
    *  either a group name (resolved via the bot's allowlist name→JID map)

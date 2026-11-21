@@ -76,6 +76,8 @@ pub const STORES: &[Store] = &[
     ),
     machine("memory/vault_index.db", "built from this machine's copy of the vault"),
     machine("memory/vault_sync.db", "this machine's vault sync ledger and conflicts"),
+    machine("messaging/whatsapp/auth/bot.guard.db", "S9: process ownership of this machine's resident bot, beside its private device credentials"),
+    machine("messaging/whatsapp/auth/device.guard.db", "S9: exclusive use of this machine's device; the SQLite lock releases on process death"),
 ];
 
 /// The store whose path is `db` (relative, `memory/<file>`).
@@ -90,7 +92,7 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?.file_name()?.to_str()?;
     if parent != "memory" {
-        return None;
+        return STORES.iter().find(|s| matches!(s.kind, Kind::Machine(_)) && path.ends_with(s.db)).map(|s|s.kind);
     }
     store(&format!("memory/{name}")).map(|s| s.kind)
 }
@@ -119,7 +121,7 @@ mod tests {
     fn every_store_has_one_entry_and_every_machine_store_a_reason() {
         let mut seen = std::collections::HashSet::new();
         for s in STORES {
-            assert!(s.db.starts_with("memory/") && s.db.ends_with(".db"), "{}", s.db);
+            assert!((s.db.starts_with("memory/") || s.db.starts_with("messaging/whatsapp/auth/")) && s.db.ends_with(".db"), "{}", s.db);
             assert!(seen.insert(s.db), "{} listed twice", s.db);
             if let Kind::Machine(why) = s.kind {
                 assert!(why.len() > 10, "{}: a reason", s.db);

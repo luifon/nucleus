@@ -18,12 +18,13 @@ import ts from "typescript";
 type Class =
   | { gated: string[] } // texts that must be in the file: the permit and its limit
   | { reason: string }
-  | { s9: string }
+  | { receiveOnly: string[] }
   | { local: string };
 
 const FORMS = [
   "fetch(",
   "makeWASocket(",
+  "makeSocket(",
   ".sendMessage(",
   "spawn(",
   "spawnSync(",
@@ -48,8 +49,9 @@ const SCRIPT_GATE = { gated: ["await enterScriptGate("] };
 const OWN_BINARY = { local: "this Nucleus binary as a subprocess; its own outward acts are gated at their own sites" };
 
 const SITES: Record<string, { count: number; class: Class }> = {
+  "wa_socket.ts|makeWASocket(": {count:1,class:{gated:['await gate(maxMs,"wa-connect")','grant.deadlineMs','setTimeout(']}},
+  "wa_socket.ts|makeSocket(": {count:1,class:{receiveOnly:['await connectionRole(ws,clock)!=="worker"','silenceReceiveOnly(sock)','whatsappKeepaliveForMs','keys:{get:state.keys.get,set:async()=>{}}']}},
   "chat_engine.ts|spawn(": { count: 2, class: { local: "Session.spawn: the session's start takes its permit in claude_session.ts launchWindow" } },
-  "check.ts|makeWASocket(": { count: 1, class: SCRIPT_GATE },
   "checked_output.ts|execFile(": { count: 1, class: OWN_BINARY },
   'claude_session.ts|"new-window"': { count: 1, class: { gated: ["requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS)", "permit.maxMs"] } },
   "claude_session.ts|promisify(exec)": { count: 1, class: { local: "tmux has-session/new-session on this machine" } },
@@ -57,10 +59,8 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "claude_session.ts|spawnSync(": { count: 1, class: OWN_BINARY },
   "discord_alert.ts|fetch(": { count: 1, class: { gated: ["const permit = await gate(ALERT_MAX_MS)", "AbortSignal.timeout(permit.maxMs)"] } },
   "index.ts|.sendMessage(": { count: 1, class: { gated: ["gate: (maxMs, longKey) => swarmPermit("] } },
-  "index.ts|makeWASocket(": { count: 1, class: { s9: "the bot's own WhatsApp connection (connecting, receiving)" } },
   "index.ts|spawn(": { count: 3, class: { local: "tmux kill-session, this Nucleus binary, the QR viewer on this machine" } },
   "instance.ts|spawnSync(": { count: 1, class: OWN_BINARY },
-  "list-groups.ts|makeWASocket(": { count: 1, class: SCRIPT_GATE },
   "proc_tree.ts|execFileSync(": { count: 1, class: { local: "ps: reads this machine's process table" } },
   // S4: `nucleus swarm writes <db>` and `nucleus swarm mark` (the role
   // rule and the write mark of this machine).
@@ -71,7 +71,6 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "transcribe.ts|promisified exec call": { count: 2, class: { local: "local speech-to-text and audio conversion programs" } },
   "wa_socket.ts|.sendMessage(": { count: 1, class: { local: "the one socket call of a message; its callers hold the permit (index.ts drain, send.ts)" } },
   "send.ts|.sendMessage(": { count: 1, class: SCRIPT_GATE },
-  "send.ts|makeWASocket(": { count: 1, class: SCRIPT_GATE },
   "swarm_gate.ts|execFile(": { count: 1, class: { local: "`nucleus swarm clock`: this machine's clock" } },
   "transcribe.ts|promisify(exec)": { count: 1, class: { local: "local speech-to-text and audio conversion programs" } },
   "scripts/redact-signal-logs.mjs|spawnSync(": { count: 1, class: { local: "lsof: reads this machine's open files" } },
@@ -92,6 +91,12 @@ function code(text: string): string {
 
 /** Texts that must be in a file: gated calls that are not found by a form. */
 const GATED_CALLS: [string, string][] = [
+  ["index.ts", "await wa.openSocket("],
+  ["send.ts", "await wa.openScriptSocket("],
+  ["check.ts", "await wa.openScriptSocket("],
+  ["list-groups.ts", "await wa.openScriptSocket("],
+  ["link_device.ts", "await enterScriptGate("],
+  ["link_device.ts", "await wa.openSocket("],
   ["outbound_drain.ts", "const permit = await this.d.gate(timeoutMs, `wa-send-${r.id}`)"],
   ["outbound_drain.ts", "withTimeout(settled, permit.maxMs)"],
   ["claude_session.ts", "await requirePermit(this.spawnOpts?.workspaceRoot ?? this.workspaceRoot, 0);"],
@@ -160,6 +165,11 @@ test("every outward site of the bot is listed with its gate or its reason", () =
     const text = code(fs.readFileSync(path.join(ROOT, file.startsWith("scripts/") ? file : path.join("src", file)), "utf8"));
     if ("gated" in s.class) for (const g of s.class.gated) assert.ok(text.includes(g), `${k}: expected ${JSON.stringify(g)}`);
     if ("reason" in s.class) assert.match(s.class.reason, /^\([a-d]\)/);
+    if("receiveOnly" in s.class){
+      for(const guard of s.class.receiveOnly)assert.ok(text.includes(guard),`${k}: ${guard}`);
+      const body=text.slice(text.indexOf("export async function receiveOnlyDevice"));
+      assert.doesNotMatch(body,/\bpermit\(|sendMessage\(|sendPresence|saveCreds|markRead/);
+    }
   }
   for (const [file, t] of GATED_CALLS) {
     assert.ok(code(fs.readFileSync(path.join(ROOT, "src", file), "utf8")).includes(t), `${file}: ${t}`);
@@ -171,16 +181,29 @@ test("every outward site of the bot is listed with its gate or its reason", () =
 test("every socket method call is in wa_socket.ts and listed there", async () => {
   const { SOCKET_METHODS } = await import("./wa_socket.js");
   const outside: string[] = [];
-  for (const f of fs.readdirSync(path.join(ROOT, "src"))) {
-    if (!f.endsWith(".ts") || f.endsWith(".test.ts") || f === "wa_socket.ts") continue;
-    const text = code(fs.readFileSync(path.join(ROOT, "src", f), "utf8"));
-    for (const m of text.matchAll(/\b(sock|liveSock|socket)\??\.(\w+)\s*\(/g)) {
-      if (!["ev", "ws"].includes(m[2])) outside.push(`${f}: ${m[0]}`);
-    }
+  function calls(text:string,file:string):Array<{root:string,name:string}> {
+    const result:Array<{root:string,name:string}>=[];
+    const source=ts.createSourceFile(file,text,ts.ScriptTarget.Latest,true);
+    const visit=(node:ts.Node)=>{
+      if(ts.isCallExpression(node)){
+        let expression=node.expression;let name:string|undefined;
+        while(ts.isPropertyAccessExpression(expression)||ts.isElementAccessExpression(expression)){
+          if(name===undefined)name=ts.isPropertyAccessExpression(expression)?expression.name.text:ts.isStringLiteralLike(expression.argumentExpression)?expression.argumentExpression.text:"<dynamic>";
+          expression=expression.expression;
+        }
+        if(name!==undefined&&ts.isIdentifier(expression)&&["sock","socket","liveSock"].includes(expression.text))result.push({root:expression.text,name});
+      }
+      ts.forEachChild(node,visit);
+    };visit(source);return result;
+  }
+  for (const relative of sourceFiles()) {
+    if(relative==="src/wa_socket.ts")continue;
+    const text=fs.readFileSync(path.join(ROOT,relative),"utf8");
+    for(const call of calls(text,relative))outside.push(`${relative}: ${call.root}.${call.name}`);
   }
   assert.deepEqual(outside, [], "call socket methods through wa_socket.ts");
   const inside = code(fs.readFileSync(path.join(ROOT, "src", "wa_socket.ts"), "utf8"));
-  const called = new Set([...inside.matchAll(/\bsock\??\.(\w+)\s*\(/g)].map((m) => m[1]));
+  const called = new Set(calls(inside,"wa_socket.ts").map(call=>call.name));
   for (const name of called) assert.ok(name in SOCKET_METHODS, `wa_socket.ts calls ${name}, which is not listed`);
   for (const [name, m] of Object.entries(SOCKET_METHODS)) {
     if (m.class === "gated" && name !== "sendMessage") assert.match(inside, new RegExp(`gated\\(gate, \\w+_MAX_MS, "wa-[a-z]+", \\(\\) => sock\\.${name}\\(`), `${name} takes a permit`);

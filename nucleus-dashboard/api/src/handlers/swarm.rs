@@ -10,6 +10,7 @@ pub fn router(ws: PathBuf, gate: Arc<super::operator_gate::OperatorGate>) -> Rou
     use crate::route_policy::{Method::{Get, Post}, Routes};
     Routes::new(PREFIX, gate)
         .read(Get, "/returns", list)
+        .read(Get, "/whatsapp-backlog", whatsapp_backlog)
         .act(Post, "/returns/decide", decide)
         .act(Post, "/returns/undo", undo)
         .finish().with_state(Arc::new(ws))
@@ -43,4 +44,8 @@ async fn decide(State(ws): State<Arc<PathBuf>>, Json(req): Json<ReturnDecisionRe
 async fn undo(State(ws): State<Arc<PathBuf>>, Json(req): Json<ReturnUndoReq>) -> Result<Json<serde_json::Value>, Error> {
     agent::undo(&ws, &req.record).await.map_err(error)?;
     Ok(Json(serde_json::json!({"ok": true})))
+}
+
+async fn whatsapp_backlog(State(ws):State<Arc<PathBuf>>)->Result<Json<Vec<nucleus_core::swarm::whatsapp::WhatsAppBacklogRow>>,Error> {
+    Ok(Json(nucleus_core::swarm::whatsapp::backlog(&ws).await.map_err(error)?))
 }

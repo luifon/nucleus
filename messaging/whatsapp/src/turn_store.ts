@@ -213,6 +213,9 @@ export class TurnStore {
     }
   }
 
+  /** End this owner connection when its runtime is stopped. */
+  close():void {this.db.close();}
+
   // ── inbound dedup ──
 
   /** Record that the bot starts handling WhatsApp message `waMsgId` of
@@ -235,6 +238,26 @@ export class TurnStore {
     this.db
       .prepare(`UPDATE seen_messages SET status = 'handled' WHERE chat_id = ? AND wa_msg_id = ?`)
       .run(chatId, waMsgId);
+  }
+
+  /** S9's pre-turn check; received-only entries still take the existing
+   * retry path. The backlog ledger survives ordinary seen-row pruning. */
+  alreadyHandled(chatId:string,waMsgId:string):boolean {
+    return this.db.prepare(`SELECT 1 FROM seen_messages WHERE chat_id=? AND wa_msg_id=? AND status!='received'
+      UNION ALL SELECT 1 FROM whatsapp_backlog WHERE chat_id=? AND wa_msg_id=? LIMIT 1`).get(chatId,waMsgId,chatId,waMsgId)!==undefined;
+  }
+
+  /** No turn, no reply and no acknowledgement is queued. Only admitted
+   * chats reach this method, after the existing target/sender filters. */
+  recordBacklog(chatId:string,waMsgId:string,waTimestamp:number|null,preview:string,reason:string,receivedAt:number):void {
+    this.tx(()=>{
+      const previous=this.db.prepare("SELECT status FROM seen_messages WHERE chat_id=? AND wa_msg_id=?").get(chatId,waMsgId) as {status:string}|undefined;
+      if(previous&&previous.status!=="received")return;
+      this.db.prepare(`INSERT INTO seen_messages(chat_id,wa_msg_id,seen_at,status) VALUES(?,?,?,'ignored_backlog')
+        ON CONFLICT(chat_id,wa_msg_id) DO UPDATE SET status='ignored_backlog' WHERE status='received'`).run(chatId,waMsgId,new Date(receivedAt).toISOString());
+      this.db.prepare(`INSERT OR IGNORE INTO whatsapp_backlog(chat_id,wa_msg_id,wa_timestamp,received_at,text_preview,reason) VALUES(?,?,?,?,?,?)`)
+        .run(chatId,waMsgId,waTimestamp,new Date(receivedAt).toISOString(),preview.slice(0,2000),reason);
+    });
   }
 
   /** Drop dedup entries older than `maxAgeMs` (Baileys replays are recent). */

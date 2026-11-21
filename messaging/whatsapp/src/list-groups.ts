@@ -8,7 +8,6 @@
 // will race each other.
 
 import {
-  default as makeWASocket,
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   Browsers,
@@ -45,7 +44,7 @@ async function main() {
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), log });
 
-  const sock = makeWASocket({
+  const sock = await wa.openScriptSocket({
     version,
     auth: {
       creds: state.creds,
@@ -55,11 +54,11 @@ async function main() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     logger: baileysLogger as any,
-  });
-  sock.ev.on("creds.update", saveCreds);
+  },workspaceRoot,findNucleusBin(workspaceRoot));
+  wa.onEvent(sock,"creds.update", saveCreds);
 
   await new Promise<void>((resolve, reject) => {
-    sock.ev.on("connection.update", async (update) => {
+    wa.onEvent(sock,"connection.update", async (update) => {
       if (update.connection === "open") {
         try {
           const groups = await wa.groupsParticipating(sock);

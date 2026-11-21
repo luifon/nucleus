@@ -35,6 +35,7 @@ pub mod clone;
 pub mod receive;
 pub mod forward;
 pub mod wire;
+pub mod whatsapp;
 
 /// Per-machine state of the takeover half (never cloned; not writable by
 /// sessions' sandboxes).
@@ -71,3 +72,6 @@ mod s10_fix_tests;
 #[cfg(test)]
 #[path = "s11/tests.rs"]
 mod s11_tests;
+
+#[cfg(test)]
+mod s9_tests;

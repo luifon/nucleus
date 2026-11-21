@@ -18,6 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AnyMessageContent, WAMessage } from "@whiskeysockets/baileys";
 import type { OutboundRow } from "./db.js";
+import { FakeTransport } from "./fake_transport.js";
 
 export const OUTBOUND_FILE = "whatsapp-outbound.jsonl";
 
@@ -117,7 +118,8 @@ type Send = (
  *  file in a test instance, the WhatsApp connection otherwise. index.ts
  *  takes the drain's `send`, its file mode and the start from here. */
 export interface Transport {
-  mode: "file" | "whatsapp";
+  mode: "file" | "whatsapp" | "fake";
+  fake?:FakeTransport;
   send: Send;
   /** File mode: run `onFileMode` and never `connect`; else `connect`. */
   start: (onFileMode: () => void) => Promise<void>;
@@ -125,10 +127,17 @@ export interface Transport {
 }
 
 export function botTransport(
-  config: { testInstance: boolean; workspaceRoot: string },
+  config: { testInstance: boolean; workspaceRoot: string; fakeScript?:string },
   live: { send: Send; connect: () => Promise<void> },
+  scriptedDevice?:FakeTransport,
 ): Transport {
   const outboundFile = outboundFilePath(config.workspaceRoot);
+  if(config.fakeScript){
+    if(!config.testInstance)throw Error("the fake WhatsApp transport requires a test instance");
+    const fake=scriptedDevice??new FakeTransport(config.workspaceRoot,config.fakeScript);
+    if(fake.workspaceRoot!==config.workspaceRoot)throw Error("the scripted device must belong to this instance");
+    return {mode:"fake",fake,send:fake.send,outboundFile,start:()=>live.connect()};
+  }
   if (config.testInstance) {
     const send = fileSender(outboundFile);
     return { mode: "file", send, outboundFile, start: async (onFileMode) => onFileMode() };

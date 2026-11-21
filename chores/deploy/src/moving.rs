@@ -580,7 +580,14 @@ fn memory_skip(rel: &Path) -> bool {
 }
 
 /// What a move of `root` copies, and the refusals found by the walk.
+fn refuse_swarm_move(root: &Path) -> Result<()> {
+    let (config, _, _) = nucleus_core::config::load_swarm(root)?;
+    anyhow::ensure!(!config.enabled, "legacy control-plane moves copy WhatsApp credentials; a swarm keeps each device on its own machine and uses swarm clone/return instead");
+    Ok(())
+}
+
 pub fn scan(root: &Path) -> Result<Plan> {
+    refuse_swarm_move(root)?;
     let mut plan = Plan::default();
     let mut files = Vec::new();
     walk(root, &root.join("memory"), &memory_skip, &mut files, &mut plan.refusals)?;
@@ -1639,6 +1646,7 @@ fn import_changes(m: &BundleManifest, existing: &[String], stale: Option<&str>) 
 
 pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<ImportOutcome> {
     let root = canonical_root(root)?;
+    refuse_swarm_move(&root)?;
     let manifest = read_manifest(bundle)?;
     verify_bundle(bundle, &manifest)?;
     let id = manifest.move_id.clone();
@@ -2789,4 +2797,17 @@ pub fn status(root: &Path) -> Result<String> {
         ));
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod swarm_device_tests {
+    #[test]
+    fn legacy_moves_never_export_or_import_a_swarm_device() {
+        let root=tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("nucleus.toml"),"[swarm]\nenabled=true\n[nodes]\nname=\"fixture\"\n[instance]\ntest=true\n").unwrap();
+        let error=super::scan(root.path()).unwrap_err().to_string();
+        assert!(error.contains("keeps each device on its own machine"),"{error}");
+        std::fs::write(root.path().join("nucleus.toml"),"[swarm]\nenabled=false\n").unwrap();
+        assert!(super::scan(root.path()).is_ok());
+    }
 }

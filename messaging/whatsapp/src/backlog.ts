@@ -1,0 +1,48 @@
+// S9 adds admission before the unchanged Rule 13 turn engine.
+import type { WAMessage } from "@whiskeysockets/baileys";
+import type { TurnStore } from "./turn_store.js";
+import type { SentMessageStore } from "./sent_store.js";
+
+export function messageSeconds(message:Pick<WAMessage,"messageTimestamp">):number|null {
+  const value=Number(message.messageTimestamp);
+  return Number.isSafeInteger(value)&&value>0&&value<=Number.MAX_SAFE_INTEGER/1000?value:null;
+}
+export function backlogAdmitted(message:WAMessage,turns:Pick<TurnStore,"alreadyHandled"|"recordBacklog">,
+  sent:Pick<SentMessageStore,"hasMessage">,maxAgeMs:number,preview:string,now=Date.now()):boolean {
+  const chat=message.key.remoteJid,id=message.key.id;
+  if(!chat||!id)return false;
+  if(turns.alreadyHandled(chat,id)||sent.hasMessage(id))return false;
+  const seconds=messageSeconds(message);
+  if(seconds===null||now-seconds*1000>Math.min(maxAgeMs,86_400_000)) {
+    turns.recordBacklog(chat,id,seconds,preview,seconds===null?"missing-timestamp":"older-than-backlog-limit",now);
+    return false;
+  }
+  return true;
+}
+
+/** Serial delivery of the oldest currently delivered message first. All
+ * batches received before the link/allowlist opens share one sorted queue;
+ * batches arriving during a handler join it before the next turn starts. */
+export class IncomingBatches {
+  private ready=false;
+  private busy=false;
+  private pending:Array<{message:WAMessage,resolve:()=>void}>=[];
+  constructor(private readonly handle:(message:WAMessage)=>Promise<void>,private readonly failed:(error:unknown)=>void=()=>{}){}
+  opened():void {this.ready=true;queueMicrotask(()=>{void this.flush();});}
+  closed():void {this.ready=false;for(const item of this.pending)item.resolve();this.pending=[];}
+  push(_type:string,messages:WAMessage[]):Promise<void> {
+    const pending=messages.map(message=>new Promise<void>(resolve=>{this.pending.push({message,resolve});}));
+    queueMicrotask(()=>{void this.flush();});
+    return Promise.all(pending).then(()=>{});
+  }
+  private async flush():Promise<void> {
+    if(!this.ready||this.busy)return;this.busy=true;
+    try {
+      while(this.ready&&this.pending.length) {
+        this.pending.sort((a,b)=>(messageSeconds(a.message)??-Infinity)-(messageSeconds(b.message)??-Infinity));
+        const item=this.pending.shift()!;
+        try{await this.handle(item.message);}catch(error){this.failed(error);}finally{item.resolve();}
+      }
+    }finally{this.busy=false;}
+  }
+}

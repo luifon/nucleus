@@ -29,6 +29,9 @@ pub enum Cmd {
     Keygen,
     /// Print the reporter key's public key.
     Pubkey,
+    /// Link this machine's own WhatsApp device, with the bot stopped.
+    /// A worker links before enabling swarm; no credentials are copied.
+    WhatsappLink,
     /// Package S3: this machine's sleep-counting clock and boot identity as
     /// JSON (`{"boot_id":…,"now_ms":…}`), the clock the gate measures with;
     /// the WhatsApp bot's gate reads it (Node.js has no clock that counts
@@ -177,6 +180,11 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Report => report::run(ws).await,
+        Cmd::WhatsappLink => {
+            let caller=crate::caller::detect(ws).await?;
+            anyhow::ensure!(caller.role==crate::caller::Role::Operator&&caller.is_human_terminal(),"linking a device runs only in the operator's own terminal");
+            crate::swarm::whatsapp::link(ws).await
+        },
         Cmd::Clock { .. } => unreachable!("handled before the settings load"),
         Cmd::Transport { .. } | Cmd::Clone { cmd: CloneCmd::Run } => anyhow::bail!("needs the settings (run through `nucleus swarm`)"),
         Cmd::Receive { db, sender, term, sha256, nonce } => {

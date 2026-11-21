@@ -85,6 +85,7 @@ read GET /skills/api/list
 read GET /skills/api/suggestions
 read GET /skills/api/suggestions/detail
 read GET /swarm/api/returns
+read GET /swarm/api/whatsapp-backlog
 read GET /tasks/api/detail
 read GET /tasks/api/list
 read GET /tasks/api/turns

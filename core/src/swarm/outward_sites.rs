@@ -66,6 +66,7 @@ const OWN_BINARY: Class = Local("this Nucleus binary as a subprocess; its own ou
 /// Every site, with its class. Keep the order of the scan (file, key).
 pub const SITES: &[Site] = &[
     s("core/src/swarm/base_schema.rs", "Command::new(\"node\")", 1, Local("the fixed local schema-only WhatsApp module runs owning database constructors on private snapshots; no transport, session or outward act")),
+    s("core/src/swarm/whatsapp.rs", "Command::new(\"node\")", 1, Local("the fixed local pairing module; its device locks and socket factory require the primary send gate, or swarm off")),
     // S3 fix round, S3-08: sites the earlier scan did not reach.
     s("chores/reminders/src/lib.rs", "Command::new(\"sh\")", 1, Gated { gate: "command_permit(", limit: "output_in_group(" }),
     s("core/src/swarm/receive.rs", "Command::new(exe)", 1, Local("the clone receiver starts this binary's `swarm receive` (S5); the sender holds the transfer's permit")),

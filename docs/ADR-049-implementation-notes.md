@@ -9270,6 +9270,7 @@ file-sync tool):
 
 | Item | What happens |
 |---|---|
+| `messaging/whatsapp/auth/` (credentials, device and bot ownership locks, weekly schedule and unlink marker) | per machine; never cloned or synced; link each node separately |
 | `memory/outbound-staging/` (media of queued messages) | synced by the file-sync tool; a queued media message can fail if the file arrives after its row |
 | `memory/documents/` (files `documents.db` names) | synced by the file-sync tool |
 | `memory/diaries/` | accepted as lost at a takeover (also in transcripts) |
@@ -10034,8 +10035,9 @@ message and fires no reminder.
 | tasks.db | `task_links` | both kept | links of both nodes |
 | tasks.db | `task_outbox` | later state (pending < failed < delivered) | a delivered result stays delivered |
 | whatsapp.db | `outbound_queue` | later state (pending < in_flight < failed < sent) | a sent message stays sent; a row whose send is unknown is added as not sent (ADR §2.4 accepts a rare duplicate) |
-| whatsapp.db | `seen_messages` | both kept | the union: a message seen on either node is seen |
+| whatsapp.db | `seen_messages` | settled state wins (open: received) | status-aware union: a completed or ignored hand-off stays completed (S9) |
 | whatsapp.db | `sent_messages` | both kept | the union of sent message ids |
+| whatsapp.db | `whatsapp_backlog` | both kept | expired admitted messages are listed without a turn or reply (S9) |
 | whatsapp.db | `session_inbox` | primary wins | messages typed into the old primary's sessions, which ended |
 | whatsapp.db | `chat_turns` | settled state wins (open: running) | turns of the old primary's chat sessions, history of both nodes; a running turn arrives ended (its session ended) |
 | whatsapp.db | `chat_state` | primary wins | this node's own view, rebuilt from the primary's clone |
@@ -11356,3 +11358,205 @@ include the local schema-only module; if it is unavailable, reconciliation
 uses the operator path rather than guessing a schema. The existing
 interlock, the one role lock and the one act
 maximum remain.
+
+
+## Package S9: WhatsApp, a device per node
+
+### Changes for a live instance
+
+The S7 `connectsOnThisNode` hook now uses S3's gate. The WhatsApp job is
+`every-node`: a worker waits before opening any shared bot database, turn,
+drain or chat session. A primary takes a connection permit before constructing
+the socket and renews a resident lease every half watch period (bounded also
+by `act_max`). Demotion, an unreadable role or expiry ends the socket within
+one watch period and before the held lease expires, stops the drain, closes
+the bot's chat windows and exits. The existing keep-alive job restarts a
+standby process, following S7's resident pattern. Promotion therefore opens
+the newly cloned database files afresh. The socket wrapper calls `end`, then
+cuts the local transport if necessary; it never waits for the peer's close
+handshake and never logs out or deletes credentials.
+
+The device directory `messaging/whatsapp/auth/` is machine state, including
+two SQLite ownership locks (`bot.guard.db`, `device.guard.db`), its private
+weekly schedule and a marker for a remote unlink observed by the primary.
+Process death releases ownership immediately. Diagnostic scripts take both
+locks, refuse while any bot is running (including standby), and take S3's
+primary permit before connecting. Missing credentials, or an observed unlink,
+report `may_be_primary=false`, reason `NoWhatsAppDevice`; test instances use
+fake/file transports and need no physical device. The load-time takeover
+interlock remains closed for live instances until the remaining packages
+are complete. No live instance was enabled or linked by this work.
+
+S9 additionally refuses the legacy control-plane move's export scan/import
+when swarm is enabled: that older operation copies device credentials and
+cannot preserve the per-machine contract. Its swarm-off behavior remains.
+
+### Offline messages and the dashboard
+
+With swarm enabled, `notify`, `append` and future batch types enter one serial
+queue. Batches received before the connection opens wait until the existing
+allowlist setup completes; queued messages are ordered oldest first. A later
+batch joins the queue before the next handler. Messages not yet delivered by
+the transport cannot be ordered ahead of those already handled. Every admitted
+message then uses the existing target policy, secret filter and turn engine.
+Shared `seen_messages` statuses other than `received`, backlog records and
+`sent_messages` ids suppress a second turn. A received but interrupted turn
+can retry. The seen-message return rule now keeps settled statuses over
+`received`, so an old replica cannot regress that deduplication evidence.
+The backlog ledger itself is a both-kept shared record.
+
+A message strictly older than the configured limit (never more than 24 hours),
+or without a valid positive timestamp, records an `ignored_backlog` seen status
+and a bounded preview in `whatsapp_backlog`; it starts no turn, queues no reply
+and sends no acknowledgement of its own. Exactly 24 hours is admitted.
+GET `/swarm/api/whatsapp-backlog` is a read-class route, reading an existing
+replica without migration. `/swarm/whatsapp-backlog` uses the existing dashboard
+PageShell and visual classes to list the most recent 200 records; it has no
+reply action. API timestamps are generated as `number | null`.
+
+The plan explicitly accepts one duplicate when the old primary answered a
+message after the last clone and that evidence never reached the new primary.
+The fake scenario counts this case separately; it does not claim exactly-once
+behavior across missing replication evidence. With swarm off the old `notify`
+handling, file sender, handshake behavior and turn engine remain in place.
+
+### The worker's weekly connection (D-S9.1)
+
+A worker with a fresh verified answer naming another node (or nobody), an
+already linked device and an open restore gate can make a short connection.
+An answer naming this node never takes this exception, even if its send permit
+is refused under a promise. Unknown, expired and unreadable roles connect
+nothing. A primary never runs this exception; promotion first closes it.
+A private persisted attempt time prevents each process restart from reconnecting.
+
+The wrapper constructs the pinned library's lower-level socket, removes every
+decoded-node callback except local close/error handling, destroys the complete
+application event buffer, uses a private copy of credentials and a read-only
+key store, and exposes only `alive` and `end`. It installs no handler to store,
+reply, acknowledge, mark read or send presence. It takes no send permit and
+has no socket or send interface. Auth/version setup and the connection share
+one bounded window. WhatsApp sees an already linked device authenticate,
+transport keepalive, then disconnect; it receives no application message,
+receipt, read or presence from this connection. The silence audit is pinned
+to Baileys 7.0.0-rc14 and must be reviewed when that dependency changes.
+
+**Written from documentation:** fact F5 in the supplied rulings, attributed to
+WhatsApp's help pages, says up to four linked devices can connect, an inactive
+linked device is disconnected after 30 days, and all devices are logged out
+when the phone is unused for 14 days. D-S9.1 therefore chooses a weekly
+connection. The library-level claims above were checked against the installed
+pinned source. No claim that a real service resets its inactivity timer has
+been experimentally verified here; real-device F4/S14 acceptance remains an
+operator test. The more specific D-S9.1 ruling overrides the original §2.6
+sentence saying a worker never connects; the ADR now states the exception.
+
+Settings under `[swarm]` (all positive durations):
+
+| Setting | Default | Bound |
+|---|---|---|
+| `whatsapp_backlog_max_age` | `24h` | at most 24h |
+| `whatsapp_keepalive_every` | `168h` | less than 30 days |
+| `whatsapp_keepalive_for` | `10s` | less than the weekly interval |
+| `whatsapp_connect_timeout` | `30s` | S3 also bounds the handshake permit |
+| `whatsapp_link_timeout` | `120s` | manual linking window |
+| `whatsapp_stop_timeout` | `5s` | local chat-session stop window |
+
+Role safety uses the authoritative S3 boot clock; timers use monotonic elapsed
+time. Wall time is used only for the private weekly cadence and message age.
+A clock rollback makes a weekly attempt due, never grants a primary permit.
+
+### Operator steps (each node; nothing linked by this package)
+
+1. Build the bot locally. Keep swarm off while this build's takeover interlock
+   is closed. Stop that node's WhatsApp bot through its existing job manager.
+2. On the first node, run `nucleus swarm whatsapp-link` in the operator's own
+   terminal and scan its QR with the account's Linked Devices screen. On the
+   second node, run the same command there and link a **second** device.
+   Pairing is bounded, holds exclusive ownership and installs no message
+   handlers. It never links a device in a test instance. With swarm enabled
+   in a future complete build, this command also requires the primary permit.
+3. Never copy or sync either auth folder. Keep credentials and private guard /
+   schedule files out of the vault, replica set, file-sync configuration and
+   backup bundles shared with another node. For an already unlinked device,
+   preserve its old auth folder privately on that same machine before manually
+   pairing again; no automatic removal or logout is added.
+4. Generate the updated job templates through the existing deployment flow:
+   WhatsApp runs on every node. This package writes only repository templates;
+   it registers or changes no installed job. Before running `send.ts`,
+   `check.ts` or `list-groups.ts`, stop the bot on that primary first.
+5. Read ignored old messages on the dashboard. Investigate an unlinked-device
+   report manually. Real-device and muted-group acceptance is deferred to S14;
+   this implementation and every test made no WhatsApp connection.
+
+### Automated evidence
+
+The third transport `fake` is selectable only in a test instance, with
+`[whatsapp] transport="fake"` and `fake_script` naming a file inside that
+instance. Its versioned local script delivers connect/open/disconnect,
+`notify`/`append` batches and server acknowledgements. The fake's hostile
+default message, receipt, credential and presence handlers are removed by
+the exact same silent-worker wrapper. Its observations and outbound file
+are local; no socket to WhatsApp or model provider exists in this transport.
+
+The Rust S9 scenario starts the existing test decider and two fault proxies,
+gets signed answers for A → B → A, and feeds them to two TypeScript residents.
+It uses the actual stores, inbound gate, outbound drain and file sender,
+clones the real shared SQLite files, and asserts each transition: at most one
+normal device, a weekly worker that sends/stores nothing, cloned messages
+answered once, two stale/undated records without turns, and retained server
+acknowledgements. It produces seven reply lines and counts the one deliberately
+uncloned completed reply duplicate accepted by the plan. Frozen-clock tests
+cover permit-before-construction, handshake expiry, elapsed setup, demotion,
+lease expiry, weekly duration/cadence/restart, the 24-hour edge and the manual
+link window. Separate process-death tests prove ownership release. Existing
+swarm-off and target-policy tests remain part of the bot suite.
+
+
+The complete S9 run exercised every workspace integration binary and both
+swarm generators at their normal counts: S2b six random / 84 directed
+schedules, S10 25 histories per generator (and the JSON-owner property at 25).
+It reported **2,683 Rust passes, one failure, 28 ignored**; all S9, outward-site,
+route-class, owner inventory and fault-proxy scenarios passed. The one Rust
+failure was the existing simultaneous usage-probe test: `SQLITE_BUSY` while
+two calls initialized a fresh database before acquiring their probe lock.
+S9's verification fix moves the existing lock ahead of the database open /
+migration, keeps the original concurrency test unchanged, and adds a bounded
+regression: a busy probe creates no database and starts no probe. This is an
+additional change beyond the S9 plan, justified by the complete run's failure;
+it changes no probing interval, role permit or provider behavior.
+
+The web run had 307 passes and one stale sidebar-list expectation after adding
+the return/backlog links; that explicit expectation was updated. The product
+build passed. The bot had **375 passes / six skips** (the sixth is the local
+scenario invoked separately by Rust), both bot builds passed, all **11 shell
+suites** passed, including all ten recorder cases, and `check:api` passed.
+The complete suite was not repeated after these two fixes; the repaired Rust
+filters, original concurrency case in isolation, web tests, workspace check,
+API generation/check and diff secret scan supply the final verification below.
+
+
+An unreadable private weekly schedule does not invent a recent connection:
+it logs the uncertainty, preserves the file while the role is unknown, and
+attempts a bounded silent connection only once a fresh answer proves this
+node is a worker. Only that new measured attempt replaces the unknown time.
+No user data is reconciled or guessed in this recovery. This is an explicit
+S9 implementation choice under the coordinator's no-silent-loss/no-guess rule;
+all uncertain **message** timestamps stay on the operator's backlog board.
+
+Final fixes: **eight usage-guard tests passed**, including the new cold-start
+regression, and the original simultaneous-probe case passed **three isolated
+runs** unchanged; **308 web tests in 30 files passed**; the final workspace
+check and API generation/check passed. The role/socket focused suite and final
+secret scan are recorded at commit completion.
+
+
+At completion the final bot build and **32 focused role/socket/backlog/guard
+and outward-site tests passed**, including the additional corrupt-cadence
+regression added after the complete bot run. The final real-decider / two-fault-
+proxy S9 scenario passed again: A → B → A, **seven reply lines, one explicitly
+accepted uncloned duplicate, two stale records, zero weekly application calls**,
+and a retained server acknowledgement. The whole diff from the dispatch base
+passed `tools/check-secrets.sh`; no worktree-local Cargo target was created.
+No test, pairing command, diagnostic or operator step connected to WhatsApp,
+a model provider, another machine, or installed/registered a service. The
+remaining real-device F4/S14 acceptance is explicitly left to the operator.

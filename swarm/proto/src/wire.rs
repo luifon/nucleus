@@ -186,6 +186,8 @@ pub enum Reason {
     JobsNotRunning,
     TicksNotRunning,
     WhatsAppDown,
+    /// S9: this machine has not linked its own WhatsApp device.
+    NoWhatsAppDevice,
     /// The node is reconciling its data after a return (package S10).
     Reconciling,
 }

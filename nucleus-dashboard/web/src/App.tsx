@@ -35,6 +35,7 @@ import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
 import ApprovalsPage from "./pages/ApprovalsPage";
 import SwarmReturnsPage from "./pages/SwarmReturnsPage";
+import WhatsAppBacklogPage from "./pages/WhatsAppBacklogPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
 import LoginsPage from "./pages/LoginsPage";
 import { usePolling } from "./lib/hooks";
@@ -74,6 +75,8 @@ export const ROUTES: RouteEntry[] = [
   { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
   { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
+  { path: "/swarm/returns", label: "node returns", icon: Inbox, group: "observability", impl: "scaffolded" },
+  { path: "/swarm/whatsapp-backlog", label: "WhatsApp backlog", icon: MessageSquare, group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
 ];
@@ -148,6 +151,7 @@ export default function App() {
               <Route path="/work" element={<WorkPage />} />
               <Route path="/approvals" element={<ApprovalsPage />} />
               <Route path="/swarm/returns" element={<SwarmReturnsPage />} />
+              <Route path="/swarm/whatsapp-backlog" element={<WhatsAppBacklogPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
               <Route path="/logins" element={<LoginsPage />} />
               {/* The page was /intake before the rename; WhatsApp notices sent

@@ -1,7 +1,9 @@
-import { connectsOnThisNode } from "./swarm_role";
+import { connectsOnThisNode } from "./swarm_role.js";
+import { waitForPrimary } from "./resident_runtime.js";
+import { markDeviceUnlinked, tryDeviceGuard } from "./device_guard.js";
+import { IncomingBatches, backlogAdmitted } from "./backlog.js";
 import * as wa from "./wa_socket.js";
 import {
-  default as makeWASocket,
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   downloadMediaMessage,
@@ -27,6 +29,7 @@ import { INTAKE_HANDLED, ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance, requireInstanceCheck } from "./instance.js";
 import { botTransport } from "./file_transport.js";
+import { FakeTransport } from "./fake_transport.js";
 import { WhatsAppBeat } from "./swarm_beat.js";
 
 // ADR-049 S2: the self-check's evidence that the connection is up.
@@ -36,7 +39,7 @@ import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
 import { OutboundDrain, withTimeout } from "./outbound_drain.js";
-import { binaryClock, permit as swarmPermit } from "./swarm_gate.js";
+import { binaryClock, permit as swarmPermit, readSettings } from "./swarm_gate.js";
 import { appendEntry as diaryAppendEntry } from "./diary.js";
 import {
   ChatSessionStore,
@@ -135,6 +138,7 @@ const ALL_TMUX_SESSIONS = [GROUP_TMUX_SESSION, DM_TMUX_SESSION, BRAINDUMP_TMUX_S
 // socket; anything that outlives one connection (the chat engine's presence
 // updates) reads it here instead of capturing a socket that may be closed.
 let liveSock: WASocket | null = null;
+let roleStopping=false;
 /** S3-03: the connection was closed because a send outlived its permit;
  *  the next connect waits for a permit of the send gate. */
 let abortedForPermit = false;
@@ -393,6 +397,16 @@ group or anyone else. Handle documents BY REFERENCE: use ids and metadata,
 never Read a library file unless the operator explicitly asks you to act
 on its contents. Files over 64MB can't be delivered.`;
 
+/** Close only this bot's chat/capture/job windows; task workers have their
+ * own sessions and continue after demotion (D-S7.3). No shared DB writes. */
+async function closeChatWindows(timeoutMs?:number):Promise<void> {
+  await Promise.all(ALL_TMUX_SESSIONS.map(sessionName=>new Promise<void>(resolve=>{
+    const child=spawn("tmux",["kill-session","-t",sessionName],{stdio:"ignore",...(timeoutMs?{timeout:timeoutMs,killSignal:"SIGKILL" as const}:{})});
+    child.once("close",()=>resolve());child.once("error",()=>resolve());
+  })));
+
+}
+
 async function main() {
   const discover = process.argv.includes("--discover");
   // ADR-049: the root this script uses, refused when it differs in kind
@@ -406,9 +420,32 @@ async function main() {
   // ADR-049 §6 step 2: a test instance starts only when `nucleus instance
   // check` passes (every outward action off, its paths inside the root).
   requireInstanceCheck(config.testInstance, config.nucleusBin, workspaceRoot);
+  const scriptedDevice=config.fakeScript?new FakeTransport(workspaceRoot,config.fakeScript):null;
+  scriptedDevice?.startScript();
+  const roleSettings=readSettings(workspaceRoot);
+  if(!roleSettings)throw Error("the [swarm] settings cannot be read");
+  const botOwner=tryDeviceGuard(workspaceRoot,"bot");
+  if(!botOwner)throw Error("this node's WhatsApp bot is already running");
+  process.once("exit",()=>botOwner.release());
+  const clock=binaryClock(config.nucleusBin??"nucleus",workspaceRoot);
+  if(roleSettings.enabled){
+    let ending:Promise<void>|null=null;
+    const stopRuntime=():Promise<void>=>{
+      if(ending)return ending;
+      roleStopping=true;whatsappBeat?.down();
+      if(outboundDrainTimer)clearInterval(outboundDrainTimer);outboundDrainTimer=null;
+      const previous=liveSock;liveSock=null;
+      ending=wa.disconnectSocket(previous).then(()=>closeChatWindows(roleSettings.whatsappStopTimeoutMs)).finally(()=>process.exit(0));return ending;
+    };
+    const lifetime=await waitForPrimary(config,botOwner,log,stopRuntime,scriptedDevice);
+    if(roleStopping||!await connectsOnThisNode(workspaceRoot,clock)){await lifetime.stop();return;}
+  }
+  const deviceOwner=tryDeviceGuard(workspaceRoot,"device");
+  if(!deviceOwner)throw Error("this node's WhatsApp device is already in use");
+  process.once("exit",()=>deviceOwner.release());
   // A stop by systemd or launchd (SIGTERM) is a normal end: close the
   // connection without logging out (Rule 8) and exit 0 (stop.ts).
-  exitCleanlyOnStop(() => {
+  if(!roleSettings.enabled)exitCleanlyOnStop(() => {
     try {
       wa.endSocket(liveSock, undefined);
     } catch {
@@ -540,15 +577,7 @@ async function main() {
   // crashes. The pools are in-memory, so any surviving window is an orphan
   // by definition. ALL_TMUX_SESSIONS is derived from the same constants the
   // pools are built with; never hand-list session names here.
-  for (const sessionName of ALL_TMUX_SESSIONS) {
-    await new Promise<void>((resolve) => {
-      const child = spawn("tmux", ["kill-session", "-t", sessionName], {
-        stdio: "ignore",
-      });
-      child.on("close", () => resolve());
-      child.on("error", () => resolve());
-    });
-  }
+  await closeChatWindows(roleSettings.enabled?roleSettings.whatsappStopTimeoutMs:undefined);
 
   // ADR-033: one turn engine for both conversational pools (the group
   // persona and the DM persona). Chat ids never collide across pools (@g.us
@@ -701,21 +730,21 @@ async function main() {
         return m;
       });
     },
-    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent }),
-  });
+    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent, fake:transport.fake }),
+  },scriptedDevice??undefined);
   // A test instance's file transport counts as an up connection.
   if (transport.mode === "file") whatsappBeat.up();
   const drain = new OutboundDrain({
     store: outbound,
     resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
-    send: transport.send,
+    send: transport.mode==="fake"?async(jid,content,options,row)=>{const message=await transport.send(jid,content,options,row);sent.record(message);return message;}:transport.send,
     // S3-03: a send past its permit closes the connection (sock.end, never
     // logout, Rule 8); the reconnect waits for a permit.
     abort: () => {
       abortedForPermit = true;
       wa.endSocket(liveSock, new Error("a send outlived its permit"));
     },
-    fileMode: transport.mode === "file",
+    fileMode: transport.mode !== "whatsapp",
     newMessageId: () => generateMessageIDV2(liveSock?.user?.id),
     gate: (maxMs, longKey) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus", config.workspaceRoot), maxMs, longKey),
     rules: () => secretRules.current(),
@@ -764,6 +793,7 @@ interface Bot {
   workStore: WorkStore;
   /** Sent-message content for Baileys' getMessage (retry requests). */
   sent: SentMessageStore;
+  fake?:FakeTransport;
 }
 
 /** Run a `nucleus` subcommand detached, best-effort (no-op when the binary
@@ -837,28 +867,36 @@ function drainSessionInbox(
 }
 
 async function connect(bot: Bot): Promise<void> {
-  // ADR-049 S7: the role hook package S9 fills in (true until then).
-  if (!connectsOnThisNode()) {
+  // S9: never create a device connection without the current S3 role.
+  const roleClock=binaryClock(bot.config.nucleusBin??"nucleus",bot.config.workspaceRoot);
+  if (roleStopping||!await connectsOnThisNode(bot.config.workspaceRoot,roleClock)) {
     return;
   }
   const { config, store, plansStore, drain, sent } = bot;
+  const versionCache=waVersionCachePath(config.workspaceRoot);
+  let version:import("@whiskeysockets/baileys").WAVersion=[0,0,0],source="fake";
+  let saveCreds:()=>Promise<void>=async()=>{};
+  let sock:WASocket;
+  if(bot.fake){sock=bot.fake.connect();}
+  else {
   const authDir = path.join(config.workspaceRoot, "messaging/whatsapp/auth");
   fs.mkdirSync(authDir, { recursive: true });
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { state, saveCreds:save } = await useMultiFileAuthState(authDir);
+  saveCreds=save;
 
   // Pin to WhatsApp Web's currently-published protocol version (Rule 8). A
   // stale version causes a 405 login loop, so a failed fetch reuses the last
   // fetched version while it is younger than the age limit (wa_version.ts);
   // a 405 close invalidates it (the close handler below).
-  const versionCache = waVersionCachePath(config.workspaceRoot);
-  const { version, source, error: versionError } = await resolveWaVersion({
+  const resolved = await resolveWaVersion({
     cachePath: versionCache,
     maxAgeMs: config.link.waVersionMaxAgeMs,
     log,
   });
-  log.info({ version, source, err: versionError }, "whatsapp: protocol version");
+  version=resolved.version;source=resolved.source;
+  log.info({ version, source, err: resolved.error }, "whatsapp: protocol version");
 
-  const sock = makeWASocket({
+  sock = await wa.openSocket({
     version,
     auth: {
       creds: state.creds,
@@ -872,12 +910,20 @@ async function connect(bot: Bot): Promise<void> {
     // undefined (not stored) leaves the retry unanswered.
     getMessage: async (key) => sent.get(key.id),
     msgRetryCounterCache,
-  });
+    ...(readSettings(config.workspaceRoot)?.enabled?{connectTimeoutMs:readSettings(config.workspaceRoot)!.whatsappConnectTimeoutMs}:{}),
+  },(maxMs,key)=>swarmPermit(config.workspaceRoot,roleClock,maxMs,key),readSettings(config.workspaceRoot)?.whatsappConnectTimeoutMs??30_000);
 
-  sock.ev.on("creds.update", saveCreds);
+  }
+  wa.onEvent(sock,"creds.update", saveCreds);
   liveSock = sock;
+  const incoming=readSettings(config.workspaceRoot)?.enabled?new IncomingBatches(async message=>{
+    if(roleStopping||liveSock!==sock||!await connectsOnThisNode(config.workspaceRoot,roleClock))return;
+    if(roleStopping||liveSock!==sock)return;
+    await handleMessage(sock,message,bot);
+  },error=>log.error({err:String(error)},"whatsapp: backlog handler failed")):null;
 
-  sock.ev.on("connection.update", (update) => {
+  wa.onEvent(sock,"connection.update", (update) => {
+    if(roleStopping)return;
     const { connection, lastDisconnect, qr } = update;
     if (qr) {
       log.info("whatsapp: pair with your phone — Linked Devices → Link a Device");
@@ -928,6 +974,7 @@ async function connect(bot: Bot): Promise<void> {
       resolveAllowlist(sock, config)
         .then(() => {
           if (liveSock !== sock) return;
+          incoming?.opened();
           drain.linkUp();
           startOutboundDrain(drain);
           startPlanExpirySweep(braindumpDeps(sock, bot));
@@ -946,6 +993,7 @@ async function connect(bot: Bot): Promise<void> {
       );
       hasConnectedOnce = true;
     } else if (connection === "close") {
+      incoming?.closed();
       whatsappBeat?.down();
       // The link is down: no send starts until the next open (the drain
       // timer is restarted there), and sends that fail now do not count
@@ -1014,6 +1062,7 @@ async function connect(bot: Bot): Promise<void> {
           break;
         }
         case "hold":
+          if(readSettings(config.workspaceRoot)?.enabled)markDeviceUnlinked(config.workspaceRoot);
           log.error("whatsapp: logged out — device unlinked; operator must re-pair (Rule 8: never automated)");
           void discordAlert(
             "🚨 WhatsApp device UNLINKED (loggedOut) — bot is holding. Re-pair manually: delete messaging/whatsapp/auth/ and scan the QR.",
@@ -1023,7 +1072,11 @@ async function connect(bot: Bot): Promise<void> {
     }
   });
 
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+  wa.onEvent(sock,"messages.upsert", async ({ messages, type }) => {
+    if(incoming){
+      for(const [message,arrival] of stampBatch(messages,x=>x.messageTimestamp))arrivals.set(message,arrival);
+      await incoming.push(type,messages);return;
+    }
     if (type !== "notify") return;
     // ADR-036: every message's arrival, stamped before any await.
     for (const [m, a] of stampBatch(messages, (x) => x.messageTimestamp)) arrivals.set(m, a);
@@ -1037,7 +1090,8 @@ async function connect(bot: Bot): Promise<void> {
   // ADR-033 send idempotency: a server acknowledgement for one of our
   // message ids (also one that arrives after a reconnect) marks its queue
   // row sent, so the drain never re-sends a message that arrived.
-  sock.ev.on("messages.update", (updates) => {
+  wa.onEvent(sock,"messages.update", (updates) => {
+    if(roleStopping||liveSock!==sock)return;
     for (const u of updates) {
       const status = (u.update as { status?: number } | undefined)?.status;
       if (u.key?.fromMe && u.key.id && typeof status === "number" && status >= 2) {
@@ -1045,6 +1099,7 @@ async function connect(bot: Bot): Promise<void> {
       }
     }
   });
+  bot.fake?.startScript();
 }
 
 /** S3-03: after a connection closed for a send past its permit, reopen it
@@ -1201,7 +1256,7 @@ async function resolveOutboundTarget(
  *  surfaced in the "ignoring" log line). */
 /** The phone JID of a LID, from the live connection's LID mapping. */
 async function pnForLid(lid: string): Promise<string | null | undefined> {
-  return liveSock?.signalRepository?.lidMapping?.getPNForLID?.(lid);
+  return wa.phoneForLid(liveSock,lid);
 }
 
 /** The bot's own ids on the live connection (phone JID and LID). */
@@ -1221,7 +1276,7 @@ async function isSenderAllowed(
   if (participant.endsWith("@lid")) {
     try {
       const pn: string | null | undefined =
-        await sock?.signalRepository?.lidMapping?.getPNForLID?.(participant);
+        await wa.phoneForLid(sock,participant);
       if (pn) {
         const pnUser = normalizeSenderId(pn);
         if (pnUser && allowed.has(pnUser)) return true;
@@ -1327,6 +1382,8 @@ async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<
   // effect of handling it is keyed by the message id (braindump_flow.ts,
   // inbound_media_flow.ts), so handling it again creates nothing new.
   const waMsgId = msg.key.id;
+  const settings=readSettings(config.workspaceRoot);
+  if(settings?.enabled&&!backlogAdmitted(msg,bot.turnStore,bot.sent,settings.whatsappBacklogMaxAgeMs,extractText(msg)))return;
   if (waMsgId) {
     const gate = bot.inbound.begin(chatId, waMsgId);
     if (!gate.handle) {

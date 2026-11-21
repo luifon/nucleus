@@ -199,6 +199,7 @@ impl Reporter<'_> {
             state.may_be_primary = false;
             state.why.push(wire::Reason::Reconciling);
         }
+        super::whatsapp::qualify(&self.ws,self.local.instance,&mut state);
         let stored = role::load(&self.ws).ok().flatten();
         let mut rs = load_state(&self.ws);
         // The report number grows across restarts and a lost record.

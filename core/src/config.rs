@@ -3101,6 +3101,19 @@ pub struct SwarmConfig {
     /// Time limit for migrating one private reconciliation snapshot.
     #[serde(default = "d_swarm_base_migrate_timeout")]
     pub base_migrate_timeout: String,
+    // S9: per-node device lifecycle and offline-message admission.
+    #[serde(default = "d_swarm_whatsapp_backlog_max_age")]
+    pub whatsapp_backlog_max_age: String,
+    #[serde(default = "d_swarm_whatsapp_keepalive_every")]
+    pub whatsapp_keepalive_every: String,
+    #[serde(default = "d_swarm_whatsapp_keepalive_for")]
+    pub whatsapp_keepalive_for: String,
+    #[serde(default = "d_swarm_whatsapp_connect_timeout")]
+    pub whatsapp_connect_timeout: String,
+    #[serde(default = "d_swarm_whatsapp_link_timeout")]
+    pub whatsapp_link_timeout: String,
+    #[serde(default = "d_swarm_whatsapp_stop_timeout")]
+    pub whatsapp_stop_timeout: String,
     /// Package S11: agent runs per return of a node at most; then every
     /// record left waits for the operator.
     #[serde(default = "d_swarm_reconcile_agent_runs")]
@@ -3225,6 +3238,12 @@ fn d_swarm_receive_timeout() -> String {
 }
 fn d_swarm_reconcile_refusals() -> u32 { 3 }
 fn d_swarm_base_migrate_timeout()->String {"60s".into()}
+fn d_swarm_whatsapp_backlog_max_age()->String {"24h".into()}
+fn d_swarm_whatsapp_keepalive_every()->String {"168h".into()}
+fn d_swarm_whatsapp_keepalive_for()->String {"10s".into()}
+fn d_swarm_whatsapp_connect_timeout()->String {"30s".into()}
+fn d_swarm_whatsapp_link_timeout()->String {"120s".into()}
+fn d_swarm_whatsapp_stop_timeout()->String {"5s".into()}
 fn d_swarm_reconcile_rate() -> u32 {
     5
 }
@@ -3279,6 +3298,12 @@ pub struct SwarmTiming {
     pub held_every: std::time::Duration,
     pub forward_keep: std::time::Duration,
     pub base_migrate_timeout: std::time::Duration,
+    pub whatsapp_backlog_max_age: std::time::Duration,
+    pub whatsapp_keepalive_every: std::time::Duration,
+    pub whatsapp_keepalive_for: std::time::Duration,
+    pub whatsapp_connect_timeout: std::time::Duration,
+    pub whatsapp_link_timeout: std::time::Duration,
+    pub whatsapp_stop_timeout: std::time::Duration,
 }
 
 impl SwarmTiming {
@@ -3325,6 +3350,12 @@ impl SwarmConfig {
             held_every: parse_duration(&self.held_every).context("held_every")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
             base_migrate_timeout: parse_duration(&self.base_migrate_timeout).context("base_migrate_timeout")?,
+            whatsapp_backlog_max_age: parse_duration(&self.whatsapp_backlog_max_age).context("whatsapp_backlog_max_age")?,
+            whatsapp_keepalive_every: parse_duration(&self.whatsapp_keepalive_every).context("whatsapp_keepalive_every")?,
+            whatsapp_keepalive_for: parse_duration(&self.whatsapp_keepalive_for).context("whatsapp_keepalive_for")?,
+            whatsapp_connect_timeout: parse_duration(&self.whatsapp_connect_timeout).context("whatsapp_connect_timeout")?,
+            whatsapp_link_timeout: parse_duration(&self.whatsapp_link_timeout).context("whatsapp_link_timeout")?,
+            whatsapp_stop_timeout: parse_duration(&self.whatsapp_stop_timeout).context("whatsapp_stop_timeout")?,
         })
     }
 
@@ -3341,6 +3372,9 @@ impl SwarmConfig {
     pub fn validate_timing(&self) -> Result<()> {
         let t = self.timing()?;
         if t.base_migrate_timeout.is_zero(){bail!("base_migrate_timeout must be more than 0");}
+        if [t.whatsapp_backlog_max_age,t.whatsapp_keepalive_every,t.whatsapp_keepalive_for,t.whatsapp_connect_timeout,t.whatsapp_link_timeout,t.whatsapp_stop_timeout].iter().any(|value|value.is_zero()) {bail!("WhatsApp device durations must be more than 0");}
+        if t.whatsapp_backlog_max_age > std::time::Duration::from_secs(24*60*60) {bail!("whatsapp_backlog_max_age cannot exceed 24 hours (D-S9.2)");}
+        if t.whatsapp_keepalive_every >= std::time::Duration::from_secs(30*24*60*60) || t.whatsapp_keepalive_for >= t.whatsapp_keepalive_every {bail!("whatsapp_keepalive_every must be below 30 days and longer than whatsapp_keepalive_for");}
         if t.request_timeout >= t.report_every {
             bail!("request_timeout must be shorter than report_every");
         }

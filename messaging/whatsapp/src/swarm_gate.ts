@@ -30,6 +30,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { tryDeviceGuard } from "./device_guard.js";
 
 export const ANSWER_FILE = "memory/swarm/answer.json";
 export const PROMISE_FILE = "memory/swarm/promise.json";
@@ -93,6 +94,13 @@ export interface SwarmSettings {
   promiseForMs: number;
   promiseGraceMs: number;
   outagePath: boolean;
+  roleWatchEveryMs: number;
+  whatsappBacklogMaxAgeMs: number;
+  whatsappKeepaliveEveryMs: number;
+  whatsappKeepaliveForMs: number;
+  whatsappConnectTimeoutMs: number;
+  whatsappLinkTimeoutMs: number;
+  whatsappStopTimeoutMs: number;
 }
 
 /** `<n>s`, `<n>m` or `<n>h`, n > 0 (swarm_proto::duration::parse). */
@@ -125,8 +133,16 @@ export function readSettings(ws: string): SwarmSettings | null {
     requestTimeoutMs: dur("request_timeout", "3s"),
     promiseForMs: dur("promise_for", "60s"),
     promiseGraceMs: dur("promise_grace", "2s"),
+    roleWatchEveryMs: dur("role_watch_every", "2s"),
+    whatsappBacklogMaxAgeMs: dur("whatsapp_backlog_max_age", "24h"),
+    whatsappKeepaliveEveryMs: dur("whatsapp_keepalive_every", "168h"),
+    whatsappKeepaliveForMs: dur("whatsapp_keepalive_for", "10s"),
+    whatsappConnectTimeoutMs: dur("whatsapp_connect_timeout", "30s"),
+    whatsappLinkTimeoutMs: dur("whatsapp_link_timeout", "120s"),
+    whatsappStopTimeoutMs: dur("whatsapp_stop_timeout", "5s"),
   };
   if (Object.values(values).some((v) => v === null)) return null;
+  if (values.whatsappBacklogMaxAgeMs! > 86_400_000 || values.whatsappKeepaliveEveryMs! >= 30 * 86_400_000 || values.whatsappKeepaliveForMs! >= values.whatsappKeepaliveEveryMs!) return null;
   return {
     enabled: sw.enabled === true,
     deciderKey: typeof sw.decider_key === "string" ? sw.decider_key : "",
@@ -297,6 +313,24 @@ function role(ws: string, s: SwarmSettings, clock: ClockReading): Role {
   return { primary: false, why: p === null ? "names-nobody" : "names-other" };
 }
 
+/** S9's read-only view, from this module's one answer decoder. A weekly
+ * connection requires a fresh verified answer naming somebody else (or
+ * nobody); a refused send permit alone is not evidence of being a worker.
+ * This read takes no permit and writes no promise/long-act record. */
+export async function connectionRole(ws: string, clock: ClockSource): Promise<"off" | "named" | "worker" | "unknown"> {
+  const settings = readSettings(ws);
+  if (!settings) return "unknown";
+  if (!settings.enabled) return "off";
+  const now = await clock();
+  if (now.settingsOk === false) return "unknown";
+  const stored = loadAnswer(ws);
+  if (stored === "none" || stored === "bad") return "unknown";
+  const evaluated = evaluate(stored, settings, now);
+  if (typeof evaluated === "string") return "unknown";
+  if (evaluated.answer.primary === settings.node) return "named";
+  return now.nowMs < evaluated.untilMs ? "worker" : "unknown";
+}
+
 /** Write `bytes` through a flushed temporary file and a rename (mode 0600). */
 function writePrivate(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -439,44 +473,42 @@ export async function permit(ws: string, clock: ClockSource, maxMs: number, long
   return d;
 }
 
-/** A connected bot writes its beat every minute (swarm_beat.ts). */
-export const BOT_BEAT_FRESH_MS = 120_000;
-
-/** Decision D-S9.3, for a script that opens its own WhatsApp connection
- *  (`send.ts`, `check.ts`, `list-groups.ts`): with `[swarm]` on it runs only
- *  while the bot is stopped (no beat in the last two minutes: one device,
- *  one connection) and only with a permit of `[swarm] act_max` for its whole
- *  connection; it ends at the permit's maximum. With `[swarm]` off: allowed
- *  as before. Returns null when allowed, else the refusal's words. */
-export async function scriptGate(ws: string, clock: ClockSource, wallNowMs: number = Date.now()): Promise<{ maxMs: number | null } | { refused: string }> {
-  const s = readSettings(ws);
-  if (s === null) return { refused: "the [swarm] settings cannot be read" };
-  if (!s.enabled) return { maxMs: null };
-  try {
-    const beat = Number(fs.readFileSync(path.join(ws, "memory/swarm/beats/whatsapp"), "utf8").trim());
-    if (Number.isFinite(beat) && wallNowMs - beat < BOT_BEAT_FRESH_MS) {
-      return { refused: "the bot is connected (its WhatsApp beat is recent); stop the bot first (decision D-S9.3)" };
-    }
-  } catch {
-    // No beat: the bot is not connected.
-  }
-  const d = decideWith(ws, s, await clock(), s.actMaxMs, null);
-  return d.granted ? { maxMs: d.maxMs } : { refused: d.text };
+/** One device, one process. These private SQLite locks release on crash;
+ * a stopped bot is immediately available, without a heartbeat-age guess. */
+function scriptOwners(ws:string):{release():void}|{refused:string} {
+  const bot=tryDeviceGuard(ws,"bot");
+  if(!bot)return {refused:"the bot is running; stop it first (decision D-S9.3)"};
+  const device=tryDeviceGuard(ws,"device");
+  if(!device){bot.release();return {refused:"the device is already in use; stop its process first (decision D-S9.3)"};}
+  return {release(){device.release();bot.release();}};
 }
-
-/** [`scriptGate`] for a script's main: exits 4 when refused; with a permit,
- *  ends the process at its maximum (exit 5). */
-export async function enterScriptGate(name: string, ws: string, nucleusBin: string | null): Promise<void> {
-  const g = await scriptGate(ws, binaryClock(nucleusBin ?? "nucleus", ws));
-  if ("refused" in g) {
-    console.error(`${name}: waits (send gate): ${g.refused}`);
-    process.exit(4);
-  }
-  if (g.maxMs !== null) {
-    setTimeout(() => {
-      console.error(`${name}: the send gate's permit ends (${g.maxMs} ms); exiting`);
-      process.exit(5);
-    }, g.maxMs);
+async function scriptPermit(ws:string,clock:ClockSource,maxMs?:number):Promise<{maxMs:number|null}|{refused:string}> {
+  const settings=readSettings(ws);if(!settings)return {refused:"the [swarm] settings cannot be read"};
+  if(!settings.enabled)return {maxMs:null};
+  const decision=await permit(ws,clock,maxMs??settings.actMaxMs,"wa-diagnostic");
+  if(!decision.granted)return {refused:decision.text};
+  decision.release();return {maxMs:decision.maxMs};
+}
+/** Readable diagnostic preflight; enterScriptGate holds the same ownership
+ * for the actual process, so the launch cannot race a bot start. */
+export async function scriptGate(ws:string,clock:ClockSource,_wallNowMs=Date.now()):Promise<{maxMs:number|null}|{refused:string}> {
+  const owners=scriptOwners(ws);if("refused" in owners)return owners;
+  try{return await scriptPermit(ws,clock);}finally{owners.release();}
+}
+/** D-S9.3 applies even with swarm off: that instance is its own primary,
+ * but a diagnostic still must not share the running bot's device. */
+export async function enterScriptGate(name:string,ws:string,nucleusBin:string|null,maxMs?:number):Promise<void> {
+  const owners=scriptOwners(ws);
+  if("refused" in owners){console.error(`${name}: ${owners.refused}`);process.exit(4);}
+  process.once("exit",()=>owners.release());
+  const clock=binaryClock(nucleusBin??"nucleus",ws);
+  const allowed=await scriptPermit(ws,clock,maxMs);
+  if("refused" in allowed){console.error(`${name}: waits (send gate): ${allowed.refused}`);process.exit(4);}
+  if(allowed.maxMs!==null) {
+    setTimeout(()=>{console.error(`${name}: the connection permit ended`);process.exit(5);},allowed.maxMs).unref();
+    const settings=readSettings(ws)!;
+    const watch=setInterval(()=>{void permit(ws,clock,0).then(decision=>{if(!decision.granted)process.exit(5);decision.release();}).catch(()=>process.exit(5));},settings.roleWatchEveryMs/2);
+    watch.unref();
   }
 }
 

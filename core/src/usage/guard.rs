@@ -449,21 +449,18 @@ pub const OVER_PROBE_INTERVAL_MINUTES: u64 = 60;
 const WAITS_WORDS: &str = "waits (send gate)";
 
 pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, interval_minutes: u64, probe: &dyn UsageProbe, now: DateTime<Utc>) -> anyhow::Result<ProbeRun> {
-    let pool = super::open(root).await?;
-    let since = (now - chrono::Duration::minutes(interval_minutes.max(cfg.probe_interval_minutes) as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let recent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guard_probes WHERE started_at > ?1").bind(&since).fetch_one(&pool).await?;
-    if recent > 0 {
-        pool.close().await;
-        return Ok(ProbeRun::Skipped);
-    }
+    // Serialize the first open/migration too: two cold probes must not
+    // race SQLite's initial journal/schema setup before taking this lock.
+    crate::restore_gate::admit(root)?;
+    std::fs::create_dir_all(root.join("memory"))?;
     let lock_path = root.join(PROBE_LOCK);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
     if lock.try_lock().is_err() {
-        pool.close().await;
         return Ok(ProbeRun::Skipped);
     }
-    // Review C5R-3: counted again under the lock (another process may have
-    // probed between the count and the lock).
+    let pool = super::open(root).await?;
+    let since = (now - chrono::Duration::minutes(interval_minutes.max(cfg.probe_interval_minutes) as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // Review C5R-3: the recent-probe check and initialization share the lock.
     let recent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guard_probes WHERE started_at > ?1").bind(&since).fetch_one(&pool).await?;
     if recent > 0 {
         pool.close().await;
@@ -695,6 +692,20 @@ mod probe_lock_tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             Ok("ok".into())
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_probe_creates_no_database() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let root=tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("memory")).unwrap();
+            let lock=std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.path().join(PROBE_LOCK)).unwrap();
+            lock.try_lock().unwrap();
+            let probe=Slow(Default::default());
+            assert_eq!(probe_if_due(root.path(), &GuardConfig::default(), 15, &probe, Utc::now()).await.unwrap(),ProbeRun::Skipped);
+            assert!(!root.path().join(super::super::DB_PATH).exists(),"a competing probe must not initialize the shared database before owning the probe lock");
+            assert_eq!(probe.0.load(std::sync::atomic::Ordering::SeqCst),0);
+        }).await.unwrap();
     }
 
     /// Review C5R-3 and mutation M2: two processes that want a probe at the

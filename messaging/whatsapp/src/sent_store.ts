@@ -44,6 +44,9 @@ export class SentMessageStore {
     this.maxRows = Math.max(1, Math.floor(opts.maxRows ?? SENT_MAX_ROWS));
   }
 
+  /** End this owner connection when its runtime is stopped. */
+  close():void {this.db.close();}
+
   /** Store a sent message. A message without an id, a chat or content is
    *  skipped. Storing the same id again keeps the first row. */
   record(msg: WAMessage | undefined, nowMs = Date.now()): boolean {
@@ -55,6 +58,12 @@ export class SentMessageStore {
       .prepare(`INSERT OR IGNORE INTO sent_messages (id, jid, proto, sent_at) VALUES (?, ?, ?, ?)`)
       .run(id, jid, bytes, new Date(nowMs).toISOString());
     return Number(res.changes) > 0;
+  }
+
+  /** S9 dedup is about the recorded send, even when retry content cannot
+   * be decoded. Message ids are the table's global primary key. */
+  hasMessage(id:string):boolean {
+    return this.db.prepare("SELECT 1 FROM sent_messages WHERE id=?").get(id)!==undefined;
   }
 
   /** The content of sent message `id`, or undefined when it is not stored

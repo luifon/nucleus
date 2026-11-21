@@ -3,7 +3,7 @@
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
   nucleus-roles: control
-  nucleus-swarm: control
+  nucleus-swarm: every-node
   Nucleus WhatsApp bot
 
   Run through a login shell so the node version manager's PATH is set up;

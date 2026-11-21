@@ -73,7 +73,7 @@ log = "discord.log"
 name = "whatsapp"
 description = "Nucleus WhatsApp bot"
 roles = ["control"]
-swarm = "control"
+swarm = "every-node"
 notes = """
 Run through a login shell so the node version manager's PATH is set up;
 exec npm so the service manager tracks the right pid. Update the node path

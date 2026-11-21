@@ -5,3 +5,6 @@ import type { ReturnUndoReq } from "./generated/ReturnUndoReq";
 export const getReturnBoard = (signal?: AbortSignal) => jsonGet<ReturnBoard>("/swarm/api/returns", signal);
 export const decideReturn = (body: ReturnDecisionReq) => jsonPost("/swarm/api/returns/decide", body);
 export const undoReturn = (body: ReturnUndoReq) => jsonPost("/swarm/api/returns/undo", body);
+
+import type { WhatsAppBacklogRow } from "./generated/WhatsAppBacklogRow";
+export const getWhatsAppBacklog = (signal?: AbortSignal) => jsonGet<WhatsAppBacklogRow[]>("/swarm/api/whatsapp-backlog", signal);

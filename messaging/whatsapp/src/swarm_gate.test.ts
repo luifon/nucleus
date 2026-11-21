@@ -118,6 +118,7 @@ test("nothing is cached: a removed answer refuses the next call; a missing nucle
 
 test("a script with its own connection runs only on the primary with the bot stopped (D-S9.3)", async () => {
   const { scriptGate } = await import("./swarm_gate.js");
+  const { tryDeviceGuard } = await import("./device_guard.js");
   const cases = (JSON.parse(fs.readFileSync(CASES, "utf8")) as { cases: Case[] }).cases;
   const ok = cases.find((c) => c.name.startsWith("primary with validity left"))!;
   const ws = workspace(ok);
@@ -125,10 +126,12 @@ test("a script with its own connection runs only on the primary with the bot sto
   assert.deepEqual(await scriptGate(ws, clock, 1_000_000), { maxMs: 40_000 }, "primary, no beat: allowed for act_max");
   fs.mkdirSync(path.join(ws, "memory/swarm/beats"), { recursive: true });
   fs.writeFileSync(path.join(ws, "memory/swarm/beats/whatsapp"), String(1_000_000 - 30_000));
+  const running = tryDeviceGuard(ws,"bot")!;
   const busy = await scriptGate(ws, clock, 1_000_000);
-  assert.ok("refused" in busy && /bot is connected/.test(busy.refused));
+  assert.ok("refused" in busy && /bot is running/.test(busy.refused));
+  running.release();
   fs.writeFileSync(path.join(ws, "memory/swarm/beats/whatsapp"), String(1_000_000 - 200_000));
-  assert.deepEqual(await scriptGate(ws, clock, 1_000_000), { maxMs: 40_000 }, "an old beat: the bot is stopped");
+  assert.deepEqual(await scriptGate(ws, clock, 1_000_000), { maxMs: 40_000 }, "a released process lock: the stopped bot is immediately available");
   fs.rmSync(path.join(ws, ANSWER_FILE));
   const worker = await scriptGate(ws, clock, 1_000_000);
   assert.ok("refused" in worker && /no-answer/.test(worker.refused), "no permit: refused");

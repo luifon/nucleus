@@ -231,6 +231,8 @@ export interface Config {
    *  opens no WhatsApp connection and writes outbound messages to a file
    *  (instance.ts). */
   testInstance: boolean;
+  /** S9: local scripted transport, allowed only in a marked test instance. */
+  fakeScript?:string;
 }
 
 export type { Config as default };
@@ -258,6 +260,13 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     ? path.join(process.env.HOME ?? "", rawVault.slice(2))
     : rawVault;
 
+  const testInstance=markedTest(workspaceRoot);
+  let fakeScript:string|undefined;
+  if(parsed.whatsapp?.transport==="fake"){
+    if(!testInstance)throw Error("the fake WhatsApp transport requires a test instance");
+    if(typeof parsed.whatsapp.fake_script!=="string"||!parsed.whatsapp.fake_script.trim())throw Error("[whatsapp] fake_script is required for fake transport");
+    fakeScript=path.resolve(workspaceRoot,parsed.whatsapp.fake_script);
+  }
   return {
     workspaceRoot,
     userName,
@@ -307,13 +316,16 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     publicUrl: process.env.NUCLEUS_PUBLIC_URL?.trim() || null,
     // The same decision as every other reader (instance.ts markedTest, TOML
     // 1.0 parsing, fail closed), not this file's minimal parser (review F1).
-    testInstance: markedTest(workspaceRoot),
+    testInstance,
+    ...(fakeScript?{fakeScript}:{}),
   };
 }
 
 /** The built `nucleus` binary: release first, then debug; null when neither
  *  exists (a checkout that was never built). */
 export function findNucleusBin(workspaceRoot: string): string | null {
+  const explicit=process.env.NUCLEUS_WHATSAPP_NUCLEUS_BIN;
+  if(explicit&&path.isAbsolute(explicit)&&fs.existsSync(explicit))return explicit;
   for (const p of ["target/release/nucleus", "target/debug/nucleus"]) {
     const full = path.join(workspaceRoot, p);
     if (fs.existsSync(full)) return full;
