@@ -428,6 +428,9 @@ async function main() {
   requireInstanceCheck(config.testInstance, config.nucleusBin, workspaceRoot);
   testGroupConfig = config.testWhatsApp.mode === "group" ? config : null;
   if (testGroupConfig) groupAllowlist = new GroupAllowlist(config);
+  if (testGroupConfig && config.fakeScript) {
+    throw new Error("the fake WhatsApp transport and test group mode are mutually exclusive");
+  }
   const scriptedDevice=config.fakeScript?new FakeTransport(workspaceRoot,config.fakeScript):null;
   scriptedDevice?.startScript();
   const roleSettings=readSettings(workspaceRoot);
@@ -752,7 +755,7 @@ async function main() {
       abortedForPermit = true;
       wa.endSocket(liveSock, new Error("a send outlived its permit"));
     },
-    fileMode: transport.mode !== "whatsapp",
+    fileMode: transport.mode === "file" || transport.mode === "fake",
     newMessageId: () => generateMessageIDV2(liveSock?.user?.id),
     gate: (maxMs, longKey) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus", config.workspaceRoot), maxMs, longKey),
     rules: () => secretRules.current(),
@@ -885,9 +888,9 @@ async function connect(bot: Bot): Promise<void> {
   let version:import("@whiskeysockets/baileys").WAVersion=[0,0,0],source="fake";
   let saveCreds:()=>Promise<void>=async()=>{};
   let sock:WASocket;
+  const authDir = whatsappAuthDir(config.workspaceRoot, config.testWhatsApp);
   if(bot.fake){sock=bot.fake.connect();}
   else {
-  const authDir = whatsappAuthDir(config.workspaceRoot, config.testWhatsApp);
   fs.mkdirSync(authDir, { recursive: true });
   const { state, saveCreds:save } = await useMultiFileAuthState(authDir);
   saveCreds=save;
@@ -1076,10 +1079,10 @@ async function connect(bot: Bot): Promise<void> {
           break;
         }
         case "hold":
-          if(readSettings(config.workspaceRoot)?.enabled)markDeviceUnlinked(config.workspaceRoot);
+          if(readSettings(config.workspaceRoot)?.enabled)markDeviceUnlinked(config.workspaceRoot, authDir);
           log.error("whatsapp: logged out — device unlinked; operator must re-pair (Rule 8: never automated)");
           void discordAlert(
-            "🚨 WhatsApp device UNLINKED (loggedOut) — bot is holding. Re-pair manually: delete messaging/whatsapp/auth/ and scan the QR.",
+            "🚨 WhatsApp device UNLINKED (loggedOut) — bot is holding. Re-pair the instance device and scan the QR.",
           );
           break;
       }

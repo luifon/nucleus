@@ -134,6 +134,9 @@ export function botTransport(
 ): Transport {
   const outboundFile = outboundFilePath(config.workspaceRoot);
   if(config.fakeScript){
+    if (config.testWhatsApp?.mode === "group") {
+      throw new Error("the fake WhatsApp transport and test group mode are mutually exclusive");
+    }
     if(!config.testInstance)throw Error("the fake WhatsApp transport requires a test instance");
     const fake=scriptedDevice??new FakeTransport(config.workspaceRoot,config.fakeScript);
     if(fake.workspaceRoot!==config.workspaceRoot)throw Error("the scripted device must belong to this instance");

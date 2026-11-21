@@ -49,11 +49,12 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
         placed_by_primary: false,
-            local_review: None,
+        local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
+        provider: None,
         program: None,
         workspace_root: ws.clone(),
         append_system_prompt: Some("You are a test assistant. Reply briefly.".into()),
@@ -148,11 +149,12 @@ async fn typing_time_64k() {
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
         placed_by_primary: false,
-            local_review: None,
+        local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
+        provider: None,
         program: None,
         workspace_root: ws.clone(),
         append_system_prompt: Some("You are a test assistant. Reply briefly.".into()),

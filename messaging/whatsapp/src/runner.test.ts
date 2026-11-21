@@ -237,8 +237,8 @@ test("runner: USER and LOGNAME come from the account database when missing, neve
 });
 
 test("runner: a tmux server started without USER gets it, and later windows carry it", { timeout: 120_000 }, async () => {
-  const sock = `nucleus-ts-runner-env-${process.pid}`;
-  const server = ["-L", sock, "-f", "/dev/null"];
+  const dir = tmp("nucleus-runner-env-");
+  const server = ["-S", path.join(dir, "tmux.sock"), "-f", "/dev/null"];
   const env = { ...process.env };
   delete env.USER;
   delete env.LOGNAME;
@@ -251,7 +251,6 @@ test("runner: a tmux server started without USER gets it, and later windows carr
     await ensureTmuxAccountEnv(server, name);
     assert.equal(await show("USER"), `USER=${name}`);
     assert.equal(await show("LOGNAME"), `LOGNAME=${name}`);
-    const dir = tmp("nucleus-runner-env-");
     const file = path.join(dir, "user");
     const opened = await tmuxRun([...server, "new-window", "-t", "s", `printf '%s' "$USER" > '${file}'; sleep 5`]);
     assert.equal(opened.code, 0, `opening the account-check window: ${opened.stderr}`);

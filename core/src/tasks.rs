@@ -4078,7 +4078,7 @@ mod tests {
             let Outcome::Done{text,..}=outcome else{panic!("{outcome:?}")};
             assert_eq!(text,"built it");
             assert!(finish(&db,&t.id,TaskStatus::Done,Some(&text),None).await.unwrap());
-            assert_eq!(get(&db,&t.id,&Scope::Operator).await.unwrap().status,TaskStatus::Done);
+            assert_eq!(get(&db,&t.id,&Scope::Operator).await.unwrap().status,TaskStatus::Done.as_str());
             assert_eq!(std::fs::read_dir(ws.path().join(crate::sandbox::RUNNER_PRIVATE_DIR)).unwrap().count(),0);
             db.close().await;
         }).await.unwrap();

@@ -12,8 +12,8 @@ export function linkedDevice(ws: string): boolean {
     return creds.registered===true && typeof creds.me?.id==="string" && creds.me.id.length>0;
   } catch {return false;}
 }
-export function markDeviceUnlinked(ws:string):void {
-  fs.writeFileSync(path.join(deviceDirectory(ws),"unlinked.json"),JSON.stringify({unlinked:true}),{mode:0o600});
+export function markDeviceUnlinked(ws:string, authDir = deviceDirectory(ws)):void {
+  fs.writeFileSync(path.join(authDir,"unlinked.json"),JSON.stringify({unlinked:true}),{mode:0o600});
 }
 export function clearDeviceUnlinked(ws:string):void {
   fs.rmSync(path.join(deviceDirectory(ws),"unlinked.json"),{force:true});

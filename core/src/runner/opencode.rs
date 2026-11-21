@@ -381,7 +381,14 @@ fn args(opts: &SpawnOptions) -> Vec<String> {
 
 /// One guarded start site, also for --version: hash checked immediately
 /// before spawn, no shell, marker and group, identical reduced environment.
-fn spawn(opts: &SpawnOptions, args: &[String], token: &str, with_credential: bool) -> Result<tokio::process::Child> {
+fn spawn(
+    opts: &SpawnOptions,
+    args: &[String],
+    token: &str,
+    with_credential: bool,
+    max: Duration,
+    key: &str,
+) -> Result<(tokio::process::Child, Option<crate::swarm::gate::Permit>)> {
     let rs = opts
         .runner_sandbox
         .as_ref()
@@ -394,13 +401,17 @@ fn spawn(opts: &SpawnOptions, args: &[String], token: &str, with_credential: boo
     if pin.sha256.is_none() || pin.path.canonicalize().ok().as_ref() != Some(&pin.path) {
         bail!("task-runner-pin: a canonical pinned binary is required");
     }
-    // C7-03 JOIN: this permit covers start only (10 seconds), not the
-    // subsequent runtime. Apply the main branch's long-act windowless rule here.
-    let _permit = crate::claude_session::session_permit(
-        opts,
-        crate::swarm::gate::ActionKind::SessionStart,
-        crate::claude_session::SESSION_START_MAX,
-    )?;
+    anyhow::ensure!(opts.local_review.is_none(), "a local review must keep the approvals hook");
+    let permit = if opts.placed_by_primary {
+        // The authenticated primary's node call supplies the placement permit.
+        None
+    } else {
+        Some(crate::swarm::gate::act_long(
+            &opts.workspace_root,
+            &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::SessionStart, max },
+            key,
+        )?)
+    };
     let bin = pin.checked_path()?;
     let (_, argv) = crate::sandbox::command::wrapped_program(&mechanism, rs, bin, args);
     let mut cmd = tokio::process::Command::new(&wrapper);
@@ -413,12 +424,10 @@ fn spawn(opts: &SpawnOptions, args: &[String], token: &str, with_credential: boo
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    cmd.spawn().map_err(|_| {
-        StartError::ProgramNotStarted {
-            detail: "task-runner-failed: the third-runner process could not be started".into(),
-        }
-        .into()
-    })
+    let child = cmd.spawn().map_err(|_| StartError::ProgramNotStarted {
+        detail: "task-runner-failed: the third-runner process could not be started".into(),
+    })?;
+    Ok((child, permit))
 }
 
 fn record(
@@ -457,7 +466,7 @@ const PREFLIGHT: &[&[&str]] = &[
 async fn preflight_output(opts: &SpawnOptions, args: &[&str]) -> Result<Value> {
     let token = crate::sandbox::command::new_token();
     let args: Vec<String> = args.iter().map(|a|(*a).into()).collect();
-    let mut child = spawn(opts, &args, &token, false)?;
+    let (mut child, _permit) = spawn(opts, &args, &token, false, PREFLIGHT_MAX, "opencode-inventory")?;
     let group = record(&child, &token);
     child.stdin.take();
     let out = child.stdout.take().context("task-runner-allowlist: no inventory output")?;
@@ -567,7 +576,10 @@ impl OpenCodeRun {
             .into());
         }
         let token = crate::sandbox::command::new_token();
-        let mut child = spawn(opts, &["--version".into()], &token, false)?;
+        let (mut child, version_permit) = spawn(
+            opts, &["--version".into()], &token, false,
+            crate::claude_session::SESSION_START_MAX, "opencode-version",
+        )?;
         let group = record(&child, &token);
         child.stdin.take();
         let out = child.stdout.take().context("no version pipe")?;
@@ -590,8 +602,12 @@ impl OpenCodeRun {
             bail!("task-runner-version: the pinned third runner must report an accepted stable major.minor (2.3); re-read the allowlist for a new pin");
         }
         let token = crate::sandbox::command::new_token();
+        drop(version_permit);
         verify_allowlist(opts).await?;
-        let child = spawn(opts, &args(opts), &token, true)?;
+        let (child, _permit) = spawn(
+            opts, &args(opts), &token, true,
+            crate::claude_session::SESSION_START_MAX, "opencode-start",
+        )?;
         let group = record(&child, &token);
         Ok(Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -738,9 +754,8 @@ impl AgentRun for OpenCodeRun {
         &self.id
     }
     async fn submit(&mut self, prompt: &str, _settle: Duration) -> Result<TurnMark> {
-        // As in C3/S3, each submitted prompt has its own maximum-zero permit.
-        // C7-03 JOIN: zero-duration prompt permit; the main branch's
-        // windowless long-act rule must also cover this call site.
+        // Like Codex, prompt submission takes a fresh permit. The runner's
+        // turn limit governs the later execution of tools inside the turn.
         let _permit = crate::claude_session::session_permit(
             &self.opts,
             crate::swarm::gate::ActionKind::SessionPrompt,
@@ -924,6 +939,7 @@ env > env
             workspace_root: work.path().to_path_buf(),
             state_root: Some(ws.path().to_path_buf()),
             placed_by_primary: false,
+            local_review: None,
             recorded_choice: true,
             runner_sandbox: None,
             append_system_prompt: None,

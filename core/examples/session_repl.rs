@@ -31,6 +31,7 @@ async fn main() -> Result<()> {
         runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
+        provider: None,
         program: None,
         workspace_root: workspace_root.clone(),
         append_system_prompt: None,

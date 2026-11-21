@@ -263,6 +263,7 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     : rawVault;
 
   const testInstance=markedTest(workspaceRoot);
+  const testWhatsApp = readInstanceWhatsApp(workspaceRoot);
   let fakeScript:string|undefined;
   if(parsed.whatsapp?.transport==="fake"){
     if(!testInstance)throw Error("the fake WhatsApp transport requires a test instance");
@@ -320,7 +321,7 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     // 1.0 parsing, fail closed), not this file's minimal parser (review F1).
     testInstance,
     ...(fakeScript?{fakeScript}:{}),
-    testWhatsApp: readInstanceWhatsApp(workspaceRoot),
+    testWhatsApp,
   };
 }
 

@@ -353,17 +353,18 @@ mod tests {
     }
 
     /// The local probe runs the same findmnt lines on this machine; on a
-    /// machine with findmnt it decides (here: the path is on the root
-    /// filesystem, so it is refused whatever the expected UUID).
+    /// machine with findmnt it refuses the fixture because the mount cannot
+    /// match the synthetic HDD UUID.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn local_probe_refuses_the_root_filesystem() {
+    async fn local_probe_refuses_a_mount_without_the_expected_hdd_uuid() {
         if std::process::Command::new("findmnt").arg("--version").output().is_err() {
             return;
         }
-        let t = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+        let t = tempfile::tempdir().unwrap();
         let repo = parse_repo(t.path().to_str().unwrap()).unwrap();
-        let v = check(&repo, repo.path(), "c0ffee00-1111-2222-3333-444455556666", 5).await.unwrap();
+        let policy = Policy::Hdd { uuid: HDD.into() };
+        let v = check(&repo, repo.path(), &policy, 5).await.unwrap();
         assert!(!v.passed(), "{v:?}");
     }
 

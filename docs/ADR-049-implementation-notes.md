@@ -12456,3 +12456,21 @@ removed guard can produce the corresponding assertion failure. Compile
 errors and selecting zero tests do not count; each must fail its named
 behavior assertion, then all source files are restored and the final
 filters and complete core run use the restored build.
+
+## Join of C7 and the WhatsApp test-group transport
+
+The OpenCode version probe, each inventory probe, and the interactive process
+start use the same guarded spawn. The probes retain their permits while the
+child runs. Each inventory probe is limited to 30 seconds and requests a long
+answer if it exceeds `act_max`. A remote placement uses the primary's gated
+node call, as Codex does. Prompt submission requires a fresh zero-duration
+permit. The windowless runner has no per-tool hook. The remaining execution
+inside the turn is bounded by the task's remaining turn budget
+(`TurnWait::max_wait` in the runner, from `[tasks] max_runtime_hours`,
+12 hours by default), with process cleanup on timeout.
+
+Group-mode replies and the manual send both use target policy and the same
+gated socket wrapper as the normal transport. The group is a real link for
+queue media and acknowledgements. The scripted device and the private group
+are mutually exclusive. The S9 role watch and per-instance ownership locks
+apply to both modes.
