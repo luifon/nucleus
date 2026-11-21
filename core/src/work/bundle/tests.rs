@@ -960,15 +960,23 @@ async fn a_lost_compare_and_swap_installs_nothing() {
 #[tokio::test]
 async fn a_long_run_holds_no_connection_permit() {
     let p = primary().await;
-    let n = node_with(true, Some("sleep 3"), |c| c.max_connections = 1).await;
+    let command = "touch .fixture-started && while [ ! -f .fixture-finish ]; do sleep 0.05; done";
+    let n = node_with(true, Some(command), |c| c.max_connections = 1).await;
     let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
+    let clone = Path::new(&c.path);
     let path = format!("/v1/clones/{}/run", c.clone_id);
-    n.client.post_raw(&path, serde_json::json!({"repo": REPO, "kind": "tests", "timeout_secs": 30})).await.unwrap();
+    n.client.post_raw(&path, serde_json::json!({"repo": REPO, "kind": "tests", "timeout_secs": 120})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !clone.join(".fixture-started").is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the node did not start the sandboxed test command");
     n.client.health().await.unwrap();
     // The clone is busy while it runs.
     assert!(format!("{:#}", delete_clone(&n.client, &c).await.unwrap_err()).contains("run of this clone"));
     let r = run_in_clone(&n.client, &c, REPO, CommandKind::Tests, Duration::from_secs(1)).await;
     assert!(r.is_err(), "a second run while one goes on is refused");
+    std::fs::write(clone.join(".fixture-finish"), b"").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         if delete_clone(&n.client, &c).await.is_ok() {

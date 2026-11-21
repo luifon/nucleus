@@ -167,7 +167,8 @@ echo "$OUT" | grep -qF "problem: $SCRATCH/var/logins/run is a symbolic link; not
 echo "$OUT" | grep -qF "problem: $SCRATCH/var/logins/totp does not have mode 0700; not changed" || fail "mode not refused: $OUT"
 echo "$OUT" | grep -qF "problem: $SCRATCH/var/logins/tier2 exists and is not a folder" || fail "file not refused: $OUT"
 if echo "$OUT" | grep -E "would run: (install|chown|chmod|mkdir|sudo)" | grep -qF "$SCRATCH/var/logins"; then fail "a change in the state folder was planned: $OUT"; fi
-[ "$(stat -f '%Lp' "$SCRATCH/target" 2>/dev/null || stat -c '%a' "$SCRATCH/target")" = 755 ] || fail "the link target changed"
+target_mode="$(stat -c '%a' "$SCRATCH/target" 2>/dev/null)" || target_mode="$(stat -f '%Lp' "$SCRATCH/target")"
+[ "$target_mode" = 755 ] || fail "the link target changed"
 
 case_ "existing user folders are kept; missing ones are made by the user"
 rm -f "$SCRATCH/var/logins/run" "$SCRATCH/var/logins/tier2"

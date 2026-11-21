@@ -175,7 +175,8 @@ NEW_SHA="$(sha256_of "$NEW")"
 
 # ADR-043: the new build becomes a generation and is moved into place by the
 # install, which also opens the check window.
-BUILT_AT="$(stat -f %m "$BUILT" 2>/dev/null || stat -c %Y "$BUILT")"
+# GNU stat writes filesystem information before failing on BSD's -f syntax.
+BUILT_AT="$(stat -c %Y "$BUILT" 2>/dev/null)" || BUILT_AT="$(stat -f %m "$BUILT")"
 SOURCE_REV="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)"
 if [ -n "$SOURCE_REV" ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
   SOURCE_REV="$SOURCE_REV+changes"

@@ -17,7 +17,7 @@ RUN=0
 fail() { echo "  FAIL: $*"; FAILED=$((FAILED + 1)); }
 case_() { RUN=$((RUN + 1)); echo "test: $*"; }
 
-command -v zsh >/dev/null || { echo "zsh is required"; exit 1; }
+command -v zsh >/dev/null || { echo "SKIP: the Claude wrapper tests require zsh"; exit 0; }
 command -v jq >/dev/null || { echo "jq is required"; exit 1; }
 
 FAKE_HOME="$SCRATCH/home"

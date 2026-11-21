@@ -91,6 +91,15 @@ esac
 exit 0
 EOF
 
+  cat > "$b/plutil" <<'EOF'
+#!/usr/bin/env bash
+# The generated fixtures are XML plists with at most one StartInterval.
+[ "$#" -eq 6 ] && [ "$1 $2 $3 $4 $5" = "-extract StartInterval raw -o -" ] || exit 2
+interval="$(sed -n 's|.*<key>StartInterval</key><integer>\([0-9][0-9]*\)</integer>.*|\1|p' "$6")"
+[ -n "$interval" ] || exit 1
+printf '%s\n' "$interval"
+EOF
+
   cat > "$b/uname" <<'EOF'
 #!/usr/bin/env bash
 # Fake uname: the operating system build.sh takes its path for.
@@ -210,7 +219,7 @@ job_set() {
 
 assert_sandboxed() {
   local script="$1" tool path
-  for tool in launchctl codesign security cargo uname; do
+  for tool in launchctl codesign security cargo uname plutil; do
     path="$(PATH="$SANDBOX/bin:/usr/bin:/bin:/usr/sbin:/sbin" command -v "$tool")"
     case "$path" in
       "$SANDBOX"/*) ;;

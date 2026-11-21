@@ -838,7 +838,10 @@ normalize() {
   # those lines are dropped.
   BOXP="$BOX" TRUEP="$TRUE_BIN" U="$(id -un)" G="$(id -gn)" I="$(id -u)" perl -pe '
     s/\Q$ENV{BOXP}\E/__BOX__/g; s/\Q$ENV{TRUEP}\E/__TRUE__/g;
-    s/\b\Q$ENV{U}\E\b/__USER__/g; s/\b\Q$ENV{G}\E\b/__GROUP__/g; s/\b\Q$ENV{I}\E\b/__UID__/g;
+    s/(workspace user(?:\s*:\s+| )|run as(?:\s*:\s+| )|then, as )\Q$ENV{U}\E(?=[\s,:])/${1}__USER__/g;
+    s/(\(group )\Q$ENV{G}\E(?=\))/${1}__GROUP__/g;
+    s/( -g )\Q$ENV{G}\E(?= -m 0640 __BOX__\/repo\/\S+ \/etc\/nucleus-node\/)/${1}__GROUP__/g;
+    s/(\(uid |signer_client_uid = )\Q$ENV{I}\E(?=\)|$)/${1}__UID__/g;
     s/-g (wheel|root) /-g __ROOTGRP__ /g;
     $_ = "" if /(setfacl -m u:\S+:x|allow search) \// && !/__BOX__/;'
 }

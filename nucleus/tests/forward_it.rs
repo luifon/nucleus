@@ -27,6 +27,7 @@ fn primary() -> tempfile::TempDir {
     std::fs::create_dir_all(ws.join("memory")).unwrap();
     let example = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../nucleus.toml.example")).unwrap();
     let toml = example
+        .replacen("# clones_dir =", &format!("clones_dir = \"{}\"\n# clones_dir =", ws.join("clones").display()), 1)
         .replacen("[swarm]\nenabled = false", "[swarm]\nenabled = true", 1)
         .replacen("decider_key = \"\"", &format!("decider_key = \"{}\"", k.public_key_b64()), 1)
         .replacen("key_file = \"~/.config/nucleus/swarm/report.key\"", &format!("key_file = \"{}\"", ws.join("report.key").display()), 1)

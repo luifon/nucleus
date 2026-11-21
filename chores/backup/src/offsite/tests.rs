@@ -526,7 +526,12 @@ macro_rules! need_restic {
 }
 
 fn restic(args: &[&str]) -> std::process::Output {
-    let out = std::process::Command::new(RESTIC).args(args).env("RESTIC_PROGRESS_FPS", "0").output().unwrap();
+    let out = std::process::Command::new(RESTIC)
+        .arg("--no-cache")
+        .args(args)
+        .env("RESTIC_PROGRESS_FPS", "0")
+        .output()
+        .unwrap();
     assert!(out.status.success(), "restic {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     out
 }

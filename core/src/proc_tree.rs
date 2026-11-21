@@ -412,14 +412,26 @@ mod sys {
 mod sys {
     use super::{Args, Proc};
 
-    pub fn proc(pid: i32) -> Option<Proc> {
+    fn stat_fields<T>(pid: i32, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // Fields after the parenthesized command name.
-        let rest = &stat[stat.rfind(')')? + 2..];
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        let ppid = f.get(1)?.parse().ok()?;
-        let tty_nr: i64 = f.get(4)?.parse().ok()?;
-        Some(Proc { ppid, tty: (tty_nr != 0).then(|| tty_nr.to_string()) })
+        read(stat.rsplit_once(')')?.1)
+    }
+
+    pub fn proc(pid: i32) -> Option<Proc> {
+        stat_fields(pid, |rest| {
+            let mut fields = rest.split_whitespace();
+            let ppid = fields.nth(1)?.parse().ok()?;
+            let tty_nr: i64 = fields.nth(2)?.parse().ok()?;
+            Some(Proc { ppid, tty: (tty_nr != 0).then(|| tty_nr.to_string()) })
+        })
+    }
+
+    pub fn state_and_group(pid: i32) -> Option<(bool, i32)> {
+        stat_fields(pid, |rest| {
+            let mut fields = rest.split_whitespace();
+            let live = !matches!(fields.next()?, "Z" | "X" | "x");
+            Some((live, fields.nth(1)?.parse().ok()?))
+        })
     }
 
     pub fn all_pids() -> Option<Vec<i32>> {
@@ -716,4 +728,24 @@ pub fn descendants(root: i32) -> Vec<i32> {
         }
     }
     out
+}
+
+/// A zombie still has a PID on Linux, but it cannot do work or fork.
+pub(crate) fn process_is_live(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some((live, _)) = sys::state_and_group(pid) {
+        return live;
+    }
+    // SAFETY: signal zero only probes whether the PID exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Whether a process group still contains anyone who could run.
+pub(crate) fn group_is_live(pgid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(pids) = sys::all_pids() {
+        return pids.into_iter().any(|pid| sys::state_and_group(pid) == Some((true, pgid)));
+    }
+    // SAFETY: signal zero only probes whether the process group exists.
+    unsafe { libc::killpg(pgid, 0) == 0 }
 }

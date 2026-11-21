@@ -709,14 +709,14 @@ async fn end_all(pgid: i32, token: &str) {
     loop {
         // SAFETY: killpg and kill send SIGKILL to the group this code created
         // and to the processes that carry this run's own random marker.
-        let group = unsafe { libc::killpg(pgid, libc::SIGKILL) } == 0;
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
         let mut left = marked();
-        tree.retain(|p| unsafe { libc::kill(*p, 0) } == 0);
+        tree.retain(|p| crate::proc_tree::process_is_live(*p));
         left.extend(tree.iter().copied());
         for p in &left {
             unsafe { libc::kill(*p, libc::SIGKILL) };
         }
-        if (!group && left.is_empty()) || tokio::time::Instant::now() >= end {
+        if (!crate::proc_tree::group_is_live(pgid) && left.is_empty()) || tokio::time::Instant::now() >= end {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

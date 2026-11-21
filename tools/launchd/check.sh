@@ -213,7 +213,7 @@ if [ -n "$SINCE" ]; then
   found=0
   for report in "$REPORTS_DIR"/nucleus*.ips; do
     [ -f "$report" ] || continue
-    mtime="$(stat -f %m "$report" 2>/dev/null || stat -c %Y "$report")"
+    mtime="$(stat -f %m "$report" 2>/dev/null)" || mtime="$(stat -c %Y "$report")"
     [ "$mtime" -gt "$SINCE" ] || continue
     grep -qE 'CODESIGNING|Code Signature Invalid' "$report" || continue
     found=1

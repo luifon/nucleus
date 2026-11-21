@@ -57,7 +57,20 @@ async fn builder_tasks(f: &Fixture) -> Vec<tasks::Task> {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> String {
-    let o = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    let o = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Fixture Author")
+        .env("GIT_AUTHOR_EMAIL", "author@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture Committer")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.invalid")
+        .output()
+        .unwrap();
+    let missing_ref = args.starts_with(&["--git-dir=.", "rev-parse", "-q", "--verify"])
+        && o.status.code() == Some(1);
+    assert!(o.status.success() || missing_ref, "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 

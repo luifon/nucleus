@@ -1377,13 +1377,11 @@ async fn three_node_property_over_promotions_clones_and_partial_returns() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(25);
-    tokio::time::timeout(Duration::from_secs(60 + cases * 12), async {
-        for seed in 1..=cases {
-            three_node_history(seed).await;
-        }
-    })
-    .await
-    .expect("three-node property time limit");
+    for seed in 1..=cases {
+        tokio::time::timeout(Duration::from_secs(90), three_node_history(seed))
+            .await
+            .unwrap_or_else(|_| panic!("three-node scenario did not finish for seed {seed}"));
+    }
 }
 
 regression!(

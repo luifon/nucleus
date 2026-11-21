@@ -12474,3 +12474,49 @@ gated socket wrapper as the normal transport. The group is a real link for
 queue media and acknowledgements. The scripted device and the private group
 are mutually exclusive. The S9 role watch and per-instance ownership locks
 apply to both modes.
+
+## The first complete run on Linux
+
+The first workspace run recorded 2,556 passed, 154 failed and 28 ignored.
+The bot had one failure. The shell run had 53 failures or blocked cases,
+including a deployment suite started before its fixture binary was available.
+The counts below describe those first-run observations.
+
+| Class | Count | Examples |
+| --- | ---: | --- |
+| A. Product defect | 2 | Build timestamps on GNU stat and Linux zombie handling in timed command cleanup. |
+| B. macOS assumption requiring a Linux counterpart test | 0 | The systemd check already has tests for a failed tick, a missing bus and a standby control plane. |
+| C. macOS-only test | 0 | The launchd fixture exercises its macOS-specific behavior with fake tools and portable test inputs. |
+| D. Missing prerequisite | 1 | The Claude wrapper suite requires zsh and reports a skip when it is absent. |
+| E. Fixture, isolation or load | 205 | Root-owner mapping, temporary paths, restic's cache, Git identity, shell fixture tools and normalization, and wall-clock test budgets. |
+
+**A — generation install on Linux.** GNU stat could write a filesystem
+report to stdout when called with BSD arguments before the fallback printed
+the timestamp. The real generation installer would refuse the resulting
+non-numeric `--built-at` argument, leaving the previous generation in use.
+The build passes only a successful stat result. The Linux build fixture
+asserts the exact numeric argument sent to the generation installer.
+
+**A — timed command cleanup on Linux.** The kernel can report a killed,
+unreaped process when probed by signal zero, even though the process can no
+longer run. The cleanup could spend its entire ten-second wait on dead
+descendants before returning a timed-out push or command to its caller.
+The Linux process scan checks the process state and group from procfs. The
+cleanup still signals live members and checks the original timeout and
+late-effect assertions.
+
+The initial confinement used a user namespace. Its remapping changed the
+reported owner of root-owned Git, bubblewrap and broker executables. The
+native fixtures preserve that metadata. They use temporary endpoints and
+deny non-loopback IP traffic. The backup setup disables the restic cache.
+The forwarded-command fixture owns its clone directory. The pipeline Git
+fixture supplies its own author and committer. The long node-run fixture
+signals its start and waits for explicit release. The reconciliation
+property keeps every seed with a separate safety timeout for each scenario.
+
+The complete Linux rerun passed 2,710 Rust tests, with 28 ignored and no
+failures. It ran all workspace test binaries and doctests. The native
+command-sandbox, runner and work fixtures used the real Linux system tools.
+The dashboard API passed 211 tests, the web passed 309, and the bot passed
+383 with six skipped. Both TypeScript builds passed. The shell suites passed
+188 cases and the wrapper suite reported its missing zsh prerequisite.

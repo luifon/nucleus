@@ -26,7 +26,11 @@ EOF
   chmod +x "$REPO/tools/launchd/check.sh"
 }
 
-inode() { stat -f %i "$1" 2>/dev/null || stat -c %i "$1"; }
+inode() {
+  local value
+  value="$(stat -c %i "$1" 2>/dev/null)" || value="$(stat -f %i "$1")"
+  printf '%s\n' "$value"
+}
 release_entries() { (cd "$REPO/target/release" && ls -A); }
 
 test_case "successful build: new inode, target/release holds only nucleus"
@@ -203,7 +207,7 @@ FAKE_UNAME=Linux FAKE_SECURITY_NO_IDENTITY=1 run_script "$BUILD"
 assert_eq "$RC" 0
 assert_eq "$(log_of security)" ""
 assert_eq "$(log_of codesign)" ""
-assert_contains "$(log_of generations)" "generations install --binary"
+assert_matches "$(log_of generations)" "^nucleus generations install --binary $REPO/target/release/\.nucleus\.new\.[0-9]+ --root $REPO --built-at [0-9]+$"
 assert_contains "$(cat "$REPO/target/release/nucleus")" "binary built at"
 assert_not_contains "$(cat "$REPO/target/release/nucleus")" "#signed:"
 assert_contains "$OUT" "Linux: no code signing; sha256"

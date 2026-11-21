@@ -1,5 +1,5 @@
 //! Detection, dry-run lists, tokens and escalations, against real files in
-//! scratch folders under /tmp (and a real git repository and SQLite file);
+//! temporary scratch folders (and a real git repository and SQLite file);
 //! docker through a fake daemon API. Every test only decides commands; no
 //! test runs a command it decides. Review findings are named in each test.
 
@@ -25,7 +25,7 @@ struct Scratch {
 fn scratch() -> Scratch {
     let dir = tempfile::Builder::new()
         .prefix("dg-test-")
-        .tempdir_in("/tmp")
+        .tempdir()
         .unwrap();
     let root = dir.path().canonicalize().unwrap();
     let work = root.join("work");
@@ -63,7 +63,7 @@ impl Scratch {
         p
     }
 
-    /// Only the working folder is allowed (not all of /tmp), so a sibling
+    /// Only the working folder is allowed, so a sibling
     /// folder under the scratch root counts as outside.
     fn policy(&self) -> Policy {
         let mut p = Policy::for_session(&self.work, &self.home, Ok(Config::default()));
