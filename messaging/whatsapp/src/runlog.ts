@@ -13,6 +13,7 @@ export interface RunRow {
   run_id: string;
   agent: string;
   session_id: string;
+  started_session?: boolean;
   transcript_path: string;
   tmux_target: string;
   started_at: string;

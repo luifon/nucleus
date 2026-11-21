@@ -1351,7 +1351,8 @@ pub async fn run(pool: &SqlitePool, id: i64) -> Result<Run> {
 /// The event's open run (not closed, cancelled or stale), if any.
 pub async fn open_run_for_event(pool: &SqlitePool, event_id: i64) -> Result<Option<Run>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT {RUN_COLUMNS} FROM runs WHERE event_id = ?1 AND stage NOT IN {terminal}", terminal = RunState::terminal_sql()
+        "SELECT {RUN_COLUMNS} FROM runs WHERE event_id = ?1 AND stage NOT IN {terminal} AND error IS NOT '{pending}'",
+        terminal = RunState::terminal_sql(), pending = crate::swarm::changes::TRANSFER_PENDING
     ))
     .bind(event_id)
     .fetch_optional(pool)
@@ -1360,8 +1361,9 @@ pub async fn open_run_for_event(pool: &SqlitePool, event_id: i64) -> Result<Opti
 
 /// Every run of an event, oldest first.
 pub async fn runs_for_event(pool: &SqlitePool, event_id: i64) -> Result<Vec<Run>> {
-    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE event_id = ?1 ORDER BY id"))
+    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE event_id = ?1 AND error IS NOT ?2 ORDER BY id"))
         .bind(event_id)
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_all(pool)
         .await?)
 }
@@ -1379,13 +1381,14 @@ pub async fn active_run_ids(pool: &SqlitePool) -> Result<Vec<i64>> {
 /// waits for the operator until then).
 pub async fn list_runs(pool: &SqlitePool, open_only: bool, limit: i64) -> Result<Vec<Run>> {
     let filter = if open_only {
-        "WHERE stage NOT IN ('closed','cancelled','merged','not_merged') AND NOT (stage = 'stale' AND EXISTS \
-         (SELECT 1 FROM runs b WHERE b.event_id = runs.event_id AND b.id > runs.id))"
+        "AND stage NOT IN ('closed','cancelled','merged','not_merged') AND NOT (stage = 'stale' AND EXISTS \
+         (SELECT 1 FROM runs b WHERE b.event_id = runs.event_id AND b.id > runs.id AND b.error IS NOT ?2))"
     } else {
         ""
     };
-    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs {filter} ORDER BY id DESC LIMIT ?1"))
+    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE error IS NOT ?2 {filter} ORDER BY id DESC LIMIT ?1"))
         .bind(limit)
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_all(pool)
         .await?)
 }
@@ -1465,9 +1468,10 @@ pub async fn operator_wrote_after(pool: &SqlitePool, id: i64, after: i64) -> Res
 /// Record that the operator has run `id`'s dashboard page open now.
 /// Returns false for an unknown run.
 pub async fn mark_viewed(pool: &SqlitePool, id: i64) -> Result<bool> {
-    let res = sqlx::query("UPDATE runs SET last_viewed_at = ?2 WHERE id = ?1")
+    let res = sqlx::query("UPDATE runs SET last_viewed_at = ?2 WHERE id = ?1 AND error IS NOT ?3")
         .bind(id)
         .bind(crate::timestamp::now())
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .execute(pool)
         .await?;
     Ok(res.rows_affected() == 1)

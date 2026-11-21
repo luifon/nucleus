@@ -2525,14 +2525,23 @@ async fn an_item_built_by_two_runners_in_turn_has_no_independent_review_by_eithe
 /// A learned knowledge change of the run's repository, applied now (C10).
 async fn learned_change(f: &Fixture) -> sqlx::SqlitePool {
     let pool = crate::skill_learner::open(&f.ctx.ws).await.unwrap();
-    sqlx::query(
-        "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, previous_text, new_text, reviewer, review_json, local_day, applied_at, repository)
-         VALUES ('knowledge', 'widget', 1, '/nowhere/knowledge.md', 'old', 'new', 'code', '{}', 'd', ?1, 'acme/widget')",
-    )
-    .bind(crate::timestamp::now())
-    .execute(&pool)
-    .await
-    .unwrap();
+    use crate::skill_learner::{auto::TargetKind, auto_edit::{self, NewEdit}};
+    let review_id = auto_edit::record_review(&pool, TargetKind::Knowledge, 1, "code", "Accept", "accepted", "{}", "draft")
+        .await.unwrap();
+    auto_edit::insert_edit(&pool, &NewEdit {
+        kind: TargetKind::Knowledge,
+        name: "widget",
+        suggestion: 1,
+        review_id,
+        path: Path::new("/nowhere/knowledge.md"),
+        previous: Some("old"),
+        new_text: "new",
+        commit: None,
+        reviewer: "code",
+        review_json: "{}",
+        provenance: "{}",
+        repository: Some("acme/widget"),
+    }).await.unwrap();
     pool
 }
 

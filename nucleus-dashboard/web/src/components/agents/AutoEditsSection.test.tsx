@@ -12,6 +12,7 @@ const edit = (id: number): AutoEdit => ({
   kind: "knowledge",
   name: `TARGET-${id}`,
   suggestion_id: 40 + id,
+  review_identified: true,
   reviewer: "codex",
   applied_at: "2026-11-11T09:00:00.000Z",
   reverted_at: null,
@@ -20,6 +21,11 @@ const edit = (id: number): AutoEdit => ({
 });
 
 describe("automatic edits on the agents page", () => {
+  test("an edit with an unidentified review is labelled", () => {
+    const html = renderToStaticMarkup(<AutoEditsView list={[{ ...edit(1), review_identified: false }]} focus={null} />);
+    expect(html).toContain("review not identified");
+  });
+
   test("the linked edit is marked and has its anchor", () => {
     const html = renderToStaticMarkup(<AutoEditsView list={[edit(2), edit(1)]} focus={1} />);
     expect(html).toContain(`id="${focusId("auto-edit", 1)}"`);

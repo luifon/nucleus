@@ -96,6 +96,7 @@ pub struct PassReport {
     pub skipped_agent: usize,
     /// Sessions that ran on another machine (fix round of S11, M8).
     pub other_machine: usize,
+    pub unknown_machine: usize,
     pub parts_filtered: usize,
     pub reviewed: usize,
     pub failed: usize,
@@ -399,6 +400,7 @@ async fn run_pass_into(
         nucleus_core::skill_learner::filing::overlay_ledger(env.ws, &mut ledger_rows).await?;
     }
     let labels = source::labels(env.ws).await;
+    let local_runs = session_index::load_session_starts(env.ws);
     let index_sessions = match env.index {
         Some(p) => session_index::eligible_sessions(p).await?,
         None => Vec::new(),
@@ -410,20 +412,28 @@ async fn run_pass_into(
         .iter()
         .map(|session| (session.session_id.as_str(), session.machine.as_deref()))
         .collect();
-    let here = |c: &source::Candidate| match owners.get(c.session_id.as_str()) {
-        Some(Some(owner)) => machine.as_deref() == Some(*owner),
-        // Legacy rows belong to the machine holding this per-machine index.
-        Some(None) => true,
-        None => {
-            let cwd = session_index::start_cwd(&c.path);
-            session_index::ran_here(env.ws, cwd.as_deref())
+    let mut here = |c: &source::Candidate| {
+        let local = match owners.get(c.session_id.as_str()) {
+            Some(Some(owner)) => Some(machine.as_deref() == Some(*owner)),
+            // Legacy rows are already in this machine's private index.
+            Some(None) => Some(true),
+            None => session_index::local_transcript(&c.path, &c.session_id, machine.as_deref(), &local_runs),
+        };
+        match local {
+            Some(true) => true,
+            Some(false) => {
+                report.other_machine += 1;
+                false
+            }
+            None => {
+                report.unknown_machine += 1;
+                false
+            }
         }
     };
-    let before = inv.live.len() + inv.backfill.len() + inv.skipped.len();
-    inv.live.retain(here);
-    inv.backfill.retain(here);
-    inv.skipped.retain(here);
-    report.other_machine = before - (inv.live.len() + inv.backfill.len() + inv.skipped.len());
+    inv.live.retain(&mut here);
+    inv.backfill.retain(&mut here);
+    inv.skipped.retain(&mut here);
     report.skipped_agent = inv.skipped.len();
     if !opts.dry_run {
         for c in &inv.skipped {
@@ -651,10 +661,23 @@ pub struct Waiting {
 pub async fn waiting(env: &Env<'_>) -> Result<Vec<Waiting>> {
     let ledger_rows = ledger::all(env.pool).await?;
     let labels = source::labels(env.ws).await;
+    let local_runs = session_index::load_session_starts(env.ws);
     let live_start = live_start(env.ws, env.now, false).await?;
     let inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &[], live_start);
     let mut out = Vec::new();
+    let machine = session_index::machine(env.ws, env.index).await?;
+    let owners = match env.index {
+        Some(index) => session_index::eligible_sessions(index).await?,
+        None => Vec::new(),
+    };
     for c in inv.live.into_iter().filter(|c| c.source == Source::Transcript) {
+        let here = match owners.iter().find(|s| s.session_id == c.session_id) {
+            Some(s) => s.machine.as_deref().is_none_or(|owner| machine.as_deref() == Some(owner)),
+            None => session_index::local_transcript(&c.path, &c.session_id, machine.as_deref(), &local_runs) == Some(true),
+        };
+        if !here {
+            continue;
+        }
         let path = c.path.clone();
         let read = match tokio::task::spawn_blocking(move || transcript_events(&path, 0)).await? {
             Ok(r) => r,
@@ -843,6 +866,12 @@ mod tests {
     /// Write (or extend) a transcript and set its mtime `secs_ago`.
     fn transcript(w: &World, sid: &str, lines: &[String], secs_ago: i64) {
         use std::io::Write;
+        if sid != "s-foreign" && sid != "s-unowned" {
+            let logs = w.ws.join("memory/logs/test");
+            std::fs::create_dir_all(&logs).unwrap();
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("runs.jsonl")).unwrap();
+            writeln!(log, "{}", json!({"session_id": sid, "started_session": true})).unwrap();
+        }
         let p = w.dir.join(format!("{sid}.jsonl"));
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).unwrap();
         for l in lines {
@@ -871,7 +900,7 @@ mod tests {
         transcript(&w, "s-local", &lines(&w.ws), 10 * 86_400);
         let fake = Fake::with(&[&reply(vec![])]);
         let report = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
-        assert_eq!((report.other_machine, report.sessions), (1, 1));
+        assert_eq!((report.unknown_machine, report.sessions), (1, 1));
         assert_eq!(fake.prompts().len(), 1);
         assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-foreign"));
     }
@@ -891,6 +920,15 @@ mod tests {
         let lines = [first, asst("Pushed it."), user("no, run the tests first"), asst("Running them now.")];
         transcript(&a, "s-a", &lines, 10 * 86_400);
         transcript(&a, "s-b", &lines, 10 * 86_400);
+        let mut tagged = vec![json!({
+            "type": "nucleus-session-start",
+            "sessionId": "s-foreign",
+            "machine": "machine-a"
+        }).to_string()];
+        tagged.extend(lines.clone());
+        transcript(&a, "s-foreign", &tagged, 10 * 86_400);
+        transcript(&a, "s-unowned", &lines, 10 * 86_400);
+
 
         for (w, index, machine, own, foreign) in [
             (&a, &a_index, "machine-a", "s-a", "s-b"),
@@ -910,12 +948,17 @@ mod tests {
                     .execute(index).await.unwrap();
             }
 
-            let fake = Fake::with(&[&reply(vec![])]);
+            let fake = Fake::with(&[&reply(vec![]), &reply(vec![])]);
             let report = pass(w, Some(index), Pass::Backfill, opts(5), &fake).await;
-            assert_eq!((report.other_machine, report.sessions), (1, 1));
+            let local_start = machine == "machine-a";
+            assert_eq!(report.other_machine, if local_start { 1 } else { 2 });
+            assert_eq!(report.sessions, if local_start { 2 } else { 1 });
+            assert_eq!(report.unknown_machine, 1);
             let ledger = ledger::all(&w.pool).await.unwrap();
             assert!(ledger.contains_key(own));
             assert!(!ledger.contains_key(foreign));
+            assert_eq!(ledger.contains_key("s-foreign"), local_start);
+            assert!(!ledger.contains_key("s-unowned"));
         }
     }
 

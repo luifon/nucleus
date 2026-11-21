@@ -80,6 +80,7 @@ pub enum Kind {
     /// ADR-049 fix round of S11, M7: learner windows of a worker that the
     /// primary refused and that were skipped.
     LearnerSkipped,
+    UnownedTranscripts,
 }
 
 impl Kind {
@@ -103,6 +104,7 @@ impl Kind {
             Kind::ModelFallback => "model fallback",
             Kind::SwarmReturn => "node return",
             Kind::LearnerSkipped => "learner window",
+            Kind::UnownedTranscripts => "session transcripts",
         }
     }
 }
@@ -238,6 +240,7 @@ pub enum Pending {
     /// ADR-049 fix round of S11, M7: `windows` learner windows of other
     /// nodes were skipped in the last 7 days (refused by this node).
     LearnerSkipped { windows: i64 },
+    UnownedTranscripts { count: i64 },
 }
 
 /// A line's code-written parts.
@@ -280,6 +283,7 @@ impl Pending {
             Pending::ModelFallback { .. } => Kind::ModelFallback,
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
+            Pending::UnownedTranscripts { .. } => Kind::UnownedTranscripts,
             Pending::ModelRecommendation { .. } => Kind::Model,
             Pending::UnlistedModel { .. } => Kind::Model,
             Pending::IntakeFailed { .. } => Kind::WorkItem,
@@ -524,6 +528,15 @@ impl Pending {
                     "/needs-you".into(),
                 )
             },
+            Pending::UnownedTranscripts { count } => Written {
+                numbered: false,
+                ..w(
+                    0,
+                    format!("{} await ownership evidence", plural(count, "transcript", "transcripts")),
+                    "check which machine started the sessions".into(),
+                    "/needs-you".into(),
+                )
+            },
             Pending::IntakeFailed { id } => w(
                 id,
                 "intake could not start this work".into(),
@@ -739,6 +752,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::ModelTable { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SwarmReturns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::LearnerSkipped { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::UnownedTranscripts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -771,6 +785,7 @@ mod tests {
                 "model table",
                 "node returns",
                 "skipped learner windows",
+                "unowned session transcripts",
                 "job applications"
             ]
         );

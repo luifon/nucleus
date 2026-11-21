@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { DocStore, extFor, storedName, type ManifestEvent } from "./docstore.js";
 
 function freshStore(onManifestChange?: (ev: ManifestEvent) => void): {
@@ -48,6 +49,31 @@ test("add writes the file atomically and round-trips metadata", () => {
     .readdirSync(path.dirname(store.pathFor(record)))
     .filter((n) => n.startsWith(".tmp-"));
   assert.equal(leftovers.length, 0);
+});
+
+test("a stored payload is delivered only after the journal exposes its document", () => {
+  const { store, dir } = freshStore();
+  const { record } = store.add({
+    data: Buffer.from("hello docs"), logicalName: "Docs", filename: "test.txt",
+    mimetype: "text/plain", source: "cli", channel: "cli",
+  });
+  const file = store.pathFor(record);
+  fs.unlinkSync(file);
+  const db = new DatabaseSync(path.join(dir, "documents.db"));
+  const parts = db.prepare("INSERT INTO document_parts VALUES (?, ?, ?)");
+  db.prepare("UPDATE documents SET status = 'return transfer in progress' WHERE id = ?").run(record.id);
+  for (const [i, bytes] of ["hello", " docs"].entries()) {
+    parts.run(record.id, i, Buffer.from(bytes));
+    assert.equal(store.get(record.id), null);
+    assert.equal(store.auditRows().length, 0);
+    assert.equal(fs.existsSync(store.pathFor(record)), false);
+  }
+  db.prepare("UPDATE documents SET status = 'active' WHERE id = ?").run(record.id);
+  assert.equal(store.get(record.id)?.id, record.id);
+  assert.equal(fs.readFileSync(store.pathFor(record), "utf-8"), "hello docs");
+  store.remove(record.id, "cli");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM document_parts").get()?.n, 0);
+  db.close();
 });
 
 test("sha256 dedup short-circuits the second add", () => {

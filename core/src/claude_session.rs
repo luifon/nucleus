@@ -488,6 +488,7 @@ impl Session {
                 run_id: run_id.clone(),
                 agent: agent.clone(),
                 session_id: r.session_id.clone(),
+                started_session: opts.resume_session_id.is_none(),
                 transcript_path: r.transcript_path.to_string_lossy().into_owned(),
                 tmux_target: r.tmux_target.clone(),
                 started_at: chrono::Utc::now().to_rfc3339(),

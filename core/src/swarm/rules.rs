@@ -159,6 +159,7 @@ const fn rf(db: &'static str, table: &'static str, column: &'static str, target_
 /// [`NOT_REFS`].
 pub const REFS: &[Ref] = &[
     rf("chat.db", "obsidian_messages", "chat_id", "chat.db", "obsidian_chats"),
+    rf("documents.db", "document_parts", "doc_id", "documents.db", "documents"),
     rf("documents.db", "doc_audit", "doc_id", "documents.db", "documents"),
     rf("intake.db", "arrivals", "event_id", "work.db", "events"),
     Ref { form: RefForm::Prefixed("arrival-"), when: Some(("rel", "intake")), ..rf("tasks.db", "task_links", "target", "intake.db", "arrivals") },
@@ -179,6 +180,7 @@ pub const REFS: &[Ref] = &[
     Ref { when: Some(("target_kind", "knowledge")), ..rf("skill_learner.db", "auto_edits", "suggestion_id", "skill_learner.db", "knowledge_suggestions") },
     Ref { when: Some(("target_kind", "skill")), ..rf("skill_learner.db", "auto_reviews", "suggestion_id", "skill_learner.db", "suggestions") },
     Ref { when: Some(("target_kind", "knowledge")), ..rf("skill_learner.db", "auto_reviews", "suggestion_id", "skill_learner.db", "knowledge_suggestions") },
+    rf("skill_learner.db", "auto_reviews", "edit_id", "skill_learner.db", "auto_edits"),
     rf("skill_learner.db", "candidate_evidence", "candidate_id", "skill_learner.db", "candidates"),
     rf("skill_learner.db", "candidates", "suggestion_id", "skill_learner.db", "suggestions"),
     rf("skill_learner.db", "knowledge_evidence", "suggestion_id", "skill_learner.db", "knowledge_suggestions"),
@@ -195,6 +197,8 @@ pub const REFS: &[Ref] = &[
     rf("tasks.db", "task_outbox", "task_id", "tasks.db", "tasks"),
     rf("tasks.db", "tasks", "delivery_ref", "whatsapp.db", "outbound_queue"),
     rf("tasks.db", "tasks", "delivery_inbox_ref", "whatsapp.db", "session_inbox"),
+    Ref { form: RefForm::Prefixed("work:"), when: Some(("origin", "pipeline")), ..rf("tasks.db", "tasks", "origin_ref", "work.db", "runs") },
+    Ref { form: RefForm::Prefixed("#"), when: Some(("rel", "work")), ..rf("tasks.db", "task_links", "target", "work.db", "runs") },
     rf("tasks.db", "tasks", "parent_id", "tasks.db", "tasks"),
     rf("vault_check.db", "check_findings", "run_id", "vault_check.db", "check_runs"),
     rf("vault_check.db", "scheduled_claims", "run_id", "vault_check.db", "check_runs"),
@@ -245,6 +249,7 @@ pub const REFS: &[Ref] = &[
 /// a row of a shared database: (column, why). A column name here covers
 /// every table that has it, unless the entry names `table.column`.
 pub const NOT_REFS: &[(&str, &str)] = &[
+    ("auto_edits.review_id", "the approving review back-reference is set when its transfer commits"),
     ("session_id", "a Claude Code session or transcript id (a file of a machine), not a row"),
     ("review_session_id", "the learner's review session, not a row"),
     ("claude_session_id", "a Claude Code session id, machine-local"),
@@ -298,6 +303,9 @@ pub fn depth(db: &str, table: &str) -> i64 {
         seen.push((db.into(), table.into()));
         let d = refs_of(db, table)
             .filter(|r| !(r.target_db == db && r.target_table == table))
+            // Returned run heads are written before the tasks they name.
+            // Their historical task references are checked on completion.
+            .filter(|r| !(db == "work.db" && table == "runs" && r.target_db == "tasks.db"))
             .map(|r| 1 + go(r.target_db, r.target_table, seen))
             .max()
             .unwrap_or(0);
@@ -468,6 +476,7 @@ pub const RULES: &[TableRule] = &[
     r("discord.db", "channel_sessions", Rule::PrimaryWins, "the old primary's Discord sessions"),
     // documents.db (the WhatsApp package)
     r("documents.db", "documents", Rule::Agent, "an object decided by code rules (agent::object_rule): a document only on the returning node is added; one on both keeps the primary's row, the other kept as evidence"),
+    r("documents.db", "document_parts", Rule::Agent, "bounded payload parts follow the returning document head"),
     r("documents.db", "doc_audit", Rule::BothKept, "the audit of both nodes"),
     // gmail.db
     r("gmail.db", "killlist_senders", Rule::BothKept, "the union of the kill list (a sender is the key); a removal on the returning node is not sent"),

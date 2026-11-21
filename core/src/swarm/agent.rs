@@ -603,8 +603,8 @@ async fn settle_decided(ws: &Path, pool: &sqlx::SqlitePool, id: &str) -> Result<
 pub async fn undo(ws: &Path, id: &str) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let r = async {
-        let (state, inverse, cannot_undo, db, ret, table): (String, Option<String>, Option<String>, String, i64, String) = sqlx::query_as("SELECT state, inverse, cannot_undo, db, return_id, tbl FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
-        if object_of(&db, &table).is_some() {
+        let (state, inverse, cannot_undo, db, ret, record): (String, Option<String>, Option<String>, String, i64, String) = sqlx::query_as("SELECT state, inverse, cannot_undo, db, return_id, record FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
+        if object_parent(&serde_json::from_str(&record)?).is_some() {
             bail!("a single row of a multi-row object cannot be undone");
         }
         if state != APPLIED {
@@ -886,6 +886,7 @@ pub async fn step(ws: &Path, local: &super::role::Local, runner: &dyn Runner) ->
         return Ok(out);
     }
     let pool = super::store::open(ws).await?;
+    changes::resume_completions(ws, &pool).await?;
     let returns: Vec<(i64, String)> = sqlx::query_as("SELECT id, node FROM returns WHERE closed_at IS NULL ORDER BY id").fetch_all(&pool).await?;
     for (ret, node) in returns {
         match step_return(ws, local, runner, &pool, ret).await {
@@ -988,17 +989,29 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
             return Ok(out);
         }
         if rec.no_base {
-            to_operator(pool, &rec.id, "no certain base for this return").await?;
+            let why = if rec.db == "documents.db" && rec.table == "documents" {
+                "the document has no certain base or verified payload"
+            } else {
+                "no certain base for this return"
+            };
+            to_operator(pool, &rec.id, why).await?;
             out.to_operator += 1;
             continue;
         }
-        if object_of(&rec.db, &rec.table).is_none() {
+        if object_parent(&rec).is_none() {
             if rules::rule_of(&rec.db, &rec.table).is_some_and(|r| matches!(r.rule, Rule::KeptElseAgent(_))) {
                 for_agent.push(rec);
             } else {
                 to_operator(pool, &rec.id, "the table has no single-row agent decision rule").await?;
                 out.to_operator += 1;
             }
+            continue;
+        }
+        if rec.db == "skill_learner.db" && rec.table == "auto_edits"
+            && rec.after.as_ref().or(rec.before.as_ref()).and_then(|row| row.get("review_id")).and_then(Value::as_i64).is_none()
+        {
+            to_operator(pool, &rec.id, "the approving review could not be identified").await?;
+            out.to_operator += 1;
             continue;
         }
         match object_rule(ws, pool, ret, &node, &rec).await? {
@@ -1206,6 +1219,10 @@ async fn run_to_operator(pool: &sqlx::SqlitePool, offered: &[(String, Vec<Action
 /// their suggestion).
 pub const OBJECTS: &[(&str, &str, Option<&str>)] = &[
     ("work.db", "runs", None),
+    ("tasks.db", "tasks", Some("origin_ref")),
+    ("tasks.db", "task_events", Some("task_id")),
+    ("tasks.db", "task_links", Some("task_id")),
+    ("tasks.db", "task_outbox", Some("task_id")),
     ("work.db", "run_transitions", Some("run_id")),
     ("work.db", "run_messages", Some("run_id")),
     ("work.db", "run_comments", Some("run_id")),
@@ -1222,12 +1239,26 @@ pub const OBJECTS: &[(&str, &str, Option<&str>)] = &[
     ("intake.db", "arrivals", None),
     ("intake.db", "assignments", Some("arrival_id")),
     ("documents.db", "documents", None),
+    ("documents.db", "document_parts", Some("doc_id")),
+    ("documents.db", "doc_audit", Some("doc_id")),
     ("skill_learner.db", "auto_edits", Some("suggestion_id")),
     ("skill_learner.db", "auto_reviews", Some("suggestion_id")),
 ];
 
 pub fn object_of(db: &str, table: &str) -> Option<Option<&'static str>> {
     OBJECTS.iter().find(|(d, t, _)| *d == db && *t == table).map(|(_, _, p)| *p)
+}
+
+fn object_parent(rec: &ChangeRecord) -> Option<Option<&'static str>> {
+    // Ordinary task and audit records with an uncertain base retain the
+    // single-row operator choices from S10. Only a known return can group
+    // these rows with a newly transferred parent.
+    if (rec.db == "tasks.db" || (rec.db == "documents.db" && rec.table == "doc_audit"))
+        && (!rec.for_agent || rec.no_base)
+    {
+        return None;
+    }
+    object_of(&rec.db, &rec.table)
 }
 
 /// What an object rule decided for one record.
@@ -1276,7 +1307,12 @@ fn facts_of(rec: &ChangeRecord, primary: &Option<Map<String, Value>>) -> Value {
 ///   returning node; dropped (the primary's object stands) when the root is
 ///   on both nodes or was not added; it waits while its root waits.
 pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &str, rec: &ChangeRecord) -> Result<ObjectDecision> {
-    let Some(parent) = object_of(&rec.db, &rec.table) else { bail!("{}:{} is not an object table", rec.db, rec.table) };
+    let Some(mut parent) = object_parent(rec) else { bail!("{}:{} is not an object table", rec.db, rec.table) };
+    if rec.db == "skill_learner.db" && rec.table == "auto_reviews"
+        && rec.after.as_ref().and_then(|row| row.get("edit_id")).and_then(Value::as_i64).is_some()
+    {
+        parent = Some("edit_id");
+    }
     let insert_as_new = |plans: Vec<Plan>| plans.into_iter().find(|p| p.action == Action::InsertAsNew);
     match parent {
         None => {
@@ -1309,11 +1345,21 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
             if let Some(term) = rec.return_term {
                 let forward = plan.forward.as_mut().context("object insert missing its forward record")?;
                 match (rec.db.as_str(), rec.table.as_str()) {
-                    ("work.db", "runs") => {}
+                    ("work.db", "runs") => {
+                        // The active task is cleared. The historical task
+                        // ID is checked against tasks.db at completion.
+                        forward.refs.retain(|r| r.target_db != "tasks.db");
+                    }
                     ("intake.db", "arrivals") => {
                         let after = forward.after.as_mut().context("object insert missing its row")?;
                         after.insert("state".into(), Value::from("failed"));
                         after.insert("note".into(), Value::from(changes::TRANSFER_PENDING));
+                    }
+                    ("documents.db", "documents") => {
+                        let after = forward.after.as_mut().context("document insert missing its row")?;
+                        if after.get("status").and_then(Value::as_str) != Some("deleted") {
+                            after.insert("status".into(), Value::from(changes::TRANSFER_PENDING));
+                        }
                     }
                     _ => return Ok(ObjectDecision::Apply { plan, facts: None }),
                 }
@@ -1322,7 +1368,10 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
             Ok(ObjectDecision::Apply { plan, facts: None })
         }
         Some(column) => {
-            if rec.op != Op::Insert {
+            let linking_review = rec.db == "skill_learner.db" && rec.table == "auto_reviews"
+                && column == "edit_id" && rec.op == Op::Update
+                && rec.before.as_ref().and_then(|row| row.get("edit_id")).is_none_or(Value::is_null);
+            if rec.op != Op::Insert && !linking_review {
                 return Ok(keep(None));
             }
             let r = rec.refs.iter().find(|r| r.column == column);
@@ -1349,11 +1398,55 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
                     *k = local.clone();
                 }
                 if let Some(after) = child.after.as_mut() {
-                    after.insert(column.into(), local);
+                    if column == "origin_ref" && rec.db == "tasks.db" {
+                        after.insert(column.into(), Value::from(format!("work:{local}")));
+                    } else {
+                        after.insert(column.into(), local);
+                    }
                 }
             }
+            for reference in &child.refs {
+                for ident in &reference.idents {
+                    if let changes::Ident::Node { node, key } = ident {
+                        if changes::local_key_of(ws, &reference.target_db, &reference.target_table, node, key).await.is_none() {
+                            return Ok(ObjectDecision::Wait);
+                        }
+                    }
+                }
+            }
+            // A base snapshot can contain the approval before it was
+            // linked to the edit. Reuse that review only if it still has
+            // the same before-image. Otherwise preserve the primary's row.
+            if linking_review {
+                let (primary, _, _) = primary_row(ws, &child).await?;
+                let unchanged = match (primary.as_ref(), child.before.as_ref()) {
+                    (Some(primary), Some(before)) => before.iter().all(|(column, value)| primary.get(column) == Some(value)),
+                    _ => false,
+                };
+                if unchanged {
+                    let plan = options(ws, &child, false).await?.into_iter().find(|plan| plan.action == Action::ApplyUpdate);
+                    return Ok(plan.map_or_else(|| keep(None), |plan| ObjectDecision::Apply { plan, facts: None }));
+                }
+                child.op = Op::Insert;
+            }
             Ok(match insert_as_new(options(ws, &child, false).await?) {
-                Some(plan) => ObjectDecision::Apply { plan, facts: None },
+                Some(mut plan) => {
+                    if let (Some(term), "skill_learner.db", "auto_edits") = (rec.return_term, rec.db.as_str(), rec.table.as_str()) {
+                        let forward = plan.forward.as_mut().context("edit insert missing its forward record")?;
+                        forward.after.as_mut().context("edit insert missing its row")?.insert("review_id".into(), Value::Null);
+                        forward.transfer = Some(changes::Transfer { node: node.into(), term });
+                    }
+                    if let (Some(term), "tasks.db", "tasks") = (rec.return_term, rec.db.as_str(), rec.table.as_str()) {
+                        let forward = plan.forward.as_mut().context("task insert missing its forward record")?;
+                        let after = forward.after.as_mut().context("task insert missing its row")?;
+                        if matches!(after.get("status").and_then(Value::as_str), Some("queued" | "running")) {
+                            after.insert("status".into(), Value::from("interrupted"));
+                            after.insert("error".into(), Value::from(RETURNED_REASON));
+                        }
+                        forward.transfer = Some(changes::Transfer { node: node.into(), term });
+                    }
+                    ObjectDecision::Apply { plan, facts: None }
+                }
                 None => keep(None),
             })
         }
@@ -1403,7 +1496,7 @@ async fn cloned_object_parent(ws: &Path, reference: &changes::RefVal, origin: &s
 async fn decide_inner(ws: &Path, pool: &sqlx::SqlitePool, id: &str, action: Action, by: &str, task: Option<&str>) -> Result<()> {
     let text: String = sqlx::query_scalar("SELECT record FROM held_records WHERE id = ?1").bind(id).fetch_one(pool).await?;
     let rec: ChangeRecord = serde_json::from_str(&text)?;
-    if object_of(&rec.db, &rec.table).is_some() && (by == "agent" || action != Action::KeepPrimary) {
+    if object_parent(&rec).is_some() && (by == "agent" || action != Action::KeepPrimary) {
         bail!("a row of a multi-row object cannot be decided separately");
     }
     if by=="agent" && rec.operator_only {bail!("this return record now requires the operator; an earlier agent offer cannot decide it");}
@@ -1486,7 +1579,7 @@ pub async fn open_records(ws: &Path) -> Result<Vec<OpenRecord>> {
         let rec: ChangeRecord = serde_json::from_str(&text)?;
         let plans=options(ws,&rec,false).await?;
         let cannot_undo=plans.iter().filter_map(|p|p.cannot_undo.as_ref().map(|why|(p.action.word().to_string(),why.clone()))).collect();
-        let options=if object_of(&rec.db, &rec.table).is_some() { vec![Action::KeepPrimary] } else { plans.into_iter().map(|p|p.action).collect() };
+        let options=if object_parent(&rec).is_some() { vec![Action::KeepPrimary] } else { plans.into_iter().map(|p|p.action).collect() };
         let primary=primary_for_record(ws,&rec).await?;
         out.push(OpenRecord { id, node, db: rec.db.clone(), table: rec.table.clone(), op: rec.op.word().into(), why, options, cannot_undo, returning_after: rec.after.clone(), primary_now: primary, dependencies: dependency_views(&rec) });
     }

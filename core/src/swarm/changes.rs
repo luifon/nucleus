@@ -129,8 +129,10 @@ pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> 
     if completion_digests(records) != completion.databases {
         return Err((409, "return-completion-mismatch: this primary does not hold the same applied records".into()));
     }
-    super::agent::complete_return(ws, from, term).await.map_err(|e| (409, e.to_string()))?;
-    finalize_transfers(ws, from, term).await.map_err(internal)?;
+    let journal = super::store::open(ws).await.map_err(internal)?;
+    sqlx::query("INSERT OR IGNORE INTO return_completions (node, term) VALUES (?1, ?2)")
+        .bind(from).bind(term).execute(&journal).await.map_err(|e| internal(e.into()))?;
+    finish_completion(ws, &journal, from, term).await.map_err(internal)?;
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file))
         .map_err(|e| (500, format!("the reporter key: {e}")))?;
     Ok(swarm_proto::wire::seal(&key, &swarm_proto::wire::ReturnAck {
@@ -188,9 +190,37 @@ pub struct Transfer {
     pub term: u64,
 }
 
-async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Result<()> {
+async fn finish_completion(ws: &Path, journal: &sqlx::SqlitePool, node: &str, term: i64) -> Result<()> {
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM held_records h
+        JOIN returns r ON r.id = h.return_id WHERE r.node = ?1 AND r.term = ?2 AND h.state <> 'applied')")
+        .bind(node).bind(term).fetch_one(journal).await?;
+    anyhow::ensure!(!pending, "return-still-held: records are waiting for a decision");
+    finalize_transfers(ws, node, term).await?;
+    super::agent::complete_return(ws, node, term).await?;
+    sqlx::query("DELETE FROM return_completions WHERE node = ?1 AND term = ?2")
+        .bind(node).bind(term).execute(journal).await?;
+    Ok(())
+}
+
+pub(super) async fn resume_completions(ws: &Path, journal: &sqlx::SqlitePool) -> Result<()> {
+    let returns: Vec<(String, i64)> = sqlx::query_as("SELECT node, term FROM return_completions").fetch_all(journal).await?;
+    for (node, term) in returns {
+        if let Err(err) = finish_completion(ws, journal, &node, term).await {
+            tracing::warn!(%node, term, %err, "could not finish the return");
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Result<()> {
     use sqlx::Connection;
-    for (db, table, reason) in [("work.db", "runs", "error"), ("intake.db", "arrivals", "note")] {
+    for (db, table, reason) in [
+        ("tasks.db", "tasks", ""),
+        ("work.db", "runs", "error"),
+        ("intake.db", "arrivals", "note"),
+        ("skill_learner.db", "auto_edits", ""),
+        ("documents.db", "documents", ""),
+    ] {
         let path = ws.join("memory").join(db);
         if !path.exists() {
             continue;
@@ -201,13 +231,81 @@ async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Result<()> {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
             .bind(TRANSFERS).fetch_one(&mut *tx).await?;
         if exists {
-            sqlx::query(&format!("UPDATE {table} SET {reason} = ?3 WHERE id IN
-                (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
-                .bind(node).bind(term).bind(super::agent::RETURNED_REASON).execute(&mut *tx).await?;
+            if table == "documents" {
+                finish_document_transfers(&mut tx, node, term).await?;
+            } else if table == "auto_edits" {
+                sqlx::query(&format!("UPDATE auto_edits AS edit SET review_id = (
+                    SELECT CASE WHEN COUNT(*) = 1 THEN MIN(review.id) END FROM auto_reviews AS review
+                    WHERE review.edit_id = edit.id AND review.suggestion_id = edit.suggestion_id
+                      AND review.target_kind = edit.target_kind AND review.reviewer = edit.reviewer AND review.outcome = 'accepted'
+                ) WHERE id IN (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
+                    .bind(node).bind(term).execute(&mut *tx).await?;
+                let incomplete: bool = sqlx::query_scalar(&format!("SELECT EXISTS(
+                    SELECT 1 FROM {TRANSFERS} t JOIN auto_edits e ON e.id = t.head
+                    WHERE t.node = ?1 AND t.term = ?2 AND t.completed_at IS NULL AND e.review_id IS NULL)"))
+                    .bind(node).bind(term).fetch_one(&mut *tx).await?;
+                anyhow::ensure!(!incomplete, "automatic edit transfer is missing its approving review");
+            } else if !reason.is_empty() {
+                if table == "runs" {
+                    keep_returned_task_links(ws, &mut tx, node, term).await?;
+                }
+                sqlx::query(&format!("UPDATE {table} SET {reason} = ?3 WHERE id IN
+                    (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
+                    .bind(node).bind(term).bind(super::agent::RETURNED_REASON).execute(&mut *tx).await?;
+            }
             sqlx::query(&format!("UPDATE {TRANSFERS} SET completed_at = ?3 WHERE node = ?1 AND term = ?2 AND completed_at IS NULL"))
                 .bind(node).bind(term).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn keep_returned_task_links(ws: &Path, conn: &mut sqlx::SqliteConnection, node: &str, term: i64) -> Result<()> {
+    let runs: Vec<(i64, String)> = sqlx::query_as(&format!(
+        "SELECT r.id, r.last_task_id FROM runs r JOIN {TRANSFERS} t ON t.head = r.id
+          WHERE t.node = ?1 AND t.term = ?2 AND t.completed_at IS NULL AND r.last_task_id IS NOT NULL"
+    )).bind(node).bind(term).fetch_all(&mut *conn).await?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let path = ws.join(crate::tasks::TASKS_DB_PATH);
+    let tasks = if path.exists() { Some(crate::tasks::open_read_only(ws).await?) } else { None };
+    for (run, task) in runs {
+        let linked = match &tasks {
+            Some(pool) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND origin = 'pipeline' AND origin_ref = ?2)")
+                .bind(task).bind(format!("work:{run}")).fetch_one(pool).await?,
+            None => false,
+        };
+        if !linked {
+            sqlx::query("UPDATE runs SET last_task_id = NULL WHERE id = ?1").bind(run).execute(&mut *conn).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn finish_document_transfers(conn: &mut sqlx::SqliteConnection, node: &str, term: i64) -> Result<()> {
+    use futures::TryStreamExt;
+    let documents: Vec<(String, i64, String)> = sqlx::query_as(&format!(
+        "SELECT d.id, d.bytes, d.sha256 FROM documents d JOIN {TRANSFERS} t ON t.head = d.id
+          WHERE t.node = ?1 AND t.term = ?2 AND t.completed_at IS NULL AND d.status = ?3"
+    )).bind(node).bind(term).bind(TRANSFER_PENDING).fetch_all(&mut *conn).await?;
+    for (id, size, sha) in documents {
+        let mut digest = Sha256::new();
+        let mut bytes = 0i64;
+        if size > 0 {
+            let mut rows = sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT part, data FROM document_parts WHERE doc_id = ?1 ORDER BY part")
+                .bind(&id).fetch(&mut *conn);
+            let mut position = 0;
+            while let Some((part, data)) = rows.try_next().await? {
+                anyhow::ensure!(part == position && !data.is_empty() && data.len() <= crate::whatsapp_queue::DOCUMENT_PART_BYTES, "document payload parts are incomplete");
+                digest.update(&data);
+                bytes += data.len() as i64;
+                position += 1;
+            }
+        }
+        anyhow::ensure!(bytes == size && format!("{:x}", digest.finalize()) == sha, "document payload is incomplete");
+        sqlx::query("UPDATE documents SET status = 'active' WHERE id = ?1").bind(id).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -573,6 +671,84 @@ impl Idents<'_> {
     }
 }
 
+fn document_payload(ws: &Path, row: &Map<String, Value>) -> Result<Vec<compare::Diff>> {
+    use std::io::Read;
+    use crate::whatsapp_queue::{DOCUMENT_PART_BYTES, document_filename, documents_dir};
+    let id = row.get("id").and_then(Value::as_str).context("missing document id")?;
+    let ext = row.get("ext").and_then(Value::as_str).context("missing document extension")?;
+    let name = document_filename(id, ext).context("invalid stored document name")?;
+    let bytes = row.get("bytes").and_then(Value::as_u64).context("missing document length")?;
+    let sha = row.get("sha256").and_then(Value::as_str).context("missing document digest")?;
+    let mut file = std::fs::File::open(documents_dir(ws).join(name))?;
+    anyhow::ensure!(file.metadata()?.is_file() && file.metadata()?.len() == bytes, "document payload length changed");
+    let mut result = Vec::new();
+    let mut digest = Sha256::new();
+    let mut remaining = bytes;
+    while remaining != 0 {
+        let mut data = vec![0; remaining.min(DOCUMENT_PART_BYTES as u64) as usize];
+        file.read_exact(&mut data)?;
+        digest.update(&data);
+        remaining -= data.len() as u64;
+        let key = Map::from_iter([("doc_id".into(), Value::from(id)), ("part".into(), Value::from(result.len()))]);
+        let mut after = key.clone();
+        after.insert("data".into(), serde_json::json!({ "$blob": data.iter().map(|byte| format!("{byte:02x}")).collect::<String>() }));
+        result.push(compare::Diff { table: "document_parts".into(), op: Op::Insert, key, before: None, after: Some(after) });
+    }
+    anyhow::ensure!(format!("{:x}", digest.finalize()) == sha, "document payload digest changed");
+    Ok(result)
+}
+
+// A clone can capture a review before its edit. When the base uses the
+// older schema, comparing common columns alone may omit the review link.
+async fn include_edit_reviews(current: &Path, base: &Path, diffs: &mut Vec<compare::Diff>) -> Result<()> {
+    let reviews: std::collections::HashSet<_> = diffs.iter().filter(|d| d.table == "auto_reviews")
+        .filter_map(|d| d.key.get("id").and_then(Value::as_i64)).collect();
+    let missing: Vec<_> = diffs.iter_mut().filter(|d| d.table == "auto_edits" && d.op == Op::Insert)
+        .filter_map(|d| d.after.as_mut())
+        .filter_map(|row| {
+            let edit = row.get("id").and_then(Value::as_i64)?;
+            let review = row.get("review_id").and_then(Value::as_i64)?;
+            (!reviews.contains(&review)).then_some((edit, review, row))
+        }).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut now = compare::open_ro(current).await?;
+    let mut old = compare::open_ro(base).await?;
+    let mut associated = Vec::new();
+    for (edit, review, row) in missing {
+        let by = [("id".to_owned(), Value::from(review))];
+        let after = select_row(&mut now, "auto_reviews", &by).await?;
+        let Some(after) = after.filter(|review| review.get("edit_id").and_then(Value::as_i64) == Some(edit)) else {
+            row.insert("review_id".into(), Value::Null);
+            continue;
+        };
+        let before = select_row(&mut old, "auto_reviews", &by).await.unwrap_or_default();
+        associated.push(compare::Diff {
+            table: "auto_reviews".into(),
+            op: if before.is_some() { Op::Update } else { Op::Insert },
+            key: Map::from_iter(by),
+            before,
+            after: Some(after),
+        });
+    }
+    diffs.extend(associated);
+    Ok(())
+}
+
+async fn task_belongs_to_run(db: &Path, diff: &compare::Diff) -> Result<bool> {
+    let Some(row) = diff.after.as_ref().or(diff.before.as_ref()) else { return Ok(false) };
+    if diff.table == "tasks" {
+        return Ok(row.get("origin").and_then(Value::as_str) == Some("pipeline")
+            && row.get("origin_ref").and_then(Value::as_str).is_some_and(|r| r.starts_with("work:")));
+    }
+    let Some(task_id) = row.get("task_id").and_then(Value::as_str) else { return Ok(false) };
+    let pool = crate::db::open_read_only(db).await?;
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks
+        WHERE id = ?1 AND origin = 'pipeline' AND origin_ref LIKE 'work:%')")
+        .bind(task_id).fetch_one(&pool).await?)
+}
+
 /// Compare every shared database with its base and store the records:
 /// once per return (fix round of S10, M3): the node does not write its
 /// shared databases while it is returning, and a node that is named while
@@ -616,7 +792,7 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
         if stored.as_ref().is_some_and(|(k, _)| k == "none") && kind == "none" {
             continue;
         }
-        let (diffs, certain) = match &base {
+        let (mut diffs, certain) = match &base {
             Base::Kept(p) | Base::Promotion(p) => (compare::compare(p, &comparison_current).await?, true),
             Base::PrimaryCopy(p) => (compare::compare(p, &comparison_current).await?, false),
             Base::None => {
@@ -628,6 +804,33 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
         if !matches!(base, Base::None) {
             let _ = std::fs::remove_file(ws.join(NEED_COPY_DIR).join(db));
         }
+        if db == "skill_learner.db" {
+            if let Base::Kept(base) | Base::Promotion(base) = &base {
+                include_edit_reviews(&comparison_current, base, &mut diffs).await?;
+            }
+        }
+        let mut missing_documents = std::collections::HashSet::new();
+        let returning_documents: std::collections::HashSet<String> = diffs.iter()
+            .filter(|d| db == "documents.db" && d.table == "documents" && d.op == Op::Insert)
+            .filter_map(|d| d.key.get("id").and_then(Value::as_str).map(String::from))
+            .collect();
+        if certain && db == "documents.db" {
+            let existing_parts: std::collections::HashSet<_> = diffs.iter().filter(|d| d.table == "document_parts")
+                .filter_map(|d| d.key.get("doc_id").and_then(Value::as_str).map(String::from)).collect();
+            let mut parts = Vec::new();
+            for row in diffs.iter().filter(|d| d.table == "documents" && d.op == Op::Insert).filter_map(|d| d.after.as_ref()) {
+                let id = row.get("id").and_then(Value::as_str).context("missing document id")?;
+                if row.get("status").and_then(Value::as_str) == Some("deleted") || existing_parts.contains(id) {
+                    continue;
+                }
+                match document_payload(ws, row) {
+                    Ok(rows) => parts.extend(rows),
+                    Err(_) => { missing_documents.insert(id.to_owned()); }
+                }
+            }
+            diffs.extend(parts);
+        }
+        let mut journal = pool.begin().await?;
         let mut idents = Idents { ws, me, conns: Default::default(), visiting:Default::default() };
         for d in &diffs {
             let mut rec = ChangeRecord::from_diff(db, d);
@@ -638,10 +841,19 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             // case (found by the fix round's property test); the request
             // table needs no base either (a request id names one request on
             // every node).
-            let mut rule = if (certain && !uncertain) || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
+            let task_object = certain && db == "tasks.db" && task_belongs_to_run(&current, d).await?;
+            let document_audit = db == "documents.db" && d.table == "doc_audit"
+                && d.after.as_ref().and_then(|row| row.get("doc_id")).and_then(Value::as_str)
+                    .is_some_and(|id| returning_documents.contains(id));
+            let mut rule = if task_object || document_audit { Rule::Agent } else if (certain && !uncertain) || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
             rec.for_agent = rule == Rule::Agent;
             rec.operator_only = uncertain && table_rule.sends() && d.table != super::forward::REQUEST_TABLE;
             rec.no_base = !certain && rule == Rule::Agent;
+            if db == "documents.db" && d.table == "documents" && d.key.get("id").and_then(Value::as_str).is_some_and(|id| missing_documents.contains(id)) {
+                // Treat a document without its verified payload as an
+                // uncertain object and retain it for this return's operator.
+                rec.no_base = true;
+            }
             let (state, reason) = match rule {
                 Rule::PrimaryWins => (CLOSED, Some("primary wins: not sent".to_string())),
                 Rule::BothKept | Rule::KeptBy(_) if d.op != Op::Insert => (CLOSED, Some("kept from both: an update or delete is not sent".to_string())),
@@ -665,7 +877,7 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             .bind(reason)
             .bind(chrono::Utc::now().timestamp_millis())
             .bind(rules::depth(db, &d.table))
-            .execute(&pool)
+            .execute(&mut *journal)
             .await?;
         }
         for (_, c) in idents.conns.drain() {
@@ -681,8 +893,9 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
         .bind(db)
         .bind(kind)
         .bind(fingerprint(&current))
-        .execute(&pool)
+        .execute(&mut *journal)
         .await?;
+        journal.commit().await?;
     }
     pool.close().await;
     Ok(())
@@ -1771,18 +1984,20 @@ pub async fn apply_with_floor(
             }
             if let Some(transfer) = &rec.transfer {
                 if rule != Rule::Exact || rec.op != Op::Insert || *a != Applied::Applied
-                    || !matches!((rec.db.as_str(), rec.table.as_str()), ("work.db", "runs") | ("intake.db", "arrivals"))
+                    || !matches!((rec.db.as_str(), rec.table.as_str()), ("work.db", "runs") | ("intake.db", "arrivals") | ("skill_learner.db", "auto_edits") | ("tasks.db", "tasks") | ("documents.db", "documents"))
                 {
                     return Err("invalid object transfer head".into());
                 }
-                let id = rec.key.get("id").and_then(Value::as_i64).ok_or("invalid transfer head id")?;
+                let id = rec.key.get("id").ok_or("missing transfer head id")?;
                 let term = i64::try_from(transfer.term).map_err(|e| e.to_string())?;
                 sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {TRANSFERS} (
-                    head INTEGER PRIMARY KEY, node TEXT NOT NULL, term INTEGER NOT NULL,
-                    record TEXT NOT NULL UNIQUE, completed_at INTEGER)"))
+                    head {} PRIMARY KEY, node TEXT NOT NULL, term INTEGER NOT NULL,
+                    record TEXT NOT NULL UNIQUE, completed_at INTEGER)",
+                    if id.is_string() { "TEXT" } else { "INTEGER" }))
                     .execute(&mut *conn).await.map_err(err)?;
-                sqlx::query(&format!("INSERT INTO {TRANSFERS} (head, node, term, record) VALUES (?1, ?2, ?3, ?4)"))
-                    .bind(id).bind(&transfer.node).bind(term).bind(&rec.id)
+                let statement = format!("INSERT INTO {TRANSFERS} (head, node, term, record) VALUES (?1, ?2, ?3, ?4)");
+                compare::bind_value(sqlx::query(&statement), id)
+                    .bind(&transfer.node).bind(term).bind(&rec.id)
                     .execute(&mut *conn).await.map_err(err)?;
             }
             store_outcome(&mut conn, &rec.id, a).await.map_err(err)?;

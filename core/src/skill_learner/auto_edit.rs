@@ -456,7 +456,7 @@ pub fn local_day() -> String {
 }
 
 pub async fn edits_today(pool: &SqlitePool, kind: TargetKind, name: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM auto_edits WHERE target_kind = ?1 AND name = ?2 AND local_day = ?3")
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM auto_edits WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL) AND target_kind = ?1 AND name = ?2 AND local_day = ?3")
         .bind(kind.as_str())
         .bind(name)
         .bind(local_day())
@@ -466,9 +466,9 @@ pub async fn edits_today(pool: &SqlitePool, kind: TargetKind, name: &str) -> Res
 
 /// Record one second review. `draft_hash`: the text it reviewed.
 #[allow(clippy::too_many_arguments)]
-pub async fn record_review(pool: &SqlitePool, kind: TargetKind, id: i64, reviewer: &str, verdict: &str, outcome: &str, detail: &str, draft_hash: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO auto_reviews (target_kind, suggestion_id, reviewer, verdict, outcome, detail, created_at, draft_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+pub async fn record_review(pool: &SqlitePool, kind: TargetKind, id: i64, reviewer: &str, verdict: &str, outcome: &str, detail: &str, draft_hash: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO auto_reviews (target_kind, suggestion_id, reviewer, verdict, outcome, detail, created_at, draft_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
     )
     .bind(kind.as_str())
     .bind(id)
@@ -478,9 +478,8 @@ pub async fn record_review(pool: &SqlitePool, kind: TargetKind, id: i64, reviewe
     .bind(detail.chars().take(4000).collect::<String>())
     .bind(crate::timestamp::now())
     .bind(draft_hash)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .fetch_one(pool)
+    .await?)
 }
 
 /// The reviewers of an attempt, chosen by code (the nightly learner and
@@ -505,6 +504,7 @@ pub struct NewEdit<'a> {
     pub kind: TargetKind,
     pub name: &'a str,
     pub suggestion: i64,
+    pub review_id: i64,
     pub path: &'a Path,
     pub previous: Option<&'a str>,
     pub new_text: &'a str,
@@ -520,10 +520,13 @@ pub struct NewEdit<'a> {
 }
 
 pub async fn insert_edit(pool: &SqlitePool, e: &NewEdit<'_>) -> Result<i64> {
-    Ok(sqlx::query_scalar(
+    use sqlx::Connection;
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, previous_text, new_text, commit_sha, reviewer, review_json,
-                                 local_day, applied_at, provenance, repository)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) RETURNING id",
+                                 local_day, applied_at, provenance, repository, review_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) RETURNING id",
     )
     .bind(e.kind.as_str())
     .bind(e.name)
@@ -538,8 +541,60 @@ pub async fn insert_edit(pool: &SqlitePool, e: &NewEdit<'_>) -> Result<i64> {
     .bind(crate::timestamp::now())
     .bind(e.provenance)
     .bind(e.repository)
-    .fetch_one(pool)
-    .await?)
+    .bind(e.review_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let updated = sqlx::query("UPDATE auto_reviews SET edit_id = ?1
+        WHERE id = ?2 AND edit_id IS NULL AND suggestion_id = ?3 AND target_kind = ?4 AND outcome = 'accepted'")
+        .bind(id).bind(e.review_id).bind(e.suggestion).bind(e.kind.as_str())
+        .execute(&mut *tx).await?.rows_affected();
+    anyhow::ensure!(updated == 1, "the approving review is missing or already linked");
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Reuse the original review parser to recognize historical answer shapes.
+pub(super) fn backfill_review_ids(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        use sqlx::Connection;
+        let mut conn = pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        type Candidate = (i64, i64, String, Option<String>, Option<String>, String);
+        let candidates: Vec<Candidate> = sqlx::query_as(
+            "SELECT edit.id, review.id, edit.review_json, review.detail, review.draft_hash,
+                    CASE WHEN edit.target_kind = 'skill' THEN edit.new_text ELSE k.draft END
+               FROM auto_edits edit
+               JOIN auto_reviews review ON review.target_kind = edit.target_kind
+                    AND review.suggestion_id = edit.suggestion_id AND review.reviewer = edit.reviewer
+                    AND review.outcome = 'accepted' AND review.created_at <= edit.applied_at
+               LEFT JOIN knowledge_suggestions k ON edit.target_kind = 'knowledge' AND k.id = edit.suggestion_id
+              WHERE edit.review_id IS NULL AND review.edit_id IS NULL
+                AND (edit.target_kind = 'skill' OR k.draft IS NOT NULL)",
+        ).fetch_all(&mut *tx).await?;
+        let mut matches = std::collections::BTreeMap::<i64, Vec<i64>>::new();
+        let mut edit_counts = std::collections::BTreeMap::<i64, usize>::new();
+        for (edit, review, stored, raw, hash, draft) in candidates {
+            let Some(answer) = parse_answer(&stored) else { continue };
+            if raw.as_deref().and_then(parse_answer) == Some(answer)
+                && hash.as_deref() == Some(super::content_hash(draft.as_bytes()).as_str())
+            {
+                matches.entry(edit).or_default().push(review);
+                *edit_counts.entry(review).or_default() += 1;
+            }
+        }
+        for (edit, reviews) in matches {
+            let [review] = reviews.as_slice() else { continue };
+            if edit_counts[review] != 1 {
+                continue;
+            }
+            sqlx::query("UPDATE auto_edits SET review_id = ?2 WHERE id = ?1")
+                .bind(edit).bind(review).execute(&mut *tx).await?;
+            sqlx::query("UPDATE auto_reviews SET edit_id = ?2 WHERE id = ?1")
+                .bind(review).bind(edit).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    })
 }
 
 /// One automatic edit.
@@ -553,6 +608,7 @@ pub struct AutoEdit {
     #[ts(type = "number")]
     pub suggestion_id: i64,
     pub reviewer: String,
+    pub review_identified: bool,
     pub applied_at: String,
     pub reverted_at: Option<String>,
     pub commit_sha: Option<String>,
@@ -562,16 +618,18 @@ pub struct AutoEdit {
 
 pub async fn list_edits(pool: &SqlitePool, limit: i64) -> Result<Vec<AutoEdit>> {
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(i64, String, String, i64, String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, target_kind, name, suggestion_id, reviewer, applied_at, reverted_at, commit_sha, revert_reason FROM auto_edits ORDER BY id DESC LIMIT ?1",
+    let rows: Vec<(i64, String, String, i64, String, String, Option<String>, Option<String>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, target_kind, name, suggestion_id, reviewer, applied_at, reverted_at, commit_sha, revert_reason, review_id IS NOT NULL
+           FROM auto_edits WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL)
+          ORDER BY id DESC LIMIT ?1",
     )
     .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(id, k, name, suggestion_id, reviewer, applied_at, reverted_at, commit_sha, revert_reason)| {
-            Some(AutoEdit { id, kind: TargetKind::parse(&k)?, name, suggestion_id, reviewer, applied_at, reverted_at, commit_sha, revert_reason })
+        .filter_map(|(id, k, name, suggestion_id, reviewer, applied_at, reverted_at, commit_sha, revert_reason, review_identified)| {
+            Some(AutoEdit { id, kind: TargetKind::parse(&k)?, name, suggestion_id, reviewer, review_identified, applied_at, reverted_at, commit_sha, revert_reason })
         })
         .collect())
 }
@@ -628,7 +686,7 @@ pub fn without_own_lines(previous: &str, new_text: &str, current: &str) -> Optio
 pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy) -> Result<String> {
     let _auto = auto::lock(ws).await?;
     let row: Option<(String, String, String, Option<String>, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT target_kind, name, path, previous_text, new_text, reverted_at, accepted_at FROM auto_edits WHERE id = ?1",
+        "SELECT target_kind, name, path, previous_text, new_text, reverted_at, accepted_at FROM auto_edits WHERE id = ?1 AND review_id IS NOT NULL",
     )
     .bind(edit_id)
     .fetch_optional(pool)
@@ -722,7 +780,7 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
 /// `mark`, the edits are recorded as sent.
 pub async fn digest(pool: &SqlitePool, mark: bool) -> Result<Option<(String, Vec<i64>)>> {
     let rows: Vec<(i64, String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, target_kind, name, suggestion_id, revert_reason FROM auto_edits WHERE digest_sent_at IS NULL ORDER BY id",
+        "SELECT id, target_kind, name, suggestion_id, revert_reason FROM auto_edits WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL) AND digest_sent_at IS NULL ORDER BY id",
     )
     .fetch_all(pool)
     .await?;

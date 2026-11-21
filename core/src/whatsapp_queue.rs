@@ -1055,6 +1055,25 @@ pub(crate) fn settle(rec: &mut crate::swarm::changes::ChangeRecord, rule: crate:
     }
 }
 
+/// Stored payload parts use bounded rows so each record fits the signed
+/// reconciliation route. Files remain the local cache of legacy documents.
+pub(crate) const DOCUMENT_PART_BYTES: usize = 64 * 1024;
+const DOCUMENT_PART_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS document_parts (
+    doc_id TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL,
+    PRIMARY KEY (doc_id, part)
+)";
+pub fn documents_dir(workspace_root: &Path) -> std::path::PathBuf {
+    std::env::var_os("WHATSAPP_DOCUMENTS_DIR").map(Into::into)
+        .unwrap_or_else(|| workspace_root.join("memory/documents"))
+}
+
+pub fn document_filename(id: &str, ext: &str) -> Option<String> {
+    if !crate::node::is_session_id(id) || !(1..=8).contains(&ext.len()) || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{id}.{ext}"))
+}
+
 /// ADR-049 S11: apply a returning node's record to the WhatsApp package's
 /// other stores: document jobs (`jobs.db`, settled as above) and the
 /// document library (`documents.db`, an agent table: decisions only).
@@ -1063,7 +1082,7 @@ pub async fn apply_package_change(workspace_root: &Path, rec: &crate::swarm::cha
     match (rec.db.as_str(), rec.table.as_str()) {
         ("jobs.db", "jobs") => settle(&mut rec, rule),
         ("documents.db", "documents") if rule == crate::swarm::rules::Rule::Exact => {}
-        ("documents.db", "doc_audit") => {}
+        ("documents.db", "doc_audit" | "document_parts") => {}
         (db, t) => return Err(format!("{db}:{t} takes no records here")),
     }
     let path = workspace_root.join("memory").join(&rec.db);
@@ -1071,7 +1090,20 @@ pub async fn apply_package_change(workspace_root: &Path, rec: &crate::swarm::cha
         return Err(format!("{} does not exist on this node", rec.db));
     }
     let pool = crate::db::open(&path).await.map_err(|e| format!("{e:#}"))?;
-    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &|_| Ok(())).await;
+    if rec.db == "documents.db" && matches!(rec.table.as_str(), "documents" | "document_parts") {
+        sqlx::query(DOCUMENT_PART_SCHEMA).execute(&pool).await.map_err(|e| e.to_string())?;
+    }
+    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &|row| {
+        if rec.db == "documents.db" && rec.table == "documents" {
+            let id = row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let ext = row.get("ext").and_then(serde_json::Value::as_str).unwrap_or_default();
+            if document_filename(id, ext).is_none() {
+                return Err("invalid stored document name".into());
+            }
+            crate::swarm::changes::check_state(row, "status", &["active", "deleted", crate::swarm::changes::TRANSFER_PENDING])?;
+        }
+        Ok(())
+    }).await;
     pool.close().await;
     r
 }

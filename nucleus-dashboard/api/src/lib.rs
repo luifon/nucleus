@@ -27,9 +27,8 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower::ServiceBuilder;
 use tower_http::{
-    services::ServeDir, set_header::SetResponseHeaderLayer, trace::TraceLayer,
+    services::ServeDir, trace::TraceLayer,
 };
 
 #[derive(Serialize)]
@@ -329,8 +328,9 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     // documents.db (db::open_read_only; never db::open, whose
     // create_if_missing would conjure an empty foreign DB and mask "not
     // initialized"). Tolerated-missing like the other surfaces.
-    let documents_files_dir = workspace_root.join("memory/documents");
+    let documents_files_dir = nucleus_core::whatsapp_queue::documents_dir(&workspace_root);
     let documents_db = workspace_root.join("memory/documents.db");
+    let mut documents_state_for_files = None;
     if documents_db.exists() {
         match db::open_read_only(&documents_db).await {
             Ok(pool) => {
@@ -339,7 +339,8 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
                 match sqlx::query("SELECT 1 FROM documents LIMIT 1").fetch_optional(&pool).await {
                     Ok(_) => {
                         let documents_state =
-                            Arc::new(handlers::documents::DocumentsState { pool });
+                            Arc::new(handlers::documents::DocumentsState { pool, root: documents_files_dir });
+                        documents_state_for_files = Some(documents_state.clone());
                         app = app.nest(
                             handlers::documents::PREFIX,
                             handlers::documents::router(documents_state, operator_gate.clone()),
@@ -364,26 +365,8 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         tracing::warn!("nucleus-dashboard: documents.db absent — /documents disabled");
     }
 
-    // ADR-018: identity-document bytes must never persist in a browser cache
-    // (no-store) and must not be sniffed into a renderable type (nosniff).
-    // The files are secret material: class act (dashboard access, ruled
-    // 2026-11-20), the short unlock before every file.
-    let documents_files = route_policy::Routes::new("", operator_gate.clone())
-        .act_service(
-            "/documents/files",
-            ServiceBuilder::new()
-                .layer(SetResponseHeaderLayer::overriding(
-                    axum::http::header::CACHE_CONTROL,
-                    axum::http::HeaderValue::from_static("no-store"),
-                ))
-                .layer(SetResponseHeaderLayer::overriding(
-                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                    axum::http::HeaderValue::from_static("nosniff"),
-                ))
-                .service(ServeDir::new(documents_files_dir)),
-        )
-        .finish();
-    Ok(with_spa(app.merge(documents_files), web_dist))
+    Ok(with_spa(app.nest(handlers::documents::FILES_PREFIX,
+        handlers::documents::files_router(documents_state_for_files, operator_gate.clone())), web_dist))
 }
 
 /// The logins dashboard: hardened (no core dump, no debugger), serving only

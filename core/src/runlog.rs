@@ -34,6 +34,9 @@ pub struct RunRow {
     pub agent: String,
     /// Claude session id — names the transcript file.
     pub session_id: String,
+    /// This spawn minted the session ID on this machine.
+    #[serde(default)]
+    pub started_session: bool,
     /// Absolute path to the transcript JSONL (read in place; never copied).
     pub transcript_path: String,
     /// tmux `session:window` target while the window was alive.
@@ -165,6 +168,7 @@ mod tests {
             run_id: run_id.into(),
             agent: "test-agent".into(),
             session_id: run_id.into(),
+            started_session: true,
             transcript_path: transcript.into(),
             tmux_target: "nucleus-test:w".into(),
             started_at: now_rfc3339(),

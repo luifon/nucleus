@@ -5,6 +5,7 @@ import Tabs from "@/components/Tabs";
 import SkillRow from "@/components/skills/SkillRow";
 import OutcomePanel, { type Outcome } from "@/components/skills/OutcomePanel";
 import SuggestionsSection from "@/components/skills/SuggestionsSection";
+import AutoEditsSection from "@/components/agents/AutoEditsSection";
 import SectionHeader from "@/components/SectionHeader";
 import { useFetch } from "@/lib/hooks";
 import {
@@ -82,6 +83,7 @@ export default function SkillsPage() {
       }
     >
       <SuggestionsSection onLibraryChanged={skills.refetch} />
+      <AutoEditsSection focus={null} kind="skill" />
 
       <SectionHeader label="library" />
       <Tabs

@@ -857,7 +857,7 @@ pub async fn accept(
 /// longer reverts them.
 async fn mark_auto_accepted(tx: &mut sqlx::SqliteConnection, profile: &str, now: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE auto_edits SET accepted_at = ?2 WHERE target_kind = 'knowledge' AND name = ?1 AND reverted_at IS NULL AND accepted_at IS NULL",
+        "UPDATE auto_edits SET accepted_at = ?2 WHERE target_kind = 'knowledge' AND name = ?1 AND reverted_at IS NULL AND accepted_at IS NULL AND review_id IS NOT NULL",
     )
     .bind(profile)
     .bind(now)

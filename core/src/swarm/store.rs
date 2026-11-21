@@ -233,6 +233,15 @@ crate::migrate::Migration {
          ALTER TABLE agent_runs ADD COLUMN last_record INTEGER NOT NULL DEFAULT 0",
     ),
 },
+crate::migrate::Migration {
+    version: 10,
+    name: "swarm verified return completion journal",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE return_completions (
+            node TEXT NOT NULL, term INTEGER NOT NULL, PRIMARY KEY (node, term)
+        )",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

@@ -2171,6 +2171,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sources = fixture(dir.path()).await;
         let dbs: Vec<PathBuf> = sources.stores.iter().filter(|s| matches!(s.kind, StoreKind::SessionIndex | StoreKind::Database)).map(|s| s.path.clone()).collect();
+        // Flush the fixture's writes before comparing physical files. A
+        // deferred fixture checkpoint can otherwise change the main file
+        // while the scan itself only holds read-only connections.
+        for db in &dbs {
+            let pool = crate::db::open(db).await.unwrap();
+            let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&pool).await.unwrap();
+            assert_eq!(busy, 0);
+            pool.close().await;
+        }
         let before: Vec<(Vec<u8>, std::time::SystemTime)> =
             dbs.iter().map(|d| (std::fs::read(d).unwrap(), std::fs::metadata(d).unwrap().modified().unwrap())).collect();
         let key = Key::from_bytes([1; 32]);

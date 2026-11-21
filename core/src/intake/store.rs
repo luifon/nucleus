@@ -422,8 +422,9 @@ pub async fn started(pool: &SqlitePool, id: i64, started_ref: &str) -> Result<bo
 
 /// The latest arrivals, newest first (`nucleus intake show`).
 pub async fn recent(pool: &SqlitePool, limit: i64) -> Result<Vec<(Arrival, Option<AssignmentRow>)>> {
-    let arrivals: Vec<Arrival> = sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals ORDER BY id DESC LIMIT ?1"))
+    let arrivals: Vec<Arrival> = sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE note IS NOT ?2 ORDER BY id DESC LIMIT ?1"))
         .bind(limit)
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_all(pool)
         .await?;
     let mut out = Vec::new();

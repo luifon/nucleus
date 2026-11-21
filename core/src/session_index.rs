@@ -120,14 +120,47 @@ pub fn start_cwd(path: &Path) -> Option<String> {
     String::from_utf8_lossy(&buf).lines().find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?.get("cwd")?.as_str().map(String::from))
 }
 
-/// Whether a session that started in `cwd` ran on this machine: its start
-/// folder is this workspace (or unknown: an older index row or a transcript
-/// without one). Two machines whose workspaces have the same path cannot be
-/// told apart this way.
-pub fn ran_here(workspace_root: &Path, cwd: Option<&str>) -> bool {
-    let Some(c) = cwd else { return true };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(Path::new(c)) == canon(workspace_root)
+/// Ownership metadata is valid only for the session the file names.
+pub fn transcript_machine(path: &Path, session_id: &str) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf).lines().find_map(|line| {
+        let row: serde_json::Value = serde_json::from_str(line).ok()?;
+        if row.get("type")?.as_str()? != "nucleus-session-start" || row.get("sessionId")?.as_str()? != session_id {
+            return None;
+        }
+        row.get("machine")?.as_str().filter(|machine| !machine.is_empty()).map(String::from)
+    })
+}
+
+/// The explicit transcript owner takes precedence over machine-local run
+/// logs. A shared workspace path provides no evidence of ownership.
+pub fn local_transcript(path: &Path, session: &str, machine: Option<&str>, starts: &std::collections::HashSet<String>) -> Option<bool> {
+    transcript_machine(path, session)
+        .map(|owner| machine == Some(owner.as_str()))
+        .or_else(|| starts.contains(session).then_some(true))
+}
+
+/// Count transcripts for which this machine has neither an index row nor
+/// a recorded start. Needs-you presents the count as one daily item.
+pub async fn unowned_transcripts(workspace_root: &Path) -> Result<i64> {
+    let Ok(entries) = std::fs::read_dir(transcripts_dir(workspace_root)) else { return Ok(0) };
+    let pool = open_read_only(workspace_root).await?;
+    let machine = machine(workspace_root, pool.as_ref()).await?;
+    let known: std::collections::HashSet<String> = match pool {
+        Some(pool) => sqlx::query_scalar("SELECT session_id FROM indexed_sessions").fetch_all(&pool).await?.into_iter().collect(),
+        None => Default::default(),
+    };
+    let starts = load_session_starts(workspace_root);
+    let count = entries.flatten().filter(|entry| {
+        let path = entry.path();
+        path.extension().is_some_and(|ext| ext == "jsonl")
+            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|id| {
+                !known.contains(id) && local_transcript(&path, id, machine.as_deref(), &starts).is_none()
+            })
+    }).count();
+    Ok(i64::try_from(count)?)
 }
 
 /// This database and its migrations (ADR-043).
@@ -232,32 +265,37 @@ pub fn transcripts_dir(workspace_root: &Path) -> PathBuf {
     crate::instance::claude_projects_dir(workspace_root).join(encoded)
 }
 
-/// session_id → agent label, from every `memory/logs/<agent>/runs.jsonl`
-/// (ADR-016 run-log). Later rows win; unknown sessions stay unlabeled.
+/// The agent labels in the local runner log.
 pub fn load_agent_map(workspace_root: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let logs_root = workspace_root.join("memory/logs");
-    let Ok(agents) = std::fs::read_dir(&logs_root) else {
-        return map;
-    };
-    for agent_dir in agents.flatten() {
-        let runs = agent_dir.path().join("runs.jsonl");
-        let Ok(content) = std::fs::read_to_string(&runs) else {
-            continue;
-        };
-        for line in content.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if let (Some(sid), Some(agent)) = (
-                v.get("session_id").and_then(|s| s.as_str()),
-                v.get("agent").and_then(|s| s.as_str()),
-            ) {
-                map.insert(sid.to_string(), agent.to_string());
-            }
+    let mut agents = HashMap::new();
+    visit_run_logs(workspace_root, |row| {
+        if let (Some(id), Some(agent)) = (row["session_id"].as_str(), row["agent"].as_str()) {
+            agents.insert(id.to_owned(), agent.to_owned());
+        }
+    });
+    agents
+}
+
+/// Fresh session starts recorded by the local runners. A resume is not
+/// evidence that this machine started the session.
+pub fn load_session_starts(workspace_root: &Path) -> std::collections::HashSet<String> {
+    let mut starts = std::collections::HashSet::new();
+    visit_run_logs(workspace_root, |row| {
+        if let Some(id) = row["session_id"].as_str().filter(|_| row["started_session"].as_bool() == Some(true)) {
+            starts.insert(id.to_owned());
+        }
+    });
+    starts
+}
+
+fn visit_run_logs(workspace_root: &Path, mut visit: impl FnMut(serde_json::Value)) {
+    let Ok(agents) = std::fs::read_dir(workspace_root.join("memory/logs")) else { return };
+    for agent in agents.flatten() {
+        let Ok(content) = std::fs::read_to_string(agent.path().join("runs.jsonl")) else { continue };
+        for row in content.lines().filter_map(|line| serde_json::from_str(line).ok()) {
+            visit(row);
         }
     }
-    map
 }
 
 /// The ADR-023 junk gate. Emptiness is a CONTENT property — even a no-op
@@ -286,6 +324,7 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
     let mut stats = UpdateStats::default();
     let dir = transcripts_dir(workspace_root);
     let agent_map = load_agent_map(workspace_root);
+    let starts = load_session_starts(workspace_root);
     let owner = match machine(workspace_root, Some(pool)).await? {
         Some(id) => id,
         None => {
@@ -354,7 +393,7 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
             }
         };
         let cwd = start_cwd(&path);
-        if existing.is_none() && !ran_here(workspace_root, cwd.as_deref()) {
+        if existing.is_none() && local_transcript(&path, &session_id, Some(&owner), &starts) != Some(true) {
             continue;
         }
         let agent = agent_map.get(&session_id).cloned();
@@ -576,6 +615,13 @@ mod tests {
         let junk = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"boot banner only"}]}}"#;
         std::fs::write(dir.join("bbbb-junk.jsonl"), junk).unwrap();
 
+        let logs = workspace.join("memory/logs/test");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("runs.jsonl"), concat!(
+            "{\"session_id\":\"aaaa-real\",\"agent\":\"terminal\",\"started_session\":true}\n",
+            "{\"session_id\":\"bbbb-junk\",\"agent\":\"terminal\",\"started_session\":true}\n",
+        )).unwrap();
+
         let pool = open(&workspace).await.unwrap();
         let stats = update_index(&pool, &workspace).await.unwrap();
         assert_eq!(stats.scanned, 2);
@@ -627,5 +673,11 @@ mod tests {
         assert!(turns[1].text.contains("10%"));
         assert_eq!(session_turns(&pool, "aaaa-real", 1).await.unwrap().len(), 1);
         assert!(!search(&pool, "orçamento", None, None, 10).await.unwrap().is_empty());
+        std::fs::write(dir.join("unowned-one.jsonl"), substantive).unwrap();
+        std::fs::write(dir.join("unowned-two.jsonl"), substantive).unwrap();
+        let source = crate::needs_you::sources::UnownedTranscripts { workspace_root: workspace.clone() };
+        let pending = crate::needs_you::Source::pending(&source).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(unowned_transcripts(&workspace).await.unwrap(), 2);
     }
 }

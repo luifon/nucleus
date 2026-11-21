@@ -233,7 +233,8 @@ impl Ctx {
 /// run.
 async fn maintain_mirrors(ctx: &Ctx) -> Result<()> {
     let Ok(wd) = clones_dir(ctx) else { return Ok(()) };
-    let active: Vec<String> = sqlx::query_scalar(&format!("SELECT DISTINCT repo FROM runs WHERE stage NOT IN {}", RS::terminal_sql()))
+    let active: Vec<String> = sqlx::query_scalar(&format!("SELECT DISTINCT repo FROM runs WHERE stage NOT IN {} AND error IS NOT ?1", RS::terminal_sql()))
+        .bind(crate::swarm::changes::TRANSFER_PENDING)
         .fetch_all(&ctx.db)
         .await?;
     for repo in &ctx.cfg.repos {

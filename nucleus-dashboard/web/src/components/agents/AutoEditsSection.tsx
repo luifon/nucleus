@@ -11,13 +11,14 @@ const BOX =
   "rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-2 text-xs";
 const FAINT = "text-[var(--color-nucleus-faint)]";
 
-export default function AutoEditsSection({ focus }: { focus: number | null }) {
+export default function AutoEditsSection({ focus, kind }: { focus: number | null; kind?: AutoEdit["kind"] }) {
   const edits = useFetch(() => listAutoEdits());
-  const found = focus !== null && (edits.data ?? []).some((e) => e.id === focus);
+  const visibleEdits = (edits.data ?? []).filter((edit) => kind === undefined || edit.kind === kind);
+  const found = focus !== null && visibleEdits.some((e) => e.id === focus);
   useScrollIntoView(found ? focusId("auto-edit", focus!) : null);
   if (edits.error) return <div className={`${BOX} text-[var(--color-status-down)]`}>{edits.error}</div>;
   if (!edits.data) return null;
-  return <AutoEditsView list={edits.data} focus={focus} />;
+  return <AutoEditsView list={visibleEdits} focus={focus} />;
 }
 
 /** The list for loaded edits (static-render tested). */
@@ -46,7 +47,7 @@ function AutoEditRow({ edit, focused }: { edit: AutoEdit; focused: boolean }) {
         <span className={FAINT}>{edit.kind}</span>
         <span className="text-[var(--color-nucleus-accent)]">{edit.name}</span>
         <span className={FAINT}>suggestion #{edit.suggestion_id}</span>
-        <span className={FAINT}>reviewed by {edit.reviewer}</span>
+        <span className={FAINT}>{edit.review_identified ? `reviewed by ${edit.reviewer}` : "review not identified"}</span>
         <span className={FAINT}>applied {edit.applied_at}</span>
         {edit.reverted_at && (
           <span className="text-[var(--color-status-warn)]">

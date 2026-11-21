@@ -10058,6 +10058,7 @@ message and fires no reminder.
 | chore_state.db | `watermarks` | primary wins | a chore's progress mark; the primary's own runs set it |
 | discord.db | `channel_sessions` | primary wins | the old primary's Discord sessions |
 | documents.db | `documents` | agent | a row names a file stored only on the node that received it; whether and how the file reaches the primary needs a judgment |
+| documents.db | `document_parts` | agent | bounded payload parts follow the returning document head |
 | documents.db | `doc_audit` | both kept | the audit of both nodes |
 | gmail.db | `killlist_senders` | both kept | the union of the kill list (a sender is the key); a removal on the returning node is not sent |
 | gmail.db | `sender_hits` | primary wins | derived from other rows or from outside data; the primary computes its own |
@@ -11089,17 +11090,38 @@ unavailable, operator → applied, applied → operator after undo, and
 decided → applied after a restart. The return test exercises reopening
 under the same node and term. Needs-you uses that return ID.
 
-Returning-only runs and intake arrivals write their stopped heads together
-with a transfer journal in the owning database (`swarm_object_transfers`).
-The run lookup, run tick selection and intake act reads hide those heads
-during transfer. A verified return
-completion advances the journal and sets the final stopped reason in the
-same transaction. The existing record outcomes preserve the allocated ids
-on retries. Cross-database task rows still use their independent replay
-path. Automatic edits and reviews lack an unambiguous edit-to-review
-reference. The document database records metadata and audit rows, while the
-payload lives in the bot's document directory. Atomic transfer across those
-remaining rows and files is open.
+Returning-only runs and intake arrivals write stopped heads with their
+transfer journal in the owning database. Three object families also need
+their dependent rows before they can be visible:
+
+- Returning run tasks follow the run into `tasks.db`. The run is written
+  first, task heads and their events, links and outbox records follow, and
+  the run-task references resolve to the resulting IDs. Running and queued
+  tasks arrive interrupted. Task readers check both journals so closing
+  the task-store journal before the work-store journal cannot expose the
+  task while its run is hidden.
+- An automatic edit records the ID of its approving review. The migration
+  links older rows only when the stored answer and draft identify one
+  review for one edit. An edit without a known review is held in the
+  return's existing needs-you item. The skills page labels it “review not
+  identified” on its original machine and code cannot revert it. A
+  transferred edit stays hidden until the review is received and linked.
+- A document arrives with its header hidden. Audit rows and bounded
+  payload parts follow the header. The primary checks that the parts are
+  contiguous, match the byte count and match the stored SHA-256 before
+  exposing the document. The dashboard can serve finished payloads from
+  the document store and the bot can rebuild its file cache from them.
+  A missing or unverifiable source payload holds the document for the
+  operator.
+
+The work tick and run lookups, reminders' needs-you reads, intake arrivals
+and retry, learner apply and revert, document lookup and delivery, and
+dashboard work, task, skill and document routes treat in-progress objects
+as absent. Allocated IDs and row outcomes survive replay. The reconciliation
+step resumes recorded decisions and verified return completions after a
+restart. The completion journal in `swarm.db` survives a stop between
+databases. Each object's final state and completed journal entry are
+written together in the database that owns its head.
 
 The returning node sends its return term and per-database digest of closed,
 acknowledged record ids to the current primary. The primary checks its
@@ -11122,13 +11144,22 @@ review run.
 
 The session index records its machine identifier on insert. Swarm nodes
 use the node name from instance settings. A standalone index creates a
-durable identifier once. The sweep uses recorded ownership for indexed
-sessions and treats a legacy index row as belonging to its local index.
-With raw transcripts that arrive before a local index can establish
-ownership, the start directory still provides the only hint. Identical
-paths remain ambiguous in that case.
+durable identifier once. The sweep uses the indexed owner, with legacy
+rows belonging to the machine that holds the private index. For a transcript
+that has yet to be indexed, the owner comes from its session-start metadata
+or the local runner's record that it created that session ID. A workspace
+path and a resumed runner log provide no ownership evidence. The index and
+sweep leave unidentified transcripts alone. The daily needs-you digest
+includes one line with the count. The two-machine test gives both machines
+the same path and verifies that only the machine identified in a transcript
+reviews it, while neither reviews the transcript without evidence.
 
 ### Linux verification
+
+The credential scanner fixture now checkpoints its own writes before
+taking the byte-for-byte comparison snapshot. A deferred fixture
+checkpoint could previously change the main SQLite file during the
+read-only scan.
 
 The Linux-only backup test
 `backup::guard::tests::local_probe_refuses_the_root_filesystem` was still
@@ -11156,6 +11187,23 @@ temporary Git identity that had overridden the dashboard's fixture
 identity. The web build and 299 web tests passed. The WhatsApp bot
 passed 341 tests with 5 skipped. API binding generation and the
 diff's secret scan were clean.
+
+The completion run executed the whole Linux workspace suite. It reported
+2,582 passed, 2 failed and 27 ignored. The usage probe test
+`usage::guard::probe_lock_tests::two_probes_at_once_run_one` hit SQLite's
+database-is-locked error and passed in isolation. The dashboard inventory
+test `every_route_is_gated_or_listed_with_a_reason` caught the new document
+file handler missing from the inventory. The handler is listed under the
+same private-content policy as the document list and audit. The rerun
+passed 9 tests across all 9 integration binaries of the changed Rust
+crates, with one ignored.
+
+The filtered run passed 139 swarm tests, including 25 return histories of 30 steps
+and six permit schedules of 1,500 simulated seconds. The run-task,
+automatic edit and document interruption tests check visibility after
+each row and preserve IDs when reconciliation resumes. The dashboard
+API passed 202 tests and the web suite passed 300. The bot passed 342
+tests with five skipped. API binding generation and the diff's secret scan were clean.
 
 ## Join of the final S6, S10 and S11 commits with S3 and S7
 

@@ -1111,3 +1111,166 @@ fn the_forwarded_caller_check_alone() {
     assert!(forward::check(forward::Command::LearnerFile, &p, &c(StatedRole::Detached)).is_ok());
     assert!(forward::check(forward::Command::LearnerFile, &p, &c(StatedRole::Operator)).is_err());
 }
+
+fn returning_record(db: &str, table: &str, key: Value, row: Value, refs: Vec<changes::RefVal>) -> ChangeRecord {
+    let origin = changes::Origin { node: "mac@0".into(), key: serde_json::from_value(key.clone()).unwrap() };
+    let mut rec = work_rec(&format!("{:032x}", rand_id()), table, Op::Insert, key, row, refs, Some(origin));
+    rec.db = db.into();
+    rec
+}
+
+fn returning_ref(column: &str, db: &str, table: &str, key: Value) -> changes::RefVal {
+    changes::RefVal {
+        column: column.into(), target_db: db.into(), target_table: table.into(),
+        idents: vec![changes::Ident::Node { node: "mac@0".into(), key }],
+    }
+}
+
+fn permit_return(ws: &Path, decider: &SigningKey, key_primary: &SigningKey) -> Local {
+    let returning = key();
+    role::store(ws, &stored(decider, "homelab", "homelab", 10, &[("homelab", key_primary), ("mac", &returning)])).unwrap();
+    Local::load(ws).unwrap()
+}
+
+async fn transfer_row(ws: &Path, local: &Local, rec: &ChangeRecord) {
+    changes::serve(ws, "mac", rec.clone()).await.unwrap();
+    assert_eq!(step_q(ws, local, &Fake::default()).await.by_code, 1);
+    let first = changes::serve(ws, "mac", rec.clone()).await.unwrap();
+    let replay = changes::serve(ws, "mac", rec.clone()).await.unwrap();
+    assert_eq!(first, replay);
+}
+
+async fn resume_transfer(ws: &Path, local: &Local, records: &[ChangeRecord]) {
+    let pool = super::store::open(ws).await.unwrap();
+    // The authenticated completion was verified before the process stopped.
+    sqlx::query("INSERT INTO return_completions VALUES ('mac', 9)").execute(&pool).await.unwrap();
+    pool.close().await;
+    agent::step(ws, local, &Fake::default()).await.unwrap();
+    let completion = changes::Completion {
+        return_term: 9,
+        databases: changes::completion_digests(records.iter().map(|r| (r.db.clone(), r.id.clone()))),
+    };
+    changes::serve_completion(ws, "mac", completion).await.unwrap();
+}
+
+#[tokio::test]
+async fn returning_run_tasks_stay_hidden_until_the_cross_database_transfer_resumes() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (h, kd, kh) = work_primary().await;
+        let ws = h.path();
+        let local = permit_return(ws, &kd, &kh);
+        crate::tasks::open(ws).await.unwrap().close().await;
+        let task = "0123456789abcdef0123456789abcdef";
+        let recs = [
+            returning_record("work.db", "runs", json!({"id": 7}), json!({
+                "id": 7, "event_id": 2, "stage": "reviewing", "repo": "acme/widget",
+                "title": "Returned run", "created_at": "now", "updated_at": "now", "last_task_id": task
+            }), vec![]),
+            returning_record("tasks.db", "tasks", json!({"id": task}), json!({
+                "id": task, "kind": "task", "title": "Builder", "brief": "Build", "origin": "pipeline",
+                "origin_ref": "work:7", "requested_by": "pipeline", "status": "running", "created_at": "now"
+            }), vec![returning_ref("origin_ref", "work.db", "runs", json!(7))]),
+            returning_record("tasks.db", "task_events", json!({"id": 30}), json!({
+                "id": 30, "task_id": task, "at": "now", "kind": "started", "message": "Builder started"
+            }), vec![returning_ref("task_id", "tasks.db", "tasks", json!(task))]),
+            returning_record("tasks.db", "task_links", json!({"task_id": task, "rel": "work", "target": "#7"}), json!({
+                "task_id": task, "rel": "work", "target": "#7", "created_at": "now"
+            }), vec![
+                returning_ref("task_id", "tasks.db", "tasks", json!(task)),
+                returning_ref("target", "work.db", "runs", json!(7)),
+            ]),
+            returning_record("work.db", "run_tasks", json!({"run_id": 7, "task_id": task}), json!({
+                "run_id": 7, "task_id": task, "stage": "building", "created_at": "now"
+            }), vec![
+                returning_ref("run_id", "work.db", "runs", json!(7)),
+                returning_ref("task_id", "tasks.db", "tasks", json!(task)),
+            ]),
+        ];
+        for rec in &recs {
+            transfer_row(ws, &local, rec).await;
+            let work = crate::work::store::open(ws).await.unwrap();
+            let tasks = crate::tasks::open(ws).await.unwrap();
+            assert!(!crate::work::store::active_run_ids(&work).await.unwrap().contains(&8));
+            assert!(crate::work::store::run(&work, 8).await.is_err());
+            assert!(crate::tasks::get(&tasks, task, &crate::tasks::Scope::Operator).await.is_err());
+            assert!(crate::tasks::list(&tasks, false, 10, &crate::tasks::Scope::Operator).await.unwrap().is_empty());
+        }
+        resume_transfer(ws, &local, &recs).await;
+        let tasks = crate::tasks::open_read_only(ws).await.unwrap();
+        let done = crate::tasks::get(&tasks, task, &crate::tasks::Scope::Operator).await.unwrap();
+        assert_eq!((done.id.as_str(), done.status.as_str(), done.origin_ref.as_deref()), (task, "interrupted", Some("work:8")));
+        assert_eq!(crate::tasks::events(&tasks, task).await.unwrap()[0].id, 30);
+        assert_eq!(crate::tasks::links(&tasks, task).await.unwrap()[0].target, "#8");
+        let work = crate::work::store::open(ws).await.unwrap();
+        let run = crate::work::store::run(&work, 8).await.unwrap();
+        assert_eq!(run.last_task_id.as_deref(), Some(task));
+        assert_eq!(crate::work::store::run_tasks(&work, run.id).await.unwrap()[0].task_id, task);
+    }).await.expect("time limit");
+}
+
+#[tokio::test]
+async fn returning_auto_edit_stays_hidden_until_its_review_resumes() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (h, kd, kh) = primary(2);
+        let ws = h.path();
+        let local = permit_return(ws, &kd, &kh);
+        let pool = crate::skill_learner::open(ws).await.unwrap();
+        let recs = [
+            returning_record("skill_learner.db", "auto_edits", json!({"id": 7}), json!({
+                "id": 7, "target_kind": "skill", "name": "plan", "suggestion_id": 2, "path": "plan",
+                "new_text": "New", "reviewer": "second", "review_json": "{}", "local_day": "2026-11-01",
+                "applied_at": "now", "review_id": 11
+            }), vec![]),
+            returning_record("skill_learner.db", "auto_reviews", json!({"id": 11}), json!({
+                "id": 11, "target_kind": "skill", "suggestion_id": 2, "reviewer": "second", "verdict": "Accept",
+                "outcome": "accepted", "created_at": "now", "edit_id": 7
+            }), vec![returning_ref("edit_id", "skill_learner.db", "auto_edits", json!(7))]),
+        ];
+        for rec in &recs {
+            transfer_row(ws, &local, rec).await;
+            assert!(crate::skill_learner::auto_edit::list_edits(&pool, 20).await.unwrap().is_empty());
+            assert!(crate::skill_learner::auto_edit::revert(ws, &pool, 7).await.unwrap_err().to_string().contains("no automatic edit"));
+        }
+        resume_transfer(ws, &local, &recs).await;
+        let edits = crate::skill_learner::auto_edit::list_edits(&pool, 20).await.unwrap();
+        assert_eq!(edits[0].id, 7);
+        assert!(edits[0].review_identified);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT review_id FROM auto_edits WHERE id = 7").fetch_one(&pool).await.unwrap(), 11);
+    }).await.expect("time limit");
+}
+
+#[tokio::test]
+async fn returning_document_stays_hidden_until_its_parts_resume() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        use sha2::{Digest, Sha256};
+        let (h, kd, kh) = primary(2);
+        let ws = h.path();
+        let local = permit_return(ws, &kd, &kh);
+        let path = ws.join("memory/documents.db");
+        let pool = crate::db::open(&path).await.unwrap();
+        sqlx::query("CREATE TABLE documents (id TEXT PRIMARY KEY, status TEXT, ext TEXT, bytes INTEGER, sha256 TEXT)")
+            .execute(&pool).await.unwrap();
+        let document = "aaac0f33-02b7-4533-ae50-c873c0f9a4de";
+        let recs = [
+            returning_record("documents.db", "documents", json!({"id": document}), json!({
+                "id": document, "status": "active", "ext": "pdf", "bytes": 4, "sha256": format!("{:x}", Sha256::digest(b"abcd"))
+            }), vec![]),
+            returning_record("documents.db", "document_parts", json!({"doc_id": document, "part": 0}), json!({
+                "doc_id": document, "part": 0, "data": {"$blob": "6162"}
+            }), vec![returning_ref("doc_id", "documents.db", "documents", json!(document))]),
+            returning_record("documents.db", "document_parts", json!({"doc_id": document, "part": 1}), json!({
+                "doc_id": document, "part": 1, "data": {"$blob": "6364"}
+            }), vec![returning_ref("doc_id", "documents.db", "documents", json!(document))]),
+        ];
+        for (i, rec) in recs.iter().enumerate() {
+            transfer_row(ws, &local, rec).await;
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE status = 'active'").fetch_one(&pool).await.unwrap(), 0);
+            if i < recs.len() - 1 {
+                assert!(changes::finalize_transfers(ws, "mac", 9).await.is_err());
+            }
+        }
+        resume_transfer(ws, &local, &recs).await;
+        assert_eq!(rows(&path, "SELECT bytes, id FROM documents WHERE status = 'active'").await, vec![(4, document.into())]);
+        assert_eq!(rows(&path, "SELECT part, hex(data) FROM document_parts ORDER BY part").await, vec![(0, "6162".into()), (1, "6364".into())]);
+    }).await.expect("time limit");
+}

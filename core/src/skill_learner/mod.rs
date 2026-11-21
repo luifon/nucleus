@@ -511,6 +511,21 @@ crate::migrate::Migration {
             PRIMARY KEY (machine, window)
         )",
     ),
+}, crate::migrate::Migration {
+    version: 19,
+    name: "adr049-auto-edit-review",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE auto_edits ADD COLUMN review_id INTEGER;
+         ALTER TABLE auto_reviews ADD COLUMN edit_id INTEGER;
+         CREATE TABLE swarm_object_transfers (
+             head INTEGER PRIMARY KEY, node TEXT NOT NULL, term INTEGER NOT NULL,
+             record TEXT NOT NULL UNIQUE, completed_at INTEGER
+         )",
+    ),
+}, crate::migrate::Migration {
+    version: 20,
+    name: "adr049-backfill-identifiable-auto-edit-reviews",
+    step: crate::migrate::Step::Rust(auto_edit::backfill_review_ids),
 }];
 
 /// This database and its migrations (ADR-043).

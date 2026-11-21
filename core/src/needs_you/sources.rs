@@ -422,7 +422,8 @@ impl Source for AutoEdits {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let rows: std::result::Result<Vec<(i64, String, Option<String>, bool)>, _> = sqlx::query_as(
             "SELECT id, target_kind, COALESCE(reverted_at, applied_at), reverted_at IS NOT NULL FROM auto_edits
-              WHERE (revert_reason = 'failure' AND reverted_at >= ?1) OR (reverted_at IS NULL AND revert_error IS NOT NULL)
+              WHERE ((revert_reason = 'failure' AND reverted_at >= ?1) OR (reverted_at IS NULL AND revert_error IS NOT NULL))
+                AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL)
               ORDER BY id",
         )
         .bind(since)
@@ -1039,5 +1040,22 @@ impl Source for LearnerSkipped {
             .unwrap_or(0);
         pool.close().await;
         Ok(if n > 0 { vec![Entry::new(Pending::LearnerSkipped { windows: n })] } else { Vec::new() })
+    }
+}
+
+/// One daily needs-you entry for transcripts whose origin could not be established.
+pub struct UnownedTranscripts {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for UnownedTranscripts {
+    fn name(&self) -> &'static str {
+        "unowned session transcripts"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        let count = crate::session_index::unowned_transcripts(&self.workspace_root).await?;
+        Ok((count > 0).then(|| Entry::new(Pending::UnownedTranscripts { count })).into_iter().collect())
     }
 }

@@ -185,6 +185,12 @@ export class DocStore {
         detail TEXT,
         at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS document_parts (
+        doc_id TEXT NOT NULL,
+        part INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (doc_id, part)
+      );
       CREATE INDEX IF NOT EXISTS idx_doc_audit_doc ON doc_audit(doc_id, at);
     `);
     // ADR-013 enrichment columns — heal pre-enrichment DBs (S18 pattern).
@@ -212,7 +218,22 @@ export class DocStore {
   close(): void { this.db.close(); }
 
   pathFor(record: Pick<DocRecord, "id" | "ext">): string {
-    return path.join(this.documentsDir, storedName(record.id, record.ext));
+    const file = path.join(this.documentsDir, storedName(record.id, record.ext));
+    const active = this.get(record.id);
+    if (!active || active.ext !== record.ext || fs.existsSync(file)) return file;
+    const parts = this.db.prepare(
+      "SELECT data FROM document_parts WHERE doc_id = ? ORDER BY part",
+    ).all(record.id) as { data: Buffer }[];
+    const bytes = Buffer.concat(parts.map(({ data }) => data));
+    if (bytes.length !== active.bytes || createHash("sha256").update(bytes).digest("hex") !== active.sha256) return file;
+    const temp = path.join(this.documentsDir, `.tmp-${randomUUID()}`);
+    try {
+      fs.writeFileSync(temp, bytes, { flag: "wx", mode: 0o600 });
+      fs.renameSync(temp, file);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+    return file;
   }
 
   /** Store a document. Write ordering guarantees no DB row ever points at
@@ -488,8 +509,16 @@ export class DocStore {
   remove(id: string, channel: string): void {
     const record = this.get(id);
     if (!record) throw new Error(`no active document ${id}`);
-    this.db.prepare(`UPDATE documents SET status = 'deleted' WHERE id = ?`).run(id);
-    this.audit(id, "delete", channel);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare(`UPDATE documents SET status = 'deleted' WHERE id = ?`).run(id);
+      this.db.prepare("DELETE FROM document_parts WHERE doc_id = ?").run(id);
+      this.audit(id, "delete", channel);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
     try {
       fs.unlinkSync(this.pathFor(record));
     } catch {
@@ -513,7 +542,11 @@ export class DocStore {
     const rows = this.db
       .prepare(
         `SELECT doc_id, action, channel, detail, at
-           FROM doc_audit ORDER BY at DESC, id DESC LIMIT ?`,
+           FROM doc_audit
+          WHERE NOT EXISTS (
+            SELECT 1 FROM documents d WHERE d.id = doc_audit.doc_id AND d.status = 'return transfer in progress'
+          )
+          ORDER BY at DESC, id DESC LIMIT ?`,
       )
       .all(limit) as Array<{
         doc_id: string;

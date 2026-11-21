@@ -260,6 +260,7 @@ export class Session implements AgentRun {
           run_id: runId,
           agent: opts.agentLabel,
           session_id: sessionId,
+          started_session: !resuming,
           transcript_path: transcriptPath,
           tmux_target: target,
           started_at: new Date().toISOString(),

@@ -435,6 +435,7 @@ fn bot_sessions_come_from_the_run_logs() {
         ended_at: None,
         ok: None,
         claude_version: None,
+        started_session: true,
     };
     crate::runlog::record_start(dir.path(), &row).unwrap();
     assert_eq!(collect::bot_session_ids(dir.path()), HashSet::from(["bot-1".to_string()]));

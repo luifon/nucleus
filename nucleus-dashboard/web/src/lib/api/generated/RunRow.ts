@@ -18,6 +18,10 @@ agent: string,
  */
 session_id: string,
 /**
+ * This spawn minted the session ID on this machine.
+ */
+started_session: boolean,
+/**
  * Absolute path to the transcript JSONL (read in place; never copied).
  */
 transcript_path: string,

@@ -218,7 +218,7 @@ pub async fn skill_sources(pool: &SqlitePool, id: i64) -> Result<Vec<SourceRecor
 pub async fn held_by_revert(pool: &SqlitePool, kind: TargetKind, name: &str, draft: &str) -> Result<bool> {
     let since = (chrono::Utc::now() - chrono::Duration::days(REVERT_HOLD_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM auto_edits WHERE target_kind = ?1 AND name = ?2 AND reverted_at IS NOT NULL
+        "SELECT COUNT(*) FROM auto_edits WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL) AND target_kind = ?1 AND name = ?2 AND reverted_at IS NOT NULL
            AND (new_text = ?3 OR reverted_at >= ?4)",
     )
     .bind(kind.as_str())
@@ -257,7 +257,7 @@ async fn reviewed(
     draft_hash: &str,
     reviewers: &Reviewers<'_>,
     prompt: &str,
-) -> Result<std::result::Result<(String, String), String>> {
+) -> Result<std::result::Result<(String, String, i64), String>> {
     let run = auto_edit::second_review(reviewers.primary, reviewers.fallback, prompt);
     let (who, answer, raw) = match tokio::time::timeout(REVIEW_LIMIT, run).await {
         Ok(Ok(r)) => r,
@@ -268,9 +268,9 @@ async fn reviewed(
     };
     let verdict = answer.as_ref().map(|a| a.verdict);
     let outcome = if verdict == Some(Verdict::Accept) { "accepted" } else { "waits" };
-    auto_edit::record_review(pool, kind, id, &who, &format!("{verdict:?}"), outcome, &raw, draft_hash).await?;
+    let review_id = auto_edit::record_review(pool, kind, id, &who, &format!("{verdict:?}"), outcome, &raw, draft_hash).await?;
     Ok(match answer {
-        Some(a) if a.verdict == Verdict::Accept => Ok((who, serde_json::to_string(&a)?)),
+        Some(a) if a.verdict == Verdict::Accept => Ok((who, serde_json::to_string(&a)?, review_id)),
         Some(a) => Err(format!("the second review ({who}) refused: {}", a.reason.map(|r| r.as_str()).unwrap_or("no reason"))),
         None => Err(format!("the second review ({who}) gave no valid answer")),
     })
@@ -342,7 +342,7 @@ pub async fn decide_skill(
     };
     let rendered: Vec<String> = evidence.iter().map(|e| e.render()).collect();
     let prompt = auto_edit::review_prompt(k, &s.name, &current, &s.draft, &s.rationale, &rendered);
-    let (who, answer) = match reviewed(pool, k, id, &review.draft_hash, reviewers, &prompt).await? {
+    let (who, answer, review_id) = match reviewed(pool, k, id, &review.draft_hash, reviewers, &prompt).await? {
         Ok(x) => x,
         Err(why) => return wait(pool, Table::Skill, id, WaitReason::Review, &why).await,
     };
@@ -402,6 +402,7 @@ pub async fn decide_skill(
             kind: k,
             name: &s.name,
             suggestion: id,
+            review_id,
             path: Path::new(&out.path),
             previous: Some(&current),
             new_text: &s.draft,
@@ -475,7 +476,7 @@ pub async fn decide_knowledge(
         Ok(e) => e,
         Err(why) => return wait(pool, Table::Knowledge, id, WaitReason::Check, &format!("the evidence cannot be verified by code: {why}")).await,
     };
-    let (who, answer) = if needs_review {
+    let (who, answer, review_id) = if needs_review {
         let Some(reviewers) = reviewers else { return Ok(Decision::Later("no trusted second reviewer".into())) };
         let rendered: Vec<String> = evidence.iter().map(|e| e.render()).collect();
         let prompt = auto_edit::review_prompt(k, &profile.name, &live, &s.draft, &s.rationale, &rendered);
@@ -484,7 +485,8 @@ pub async fn decide_knowledge(
             Err(why) => return wait(pool, Table::Knowledge, id, WaitReason::Review, &why).await,
         }
     } else {
-        ("code".to_string(), "{}".to_string())
+        let review_id = auto_edit::record_review(pool, k, id, "code", "Accept", "accepted", "{}", &review.draft_hash).await?;
+        ("code".to_string(), "{}".to_string(), review_id)
     };
     let _lock = auto::lock(ws).await?;
     if !undecided(pool, Table::Knowledge, id).await? {
@@ -504,6 +506,7 @@ pub async fn decide_knowledge(
             kind: k,
             name: &profile.name,
             suggestion: id,
+            review_id,
             path: &profile.auto_knowledge_path(ws),
             previous: Some(&a.previous),
             new_text: &new_auto,
@@ -592,7 +595,7 @@ pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<Strin
     let since = (chrono::Utc::now() - chrono::Duration::days(FAILURE_WINDOW_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut out = Vec::new();
     let skills: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, name, applied_at FROM auto_edits WHERE target_kind = 'skill' AND reverted_at IS NULL AND accepted_at IS NULL
+        "SELECT id, name, applied_at FROM auto_edits WHERE review_id IS NOT NULL AND target_kind = 'skill' AND reverted_at IS NULL AND accepted_at IS NULL
            AND applied_at >= ?1 ORDER BY id",
     )
     .bind(&since)
@@ -620,7 +623,7 @@ pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<Strin
         }
     }
     let knowledge: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM auto_edits WHERE target_kind = 'knowledge' AND reverted_at IS NULL AND accepted_at IS NULL
+        "SELECT id FROM auto_edits WHERE review_id IS NOT NULL AND target_kind = 'knowledge' AND reverted_at IS NULL AND accepted_at IS NULL
            AND applied_at >= ?1 AND repository = ?2 ORDER BY id",
     )
     .bind(&since)

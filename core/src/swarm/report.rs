@@ -409,6 +409,9 @@ pub async fn run(ws: &Path) -> Result<()> {
     };
     let peer_key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport };
+    // A still-valid stored permit can resume durable return decisions before
+    // this process receives its first new report answer.
+    super::agent::spawn_step(ws, &local);
     let mut last_round: Option<std::time::Instant> = None;
     // Package S7: a sequence a crash left unfinished is completed at start.
     super::switch::kick(ws, &local);

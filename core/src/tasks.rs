@@ -677,6 +677,14 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
         name: "a windowless run's process group",
         step: crate::migrate::Step::Sql(SCHEMA_V13),
     },
+    crate::migrate::Migration {
+        version: 14,
+        name: "returning run task transfers",
+        step: crate::migrate::Step::Sql("CREATE TABLE swarm_object_transfers (
+            head TEXT PRIMARY KEY, node TEXT NOT NULL, term INTEGER NOT NULL,
+            record TEXT NOT NULL UNIQUE, completed_at INTEGER
+        )"),
+    },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -940,6 +948,36 @@ async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &
     get(pool, &id, &Scope::Operator).await
 }
 
+// A task's local transfer journal is completed before its parent run is
+// revealed. The run's journal is the visibility boundary across both stores.
+async fn task_transfer_visibility(pool: &SqlitePool, rows: Vec<Task>) -> Result<Vec<Task>> {
+    let options = pool.connect_options();
+    let workspace = options.get_filename().parent().and_then(Path::parent);
+    let mut visible = Vec::with_capacity(rows.len());
+    for task in rows {
+        let Some(run_id) = task.origin_ref.as_deref().and_then(|tag| tag.strip_prefix("work:"))
+            .and_then(|id| id.parse::<i64>().ok()).filter(|_| task.origin == "pipeline") else {
+            visible.push(task);
+            continue;
+        };
+        let transferred: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_object_transfers WHERE head = ?1)")
+            .bind(&task.id).fetch_one(pool).await?;
+        if !transferred {
+            visible.push(task);
+            continue;
+        }
+        let Some(workspace) = workspace else { continue };
+        if !workspace.join(crate::work::WORK_DB_PATH).exists() {
+            continue;
+        }
+        let work = crate::work::store::open_read_only(workspace).await?;
+        if crate::work::store::run(&work, run_id).await.is_ok() {
+            visible.push(task);
+        }
+    }
+    Ok(visible)
+}
+
 /// Look a task up by full id or by a unique prefix of at least 4 characters,
 /// among the tasks `scope` may see. A task outside the scope does not exist
 /// for the caller.
@@ -948,11 +986,11 @@ pub async fn get(pool: &SqlitePool, id_or_prefix: &str, scope: &Scope) -> Result
     if key.len() < 4 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("task id {id_or_prefix:?} is not valid (use at least 4 characters of the id)");
     }
-    let rows: Vec<Task> = sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id LIKE ?1 || '%'"))
+    let rows: Vec<Task> = sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id LIKE ?1 || '%' AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL)"))
         .bind(&key)
         .fetch_all(pool)
         .await?;
-    let rows: Vec<Task> = rows.into_iter().filter(|t| scope.allows(t)).collect();
+    let rows: Vec<Task> = task_transfer_visibility(pool, rows).await?.into_iter().filter(|t| scope.allows(t)).collect();
     match rows.len() {
         0 => bail!("no task with id {id_or_prefix:?}"),
         1 => Ok(rows.into_iter().next().unwrap()),
@@ -967,7 +1005,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool, limit: i64, scope: &Scop
     let rows: Vec<Task> = match scope {
         Scope::Operator => {
             sqlx::query_as(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks WHERE 1=1 {status} ORDER BY created_at DESC LIMIT ?1"
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL) {status} ORDER BY created_at DESC LIMIT ?1"
             ))
             .bind(limit)
             .fetch_all(pool)
@@ -975,7 +1013,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool, limit: i64, scope: &Scop
         }
         Scope::Origin { origin, origin_ref } => {
             sqlx::query_as(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks WHERE origin = ?2 AND origin_ref = ?3 {status}
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE origin = ?2 AND origin_ref = ?3 AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL) {status}
                   ORDER BY created_at DESC LIMIT ?1"
             ))
             .bind(limit)
@@ -985,7 +1023,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool, limit: i64, scope: &Scop
             .await?
         }
     };
-    Ok(rows)
+    task_transfer_visibility(pool, rows).await
 }
 
 pub async fn events(pool: &SqlitePool, task_id: &str) -> Result<Vec<TaskEvent>> {
@@ -1282,7 +1320,7 @@ async fn sweep_except(
 async fn retry_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) -> Result<()> {
     let pending: Vec<Task> = sqlx::query_as(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks t
-          WHERE status IN ('done','failed','cancelled','interrupted')
+          WHERE status IN ('done','failed','cancelled','interrupted') AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = t.id AND j.completed_at IS NULL)
             AND delivered_at IS NULL AND delivery_queued_at IS NULL AND delivery_failed_at IS NULL
             AND origin IN ('whatsapp-dm','discord-home')
             AND finished_at > ?1
@@ -3760,7 +3798,8 @@ async fn confirm_whatsapp(workspace_root: &Path, pool: &SqlitePool) -> Result<()
 async fn note_given_up_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) -> Result<()> {
     let tasks: Vec<Task> = sqlx::query_as(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks
-          WHERE delivery_failed_at IS NOT NULL AND delivery_noted_at IS NULL AND delivered_at IS NULL"
+          WHERE delivery_failed_at IS NOT NULL AND delivery_noted_at IS NULL AND delivered_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL)"
     ))
     .fetch_all(pool)
     .await?;
