@@ -51,7 +51,7 @@ pub struct Diff {
     pub after: Option<Map<String, Value>>,
 }
 
-async fn open_ro(path: &Path) -> Result<SqliteConnection> {
+pub(crate) async fn open_ro(path: &Path) -> Result<SqliteConnection> {
     use std::str::FromStr;
     sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .read_only(true)
@@ -134,6 +134,14 @@ async fn rows(conn: &mut SqliteConnection, table: &str, key: &[String], rowid: b
 
 /// The changes of `current` since `base`, table by table. A table missing
 /// from `base` counts as empty there.
+/// One row of `table` by its single key column, as column → value.
+pub async fn row_by(conn: &mut SqliteConnection, table: &str, pk: &str, v: &Value) -> Option<Map<String, Value>> {
+    use sqlx::{Column, Row};
+    let sql = format!("SELECT * FROM \"{table}\" WHERE \"{pk}\" = ?1");
+    let row = bind_value(sqlx::query(&sql), v).fetch_optional(&mut *conn).await.ok().flatten()?;
+    Some(row.columns().iter().enumerate().map(|(i, c)| (c.name().to_string(), cell(&row, i))).collect())
+}
+
 pub async fn compare(base: &Path, current: &Path) -> Result<Vec<Diff>> {
     let mut cur = open_ro(current).await?;
     let mut old = open_ro(base).await?;
@@ -143,10 +151,13 @@ pub async fn compare(base: &Path, current: &Path) -> Result<Vec<Diff>> {
         let (key, rowid) = key_columns(&mut cur, &t).await?;
         let now = rows(&mut cur, &t, &key, rowid).await?;
         let then = if base_tables.contains(&t) { rows(&mut old, &t, &key, rowid).await.unwrap_or_default() } else { BTreeMap::new() };
+        // Fix round of S10, L3: a column only one of the two files has (a
+        // migration between them) is not a difference.
+        let common = |a: &Map<String, Value>, b: &Map<String, Value>| a.iter().filter(|(c, _)| b.contains_key(*c)).all(|(c, v)| b.get(c) == Some(v));
         for (k, (keymap, row)) in &now {
             match then.get(k) {
                 None => out.push(Diff { table: t.clone(), op: Op::Insert, key: keymap.clone(), before: None, after: Some(row.clone()) }),
-                Some((_, b)) if b != row => out.push(Diff { table: t.clone(), op: Op::Update, key: keymap.clone(), before: Some(b.clone()), after: Some(row.clone()) }),
+                Some((_, b)) if !common(row, b) => out.push(Diff { table: t.clone(), op: Op::Update, key: keymap.clone(), before: Some(b.clone()), after: Some(row.clone()) }),
                 Some(_) => {}
             }
         }

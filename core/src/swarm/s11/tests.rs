@@ -116,11 +116,23 @@ async fn learner_db_into(ws: &[&Path]) {
         &[
             "INSERT INTO auto_reviews (id, target_kind, suggestion_id, reviewer, verdict, outcome, created_at) VALUES (1, 'skill', 7, 'codex', 'pass', 'applied', '2026-11-20')",
             "INSERT INTO auto_reviews (id, target_kind, suggestion_id, reviewer, verdict, outcome, created_at) VALUES (2, 'skill', 8, 'codex', 'pass', 'applied', '2026-11-20')",
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-            "PRAGMA journal_mode = DELETE",
         ],
     )
     .await;
+    // A journal-mode change needs the file to itself (a closing connection
+    // can still hold it under parallel tests).
+    for i in 0..50 {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", db.display())).unwrap().busy_timeout(Duration::from_secs(5)).connect().await.unwrap();
+        let ok = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut c).await.is_ok() && sqlx::query("PRAGMA journal_mode = DELETE").execute(&mut c).await.is_ok();
+        c.close().await.unwrap();
+        if ok {
+            break;
+        }
+        assert!(i < 49, "the file stayed locked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     for w in ws {
         std::fs::create_dir_all(w.join("memory")).unwrap();
         std::fs::copy(&db, w.join("memory/skill_learner.db")).unwrap();
@@ -141,6 +153,9 @@ fn rec(id: &str, op: Op, key: i64, after: Option<Map<String, Value>>) -> ChangeR
         before: None,
         after,
         for_agent: true,
+        origin: None,
+        refs: Vec::new(),
+        here: None,
     }
 }
 
@@ -410,6 +425,9 @@ async fn a_return_decided_by_the_agent_and_the_operator() {
         role::store(m.path(), &stored(&kd, "mac", "homelab", 4, &nodes)).unwrap();
         role::store(h.path(), &stored(&kd, "homelab", "homelab", 4, &nodes)).unwrap();
         super::beat::record(h.path(), super::beat::Beat::Generations);
+        // homelab took over with this file (fix round of S10, H4).
+        let hash = super::receive::content_sha256(&h.path().join("memory/skill_learner.db")).unwrap();
+        std::fs::write(h.path().join(super::changes::TAKE_OVER_FILE), serde_json::to_vec(&json!({"term": 4, "hashes": {"skill_learner.db": hash}})).unwrap()).unwrap();
         std::fs::write(m.path().join(state::WROTE_FILE), br#"{"terms":[3]}"#).unwrap();
         std::fs::write(m.path().join(state::RETURNING_FILE), br#"{"since_term":4,"primary":"homelab","wrote_terms":[3],"at_wall":0}"#).unwrap();
         sql(&m.path().join("memory/skill_learner.db"), &["UPDATE auto_reviews SET verdict = 'from-mac' WHERE id = 1", "UPDATE auto_reviews SET verdict = 'also-mac' WHERE id = 2"]).await;
@@ -503,6 +521,9 @@ async fn the_rules_that_replace_the_agent() {
             before: None,
             after: Some(serde_json::from_value(after).unwrap()),
             for_agent: false,
+            origin: None,
+            refs: Vec::new(),
+            here: None,
         };
         // The same message received on both nodes (another row id): one row.
         let same = r("work_inbound", Op::Insert, json!({"id": 5}), json!({"id": 5, "item_key": "chat", "chat_id": "c", "wa_msg_id": "w1", "text": "approve", "received_at": "now", "input_kind": "text"}));

@@ -57,6 +57,11 @@ pub const ENV_SHA: &str = "NUCLEUS_CLONE_SHA256";
 pub const ENV_NONCE: &str = "NUCLEUS_CLONE_NONCE";
 /// The candidate folder's name under `memory/swarm/sent/<peer>/`.
 pub const CANDIDATE_DIR: &str = "candidate";
+/// Fix round of S10, H4: a candidate whose receipt did not arrive (the
+/// peer may have installed it), kept under `<peer>/unconfirmed/<db>` until a
+/// later transfer of that database is confirmed; a returning node's base can
+/// be it (`swarm::changes::base_by_hash`).
+pub const UNCONFIRMED_DIR: &str = "unconfirmed";
 /// The release date of SQLite 3.50.0, the first version whose
 /// `sqlite3_rsync` both sides need (the tool's own requirement).
 pub const MIN_RELEASE: &str = "2025-05-29";
@@ -317,6 +322,7 @@ impl<'a> Sender<'a> {
                             continue;
                         }
                         remove_db_files(&candidate);
+                        remove_db_files(&kept_dir.join(UNCONFIRMED_DIR).join(db));
                         self.last.insert((peer.clone(), db), fp.clone());
                         if let Err(e) = super::store::record(&self.ws, peer, db, "sent", permit.term(), Some(&fp)).await {
                             tracing::warn!(err = %format!("{e:#}"), "swarm clone: the sent clone was not recorded");
@@ -324,7 +330,11 @@ impl<'a> Sender<'a> {
                         out.push(Outcome::Sent { peer: peer.clone(), db, term: permit.term() });
                     }
                     Err(e) => {
-                        remove_db_files(&candidate);
+                        // Kept: the peer may have installed it.
+                        let un = kept_dir.join(UNCONFIRMED_DIR);
+                        if std::fs::create_dir_all(&un).and_then(|_| std::fs::rename(&candidate, un.join(db))).is_err() {
+                            remove_db_files(&candidate);
+                        }
                         out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("{e:#}") });
                     }
                 }

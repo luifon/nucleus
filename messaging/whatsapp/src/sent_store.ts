@@ -40,7 +40,6 @@ export class SentMessageStore {
 
   constructor(dbPath: string, opts: SentStoreOptions = {}) {
     this.db = openGatedDb(dbPath);
-    this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.retentionMs = Math.max(opts.retentionMs ?? SENT_RETENTION_MS, SENT_MIN_RETENTION_MS);
     this.maxRows = Math.max(1, Math.floor(opts.maxRows ?? SENT_MAX_ROWS));
   }

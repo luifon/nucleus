@@ -67,7 +67,7 @@ impl Rule {
             Rule::KeptBy(cols) => format!("both kept, by {}", cols.join(", ")),
             Rule::KeptElseAgent(cols) if cols.is_empty() => "both kept, a changed row to the agent".into(),
             Rule::KeptElseAgent(cols) => format!("both kept by {}, a changed row to the agent", cols.join(", ")),
-            Rule::LaterState(Order::Status { states, .. }) => format!("later state ({})", states.join(" < ")),
+            Rule::LaterState(Order::Status { states, .. }) => format!("later state ({})", states.join(" < ").replace('|', " = ")),
             Rule::LaterState(Order::Settled { open, .. }) => format!("settled state wins (open: {})", open.join(", ")),
             Rule::LaterState(Order::Reminder) => "later state (reminder)".into(),
             Rule::Agent => "agent".into(),
@@ -90,6 +90,230 @@ impl Rule {
             _ => *self,
         }
     }
+}
+
+/// Fix round of S10, M2: columns that name something of the machine a row
+/// was written on (a process id, a tmux window, a Claude session or
+/// transcript of that machine, a file under its own folders). A record never
+/// applies them on another node: an added row has them empty, an updated row
+/// keeps the primary's. `nucleus/src/s10_rules_tests.rs` fails for a column
+/// whose name marks it as machine-local and that is in neither list.
+pub const MACHINE_LOCAL: &[(&str, &str, &[&str])] = &[
+    ("tasks.db", "tasks", &["runner_pid", "tmux_window", "session_id", "transcript_path"]),
+    ("jobs.db", "jobs", &["tmux_window", "session_id"]),
+    ("chat.db", "obsidian_chats", &["claude_session_id"]),
+    ("whatsapp.db", "outbound_queue", &["media_path"]),
+    ("work.db", "items", &["clone_path"]),
+];
+
+/// Columns whose name looks machine-local but which are data, with why.
+pub const NOT_MACHINE_LOCAL: &[(&str, &str)] = &[
+    ("session_id", "outside `tasks` and `jobs`: the id of a transcript a row describes (evidence, a review), kept as provenance"),
+    ("review_session_id", "the learner's review session, kept as provenance"),
+    ("resolved_path", "a vault path; the vault is the same on every node"),
+    ("path", "a vault or skill path; the same on every node"),
+];
+
+/// How a reference column holds the id of the row it names (fix round of
+/// S10, H1 and H6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefForm {
+    /// The target row's key value itself.
+    Id,
+    /// A JSON array of target keys.
+    IdList,
+    /// `<prefix><id>` (the entry applies only to values with the prefix).
+    Prefixed(&'static str),
+    /// Text that names a row when it is a number (other words are not ids).
+    NumericText,
+}
+
+/// One reference column: `db`:`table`.`column` names a row of
+/// `target_db`:`target_table`, by its single-column primary key; `when`:
+/// only for rows whose column has this value (a column that names rows of
+/// two tables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ref {
+    pub db: &'static str,
+    pub table: &'static str,
+    pub column: &'static str,
+    pub target_db: &'static str,
+    pub target_table: &'static str,
+    pub form: RefForm,
+    pub when: Option<(&'static str, &'static str)>,
+}
+
+const fn rf(db: &'static str, table: &'static str, column: &'static str, target_db: &'static str, target_table: &'static str) -> Ref {
+    Ref { db, table, column, target_db, target_table, form: RefForm::Id, when: None }
+}
+
+/// Every reference between rows of the shared databases (fix round of S10,
+/// H1, H6): the declared foreign keys, the references across databases and
+/// the ids inside text. A record carries each of its references as the
+/// identity of the row named (a base row, or a row of a named node); the
+/// primary resolves it through its own row origins, never trusting the raw
+/// number. `nucleus/src/s10_rules_tests.rs` fails for a column that a
+/// declared key or its name (`*_id`, `*_ids`, `*_ref`, `*_by`, `*_key`)
+/// marks as a reference and that is in neither this list nor
+/// [`NOT_REFS`].
+pub const REFS: &[Ref] = &[
+    rf("chat.db", "obsidian_messages", "chat_id", "chat.db", "obsidian_chats"),
+    rf("documents.db", "doc_audit", "doc_id", "documents.db", "documents"),
+    rf("intake.db", "arrivals", "event_id", "work.db", "events"),
+    rf("intake.db", "assignments", "arrival_id", "intake.db", "arrivals"),
+    Ref { form: RefForm::Prefixed("task:"), ..rf("intake.db", "assignments", "started_ref", "tasks.db", "tasks") },
+    Ref { form: RefForm::Prefixed("run:"), ..rf("intake.db", "assignments", "started_ref", "work.db", "runs") },
+    rf("jobs.db", "jobs", "doc_id", "documents.db", "documents"),
+    Ref { form: RefForm::IdList, ..rf("news.db", "briefs", "item_ids", "news.db", "items") },
+    rf("news.db", "briefs", "run_id", "news.db", "fetcher_runs"),
+    rf("news.db", "items", "source_id", "news.db", "sources"),
+    rf("news.db", "opens", "item_id", "news.db", "items"),
+    rf("news.db", "votes", "item_id", "news.db", "items"),
+    rf("reminders.db", "reminder_channels", "reminder_id", "reminders.db", "reminders"),
+    rf("reminders.db", "reminder_fires", "reminder_id", "reminders.db", "reminders"),
+    rf("services.db", "notices", "outage_id", "services.db", "outages"),
+    rf("services.db", "service_state", "outage_id", "services.db", "outages"),
+    Ref { when: Some(("target_kind", "skill")), ..rf("skill_learner.db", "auto_edits", "suggestion_id", "skill_learner.db", "suggestions") },
+    Ref { when: Some(("target_kind", "knowledge")), ..rf("skill_learner.db", "auto_edits", "suggestion_id", "skill_learner.db", "knowledge_suggestions") },
+    Ref { when: Some(("target_kind", "skill")), ..rf("skill_learner.db", "auto_reviews", "suggestion_id", "skill_learner.db", "suggestions") },
+    Ref { when: Some(("target_kind", "knowledge")), ..rf("skill_learner.db", "auto_reviews", "suggestion_id", "skill_learner.db", "knowledge_suggestions") },
+    rf("skill_learner.db", "candidate_evidence", "candidate_id", "skill_learner.db", "candidates"),
+    rf("skill_learner.db", "candidates", "suggestion_id", "skill_learner.db", "suggestions"),
+    rf("skill_learner.db", "knowledge_evidence", "suggestion_id", "skill_learner.db", "knowledge_suggestions"),
+    rf("skill_learner.db", "knowledge_reviews", "suggestion_id", "skill_learner.db", "knowledge_suggestions"),
+    rf("skill_learner.db", "knowledge_sources", "suggestion_id", "skill_learner.db", "knowledge_suggestions"),
+    rf("skill_learner.db", "knowledge_suggestions", "superseded_by", "skill_learner.db", "knowledge_suggestions"),
+    rf("skill_learner.db", "review_runs", "candidate_id", "skill_learner.db", "candidates"),
+    rf("skill_learner.db", "skill_uses", "task_id", "tasks.db", "tasks"),
+    rf("skill_learner.db", "suggestion_evidence", "suggestion_id", "skill_learner.db", "suggestions"),
+    rf("skill_learner.db", "suggestions", "overrides_rejected", "skill_learner.db", "suggestions"),
+    rf("skill_learner.db", "suggestions", "superseded_by", "skill_learner.db", "suggestions"),
+    rf("tasks.db", "task_events", "task_id", "tasks.db", "tasks"),
+    rf("tasks.db", "task_links", "task_id", "tasks.db", "tasks"),
+    rf("tasks.db", "task_outbox", "task_id", "tasks.db", "tasks"),
+    rf("tasks.db", "tasks", "delivery_ref", "whatsapp.db", "outbound_queue"),
+    rf("tasks.db", "tasks", "delivery_inbox_ref", "whatsapp.db", "session_inbox"),
+    rf("tasks.db", "tasks", "parent_id", "tasks.db", "tasks"),
+    rf("vault_check.db", "check_findings", "run_id", "vault_check.db", "check_runs"),
+    rf("vault_check.db", "scheduled_claims", "run_id", "vault_check.db", "check_runs"),
+    rf("whatsapp.db", "chat_background", "turn_id", "whatsapp.db", "chat_turns"),
+    rf("whatsapp.db", "chat_background", "quote_ref", "whatsapp.db", "chat_inbound"),
+    rf("whatsapp.db", "chat_inbound", "turn_id", "whatsapp.db", "chat_turns"),
+    rf("whatsapp.db", "chat_turns", "final_outbound_id", "whatsapp.db", "outbound_queue"),
+    rf("whatsapp.db", "session_inbox", "reply_outbound_id", "whatsapp.db", "outbound_queue"),
+    Ref { form: RefForm::NumericText, ..rf("whatsapp.db", "work_inbound", "item_key", "work.db", "runs") },
+    rf("work.db", "choice_waits", "item_id", "work.db", "items"),
+    rf("work.db", "choice_waits", "run_id", "work.db", "runs"),
+    rf("work.db", "confirmations", "arrival_id", "intake.db", "arrivals"),
+    rf("work.db", "confirmations", "run_id", "work.db", "runs"),
+    rf("work.db", "inbound_commands", "wa_row_id", "whatsapp.db", "work_inbound"),
+    Ref { form: RefForm::NumericText, ..rf("work.db", "inbound_commands", "item_key", "work.db", "runs") },
+    rf("work.db", "item_deps", "depends_on", "work.db", "items"),
+    rf("work.db", "item_deps", "item_id", "work.db", "items"),
+    rf("work.db", "item_transitions", "item_id", "work.db", "items"),
+    rf("work.db", "items", "current_task_id", "tasks.db", "tasks"),
+    rf("work.db", "items", "last_task_id", "tasks.db", "tasks"),
+    rf("work.db", "items", "run_id", "work.db", "runs"),
+    rf("work.db", "join_intents", "item_id", "work.db", "items"),
+    rf("work.db", "join_intents", "run_id", "work.db", "runs"),
+    rf("work.db", "level_choices", "item_id", "work.db", "items"),
+    rf("work.db", "level_choices", "run_id", "work.db", "runs"),
+    rf("work.db", "level_choices", "task_id", "tasks.db", "tasks"),
+    rf("work.db", "migrated_tasks", "run_id", "work.db", "runs"),
+    rf("work.db", "migrated_tasks", "task_id", "tasks.db", "tasks"),
+    rf("work.db", "plan_versions", "run_id", "work.db", "runs"),
+    rf("work.db", "rejoin_intents", "run_id", "work.db", "runs"),
+    rf("work.db", "run_comments", "run_id", "work.db", "runs"),
+    rf("work.db", "run_messages", "run_id", "work.db", "runs"),
+    rf("work.db", "run_reviews", "run_id", "work.db", "runs"),
+    rf("work.db", "run_reviews", "task_id", "tasks.db", "tasks"),
+    rf("work.db", "run_tasks", "item_id", "work.db", "items"),
+    rf("work.db", "run_tasks", "run_id", "work.db", "runs"),
+    rf("work.db", "run_tasks", "task_id", "tasks.db", "tasks"),
+    rf("work.db", "run_transitions", "run_id", "work.db", "runs"),
+    rf("work.db", "runs", "current_task_id", "tasks.db", "tasks"),
+    rf("work.db", "runs", "event_id", "work.db", "events"),
+    rf("work.db", "runs", "gate_event_id", "work.db", "events"),
+    rf("work.db", "runs", "label_event_id", "work.db", "events"),
+    rf("work.db", "runs", "last_task_id", "tasks.db", "tasks"),
+    rf("work.db", "unlisted_models", "task_id", "tasks.db", "tasks"),
+];
+
+/// Columns a name or a declared key marks as a reference that do not name
+/// a row of a shared database: (column, why). A column name here covers
+/// every table that has it, unless the entry names `table.column`.
+pub const NOT_REFS: &[(&str, &str)] = &[
+    ("session_id", "a Claude Code session or transcript id (a file of a machine), not a row"),
+    ("review_session_id", "the learner's review session, not a row"),
+    ("claude_session_id", "a Claude Code session id, machine-local"),
+    ("chat_id", "a WhatsApp or dashboard chat id from outside (not the dashboard's `obsidian_messages.chat_id`, which is listed)"),
+    ("wa_msg_id", "a WhatsApp message id from outside"),
+    ("msg_id", "a WhatsApp or Discord message id from outside"),
+    ("message_id", "a message id from outside"),
+    ("channel_id", "a Discord channel id from outside"),
+    ("external_id", "the source's own id (an issue, an alert)"),
+    ("comment_id", "a GitHub comment id"),
+    ("external_ref", "a reference outside Nucleus"),
+    ("commit_ref", "a git commit"),
+    ("base_ref", "a git ref"),
+    ("integration_ref", "a git ref"),
+    ("revert_ref", "a git commit of a revert"),
+    ("origin_ref", "the origin's own reference (a chat id)"),
+    ("answer_ref", "the reference of the operator's answer message"),
+    ("approval_id", "a row of the per-machine approvals.db (each machine's own; never cloned)"),
+    ("msg_ref", "the reference of an inbound message"),
+    ("event_ref", "an event's external reference (source and id)"),
+    ("dedup_key", "a deduplication key, not a row id"),
+    ("reply_key", "a reply's key, not a row id"),
+    ("notice_key", "a notice's key, not a row id"),
+    ("reason_key", "a code-owned reason word"),
+    ("open_id", "the browser's own id of an open, its key"),
+    ("vote_id", "the browser's own id of a vote, its key"),
+    ("fetcher_runs.run_id", "the run's own id (its key)"),
+    ("created_by", "an actor word"),
+    ("text_by", "an actor word"),
+    ("added_by", "an actor word"),
+    ("decided_by", "an actor word"),
+    ("closed_by", "an actor word"),
+    ("recorded_by", "an actor word"),
+    ("requested_by", "an actor word"),
+    ("asked_by", "an actor word"),
+    ("task_outbox.message_id", "a delivered message's id from outside"),
+];
+
+/// The references of `db`:`table`.
+pub fn refs_of<'a>(db: &'a str, table: &'a str) -> impl Iterator<Item = &'static Ref> + 'a {
+    REFS.iter().filter(move |r| r.db == db && r.table == table)
+}
+
+/// A table's depth in the reference graph (0: it names no other row), so a
+/// return sends a row before every row that names it, across databases.
+pub fn depth(db: &str, table: &str) -> i64 {
+    fn go(db: &str, table: &str, seen: &mut Vec<(String, String)>) -> i64 {
+        if seen.iter().any(|(d, t)| d == db && t == table) || seen.len() > 12 {
+            return 0;
+        }
+        seen.push((db.into(), table.into()));
+        let d = refs_of(db, table)
+            .filter(|r| !(r.target_db == db && r.target_table == table))
+            .map(|r| 1 + go(r.target_db, r.target_table, seen))
+            .max()
+            .unwrap_or(0);
+        seen.pop();
+        d
+    }
+    go(db, table, &mut Vec::new())
+}
+
+/// The machine-local columns of `db`:`table`.
+pub fn machine_local(db: &str, table: &str) -> &'static [&'static str] {
+    MACHINE_LOCAL.iter().find(|(d, t, _)| *d == db && *t == table).map(|(_, _, c)| *c).unwrap_or(&[])
+}
+
+/// The rank of `value` in `states` (an entry `a|b` is one rank: between two
+/// of them the primary's row stays); a value not in the list ranks first.
+pub fn rank(states: &[&str], value: Option<&str>) -> i64 {
+    value.and_then(|v| states.iter().position(|s| s.split('|').any(|x| x == v))).map(|p| p as i64).unwrap_or(-1)
 }
 
 /// How "later" is decided for a [`Rule::LaterState`] table.
@@ -122,18 +346,30 @@ const fn r(db: &'static str, table: &'static str, rule: Rule, why: &'static str)
     TableRule { db, table, rule, why }
 }
 
+/// Fix round of S10, H5: in every shared database, the origin of each row a
+/// record applied (the node it came from and its key there), written in the
+/// same transaction as the row; it travels with the clones.
+pub const ORIGINS_TABLE: &str = "swarm_row_origins";
+
 /// Tables of every shared database (each also has these).
 pub const EVERY_DB: &[TableRule] = &[
     r("*", "schema_migrations", Rule::PrimaryWins, "the schema ledger: both nodes run the same build's migrations"),
     r("*", crate::migrate::ATTEMPTS_TABLE, Rule::PrimaryWins, "a migration's own bookkeeping"),
     r("*", "sqlite_sequence", Rule::PrimaryWins, "SQLite's counters; a new id is taken on the primary"),
     r("*", super::forward::REQUEST_TABLE, Rule::BothKept, "two rows with the same request id are one request: keep one"),
+    r("*", ORIGINS_TABLE, Rule::PrimaryWins, "each node's own record of where the rows it applied came from; a record carries its row's origin"),
 ];
 
-const TASK_STATES: &[&str] = &["queued", "running", "done", "failed", "cancelled", "interrupted"];
+// Fix round of S10, M1: from the tasks store's own states. `interrupted` is
+// the primary's estimate when a worker stops sending heartbeats; `done`,
+// `failed` and `cancelled` are what the node that ran the task recorded and
+// win over it; between two of them (one rank, `|`) the primary's stays.
+const TASK_STATES: &[&str] = &["queued", "running", "interrupted", "done|failed|cancelled"];
 const OUTBOX_STATES: &[&str] = &["pending", "failed", "delivered"];
 const CHANNEL_STATES: &[&str] = &["pending", "failed", "sent"];
-const OUTBOUND_STATES: &[&str] = &["pending", "sending", "failed", "sent"];
+// The WhatsApp package's own states (`db.ts`): claimed for a send is
+// `in_flight`; `failed` is final (the drain gave up); `sent` is the fact.
+const OUTBOUND_STATES: &[&str] = &["pending", "in_flight", "failed", "sent"];
 const TURN_OPEN: &[&str] = &["running"];
 const INBOUND_OPEN: &[&str] = &["received", "typed", "consumed"];
 const PENDING_OPEN: &[&str] = &["pending"];

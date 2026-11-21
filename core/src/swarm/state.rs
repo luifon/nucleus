@@ -290,9 +290,24 @@ pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn 
     let names_me = |x: &StoredAnswer| role::verified(local, x).ok().and_then(|a| a.primary).as_deref() == Some(local.node.as_str());
     // Not while returning: the base of that return stays as it was (a node
     // named again keeps its records, `swarm::changes`).
-    if names_me(s) && !role::load(ws).ok().flatten().as_ref().is_some_and(names_me) && matches!(returning(ws), Ok(None)) {
-        if let Err(e) = super::clone::copy_base(ws) {
-            tracing::warn!(err = %format!("{e:#}"), "swarm: the promotion copy could not be made");
+    // Fix round of S10, H4: also the content hash of each file it takes
+    // over with (`memory/swarm/take-over.json`), which a returning node asks
+    // for to choose its base. A return in progress keeps its own frozen base
+    // (`swarm::changes`), so the copy is made also while returning.
+    if names_me(s) && !role::load(ws).ok().flatten().as_ref().is_some_and(names_me) {
+        match super::clone::copy_base(ws) {
+            Ok(dbs) => {
+                let term = role::verified(local, s).map(|a| a.term).unwrap_or(0);
+                let hashes: std::collections::BTreeMap<String, String> = dbs
+                    .into_iter()
+                    .filter_map(|db| super::receive::content_sha256(&ws.join(super::clone::BASE_DIR).join(db)).ok().map(|h| (db.to_string(), h)))
+                    .collect();
+                let body = serde_json::json!({ "term": term, "hashes": hashes });
+                if let Err(e) = role::write_private(&ws.join(super::changes::TAKE_OVER_FILE), &serde_json::to_vec(&body).unwrap_or_default()) {
+                    tracing::warn!(err = %format!("{e:#}"), "swarm: the take-over hashes could not be recorded");
+                }
+            }
+            Err(e) => tracing::warn!(err = %format!("{e:#}"), "swarm: the promotion copy could not be made"),
         }
     }
     if let Err(np) = role::writes_with_stored(local, s) {

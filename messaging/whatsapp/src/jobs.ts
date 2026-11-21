@@ -100,7 +100,6 @@ export class JobStore {
   constructor(opts: { dbPath: string }) {
     fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
     this.db = openGatedDb(opts.dbPath);
-    this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS jobs (

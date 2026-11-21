@@ -1772,8 +1772,9 @@ mod parse_at_tests {
 
 /// The write function of reminders.db for a returning node's change records
 /// (registered by the binary). `reminders`: a fired or cancelled reminder
-/// stays so, the latest fire time and the later next fire time win (so the
-/// primary does not fire again what the returning node fired), a reminder
+/// stays so, the later next fire time (a slot of the reminder's schedule)
+/// wins with its fire time (so the primary does not fire again what the
+/// returning node fired), a reminder
 /// only the returning node created is added, with a new id when the primary
 /// used its id for another reminder (D-S10.1). `reminder_fires` (both kept)
 /// and `reminder_channels` (sent stays sent) through the generic apply.
@@ -1814,31 +1815,44 @@ async fn apply_reminder(pool: &SqlitePool, rec: &nucleus_core::swarm::changes::C
     use nucleus_core::swarm::compare::Op;
     use serde_json::Value;
     let err = |e: sqlx::Error| format!("{e}");
-    let Some(after) = rec.after.clone() else { return Ok(Applied::Already) };
-    if rec.op == Op::Delete {
+    if rec.after.is_none() || rec.op == Op::Delete {
         return Ok(Applied::Already);
     }
-    nucleus_core::swarm::changes::check_state(&after, "status", STATUSES)?;
-    if after.get("body").and_then(|v| v.as_str()).is_none() {
+    let mut rec = rec.clone();
+    nucleus_core::swarm::changes::check_state(rec.after.as_ref().unwrap(), "status", STATUSES)?;
+    if rec.after.as_ref().and_then(|a| a.get("body")).and_then(|v| v.as_str()).is_none() {
         return Err("a reminder without a body".into());
     }
     let mut conn = pool.acquire().await.map_err(err)?;
     nucleus_core::swarm::forward::record_writes(&mut conn, &rec.id, "swarm-change").await.map_err(err)?;
+    // ADR-049 fix round of S10, H5: the reminder's identity from its origin.
+    nucleus_core::swarm::changes::ensure_origins(&mut conn).await.map_err(err)?;
+    let mem_dir = pool.connect_options().get_filename().parent().map(Path::to_path_buf);
+    let identity = nucleus_core::swarm::changes::prepare(&mut conn, mem_dir.as_deref(), &mut rec, Some("id")).await?;
+    let after = rec.after.clone().unwrap_or_default();
+    let rec = &rec;
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('reminders')").fetch_all(&mut *conn).await.map_err(err)?;
     let names: Vec<&str> = cols.iter().map(String::as_str).collect();
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(err)?;
+    if let Some(done) = nucleus_core::swarm::changes::stored_outcome(&mut conn, &rec.id).await.map_err(err)? {
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        return Ok(done);
+    }
     let r: std::result::Result<Applied, String> = async {
         let id = rec.key.get("id").cloned().unwrap_or(Value::Null);
         let by = vec![("id".to_string(), id.clone())];
         let existing = select_row(&mut conn, "reminders", &by).await.map_err(err)?;
         let s = |m: &serde_json::Map<String, Value>, c: &str| m.get(c).and_then(|v| v.as_str()).map(String::from);
         match existing {
+            // A reminder whose origin is this node (or one applied here
+            // before) that this node removed since: not brought back.
+            None if identity => Ok(Applied::Already),
             None => {
                 insert_row(&mut conn, "reminders", &after, &names, None).await.map_err(err)?;
                 Ok(Applied::Applied)
             }
             // Another reminder under this id on the primary (D-S10.1).
-            Some(row) if s(&row, "created_at") != s(&after, "created_at") || s(&row, "body") != s(&after, "body") => {
+            Some(row) if !identity && (s(&row, "created_at") != s(&after, "created_at") || s(&row, "body") != s(&after, "body")) => {
                 let new = insert_row(&mut conn, "reminders", &after, &names, Some("id")).await.map_err(err)?;
                 let old = match &id {
                     Value::String(x) => x.clone(),
@@ -1852,7 +1866,11 @@ async fn apply_reminder(pool: &SqlitePool, rec: &nucleus_core::swarm::changes::C
                     (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
                     (x, y) => x.or(y),
                 };
-                let fired_later = s(&after, "last_fired_at") > s(&row, "last_fired_at");
+                // Fix round of S10, M1: no order uses a clock reading of two
+                // machines. A fire advances `next_fire_at` to the next slot of
+                // the reminder's own schedule; the later slot wins (the
+                // primary does not fire again what the returning node fired).
+                let fired_later = s(&after, "next_fire_at").is_some() && s(&after, "next_fire_at") > s(&row, "next_fire_at");
                 if fired_later {
                     merged.insert("last_fired_at".into(), Value::from(s(&after, "last_fired_at")));
                     if let Some(n) = later(s(&row, "next_fire_at"), s(&after, "next_fire_at")) {
@@ -1878,7 +1896,20 @@ async fn apply_reminder(pool: &SqlitePool, rec: &nucleus_core::swarm::changes::C
     }
     .await;
     match &r {
-        Ok(_) => {
+        Ok(a) => {
+            if !identity {
+                let local = match a {
+                    Applied::NewId { new, .. } => Some(serde_json::Map::from_iter([("id".to_string(), Value::from(new.parse::<i64>().unwrap_or(0)))])),
+                    Applied::Applied => Some(rec.key.clone()),
+                    _ => None,
+                };
+                if let (Some(local), Some(o)) = (local, rec.origin.as_ref()) {
+                    if rec.here.as_deref() != Some(o.node.as_str()) {
+                        nucleus_core::swarm::changes::record_origin(&mut conn, "reminders", &local, o, &rec.id).await.map_err(err)?;
+                    }
+                }
+            }
+            nucleus_core::swarm::changes::store_outcome(&mut conn, &rec.id, a).await.map_err(err)?;
             sqlx::query("COMMIT").execute(&mut *conn).await.map_err(err)?;
         }
         Err(_) => {
@@ -1906,6 +1937,9 @@ mod s10_tests {
             before: None,
             after: Some(serde_json::from_value(after).unwrap()),
             for_agent: false,
+            origin: None,
+            refs: Vec::new(),
+            here: None,
         }
     }
 
@@ -1940,8 +1974,10 @@ mod s10_tests {
         assert_eq!(ChangeApplier.apply(d.path(), &rec(Op::Update, 5, after.clone()), RULE).await, Ok(Applied::Applied));
         let (status, next, last) = one(d.path(), "SELECT status, next_fire_at, last_fired_at FROM reminders WHERE id = 5").await;
         assert_eq!((status.as_str(), next.as_deref(), last.as_deref()), ("active", Some("2026-11-21T09:00:00-03:00"), Some("2026-11-20T09:00:10-03:00")));
-        // The same record again: one effect.
-        assert_eq!(ChangeApplier.apply(d.path(), &rec(Op::Update, 5, after), RULE).await, Ok(Applied::Already));
+        // The same record again: its stored outcome (fix round of S10, H2),
+        // one effect.
+        assert_eq!(ChangeApplier.apply(d.path(), &rec(Op::Update, 5, after), RULE).await, Ok(Applied::Applied));
+        assert_eq!(one(d.path(), "SELECT status, next_fire_at, last_fired_at FROM reminders WHERE id = 5").await.1.as_deref(), Some("2026-11-21T09:00:00-03:00"));
     }
 
     /// A reminder the returning node cancelled is cancelled; one the primary
@@ -1971,5 +2007,81 @@ mod s10_tests {
         assert_eq!(one(d.path(), "SELECT body, NULL, NULL FROM reminders WHERE id = 7").await.0, "primary");
         let bad = ChangeApplier.apply(d.path(), &rec(Op::Insert, 9, json!({"id": 9, "body": "x", "status": "weird", "created_at": "r"})), RULE).await;
         assert!(bad.unwrap_err().contains("weird"));
+    }
+}
+
+#[cfg(test)]
+mod s10_fix_tests {
+    //! ADR-049 fix round of S10: H1 (a child row of a reminder that got a new
+    //! id on the primary follows it) and "fired stays fired".
+    use super::*;
+    use nucleus_core::swarm::changes::{Applied, Applier, ChangeRecord, Ident, Origin, RefVal};
+    use nucleus_core::swarm::compare::Op;
+    use serde_json::json;
+
+    fn rec(id: &str, table: &str, op: Op, key: serde_json::Value, after: serde_json::Value) -> ChangeRecord {
+        ChangeRecord {
+            id: id.into(),
+            db: "reminders.db".into(),
+            table: table.into(),
+            op,
+            key: serde_json::from_value(key).unwrap(),
+            before: None,
+            after: Some(serde_json::from_value(after).unwrap()),
+            for_agent: false,
+            origin: None,
+            refs: Vec::new(),
+            here: Some("node-q@0".into()),
+        }
+    }
+
+    async fn ws_with(rows: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool = open(&d.path().join("memory/reminders.db")).await.unwrap();
+        for r in rows {
+            sqlx::query(r).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        d
+    }
+
+    /// The review's H1 timeline: the returning node's reminder 7 collides
+    /// with the primary's reminder 7 and becomes 8; its channel row (sent)
+    /// names reminder 7 as the returning node's row and lands on 8; the
+    /// primary's reminder 7 keeps its own pending channel.
+    #[tokio::test]
+    async fn h1_a_child_row_follows_its_reminder_to_its_new_id() {
+        let d = ws_with(&[
+            "INSERT INTO reminders (id, body, status, next_fire_at, created_at) VALUES (7, 'q own', 'active', '2026-11-21T09:00:00Z', 'cq')",
+            "INSERT INTO reminder_channels (reminder_id, channel, status, attempts) VALUES (7, 'whatsapp-dm', 'pending', 0)",
+        ])
+        .await;
+        let rule = |t: &str| nucleus_core::swarm::rules::rule_of("reminders.db", t).unwrap().rule;
+        let mut r = rec(&"2a".repeat(16), "reminders", Op::Insert, json!({"id": 7}), json!({"id": 7, "body": "p own", "status": "fired", "created_at": "cp"}));
+        r.origin = Some(Origin { node: "node-p@0".into(), key: r.key.clone() });
+        assert_eq!(ChangeApplier.apply(d.path(), &r, rule("reminders")).await, Ok(Applied::NewId { old: "7".into(), new: "8".into() }));
+        let mut c = rec(&"2b".repeat(16), "reminder_channels", Op::Insert, json!({"reminder_id": 7, "channel": "whatsapp-dm"}), json!({"reminder_id": 7, "channel": "whatsapp-dm", "status": "sent", "attempts": 1}));
+        c.origin = Some(Origin { node: "node-p@0".into(), key: c.key.clone() });
+        c.refs = vec![RefVal { column: "reminder_id".into(), target_db: "reminders.db".into(), target_table: "reminders".into(), idents: vec![Ident::Node { node: "node-p@0".into(), key: json!(7) }] }];
+        ChangeApplier.apply(d.path(), &c, rule("reminder_channels")).await.unwrap();
+        let pool = open(&d.path().join("memory/reminders.db")).await.unwrap();
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT reminder_id, status FROM reminder_channels ORDER BY reminder_id").fetch_all(&pool).await.unwrap();
+        pool.close().await;
+        assert_eq!(rows, vec![(7, "pending".to_string()), (8, "sent".to_string())]);
+    }
+
+    /// A one-shot reminder the returning node fired is fired on the primary
+    /// (the primary's `next_fire_at` would fire it again).
+    #[tokio::test]
+    async fn a_fired_reminder_stays_fired() {
+        let d = ws_with(&["INSERT INTO reminders (id, body, one_shot, status, next_fire_at, created_at) VALUES (3, 'b', 1, 'active', '2026-11-20T09:00:00Z', 'c')"]).await;
+        let rule = nucleus_core::swarm::rules::rule_of("reminders.db", "reminders").unwrap().rule;
+        let r = rec(&"2c".repeat(16), "reminders", Op::Update, json!({"id": 3}), json!({"id": 3, "body": "b", "one_shot": 1, "status": "fired", "next_fire_at": null, "created_at": "c"}));
+        ChangeApplier.apply(d.path(), &r, rule).await.unwrap();
+        let pool = open(&d.path().join("memory/reminders.db")).await.unwrap();
+        let s: String = sqlx::query_scalar("SELECT status FROM reminders WHERE id = 3").fetch_one(&pool).await.unwrap();
+        pool.close().await;
+        assert_eq!(s, "fired");
     }
 }

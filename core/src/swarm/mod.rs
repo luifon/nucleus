@@ -31,7 +31,9 @@ pub mod shared;
 pub const TAKEOVER_COMPLETE: bool = false;
 
 /// The load check of [`TAKEOVER_COMPLETE`]. `test_build`: core's own unit
-/// tests and the `test-swarm-incomplete` feature (dev-dependencies only).
+/// tests only (`cfg(test)` is set when this crate's own unit-test executable
+/// is compiled, never when the library is linked into another binary, so no
+/// product build passes it; fix round of S10, H7: no cargo feature does).
 pub fn check_takeover(enabled: bool, test_instance: bool, complete: bool, test_build: bool) -> anyhow::Result<()> {
     if enabled && !test_instance && !complete && !test_build {
         anyhow::bail!(
@@ -43,7 +45,7 @@ pub fn check_takeover(enabled: bool, test_instance: bool, complete: bool, test_b
 
 /// [`check_takeover`] for this build.
 pub fn check_takeover_here(enabled: bool, test_instance: bool) -> anyhow::Result<()> {
-    check_takeover(enabled, test_instance, TAKEOVER_COMPLETE, cfg!(any(test, feature = "test-swarm-incomplete")))
+    check_takeover(enabled, test_instance, TAKEOVER_COMPLETE, cfg!(test))
 }
 
 pub mod rules;
@@ -88,6 +90,9 @@ mod sim_tests;
 #[cfg(test)]
 #[path = "s10/tests.rs"]
 mod s10_tests;
+#[cfg(test)]
+#[path = "s10/fix_tests.rs"]
+mod s10_fix_tests;
 #[cfg(test)]
 #[path = "s11/tests.rs"]
 mod s11_tests;

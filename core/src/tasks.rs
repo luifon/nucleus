@@ -5745,6 +5745,19 @@ mod start_failure_text_tests {
 /// finished, a new task or event is added. Values are checked as any
 /// caller's: a status of the closed list, a task id of the task id form.
 pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    // Fix round of S10, M2: a task the returning node was running is added
+    // as interrupted (its worker is on that node; this node's sweep must not
+    // look for it here).
+    let mut rec = rec.clone();
+    if rec.table == "tasks" && rule != crate::swarm::rules::Rule::Exact {
+        if let Some(a) = rec.after.as_mut() {
+            if a.get("status").and_then(|v| v.as_str()) == Some("running") {
+                a.insert("status".into(), serde_json::Value::from("interrupted"));
+                a.insert("error".into(), serde_json::Value::from("it ran on a node that was cut off; that node returned"));
+            }
+        }
+    }
+    let rec = &rec;
     let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
     let table = rec.table.clone();
     let r = crate::swarm::changes::apply_with(&pool, rec, rule, &move |row| {

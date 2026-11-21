@@ -1244,6 +1244,15 @@ async fn swarm_clone(State(state): State<Arc<NodeState>>, axum::Extension(Caller
         .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response"))
 }
 
+/// ADR-049 fix round of S10, H4: this node's signed take-over hashes for
+/// the calling node of the list.
+async fn swarm_take_over(State(state): State<Arc<NodeState>>, axum::Extension(CallerName(caller)): axum::Extension<CallerName>) -> Response {
+    match crate::swarm::changes::take_over_answer(&state.workspace_root, &caller) {
+        Ok(signed) => Json(serde_json::json!({ "signed": signed })).into_response(),
+        Err((code, why)) => err(StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN), why),
+    }
+}
+
 /// ADR-049 S10: one change record of a returning node, applied here by the
 /// owning module when this node holds a permit; the signed answer.
 async fn swarm_changes(
@@ -1915,6 +1924,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/swarm/clone", post(swarm_clone))
         .route("/v1/swarm/clone/receipt", post(swarm_clone_receipt))
         .route(crate::swarm::changes::ROUTE, post(swarm_changes))
+        .route(crate::swarm::changes::TAKE_OVER_ROUTE, post(swarm_take_over))
         .route(crate::swarm::forward::ROUTE, post(swarm_forward))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))

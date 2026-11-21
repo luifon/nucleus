@@ -57,6 +57,7 @@ pub enum Kind {
     CloneReceipt,
     /// The primary's answer to a change record of a returning node (S10).
     ChangeAnswer,
+    TakeOver,
 }
 
 /// The signature domain of `kind` for `instance`.
@@ -79,6 +80,8 @@ pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
         (Kind::CloneReceipt, Test) => "nucleus-swarm-clone-receipt-test-v1",
         (Kind::ChangeAnswer, Live) => "nucleus-swarm-change-answer-v1",
         (Kind::ChangeAnswer, Test) => "nucleus-swarm-change-answer-test-v1",
+        (Kind::TakeOver, Live) => "nucleus-swarm-take-over-v1",
+        (Kind::TakeOver, Test) => "nucleus-swarm-take-over-test-v1",
     }
 }
 
@@ -240,6 +243,11 @@ pub struct ReconcileCounts {
     pub waiting: u64,
     /// Records closed (applied, kept by a rule, or answered).
     pub closed: u64,
+    /// Fix round of S10, L4: outbound rows whose send is unknown (claimed,
+    /// no send recorded) that the primary sends again: the duplicate ADR-049
+    /// §2.4 accepts, counted.
+    #[serde(default)]
+    pub unknown_sends: u64,
 }
 
 /// The largest validity a decider gives or accepts in its settings (review
@@ -547,6 +555,26 @@ pub struct ChangeAnswer {
 
 impl Message for ChangeAnswer {
     const KIND: Kind = Kind::ChangeAnswer;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
+/// Fix round of S10, H4: the content hashes of the files `node` took over
+/// with (per shared database) in `term`, for the returning node `to`,
+/// signed with `node`'s reporter key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeOver {
+    pub node: String,
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    pub term: u64,
+    pub hashes: std::collections::BTreeMap<String, String>,
+}
+
+impl Message for TakeOver {
+    const KIND: Kind = Kind::TakeOver;
     fn instance_kind(&self) -> InstanceKind {
         self.instance_kind
     }

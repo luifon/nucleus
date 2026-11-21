@@ -642,9 +642,10 @@ pub async fn record_writes(conn: &mut sqlx::SqliteConnection, id: &str, command:
     .execute(&mut *conn)
     .await?;
     let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ?1 AND sql NOT LIKE 'CREATE VIRTUAL%'",
+        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ?1 AND name <> ?2 AND sql NOT LIKE 'CREATE VIRTUAL%'",
     )
     .bind(REQUEST_TABLE)
+    .bind(super::rules::ORIGINS_TABLE)
     .fetch_all(&mut *conn)
     .await?;
     let now = chrono::Utc::now().timestamp_millis();

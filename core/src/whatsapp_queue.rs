@@ -1068,8 +1068,11 @@ pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::Ch
     settle(&mut rec, rule);
     if rec.table == "outbound_queue" {
         if let Some(after) = rec.after.as_mut() {
-            let sent = after.get("status").and_then(|v| v.as_str()) == Some("sent");
-            if !sent {
+            // Claimed with no recorded send (`in_flight`): the send is
+            // unknown, the row is added as pending with its claim cleared.
+            // `failed` (the returning node's drain gave up, fix round of
+            // S10, L2) and `sent` stay as they are.
+            if after.get("status").and_then(|v| v.as_str()) == Some("in_flight") {
                 after.insert("status".into(), serde_json::Value::from("pending"));
                 after.insert("in_flight_at".into(), serde_json::Value::Null);
             }
@@ -1079,7 +1082,7 @@ pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::Ch
     let table = rec.table.clone();
     let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &move |row| {
         if table == "outbound_queue" {
-            crate::swarm::changes::check_state(row, "status", &["pending", "sending", "failed", "sent"])?;
+            crate::swarm::changes::check_state(row, "status", &["pending", "in_flight", "failed", "sent"])?;
             if row.get("target").and_then(|v| v.as_str()).is_none_or(|t| t.trim().is_empty()) {
                 return Err("an outbound row names no target".into());
             }

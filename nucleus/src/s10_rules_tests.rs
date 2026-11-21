@@ -102,3 +102,126 @@ fn every_rule_has_a_reason_and_a_row_in_the_notes() {
     }
 }
 
+
+/// Every column of every shared table: (db, table) → [(column, declared
+/// reference target table)]. The WhatsApp package's `CREATE TABLE`
+/// statements are run on a scratch file.
+pub(crate) async fn all_columns(d: &Path) -> BTreeMap<(String, String), Vec<(String, Option<String>)>> {
+    let mut out: BTreeMap<(String, String), Vec<(String, Option<String>)>> = BTreeMap::new();
+    let shared: BTreeSet<&str> = nucleus_core::swarm::shared::shared_names().collect();
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (i, s) in crate::schemas::ALL.iter().enumerate() {
+        let name = s.db.trim_start_matches("memory/");
+        if !shared.contains(name) {
+            continue;
+        }
+        let path = d.join(format!("c{i}-{name}"));
+        let pool = nucleus_core::db::open(&path).await.unwrap();
+        nucleus_core::migrate::migrate_steps(&pool, s.migrations).await.unwrap();
+        pool.close().await;
+        files.push((name.to_string(), path));
+    }
+    let ws = d.join("cws");
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    nucleus_core::whatsapp_queue::open(&ws).await.unwrap().close().await;
+    files.push(("whatsapp.db".into(), ws.join("memory/whatsapp.db")));
+    // The WhatsApp package's statements.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../messaging/whatsapp/src");
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let p = e.path();
+        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
+        if !fname.ends_with(".ts") || fname.contains(".test.") {
+            continue;
+        }
+        let db = if fname.starts_with("docstore") { "documents.db" } else if fname == "jobs.ts" { "jobs.db" } else { "whatsapp.db" };
+        let text = std::fs::read_to_string(&p).unwrap();
+        let path = d.join(format!("ts-{fname}.db"));
+        let pool = nucleus_core::db::open(&path).await.unwrap();
+        let mut rest = text.as_str();
+        while let Some(i) = rest.find("CREATE TABLE ") {
+            let tail = &rest[i..];
+            // The statement up to its matching closing parenthesis.
+            let mut depth = 0;
+            let mut end = None;
+            for (k, c) in tail.char_indices() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(k + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = end {
+                let stmt = tail[..e].replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE IF NOT EXISTS").replace("${", "x_");
+                let stmt = stmt.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1).replace("IF NOT EXISTS IF NOT EXISTS", "IF NOT EXISTS");
+                let _ = sqlx::query(&stmt).execute(&pool).await;
+            }
+            rest = &rest[i + 1..];
+        }
+        pool.close().await;
+        files.push((db.to_string(), path));
+    }
+    for (db, path) in files {
+        let pool = nucleus_core::db::open_read_only(&path).await.unwrap();
+        let tables: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'").fetch_all(&pool).await.unwrap();
+        for t in tables {
+            if nucleus_core::swarm::rules::ignored(&t) || t == "t" {
+                continue;
+            }
+            let cols: Vec<String> = sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{t}')")).fetch_all(&pool).await.unwrap_or_default();
+            let fks: Vec<(String, String)> = sqlx::query_as(&format!("SELECT \"from\", \"table\" FROM pragma_foreign_key_list('{t}')")).fetch_all(&pool).await.unwrap_or_default();
+            let e = out.entry((db.clone(), t.clone())).or_default();
+            for c in cols {
+                if e.iter().any(|(x, _)| *x == c) {
+                    continue;
+                }
+                let fk = fks.iter().find(|(f, _)| *f == c).map(|(_, to)| to.clone());
+                e.push((c, fk));
+            }
+        }
+        pool.close().await;
+    }
+    out
+}
+
+/// Fix round of S10 (H1, H6, M2): every column that a declared key or its
+/// name marks as a reference is in `rules::REFS` or `rules::NOT_REFS`, every
+/// declared foreign key is in `REFS`, and every column whose name marks it as
+/// machine-local is in `MACHINE_LOCAL` or `NOT_MACHINE_LOCAL`. Candidates
+/// come from the schemas: declared foreign keys and the names `*_id`,
+/// `*_ids`, `*_ref`, `*_by`, `*_key`; the ids a scan cannot find (inside
+/// JSON or prefixed text) are listed in `REFS` by hand (`news.briefs.item_ids`,
+/// `intake.assignments.started_ref`, `item_key`).
+#[tokio::test]
+async fn every_reference_and_machine_local_column_is_listed() {
+    use nucleus_core::swarm::rules::{MACHINE_LOCAL, NOT_MACHINE_LOCAL, NOT_REFS, REFS};
+    let d = tempfile::tempdir().unwrap();
+    let mut missing = Vec::new();
+    for ((db, t), cols) in all_columns(d.path()).await {
+        for (c, fk) in cols {
+            let n = c.as_str();
+            let listed = REFS.iter().any(|r| r.db == db && r.table == t && r.column == n);
+            if let Some(target) = &fk {
+                if !REFS.iter().any(|r| r.db == db && r.table == t && r.column == n && r.target_table == target) {
+                    missing.push(format!("{db}:{t}.{c} (declared reference to {target}) is not in REFS"));
+                }
+                continue;
+            }
+            let named = n.ends_with("_id") || n.ends_with("_ids") || n.ends_with("_ref") || n.ends_with("_by") || n.ends_with("_key");
+            let excused = NOT_REFS.iter().any(|(k, _)| *k == n || *k == format!("{t}.{c}"));
+            if named && !listed && !excused {
+                missing.push(format!("{db}:{t}.{c} looks like a reference and is in neither REFS nor NOT_REFS"));
+            }
+            let local = ["pid", "tmux", "window", "transcript", "socket"].iter().any(|w| n.contains(w)) || n.ends_with("session_id") || n.ends_with("_path");
+            let in_local = MACHINE_LOCAL.iter().any(|(dd, tt, cs)| *dd == db && *tt == t && cs.contains(&n));
+            let not_local = NOT_MACHINE_LOCAL.iter().any(|(k, _)| *k == n);
+            if local && !in_local && !not_local {
+                missing.push(format!("{db}:{t}.{c} looks machine-local and is in neither MACHINE_LOCAL nor NOT_MACHINE_LOCAL"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}

@@ -10029,11 +10029,11 @@ message and fires no reminder.
 | reminders.db | `reminders` | later state (reminder) | a fired or cancelled reminder stays so; a new reminder is added (a new id if the primary used its id) |
 | reminders.db | `reminder_fires` | both kept | the history of fires of both nodes |
 | reminders.db | `reminder_channels` | later state (pending < failed < sent) | a channel sent stays sent |
-| tasks.db | `tasks` | later state (queued < running < done < failed < cancelled < interrupted) | a finished task stays finished; a new task is added |
+| tasks.db | `tasks` | later state (queued < running < interrupted < done = failed = cancelled) | a finished task stays finished (it wins over the primary's "interrupted"; between two finished states the primary's stays); a running task arrives interrupted; a new task is added |
 | tasks.db | `task_events` | both kept | the events of both nodes |
 | tasks.db | `task_links` | both kept | links of both nodes |
 | tasks.db | `task_outbox` | later state (pending < failed < delivered) | a delivered result stays delivered |
-| whatsapp.db | `outbound_queue` | later state (pending < sending < failed < sent) | a sent message stays sent; a row whose send is unknown is added as not sent (ADR §2.4 accepts a rare duplicate) |
+| whatsapp.db | `outbound_queue` | later state (pending < in_flight < failed < sent) | a sent message stays sent; a row whose send is unknown is added as not sent (ADR §2.4 accepts a rare duplicate) |
 | whatsapp.db | `seen_messages` | both kept | the union: a message seen on either node is seen |
 | whatsapp.db | `sent_messages` | both kept | the union of sent message ids |
 | whatsapp.db | `session_inbox` | primary wins | messages typed into the old primary's sessions, which ended |
@@ -10734,6 +10734,151 @@ every machine and does nothing; the distiller runs as before; the receipt
 store's migration 6 runs only where the swarm store is opened. A live
 instance with `[swarm] enabled = true` no longer loads (the interlock).
 Both nodes need this build for the clone nonce.
+
+## Package S10, fix round
+
+The review of S10 and the S6 fix round (seven high, four medium and eight
+low findings) is fixed in one commit. The property the fix round keeps: for
+any sequence of cut-offs, take-overs and returns between two nodes, a row
+never becomes two rows by travelling between nodes, no change is lost, every
+reference still names the row it named, and an act that one node recorded as
+done is not done again by another, except the one duplicate ADR-049 §2.4
+accepts (an outbound row whose send is unknown).
+
+### Row identity: origins and generations (H1, H5, H6)
+
+- Every applied row keeps its origin in the same transaction, in the
+  database's own table `swarm_row_origins` (table, key here, origin node,
+  origin key, record id). It is kept as long as the database and it is
+  "primary wins" (never sent; a record carries its row's origin):
+
+| * | `swarm_row_origins` | primary wins | each node's own record of where the rows it applied came from |
+
+- An origin names the node as `<name>@<generation>`. The generation is a
+  machine-local counter (`memory/swarm/generation.json`) that increases once
+  per return when the return moves the node's files aside. A key of a row is
+  valid only while its node serves the same files: after a return the node's
+  new files have other rows under the old keys. The property test found this:
+  without the generation, a row of a node's second return was resolved through
+  the mapping of its first return and replaced another row.
+- A record carries its origin (the sender's own row: the sender at its
+  generation; a row the sender applied from another node: that node's origin)
+  and its references (`rules::REFS`) as identities: `base` (a row both had at
+  the base, the same key on both) or `node` (a row first written by a node,
+  with its key there). The primary resolves each reference through its
+  origins table, in the target's own database (also across databases). A
+  reference to a row that has not arrived refuses the record for now; it is
+  sent again (records go in dependency order, `rules::depth`).
+- A record whose origin is the node it is sent to, or a row applied there
+  before from the same origin, is that row: never a new row; the table's rule
+  decides an update; a row removed there since is not brought back.
+- With no certain base, a row that is the same in the primary's copy (every
+  column both have, machine-local columns aside) is a `base` row.
+
+**Reference columns.** `rules::REFS` lists 80 reference columns: foreign
+keys, cross-database ids (for example `tasks.delivery_ref` → whatsapp.db
+`outbound_queue`, `skill_uses.task_id` → tasks.db), ids in text with a prefix
+(`started_ref`: `task:`/`run:`), id lists in JSON (`briefs.item_ids`), numbers
+in text (`item_key`) and references that depend on another column
+(`suggestion_id` by `target_kind`). `rules::NOT_REFS` lists 36 columns that
+look like references and are not (external ids, actor words). The test
+`every_reference_and_machine_local_column_is_listed` finds candidates from
+every shared table's schema (migrations, the Rust queue tables and the
+TypeScript `CREATE TABLE` statements): every declared foreign key (it must
+be listed with its target), and every column whose name ends in `_id`,
+`_ids`, `_ref`, `_by` or `_key`; a candidate in neither list fails it. The
+machine-local candidates are the columns whose name contains `pid`, `tmux`,
+`window`, `transcript` or `socket`, or ends in `session_id` or `_path`.
+
+**Machine-local columns (M2).** Never applied, stripped from a record before
+it is applied (`rules::MACHINE_LOCAL`, 9 columns in 5 tables): tasks.db
+`tasks` (`runner_pid`, `tmux_window`, `session_id`, `transcript_path`);
+jobs.db `jobs` (`tmux_window`, `session_id`); chat.db `obsidian_chats`
+(`claude_session_id`); whatsapp.db `outbound_queue` (`media_path`); work.db
+`items` (`clone_path`). `rules::NOT_MACHINE_LOCAL` lists the columns with such
+names that are not.
+
+### The base (H4, M3)
+
+When an answer first names a node it copies its replicas (the promotion copy)
+and records each one's content hash in `memory/swarm/take-over.json`. A
+returning node asks the primary for these hashes over the signed route
+`POST /v1/swarm/take-over` (body `{}`, answer `wire::TakeOver`, checked for
+its node and receiver). It uses as base its own file with that hash: the
+promotion copy, a kept file, a candidate, or a candidate whose receipt never
+came (kept under `sent/<peer>/unconfirmed/` until a later confirmed transfer).
+The match is copied to `memory/swarm/return-base/` and frozen for the return.
+With no match there is no certain base: the node waits for the primary's copy,
+every database waits with it (references are identified across databases),
+and every difference goes to the agent and the operator; nothing is re-added
+automatically. A table whose rule sends nothing (the schema ledger,
+counters) sends nothing in either case, and the request table keeps its rule
+(a request id names one request on every node); the property test found
+both. Each
+return compares each database once (M3).
+
+### The rest
+
+- H2: the primary stores each record's complete outcome, with its mapping, in
+  the request table (prefix `swarm-change:`) in the apply's transaction; a
+  repeat answers the same outcome.
+- H3: a returning node that is named closes its open records as superseded and
+  ends its return without moving a file (its own files serve). Records the
+  other node already applied stay applied; the rows they changed travel back
+  as that node's records when it returns.
+- H7: the build feature that turned the interlock off is removed. Integration
+  tests use test instances (`nucleus/tests/common`); `interlock_it` asserts
+  that the binary built with all targets refuses `[swarm] enabled = true` in a
+  workspace that is not a test instance.
+- M1, the orders: tasks `queued < running < interrupted < done = failed =
+  cancelled` (a finished state is never replaced; "interrupted" is the
+  primary's estimate, so a finished state wins over it); outbound rows
+  `pending < in_flight < failed < sent`; reminders by their schedule slot
+  (`next_fire_at`), never by wall-clock times of two machines; a one-shot
+  fired stays fired. The rows:
+
+| tasks.db | `tasks` | later state (queued < running < interrupted < done = failed = cancelled) | see above |
+| whatsapp.db | `outbound_queue` | later state (pending < in_flight < failed < sent) | an unknown send (`in_flight`) becomes pending once; failed stays failed (L2) |
+
+- M4: the last step is journalled (`memory/swarm/return-end.json`); a crash
+  inside it is completed by the next step; "may be primary" is reported only
+  after every moved database's clone was received and verified.
+- L1 base copies by temporary file and rename; L3 a column only one file has
+  is not a difference; L4 the report counts unknown sends
+  (`ReconcileCounts.unknown_sends`); L5 the route limits records per sending
+  node per minute; L6 the stored outcome; L7 the TypeScript stores set WAL
+  only in `openGatedDb`, after the role check allowed the write.
+
+### Tests
+
+H1 `store::s10_fix_tests::h1_a_child_row_follows_its_reminder_to_its_new_id`;
+H2 and H6 `swarm::s10_fix_tests::h6_a_reference_across_databases_is_resolved_on_the_primary`;
+H3 `swarm::s10_tests::h3_a_node_named_again_supersedes_its_records`;
+H4 `swarm::s10_tests::the_base_is_the_file_the_primary_took_over_with`;
+H5 `swarm::s10_fix_tests::h5_a_row_whose_origin_is_this_node_is_not_added_again`;
+H7 `interlock_it`; M1 and M2 `swarm::s10_fix_tests::m1_a_finished_task_wins_over_interrupted`;
+M3 `m3_one_comparison_per_return`; M4 `m4_the_last_step_is_completed_from_its_journal`;
+"fired stays fired" `store::s10_fix_tests::a_fired_reminder_stays_fired`.
+
+**The property test** (`swarm::s10_tests::the_property_over_random_cut_offs_and_returns`):
+seeded and reproducible, two nodes with whatsapp.db and tasks.db and the real
+rules. Each run has 30 random steps: writes (outbound rows, tasks that name
+them through `delivery_ref`, rows marked sent), clones with one receipt in
+three lost, cut-offs with a take-over, returns stepped one to three records
+at a time, and a returning node named again. The agent's runs are 0, so held
+records go to a simulated operator, who keeps both rows when the tokens
+differ, applies the returning version of the same row, and keeps the
+primary's row against a delete. Afterwards every return is completed and the
+primary clones to the other node. It asserts: every written row once on the
+primary, every task's reference names its own row, both files equal. Normal
+count 25 runs; `NUCLEUS_PROPERTY_CASES=<n>` for the larger count.
+
+**Not covered.** Three nodes; jobs.db, reminders.db, work.db and the other
+databases in the property test (they have their own tests); a crash between
+an act and its record inside the owning modules (the property test cuts off
+between steps only); returns with no certain base are decided by the
+simulated operator, so the property there depends on the operator's choices,
+as the ruling states.
 
 ## Package S11: reconciliation by an agent
 

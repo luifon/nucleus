@@ -193,6 +193,8 @@ pub enum Route {
     SwarmCloneReceipt,
     /// ADR-049 S10: a returning node's change record.
     SwarmChanges,
+    /// ADR-049 fix round of S10, H4: the primary's take-over hashes.
+    SwarmTakeOver,
     /// ADR-049 S4b: a worker's command forwarded to the primary.
     SwarmForward,
 }
@@ -273,6 +275,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("POST", "/v1/swarm/clone") => return Some(Route::SwarmClone),
         ("POST", "/v1/swarm/clone/receipt") => return Some(Route::SwarmCloneReceipt),
         ("POST", crate::swarm::changes::ROUTE) => return Some(Route::SwarmChanges),
+        ("POST", crate::swarm::changes::TAKE_OVER_ROUTE) => return Some(Route::SwarmTakeOver),
         ("POST", crate::swarm::forward::ROUTE) => return Some(Route::SwarmForward),
         _ => {}
     }
@@ -392,6 +395,12 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
     // ADR-049 S10: a change record names a shared database and a table
     // whose rule sends; the primary checks it again and applies it through
     // the owning module.
+    if matches!(route, Route::SwarmTakeOver) {
+        if req.body.trim() != "{}" || req.task_id.is_some() {
+            bail!("the take-over request carries nothing");
+        }
+        return Ok(());
+    }
     if matches!(route, Route::SwarmChanges) {
         let r: crate::swarm::changes::ChangeRecord = serde_json::from_str(&req.body).context("the change record is not one")?;
         if crate::swarm::shared::shared_name(&r.db).is_none() || !crate::swarm::rules::rule_of(&r.db, &r.table).is_some_and(|t| t.rule.sends()) {

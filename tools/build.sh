@@ -129,8 +129,6 @@ for arg in "$@"; do
     --no-job-check) JOB_CHECK_ON=0 ;;
     --release|-r|--profile|--profile=*)
       echo "✖ $arg: build.sh chooses the cargo profile (install-build)" >&2; exit 2 ;;
-    *test-swarm-incomplete*)
-      echo "✖ $arg: test-swarm-incomplete is for the swarm's tests only (ADR-049 fix round of S6, N2)" >&2; exit 2 ;;
     *) CARGO_ARGS+=("$arg") ;;
   esac
 done

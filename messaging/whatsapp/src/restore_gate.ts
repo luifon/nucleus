@@ -255,5 +255,10 @@ export function openGatedDb(
     db.close();
     onClosed(why);
   }
+  // Fix round of S10, L7 (as `core/src/db.rs`): the write-ahead log is set
+  // only here, after the role check let this node write the file; a node
+  // that may not write never puts a replica back in WAL mode (the receiver
+  // refuses an install of a file in that mode).
+  db.exec(`PRAGMA journal_mode = WAL;`);
   return root === null ? db : guardWrites(db, root, dbPath);
 }

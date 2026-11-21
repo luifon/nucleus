@@ -313,6 +313,16 @@ impl NodeClient {
         resp.upgrade().await.with_context(|| format!("taking over the connection to node {}", self.peer.name))
     }
 
+    /// ADR-049 fix round of S10, H4: this node's signed take-over hashes.
+    pub async fn swarm_take_over(&self) -> Result<crate::swarm::wire::Signed> {
+        #[derive(serde::Deserialize)]
+        struct Back {
+            signed: crate::swarm::wire::Signed,
+        }
+        let back: Option<Back> = self.call(reqwest::Method::POST, crate::swarm::changes::TAKE_OVER_ROUTE, Some(serde_json::json!({})), Duration::from_secs(15)).await?;
+        back.map(|b| b.signed).with_context(|| format!("node {} answered no take-over hashes", self.peer.name))
+    }
+
     /// ADR-049 S10: send one change record of our return to this node (the
     /// primary); its signed answer.
     pub async fn swarm_change(&self, rec: &crate::swarm::changes::ChangeRecord) -> Result<crate::swarm::wire::Signed> {

@@ -35,7 +35,7 @@ fn node_ws(name: &str, kd: &SigningKey, rate: u32) -> (tempfile::TempDir, Signin
     std::fs::write(
         d.path().join("nucleus.toml"),
         format!(
-            "[swarm]\nenabled = true\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\nkey_file = \"{}\"\nreconcile_rate = {rate}\nreport_every = \"2s\"\nsend_margin = \"1s\"\nrequest_timeout = \"1s\"\ncontrol_tick_max = \"1s\"\nact_max = \"1s\"\n[nodes]\nname = \"{name}\"\n",
+            "[swarm]\nenabled = true\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\nkey_file = \"{}\"\nreconcile_rate = {rate}\nreconcile_agent_runs = 0\nheld_every = \"1s\"\nreport_every = \"2s\"\nsend_margin = \"1s\"\nrequest_timeout = \"1s\"\ncontrol_tick_max = \"1s\"\nact_max = \"1s\"\n[nodes]\nname = \"{name}\"\n",
             kd.public_key_b64(),
             key_file.display()
         ),
@@ -168,7 +168,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
     let k: Map<String, Value> = serde_json::from_value(key).unwrap();
     let a: Option<Map<String, Value>> = after.map(|v| serde_json::from_value(v).unwrap());
     let id: String = format!("{:032x}", rand_u128());
-    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false }
+    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, origin: None, refs: Vec::new(), here: None }
 }
 
 fn rand_u128() -> u128 {
@@ -227,39 +227,65 @@ async fn each_rule_applies_as_stated() {
 
 // ── the base per way of becoming returning ───────────────────────────────
 
-/// Cut off as primary: the kept file for the new primary. Demoted after
-/// serving as the node that took over: the promotion copy when it is newer
-/// than any kept file. A node whose kept file's receipt was never
-/// confirmed: the last confirmed kept file (the unconfirmed candidate is
-/// never kept). After a reboot: the same files (they are on disk). No file:
-/// none, and the primary's copy once it arrived.
-#[test]
-fn the_base_for_each_way_of_becoming_returning() {
+/// Fix round of S10, H4: the base is the file of this node whose content
+/// hash equals the hash of the file the current primary took over with: a
+/// kept file, a candidate whose receipt never came (the primary may have
+/// installed it), or the promotion copy; frozen at the first comparison.
+/// No equal hash: no certain base (the primary's copy when it arrived, else
+/// none).
+#[tokio::test]
+async fn the_base_is_the_file_the_primary_took_over_with() {
     let d = tempfile::tempdir().unwrap();
     let ws = d.path();
+    let mk = |p: PathBuf, rows: &'static [&'static str]| async move {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut st = vec!["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"];
+        st.extend_from_slice(rows);
+        sql(&p, &st).await;
+        fold(&p).await;
+        super::receive::content_sha256(&p).unwrap()
+    };
     let kept = ws.join(super::clone::SENT_DIR).join("node-b/tasks.db");
+    let unconfirmed = ws.join(super::clone::SENT_DIR).join("node-b").join(super::clone::UNCONFIRMED_DIR).join("tasks.db");
     let promo = ws.join(super::clone::BASE_DIR).join("tasks.db");
+    let hk = mk(kept.clone(), &["INSERT INTO t VALUES (1, 'kept')"]).await;
+    let hu = mk(unconfirmed.clone(), &["INSERT INTO t VALUES (1, 'kept'), (2, 'sent, receipt lost')"]).await;
+    let hp = mk(promo.clone(), &["INSERT INTO t VALUES (9, 'promotion')"]).await;
+    let frozen = ws.join(changes::RETURN_BASE_DIR).join("tasks.db");
+    // No hash from the primary: no certain base.
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", None).unwrap(), Base::None);
+    // The receipt was lost after the peer installed the candidate.
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", Some(&hu)).unwrap(), Base::Kept(frozen.clone()));
+    assert_eq!(super::receive::content_sha256(&frozen).unwrap(), hu, "the unconfirmed candidate");
+    // Frozen for the return: a later call keeps it.
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", Some(&hk)).unwrap(), Base::Kept(frozen.clone()));
+    assert_eq!(super::receive::content_sha256(&frozen).unwrap(), hu);
+    std::fs::remove_dir_all(ws.join(changes::RETURN_BASE_DIR)).unwrap();
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", Some(&hk)).unwrap(), Base::Kept(frozen.clone()));
+    assert_eq!(super::receive::content_sha256(&frozen).unwrap(), hk, "the confirmed kept file");
+    std::fs::remove_dir_all(ws.join(changes::RETURN_BASE_DIR)).unwrap();
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", Some(&hp)).unwrap(), Base::Kept(frozen.clone()));
+    assert_eq!(super::receive::content_sha256(&frozen).unwrap(), hp, "the promotion copy");
+    std::fs::remove_dir_all(ws.join(changes::RETURN_BASE_DIR)).unwrap();
+    // A hash none of its files has: the primary's copy when it arrived.
     let copy = ws.join(changes::COMPARE_DIR).join("tasks.db");
-    assert_eq!(changes::base_for(ws, "node-b", "tasks.db"), Base::None);
-    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(&copy, b"c").unwrap();
-    assert_eq!(changes::base_for(ws, "node-b", "tasks.db"), Base::PrimaryCopy(copy.clone()));
-    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
-    std::fs::write(&kept, b"k").unwrap();
-    assert_eq!(changes::base_for(ws, "node-b", "tasks.db"), Base::Kept(kept.clone()));
-    // An unconfirmed candidate is not a base.
-    std::fs::create_dir_all(kept.parent().unwrap().join(super::clone::CANDIDATE_DIR)).unwrap();
-    std::fs::write(kept.parent().unwrap().join(super::clone::CANDIDATE_DIR).join("tasks.db"), b"x").unwrap();
-    assert_eq!(changes::base_for(ws, "node-b", "tasks.db"), Base::Kept(kept.clone()));
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::create_dir_all(promo.parent().unwrap()).unwrap();
-    std::fs::write(&promo, b"p").unwrap();
-    assert_eq!(changes::base_for(ws, "node-b", "tasks.db"), Base::Promotion(promo.clone()), "the newer agreed file");
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::write(&kept, b"k2").unwrap();
-    assert_eq!(changes::base_for(ws, "node-b", "tasks.db"), Base::Kept(kept.clone()));
-    // Another primary: its own kept file or the promotion copy.
-    assert_eq!(changes::base_for(ws, "node-c", "tasks.db"), Base::Promotion(promo));
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", Some(&"f".repeat(64))).unwrap(), Base::None);
+    mk(copy.clone(), &[]).await;
+    assert_eq!(changes::base_by_hash(ws, "tasks.db", Some(&"f".repeat(64))).unwrap(), Base::PrimaryCopy(copy));
+}
+
+/// The take-over hashes a primary answers: its replicas' content hashes
+/// at the moment it was named (as `state::store_answer_with` records them).
+fn record_take_over(ws: &Path) {
+    let mut hashes = std::collections::BTreeMap::new();
+    for db in super::shared::shared_names() {
+        let p = ws.join("memory").join(db);
+        if p.exists() {
+            hashes.insert(db.to_string(), super::receive::content_sha256(&p).unwrap());
+        }
+    }
+    std::fs::create_dir_all(ws.join("memory/swarm")).unwrap();
+    std::fs::write(ws.join(changes::TAKE_OVER_FILE), serde_json::to_vec(&json!({"term": 4, "hashes": hashes})).unwrap()).unwrap();
 }
 
 /// The promotion copy is made when an answer first names this node.
@@ -302,6 +328,7 @@ impl Pair {
             std::fs::copy(pair.p.path().join("memory/tasks.db"), to).unwrap();
         }
         pair.name_q(4);
+        record_take_over(pair.q.path());
         super::beat::record(pair.q.path(), super::beat::Beat::Generations);
         // P wrote as primary in term 3 and is returning.
         std::fs::write(pair.p.path().join(state::WROTE_FILE), br#"{"terms":[3]}"#).unwrap();
@@ -340,7 +367,20 @@ async fn schema_into(ws: &Path, db: &str) {
 }
 
 async fn fold(path: &Path) {
-    sql(path, &["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"]).await;
+    use sqlx::{ConnectOptions, Connection};
+    use std::str::FromStr;
+    // A journal-mode change needs the file to itself; under many parallel
+    // tests a closing connection of the same test can still hold it.
+    for _ in 0..50 {
+        let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display())).unwrap().busy_timeout(Duration::from_secs(5)).connect().await.unwrap();
+        let ok = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut c).await.is_ok() && sqlx::query("PRAGMA journal_mode = DELETE").execute(&mut c).await.is_ok();
+        c.close().await.unwrap();
+        if ok {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{} stayed locked", path.display());
 }
 
 /// Sends a record by calling the primary's side directly (the route's code
@@ -363,6 +403,10 @@ impl Sender for Direct {
             anyhow::bail!("the answer was lost");
         }
         Ok(signed)
+    }
+    async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
+        let ws = self.primaries.iter().find(|(n, _)| n == primary).map(|(_, w)| w.clone()).ok_or_else(|| anyhow::anyhow!("unknown primary"))?;
+        changes::take_over_answer(&ws, "node-p").map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))
     }
 }
 
@@ -443,11 +487,11 @@ async fn a_refused_record_stays_open_and_the_others_close() {
     .expect("time limit");
 }
 
-/// The primary changes during the reconciliation: the open records go to
-/// the new primary. The node named again while it holds open records
-/// serves and keeps them (nothing is sent while it is named).
+/// The primary changes during the reconciliation: the records not yet
+/// applied go to the new primary, which took over with the old primary's
+/// file (the base, by hash, was frozen at the first comparison).
 #[tokio::test]
-async fn the_primary_changes_and_the_node_is_named_again() {
+async fn the_primary_changes_during_the_return() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let pair = Pair::new(50).await;
         let p = pair.p.path();
@@ -455,18 +499,15 @@ async fn the_primary_changes_and_the_node_is_named_again() {
             sql(&p.join("memory/tasks.db"), &[&task_row(&format!("dddddddddddddddddddddddddddddd{i:02}"), "done")]).await;
         }
         let local = pair.p_local();
-        // Named again: it serves and keeps its records.
-        let n = pair.nodes();
-        role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-p"), 5, &n)).unwrap();
         let sender = direct(&pair);
-        assert_eq!(changes::step(p, &local, &sender, 2).await.unwrap(), Stepped::Holding);
-        assert!(sender.sent.lock().unwrap().is_empty());
-        // Another node, node-r (with node-q's files), is named in term 6.
+        assert!(matches!(changes::step(p, &local, &sender, 2).await.unwrap(), Stepped::Sent { sent: 2, .. }));
+        // node-r takes over with node-q's file (two of the four applied).
         let (r, kr) = node_ws("node-r", &pair.kd, 50);
         std::fs::copy(pair.q.path().join("memory/tasks.db"), r.path().join("memory/tasks.db")).unwrap();
         let nodes = vec![("node-p", &pair.kp), ("node-q", &pair.kq), ("node-r", &kr)];
         role::store(r.path(), &answer_now(r.path(), &pair.kd, "node-r", Some("node-r"), 6, &nodes)).unwrap();
         super::beat::record(r.path(), super::beat::Beat::Generations);
+        record_take_over(r.path());
         role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-r"), 6, &nodes)).unwrap();
         let sender = Direct { primaries: vec![("node-r".into(), r.path().to_path_buf())], lose: Mutex::new(0), sent: Mutex::new(vec![]) };
         let mut ended = false;
@@ -477,11 +518,67 @@ async fn the_primary_changes_and_the_node_is_named_again() {
             }
         }
         assert!(ended);
-        assert!(sender.sent.lock().unwrap().iter().all(|(to, _)| to == "node-r"), "every record went to the new primary");
-        assert_eq!(scalar(&r.path().join("memory/tasks.db"), "SELECT COUNT(*) FROM tasks WHERE id LIKE 'dddddddddddddd%'").await, 4);
+        assert!(sender.sent.lock().unwrap().iter().all(|(to, _)| to == "node-r"));
+        assert_eq!(scalar(&r.path().join("memory/tasks.db"), "SELECT COUNT(*) FROM tasks WHERE id LIKE 'dddddddddddddd%'").await, 4, "each once");
     })
     .await
     .expect("time limit");
+}
+
+/// Fix round of S10, H3 (the review's timeline): a returning node that is
+/// named again closes its open records as superseded and ends its return
+/// (its own file is the copy that serves); a row it then records as sent
+/// is sent to the next primary once, as one row, when it returns again: no
+/// pending copy, no second row.
+#[tokio::test]
+async fn h3_a_node_named_again_supersedes_its_records() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let pair = Pair::new(50).await;
+        let p = pair.p.path();
+        let local = pair.p_local();
+        // P (returning) has an outbound row 41, pending, in its records.
+        schema_into(p, "whatsapp.db").await;
+        schema_into(pair.q.path(), "whatsapp.db").await;
+        for (to, f) in [(p.join(super::clone::SENT_DIR).join("node-q/whatsapp.db"), p.join("memory/whatsapp.db"))] {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(f, to).unwrap();
+        }
+        record_take_over(pair.q.path());
+        let w = p.join("memory/whatsapp.db");
+        sql(&w, &["INSERT INTO outbound_queue (id, target, body, source, enqueued_at, status) VALUES (41, 't', 'from p', 's', 'now', 'pending')"]).await;
+        let sender = direct(&pair);
+        changes::compute(p, "node-p", &take_over_of(pair.q.path())).await.unwrap();
+        // P is named: its records are closed as superseded, the return ends.
+        let n = pair.nodes();
+        role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-p"), 5, &n)).unwrap();
+        assert!(matches!(changes::step(p, &local, &sender, 100).await.unwrap(), Stepped::Superseded { .. }));
+        assert!(state::returning(p).unwrap().is_none());
+        assert!(sender.sent.lock().unwrap().is_empty(), "nothing of the old snapshot was sent");
+        // P serves and sends row 41 (recorded as sent); then node-q is named
+        // again and P returns: one record, the row as sent.
+        sql(&w, &["UPDATE outbound_queue SET status = 'sent', sent_at = 'now' WHERE id = 41"]).await;
+        std::fs::write(p.join(state::WROTE_FILE), br#"{"terms":[5]}"#).unwrap();
+        std::fs::write(p.join(state::RETURNING_FILE), br#"{"since_term":6,"primary":"node-q","wrote_terms":[5],"at_wall":0}"#).unwrap();
+        pair.name_q(6);
+        let mut ended = false;
+        for _ in 0..5 {
+            if changes::step(p, &local, &sender, 100).await.unwrap() == Stepped::Ended {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        let q = pair.q.path().join("memory/whatsapp.db");
+        assert_eq!(scalar(&q, "SELECT COUNT(*) FROM outbound_queue WHERE body = 'from p'").await, 1, "one row");
+        assert_eq!(scalar(&q, "SELECT COUNT(*) FROM outbound_queue WHERE body = 'from p' AND status = 'sent'").await, 1, "as sent");
+    })
+    .await
+    .expect("time limit");
+}
+
+fn take_over_of(ws: &Path) -> std::collections::BTreeMap<String, String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(ws.join(changes::TAKE_OVER_FILE)).unwrap()).unwrap();
+    serde_json::from_value(v["hashes"].clone()).unwrap()
 }
 
 /// The rate: at most `reconcile_rate` records per second; the primary's
@@ -544,7 +641,7 @@ async fn an_outbound_row_with_an_unknown_send_is_sent_once_by_the_primary() {
     let order = super::rules::rule_of("whatsapp.db", "outbound_queue").unwrap().rule;
     let row = |id: i64, body: &str, status: &str| json!({"id": id, "target": "t", "body": body, "source": "s", "enqueued_at": "now", "status": status, "attempts": 1, "in_flight_at": "now"});
     // Claimed on the returning node, no send recorded: pending, claim cleared.
-    let r = rec("whatsapp.db", "outbound_queue", Op::Insert, json!({"id": 2}), Some(row(2, "claimed", "sending")));
+    let r = rec("whatsapp.db", "outbound_queue", Op::Insert, json!({"id": 2}), Some(row(2, "claimed", "in_flight")));
     assert_eq!(crate::whatsapp_queue::apply_change(plain.path(), &r, order).await, Ok(Applied::Applied));
     assert_eq!(scalar(&w, "SELECT COUNT(*) FROM outbound_queue WHERE body = 'claimed' AND status = 'pending' AND in_flight_at IS NULL").await, 1);
     // The returning node still has the primary's sent row as pending: sent stays sent.
@@ -568,7 +665,8 @@ async fn the_report_carries_counts_only() {
     let pair = Pair::new(50).await;
     let p = pair.p.path();
     sql(&p.join("memory/tasks.db"), &["UPDATE tasks SET status = 'done' WHERE id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"]).await;
-    changes::compute(p, "node-q").await.unwrap();
+    let hashes = serde_json::from_slice::<serde_json::Value>(&std::fs::read(pair.q.path().join(changes::TAKE_OVER_FILE)).unwrap()).unwrap()["hashes"].clone();
+    changes::compute(p, "node-p", &serde_json::from_value(hashes).unwrap()).await.unwrap();
     let (may, counts) = changes::report_state(p).await;
     assert!(!may);
     let c = counts.unwrap();
@@ -730,6 +828,323 @@ async fn cut_off_both_serve_return() {
         assert!(state::returning(m.path()).unwrap().is_none());
         assert!(!changes::report_state(m.path()).await.0, "may be primary only after the next clone");
         drop((pm, ph));
+    })
+    .await
+    .expect("time limit");
+}
+
+/// Fix round of S10, M3: one comparison per return; a later change of the
+/// file (none happens while returning; here written by hand) adds no
+/// record.
+#[tokio::test]
+async fn m3_one_comparison_per_return() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let pair = Pair::new(50).await;
+        let p = pair.p.path();
+        sql(&p.join("memory/tasks.db"), &[&task_row(&"e".repeat(32), "done")]).await;
+        let local = pair.p_local();
+        let sender = direct(&pair);
+        let count = || async {
+            let pool = crate::db::open_read_only(&p.join(super::store::DB_PATH)).await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM change_records").fetch_one(&pool).await.unwrap();
+            pool.close().await;
+            n
+        };
+        changes::step(p, &local, &sender, 0).await.unwrap();
+        let n = count().await;
+        assert!(n >= 1);
+        sql(&p.join("memory/tasks.db"), &[&task_row(&"f".repeat(32), "done")]).await;
+        changes::step(p, &local, &sender, 0).await.unwrap();
+        assert_eq!(count().await, n, "not compared again");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// Fix round of S10, M4: a crash inside the last step (after the journal and
+/// the first move, before the returning state is cleared) is completed by
+/// the next step from the journal; the awaiting list keeps every moved
+/// database; "may be primary" waits for each one's clone.
+#[tokio::test]
+async fn m4_the_last_step_is_completed_from_its_journal() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let pair = Pair::new(50).await;
+        let p = pair.p.path();
+        schema_into(p, "whatsapp.db").await;
+        let local = pair.p_local();
+        // The journal written and tasks.db moved; then the crash.
+        let dir = p.join(changes::RETURNED_DIR).join("20261120T000000Z");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(p.join(changes::END_JOURNAL), br#"{"stamp":"20261120T000000Z","dbs":["tasks.db","whatsapp.db"]}"#).unwrap();
+        std::fs::write(p.join(changes::AWAITING_FILE), br#"["tasks.db","whatsapp.db"]"#).unwrap();
+        std::fs::rename(p.join("memory/tasks.db"), dir.join("tasks.db")).unwrap();
+        assert_eq!(changes::step(p, &local, &direct(&pair), 10).await.unwrap(), Stepped::Ended);
+        assert!(state::returning(p).unwrap().is_none());
+        assert!(!p.join(changes::END_JOURNAL).exists());
+        assert!(!p.join("memory/whatsapp.db").exists() && dir.join("whatsapp.db").exists());
+        changes::clone_installed(p, "tasks.db");
+        assert!(!changes::report_state(p).await.0, "whatsapp.db's clone is still awaited");
+        changes::clone_installed(p, "whatsapp.db");
+        assert!(changes::report_state(p).await.0);
+    })
+    .await
+    .expect("time limit");
+}
+
+// ── the property (fix round of S10) ──────────────────────────────────────
+
+/// Sends to whichever node is named (`serve` in process), as `from`.
+struct Sim {
+    nodes: Vec<(String, PathBuf)>,
+    from: String,
+}
+
+#[async_trait::async_trait]
+impl Sender for Sim {
+    async fn send(&self, primary: &str, r: &ChangeRecord) -> anyhow::Result<wire::Signed> {
+        let ws = self.nodes.iter().find(|(n, _)| n == primary).map(|(_, w)| w.clone()).ok_or_else(|| anyhow::anyhow!("unknown"))?;
+        changes::serve(&ws, &self.from, r.clone()).await.map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))
+    }
+    async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
+        let ws = self.nodes.iter().find(|(n, _)| n == primary).map(|(_, w)| w.clone()).ok_or_else(|| anyhow::anyhow!("unknown"))?;
+        changes::take_over_answer(&ws, &self.from).map_err(|(c, w)| anyhow::anyhow!("{c}: {w}"))
+    }
+}
+
+/// The agent runner of the simulation: never started (the runs are 0).
+struct NoRunner;
+
+#[async_trait::async_trait]
+impl super::agent::Runner for NoRunner {
+    async fn start(&self, _ws: &Path, _t: &str, _b: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    async fn poll(&self, _ws: &Path, _t: &str) -> anyhow::Result<super::agent::Polled> {
+        Ok(super::agent::Polled::Running)
+    }
+}
+
+/// A small seeded generator (no outside crate).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// One seeded run: two nodes; random writes on the serving node (an
+/// outbound row, a task naming it through `delivery_ref`, a pending row
+/// marked sent), clones (some with the receipt lost), cut-offs with a
+/// take-over, returns stepped a few records at a time (interrupted and
+/// resumed), a returning node named again. Afterwards every return is
+/// completed and the primary clones to the other node. The property: every
+/// written row exists once on the primary, every task's reference names
+/// the row it named when written, and both nodes' files are equal.
+async fn property_run(seed: u64, ops: usize) {
+    let kd = {
+        let der = SigningKey::generate().unwrap();
+        SigningKey::from_pkcs8(&der).unwrap()
+    };
+    let (a, ka) = node_ws("node-a", &kd, 1000);
+    let (b, kb) = node_ws("node-b", &kd, 1000);
+    let names = ["node-a", "node-b"];
+    let paths = [a.path().to_path_buf(), b.path().to_path_buf()];
+    let nodes = [("node-a", &ka), ("node-b", &kb)];
+    for p in &paths {
+        schema_into(p, "whatsapp.db").await;
+        schema_into(p, "tasks.db").await;
+    }
+    let mut term = 1u64;
+    let mut primary = 0usize;
+    let name_all = |primary: usize, term: u64| {
+        for (i, p) in paths.iter().enumerate() {
+            role::store(p, &answer_now(p, &kd, names[i], Some(names[primary]), term, &nodes)).unwrap();
+        }
+        super::beat::record(&paths[primary], super::beat::Beat::Generations);
+    };
+    name_all(primary, term);
+    // The first clone (as at a node's join): both nodes hold the same file
+    // and the primary keeps the copy it sent.
+    for db in ["whatsapp.db", "tasks.db"] {
+        let (from, to) = (&paths[0], &paths[1]);
+        fold(&from.join("memory").join(db)).await;
+        std::fs::copy(from.join("memory").join(db), to.join("memory").join(db)).unwrap();
+        let kept = from.join(super::clone::SENT_DIR).join(names[1]);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::copy(from.join("memory").join(db), kept.join(db)).unwrap();
+    }
+    record_take_over(&paths[primary]);
+    let mut rng = Lcg(seed);
+    let mut written: Vec<String> = Vec::new();
+    let mut tasks: Vec<(String, String)> = Vec::new();
+    let mut n = 0u64;
+    let step_all = |rounds: usize, max: usize| {
+        let paths = paths.clone();
+        async move {
+            for _ in 0..rounds {
+                for (i, p) in paths.iter().enumerate() {
+                    if state::returning(p).unwrap().is_some() {
+                        let sim = Sim { nodes: names.iter().zip(paths.iter()).map(|(n, w)| (n.to_string(), w.clone())).collect(), from: names[i].into() };
+                        let local = Local::load(p).unwrap();
+                        // The primary's copy for a database with no certain
+                        // base.
+                        let need = p.join(changes::NEED_COPY_DIR);
+                        if let Ok(rd) = std::fs::read_dir(&need) {
+                            for e in rd.flatten() {
+                                let db = e.file_name().to_string_lossy().to_string();
+                                let from = &paths[1 - i];
+                                fold(&from.join("memory").join(&db)).await;
+                                std::fs::create_dir_all(p.join(changes::COMPARE_DIR)).unwrap();
+                                std::fs::copy(from.join("memory").join(&db), p.join(changes::COMPARE_DIR).join(&db)).unwrap();
+                                std::fs::remove_file(e.path()).unwrap();
+                                let pool = super::store::open(p).await.unwrap();
+                                sqlx::query("DELETE FROM return_dbs WHERE db = ?1").bind(&db).execute(&pool).await.unwrap();
+                                pool.close().await;
+                            }
+                        }
+                        let _ = changes::step(p, &local, &sim, max).await;
+                        // The primary: the agent's runs are 0, so held
+                        // records wait for the operator, who decides each.
+                        let pp = &paths[1 - i];
+                        let lp = Local::load(pp).unwrap();
+                        let _ = super::agent::step(pp, &lp, &NoRunner).await;
+                        for r in super::agent::open_records(pp).await.unwrap_or_default() {
+                            // The operator knows the rows: a different
+                            // token on the primary is another row (both
+                            // kept); the same token is the same row further
+                            // along; a delete keeps the primary's row.
+                            use super::agent::Action as A;
+                            let token = |m: &Option<Map<String, Value>>| m.as_ref().and_then(|m| m.get("body").or_else(|| m.get("brief")).cloned());
+                            let pick = match (token(&r.returning_after), token(&r.primary_now)) {
+                                (None, _) => A::KeepPrimary,
+                                (Some(_), None) if r.options.contains(&A::InsertAsNew) => A::InsertAsNew,
+                                (Some(a), Some(b)) if a != b && r.options.contains(&A::InsertAsNew) => A::InsertAsNew,
+                                (Some(a), Some(b)) if a == b && r.options.contains(&A::ApplyUpdate) => A::ApplyUpdate,
+                                _ => A::KeepPrimary,
+                            };
+                            let _ = super::agent::decide(pp, &r.id, pick).await;
+                        }
+                        // The re-ask and retry intervals pass (simulated time).
+                        let pool = super::store::open(p).await.unwrap();
+                        sqlx::query("UPDATE change_records SET attempted_at = NULL WHERE state != 'closed'").execute(&pool).await.unwrap();
+                        pool.close().await;
+                        // A return that ended moved the files aside: the
+                        // primary's next clone arrives.
+                        if state::returning(p).unwrap().is_none() && !p.join("memory/whatsapp.db").exists() {
+                            let from = &paths[1 - i];
+                            for db in ["whatsapp.db", "tasks.db"] {
+                                fold(&from.join("memory").join(db)).await;
+                                std::fs::copy(from.join("memory").join(db), p.join("memory").join(db)).unwrap();
+                                let kept = from.join(super::clone::SENT_DIR).join(names[i]);
+                                std::fs::create_dir_all(&kept).unwrap();
+                                std::fs::copy(from.join("memory").join(db), kept.join(db)).unwrap();
+                                changes::clone_installed(p, db);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for _ in 0..ops {
+        let p = &paths[primary];
+        let other = 1 - primary;
+        match rng.next(7) {
+            0 | 1 => {
+                n += 1;
+                let token = format!("w{seed}-{n}");
+                let w = p.join("memory/whatsapp.db");
+                sql(&w, &[&format!("INSERT INTO outbound_queue (target, body, source, enqueued_at, status) VALUES ('t', '{token}', 's', 'now', 'pending')")]).await;
+                if rng.next(2) == 0 {
+                    let id: i64 = scalar(&w, &format!("SELECT id FROM outbound_queue WHERE body = '{token}'")).await;
+                    let tid = format!("{:032x}", (seed << 20) + n);
+                    sql(&p.join("memory/tasks.db"), &[&format!(
+                        "INSERT INTO tasks (id, title, brief, origin, requested_by, kind, status, created_at, delivery_ref) VALUES ('{tid}', 't', '{token}', 'cli', 'operator', 'general', 'done', 'now', {id})"
+                    )])
+                    .await;
+                    tasks.push((tid, token.clone()));
+                }
+                written.push(token);
+            }
+            2 => {
+                sql(&p.join("memory/whatsapp.db"), &["UPDATE outbound_queue SET status = 'sent', sent_at = 'now' WHERE id = (SELECT MIN(id) FROM outbound_queue WHERE status = 'pending')"]).await;
+            }
+            3 if state::returning(&paths[other]).unwrap().is_none() => {
+                // A clone; one in three receipts is lost (the file stays
+                // unconfirmed on the sender).
+                for db in ["whatsapp.db", "tasks.db"] {
+                    fold(&p.join("memory").join(db)).await;
+                    std::fs::copy(p.join("memory").join(db), paths[other].join("memory").join(db)).unwrap();
+                    let dir = if rng.next(3) == 0 { p.join(super::clone::SENT_DIR).join(names[other]).join(super::clone::UNCONFIRMED_DIR) } else { p.join(super::clone::SENT_DIR).join(names[other]) };
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::copy(p.join("memory").join(db), dir.join(db)).unwrap();
+                }
+            }
+            4 if state::returning(&paths[other]).unwrap().is_none() => {
+                // Cut off: the other node takes over with its own files.
+                term += 1;
+                std::fs::write(p.join(state::WROTE_FILE), format!(r#"{{"terms":[{}]}}"#, term - 1)).unwrap();
+                std::fs::write(p.join(state::RETURNING_FILE), format!(r#"{{"since_term":{term},"primary":"{}","wrote_terms":[{}],"at_wall":0}}"#, names[other], term - 1)).unwrap();
+                for db in ["whatsapp.db", "tasks.db"] {
+                    fold(&paths[other].join("memory").join(db)).await;
+                }
+                record_take_over(&paths[other]);
+                primary = other;
+                name_all(primary, term);
+            }
+            5 => step_all(1, 1 + rng.next(3) as usize).await,
+            6 if state::returning(&paths[other]).unwrap().is_some() && rng.next(3) == 0 => {
+                // The returning node is named again: it supersedes its records.
+                term += 1;
+                std::fs::write(p.join(state::WROTE_FILE), format!(r#"{{"terms":[{}]}}"#, term - 1)).unwrap();
+                std::fs::write(p.join(state::RETURNING_FILE), format!(r#"{{"since_term":{term},"primary":"{}","wrote_terms":[{}],"at_wall":0}}"#, names[other], term - 1)).unwrap();
+                for db in ["whatsapp.db", "tasks.db"] {
+                    fold(&paths[other].join("memory").join(db)).await;
+                }
+                record_take_over(&paths[other]);
+                primary = other;
+                name_all(primary, term);
+                step_all(1, 100).await;
+            }
+            _ => {}
+        }
+    }
+    // Settle: every return completed, then the primary's clone.
+    step_all(20, 1000).await;
+    for (i, p) in paths.iter().enumerate() {
+        if state::returning(p).unwrap().is_some() {
+            let pool = crate::db::open_read_only(&p.join(super::store::DB_PATH)).await.unwrap();
+            let open: Vec<(String, String, String)> = sqlx::query_as("SELECT tbl, state, COALESCE(reason, '') FROM change_records WHERE state != 'closed' LIMIT 4").fetch_all(&pool).await.unwrap_or_default();
+            panic!("seed {seed}: {} is still returning; open records {open:?}", names[i]);
+        }
+    }
+    let p = &paths[primary];
+    let w = p.join("memory/whatsapp.db");
+    for t in &written {
+        assert_eq!(scalar(&w, &format!("SELECT COUNT(*) FROM outbound_queue WHERE body = '{t}'")).await, 1, "seed {seed}: {t} once");
+    }
+    for (tid, token) in &tasks {
+        let r: i64 = scalar(&p.join("memory/tasks.db"), &format!("SELECT delivery_ref FROM tasks WHERE id = '{tid}'")).await;
+        assert_eq!(scalar(&w, &format!("SELECT COUNT(*) FROM outbound_queue WHERE id = {r} AND body = '{token}'")).await, 1, "seed {seed}: task {tid} names its own row");
+    }
+    let other = 1 - primary;
+    for db in ["whatsapp.db", "tasks.db"] {
+        fold(&p.join("memory").join(db)).await;
+        std::fs::copy(p.join("memory").join(db), paths[other].join("memory").join(db)).unwrap();
+        assert_eq!(super::receive::content_sha256(&p.join("memory").join(db)).unwrap(), super::receive::content_sha256(&paths[other].join("memory").join(db)).unwrap());
+    }
+}
+
+/// The property over seeded random runs: 25 runs of 30 steps; with
+/// `NUCLEUS_PROPERTY_CASES=<n>` that many (the larger run).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_property_over_random_cut_offs_and_returns() {
+    let cases: u64 = std::env::var("NUCLEUS_PROPERTY_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+    tokio::time::timeout(Duration::from_secs(60 + cases * 6), async {
+        for seed in 1..=cases {
+            property_run(seed, 30).await;
+        }
     })
     .await
     .expect("time limit");

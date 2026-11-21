@@ -54,7 +54,6 @@ export class ChatSessionStore {
   constructor(dbPath: string) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = openGatedDb(dbPath);
-    this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS chat_sessions (
         chat_id TEXT PRIMARY KEY,
@@ -510,7 +509,6 @@ export class PendingStore {
 
   constructor(dbPath: string) {
     this.db = openGatedDb(dbPath);
-    this.db.exec(`PRAGMA journal_mode = WAL;`);
   }
 
   insert(input: {
@@ -650,7 +648,6 @@ export class OutboundQueueStore {
 
   constructor(dbPath: string) {
     this.db = openGatedDb(dbPath);
-    this.db.exec(`PRAGMA journal_mode = WAL;`);
   }
 
   /** Insert a new pending row. Returns the auto-assigned id. `target` is
@@ -1015,7 +1012,6 @@ export class PendingPlansStore {
 
   constructor(dbPath: string) {
     this.db = openGatedDb(dbPath);
-    this.db.exec(`PRAGMA journal_mode = WAL;`);
   }
 
   insert(input: {

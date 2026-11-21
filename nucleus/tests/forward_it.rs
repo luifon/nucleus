@@ -6,6 +6,8 @@
 //! HTTP layer and the worker's side are covered in core
 //! (`swarm::tests::s4b`).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,15 +32,7 @@ fn primary() -> tempfile::TempDir {
         .replacen("key_file = \"~/.config/nucleus/swarm/report.key\"", &format!("key_file = \"{}\"", ws.join("report.key").display()), 1)
         .replacen("[nodes]\nenabled = false", "[nodes]\nenabled = false\nname = \"homelab\"", 1);
     assert!(toml.contains("name = \"homelab\"") && toml.contains("[swarm]\nenabled = true"));
-    // The interlock (config::SWARM_TAKEOVER_COMPLETE): [swarm] on only on a
-    // test instance.
-    // A complete test instance: its own prefix and test decider (.env),
-    // and the vault inside the workspace.
-    let toml = format!("{toml}\n[instance]\ntest = true\n")
-        .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", ws.join("vault").display()), 1);
-    std::fs::create_dir_all(ws.join("vault")).unwrap();
-    std::fs::write(ws.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=dev.swarmit\nNUCLEUS_DECIDER_URL=http://127.0.0.1:9\n").unwrap();
-    std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
+    std::fs::write(ws.join("nucleus.toml"), common::test_instance(&ws, &toml)).unwrap();
     std::fs::write(ws.join("agents.toml"), "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"launchd-daemon\"\nlaunchd_label = \"x\"\ntmux_session = \"nucleus-whatsapp\"\n").unwrap();
     let clock = swarm_proto::clock::SystemClock;
     let a = Answer {
@@ -119,7 +113,8 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         // The daemon's environment, which the runner passes on (the only
         // test in this binary, so no other test reads it).
         std::env::set_var("NUCLEUS_USER_NAME", "Test Operator");
-        std::env::set_var("NUCLEUS_TIER2_DIR", ws.join("memory"));
+        std::env::set_var("NUCLEUS_TIER2_DIR", ws.join("memory/tier2"));
+        std::env::set_var("NUCLEUS_LAUNCHD_PREFIX", common::PREFIX);
         std::env::set_var("WHATSAPP_ALLOWED_DM_JIDS", "5511999999999");
         // reminders: added once; the repeated id gets the stored outcome.
         let add = ["--at", "2030-01-01T10:00:00-03:00", "--body", "s4b check", "--channels", "whatsapp-dm"];

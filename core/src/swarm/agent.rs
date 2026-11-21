@@ -217,6 +217,12 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             before: None,
             after: Some(after),
             for_agent: false,
+            // Fix round of S10: a decision's change carries the record's
+            // origin and references (resolved on this node); an inverse
+            // names rows of this node only.
+            origin: if what == "forward" { rec.origin.clone() } else { None },
+            refs: if what == "forward" { rec.refs.clone() } else { Vec::new() },
+            here: None,
         };
         match &row {
             // The key is free here: insert under it; undo by deleting it.

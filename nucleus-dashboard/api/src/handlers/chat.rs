@@ -698,12 +698,9 @@ impl nucleus_core::swarm::changes::Applier for ChatChangeApplier {
         if !matches!(rec.table.as_str(), "obsidian_chats" | "obsidian_messages") {
             return Err(format!("chat.db:{} takes no records", rec.table));
         }
-        let mut rec = rec.clone();
-        if rec.table == "obsidian_chats" {
-            if let Some(a) = rec.after.as_mut() {
-                a.insert("claude_session_id".into(), serde_json::Value::Null);
-            }
-        }
+        // The chat's Claude session is machine-local
+        // (`swarm::rules::MACHINE_LOCAL`): the generic apply leaves it out.
+        let rec = rec.clone();
         let pool = nucleus_core::db::open(&ws.join("memory/chat.db")).await.map_err(|e| format!("{e:#}"))?;
         nucleus_core::migrate::migrate(&pool, &SCHEMA).await.map_err(|e| format!("{e:#}"))?;
         let r = nucleus_core::swarm::changes::apply_with(&pool, &rec, rule, &|_| Ok(())).await;
