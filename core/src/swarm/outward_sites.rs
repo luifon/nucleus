@@ -68,7 +68,7 @@ pub const SITES: &[Site] = &[
     s("core/src/swarm/base_schema.rs", "Command::new(\"node\")", 1, Local("the fixed local schema-only WhatsApp module runs owning database constructors on private snapshots; no transport, session or outward act")),
     s("core/src/swarm/whatsapp.rs", "Command::new(\"node\")", 1, Local("the fixed local pairing module; its device locks and socket factory require the primary send gate, or swarm off")),
     // S3 fix round, S3-08: sites the earlier scan did not reach.
-    s("chores/reminders/src/lib.rs", "Command::new(\"sh\")", 1, Gated { gate: "command_permit(", limit: "output_in_group(" }),
+    s("chores/reminders/src/lib.rs", "Command::new(\"sh\")", 1, Gated { gate: "command_permit(", limit: "output_with_containment(" }),
     s("core/src/swarm/receive.rs", "Command::new(exe)", 1, Local("the clone receiver starts this binary's `swarm receive` (S5); the sender holds the transfer's permit")),
     s("news/fetcher/src/feed.rs", "reqwest::Client::builder(", 1, Local("the feeds' HTTP client; each GET takes a read permit in news/fetcher/src/lib.rs (GATED_CALLS)")),
     s("news/fetcher/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
@@ -145,6 +145,7 @@ pub const SITES: &[Site] = &[
     s("core/src/work/git.rs", "Command::new(&program)", 1, Local("a repository's test command in the command sandbox; what it does inside the sandbox is the sandbox's matter")),
     s("core/src/work/publish.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh in no-git mode")),
     s("core/src/work/tools.rs", "Command::new(&git.path)", 2, LOCAL_GIT),
+    s("core/src/work/tools.rs", "Command::new(&runner)", 1, Local("the pinned PID-namespace launcher for a permitted command")),
     s("core/src/work/tools.rs", "Command::new(&self.path)", 2, Local("Pin::command and Pin::start, the pinned git and gh: their network commands take the permit in work::git (git_command_net, mirror_git_remote) and work::github (GhCli::run), checked in GATED_CALLS")),
     s("messaging/discord/src/lib.rs", ".create_followup(", 1, Gated { gate: "post(&self.workspace_root, cmd.create_followup(", limit: "tokio::time::timeout(permit.max(), f)" }),
     s("messaging/discord/src/lib.rs", ".create_response(", 2, Gated { gate: "post(&self.workspace_root, cmd.create_response(", limit: "tokio::time::timeout(permit.max(), f)" }),
@@ -180,24 +181,23 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     // The git network commands go only through `mirror_git_remote` (the
     // permit and its limit), and `git_command_net` refuses one without.
     ("core/src/work/git.rs", "remote.net_permit(push_key)?"),
-    ("core/src/work/git.rs", "without a permit of the send gate"),
     // gh: a read with maximum 0, a write as a long act with its limit.
     ("core/src/work/github.rs", "act_long(&self.gate_root, &Action { kind: ActionKind::GitHubWrite, max: GH_WRITE_MAX }"),
-    ("core/src/work/github.rs", "super::tools::output_in_group(cmd, limit, \"gh\")"),
+    ("core/src/work/github.rs", "super::tools::output_with_containment(cmd, limit, \"gh\","),
     // A prompt typed into a session (Claude Code and Codex).
     ("core/src/claude_session.rs", "session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt, Duration::ZERO)"),
-    ("core/src/runner/codex.rs", "ActionKind::SessionPrompt, max: Duration::ZERO"),
-    ("core/src/runner/opencode.rs", "crate::swarm::gate::ActionKind::SessionPrompt"),
+    ("core/src/runner/codex.rs", "crate::swarm::gate::act(&self.gate.0, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::SessionPrompt, max: Duration::ZERO })"),
+    ("core/src/runner/opencode.rs", "crate::claude_session::session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt"),
     // The login broker's requests.
-    ("core/src/cmd/broker.rs", "ActionKind::BrokerRequest, max }"),
+    ("core/src/cmd/broker.rs", "crate::swarm::gate::act(&ws, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::BrokerRequest, max })"),
     // The daemon's placement routes accept only the named primary.
     ("core/src/node/server.rs", "crate::swarm::gate::accepts_placement(&state.workspace_root, &caller)"),
     // The join of S4–S10: the clone transport, the receiving routes of the
     // primary (a forwarded command, a change record) and the sender.
     ("core/src/cmd/swarm.rs", "gate::permit(&ws, &Action { kind: ActionKind::CloneTransfer, max: limit })"),
     ("core/src/swarm/clone.rs", "gate::permit(&self.0, &Action { kind: ActionKind::CloneTransfer, max })"),
-    ("core/src/swarm/forward.rs", "super::gate::ActionKind::ForwardedCommand, max: timing.act_max"),
-    ("core/src/swarm/changes.rs", "super::gate::ActionKind::ForwardedCommand, max }"),
+    ("core/src/swarm/forward.rs", "super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &action)"),
+    ("core/src/swarm/changes.rs", "super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })"),
     // Local transcript-only reviews use the closed exception below.
     ("core/src/claude_session.rs", "opts.local_review.is_some()"),
     // S11's task and the learner's forwarded filing use the same gate.
@@ -207,12 +207,12 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("news/fetcher/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;"),
     // S3 fix round, S3-01: the approvals hook takes a permit before every
     // outward tool call of a session Nucleus started (one site).
-    ("core/src/approvals/outward.rs", "ActionKind::SessionToolCall, max }"),
-    ("core/src/approvals/hook.rs", "super::outward::refusal(ws, tool, tool_input)"),
+    ("core/src/approvals/outward.rs", "act(ws, &Action { kind: ActionKind::SessionToolCall, max })"),
+    ("core/src/approvals/hook.rs", "super::outward::authorize(ws, tool, tool_input)"),
     // S3 fix round, S3-06: the approved reminder commands (a condition, a
     // fallback) are acts with their own limit as maximum, in a process group.
-    ("chores/reminders/src/lib.rs", "let _permit = command_permit(workspace_root, Duration::from_secs(timeout_secs)"),
-    ("chores/reminders/src/lib.rs", "nucleus_core::work::tools::output_in_group(reminder_shell(cmd, workspace_root)"),
+    ("chores/reminders/src/lib.rs", "command_permit(workspace_root, Duration::from_secs(timeout_secs)"),
+    ("chores/reminders/src/lib.rs", "nucleus_core::work::tools::output_with_containment(reminder_shell(cmd, workspace_root)"),
 ];
 
 /// Every route of the node daemon (`node::server`), its client call and its
@@ -341,6 +341,56 @@ pub fn repo_root() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Collect only applications appearing as Rust expressions. Comments,
+    /// documentation and strings elsewhere in the file supply no evidence.
+    fn application_contains(source: &str, pattern: &str) -> bool {
+        use quote::ToTokens;
+        use syn::visit::Visit;
+
+        struct Check<'a> { pattern: &'a str, found: bool }
+        impl Check<'_> {
+            fn consider(&mut self, expression: &impl ToTokens) {
+                let text = compact(&expression.to_token_stream().to_string());
+                if let Some((callee, _)) = self.pattern.split_once('(') {
+                    if let Some((head, _)) = text.split_once('(') {
+                        let suffix = head.strip_suffix(callee);
+                        self.found |= suffix.is_some_and(|prefix| {
+                            (prefix.is_empty() || prefix.ends_with("::"))
+                                && text[prefix.len()..].starts_with(self.pattern)
+                        });
+                    }
+                } else {
+                    self.found |= text.contains(self.pattern);
+                }
+            }
+        }
+        impl<'ast> Visit<'ast> for Check<'_> {
+            fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+                self.consider(node);
+                syn::visit::visit_expr_call(self, node);
+            }
+            fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+                self.consider(node);
+                syn::visit::visit_expr_method_call(self, node);
+            }
+        }
+        let pattern = compact(pattern.trim_end_matches(['?', ';']));
+        let mut check = Check { pattern: &pattern, found: false };
+        check.visit_file(&syn::parse_file(source).expect("parsed production source"));
+        check.found
+    }
+
+    fn compact(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect::<String>().replace(",)", ")").replace(",}", "}")
+    }
+
+    #[test]
+    fn a_comment_or_a_string_is_not_a_permit_call() {
+        let source = r#"fn fixture() { /* gate::act(ws, read()) */ consume("gate::act(ws, read())"); }"#;
+        assert!(!application_contains(source, "gate::act(ws, read())"));
+        assert!(application_contains("fn fixture() { gate::act(ws, read()) }", "gate::act(ws, read())"));
+    }
+
     /// Assumption A5: no outward site outside the list; every listed site
     /// exists with its count; every gated site has its gate and its limit
     /// in its file, every read its gate.
@@ -356,20 +406,20 @@ mod tests {
         for site in SITES {
             let raw = std::fs::read_to_string(root.join(site.file)).unwrap();
             // S3-08: a gate named only in a comment or a test does not count.
-            let text: String = production(&raw).lines().map(crate::source_scan::code_of).collect::<Vec<_>>().join("\n");
+            let text = production(&raw);
             match site.class {
                 Class::Gated { gate, limit } => {
-                    assert!(text.contains(gate), "{}: {} takes no permit (expected {gate:?})", site.file, site.key);
+                    assert!(application_contains(&text, gate), "{}: {} takes no permit (expected {gate:?})", site.file, site.key);
                     assert!(text.contains(limit), "{}: {} has no limit from its permit (expected {limit:?})", site.file, site.key);
                 }
-                Class::Read { gate, .. } => assert!(text.contains(gate), "{}: the read {} takes no permit", site.file, site.key),
+                Class::Read { gate, .. } => assert!(application_contains(&text, gate), "{}: the read {} takes no permit", site.file, site.key),
                 Class::Reason(r) => assert!(["(a)", "(b)", "(c)", "(d)", "(e)"].iter().any(|p| r.starts_with(p)), "{r}"),
                 Class::S9(_) | Class::Local(_) => {}
             }
         }
         for (file, text) in GATED_CALLS {
-            let t: String = production(&std::fs::read_to_string(root.join(file)).unwrap()).lines().map(crate::source_scan::code_of).collect::<Vec<_>>().join("\n");
-            assert!(t.contains(text), "{file}: {text:?}");
+            let t = production(&std::fs::read_to_string(root.join(file)).unwrap());
+            assert!(application_contains(&t, text), "{file}: {text:?}");
         }
     }
 

@@ -438,7 +438,7 @@ async fn run_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]
     cmd.stdin(std::process::Stdio::null());
     // S3-02: git and its helpers (remote-https, send-pack) end together at
     // the limit (the permit's maximum for a push).
-    let out = super::tools::output_in_group(cmd, limit, "git").await?;
+    let out = super::tools::output_with_containment(cmd, limit, "git", net.is_some_and(|p| p.deadline().is_some() && p.max() > Duration::ZERO)).await?;
     Ok(GitOut {
         ok: out.status.success(),
         code: out.status.code(),

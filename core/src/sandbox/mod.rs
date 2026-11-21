@@ -772,7 +772,9 @@ impl Sandbox {
     }
 
     fn sandbox_value(&self, profile: WriteProfile) -> serde_json::Value {
-        let on = self.paths.is_some() && (!profile.is_bot() || self.config.enabled);
+        let secret_dirs: Vec<_> = self.paths.iter().flat_map(|paths| paths.secret_dirs.iter()).map(|dir| path_str(dir)).collect();
+        let protect_secrets = profile.is_bot() && !secret_dirs.is_empty();
+        let on = self.paths.is_some() && (!profile.is_bot() || self.config.enabled || protect_secrets);
         if !on {
             return serde_json::json!({ "sandbox": { "enabled": false } });
         }
@@ -780,7 +782,7 @@ impl Sandbox {
         // only values a bot session can get.
         let allow_unsandboxed = if profile.is_bot() { false } else { self.config.interactive_allow_unsandboxed_commands };
         let lists = self.lists(profile);
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "sandbox": {
                 "enabled": true,
                 "failIfUnavailable": true,
@@ -790,7 +792,11 @@ impl Sandbox {
                     "denyWrite": lists.deny_write,
                 }
             }
-        })
+        });
+        if protect_secrets {
+            value["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(dedup(secret_dirs));
+        }
+        value
     }
 
     /// The user-level fallback the installer merges into the user settings

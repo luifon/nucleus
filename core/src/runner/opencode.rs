@@ -271,6 +271,7 @@ fn sandbox_files(
         configuration(&p, opts.model.as_deref().unwrap_or_default(), &checkout),
     )?;
     std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600))?;
+    let deny_read = crate::tasks::runner_secret_dirs(ws, &checkout)?;
     Ok((
         crate::sandbox::command::RunnerSandbox {
             checkout,
@@ -279,6 +280,7 @@ fn sandbox_files(
             // this directory read-only; no profile argument changes.
             reads: vec![program_dir.to_path_buf(), private.0.join("config")],
             ro_files: vec![(private.0.join("config"), private.0.join("config"))],
+            deny_read,
             checkout_read_only: !crate::runner::codex::writes_checkout(opts),
         },
         private,

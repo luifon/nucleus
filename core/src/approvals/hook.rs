@@ -67,6 +67,8 @@ pub enum Reply {
     Deny(String),
     /// A note added to the session's context (UserPromptSubmit).
     Context(String),
+    /// Bound the executor while retaining its normal permission decision.
+    Update(serde_json::Value),
     /// Allow the call with a rewritten input: the approved command runs on
     /// private copies of the files it reads (review M3).
     Allow { updated_input: serde_json::Value, reason: String },
@@ -87,6 +89,9 @@ impl Reply {
             }),
             Reply::Context(text) => serde_json::json!({
                 "hookSpecificOutput": { "hookEventName": event, "additionalContext": text }
+            }),
+            Reply::Update(updated_input) => serde_json::json!({
+                "hookSpecificOutput": { "hookEventName": "PreToolUse", "updatedInput": updated_input }
             }),
             Reply::Allow { updated_input, reason } => serde_json::json!({
                 "hookSpecificOutput": {
@@ -289,20 +294,23 @@ where
     let cwd = PathBuf::from(input.cwd.clone().unwrap_or_else(|| ".".into()));
     let mut detect = Some(detect);
     let mut ctx_cache: Option<CallerContext> = None;
+    let mut timeout = None;
     if outward {
-        if let Ok((ws, _)) = &loaded {
-            let ctx = match detect.take().expect("detect once").await {
-                Ok(c) => c,
-                Err(e) => return Reply::Deny(format!("The approval hook could not identify its caller ({e:#}); the action was not run.")),
+        let ctx = match detect.take().expect("detect once").await {
+            Ok(ctx) => ctx,
+            Err(error) => return Reply::Deny(format!("The approval hook could not identify its caller ({error:#}); the action was not run.")),
+        };
+        if !ctx.operator && !ctx.terminal {
+            let Ok((ws, _)) = &loaded else {
+                return Reply::Deny("The approval hook could not load the settings needed to bound this action.".into());
             };
-            if !ctx.operator && !ctx.terminal {
-                if let Some(why) = super::outward::refusal(ws, tool, tool_input) {
-                    return Reply::Deny(why);
-                }
+            match super::outward::authorize(ws, tool, tool_input) {
+                Ok(max) => timeout = max,
+                Err(why) => return Reply::Deny(why),
             }
-            ctx_cache = Some(ctx);
         }
-        if !resolve::candidate(tool, tool_input) {
+        ctx_cache = Some(ctx);
+        if timeout.is_none() && !resolve::candidate(tool, tool_input) {
             return Reply::Pass;
         }
     }
@@ -329,10 +337,11 @@ where
     if !hs.cfg.enabled {
         // The reminder-command store and the key that signs it stay
         // protected (review round 2 N1).
-        return match protected_refusal(tool, tool_input, &Protected::while_disabled(&ws), &cwd) {
+        let reply = match protected_refusal(tool, tool_input, &Protected::while_disabled(&ws), &cwd) {
             Some(why) => Reply::Deny(why),
             None => Reply::Pass,
         };
+        return bound_reply(&ws, tool, tool_input, timeout, reply);
     }
     if let Some(why) = protected_refusal(tool, tool_input, &Protected::for_workspace(&ws, &hs.cfg), &cwd) {
         return Reply::Deny(why);
@@ -348,26 +357,67 @@ where
             Err(e) => return Reply::Deny(format!("The approval hook could not identify its caller ({e:#}); the action was not run.")),
         },
     };
-    pre_tool_use(&ws, &hs, input, &ctx).await
+    let reply = pre_tool_use(&ws, &hs, input, &ctx).await;
+    bound_reply(&ws, tool, tool_input, timeout, reply)
 }
 
-/// Programs that only read the files they name.
-const READ_ONLY: &[&str] = &[
-    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "stat", "wc", "file", "diff", "cmp",
-    "md5sum", "sha256sum", "sha1sum", "shasum", "du", "test", "[", "realpath", "readlink", "basename", "dirname", "echo",
-    "printf", "true", "nucleus",
-];
+fn bound_reply(
+    ws: &Path,
+    tool: &str,
+    tool_input: &serde_json::Value,
+    timeout: Option<u64>,
+    reply: Reply,
+) -> Reply {
+    let Some(original_max) = timeout else { return reply };
+    if !matches!(reply, Reply::Pass | Reply::Allow { .. }) {
+        return reply;
+    }
+    // The approval may have waited for an operator. Check the permit again
+    // at handoff to the shell executor.
+    let max_ms = match super::outward::authorize(ws, tool, tool_input) {
+        Ok(Some(max)) => max.min(original_max),
+        Ok(None) => return Reply::Deny("The send gate changed while this action waited. Retry it.".into()),
+        Err(why) => return Reply::Deny(why),
+    };
+    let cap = |mut value: serde_json::Value| {
+        value["timeout"] = serde_json::json!(max_ms);
+        value["run_in_background"] = serde_json::Value::Bool(false);
+        value["dangerouslyDisableSandbox"] = serde_json::Value::Bool(false);
+        value
+    };
+    match reply {
+        Reply::Pass => Reply::Update(cap(tool_input.clone())),
+        Reply::Allow { updated_input, reason } => Reply::Allow { updated_input: cap(updated_input), reason },
+        other => other,
+    }
+}
 
 /// Why a call on the files the approvals depend on is refused, if it is
 /// (review H3). See the module documentation.
 /// Review DA-1: a program call that reads a folder tree: `rg`, `ag`, `ack`,
 /// `find`, `tar`, `zip`, `rsync`, `tree`, `du` always; `grep` with `-r`, `-R`
 /// or `--recursive`; `cp` with `-r`, `-R` or `-a`; `ls` with `-R`.
+fn recursive_reader_follows_links(program: &str, words: &[&str]) -> bool {
+    let any = |short: char, long: &str| words.iter().skip(1).any(|word| {
+        *word == long || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains(short))
+    });
+    match program {
+        "grep" | "egrep" | "fgrep" => any('R', "--dereference-recursive"),
+        "rg" | "ag" | "ack" | "find" | "tree" => any('L', "--follow"),
+        "tar" => any('h', "--dereference") || words.get(1).is_some_and(|options| {
+            options.bytes().all(|b| b.is_ascii_alphabetic()) && options.contains('h')
+        }),
+        "cp" | "ls" | "du" | "rsync" => any('L', "--dereference") || any('L', "--copy-links"),
+        "zip" => !any('y', "--symlinks"),
+        _ => false,
+    }
+}
+
 fn recursive_reader(prog: &str, words: &[&str]) -> bool {
     let flag = |f: &[&str]| words.iter().any(|w| f.contains(w) || (w.starts_with('-') && !w.starts_with("--") && f.iter().any(|x| x.len() == 2 && w.contains(&x[1..]))));
     match prog {
-        "rg" | "ag" | "ack" | "find" | "tar" | "zip" | "rsync" | "tree" => true,
-        "grep" | "egrep" | "fgrep" => flag(&["-r", "-R", "--recursive"]),
+        "rg" | "ag" | "ack" | "find" | "tar" | "zip" | "rsync" | "tree" | "du" => true,
+        "grep" | "egrep" | "fgrep" => flag(&["-r", "-R", "--recursive", "--dereference-recursive"]),
         "cp" => flag(&["-r", "-R", "-a", "--recursive"]),
         "ls" => flag(&["-R", "--recursive"]),
         _ => false,
@@ -483,6 +533,9 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
         // ancestor of a secret folder (or, given no folder, the working
         // folder) is refused.
         if recursive_reader(&prog, &words) {
+            if recursive_reader_follows_links(&prog, &words) {
+                return refuse("Recursive reads must leave symbolic links unresolved.".into());
+            }
             let starts: Vec<PathBuf> = words
                 .iter()
                 .skip(1)
@@ -501,8 +554,7 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
                 return refuse(why);
             }
         }
-        let read_only = READ_ONLY.contains(&prog.as_str())
-            || (prog == "git" && words.get(1).is_some_and(|s| matches!(*s, "diff" | "log" | "show" | "status" | "blame")));
+        let read_only = super::outward::shell_read_form(&prog, words.get(1..).unwrap_or_default());
         let no_open = !argv.is_empty() && argv[0].lit().is_some() && NO_OPEN.contains(&prog.as_str());
         let check = |w: &expand::Word, write: bool| -> Option<String> {
             match expand::reach(w, &c.cwds, cwd, p, write) {
@@ -557,7 +609,9 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
     // A name of a protected file anywhere in a command that is not a plain
     // read (a path built from pieces is the sandbox's case).
     let only_reads = a.commands.iter().all(|c| {
-        shell::unwrap_command(&c.argv).first().and_then(Arg::lit).map(shell::program_name).is_some_and(|n| READ_ONLY.contains(&n.as_str()))
+        let argv = shell::unwrap_command(&c.argv);
+        let words: Vec<_> = argv.iter().filter_map(Arg::lit).collect();
+        words.split_first().is_some_and(|(program, args)| super::outward::shell_read_form(&shell::program_name(program), args))
     });
     if !only_reads || READ_BY_NAME.iter().any(|n| lower.contains(n)) {
         if let Some(n) = p.names.iter().find(|n| lower.contains(*n)) {

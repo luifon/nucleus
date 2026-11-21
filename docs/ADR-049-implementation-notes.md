@@ -12520,3 +12520,54 @@ command-sandbox, runner and work fixtures used the real Linux system tools.
 The dashboard API passed 211 tests, the web passed 309, and the bot passed
 383 with six skipped. Both TypeScript builds passed. The shell suites passed
 188 cases and the wrapper suite reported its missing zsh prerequisite.
+
+## Packages S3 and S7, second fix round
+
+- The approvals hook now exempts only exact tool identities and parsed shell
+  read forms. A permitted Bash call receives the smaller of its requested
+  timeout and the act maximum in milliseconds. The hook turns off
+  background execution and sandbox bypass on that call. Outward tools with
+  no controllable timeout are refused when swarm permits are required.
+  The windowless runner turn limit remains the bound recorded in the C7
+  join for tool execution inside those programs.
+- The WhatsApp wrapper closes the transport before releasing a late
+  presence update, group leave, or media re-upload. The same transport
+  shutdown covers a message drain timeout. The call-site inventories read
+  resolved TypeScript receiver types and Rust AST calls, which excludes
+  aliases hidden by receiver spelling and permits mentioned in comments.
+- The send gate binds to the canonical running executable. A checkout
+  uses its own settings next to the build tree. A saved generation uses
+  its installer-owned binding. The installed node and signer use the
+  matching root-owned configuration and its sealed workspace path. An unknown installation or missing settings refuses authorization.
+  Caller arguments, the working folder and the caller's environment supply
+  no root in production.
+- The protected-file hook refuses recursive reads that follow links. A
+  Nucleus bot with protected secrets also receives filesystem read denies
+  through its sandbox settings with sandbox bypass disabled. Windowless
+  runner sandboxes hide protected directories inside the checkout.
+- On Linux, bounded outward work and reminder commands run in a private
+  PID namespace using the pinned bubblewrap program. The kernel ends its
+  processes when its init process ends. The command is refused on a
+  platform or installation where this containment cannot be started.
+- The role lock guard is non-Send. Database journal changes and history
+  writes under it are synchronous. A separate switch lock serializes
+  sequences, including their unlocked worker wait. Promotion replay reads
+  the saved epoch intent again under the role lock.
+- A resumed switch checks the stored role before continuing. A stale
+  receiver marker is reconciled to the new direction. A copied base stays
+  as the return baseline. The new role owns the next database mode change.
+  A committed epoch remains monotone, including a crash before the step
+  record. Completed history stays as past evidence. A worker wait ends
+  when its demotion is superseded. The original report of replay without a
+  role check describes older code. The new crash fixture covers a committed
+  epoch before the step was marked done.
+- The dashboard opens the current chat database per operation in a swarm.
+  A task supervisor that already owned a claim keeps its heartbeat and
+  terminal result in a per-machine journal after demotion. The shared
+  ledger still gates new claims. The vault conflict resolver rechecks the
+  role after locking, after scanning and before its write boundaries.
+
+The earlier L-5 control-unit observation still applies to preexisting tick
+units. Their five-second check is made at each boundary. The independent
+outward calls inside a unit have their own permits and deadlines. The
+directed S2b property test still samples settings per schedule.

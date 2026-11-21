@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const AGENT_NAME: &str = "chat";
 
 pub struct ChatState {
-    pub pool: SqlitePool,
+    pub pool: Option<SqlitePool>,
+    pub db_path: PathBuf,
     pub vault_path: PathBuf,
     pub workspace_root: PathBuf,
     pub sessions: SessionPool,
@@ -42,6 +43,17 @@ pub struct ChatState {
     /// `background`, and for reading while `get_chat` reads both, so a read
     /// sees the chat either before the commit or after it.
     pub commit_gate: tokio::sync::RwLock<()>,
+}
+
+impl ChatState {
+    pub async fn connection_pool(&self) -> anyhow::Result<SqlitePool> {
+        match &self.pool {
+            Some(pool) => Ok(pool.clone()),
+            // A replica can become writable without restarting the
+            // dashboard. Opening here also sees an installed clone.
+            None => nucleus_core::db::open(&self.db_path).await,
+        }
+    }
 }
 
 /// Work the server runs for a chat in tasks of its own: one turn and one
@@ -267,7 +279,7 @@ async fn list_chats(State(s): State<Arc<ChatState>>) -> Result<Json<Vec<ChatRow>
           ORDER BY last_active DESC
           LIMIT 100",
     )
-    .fetch_all(&s.pool)
+    .fetch_all(&s.connection_pool().await?)
     .await?;
     Ok(Json(rows))
 }
@@ -285,7 +297,7 @@ async fn create_chat(State(s): State<Arc<ChatState>>) -> Result<Json<CreatedChat
     sqlx::query("INSERT INTO obsidian_chats (id, created_at, last_active) VALUES (?1, ?2, ?2)")
         .bind(&id)
         .bind(&now)
-        .execute(&s.pool)
+        .execute(&s.connection_pool().await?)
         .await?;
     Ok(Json(CreatedChat { id, created_at: now }))
 }
@@ -306,13 +318,14 @@ async fn get_chat(
     Path(id): Path<String>,
 ) -> Result<Json<ChatDetail>, ChatError> {
     let _gate = s.commit_gate.read().await;
+    let pool = s.connection_pool().await?;
     let (turn, titling) = s.background.snapshot(&id);
     let chat: Option<ChatRow> = sqlx::query_as::<_, ChatRow>(
         "SELECT id, title, claude_session_id, created_at, last_active
            FROM obsidian_chats WHERE id = ?1",
     )
     .bind(&id)
-    .fetch_optional(&s.pool)
+    .fetch_optional(&pool)
     .await?;
     let chat = chat.ok_or(ChatError::NotFound)?;
     let messages: Vec<MessageRow> = sqlx::query_as::<_, MessageRow>(
@@ -322,7 +335,7 @@ async fn get_chat(
           ORDER BY id ASC",
     )
     .bind(&id)
-    .fetch_all(&s.pool)
+    .fetch_all(&pool)
     .await?;
     Ok(Json(ChatDetail { chat, messages, turn, titling }))
 }
@@ -331,13 +344,14 @@ async fn delete_chat(
     State(s): State<Arc<ChatState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ChatError> {
+    let pool = s.connection_pool().await?;
     sqlx::query("DELETE FROM obsidian_messages WHERE chat_id = ?1")
         .bind(&id)
-        .execute(&s.pool)
+        .execute(&pool)
         .await?;
     let res = sqlx::query("DELETE FROM obsidian_chats WHERE id = ?1")
         .bind(&id)
-        .execute(&s.pool)
+        .execute(&pool)
         .await?;
     if res.rows_affected() == 0 {
         return Err(ChatError::NotFound);
@@ -368,7 +382,7 @@ async fn send_message(
            FROM obsidian_chats WHERE id = ?1",
     )
     .bind(&id)
-    .fetch_optional(&s.pool)
+    .fetch_optional(&s.connection_pool().await?)
     .await?;
     let chat = chat.ok_or(ChatError::NotFound)?;
 
@@ -395,7 +409,12 @@ async fn run_turn(s: Arc<ChatState>, chat: ChatRow, message: String, mut guard: 
         Ok(None) => (true, false),
         Err(_) => (false, false),
     };
-    if let Err(e) = nucleus_core::venue_turns::record(&s.pool, &started, ok, noted).await {
+    let recorded = async {
+        let pool = s.connection_pool().await?;
+        nucleus_core::venue_turns::record(&pool, &started, ok, noted).await?;
+        Ok::<(), anyhow::Error>(())
+    }.await;
+    if let Err(e) = recorded {
         tracing::warn!(chat = %id, "recording the chat turn failed: {e:#}");
     }
     let StoredTurn { ask: ask_result, titling, .. } = match turn {
@@ -476,7 +495,8 @@ async fn complete_turn(
 
     let assistant_now = Utc::now().to_rfc3339();
     let _gate = s.commit_gate.write().await;
-    let mut tx = s.pool.begin().await?;
+    let pool = s.connection_pool().await?;
+    let mut tx = pool.begin().await?;
 
     let updated = sqlx::query(
         "UPDATE obsidian_chats SET claude_session_id = ?1, last_active = ?2 WHERE id = ?3",
@@ -521,14 +541,13 @@ fn spawn_title(s: Arc<ChatState>, guard: TitlingGuard, user: String, reply: Stri
         let _guard = guard;
         match generate_title(&s, &user, &reply).await {
             Ok(title) if !title.is_empty() => {
-                if let Err(e) = sqlx::query(
-                    "UPDATE obsidian_chats SET title = ?1 WHERE id = ?2 AND title IS NULL",
-                )
-                .bind(&title)
-                .bind(&id)
-                .execute(&s.pool)
-                .await
-                {
+                let stored = async {
+                    let pool = s.connection_pool().await?;
+                    sqlx::query("UPDATE obsidian_chats SET title = ?1 WHERE id = ?2 AND title IS NULL")
+                        .bind(&title).bind(&id).execute(&pool).await?;
+                    Ok::<(), anyhow::Error>(())
+                }.await;
+                if let Err(e) = stored {
                     tracing::warn!(chat = %id, "chat title: storing failed: {e:#}");
                 }
             }

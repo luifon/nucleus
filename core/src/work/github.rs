@@ -137,7 +137,7 @@ impl GhRunner for GhCli {
             cmd.current_dir(d);
         }
         // S3-02: the whole process group ends at the permit's maximum.
-        let out = super::tools::output_in_group(cmd, limit, "gh").await?;
+        let out = super::tools::output_with_containment(cmd, limit, "gh", permit.deadline().is_some() && !gh_is_read(args)).await?;
         drop(permit);
         Ok(GhOut {
             ok: out.status.success(),

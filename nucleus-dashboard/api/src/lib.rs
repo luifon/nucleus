@@ -584,6 +584,12 @@ async fn init_chat(
     let chat_db = workspace_root.join(CHAT_DB_PATH);
     let pool = db::open(&chat_db).await?;
     handlers::chat::ensure_schema(&pool).await?;
+    let pool = if settings.swarm.enabled {
+        pool.close().await;
+        None
+    } else {
+        Some(pool)
+    };
 
     let persona = nucleus_core::config::resolve_persona(&settings.identity, "chat", None)
         .context("resolving chat persona")?;
@@ -613,6 +619,7 @@ async fn init_chat(
         // until then every state-changing route is refused.
         gate: Arc::new(handlers::operator_gate::OperatorGate::new(Default::default())),
         pool,
+        db_path: chat_db,
         persona_display_name,
         vault_path: vault_path.to_path_buf(),
         workspace_root: workspace_root.to_path_buf(),
@@ -635,11 +642,18 @@ fn spawn_daily_compaction(state: Arc<handlers::chat::ChatState>) {
         loop {
             let _lock =
                 nucleus_core::compaction_lock::wait_for_daily_compaction(&state.workspace_root, "chat").await;
+            let pool = match state.connection_pool().await {
+                Ok(pool) => pool,
+                Err(e) => {
+                    tracing::warn!("chat: daily compaction: opening chat.db failed: {e:#}");
+                    continue;
+                }
+            };
             let rows: Vec<(String, String, String)> = match sqlx::query_as(
                 "SELECT id, claude_session_id, last_active FROM obsidian_chats \
                  WHERE claude_session_id IS NOT NULL",
             )
-            .fetch_all(&state.pool)
+            .fetch_all(&pool)
             .await
             {
                 Ok(r) => r,

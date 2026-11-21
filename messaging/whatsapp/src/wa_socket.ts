@@ -48,13 +48,27 @@ export class SocketWaits extends Error {
   }
 }
 
-async function gated<T>(gate: Gate | null, maxMs: number, key: string, f: () => Promise<T>): Promise<T> {
+async function gated<T>(sock: WASocket, gate: Gate | null, maxMs: number, key: string, f: () => Promise<T>): Promise<T> {
   if (!gate) throw new SocketWaits("waits (send gate): no gate");
   const p = await gate(maxMs, key);
   if (!p.granted) throw new SocketWaits(p.text);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([f(), new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`no answer within ${maxMs} ms`)), maxMs))]);
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(`no answer within ${p.maxMs} ms`);
+        try {
+          // Closing the local transport is synchronous. The peer's close
+          // handshake is outside the permit and need not finish here.
+          void disconnectSocket(sock, error).catch(() => {});
+        } finally {
+          reject(error);
+        }
+      }, p.maxMs);
+    });
+    return await Promise.race([f(), expired]);
   } finally {
+    clearTimeout(timer);
     p.release();
   }
 }
@@ -67,17 +81,17 @@ export function sendMessage(sock: WASocket, jid: string, content: AnyMessageCont
 /** A presence indicator; nothing when the gate refuses or the link is down. */
 export async function sendPresence(sock: WASocket | null, gate: Gate | null, state: "recording" | "composing" | "paused" | "available" | "unavailable", chatId: string): Promise<void> {
   if (!sock) return;
-  await gated(gate, PRESENCE_MAX_MS, "wa-presence", () => sock.sendPresenceUpdate(state, chatId)).catch(() => {});
+  await gated(sock, gate, PRESENCE_MAX_MS, "wa-presence", () => sock.sendPresenceUpdate(state, chatId)).catch(() => {});
 }
 
 /** A media re-upload request. */
 export function reuploadMedia(sock: WASocket, gate: Gate | null, msg: WAMessage): Promise<WAMessage> {
-  return gated(gate, REUPLOAD_MAX_MS, "wa-reupload", () => sock.updateMediaMessage(msg));
+  return gated(sock, gate, REUPLOAD_MAX_MS, "wa-reupload", () => sock.updateMediaMessage(msg));
 }
 
 /** Leave a group. */
 export function leaveGroup(sock: WASocket, gate: Gate | null, jid: string): Promise<void> {
-  return gated(gate, LEAVE_MAX_MS, "wa-leave", () => sock.groupLeave(jid));
+  return gated(sock, gate, LEAVE_MAX_MS, "wa-leave", () => sock.groupLeave(jid));
 }
 
 export function groupMetadata(sock: WASocket, jid: string): ReturnType<WASocket["groupMetadata"]> {
@@ -105,13 +119,15 @@ export function endSocket(sock: Pick<WASocket, "end"> | null, err?: Error): void
 
 /** S9 deadlines close locally, independent of the peer's close response.
  * This is the pinned WebSocketClient's transport, not logout. */
-export function disconnectSocket(sock:Pick<WASocket,"end"|"ws">|null,err?:Error):Promise<void> {
-  const pending=endSocket(sock,err);
-  if(sock&&!sock.ws.isClosed){
-    const client=sock.ws as unknown as {socket?:{terminate():void}};
-    client.socket?.terminate();
+export async function disconnectSocket(sock:Pick<WASocket,"end"|"ws">|null,err?:Error):Promise<void> {
+  try {
+    return endSocket(sock, err);
+  } finally {
+    if (sock && !sock.ws.isClosed) {
+      const client = sock.ws as unknown as {socket?: {terminate(): void}};
+      client.socket?.terminate();
+    }
   }
-  return Promise.resolve(pending);
 }
 
 export type SocketOptions=Parameters<typeof makeWASocket>[0];

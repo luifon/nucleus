@@ -798,12 +798,12 @@ regression!(dependency_order_is_observable_in_the_first_sending_unit, {
 });
 
 regression!(
-    a_role_lock_dropped_on_another_thread_does_not_leave_reentrant_ownership,
+    a_role_lock_released_by_its_owner_admits_another_thread,
     {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().to_path_buf();
         let guard = state::role_lock(&path).unwrap();
-        std::thread::spawn(move || drop(guard)).join().unwrap();
+        drop(guard);
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let second = path.clone();

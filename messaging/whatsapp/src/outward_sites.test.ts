@@ -176,36 +176,85 @@ test("every outward site of the bot is listed with its gate or its reason", () =
   }
 });
 
+type SocketCall = { root: string; name: string };
+
+function baileysSocketDeclaration(decl: ts.Declaration | undefined): boolean {
+  return !!decl && /@whiskeysockets[\\/]baileys[\\/]lib[\\/]Socket[\\/]/.test(decl.getSourceFile().fileName);
+}
+
+function socketCalls(source: ts.SourceFile, checker: ts.TypeChecker): SocketCall[] {
+  const result: SocketCall[] = [];
+  const socket = (node: ts.Expression) => {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    return checker.getPropertyOfType(type, "sendMessage")?.declarations?.some(baileysSocketDeclaration)
+      || checker.getPropertyOfType(type, "groupLeave")?.declarations?.some(baileysSocketDeclaration);
+  };
+  const access = (node: ts.Expression): node is ts.PropertyAccessExpression | ts.ElementAccessExpression =>
+    ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node)) {
+      const expression = node.expression;
+      let receiver = expression;
+      while (access(receiver)) receiver = receiver.expression;
+      const signature = checker.getResolvedSignature(node)?.declaration;
+      const isSocketMethod = access(expression) && (
+        socket(receiver) || socket(expression.expression) || baileysSocketDeclaration(signature)
+      );
+      const name = ts.isPropertyAccessExpression(expression) ? expression.name.text
+        : ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)
+          ? expression.argumentExpression.text : "<dynamic>";
+      if (isSocketMethod) result.push({ root: receiver.getText(source), name });
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return result;
+}
+
+function socketProgram(files: string[], fixture?: { file: string; text: string }): ts.Program {
+  const config = ts.readConfigFile(path.join(ROOT, "tsconfig.json"), ts.sys.readFile);
+  const options = ts.parseJsonConfigFileContent(config.config, ts.sys, ROOT).options;
+  const host = ts.createCompilerHost(options);
+  if (fixture) {
+    const original = host.getSourceFile.bind(host);
+    host.getSourceFile = (name, version, onError, create) => name === fixture.file
+      ? ts.createSourceFile(name, fixture.text, version, true)
+      : original(name, version, onError, create);
+  }
+  return ts.createProgram(files, options, host);
+}
+
+test("an aliased socket in a nested source file is found by the inventory", () => {
+  const file = path.join(ROOT, "src/fixtures/nested.ts");
+  const text = "import type { WASocket } from '@whiskeysockets/baileys'; function fixture(connection: WASocket) { return connection.groupLeave('fixture'); }";
+  const program = socketProgram([file], { file, text });
+  assert.deepEqual(socketCalls(program.getSourceFile(file)!, program.getTypeChecker()),
+    [{ root: "connection", name: "groupLeave" }]);
+});
+
 /** S3-04: a method of the WhatsApp socket object is called only in
  *  wa_socket.ts, and every method called there is listed with its class. */
 test("every socket method call is in wa_socket.ts and listed there", async () => {
   const { SOCKET_METHODS } = await import("./wa_socket.js");
   const outside: string[] = [];
-  function calls(text:string,file:string):Array<{root:string,name:string}> {
-    const result:Array<{root:string,name:string}>=[];
-    const source=ts.createSourceFile(file,text,ts.ScriptTarget.Latest,true);
-    const visit=(node:ts.Node)=>{
-      if(ts.isCallExpression(node)){
-        let expression=node.expression;let name:string|undefined;
-        while(ts.isPropertyAccessExpression(expression)||ts.isElementAccessExpression(expression)){
-          if(name===undefined)name=ts.isPropertyAccessExpression(expression)?expression.name.text:ts.isStringLiteralLike(expression.argumentExpression)?expression.argumentExpression.text:"<dynamic>";
-          expression=expression.expression;
-        }
-        if(name!==undefined&&ts.isIdentifier(expression)&&["sock","socket","liveSock"].includes(expression.text))result.push({root:expression.text,name});
-      }
-      ts.forEachChild(node,visit);
-    };visit(source);return result;
-  }
-  for (const relative of sourceFiles()) {
-    if(relative==="src/wa_socket.ts")continue;
-    const text=fs.readFileSync(path.join(ROOT,relative),"utf8");
-    for(const call of calls(text,relative))outside.push(`${relative}: ${call.root}.${call.name}`);
+  const wrapper = "src/wa_socket.ts";
+  const files = sourceFiles();
+  const program = socketProgram(files.map((file) => path.join(ROOT, file)));
+  const checker = program.getTypeChecker();
+  const scanned = (relative: string) => {
+    const source = program.getSourceFile(path.join(ROOT, relative));
+    return source ? socketCalls(source, checker) : [];
+  };
+  for (const relative of files) {
+    if (relative === wrapper) continue;
+    for (const call of scanned(relative)) outside.push(`${relative}: ${call.root}.${call.name}`);
   }
   assert.deepEqual(outside, [], "call socket methods through wa_socket.ts");
-  const inside = code(fs.readFileSync(path.join(ROOT, "src", "wa_socket.ts"), "utf8"));
-  const called = new Set(calls(inside,"wa_socket.ts").map(call=>call.name));
+  const inside = code(fs.readFileSync(path.join(ROOT, wrapper), "utf8"));
+  const called = new Set(scanned(wrapper).map((call) => call.name));
   for (const name of called) assert.ok(name in SOCKET_METHODS, `wa_socket.ts calls ${name}, which is not listed`);
   for (const [name, m] of Object.entries(SOCKET_METHODS)) {
-    if (m.class === "gated" && name !== "sendMessage") assert.match(inside, new RegExp(`gated\\(gate, \\w+_MAX_MS, "wa-[a-z]+", \\(\\) => sock\\.${name}\\(`), `${name} takes a permit`);
+    if (m.class === "gated" && name !== "sendMessage") assert.match(inside, new RegExp(`gated\\(sock, gate, \\w+_MAX_MS, "wa-[a-z]+", \\(\\) => sock\\.${name}\\(`), `${name} takes a permit`);
   }
 });

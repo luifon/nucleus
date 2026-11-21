@@ -143,6 +143,14 @@ async fn on_a_worker_every_act_route_names_the_primary() {
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     let (_, body) = call(&app, Method::Get, "/api/role", &cookie).await;
     assert!(body.contains("\"role\":\"primary\""), "{body}");
+    // The act matrix includes routes that clear the current unlock. Check
+    // the resident chat pool with the valid cookie before calling those.
+    let (status, body) = call(&app, Method::Post, "/chat/api/chats", &cookie).await;
+    assert_eq!(status, StatusCode::OK, "create chat after promoting a resident dashboard: {body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let read = format!("/chat/api/chats/{id}");
+    let (status, body) = call(&app, Method::Get, &read, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "read the newly written chat: {body}");
     for e in &acts {
         let (_, body) = call(&app, e.method, &e.path, &cookie).await;
         assert!(!body.contains("on a worker"), "{}: {body}", e.path);

@@ -663,11 +663,23 @@ async fn an_outward_tool_call_of_a_nucleus_session_takes_a_permit() {
         let d = d.path().to_path_buf();
         async move { entry(&entry_input(&d, tool, input), Ok((d.clone(), hs_in(&d))), async move { Ok(ctx) }).await }
     };
-    for gate in [Gate::Off, PRIMARY] {
-        set_gate(d.path(), gate, "");
-        assert_eq!(call(send.0, send.1.clone(), nucleus()).await, Reply::Pass, "{gate:?}");
-        assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass, "{gate:?}");
+    set_gate(d.path(), Gate::Off, "");
+    assert_eq!(call(send.0, send.1.clone(), nucleus()).await, Reply::Pass);
+    set_gate(d.path(), PRIMARY, "");
+    assert!(matches!(call(send.0, send.1.clone(), nucleus()).await, Reply::Deny(t) if t.contains("execution deadline")));
+    assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass);
+    for (asked, expected) in [(120_000, 40_000), (5_000, 5_000)] {
+        let reply = call("Bash", json!({"command": "fixture-tool", "timeout": asked}), nucleus()).await;
+        let output: serde_json::Value = serde_json::from_str(&reply.to_json("PreToolUse").unwrap()).unwrap();
+        let hook = &output["hookSpecificOutput"];
+        assert_eq!(hook["updatedInput"]["timeout"], expected);
+        assert!(hook.get("permissionDecision").is_none(), "the executor still checks its own policy");
     }
+    let mut disabled = hs_in(d.path());
+    disabled.cfg.enabled = false;
+    let input = entry_input(d.path(), "Bash", json!({"command": "fixture-tool", "run_in_background": true}));
+    let reply = entry(&input, Ok((d.path().to_path_buf(), disabled)), async { Ok(nucleus()) }).await;
+    assert!(matches!(reply, Reply::Update(ref value) if value["timeout"] == 40_000 && value["run_in_background"] == false));
     set_gate(d.path(), Gate::NotPrimary, "");
     match call(send.0, send.1.clone(), nucleus()).await {
         Reply::Deny(t) => assert!(t.starts_with("not the primary now: this action waits"), "{t}"),
@@ -682,4 +694,15 @@ async fn an_outward_tool_call_of_a_nucleus_session_takes_a_permit() {
     assert!(matches!(call(send.0, send.1.clone(), local_review).await, Reply::Deny(t) if t.starts_with("not the primary now")));
     let mine = chat_ctx();
     assert_eq!(call(send.0, send.1.clone(), mine).await, Reply::Pass, "the operator's own session (D-S3.1)");
+}
+
+
+#[test]
+fn recursive_shell_reads_cannot_follow_symbolic_links() {
+    let d = ws();
+    let p = Protected::for_workspace(d.path(), &ApprovalsConfig::default());
+    for command in ["grep -R fixture .", "rg --follow fixture .", "find -L .", "tar -chf fixture.tar ."] {
+        let reason = protected_refusal("Bash", &json!({"command": command}), &p, d.path());
+        assert!(reason.is_some_and(|why| why.contains("symbolic links")), "{command}");
+    }
 }

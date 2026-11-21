@@ -1,20 +1,5 @@
-//! ADR-049 S3 fix round, S3-01: the outward tool calls of a session Nucleus
-//! started. The approvals hook sees every tool call; before one this
-//! classification marks as outward it takes a permit of the send gate for
-//! the call's maximum, and without one it refuses the call with a
-//! code-owned text. Reads are not gated. The operator's own sessions stay
-//! under ruling D-S3.1 (not gated).
-//!
-//! The outward classes:
-//! - **connector**: a tool of a mail, calendar, drive, docs, chat or
-//!   messaging connector whose name is not a read (get, list, search, read,
-//!   query, find, fetch, download, view, describe, suggest, export);
-//! - **browser**: a browser action that can submit or change a page's
-//!   state (click, type, fill, select, upload, drag, press a key, evaluate or
-//!   run code);
-//! - **send script**: the WhatsApp send scripts (`send.ts`, `ack.ts`,
-//!   `enqueue-media.ts`), from a session's shell;
-//! - **git push** and **gh write** from a session's shell: long acts.
+//! The send-gate classification for tool calls from Nucleus sessions.
+//! Only the code-owned read forms below bypass the outward-action permit.
 
 use std::time::Duration;
 
@@ -34,66 +19,138 @@ pub struct Outward {
 /// The maximum of a long tool call (git push, gh write), as the code's own.
 pub const LONG_TOOL_MAX: Duration = crate::config::SWARM_LONG_ACT_MAX;
 
-const CONNECTOR_SERVERS: &[&str] = &["mail", "gmail", "calendar", "drive", "docs", "sheets", "slides", "chat", "slack", "discord", "whatsapp", "telegram", "notion", "linear", "github", "jira"];
-const READ_VERBS: &[&str] = &["get", "list", "search", "read", "query", "find", "fetch", "download", "view", "describe", "suggest", "export", "guide"];
-const BROWSER_ACTS: &[&str] = &["click", "type", "fill", "select", "upload", "drag", "drop", "press", "evaluate", "run_code", "handle_dialog", "hover"];
+const TOOL_READS: &[&str] = &[
+    "Read", "Grep", "Glob",
+    "mcp__claude_ai_Gmail__search_threads",
+    "mcp__claude_ai_Google_Calendar__list_events",
+    "mcp__claude_ai_Google_Drive__search_files",
+    "mcp__playwright__browser_snapshot",
+];
 
-/// The outward class of a tool call, or `None` for a read or a local call.
+const FILE_READS: &[&str] = &[
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "stat", "wc", "file",
+    "diff", "cmp", "md5sum", "sha256sum", "sha1sum", "shasum", "du", "test", "[", "realpath",
+    "readlink", "basename", "dirname", "echo", "printf", "true",
+];
+
+const GIT_READS: &[&str] = &["diff", "log", "show", "status", "blame"];
+const NUCLEUS_READS: &[(&str, &str)] = &[
+    ("tasks", "list"), ("tasks", "status"), ("tasks", "output"),
+    ("work", "list"), ("work", "show"), ("swarm", "status"),
+];
+const GH_READS: &[(&str, &str)] = &[
+    ("pr", "view"), ("pr", "list"), ("repo", "view"), ("issue", "view"),
+];
+
+/// The shell read forms are shared with the protected-file checks.
+pub(super) fn shell_read_form(program: &str, args: &[&str]) -> bool {
+    let has_option = |blocked: &[&str]| args.iter().any(|arg| {
+        blocked.iter().any(|option| *arg == *option || arg.strip_prefix(*option).is_some_and(|rest| rest.starts_with('=')))
+    });
+    let pair = || args.first().copied().zip(args.get(1).copied());
+    match program {
+        "git" => args.first().is_some_and(|verb| GIT_READS.contains(verb))
+            && !has_option(&["--ext-diff", "--textconv", "--output", "--paginate"]),
+        "gh" => pair().is_some_and(|verbs| GH_READS.contains(&verbs)),
+        "nucleus" => matches!(args, ["--version"] | ["--help"])
+            || pair().is_some_and(|verbs| NUCLEUS_READS.contains(&verbs)),
+        "rg" => !has_option(&["--pre", "--pre-glob", "--hostname-bin"]),
+        "less" => !args.iter().any(|arg| arg.starts_with('-') && *arg != "--"),
+        other => FILE_READS.contains(&other),
+    }
+}
+
+/// The outward class of a tool call. An unrecognized call is outward.
 pub fn classify(tool: &str, input: &serde_json::Value) -> Option<Outward> {
-    let key = || format!("{tool}:{}", serde_json::to_string(input).unwrap_or_default());
-    if let Some((server, name)) = mcp_parts(tool) {
-        let (s, n) = (server.to_ascii_lowercase(), name.to_ascii_lowercase());
-        let browser = s.contains("playwright") || s.contains("browser") || s.contains("chrome") || n.starts_with("browser_");
-        if browser {
-            return BROWSER_ACTS.iter().any(|a| n.contains(a)).then(|| Outward { class: "browser", long: false, key: key() });
-        }
-        if CONNECTOR_SERVERS.iter().any(|c| s.contains(c)) {
-            let first = n.split(['_', '-']).next().unwrap_or("");
-            return (!READ_VERBS.contains(&first)).then(|| Outward { class: "connector", long: false, key: key() });
-        }
+    use super::shell;
+
+    if TOOL_READS.contains(&tool) {
         return None;
     }
-    let cmd = command_of(tool, input)?;
-    let words: Vec<String> = cmd.split_whitespace().map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string()).collect();
-    for (i, w) in words.iter().enumerate() {
-        let base = std::path::Path::new(w).file_name().and_then(|n| n.to_str()).unwrap_or(w);
-        if ["send.ts", "ack.ts", "enqueue-media.ts"].contains(&base) {
-            return Some(Outward { class: "send script", long: false, key: key() });
-        }
-        if base == "git" && words[i + 1..].iter().find(|a| !a.starts_with('-')).is_some_and(|s| s == "push") {
-            return Some(Outward { class: "git push", long: true, key: key() });
-        }
-        if base == "gh" {
-            let rest: Vec<String> = words[i + 1..].iter().take_while(|a| !matches!(a.as_str(), "&&" | "||" | ";" | "|")).cloned().collect();
-            if !crate::work::github::gh_is_read(&rest) {
-                return Some(Outward { class: "gh write", long: true, key: key() });
-            }
-        }
+    let outward = |class, long| Some(Outward { class, long, key: format!("{tool}:{input}") });
+    if let Some((server, name)) = mcp_parts(tool) {
+        return if server == "playwright" && name.starts_with("browser_") {
+            outward("browser", false)
+        } else {
+            outward("connector", false)
+        };
     }
-    None
+    let Some(command) = command_of(tool, input) else {
+        return outward("tool", false);
+    };
+    let Ok(analysis) = shell::analyze(command) else {
+        return outward("shell", false);
+    };
+    let mut all_read = analysis.single && analysis.opaque.is_empty() && analysis.interpreted.is_empty()
+        && !analysis.commands.is_empty();
+    let mut class = "shell";
+    for command in &analysis.commands {
+        let parsed = command.argv.iter().map(shell::Arg::lit).collect::<Option<Vec<_>>>();
+        let Some(words) = parsed else { all_read = false; continue };
+        let Some((program, args)) = words.split_first() else { all_read = false; continue };
+        if *program == "git" && args.first() == Some(&"push") {
+            return outward("git push", true);
+        }
+        if *program == "gh" && !shell_read_form(program, args) {
+            return outward("gh write", true);
+        }
+        if args.iter().map(|word| shell::program_name(word))
+            .any(|name| matches!(name.as_str(), "send.ts" | "ack.ts" | "enqueue-media.ts"))
+        {
+            class = "send script";
+        }
+        all_read &= shell_read_form(program, args)
+            && command.assigns.is_empty() && command.writes.is_empty()
+            && command.write_words.is_empty() && command.other_redirects.is_empty()
+            && !command.nested;
+    }
+    if all_read { None } else { outward(class, false) }
 }
 
 /// The code-owned refusal (ruling on S3-01).
 pub const WAITS_TEXT: &str = "not the primary now: this action waits";
 
-/// The hook's check for a session Nucleus started: `Some(refusal)` when the
-/// call is outward and the send gate gives no permit for its maximum.
-pub fn refusal(ws: &std::path::Path, tool: &str, input: &serde_json::Value) -> Option<String> {
+/// Authorize an outward tool. The only executor that accepts a checked
+/// timeout here is Bash. A tool with no executor bound waits for an
+/// operator-run call rather than receiving a permit it could outlive.
+pub fn authorize(ws: &std::path::Path, tool: &str, input: &serde_json::Value) -> Result<Option<u64>, String> {
     use crate::swarm::gate::{act, act_long, Action, ActionKind};
-    let o = classify(tool, input)?;
-    let r = if o.long {
-        act_long(ws, &Action { kind: ActionKind::SessionToolCall, max: LONG_TOOL_MAX }, &o.key).map(|_| ())
+    let Some(outward) = classify(tool, input) else { return Ok(None) };
+    let permit = if outward.long {
+        act_long(ws, &Action { kind: ActionKind::SessionToolCall, max: LONG_TOOL_MAX }, &outward.key)
     } else {
-        let max = crate::swarm::role::Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
-        act(ws, &Action { kind: ActionKind::SessionToolCall, max }).map(|_| ())
-    };
-    r.err().map(|e| format!("{WAITS_TEXT} ({}: {e:#})", o.class))
+        let max = crate::swarm::role::Local::load(ws).ok()
+            .and_then(|local| local.cfg.timing().ok())
+            .map_or(Duration::from_secs(40), |timing| timing.act_max);
+        act(ws, &Action { kind: ActionKind::SessionToolCall, max })
+    }.map_err(|error| format!("{WAITS_TEXT} ({}: {error:#})", outward.class))?;
+    if permit.deadline().is_none() {
+        return Ok(None);
+    }
+    if tool != "Bash" || command_of(tool, input).is_none() {
+        return Err("This session tool has no enforceable execution deadline and cannot run with swarm enabled.".into());
+    }
+    let max_ms = permit.max().as_millis() as u64;
+    let requested = input.get("timeout").and_then(serde_json::Value::as_u64).filter(|ms| *ms > 0);
+    Ok(Some(requested.map_or(max_ms, |ms| ms.min(max_ms))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_read_allowlist_entry_is_explicitly_exempt() {
+        for tool in TOOL_READS { assert!(classify(tool, &json!({})).is_none(), "{tool}"); }
+        for program in FILE_READS { assert!(shell_read_form(program, &[]), "{program}"); }
+        for verb in GIT_READS { assert!(shell_read_form("git", &[verb]), "{verb}"); }
+        for (program, verbs) in [("nucleus", NUCLEUS_READS), ("gh", GH_READS)] {
+            for (family, verb) in verbs {
+                assert!(shell_read_form(program, &[family, verb]), "{program} {family} {verb}");
+            }
+        }
+    }
 
     #[test]
     fn the_outward_classes() {
@@ -111,5 +168,20 @@ mod tests {
         assert_eq!(c("Bash", json!({"command": "gh pr view 3"})), None);
         assert_eq!(c("Bash", json!({"command": "git status"})), None);
         assert_eq!(c("Read", json!({"file_path": "x"})), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_tools_and_unclassified_shell_forms_are_outward() {
+    use serde_json::json;
+    for (tool, input) in [
+        ("mcp__fixture__get_result", json!({})),
+        ("mcp__claude_ai_Gmail__search_mutable_entries", json!({})),
+        ("Bash", json!({"command": "fixture-publish"})),
+        ("Bash", json!({"command": "printf hello > fixture.txt"})),
+        ("Bash", json!({"command": "nucleus tasks start --title fixture"})),
+    ] {
+        assert!(classify(tool, &input).is_some(), "{tool} {input}");
     }
 }

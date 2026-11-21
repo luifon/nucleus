@@ -3478,6 +3478,10 @@ pub fn windowless_runners_on_macos(workspace_root: &Path) -> bool {
 /// them now, read on their own (the gate and intake ask without loading
 /// every setting). A missing file means the defaults (off).
 pub fn load_swarm(workspace_root: &Path) -> Result<(SwarmConfig, String, bool)> {
+    load_swarm_at(workspace_root, false)
+}
+
+pub(crate) fn load_swarm_at(workspace_root: &Path, required: bool) -> Result<(SwarmConfig, String, bool)> {
     #[derive(Deserialize)]
     struct Partial {
         #[serde(default)]
@@ -3490,7 +3494,7 @@ pub fn load_swarm(workspace_root: &Path) -> Result<(SwarmConfig, String, bool)> 
     let path = workspace_root.join("nucleus.toml");
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((SwarmConfig::default(), default_node_name(), false)),
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok((SwarmConfig::default(), default_node_name(), false)),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;

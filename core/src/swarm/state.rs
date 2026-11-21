@@ -40,11 +40,13 @@ pub struct RoleLock {
     _file: std::sync::Arc<std::fs::File>,
     key: PathBuf,
     owner: LockOwner,
+    // Reacquire the lock for each synchronous step. An async task must
+    // never carry the guard across suspension or onto another thread.
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-// An async guard can resume and drop on another thread. Remember the owner
-// at acquisition; a thread-local depth counter leaks a false reentrant lock
-// when that happens (F6's journal-resume audit).
+// A synchronous step can start inside a Tokio task or on an ordinary
+// thread. Only reentries by that same owner share its file lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LockOwner { Task(tokio::task::Id), Thread(std::thread::ThreadId) }
 fn lock_owner()->LockOwner {tokio::task::try_id().map(LockOwner::Task).unwrap_or_else(||LockOwner::Thread(std::thread::current().id()))}
@@ -78,7 +80,7 @@ pub fn role_lock(ws: &Path) -> Result<RoleLock> {
         let mut held=held_locks().lock().unwrap_or_else(|e|e.into_inner());
         if let Some((depth,file))=held.get_mut(&(key.clone(),owner)) {
             *depth+=1;
-            return Ok(RoleLock{_file:file.clone(),key,owner});
+            return Ok(RoleLock{_file:file.clone(),key,owner,_not_send:std::marker::PhantomData});
         }
     }
     let dir = ws.join(super::SWARM_DIR);
@@ -97,7 +99,7 @@ pub fn role_lock(ws: &Path) -> Result<RoleLock> {
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).context("taking the role lock")?;
     let file=std::sync::Arc::new(file);
     held_locks().lock().unwrap_or_else(|e|e.into_inner()).insert((key.clone(),owner),(1,file.clone()));
-    Ok(RoleLock { _file:file, key, owner })
+    Ok(RoleLock { _file:file, key, owner, _not_send:std::marker::PhantomData })
 }
 
 /// A point at which a step can stop (tests inject a stop there, as a crash
@@ -353,29 +355,14 @@ pub fn leave_wal(ws: &Path) -> Vec<&'static str> {
         if !in_wal_mode(&path) {
             continue;
         }
-        let ok = std::thread::scope(|sc| {
-            sc.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-                rt.block_on(async {
-                    use sqlx::{ConnectOptions, Connection};
-                    use std::str::FromStr;
-                    let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-                        .ok()?
-                        .create_if_missing(false)
-                        .busy_timeout(std::time::Duration::from_millis(200))
-                        .connect()
-                        .await
-                        .ok()?;
-                    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut c).await.ok()?;
-                    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE").fetch_one(&mut c).await.ok()?;
-                    c.close().await.ok();
-                    mode.eq_ignore_ascii_case("delete").then_some(())
-                })
-            })
-            .join()
-            .ok()
-            .flatten()
-        });
+        let ok = (|| {
+            let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
+            conn.busy_timeout(std::time::Duration::from_millis(200)).ok()?;
+            let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).ok()?;
+            if busy != 0 { return None; }
+            let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0)).ok()?;
+            mode.eq_ignore_ascii_case("delete").then_some(())
+        })();
         if ok.is_none() {
             left.push(db);
         }

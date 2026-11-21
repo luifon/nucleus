@@ -2133,7 +2133,8 @@ fn command_permit(ws: &Path, max: Duration, key: &str) -> Result<nucleus_core::s
 /// A reminder command's output, its whole process group ended at its limit
 /// (S3-06): a child cannot outlive it.
 async fn command_output(cmd: &str, workspace_root: &Path, limit_secs: u64) -> Result<std::process::Output> {
-    match nucleus_core::work::tools::output_in_group(reminder_shell(cmd, workspace_root), Duration::from_secs(limit_secs), "the reminder's command").await {
+    let contain = nucleus_core::swarm::role::Local::load(workspace_root)?.cfg.enabled;
+    match nucleus_core::work::tools::output_with_containment(reminder_shell(cmd, workspace_root), Duration::from_secs(limit_secs), "the reminder's command", contain).await {
         Err(e) if e.downcast_ref::<nucleus_core::work::tools::NotCompleted>().is_some() => Err(anyhow!("timed out after {limit_secs}s")),
         other => other.context("spawn failed"),
     }

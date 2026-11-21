@@ -419,13 +419,16 @@ async fn report_open(pool: &SqlitePool, c: &ConflictName, conflict_path: &str, r
 
 /// Close open rows whose conflict file is no longer in the vault (the
 /// operator merged it, or the resolver did).
-async fn close_missing(pool: &SqlitePool, present: &[String]) -> Result<u64> {
+async fn close_missing(pool: &SqlitePool, ws: &Path, present: &[String]) -> Result<(u64, bool)> {
     let open: Vec<(i64, String)> = sqlx::query_as("SELECT id, conflict_path FROM conflicts WHERE state = 'open'")
         .fetch_all(pool)
         .await?;
     let mut n = 0;
     for (id, path) in open {
         if !present.iter().any(|p| *p == path) {
+            if !crate::swarm::switch::role_now(ws).acts() {
+                return Ok((n, true));
+            }
             sqlx::query("UPDATE conflicts SET state = 'closed', closed_at = ?2 WHERE id = ?1")
                 .bind(id)
                 .bind(crate::timestamp::now())
@@ -434,7 +437,7 @@ async fn close_missing(pool: &SqlitePool, present: &[String]) -> Result<u64> {
             n += 1;
         }
     }
-    Ok(n)
+    Ok((n, false))
 }
 
 pub async fn list_open(pool: &SqlitePool) -> Result<Vec<OpenConflict>> {
@@ -543,6 +546,9 @@ pub async fn resolve(
         return Ok(ResolveReport { not_primary: true, ..ResolveReport::default() });
     }
     let _lock = ResolveLock::acquire(workspace_root, std::time::Duration::from_secs(10)).await?;
+    if !crate::swarm::switch::role_now(workspace_root).acts() {
+        return Ok(ResolveReport { not_primary: true, ..ResolveReport::default() });
+    }
     let walk = {
         let (vault, ex) = (vault.to_path_buf(), ex.clone());
         tokio::task::spawn_blocking(move || scan::walk(&vault, &ex)).await??
@@ -551,6 +557,10 @@ pub async fn resolve(
     let mut present: Vec<String> = Vec::new();
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     for f in walk.files.iter() {
+        if !crate::swarm::switch::role_now(workspace_root).acts() {
+            report.not_primary = true;
+            return Ok(report);
+        }
         let Some(name) = parse_name(&f.rel) else { continue };
         let raw_original = match original_raw(&f.raw_rel) {
             Some(p) => p,
@@ -564,8 +574,13 @@ pub async fn resolve(
         // One conflict that fails (an IO error, the database) does not stop
         // the others; it is tried again at the next pass.
         let one = async {
-            let outcome = resolve_one(&walk.root, vault, f, &raw_original, &name, ex, history).await?;
+            let outcome = resolve_one(&walk.root, vault, workspace_root, f, &raw_original, &name, ex, history).await?;
+            if !crate::swarm::switch::role_now(workspace_root).acts() {
+                report.not_primary = true;
+                return anyhow::Ok(());
+            }
             match outcome {
+                One::Demoted => report.not_primary = true,
                 One::Excluded => report.excluded += 1,
                 One::Retry => {
                     report.retry += 1;
@@ -581,6 +596,10 @@ pub async fn resolve(
                     // The note now holds the copy. If the move fails, the
                     // next pass finds the copy contained and only moves it.
                     let moved = move_out(vault, &f.raw_rel, &workspace_root.join(RESOLVED_DIR).join(&stamp))?;
+                    if !crate::swarm::switch::role_now(workspace_root).acts() {
+                        report.not_primary = true;
+                        return anyhow::Ok(());
+                    }
                     sqlx::query(
                         "INSERT INTO resolutions (conflict_path, note_path, action, moved_to, at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     )
@@ -601,6 +620,9 @@ pub async fn resolve(
             anyhow::Ok(())
         }
         .await;
+        if report.not_primary {
+            return Ok(report);
+        }
         if let Err(e) = one {
             tracing::error!(conflict = %f.rel, "vault sync: resolving a conflict failed: {e:#}");
             report.failed += 1;
@@ -609,11 +631,16 @@ pub async fn resolve(
             }
         }
     }
-    report.closed = close_missing(pool, &present).await?;
+    if !crate::swarm::switch::role_now(workspace_root).acts() {
+        report.not_primary = true;
+        return Ok(report);
+    }
+    (report.closed, report.not_primary) = close_missing(pool, workspace_root, &present).await?;
     Ok(report)
 }
 
 enum One {
+    Demoted,
     Excluded,
     Retry,
     Report(String),
@@ -633,6 +660,7 @@ pub fn original_raw(raw_rel: &Path) -> Option<PathBuf> {
 async fn resolve_one(
     root: &fsx::Root,
     vault: &Path,
+    workspace_root: &Path,
     f: &scan::VaultFile,
     raw_original: &Path,
     name: &ConflictName,
@@ -682,6 +710,9 @@ async fn resolve_one(
         Decision::KeepNote => Ok(One::Done { merged: false, action: "contained" }),
         Decision::Report(r) => Ok(One::Report(r)),
         Decision::Write { text, how } => {
+            if !crate::swarm::switch::role_now(workspace_root).acts() {
+                return Ok(One::Demoted);
+            }
             if !replace_note(root, vault, raw_original, &note_id, &text)? {
                 return Ok(One::Retry);
             }
@@ -989,6 +1020,28 @@ mod tests {
         let r = resolve(vault, ws.path(), &ex, None, &pool).await.unwrap();
         assert!(!r.not_primary);
         assert_eq!(r.reported.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn demotion_while_waiting_for_the_resolver_lock_stops_the_pass() {
+        use crate::swarm::test_support::{self, Gate, PRIMARY};
+        let ws = test_support::ws(PRIMARY);
+        let vault = tempfile::tempdir().unwrap();
+        let copy = "plan.sync-conflict-20261111-101700-HOMELAB.md";
+        write(vault.path(), "plan.md", "# Plan\n\nMonday\n");
+        write(vault.path(), copy, "# Plan\n\nThursday\n");
+        let ex = Exclusions::new(&[], "").unwrap();
+        let pool = open(ws.path()).await.unwrap();
+        let held = ResolveLock::acquire(ws.path(), std::time::Duration::ZERO).await.unwrap();
+        let running = resolve(vault.path(), ws.path(), &ex, None, &pool);
+        let demote = async {
+            test_support::set_gate(ws.path(), Gate::NotPrimary, "");
+            drop(held);
+        };
+        let (report, ()) = tokio::join!(biased; running, demote);
+        assert!(report.unwrap().not_primary);
+        assert!(vault.path().join(copy).exists());
+        assert!(list_open(&pool).await.unwrap().is_empty());
     }
 
     /// Review M1 and L4: a pass whose move fails after the note was

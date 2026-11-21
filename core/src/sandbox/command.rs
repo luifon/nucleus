@@ -375,6 +375,8 @@ pub struct RunnerSandbox {
     /// symbolic link to the file and the file is a read rule; Linux: a
     /// read-only bind of the file onto the path. Nothing is copied.
     pub ro_files: Vec<(PathBuf, PathBuf)>,
+    /// Protected approval directories hidden even inside a readable checkout.
+    pub deny_read: Vec<PathBuf>,
     /// Review C3F-02: the checkout is readable only (a read-only lead or
     /// reviewer reads the whole clone and writes none of it).
     pub checkout_read_only: bool,
@@ -407,13 +409,21 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
                 reads.push(rs.checkout.clone());
             }
             let writable_checkout = if rs.checkout_read_only { &rs.private } else { &rs.checkout };
-            let mut a = vec!["-p".to_string(), seatbelt_profile(reads.len(), 0, metas.len(), true)];
+            let mut profile = seatbelt_profile(reads.len(), 0, metas.len(), true);
+            for i in 0..rs.deny_read.len() {
+                profile.push('\n');
+                profile.push_str(&format!(r#"(deny file-read* (subpath (param "DENY_READ{i}")))"#));
+            }
+            let mut a = vec!["-p".to_string(), profile];
             a.extend(["-D".into(), format!("CHECKOUT={}", s(writable_checkout)), "-D".into(), format!("PRIVATE={}", s(&rs.private))]);
             for (i, m) in metas.iter().enumerate() {
                 a.extend(["-D".into(), format!("META{i}={}", s(m))]);
             }
             for (i, r) in reads.iter().enumerate() {
                 a.extend(["-D".into(), format!("READ{i}={}", s(r))]);
+            }
+            for (i, r) in rs.deny_read.iter().enumerate() {
+                a.extend(["-D".into(), format!("DENY_READ{i}={}", s(r))]);
             }
             a.push(s(program));
             a.extend(args.iter().cloned());
@@ -439,6 +449,9 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
             // at its path inside it.
             for (src, dst) in &rs.ro_files {
                 a.extend(["--ro-bind".into(), s(src), s(dst)]);
+            }
+            for denied in &rs.deny_read {
+                a.extend(["--tmpfs".into(), s(denied)]);
             }
             a.extend(["--remount-ro".into(), "/".into()]);
             a.extend(["--chdir".into(), s(&rs.checkout), "--".into(), s(program)]);
@@ -1382,6 +1395,7 @@ mod tests {
             private: PathBuf::from("/s/run"),
             reads: vec![PathBuf::from("/opt/codex/bin")],
             ro_files: vec![(PathBuf::from("/h/.codex/auth.json"), PathBuf::from("/s/run/codex-home/auth.json"))],
+            deny_read: vec![],
             checkout_read_only: false,
         };
         let (_, a) = wrapped_program(&fake_bwrap(), &rs, Path::new("/opt/codex/bin/codex"), &["exec".into(), "-".into()]);
@@ -1433,6 +1447,7 @@ mod tests {
             private: private.clone(),
             reads: vec![],
             ro_files: vec![(login.clone(), dst.clone())],
+            deny_read: vec![],
             checkout_read_only: read_only,
         };
         let d = dst.display();
@@ -1447,6 +1462,32 @@ mod tests {
         assert!(!checkout.join("ro.txt").exists(), "a read-only checkout");
     }
 
+    #[tokio::test]
+    async fn the_runner_sandbox_hides_protected_files_inside_the_checkout() {
+        let Some(l) = layout() else { return };
+        let Some(m) = mechanism() else { return };
+        let checkout = l.root.join("checkout");
+        let protected = checkout.join("protected");
+        let private = l.root.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::write(protected.join("fixture.txt"), "synthetic protected text").unwrap();
+        std::fs::write(checkout.join("visible.txt"), "visible").unwrap();
+        let spec = RunnerSandbox {
+            checkout: checkout.clone(),
+            private,
+            reads: vec![],
+            ro_files: vec![],
+            deny_read: vec![protected],
+            checkout_read_only: true,
+        };
+        let script = "cat visible.txt && ! cat protected/fixture.txt >/dev/null 2>&1";
+        let (program, args) = wrapped_program(&m, &spec, Path::new("/bin/sh"), &["-c".into(), script.into()]);
+        let out = tokio::process::Command::new(program).args(args).current_dir(checkout).output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"visible");
+    }
+
     /// Linux only, with the real bubblewrap (review C3-03 f): a runner
     /// process writes its checkout and private folder, not `/tmp`, and
     /// cannot read the workspace.
@@ -1457,7 +1498,7 @@ mod tests {
         let Some(m) = mechanism() else { return };
         let private = l.root.join("private");
         std::fs::create_dir_all(&private).unwrap();
-        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![], checkout_read_only: false };
+        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![], deny_read: vec![], checkout_read_only: false };
         let script = format!(
             "echo a > ok.txt && echo p > '{p}/p' && ! echo t > /tmp/runner-x 2>/dev/null && ! cat '{ws}/nucleus.toml' 2>/dev/null",
             p = private.display(),

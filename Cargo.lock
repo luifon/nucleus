@@ -2041,6 +2041,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rsa",
+ "rusqlite",
  "rustix",
  "rustls-pki-types",
  "serde",

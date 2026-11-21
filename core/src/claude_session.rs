@@ -4431,7 +4431,7 @@ mod tests {
             o.local_review = Some(kind);
             assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
             assert!(session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap().is_none());
-            assert!(crate::approvals::outward::refusal(w.path(), "Bash", &serde_json::json!({"command":"git push origin main"})).is_some());
+            assert!(crate::approvals::outward::authorize(w.path(), "Bash", &serde_json::json!({"command":"git push origin main"})).is_err());
         }
         o.local_review = None;
         assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "other jobs still wait");

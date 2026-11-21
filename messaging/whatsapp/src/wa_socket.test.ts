@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import pino from "pino";
 import type {WASocket} from "@whiskeysockets/baileys";
-import {openSocket,receiveOnlyDevice,disconnectSocket,socketWindow,type SocketTiming,type SocketOptions} from "./wa_socket.js";
+import {openSocket,receiveOnlyDevice,disconnectSocket,socketWindow,sendPresence,reuploadMedia,leaveGroup,PRESENCE_MAX_MS,REUPLOAD_MAX_MS,LEAVE_MAX_MS,type SocketTiming,type SocketOptions} from "./wa_socket.js";
 import {ANSWER_FILE,PROMISE_FILE,OUTAGE_FILE,type Decision} from "./swarm_gate.js";
 import {deviceDirectory,tryDeviceGuard} from "./device_guard.js";
 
@@ -35,6 +35,36 @@ test("a normal connection takes its permit before construction and releases it o
   clock.advance(100);assert.deepEqual(socket.order,[]);await disconnectSocket(socket.sock);
   assert.deepEqual(socket.order,["end","terminate"]);
 });
+test("each auxiliary send closes its transport before releasing a missed permit", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cases = [
+    ["sendPresenceUpdate", PRESENCE_MAX_MS, (sock: WASocket, gate: Parameters<typeof sendPresence>[1]) =>
+      sendPresence(sock, gate, "composing", "chat")],
+    ["updateMediaMessage", REUPLOAD_MAX_MS, (sock: WASocket, gate: Parameters<typeof sendPresence>[1]) =>
+      reuploadMedia(sock, gate, { key: {} })],
+    ["groupLeave", LEAVE_MAX_MS, (sock: WASocket, gate: Parameters<typeof sendPresence>[1]) =>
+      leaveGroup(sock, gate, "chat")],
+  ] as const;
+  for (const [method, limit, run] of cases) {
+    const socket = fakeSocket();
+    let finish: () => void = () => assert.fail("the send never started");
+    let sent = false;
+    const mocked = { ...socket.raw, [method]: () => new Promise<void>((resolve) => {
+      finish = () => { sent = !socket.ws.isClosed; resolve(); };
+    }) } as unknown as WASocket;
+    const outcome = run(mocked, async () => ({
+      granted: true, deadlineMs: limit, maxMs: limit,
+      release: () => socket.order.push("release"),
+    })).catch(() => undefined);
+    await Promise.resolve();
+    t.mock.timers.tick(limit);
+    await outcome;
+    finish();
+    assert.deepEqual(socket.order, ["end", "terminate", "release"], method);
+    assert.equal(sent, false, method);
+  }
+});
+
 test("the handshake expires locally without waiting for a peer, and an elapsed permit creates nothing",{timeout:5000},async()=>{
   const clock=new Clock(),socket=fakeSocket();let released=0,made=0;
   const runtime={timing:clock,createPrimary:()=>{made++;return socket.sock;}};

@@ -830,18 +830,21 @@ async fn needs_compute(ws: &Path) -> Result<bool> {
 /// take-over hash rule); the rows it had applied from this node's records
 /// carry their origin, so they never come back here as new rows.
 async fn supersede(ws: &Path, local: &Local) -> Result<u64> {
-    let _lock=super::state::role_lock(ws)?;
-    anyhow::ensure!(super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str())),"the role changed before superseding the return");
-    abandon_end_for_promotion_locked(ws)?;
     let pool = super::store::open(ws).await?;
-    let n = sqlx::query("UPDATE change_records SET state = 'closed', reason = 'superseded: this node was named and serves' WHERE state IN ('open', 'waiting')")
-        .execute(&pool)
-        .await?
-        .rows_affected();
-    sqlx::query("DELETE FROM change_records").execute(&pool).await?;
-    sqlx::query("DELETE FROM return_dbs").execute(&pool).await?;
     pool.close().await;
     let _lock = super::state::role_lock(ws)?;
+    anyhow::ensure!(super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str())),"the role changed before superseding the return");
+    abandon_end_for_promotion_locked(ws)?;
+    let mut connection = super::switch::synchronous_store(ws)?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let n = transaction.execute(
+        "UPDATE change_records SET state = 'closed', reason = 'superseded: this node was named and serves' WHERE state IN ('open', 'waiting')",
+        [],
+    )?;
+    transaction.execute("DELETE FROM change_records", [])?;
+    transaction.execute("DELETE FROM return_dbs", [])?;
+    transaction.commit()?;
+    drop(connection);
     let _ = std::fs::remove_dir_all(ws.join(RETURN_BASE_DIR));
     let _ = std::fs::remove_dir_all(ws.join(COMPARE_DIR));
     let _ = std::fs::remove_dir_all(ws.join(NEED_COPY_DIR));
@@ -849,7 +852,7 @@ async fn supersede(ws: &Path, local: &Local) -> Result<u64> {
     let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
     tracing::info!(closed = n, "swarm return: named while returning; open records superseded, the return ended");
-    Ok(n)
+    Ok(n as u64)
 }
 
 /// D-S10.1 on the returning node: the primary inserted `rec`'s row with a
@@ -912,7 +915,13 @@ fn value_text(v: &Value) -> String {
 /// The end of the return, under the role lock: the old files moved aside,
 /// the returning state and the marks cleared, the moved databases listed as
 /// waiting for their next clone.
-async fn finish(ws: &Path, local: &Local, stop:&(dyn Fn(EndStep)->Result<()>+Send+Sync)) -> Result<bool> {
+async fn finish(ws: &Path, local: &Local, stop: &(dyn Fn(EndStep) -> Result<()> + Send + Sync)) -> Result<bool> {
+    let pool = super::store::open(ws).await?;
+    pool.close().await;
+    finish_locked(ws, local, stop)
+}
+
+fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>) -> Result<bool> {
     // Fix round of S10, M4: the last step is journalled. Before the first
     // rename, under the role lock, the journal names the folder and every
     // database to move, and the awaiting list gets them (merged, never
@@ -956,10 +965,13 @@ async fn finish(ws: &Path, local: &Local, stop:&(dyn Fn(EndStep)->Result<()>+Sen
     let archived_identity=format!("{}@{old_generation}",local.node);
     let dir = ws.join(RETURNED_DIR).join(&j.stamp);
     std::fs::create_dir_all(&dir)?;
-    let pool = super::store::open(ws).await?;
+    let mut connection = super::switch::synchronous_store(ws)?;
     if !dir.join("records.json").exists() {
-        let all: Vec<(String, String, Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT record, state, reason, answer FROM change_records ORDER BY at_wall").fetch_all(&pool).await?;
+        let mut query = connection.prepare("SELECT record, state, reason, answer FROM change_records ORDER BY at_wall")?;
+        let all = query.query_map([], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?,
+        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
         std::fs::write(dir.join("records.json"), serde_json::to_vec_pretty(&all)?)?;
     }
     for db in &j.dbs {
@@ -974,13 +986,15 @@ async fn finish(ws: &Path, local: &Local, stop:&(dyn Fn(EndStep)->Result<()>+Sen
         // their old-generation identities before a possible later promotion
         // restores them; incrementing first could relabel native rows.
         let archived=dir.join(db);
-        if archived.exists(){stamp_native_origins(&archived,&archived_identity).await?;}
+        if archived.exists() { stamp_origins_sync(&archived, &archived_identity)?; }
         stop(EndStep::ArchivedDb)?;
     }
     bump_generation(ws,&j.stamp)?;
-    sqlx::query("DELETE FROM change_records").execute(&pool).await?;
-    sqlx::query("DELETE FROM return_dbs").execute(&pool).await?;
-    pool.close().await;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute("DELETE FROM change_records", [])?;
+    transaction.execute("DELETE FROM return_dbs", [])?;
+    transaction.commit()?;
+    drop(connection);
     let _ = std::fs::remove_dir_all(ws.join(COMPARE_DIR));
     let _ = std::fs::remove_dir_all(ws.join(RETURN_BASE_DIR));
     let _ = std::fs::remove_dir_all(ws.join(NEED_COPY_DIR));
@@ -1553,28 +1567,34 @@ pub async fn apply_with_floor(
     r
 }
 
+fn origins_schema() -> [String; 3] {
+    let t = rules::ORIGINS_TABLE;
+    [
+        format!("CREATE TABLE IF NOT EXISTS {t} (tbl TEXT NOT NULL, key TEXT NOT NULL, origin_node TEXT NOT NULL,
+            origin_key TEXT NOT NULL, record TEXT NOT NULL, at_wall INTEGER NOT NULL, PRIMARY KEY (tbl, key))"),
+        format!("CREATE INDEX IF NOT EXISTS {t}_by_origin ON {t} (tbl, origin_node, origin_key)"),
+        format!("CREATE TABLE IF NOT EXISTS {} (tbl TEXT NOT NULL, origin_node TEXT NOT NULL, origin_key TEXT NOT NULL,
+            key TEXT NOT NULL, PRIMARY KEY(tbl,origin_node,origin_key))", rules::ALIASES_TABLE),
+    ]
+}
+
 /// The row-origins table of a shared database (fix round of S10, H5).
 pub async fn ensure_origins(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<()> {
-    sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS {t} (tbl TEXT NOT NULL, key TEXT NOT NULL, origin_node TEXT NOT NULL, origin_key TEXT NOT NULL,
-           record TEXT NOT NULL, at_wall INTEGER NOT NULL, PRIMARY KEY (tbl, key))",
-        t = rules::ORIGINS_TABLE
-    ))
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(&format!("CREATE INDEX IF NOT EXISTS {t}_by_origin ON {t} (tbl, origin_node, origin_key)", t = rules::ORIGINS_TABLE)).execute(&mut *conn).await?;
-    sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {} (tbl TEXT NOT NULL, origin_node TEXT NOT NULL, origin_key TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(tbl,origin_node,origin_key))", rules::ALIASES_TABLE)).execute(&mut *conn).await?;
+    for ddl in origins_schema() {
+        sqlx::query(&ddl).execute(&mut *conn).await?;
+    }
     Ok(())
+}
+
+fn insert_origin_sql() -> String {
+    format!("INSERT INTO {} (tbl, key, origin_node, origin_key, record, at_wall) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(tbl, key) DO NOTHING", rules::ORIGINS_TABLE)
 }
 
 /// Record that `table`'s row `key` here came from `origin` (in the caller's
 /// transaction).
 pub async fn record_origin(conn: &mut sqlx::SqliteConnection, table: &str, key: &Map<String, Value>, origin: &Origin, record: &str) -> sqlx::Result<()> {
-    sqlx::query(&format!(
-        "INSERT INTO {} (tbl, key, origin_node, origin_key, record, at_wall) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(tbl, key) DO NOTHING",
-        rules::ORIGINS_TABLE
-    ))
+    sqlx::query(&insert_origin_sql())
     .bind(table)
     .bind(serde_json::to_string(key).unwrap_or_default())
     .bind(&origin.node)
@@ -1823,30 +1843,61 @@ pub fn check_state(row: &Map<String, Value>, column: &str, states: &[&str]) -> s
 /// hash is recorded. Existing canonical identities and aliases survive the
 /// clone unchanged; an unstamped native row belongs to the sending generation.
 pub async fn stamp_native_origins(path: &Path, node: &str) -> Result<()> {
-    use sqlx::Connection;
-    anyhow::ensure!(path.is_file(),"the origin snapshot is missing");
-    // Private candidates and archived files use the common gated opener
-    // too. Detach one admitted connection for the explicit transaction.
-    let pool=crate::db::open(path).await?;
-    let mut c=pool.acquire().await?.detach();
-    pool.close().await;
-    ensure_origins(&mut c).await?;
-    let tables = compare::tables(&mut c).await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut c).await?;
-    let result: Result<()> = async {
-        for table in tables {
-            if table == rules::ORIGINS_TABLE || table == rules::ALIASES_TABLE { continue; }
-            let (columns,rowid) = compare::key_columns(&mut c,&table).await?;
-            if rowid { continue; }
-            for (_, (key,_)) in compare::rows(&mut c,&table,&columns,false).await? {
-                let existing: Option<i64> = sqlx::query_scalar(&format!("SELECT 1 FROM {} WHERE tbl=?1 AND key=?2",rules::ORIGINS_TABLE)).bind(&table).bind(serde_json::to_string(&key)?).fetch_optional(&mut c).await?;
-                if existing.is_none() { record_origin(&mut c,&table,&key,&Origin {node:node.into(),key:key.clone()},"native").await?; }
+    let path = path.to_path_buf();
+    let node = node.to_string();
+    tokio::task::spawn_blocking(move || stamp_origins_sync(&path, &node)).await?
+}
+
+fn stamp_origins_sync(path: &Path, node: &str) -> Result<()> {
+    use rusqlite::types::ValueRef;
+    anyhow::ensure!(path.is_file() && !super::shared::is_shared(path), "the origin snapshot must be a private file");
+    crate::restore_gate::admit_db(path)?;
+    let mut conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for ddl in origins_schema() {
+        tx.execute(&ddl, [])?;
+    }
+    {
+        let mut tables = tx.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND (sql IS NULL OR sql NOT LIKE 'CREATE VIRTUAL%') ORDER BY name",
+        )?;
+        let mut put = tx.prepare(&insert_origin_sql())?;
+        for name in tables.query_map([], |row| row.get::<_, String>(0))? {
+            let name = name?;
+            if super::rules::ignored(&name)
+                || [rules::ORIGINS_TABLE, rules::ALIASES_TABLE].contains(&name.as_str())
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let mut key_columns = tx.prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?;
+            let keys = key_columns.query_map([&name], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if keys.is_empty() {
+                continue;
+            }
+            let select = keys.iter().map(|key| format!("\"{}\"", key.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
+            let mut records = tx.prepare(&format!("SELECT {select} FROM \"{name}\""))?;
+            let mut rows = records.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut key = Map::new();
+                for (i, name) in keys.iter().enumerate() {
+                    let value = match row.get_ref(i)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(n) => Value::from(n),
+                        ValueRef::Real(n) => Value::from(n),
+                        ValueRef::Text(text) => std::str::from_utf8(text).map(Value::from).unwrap_or(Value::Null),
+                        ValueRef::Blob(bytes) => serde_json::json!({"$blob": data_encoding::HEXLOWER.encode(bytes)}),
+                    };
+                    key.insert(name.clone(), value);
+                }
+                let key = serde_json::to_string(&key)?;
+                put.execute(rusqlite::params![name, key, node, key, "native", chrono::Utc::now().timestamp_millis()])?;
             }
         }
-        Ok(())
-    }.await;
-    match result { Ok(()) => {sqlx::query("COMMIT").execute(&mut c).await?;},Err(e)=>{let _=sqlx::query("ROLLBACK").execute(&mut c).await;c.close().await.ok();return Err(e);} }
-    c.close().await?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

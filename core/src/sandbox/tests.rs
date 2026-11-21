@@ -1222,6 +1222,12 @@ fn every_session_denies_reading_the_secret_folders() {
             let deny: Vec<String> = v["permissions"]["deny"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
             assert!(deny.contains(&format!("Read(/{}/**)", s(&f.vault.join("private")))), "{} (sandbox {enabled}): {deny:?}", p.as_str());
             assert!(deny.iter().any(|d| d.ends_with("/.config/nucleus/**)")), "{deny:?}");
+            if p.is_bot() {
+                assert_eq!(v["sandbox"]["enabled"], true);
+                assert_eq!(v["sandbox"]["allowUnsandboxedCommands"], false);
+                assert!(v["sandbox"]["filesystem"]["denyRead"]
+                    .as_array().unwrap().contains(&serde_json::json!(s(&f.vault.join("private")))));
+            }
         }
     }
 }

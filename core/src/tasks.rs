@@ -1502,6 +1502,43 @@ pub fn ended_to_restart(t: &Task) -> bool {
     t.status() == TaskStatus::Interrupted && matches!(t.error.as_deref(), Some(INTERRUPTED_BY_INSTALL) | Some(INTERRUPTED_BY_SEND_GATE))
 }
 
+/// A per-machine record of work already owned by a worker process. It
+/// sits outside the shared database and survives a demotion or restart.
+const OWNED_TASK_DIR: &str = "memory/swarm/owned-tasks";
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OwnedTask {
+    pub task: Task,
+    pub result_notes: Option<String>,
+}
+
+impl OwnedTask {
+    fn path(ws: &Path, id: &str) -> Result<PathBuf> {
+        anyhow::ensure!(plain_task_id(id), "invalid owned task id");
+        Ok(ws.join(OWNED_TASK_DIR).join(id))
+    }
+
+    fn save(&self, ws: &Path) -> Result<()> {
+        let path = Self::path(ws, &self.task.id)?;
+        let dir = ws.join(OWNED_TASK_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(tmp.as_file_mut(), self)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    fn remove(&self, ws: &Path) -> Result<()> {
+        match std::fs::remove_file(Self::path(ws, &self.task.id)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 async fn run_worker_steps(
     settings: &Settings,
     workspace_root: &Path,
@@ -1554,6 +1591,9 @@ async fn run_worker_steps(
     // brief is inside it.
     let mut sup = Supervisor::new(&settings.tasks, &task.id, pid);
     add_event(&pool, &task.id, "started", &format!("worker pid {pid}")).await?;
+    if settings.swarm.enabled {
+        sup.bind_owner(workspace_root, &pool).await?;
+    }
 
     // 2. Place the task (ADR-047; this machine while nodes are off), then
     //    run the session; any error becomes a failed task.
@@ -1566,8 +1606,12 @@ async fn run_worker_steps(
             drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture, &approvals).await
         }
     };
+    let mut result_notes = None;
     let (status, result, error) = match outcome {
         Ok(Outcome::Superseded) => {
+            if let Some((ws, record)) = sup.owned.as_ref() {
+                record.remove(ws)?;
+            }
             tracing::info!(task = task.short_id(), "task finished by another process — worker exits");
             return Ok(());
         }
@@ -1586,7 +1630,7 @@ async fn run_worker_steps(
             .await;
             if !notes.is_empty() {
                 let notes = stored_notes(&notes, &settings.tasks.texts);
-                set_result_notes(&pool, &task.id, &notes.join("\n")).await?;
+                result_notes = Some(notes.join("\n"));
             }
             (TaskStatus::Done, Some(text), None)
         }
@@ -1604,7 +1648,32 @@ async fn run_worker_steps(
             None => (TaskStatus::Failed, None, Some(failure_text(&e))),
         },
     };
-    if finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await? {
+    if let Some((ws, record)) = sup.owned.as_mut() {
+        record.task.status = status.as_str().into();
+        record.task.finished_at = Some(crate::timestamp::now());
+        record.task.result = result.clone();
+        record.task.error = error.clone();
+        record.result_notes = result_notes.clone();
+        record.save(ws)?;
+    }
+    if sup.demoted() {
+        return Ok(());
+    }
+    let publish = async {
+        if let Some(notes) = &result_notes {
+            set_result_notes(&pool, &task.id, notes).await?;
+        }
+        finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await
+    }
+    .await;
+    let done = match publish {
+        Err(e) if sup.demoted() && is_read_only(&e) => return Ok(()),
+        other => other?,
+    };
+    if let Some((ws, record)) = sup.owned.as_ref() {
+        record.remove(ws)?;
+    }
+    if done {
         let t = get(&pool, &task.id, &Scope::Operator).await?;
         // A task that waited at the send gate delivers nothing (no alert).
         if error.as_deref() != Some(INTERRUPTED_BY_SEND_GATE) {
@@ -1637,6 +1706,7 @@ struct Supervisor {
     limit: Duration,
     limit_hours: u32,
     last_beat: Instant,
+    owned: Option<(PathBuf, OwnedTask)>,
 }
 
 impl Supervisor {
@@ -1649,27 +1719,50 @@ impl Supervisor {
             limit: Duration::from_secs(cfg.max_runtime_hours.max(1) as u64 * 3600),
             limit_hours: cfg.max_runtime_hours.max(1),
             last_beat: Instant::now(),
+            owned: None,
         }
+    }
+
+    async fn bind_owner(&mut self, ws: &Path, pool: &SqlitePool) -> Result<()> {
+        let task = get(pool, &self.task_id, &Scope::Operator).await?;
+        anyhow::ensure!(task.status() == TaskStatus::Running && task.runner_pid == Some(i64::from(self.pid)), "worker no longer owns its task");
+        let record = OwnedTask { task, result_notes: None };
+        record.save(ws)?;
+        self.owned = Some((ws.to_path_buf(), record));
+        Ok(())
+    }
+
+    fn demoted(&self) -> bool {
+        self.owned.as_ref().is_some_and(|(ws, _)| !crate::swarm::switch::role_now(ws).acts())
     }
 
     /// `Some(outcome)` when the worker must stop.
     async fn check(&mut self, pool: &SqlitePool) -> Result<Option<Outcome>> {
-        let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1")
-            .bind(&self.task_id)
-            .fetch_one(pool)
-            .await?;
-        if status != "running" {
-            return Ok(Some(Outcome::Superseded));
+        if !self.demoted() {
+            let status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1")
+                .bind(&self.task_id)
+                .fetch_optional(pool)
+                .await?;
+            if status.as_deref() != Some("running") && !self.demoted() {
+                return Ok(Some(Outcome::Superseded));
+            }
         }
         if self.started.elapsed() > self.limit {
             tracing::warn!(task = %self.task_id, "tasks: runtime guard hit — stopping the worker");
-            add_event(
-                pool,
-                &self.task_id,
-                "runtime_guard",
-                &format!("stopped after {} h (tasks.max_runtime_hours)", self.limit_hours),
-            )
-            .await?;
+            if !self.demoted() {
+                let event = add_event(
+                    pool,
+                    &self.task_id,
+                    "runtime_guard",
+                    &format!("stopped after {} h (tasks.max_runtime_hours)", self.limit_hours),
+                )
+                .await;
+                if let Err(e) = event {
+                    if !(is_read_only(&e) && self.demoted()) {
+                        return Err(e);
+                    }
+                }
+            }
             return Ok(Some(Outcome::Failed(format!(
                 "stopped by the {} h runtime limit",
                 self.limit_hours
@@ -1677,10 +1770,43 @@ impl Supervisor {
         }
         if self.last_beat.elapsed() >= HEARTBEAT_EVERY {
             self.last_beat = Instant::now();
-            heartbeat(pool, &self.task_id, self.pid).await?;
+            if !self.demoted() {
+                if let Err(e) = heartbeat(pool, &self.task_id, self.pid).await {
+                    if !(is_read_only(&e) && self.demoted()) {
+                        return Err(e);
+                    }
+                }
+            }
+            if let Some((ws, record)) = self.owned.as_mut() {
+                record.task.heartbeat_at = Some(crate::timestamp::now());
+                record.save(ws)?;
+            }
         }
         Ok(None)
     }
+}
+
+/// Side records in the shared ledger are skipped after a worker has lost
+/// write admission. Transcript processing and its terminal result continue.
+async fn worker_write<T>(
+    supervisor: Option<&Supervisor>,
+    write: impl std::future::Future<Output = Result<T>>,
+) -> Result<()> {
+    let demoted = || supervisor.is_some_and(Supervisor::demoted);
+    if demoted() {
+        return Ok(());
+    }
+    match write.await {
+        Err(e) if is_read_only(&e) && demoted() => Ok(()),
+        other => other.map(|_| ()),
+    }
+}
+
+fn is_read_only(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        matches!(e.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db)) if
+            db.code().and_then(|n| n.parse::<i32>().ok()).is_some_and(|n| n & 0xff == 8))
+    })
 }
 
 /// The session posture of a task worker: the worker prompt, the worker and
@@ -1829,13 +1955,16 @@ fn start_record(profile: &SessionProfile) -> (&'static str, String, bool) {
 /// record it once in `tasks.answered_model`; `Ok(None)` when the part names
 /// none yet. For a recorded choice (`requested`) another model ends the
 /// task at its start (review C2-01).
-async fn note_answered(pool: &SqlitePool, task_id: &str, chunk: &str, requested: Option<&str>) -> Result<Option<Option<Outcome>>> {
+async fn note_answered(pool: &SqlitePool, task_id: &str, chunk: &str, requested: Option<&str>, sup: Option<&Supervisor>) -> Result<Option<Option<Outcome>>> {
     let Some(m) = answered_model(chunk) else { return Ok(None) };
-    sqlx::query("UPDATE tasks SET answered_model = ?2 WHERE id = ?1 AND answered_model IS NULL")
-        .bind(task_id)
-        .bind(&m)
-        .execute(pool)
-        .await?;
+    worker_write(sup, async {
+        sqlx::query("UPDATE tasks SET answered_model = ?2 WHERE id = ?1 AND answered_model IS NULL")
+            .bind(task_id)
+            .bind(&m)
+            .execute(pool)
+            .await?;
+        anyhow::Ok(())
+    }).await?;
     Ok(Some(requested.filter(|r| !crate::models::answered_matches(r, &m)).map(|r| Outcome::Failed(crate::models::differs_text(r, &m)))))
 }
 
@@ -2082,8 +2211,38 @@ pub fn runner_sandbox(
     // A read-only run (a lead or a reviewer) reads the whole clone and writes
     // none of it (C3F-02; the coordinator's ruling at the take-in of the
     // join branch: its instruction files stay readable).
-    let rs = crate::sandbox::command::RunnerSandbox { checkout, private: private.0.clone(), reads: vec![program_dir], ro_files, checkout_read_only };
+    let deny_read = runner_secret_dirs(workspace_root, &checkout)?;
+    let rs = crate::sandbox::command::RunnerSandbox { checkout, private: private.0.clone(), reads: vec![program_dir], ro_files, deny_read, checkout_read_only };
     Ok((rs, private))
+}
+
+pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct ApprovalSettings {
+        #[serde(default)]
+        approvals: crate::config::ApprovalsConfig,
+    }
+    let mut approvals = match std::fs::read_to_string(workspace_root.join("nucleus.toml")) {
+        Ok(text) => toml::from_str::<ApprovalSettings>(&text)?.approvals,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    crate::approvals::seal::overlay(&mut approvals);
+    let protected = crate::approvals::seal::Protected::for_workspace(workspace_root, &approvals);
+    let mut denied: Vec<_> = protected.secret_dirs.iter().filter_map(|path| {
+        let path = path.canonicalize().ok()?;
+        (path.starts_with(checkout) && path.is_dir()).then_some(path)
+    }).collect();
+    denied.sort();
+    denied.dedup();
+    let mut masks = Vec::<PathBuf>::new();
+    for path in denied {
+        if !masks.iter().any(|parent| path.starts_with(parent)) {
+            masks.push(path);
+        }
+    }
+    anyhow::ensure!(!masks.iter().any(|path| path == checkout), "the runner checkout is an approvals secret directory");
+    Ok(masks)
 }
 
 /// Why `dir` may not be a runner's readable program folder (review C3F-03).
@@ -2209,7 +2368,7 @@ async fn drive_windowless(
         let _ = session.close().await;
         return Err(e.into());
     }
-    add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input")).await?;
+    worker_write(Some(sup), add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input"))).await?;
     let max_wait = sup.limit.saturating_sub(sup.started.elapsed()).max(Duration::from_secs(1));
     let opts = crate::claude_session::AskOptions { max_wait, quiescent_window: Duration::from_secs(0), await_turn_complete: true };
     let outcome = {
@@ -2720,7 +2879,7 @@ async fn follow_remote(
                     out.flush().await?;
                     offset = c.end;
                     for ev in tracker.feed(&c.chunk) {
-                        if let Some(o) = turns.on(workspace_root, pool, task, ev).await? {
+                        if let Some(o) = turns.on(workspace_root, pool, task, ev, sup).await? {
                             return Ok(o);
                         }
                     }
@@ -2866,7 +3025,7 @@ impl Turns {
     }
 
     /// One transcript event. `Some(outcome)` ends the task.
-    async fn on(&mut self, workspace_root: &Path, pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Option<Outcome>> {
+    async fn on(&mut self, workspace_root: &Path, pool: &SqlitePool, task: &Task, ev: TrackEvent, sup: &Supervisor) -> Result<Option<Outcome>> {
         if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0, tool_failures } = &ev {
             match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
                 Ok(Some(crate::approvals::route::SessionWait::Waiting { request: n, tool })) => {
@@ -2875,7 +3034,7 @@ impl Turns {
                     // answer (ADR-040). The turn's other failures count
                     // (ADR-044).
                     collect_failures(&mut self.failures, tool_failures.iter().filter(|f| **f != tool));
-                    add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}")).await?;
+                    worker_write(Some(sup), add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}"))).await?;
                     self.waiting = Some(text.clone());
                     self.last_wait_check = Instant::now();
                     return Ok(None);
@@ -2893,7 +3052,7 @@ impl Turns {
         if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
             collect_failures(&mut self.failures, tool_failures.iter());
         }
-        Ok(on_event(pool, task, ev, self.recorded.as_deref()).await?.map(|o| match o {
+        Ok(on_event(pool, task, ev, self.recorded.as_deref(), Some(sup)).await?.map(|o| match o {
             Outcome::Done { text, .. } => Outcome::Done { text, tool_failures: self.failures.clone() },
             o => o,
         }))
@@ -2938,7 +3097,7 @@ async fn follow(
             Read::Data(chunk, end) => {
                 offset = end;
                 if !answered {
-                    if let Some(ended) = note_answered(pool, &task.id, &chunk, requested).await? {
+                    if let Some(ended) = note_answered(pool, &task.id, &chunk, requested, Some(sup)).await? {
                         answered = true;
                         if let Some(o) = ended {
                             return Ok(o);
@@ -2946,7 +3105,7 @@ async fn follow(
                     }
                 }
                 for ev in tracker.feed(&chunk) {
-                    if let Some(o) = turns.on(workspace_root, pool, task, ev).await? {
+                    if let Some(o) = turns.on(workspace_root, pool, task, ev, sup).await? {
                         return Ok(o);
                     }
                 }
@@ -2978,24 +3137,23 @@ async fn follow(
 }
 
 /// `recorded`: the recorded model of a run task's choice (review C2F-01).
-async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent, recorded: Option<&str>) -> Result<Option<Outcome>> {
+async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent, recorded: Option<&str>, sup: Option<&Supervisor>) -> Result<Option<Outcome>> {
     match ev {
         TrackEvent::Progress { text } => {
-            add_event(pool, &task.id, "progress", &clip(&text, 2_000)).await?;
+            worker_write(sup, add_event(pool, &task.id, "progress", &clip(&text, 2_000))).await?;
         }
         TrackEvent::BgStarted { id, .. } => {
-            add_event(pool, &task.id, "background", &format!("background command {id} started")).await?;
+            worker_write(sup, add_event(pool, &task.id, "background", &format!("background command {id} started"))).await?;
         }
         TrackEvent::BgNeverStarted { id } => {
-            add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started"))
-                .await?;
+            worker_write(sup, add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started"))).await?;
         }
         TrackEvent::TurnEnd { final_text, pending_bg, .. } if pending_bg > 0 => {
             // The model ended its turn while background work runs; the next
             // turn continues the task.
             let note = final_text.unwrap_or_default();
             let msg = format!("waiting for {pending_bg} background command(s). {}", clip(&note, 1_500));
-            add_event(pool, &task.id, "progress", &msg).await?;
+            worker_write(sup, add_event(pool, &task.id, "progress", &msg)).await?;
         }
         TrackEvent::TurnEnd { final_text, .. } => {
             let Some(text) = final_text else {
@@ -3944,18 +4102,18 @@ mod tests {
         assert_eq!(start_record(&p), ("claude-code", "m-hard".to_string(), true));
         assert_eq!(start_record(&SessionProfile::one_shot_utility(&ctx)), ("claude-code", "default".to_string(), false));
         let line = |m: &str| format!("{{\"type\":\"assistant\",\"message\":{{\"model\":\"{m}\",\"content\":[]}}}}\n");
-        assert!(note_answered(&pool, &t.id, "{\"type\":\"user\"}\n", Some("m-hard")).await.unwrap().is_none());
-        assert!(matches!(note_answered(&pool, &t.id, &line("m-hard"), Some("m-hard")).await.unwrap(), Some(None)));
+        assert!(note_answered(&pool, &t.id, "{\"type\":\"user\"}\n", Some("m-hard"), None).await.unwrap().is_none());
+        assert!(matches!(note_answered(&pool, &t.id, &line("m-hard"), Some("m-hard"), None).await.unwrap(), Some(None)));
         let read = |pool: SqlitePool, id: String| async move {
             sqlx::query_scalar::<_, Option<String>>("SELECT answered_model FROM tasks WHERE id = ?1").bind(id).fetch_one(&pool).await.unwrap()
         };
         assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"));
-        match note_answered(&pool, &t.id, &line("m-other"), Some("m-hard")).await.unwrap() {
+        match note_answered(&pool, &t.id, &line("m-other"), Some("m-hard"), None).await.unwrap() {
             Some(Some(Outcome::Failed(why))) => assert!(why.starts_with(crate::models::MODEL_DIFFERS), "{why}"),
             other => panic!("{other:?}"),
         }
         assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"), "written once");
-        assert!(matches!(note_answered(&pool, &t.id, &line("m-other"), None).await.unwrap(), Some(None)), "no recorded choice: no check");
+        assert!(matches!(note_answered(&pool, &t.id, &line("m-other"), None, None).await.unwrap(), Some(None)), "no recorded choice: no check");
     }
 
     // ── runners without a window (ADR-049 C3) ──
@@ -4238,9 +4396,9 @@ mod tests {
             "The model m-x is not allowed for this account.",
         ] {
             let ev = || crate::turn_tracker::TrackEvent::TurnEnd { final_text: Some(reply.to_string()), pending_bg: 0, tool_failures: vec![] };
-            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), Some("m-x")).await.unwrap() else { panic!() };
+            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), Some("m-x"), None).await.unwrap() else { panic!() };
             assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::Unavailable), "{why}");
-            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), None).await.unwrap() else { panic!() };
+            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), None, None).await.unwrap() else { panic!() };
             assert_eq!(crate::models::ChoiceRefusal::of(&why), None, "{why}");
         }
         // A start failure of a recorded model is stored with its reason first.
@@ -5108,6 +5266,33 @@ mod tests {
         // A late finish by the worker changes nothing.
         assert!(!finish(&pool, &b.id, TaskStatus::Done, Some("late"), None).await.unwrap());
         assert_eq!(get(&pool, &b.id, &Scope::Operator).await.unwrap().status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn the_owned_supervisor_heartbeats_after_demotion() {
+        use crate::swarm::test_support::{self, Gate, PRIMARY};
+        let ws = test_support::ws(PRIMARY);
+        let pool = open(ws.path()).await.unwrap();
+        let task = create(&pool, new_task("owned"), &Scope::Operator).await.unwrap();
+        let pid = std::process::id();
+        assert!(matches!(claim(&pool, &task.id, pid, 5).await.unwrap(), Claim::Claimed));
+        let mut sup = Supervisor::new(&cfg(), &task.id, pid);
+        sup.bind_owner(ws.path(), &pool).await.unwrap();
+        let before = get(&pool, &task.id, &Scope::Operator).await.unwrap();
+        test_support::set_gate(ws.path(), Gate::NotPrimary, "");
+        sup.last_beat = Instant::now() - HEARTBEAT_EVERY;
+        assert!(sup.check(&pool).await.unwrap().is_none());
+        let progress = TrackEvent::Progress { text: "a harmless local progress update".into() };
+        assert!(on_event(&pool, &task, progress, None, Some(&sup)).await.unwrap().is_none());
+        let end = TrackEvent::TurnEnd { final_text: Some("done".into()), pending_bg: 0, tool_failures: Vec::new() };
+        assert!(matches!(on_event(&pool, &task, end, None, Some(&sup)).await.unwrap(), Some(Outcome::Done { .. })));
+        let after = get(&pool, &task.id, &Scope::Operator).await.unwrap();
+        assert_eq!(after.heartbeat_at, before.heartbeat_at);
+        let record: OwnedTask = serde_json::from_reader(
+            std::fs::File::open(OwnedTask::path(ws.path(), &task.id).unwrap()).unwrap()
+        ).unwrap();
+        assert_eq!(record.task.runner_pid, Some(i64::from(pid)));
+        assert!(record.task.heartbeat_at.is_some());
     }
 
     #[tokio::test]

@@ -208,6 +208,76 @@ pub(crate) fn exe_root() -> Option<PathBuf> {
     exe.parent().filter(|p| p.ends_with("target/release")).and_then(|p| p.parent()).and_then(|p| p.parent()).map(Path::to_path_buf)
 }
 
+/// The send gate's state and settings directories, bound to the running
+/// executable's installation. A system installation records the state path
+/// in its root-owned configuration rather than inheriting the caller's env.
+pub(crate) fn gate_binding() -> Option<(PathBuf, PathBuf)> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let dir = exe.parent()?;
+    if dir.ends_with("target/release") || dir.ends_with("target/debug") {
+        let root = dir.parent()?.parent()?.to_path_buf();
+        return root.join("nucleus.toml").is_file().then(|| (root.clone(), root));
+    }
+
+    if exe.file_name()? == "nucleus" && dir.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        name == "supervisor" || name.strip_prefix("gen-").is_some_and(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        #[derive(serde::Deserialize)]
+        struct GenerationOwner {
+            root: PathBuf,
+        }
+        #[derive(serde::Deserialize)]
+        struct GenerationSettings {
+            #[serde(default)]
+            generations: crate::config::GenerationsConfig,
+        }
+        let generation_dir = dir.parent()?;
+        let owner: GenerationOwner = serde_json::from_slice(&std::fs::read(generation_dir.join("owner.json")).ok()?).ok()?;
+        let root = owner.root.canonicalize().ok()?;
+        let text = std::fs::read_to_string(root.join("nucleus.toml")).ok()?;
+        let config: GenerationSettings = toml::from_str(&text).ok()?;
+        let configured = root.join(config.generations.dir).canonicalize().ok()?;
+        return (generation_dir == configured).then(|| (root.clone(), root));
+    }
+
+    if dir.parent()? != Path::new("/usr/local/lib") || exe.file_name()? != "nucleus" {
+        return None;
+    }
+    let name = dir.file_name()?.to_str()?;
+    let (prefix, signer) = match (name.strip_suffix("-node"), name.strip_suffix("-signer")) {
+        (Some(prefix), _) => (prefix, false),
+        (_, Some(prefix)) => (prefix, true),
+        _ => return None,
+    };
+    let prefix = if prefix == "nucleus" {
+        None
+    } else {
+        if crate::instance_names::pattern_problem(prefix).is_some() {
+            return None;
+        }
+        Some(prefix)
+    };
+    let os = if cfg!(target_os = "macos") { crate::instance_names::Os::Macos } else { crate::instance_names::Os::Linux };
+    let names = crate::instance_names::names_for(prefix, os);
+    let settings = PathBuf::from(if signer { names.signer_etc } else { names.node_etc }).canonicalize().ok()?;
+    let env = settings.join(".env");
+    for path in [&exe, &env, &settings.join("nucleus.toml")] {
+        use std::os::unix::fs::MetadataExt;
+        if !path.is_file() || path.ancestors().any(|p| {
+            std::fs::symlink_metadata(p).map_or(true, |m| {
+                m.file_type().is_symlink() || m.uid() != 0 || m.mode() & 0o022 != 0
+            })
+        }) {
+            return None;
+        }
+    }
+    let state = PathBuf::from(env_file_value(&env, "NUCLEUS_WORKSPACE_ROOT")?);
+    if !state.is_absolute() {
+        return None;
+    }
+    Some((state.canonicalize().ok()?, settings))
+}
+
 /// Where a process stands: the root it will use and the roots it was
 /// started in.
 #[derive(Debug, Clone, PartialEq)]

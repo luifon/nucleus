@@ -753,7 +753,7 @@ async function main() {
     // logout, Rule 8); the reconnect waits for a permit.
     abort: () => {
       abortedForPermit = true;
-      wa.endSocket(liveSock, new Error("a send outlived its permit"));
+      void wa.disconnectSocket(liveSock, new Error("a send outlived its permit")).catch(() => {});
     },
     fileMode: transport.mode === "file" || transport.mode === "fake",
     newMessageId: () => generateMessageIDV2(liveSock?.user?.id),

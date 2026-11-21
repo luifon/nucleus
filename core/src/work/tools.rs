@@ -646,6 +646,33 @@ impl std::fmt::Display for NotCompleted {
 }
 impl std::error::Error for NotCompleted {}
 
+/// Run an act inside a private Linux PID namespace. When its init process
+/// ends, the kernel ends the remaining processes in that namespace.
+fn contain_command(cmd: &tokio::process::Command) -> Result<tokio::process::Command> {
+    use crate::sandbox::command::Mechanism;
+    let mechanism = crate::sandbox::command::mechanism();
+    let Some(mechanism @ Mechanism::Bwrap(_)) = mechanism else {
+        anyhow::bail!("this machine cannot contain a timed outward command");
+    };
+    let original = cmd.as_std();
+    let runner = mechanism.program()?;
+    let mut contained = tokio::process::Command::new(&runner);
+    contained.args(["--unshare-user", "--disable-userns", "--unshare-pid",
+        "--as-pid-1", "--die-with-parent", "--bind", "/", "/", "--proc", "/proc", "--"]);
+    contained.arg(original.get_program()).args(original.get_args()).stdin(std::process::Stdio::null());
+    if let Some(cwd) = original.get_current_dir() {
+        contained.current_dir(cwd);
+    }
+    for (key, value) in original.get_envs() {
+        if let Some(value) = value {
+            contained.env(key, value);
+        } else {
+            contained.env_remove(key);
+        }
+    }
+    Ok(contained)
+}
+
 /// Run `cmd` (made by [`Pin::start`]) in its own process group with a P11
 /// marker ([`crate::work::git::COMMAND_MARKER`]) and collect its output.
 /// When `limit` passes first, every process of the group and every process
@@ -653,8 +680,15 @@ impl std::error::Error for NotCompleted {}
 /// only when none of them is left (at most 10 s more): a helper child (git's
 /// `remote-https` and `send-pack`, a gh request) cannot finish the act after
 /// the permit. The result is then [`NotCompleted`].
-pub async fn output_in_group(mut cmd: tokio::process::Command, limit: std::time::Duration, what: &str) -> anyhow::Result<std::process::Output> {
+pub async fn output_in_group(cmd: tokio::process::Command, limit: std::time::Duration, what: &str) -> anyhow::Result<std::process::Output> {
+    output_with_containment(cmd, limit, what, false).await
+}
+
+pub async fn output_with_containment(mut cmd: tokio::process::Command, limit: std::time::Duration, what: &str, contain: bool) -> anyhow::Result<std::process::Output> {
     use anyhow::Context;
+    if contain {
+        cmd = contain_command(&cmd)?;
+    }
     use tokio::io::AsyncReadExt;
     let token = crate::sandbox::command::new_token();
     cmd.env(crate::work::git::COMMAND_MARKER, &token)
@@ -727,6 +761,16 @@ async fn end_all(pgid: i32, token: &str) {
 mod group_tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timed_outward_program_has_its_own_namespace_init() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", r#"printf '%s' "$$""#]);
+        let out = output_with_containment(command, Duration::from_secs(5), "namespace probe", true).await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"1");
+    }
 
     /// S3-02: a program whose children outlive it (one ignores the end of
     /// its parent, one leaves the process group) does not finish its act

@@ -71,7 +71,7 @@ async fn limited<F: std::future::Future<Output = ()>>(f: F) {
 async fn a_promotion_stopped_at_every_step_completes_once() {
     limited(async {
         let mut stops: Vec<&'static str> = PROMOTE_STEPS.to_vec();
-        stops.push("epoch-recorded");
+        stops.extend(["epoch-recorded", "epoch-bumped"]);
         for stop in stops {
             let d = test_support::ws(PRIMARY);
             let ws = d.path();
@@ -236,7 +236,7 @@ fn signed_role(ws:&Path,key:&swarm_proto::keys::SigningKey,primary:bool) {
 #[tokio::test]
 async fn every_partial_switch_is_abandoned_when_its_role_changes() {
     limited(async {
-        for stop in PROMOTE_STEPS.iter().copied().chain(std::iter::once("epoch-recorded")) {
+        for stop in PROMOTE_STEPS.iter().copied().chain(["epoch-recorded", "epoch-bumped"]) {
             let d=test_support::ws(PRIMARY);let ws=d.path();
             let key=swarm_proto::keys::SigningKey::from_pkcs8(&swarm_proto::keys::SigningKey::generate().unwrap()).unwrap();signed_role(ws,&key,true);
             assert!(run(ws,&local(ws),&Test::stop_at(stop)).await.is_err());
@@ -258,4 +258,50 @@ async fn every_partial_switch_is_abandoned_when_its_role_changes() {
             assert_eq!(j.kind,Kind::Promote,"{stop}");assert!(receiver_stopped(ws));
         }
     }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_switch_runners_cannot_replay_one_epoch_intent() {
+    struct Pause {
+        ready: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Hooks for Pause {
+        fn after(&self, step: &str) -> Result<()> {
+            if step == "base-copied" {
+                self.ready.lock().unwrap().take().unwrap().send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(Duration::from_secs(15))?;
+            }
+            Ok(())
+        }
+    }
+
+    limited(async {
+        let dir = test_support::ws(PRIMARY);
+        let ws = dir.path().to_path_buf();
+        let before = crate::authz_epoch::current(&ws).unwrap();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let first_ws = ws.clone();
+        let first = tokio::spawn(async move {
+            let hooks = Pause { ready: Mutex::new(Some(ready)), resume: Mutex::new(wait) };
+            run(&first_ws, &local(&first_ws), &hooks).await
+        });
+        started.await.unwrap();
+        let second = run(&ws, &local(&ws), &Test::none()).await;
+        resume.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        assert!(second.unwrap().is_none(), "only the runner holding the sequence lock ran");
+        assert_eq!(crate::authz_epoch::current(&ws).unwrap(), before + 1);
+        assert_eq!(history(&ws).await, vec![(1, "promote".to_string())]);
+    }).await;
+}
+
+
+#[test]
+fn the_role_guard_is_not_send() {
+    trait AmbiguousIfSend<A> { fn check() {} }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+    let _ = <super::super::state::RoleLock as AmbiguousIfSend<_>>::check;
 }

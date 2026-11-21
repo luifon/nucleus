@@ -229,10 +229,30 @@ pub fn wanted(ws: &Path, local: &Local) -> Option<(Kind, u64)> {
     Some((kind, a.term))
 }
 
+/// A cross-process lock for the sequence, distinct from the short role
+/// lock that protects individual effects. A second reporter can try again
+/// on its next report without blocking this reporter's answer.
+fn try_sequence(ws: &Path) -> Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = ws.join(super::SWARM_DIR);
+    std::fs::create_dir_all(&dir)?;
+    anyhow::ensure!(!std::fs::symlink_metadata(&dir)?.file_type().is_symlink(), "the switch directory is a link");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join("switch.lock"))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Complete an unfinished sequence, then start the one the stored answer
 /// asks for when it differs from the last completed one. Returns the
 /// journal at the end (None: nothing ran).
 pub async fn run(ws: &Path, local: &Local, hooks: &dyn Hooks) -> Result<Option<Journal>> {
+    if !local.cfg.enabled { return Ok(None); }
+    let Some(_sequence) = try_sequence(ws)? else { return Ok(None) };
     let mut j = {let _lock=super::state::role_lock(ws)?;match journal(ws)? {
         Some(j) if !j.finished && wanted(ws,local)==Some((j.kind,j.term)) => j,
         last => {
@@ -296,7 +316,7 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         (Kind::Promote, "database-modes") => {
             let _l = require_sequence(ws,local,j)?;
             for db in super::shared::shared_names() {
-                to_wal(&ws.join("memory").join(db)).await;
+                to_wal(&ws.join("memory").join(db));
             }
             // S4's write mark of this term (a node that wrote as primary
             // becomes "returning" if it is demoted later).
@@ -306,6 +326,9 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         // a resumed step that finds a later epoch does not bump again.
         (Kind::Promote, "epoch") => {
             let _l = require_sequence(ws,local,j)?;
+            let saved = journal(ws)?.context("the promotion journal is missing")?;
+            anyhow::ensure!((saved.kind, saved.term) == (j.kind, j.term), "the promotion journal changed");
+            j.epoch_before = saved.epoch_before;
             match j.epoch_before {
                 Some(before) if crate::authz_epoch::current(ws)? > before => Ok(()),
                 _ => {
@@ -313,7 +336,8 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
                     save(ws, j)?;
                     hooks.after("epoch-recorded")?;
                     let _current=require_sequence(ws,local,j)?;
-                    crate::authz_epoch::bump(ws, &format!("swarm promotion in term {}", j.term)).map(|_| ())
+                    crate::authz_epoch::bump(ws, &format!("swarm promotion in term {}", j.term))?;
+                    hooks.after("epoch-bumped")
                 }
             }
         }
@@ -333,21 +357,19 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
             }
         }
         (k, "history") => {
-            let _lock=require_sequence(ws,local,j)?;
             let pool = super::store::open(ws).await?;
+            pool.close().await;
+            let _lock = require_sequence(ws, local, j)?;
+            let connection = synchronous_store(ws)?;
             let detail = match k {
                 Kind::Promote => format!("promoted; epoch before {:?}", j.epoch_before),
                 Kind::Demote => format!("demoted; {}", j.wait.clone().unwrap_or_default()),
             };
-            sqlx::query("INSERT OR IGNORE INTO switch_history (term, kind, at_wall, clone_age_ms, detail) VALUES (?1, ?2, ?3, ?4, ?5)")
-                .bind(j.term as i64)
-                .bind(k.as_str())
-                .bind(chrono::Utc::now().timestamp_millis())
-                .bind(j.clone_age_ms.map(|a| a as i64))
-                .bind(detail)
-                .execute(&pool)
-                .await?;
-            pool.close().await;
+            connection.execute(
+                "INSERT OR IGNORE INTO switch_history (term, kind, at_wall, clone_age_ms, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![j.term as i64, k.as_str(), chrono::Utc::now().timestamp_millis(),
+                    j.clone_age_ms.map(|a| a as i64), detail],
+            )?;
             Ok(())
         }
         (_, other) => anyhow::bail!("unknown switch step {other}"),
@@ -365,16 +387,22 @@ async fn clone_age_ms(ws: &Path) -> Option<u64> {
 /// A shared database in rollback-journal mode to write-ahead-log mode (the
 /// mode a primary writes in); one another process holds is left as it is
 /// and written in its mode.
-async fn to_wal(path: &Path) {
-    use sqlx::{ConnectOptions, Connection};
-    use std::str::FromStr;
+fn to_wal(path: &Path) {
     if !path.exists() || super::state::in_wal_mode(path) {
         return;
     }
-    let Ok(opts) = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display())) else { return };
-    let Ok(mut c) = opts.create_if_missing(false).busy_timeout(Duration::from_millis(200)).connect().await else { return };
-    let _ = sqlx::query("PRAGMA journal_mode = WAL").execute(&mut c).await;
-    let _ = c.close().await;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) else { return };
+    if conn.busy_timeout(Duration::from_millis(200)).is_ok() {
+        let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0));
+    }
+}
+
+pub(super) fn synchronous_store(ws: &Path) -> Result<rusqlite::Connection> {
+    let path = ws.join(super::store::DB_PATH);
+    crate::restore_gate::admit_db(&path)?;
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
 }
 
 /// Wait until no control tick or task worker of this workspace runs, at

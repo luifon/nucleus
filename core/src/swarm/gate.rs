@@ -538,9 +538,9 @@ pub fn permit_long(ws: &Path, action: &Action, key: &str) -> Result<Permit, Refu
 }
 
 fn permit_keyed(ws: &Path, action: &Action, key: Option<&str>) -> Result<Permit, Refusal> {
-    let root = instance_root(ws);
-    let ws = root.as_path();
-    let local = Local::load(ws).map_err(|_| Refusal::Settings)?;
+    let binding = permit_root(ws).ok_or(Refusal::Settings)?;
+    let ws = binding.0.as_path();
+    let local = load_binding(&binding.1).map_err(|_| Refusal::Settings)?;
     if !local.cfg.enabled {
         return Ok(Permit { kind: action.kind, term: 0, deadline: None, max: action.max, long: None });
     }
@@ -555,37 +555,33 @@ fn permit_keyed(ws: &Path, action: &Action, key: Option<&str>) -> Result<Permit,
 /// Whether the swarm settings of the instance of `ws` give permits at all:
 /// off, or on and accepted by the loader's checks (L-1).
 pub fn settings_ok(ws: &Path) -> bool {
-    Local::load(&instance_root(ws)).is_ok_and(|l| !l.cfg.enabled || l.cfg.validate_timing().is_ok())
+    permit_root(ws).is_some_and(|(_, settings)| load_binding(&settings).is_ok_and(|l| !l.cfg.enabled || l.cfg.validate_timing().is_ok()))
 }
 
-#[cfg(any(test, feature = "test-soft"))]
+#[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
 thread_local! {
-    /// Tests: this thread's `NUCLEUS_WORKSPACE_ROOT` (a process-wide variable
-    /// would change the gate of tests running in parallel).
+    /// Explicit instance binding for in-process fixtures.
     pub static INSTANCE_FOR_TESTS: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// S3 fix round, S3-09: the gate reads the settings and the stored answer
-/// of the INSTANCE, never of a working folder. A folder that holds a
-/// `nucleus.toml` is an instance root; otherwise (a task's clone, a session's
-/// working folder) the instance root of this process: `NUCLEUS_WORKSPACE_ROOT`,
-/// then the root the running binary belongs to; the folder itself only when
-/// neither names an instance (as before: no settings, `[swarm]` off).
-pub fn instance_root(ws: &Path) -> std::path::PathBuf {
-    if ws.join("nucleus.toml").is_file() {
-        return ws.to_path_buf();
+/// Bind authorization to the checkout of the running executable. A
+/// missing binding cannot grant an unbounded swarm-off permit.
+fn permit_root(fixture: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
+    if let Some(root) = INSTANCE_FOR_TESTS.with(|c| c.borrow().clone()) {
+        return Some((root.clone(), root));
     }
-    #[cfg(any(test, feature = "test-soft"))]
-    let env_root = INSTANCE_FOR_TESTS.with(|c| c.borrow().clone()).or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(std::path::PathBuf::from));
-    #[cfg(not(any(test, feature = "test-soft")))]
-    let env_root = std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(std::path::PathBuf::from);
-    let candidates = env_root.into_iter().chain(crate::instance::exe_root());
-    for c in candidates {
-        if c.join("nucleus.toml").is_file() {
-            return c;
-        }
-    }
-    ws.to_path_buf()
+    let binding = crate::instance::gate_binding();
+    #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
+    let binding = binding.or_else(|| Some((fixture.to_path_buf(), fixture.to_path_buf())));
+    let _ = fixture;
+    binding
+}
+
+fn load_binding(settings: &Path) -> anyhow::Result<Local> {
+    let required = !cfg!(any(test, all(feature = "test-soft", debug_assertions)));
+    let (cfg, node, test) = crate::config::load_swarm_at(settings, required)?;
+    Ok(Local { cfg, node, instance: swarm_proto::wire::InstanceKind::of(test) })
 }
 
 /// [`permit`] with given settings and clock (`[swarm]` on). An act above
