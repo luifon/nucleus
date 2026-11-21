@@ -12571,3 +12571,36 @@ The earlier L-5 control-unit observation still applies to preexisting tick
 units. Their five-second check is made at each boundary. The independent
 outward calls inside a unit have their own permits and deadlines. The
 directed S2b property test still samples settings per schedule.
+
+## Package S12
+
+The promoted primary's task sweep first reads the signed session inventory
+on each node. The inventory and existing-session routes require the caller
+named by the daemon's current verified answer. Every eligible primary must
+have a node signer and tailnet identity in the daemon's caller configuration.
+The adopting driver takes a one-time claim in the ledger and uses the
+recorded host, session and PID checks in the signer. Attaching transfers
+only the prepared clone identified by that task and session. The normal
+clone routes and their ownership checks still protect it. It reads from the
+offset returned by the original submission. If no submission was confirmed,
+the sweep closes the task as interrupted without typing a second brief.
+An explicit session close preserves its result or transcript before freeing
+the execution slot. Closed session records have no automatic expiry.
+
+The daemon reports sessions that a cloned ledger missed and supplies their
+original task display and delivery metadata. A demoted primary retains the
+results of locally running workers in its per-machine journal. A new
+primary records an owned result before sending a receipt for that exact
+payload. Results that conflict with a terminal ledger row stay on their
+owning node and are logged for the operator. Discovery retries reachable
+nodes at the next sweep. An unreachable session node keeps its known
+remote tasks eligible for adoption. A missing remote builder row waits for
+inventory evidence before the work pipeline retries it.
+
+A building item whose local clone or collected commit was lost goes back
+to ready with its attempt count intact. The new primary fetches before
+concluding the recorded integration commit is absent. It rebuilds the
+join from surviving recorded item commits and tests the resulting commit.
+Missing join inputs or an unresolved publication intent produce the closed
+takeover stop reason. The swarm interlock and its default setting remain
+disabled.

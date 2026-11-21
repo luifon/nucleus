@@ -165,6 +165,10 @@ pub enum Route {
     Capabilities,
     Health,
     Spawn,
+    SessionList,
+    OwnedResult(String),
+    OwnedResultReceipt(String),
+    Attach(String),
     Submit(String),
     Transcript(String),
     /// The state of the session's windowless run (ADR-049 C3, review
@@ -271,6 +275,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("GET", "/v1/capabilities") => return Some(Route::Capabilities),
         ("GET", "/v1/health") => return Some(Route::Health),
         ("POST", "/v1/sessions") => return Some(Route::Spawn),
+        ("GET", "/v1/sessions") => return Some(Route::SessionList),
         ("POST", "/v1/swarm/promise") => return Some(Route::SwarmPromise),
         ("POST", "/v1/swarm/clone") => return Some(Route::SwarmClone),
         ("POST", "/v1/swarm/clone/receipt") => return Some(Route::SwarmCloneReceipt),
@@ -279,16 +284,30 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("POST", crate::swarm::forward::ROUTE) => return Some(Route::SwarmForward),
         _ => {}
     }
+    if method == "GET" && path.strip_prefix("/v1/sessions?after=")
+        .is_some_and(|id| super::is_task_id(id) || super::is_session_id(id))
+    {
+        return Some(Route::SessionList);
+    }
     let rest = path.strip_prefix("/v1/sessions/")?;
     match method {
         "POST" => {
+            if let Some(id) = rest.strip_suffix("/owned-result").filter(|id| super::is_task_id(id)) {
+                return Some(Route::OwnedResultReceipt(id.into()));
+            }
             if let Some((id, ask)) = rest.split_once("/approvals/") {
                 return crate::approvals::remote::is_ask_id(ask).then_some(()).and_then(|_| sid(id)).map(Route::Answer);
+            }
+            if let Some(id) = rest.strip_suffix("/attach").and_then(sid) {
+                return Some(Route::Attach(id));
             }
             rest.strip_suffix("/submit").and_then(sid).map(Route::Submit)
         }
         "DELETE" => sid(rest).map(Route::Close),
         "GET" => {
+            if let Some(id) = rest.strip_suffix("/owned-result").filter(|id| super::is_task_id(id)) {
+                return Some(Route::OwnedResult(id.into()));
+            }
             if let Some(id) = rest.strip_suffix("/approvals") {
                 return sid(id).map(Route::Approvals);
             }
@@ -323,6 +342,10 @@ pub struct TaskFacts {
 #[async_trait]
 pub trait TaskLedger: Send + Sync {
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>>;
+    /// The receiver has committed the exact owned-worker result.
+    async fn owned_receipt(&self, _task: &str, _peer: &str, _sha256: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// ADR-049 S5 fix round M2: whether `sha256` is the recorded clone
     /// candidate of `db` for `peer` (`swarm::store::candidate_recorded`).
     async fn clone_candidate(&self, _peer: &str, _db: &str, _sha256: &str) -> Result<bool> {
@@ -358,6 +381,15 @@ impl TaskLedger for SqliteLedger {
         }))
     }
 
+    async fn owned_receipt(&self, task: &str, peer: &str, sha256: &str) -> Result<bool> {
+        use sqlx::ConnectOptions;
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
+        let mut conn = opts.connect().await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='takeover_receipt' AND message=?2)"
+        ).bind(task).bind(format!("{peer}:{sha256}")).fetch_one(&mut conn).await?)
+    }
+
     async fn clone_candidate(&self, peer: &str, db: &str, sha256: &str) -> Result<bool> {
         let Some(memory) = self.path.parent() else { return Ok(false) };
         crate::swarm::store::candidate_recorded(memory, peer, db, sha256).await
@@ -371,6 +403,21 @@ fn is_finished(status: &str) -> bool {
 /// The broker's caller check for one request. Pure.
 pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&TaskFacts>) -> Result<()> {
     if matches!(route, Route::Capabilities | Route::Health) {
+        return Ok(());
+    }
+    if matches!(route, Route::SessionList) {
+        anyhow::ensure!(req.task_id.is_none() && req.body.is_empty(), "a session list carries no task or body");
+        return Ok(());
+    }
+    if let Route::OwnedResult(id) = route {
+        anyhow::ensure!(req.task_id.as_ref() == Some(id) && req.body.is_empty(), "an owned result read names only its task");
+        return Ok(());
+    }
+    if let Route::OwnedResultReceipt(id) = route {
+        let receipt: super::ResultReceipt = serde_json::from_str(&req.body)?;
+        let persisted = facts.is_some_and(|f| is_finished(&f.status) && f.host.as_deref() == Some(req.target.as_str()));
+        anyhow::ensure!(req.task_id.as_ref() == Some(id) && persisted && crate::swarm::receive::valid_sha256(&receipt.sha256),
+            "an owned result receipt requires a terminal row belonging to the target and a result hash");
         return Ok(());
     }
     // ADR-049 S2b: a promise request is authorised by the asking node's
@@ -459,7 +506,10 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
                 bail!("only task {task_id}'s own running worker may start its session");
             }
         }
-        Route::Submit(sid) | Route::Transcript(sid) | Route::Result(sid) | Route::Close(sid) | Route::Approvals(sid) | Route::Answer(sid) => {
+        Route::Attach(sid) | Route::Submit(sid) | Route::Transcript(sid) | Route::Result(sid) | Route::Close(sid) | Route::Approvals(sid) | Route::Answer(sid) => {
+            if matches!(route, Route::Attach(_)) && !req.body.is_empty() {
+                bail!("attaching a worker has no request body");
+            }
             if f.session_id.as_deref() != Some(sid.as_str()) {
                 bail!("session {sid} is not task {task_id}'s session");
             }
@@ -632,8 +682,13 @@ impl BrokerPolicy {
                 bail!("this node is not the primary now: {} {} is signed only on the primary", req.method, req.path);
             }
         }
+        if matches!(r, Route::SessionList | Route::OwnedResult(_) | Route::OwnedResultReceipt(_) | Route::Attach(_)) {
+            use crate::swarm::switch::NodeRole;
+            anyhow::ensure!(self.role.as_ref().is_some_and(|watch| matches!(watch.role(), NodeRole::Primary { .. })),
+                "the session inventory is signed only on an enabled swarm primary");
+        }
         let facts = match (&r, req.task_id.as_deref()) {
-            (Route::Capabilities | Route::Health, _) | (_, None) => None,
+            (Route::Capabilities | Route::Health | Route::OwnedResult(_), _) | (_, None) => None,
             (_, Some(t)) if !super::is_task_id(t) => None,
             (_, Some(t)) => self.ledger.task(t).await?,
         };
@@ -641,6 +696,11 @@ impl BrokerPolicy {
             decide_clone(&r, req, facts.as_ref(), chrono::Utc::now(), self.clone_collect_window)?;
         } else {
             decide(&r, req, pid, facts.as_ref())?;
+        }
+        if let Route::OwnedResultReceipt(id) = &r {
+            let receipt: super::ResultReceipt = serde_json::from_str(&req.body)?;
+            anyhow::ensure!(self.ledger.owned_receipt(id, &req.target, &receipt.sha256).await?,
+                "the receiving primary has no committed receipt for this result");
         }
         // ADR-049 S4b fix round, review L1: a forward request states the
         // caller its process's tree shows.
@@ -1226,4 +1286,26 @@ pub(crate) mod tests {
         ledger.0.lock().unwrap().insert(BTASK.to_string(), TaskFacts { origin: "operator".into(), ..builder("running", None) });
         assert!(p.handle(&key, 501, Some(4242), &req).await.is_err());
     }
+
+    #[test]
+    fn the_signer_binds_an_adopting_driver_to_its_claimed_session() {
+        let id = "a".repeat(32);
+        let sid = uuid::Uuid::new_v4().to_string();
+        let request = SignRequest {
+            target: "session-node".into(), caller: "new-primary".into(), method: "GET".into(),
+            path: format!("/v1/sessions/{sid}/result"), body: String::new(),
+            task_id: Some(id), test_instance: true,
+        };
+        let facts = TaskFacts {
+            status: "running".into(),
+            runner_pid: Some(713),
+            host: Some("session-node".into()),
+            session_id: Some(sid),
+            ..Default::default()
+        };
+        let route = route(&request.method, &request.path).unwrap();
+        assert!(decide(&route, &request, 713, Some(&facts)).is_ok());
+        assert!(decide(&route, &request, 714, Some(&facts)).is_err());
+    }
+
 }

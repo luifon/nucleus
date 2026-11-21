@@ -2939,3 +2939,67 @@ async fn a_tick_whose_permit_ends_stops_before_the_run_steps() {
     .await
     .expect("time limit");
 }
+
+#[tokio::test]
+async fn a_takeover_requeues_an_item_that_lost_its_local_clone_without_an_attempt() {
+    use crate::swarm::test_support::{set_gate, PRIMARY};
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    let before = items(&f).await.remove(0);
+    assert_eq!(before.state, "building");
+    let id = before.current_task_id.as_deref().unwrap();
+    tasks::finish_for_tests(&f.ctx.tasks_db, id, TaskStatus::Interrupted, None, Some("previous primary stopped")).await.unwrap();
+    std::fs::remove_dir_all(before.clone_path.as_deref().unwrap()).unwrap();
+    set_gate(&f.ctx.ws, PRIMARY, "");
+    let run = run1(&f).await;
+    super::super::run::recover_after_takeover(&f.ctx, &run, RS::Building).await.unwrap();
+    let after = items(&f).await.remove(0);
+    assert_eq!(after.state, "ready");
+    assert_eq!(after.attempts, before.attempts);
+    assert_eq!(after.last_task_id.as_deref(), Some(id));
+}
+
+#[tokio::test]
+async fn takeover_rebuilds_a_missing_join_if_the_item_commits_survived() {
+    use crate::swarm::test_support::{set_gate, PRIMARY};
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let data = store::integration(&f.ctx.db, 1).await.unwrap();
+    let old = data.integration_sha.unwrap();
+    let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
+    let reference = crate::work::join::integration_ref(1);
+    git_out(&mirror, &["--git-dir=.", "update-ref", "-d", &reference, &old]);
+    sqlx::query("UPDATE runs SET integration_sha = ?1, stage = 'testing' WHERE id = 1")
+        .bind("f".repeat(40)).execute(&f.ctx.db).await.unwrap();
+    set_gate(&f.ctx.ws, PRIMARY, "");
+    let run = run1(&f).await;
+    assert!(super::super::run::recover_after_takeover(&f.ctx, &run, RS::Testing).await.unwrap());
+    let commit = store::integration(&f.ctx.db, 1).await.unwrap().integration_sha.unwrap();
+    assert_eq!(git_out(&mirror, &["--git-dir=.", "show", &format!("{commit}:a.txt")]), "a");
+    assert_eq!(git_out(&mirror, &["--git-dir=.", "rev-parse", &reference]), commit);
+}
+
+#[tokio::test]
+async fn takeover_stops_once_when_a_joined_item_commit_is_unavailable() {
+    use crate::swarm::test_support::{set_gate, PRIMARY};
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let data = store::integration(&f.ctx.db, 1).await.unwrap();
+    let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
+    let reference = crate::work::join::integration_ref(1);
+    git_out(&mirror, &["--git-dir=.", "update-ref", "-d", &reference, &data.integration_sha.unwrap()]);
+    sqlx::query("UPDATE items SET head_sha = ?1 WHERE run_id = 1").bind("e".repeat(40)).execute(&f.ctx.db).await.unwrap();
+    sqlx::query("UPDATE runs SET integration_sha = ?1, stage = 'testing' WHERE id = 1").bind("f".repeat(40)).execute(&f.ctx.db).await.unwrap();
+    set_gate(&f.ctx.ws, PRIMARY, "");
+    let run = run1(&f).await;
+    assert!(super::super::run::recover_after_takeover(&f.ctx, &run, RS::Testing).await.unwrap());
+    let stopped = run1(&f).await;
+    assert_eq!(stopped.run_state(), Some(RS::Blocked));
+}

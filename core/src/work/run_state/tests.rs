@@ -36,6 +36,8 @@ fn all_run_events() -> Vec<RunEvent> {
         E::SandboxSetup,
         E::EarlierPrFound,
         E::PublicationUnclear,
+        E::TakeoverJoinLost,
+        E::TakeoverJoinRebuilt,
         E::MergePushed,
         E::PrMerged,
         E::PrClosed,
@@ -52,7 +54,7 @@ fn all_run_events() -> Vec<RunEvent> {
     }
     // Every kind is covered (a new event must be added here).
     let kinds: HashSet<RunEventKind> = v.iter().map(|e| e.kind()).collect();
-    assert_eq!(kinds.len(), 38, "a run event kind is missing from the test list");
+    assert_eq!(kinds.len(), 40, "a run event kind is missing from the test list");
     v
 }
 
@@ -105,6 +107,9 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     add(&[Building, Testing], E::SandboxSetup, code, Blocked);
     add(&[Queued, Planning, Building, Testing, Reviewing, Publishing], E::EarlierPrFound, code, InReview);
     add(&[Queued, Planning, Building, Testing, Reviewing, Publishing], E::PublicationUnclear, code, Blocked);
+    add(&[Building, Testing, Reviewing, Publishing], E::TakeoverJoinLost, code, Blocked);
+    add(&[Building], E::TakeoverJoinRebuilt, code, Building);
+    add(&[Testing, Reviewing, Publishing], E::TakeoverJoinRebuilt, code, Testing);
     add(&[Publishing], E::MergePushed, code, Merged);
     add(&[InReview, NotMerged], E::PrMerged, code, Merged);
     add(&[InReview], E::PrClosed, code, NotMerged);
@@ -229,6 +234,7 @@ fn expected_item() -> BTreeSet<(ItemKey, &'static str)> {
     add(&[Ready], E::BuilderStarted, Who::Code, Building);
     add(&[Building], E::TaskDone, Who::Code, Collected);
     add(&[Building], E::TaskEndedAttemptsLeft, Who::Code, Ready);
+    add(&[Building, Collected, Built], E::TakeoverArtifactsLost, Who::Code, Ready);
     add(&[Building, Collected], E::GaveUp, Who::Code, Failed);
     add(&[Collected], E::BuildPassed, Who::Code, Built);
     add(&[Collected], E::BuildFailedAttemptsLeft, Who::Code, Ready);

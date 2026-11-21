@@ -18,6 +18,7 @@ mod runs;
 pub mod v25;
 pub use runs::*;
 pub use items::{
+    record_takeover_join,
     add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, add_independent_review, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, claim_push_intent, put_rejoin_intent, rejoin_intent, record_rejoin, RejoinIntent, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_transitions, items, reviews, Item, ItemTransition, NewItem, RunIntegration,
     RunReview,

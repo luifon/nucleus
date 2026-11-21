@@ -1116,6 +1116,46 @@ pub async fn rejoin_intent(pool: &SqlitePool, run_id: i64) -> Result<Option<Rejo
         .await?)
 }
 
+/// Replace a lost join and its per-item commits in one transition. The
+/// caller already wrote the new objects to the mirror.
+pub async fn record_takeover_join(
+    pool: &SqlitePool,
+    run: i64,
+    state: crate::work::run_state::RunState,
+    expected: &str,
+    rebuilt: &str,
+    joins: &[(i64, String)],
+) -> Result<bool> {
+    use crate::work::run_state::{run_transition, RunEvent};
+    let next = run_transition(state, &RunEvent::TakeoverJoinRebuilt, Who::Code)?;
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::migrate::fence_tx(&mut *tx, &super::SCHEMA).await?;
+    let moved = sqlx::query(
+        "UPDATE runs SET stage=?2, integration_sha=?3, updated_at=?4, tested_sha=NULL,
+                         secrets_sha=NULL, tests_status=NULL, secrets_status=NULL, current_task_id=NULL
+         WHERE id=?1 AND stage=?5 AND integration_sha=?6 AND push_intent IS NULL",
+    )
+    .bind(run).bind(next.as_str()).bind(rebuilt).bind(&now).bind(state.as_str()).bind(expected)
+    .execute(&mut *tx).await?.rows_affected() == 1;
+    if !moved {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    for (item, sha) in joins {
+        sqlx::query("UPDATE items SET join_sha=?2, updated_at=?3 WHERE id=?1 AND run_id=?4")
+            .bind(item).bind(sha).bind(&now).bind(run).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM join_intents WHERE run_id=?1").bind(run).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM rejoin_intents WHERE run_id=?1").bind(run).execute(&mut *tx).await?;
+    super::runs::log(
+        &mut tx, run, Some(state), next,
+        "the new primary rebuilt the join from the recorded item commits (code)", &now,
+    ).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Record a rejoin onto a moved default branch (ruling Q11), in one
 /// transaction: the run moves publishing → building (`default_branch_moved`,
 /// code) with its base and integration commit replaced and `rejoins` raised,

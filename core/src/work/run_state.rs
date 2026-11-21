@@ -238,6 +238,8 @@ pub enum RunEvent {
     /// earlier (the old branch exists without a pull request, or the lookup
     /// failed): nothing is published.
     PublicationUnclear,
+    TakeoverJoinLost,
+    TakeoverJoinRebuilt,
     /// Mode merge: the fast-forward push of the tested commit is done.
     MergePushed,
     /// The poll read the pull request as merged.
@@ -291,6 +293,8 @@ pub enum RunEventKind {
     SandboxSetup,
     EarlierPrFound,
     PublicationUnclear,
+    TakeoverJoinLost,
+    TakeoverJoinRebuilt,
     MergePushed,
     PrMerged,
     PrClosed,
@@ -336,6 +340,8 @@ impl RunEvent {
             E::SandboxSetup => K::SandboxSetup,
             E::EarlierPrFound => K::EarlierPrFound,
             E::PublicationUnclear => K::PublicationUnclear,
+            E::TakeoverJoinLost => K::TakeoverJoinLost,
+            E::TakeoverJoinRebuilt => K::TakeoverJoinRebuilt,
             E::MergePushed => K::MergePushed,
             E::PrMerged => K::PrMerged,
             E::PrClosed => K::PrClosed,
@@ -391,6 +397,8 @@ impl RunEventKind {
             K::SandboxSetup => "sandbox_setup",
             K::EarlierPrFound => "earlier_pr_found",
             K::PublicationUnclear => "publication_unclear",
+            K::TakeoverJoinLost => "takeover_join_lost",
+            K::TakeoverJoinRebuilt => "takeover_join_rebuilt",
             K::MergePushed => "merge_pushed",
             K::PrMerged => "pr_merged",
             K::PrClosed => "pr_closed",
@@ -491,6 +499,13 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
     Row { from: &[S::Queued, S::Planning, S::Building, S::Testing, S::Reviewing, S::Publishing], event: RunEventKind::PublicationUnclear,
           next: Next::To(S::Blocked), who: CODE,
           note: "migration 26's lookup could not show that nothing was published earlier (added in the P11 fix round)" },
+    Row { from: &[S::Building, S::Testing, S::Reviewing, S::Publishing], event: RunEventKind::TakeoverJoinLost,
+          next: Next::To(S::Blocked), who: CODE,
+          note: "the new primary cannot reconstruct a missing join" },
+    Row { from: &[S::Building], event: RunEventKind::TakeoverJoinRebuilt,
+          next: Next::To(S::Building), who: CODE, note: "the new primary reconstructed the joined items" },
+    Row { from: &[S::Testing, S::Reviewing, S::Publishing], event: RunEventKind::TakeoverJoinRebuilt,
+          next: Next::To(S::Testing), who: CODE, note: "the new primary reconstructed the joined items and will test the resulting commit" },
     Row { from: &[S::Publishing], event: RunEventKind::MergePushed, next: Next::To(S::Merged), who: CODE,
           note: "mode merge: fast-forward push of the tested commit done" },
     Row { from: &[S::InReview, S::NotMerged], event: RunEventKind::PrMerged, next: Next::To(S::Merged), who: CODE,
@@ -586,6 +601,7 @@ pub enum ItemEvent {
     TaskDone,
     /// The builder task ended or failed, and attempts are left.
     TaskEndedAttemptsLeft,
+    TakeoverArtifactsLost,
     /// Attempts used up, or the import was refused (limits, submodule).
     GaveUp,
     /// The build command passed.
@@ -610,11 +626,12 @@ pub enum ItemEvent {
 }
 
 impl ItemEvent {
-    pub const ALL: [ItemEvent; 13] = [
+    pub const ALL: [ItemEvent; 14] = [
         ItemEvent::DependenciesJoined,
         ItemEvent::BuilderStarted,
         ItemEvent::TaskDone,
         ItemEvent::TaskEndedAttemptsLeft,
+        ItemEvent::TakeoverArtifactsLost,
         ItemEvent::GaveUp,
         ItemEvent::BuildPassed,
         ItemEvent::BuildFailedAttemptsLeft,
@@ -632,6 +649,7 @@ impl ItemEvent {
             ItemEvent::BuilderStarted => "builder_started",
             ItemEvent::TaskDone => "task_done",
             ItemEvent::TaskEndedAttemptsLeft => "task_ended_attempts_left",
+            ItemEvent::TakeoverArtifactsLost => "takeover_artifacts_lost",
             ItemEvent::GaveUp => "gave_up",
             ItemEvent::BuildPassed => "build_passed",
             ItemEvent::BuildFailedAttemptsLeft => "build_failed_attempts_left",
@@ -657,6 +675,8 @@ pub const ITEM_TRANSITIONS: &[Row<ItemState, ItemEvent>] = &[
           note: "task done; imported commit in the mirror" },
     Row { from: &[I::Building], event: ItemEvent::TaskEndedAttemptsLeft, next: Next::To(I::Ready), who: CODE,
           note: "task ended or failed, attempts left" },
+    Row { from: &[I::Building, I::Collected, I::Built], event: ItemEvent::TakeoverArtifactsLost,
+          next: Next::To(I::Ready), who: CODE, note: "the new primary has no clone or required commit; no attempt counted" },
     Row { from: &[I::Building, I::Collected], event: ItemEvent::GaveUp, next: Next::To(I::Failed), who: CODE,
           note: "attempts used up, or import refused (limits, submodule)" },
     Row { from: &[I::Collected], event: ItemEvent::BuildPassed, next: Next::To(I::Built), who: CODE,

@@ -126,6 +126,10 @@ pub struct SessionRecord {
     /// deleted (`super::clones`).
     #[serde(default)]
     pub workdir: Option<PathBuf>,
+    #[serde(default)]
+    pub submitted_offset: Option<u64>,
+    #[serde(default)]
+    pub adoption: Option<super::AdoptionTask>,
 }
 
 /// Starts worker sessions.
@@ -517,6 +521,20 @@ struct Entry {
     last_seen: std::sync::Mutex<Instant>,
     /// The session's working directory (`None`: unknown).
     workdir: Option<PathBuf>,
+    submitted_offset: std::sync::Mutex<Option<u64>>,
+    adoption: Option<super::AdoptionTask>,
+}
+
+/// A closed session can still have an unreplicated result. Free the
+/// execution slot while retaining the transcript or windowless result.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClosedSession {
+    overview: super::SessionOverview,
+    transcript: PathBuf,
+    ino: u64,
+    result: Option<super::RunResult>,
+    #[serde(default)]
+    workdir: Option<PathBuf>,
 }
 
 pub struct NodeState {
@@ -842,37 +860,73 @@ impl NodeState {
         self.sessions.lock().await.len() as u32 + self.spawning.load(std::sync::atomic::Ordering::SeqCst) + own
     }
 
+    fn archive_path(&self, id: &str) -> Option<PathBuf> {
+        super::is_session_id(id).then(|| self.state_dir.join("closed-sessions").join(format!("{id}.json")))
+    }
+
+    fn archived_session(&self, id: &str) -> Result<Option<ClosedSession>> {
+        let Some(path) = self.archive_path(id) else { return Ok(None) };
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn archived_sessions(&self) -> Result<Vec<ClosedSession>> {
+        let mut sessions = Vec::new();
+        let dir = self.state_dir.join("closed-sessions");
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else { continue };
+            match self.archived_session(id) {
+                Ok(Some(session)) => sessions.push(session),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(session = id, error = %format!("{e:#}"), "node: unreadable closed session record retained"),
+            }
+        }
+        Ok(sessions)
+    }
+
     fn records_path(&self) -> PathBuf {
         self.state_dir.join("sessions.json")
     }
 
     /// Write the record of every live session (atomically, mode 0600).
     async fn save_records(&self) {
-        let recs: Vec<SessionRecord> = {
-            let map = self.sessions.lock().await;
-            let mut v: Vec<SessionRecord> = map
-                .iter()
-                .map(|(id, e)| SessionRecord {
-                    session_id: id.clone(),
-                    task_id: e.task_id.clone(),
-                    owner: e.owner.clone(),
-                    tmux_target: e.tmux_target.clone(),
-                    transcript_path: e.transcript.clone(),
-                    ino: *e.ino.lock().unwrap(),
-                    workdir: e.workdir.clone(),
-                })
-                .collect();
-            v.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-            v
-        };
+        if let Err(error) = self.save_records_now().await {
+            tracing::error!(error = %format!("{error:#}"), "node: writing the session records failed");
+        }
+    }
+
+    async fn save_records_now(&self) -> Result<()> {
+        let sessions = self.sessions.lock().await;
+        let mut recs: Vec<SessionRecord> = sessions.iter().map(|(id, entry)| SessionRecord {
+            session_id: id.clone(),
+            task_id: entry.task_id.clone(),
+            owner: entry.owner.clone(),
+            tmux_target: entry.tmux_target.clone(),
+            transcript_path: entry.transcript.clone(),
+            ino: *entry.ino.lock().unwrap(),
+            workdir: entry.workdir.clone(),
+            submitted_offset: *entry.submitted_offset.lock().unwrap(),
+            adoption: entry.adoption.clone(),
+        }).collect();
+        recs.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         // A workspace that no longer exists (a test's removed folder) is not
         // created again by a late write.
         if !self.state_dir.parent().and_then(Path::parent).is_some_and(Path::is_dir) {
-            return;
+            return Ok(());
         }
-        if let Err(e) = write_private_json(&self.records_path(), &recs) {
-            tracing::error!(err = %format!("{e:#}"), "node: writing the session records failed");
-        }
+        write_private_json(&self.records_path(), &recs)?;
+        std::fs::File::open(&self.state_dir)?.sync_all()?;
+        Ok(())
     }
 
     fn load_records(&self) -> Vec<SessionRecord> {
@@ -910,6 +964,8 @@ impl NodeState {
                             session: Mutex::new(Some(session)),
                             last_seen: std::sync::Mutex::new(Instant::now()),
                             workdir: rec.workdir.clone(),
+                            submitted_offset: std::sync::Mutex::new(rec.submitted_offset),
+                            adoption: rec.adoption.clone(),
                         }),
                     );
                     out.push(Reconciled {
@@ -991,6 +1047,8 @@ impl NodeState {
                         transcript_path: e.transcript.clone(),
                         ino: 0,
                         workdir: e.workdir.clone(),
+                        submitted_offset: *e.submitted_offset.lock().unwrap(),
+                        adoption: e.adoption.clone(),
                     };
                     self.host.end(&rec).await;
                 }
@@ -1438,11 +1496,16 @@ impl Drop for Reserved<'_> {
 async fn spawn_session(
     State(state): State<Arc<NodeState>>,
     Extension(CallerName(caller)): Extension<CallerName>,
-    Json(req): Json<SpawnWorker>,
+    Json(super::SessionStart { worker: req, adoption }): Json<super::SessionStart>,
 ) -> Response {
     if !super::is_task_id(&req.task_id) {
         return err(StatusCode::BAD_REQUEST, "task_id must be a full task id");
     }
+    let adoption = adoption.filter(|task| {
+        task.kind.len() <= 512 && task.title.len() <= 1024 && task.origin.len() <= 32
+            && task.origin_ref.as_ref().is_none_or(|value| value.len() <= 512)
+            && task.requested_by.len() <= 32 && task.profile == req.profile && task.created_at.len() <= 64
+    });
     let Some(profile) = crate::tasks::WorkerProfile::parse(&req.profile) else {
         return err(StatusCode::BAD_REQUEST, format!("unknown worker profile {:?}", req.profile));
     };
@@ -1512,24 +1575,167 @@ async fn spawn_session(
             ino: std::sync::Mutex::new(ino),
             last_seen: std::sync::Mutex::new(Instant::now()),
             workdir: Some(workdir.clone()),
+            submitted_offset: std::sync::Mutex::new(None),
+            adoption,
         }),
     );
     state.save_records().await;
     Json(out).into_response()
 }
 
-/// The caller's own session, or a 404 response.
-async fn entry_for(state: &NodeState, caller: &str, id: &str) -> std::result::Result<Arc<Entry>, Response> {
+/// A different controller may drive an existing session after its node
+/// has observed an answer naming that controller in the current term.
+pub(super) fn adoption_caller(state: &NodeState, caller: &str) -> bool {
+    use crate::swarm::{gate, role};
+    let Ok(local) = role::Local::load(&state.workspace_root) else { return false };
+    if !local.cfg.enabled || gate::accepts_placement(&state.workspace_root, caller).is_err() {
+        return false;
+    }
+    role::load(&state.workspace_root).ok().flatten().and_then(|stored| {
+        let answer = role::verified(&local, &stored).ok()?;
+        (answer.term == stored.highest_term && answer.primary.as_deref() == Some(caller))
+            .then(|| answer.nodes.iter().any(|node| node.name == caller))
+    }).unwrap_or(false)
+}
+
+#[derive(serde::Deserialize)]
+struct SessionPage {
+    after: Option<String>,
+}
+
+async fn list_sessions(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    Query(page): Query<SessionPage>,
+) -> Response {
+    if !adoption_caller(&state, &caller) {
+        return err(StatusCode::NOT_FOUND, "no session inventory for this caller");
+    }
+    let entries: Vec<_> = state.sessions.lock().await.iter()
+        .map(|(id, entry)| (id.clone(), entry.clone())).collect();
+    let mut sessions = Vec::with_capacity(entries.len());
+    for (id, entry) in entries {
+        let alive = match entry.session.try_lock() {
+            Err(_) => true,
+            Ok(g) => match g.as_ref() {
+                Some(session) => session.is_alive().await,
+                None => false,
+            },
+        };
+        sessions.push(super::SessionOverview {
+            session_id: id,
+            task_id: entry.task_id.clone(),
+            tmux_target: entry.tmux_target.clone(),
+            alive,
+            submitted_offset: *entry.submitted_offset.lock().unwrap(),
+            task: entry.adoption.clone(),
+        });
+    }
+    match state.archived_sessions() {
+        Ok(archives) => sessions.extend(archives.into_iter().map(|closed| closed.overview)),
+        Err(e) => return internal(e),
+    }
+    sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    sessions.dedup_by(|a, b| a.session_id == b.session_id);
+    if !adoption_caller(&state, &caller) {
+        return err(StatusCode::CONFLICT, "the primary changed while reading the session inventory");
+    }
+    match crate::tasks::owned_results(&state.workspace_root) {
+        Ok(records) => {
+            const PAGE: usize = 64;
+            let mut owned: Vec<_> = records.into_iter().map(|record| super::OwnedTaskSummary {
+                terminal: record.task.status().is_terminal(), id: record.task.id,
+            }).collect();
+            let after = page.after.as_deref();
+            let follows = |id: &str| after.is_none_or(|bound| id > bound);
+            sessions.retain(|session| follows(&session.session_id));
+            owned.retain(|record| follows(&record.id));
+            let after = {
+                let mut ids: Vec<_> = sessions.iter().map(|session| session.session_id.as_str())
+                    .chain(owned.iter().map(|record| record.id.as_str())).collect();
+                ids.sort_unstable();
+                (ids.len() > PAGE).then(|| ids[PAGE - 1].to_string())
+            };
+            if let Some(bound) = &after {
+                sessions.retain(|session| &session.session_id <= bound);
+                owned.retain(|record| &record.id <= bound);
+            }
+            Json(super::SessionInventory { sessions, owned, after }).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+async fn owned_result(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !adoption_caller(&state, &caller) || !super::is_task_id(&id) {
+        return err(StatusCode::NOT_FOUND, "no owned task result");
+    }
+    match crate::tasks::owned_result(&state.workspace_root, &id) {
+        Ok(Some(record)) => Json(record).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no owned task result"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn receipt_owned_result(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+    Json(receipt): Json<super::ResultReceipt>,
+) -> Response {
+    if !adoption_caller(&state, &caller) || !super::is_task_id(&id) {
+        return err(StatusCode::NOT_FOUND, "no owned task result");
+    }
+    match crate::tasks::ack_owned_result(&state.workspace_root, &id, &receipt.sha256) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => err(StatusCode::CONFLICT, "the owned task result differs from the receipt"),
+        Err(e) => internal(e),
+    }
+}
+
+/// The caller's session or one that the current primary can drive.
+async fn entry_for(state: &NodeState, caller: &str, id: &str, existing: bool) -> std::result::Result<Arc<Entry>, Response> {
     let not_found = || err(StatusCode::NOT_FOUND, "no such session");
     if !super::is_session_id(id) {
         return Err(not_found());
     }
     let e = state.sessions.lock().await.get(id).cloned().ok_or_else(not_found)?;
-    if e.owner != caller {
+    if e.owner != caller && !(existing && adoption_caller(state, caller)) {
         return Err(not_found());
     }
     *e.last_seen.lock().unwrap() = Instant::now();
     Ok(e)
+}
+
+async fn attach_session(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !adoption_caller(&state, &caller) {
+        return err(StatusCode::NOT_FOUND, "there is no adoptable session");
+    }
+    let session = state.sessions.lock().await.get(&id).cloned();
+    let (task, workdir) = if let Some(entry) = session {
+        *entry.last_seen.lock().unwrap() = Instant::now();
+        (entry.task_id.clone(), entry.workdir.clone())
+    } else {
+        match state.archived_session(&id) {
+            Ok(Some(archive)) => (archive.overview.task_id, archive.workdir),
+            Ok(None) => return err(StatusCode::NOT_FOUND, "there is no adoptable session"),
+            Err(e) => return internal(e),
+        }
+    };
+    if let Some(workdir) = workdir {
+        if let Err(e) = super::clones::adopt_session_clone(&state, &caller, &task, &workdir).await {
+            return internal(e);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn submit(
@@ -1538,7 +1744,7 @@ async fn submit(
     AxPath(id): AxPath<String>,
     Json(req): Json<TypeText>,
 ) -> Response {
-    let e = match entry_for(&state, &caller, &id).await {
+    let e = match entry_for(&state, &caller, &id, false).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -1556,7 +1762,14 @@ async fn submit(
                 was == 0 && *ino != 0
             };
             drop(guard);
-            if learned {
+            let swarm = crate::swarm::role::Local::load(&state.workspace_root).is_ok_and(|l| l.cfg.enabled);
+            if swarm {
+                *e.submitted_offset.lock().unwrap() = Some(offset);
+                if let Err(error) = state.save_records_now().await {
+                    tracing::error!(session = %id, error = %format!("{error:#}"), "node: the brief ran but its recovery offset could not be stored");
+                    return err(StatusCode::CONFLICT, "the brief may have started, and its recovery offset could not be stored");
+                }
+            } else if learned {
                 state.save_records().await;
             }
             Json(Submitted { offset }).into_response()
@@ -1571,7 +1784,7 @@ async fn ask(
     AxPath(id): AxPath<String>,
     Json(req): Json<AskRequest>,
 ) -> Response {
-    let e = match entry_for(&state, &caller, &id).await {
+    let e = match entry_for(&state, &caller, &id, false).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -1592,7 +1805,17 @@ async fn run_result(
     Extension(CallerName(caller)): Extension<CallerName>,
     AxPath(id): AxPath<String>,
 ) -> Response {
-    let e = match entry_for(&state, &caller, &id).await {
+    if adoption_caller(&state, &caller) {
+        match state.archived_session(&id) {
+            Ok(Some(closed)) => return match closed.result {
+                Some(result) => Json(result).into_response(),
+                None => err(StatusCode::NOT_FOUND, "the closed session has no windowless result"),
+            },
+            Ok(None) => {}
+            Err(e) => return internal(e),
+        }
+    }
+    let e = match entry_for(&state, &caller, &id, true).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -1617,12 +1840,25 @@ async fn transcript(
     AxPath(id): AxPath<String>,
     Query(q): Query<OffsetQuery>,
 ) -> Response {
+    if adoption_caller(&state, &caller) {
+        match state.archived_session(&id) {
+            Ok(Some(closed)) => return match read_chunk(&closed.transcript, q.offset, closed.ino, MAX_CHUNK_BYTES).await {
+                Ok(mut chunk) => {
+                    chunk.alive = false;
+                    Json(chunk).into_response()
+                }
+                Err(e) => internal(e),
+            },
+            Ok(None) => {}
+            Err(e) => return internal(e),
+        }
+    }
     // A session ended at the daemon's start: its worker learns it at once.
     if state.ended.lock().unwrap().get(&id).is_some_and(|o| *o == caller) {
         return Json(TranscriptChunk { chunk: String::new(), end: q.offset, replaced: false, alive: false, pending_asks: 0 })
             .into_response();
     }
-    let e = match entry_for(&state, &caller, &id).await {
+    let e = match entry_for(&state, &caller, &id, true).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -1657,15 +1893,44 @@ async fn close(
             return StatusCode::NO_CONTENT.into_response();
         }
     }
-    if let Err(r) = entry_for(&state, &caller, &id).await {
-        return r;
-    }
-    let e = state.sessions.lock().await.remove(&id);
-    state.drop_asks(&id);
-    if let Some(e) = e {
-        if let Some(s) = e.session.lock().await.take() {
-            s.close().await;
+    let entry = match entry_for(&state, &caller, &id, true).await {
+        Ok(entry) => entry,
+        Err(_) if adoption_caller(&state, &caller) && state.archived_session(&id).is_ok_and(|s| s.is_some()) => {
+            return StatusCode::NO_CONTENT.into_response();
         }
+        Err(error) => return error,
+    };
+    let mut current = entry.session.lock().await;
+    if let Some(session) = current.as_mut() {
+        if let Some(path) = state.archive_path(&id).filter(|_| {
+            crate::swarm::role::Local::load(&state.workspace_root).is_ok_and(|l| l.cfg.enabled)
+        }) {
+            let submitted_offset = *entry.submitted_offset.lock().unwrap();
+            let ino = *entry.ino.lock().unwrap();
+            let result = session.result().await.map(|result| {
+                if result.state != "running" { return result; }
+                super::RunResult { state: "failed".into(), text: Some("the node closed the session before it returned a result".into()) }
+            });
+            let archive = ClosedSession {
+                overview: super::SessionOverview {
+                    session_id: id.clone(), task_id: entry.task_id.clone(), tmux_target: entry.tmux_target.clone(),
+                    alive: false, submitted_offset, task: entry.adoption.clone(),
+                },
+                transcript: entry.transcript.clone(), ino, result, workdir: entry.workdir.clone(),
+            };
+            let durable = write_private_json(&path, &archive).and_then(|()| {
+                std::fs::File::open(path.parent().context("the archive has no directory")?)?.sync_all()?;
+                Ok(())
+            });
+            if let Err(error) = durable {
+                return internal(error);
+            }
+        }
+    }
+    if let Some(session) = current.take() {
+        state.sessions.lock().await.remove(&id);
+        state.drop_asks(&id);
+        session.close().await;
         tracing::info!(session = %id, caller = %caller, "node: session closed");
         state.save_records().await;
     }
@@ -1678,7 +1943,7 @@ async fn list_asks(
     Extension(CallerName(caller)): Extension<CallerName>,
     AxPath(id): AxPath<String>,
 ) -> Response {
-    if let Err(r) = entry_for(&state, &caller, &id).await {
+    if let Err(r) = entry_for(&state, &caller, &id, true).await {
         return r;
     }
     let mut out: Vec<ListedAsk> = state
@@ -1701,7 +1966,7 @@ async fn answer_ask(
     AxPath((id, ask_id)): AxPath<(String, String)>,
     Json(ans): Json<RemoteAnswer>,
 ) -> Response {
-    if let Err(r) = entry_for(&state, &caller, &id).await {
+    if let Err(r) = entry_for(&state, &caller, &id, true).await {
         return r;
     }
     if !matches!(ans.outcome.as_str(), "granted" | "pending" | "refused") {
@@ -1909,11 +2174,13 @@ pub fn router(state: Arc<NodeState>) -> Router {
     Router::new()
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/health", get(health))
-        .route("/v1/sessions", post(spawn_session))
+        .route("/v1/sessions", post(spawn_session).get(list_sessions))
         .route("/v1/sessions/{id}/submit", post(submit))
+        .route("/v1/sessions/{id}/attach", post(attach_session))
         .route("/v1/sessions/{id}/ask", post(ask))
         .route("/v1/sessions/{id}/transcript", get(transcript))
         .route("/v1/sessions/{id}/result", get(run_result))
+        .route("/v1/sessions/{id}/owned-result", get(owned_result).post(receipt_owned_result))
         .route("/v1/sessions/{id}", axum::routing::delete(close))
         .route("/v1/sessions/{id}/approvals", get(list_asks))
         .route("/v1/sessions/{id}/approvals/{ask}", post(answer_ask))
@@ -2371,6 +2638,50 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_primary_collects_a_result_on_a_third_node_without_restarting_its_session() {
+        use crate::node::client::tests::{client, start};
+        use crate::swarm::test_support::{self, Gate};
+        let daemon = test_support::ws(Gate::Names("node-a"));
+        let old_key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let new_key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = test_node_cfg(daemon.path(), daemon.path(), &old_key, 2, true, |cfg| {
+            cfg.callers[0].name = "node-a".into();
+            let mut next = test_caller(&new_key);
+            next.name = "node-b".into();
+            cfg.callers.push(next);
+        });
+        *host.runners.lock().unwrap() = vec!["codex".into()];
+        let addr = start(state).await;
+        let identity = "homelab.example-tailnet.ts.net";
+        let old = client(addr, old_key, identity, "node-a").with_instance(true);
+        let next = client(addr, new_key, identity, "node-b").with_instance(true);
+        let id = "a".repeat(32);
+        let request = SpawnWorker {
+            task_id: id.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into(),
+            runner: Some("codex".into()), model: Some("fixture".into()), provider: None,
+        };
+        let session = old.for_task(&id).spawn_worker(&request).await.unwrap();
+        old.for_task(&id).submit(&session.session_id, "builder result").await.unwrap();
+        assert!(next.session_inventory().await.is_err());
+        test_support::set_gate(daemon.path(), Gate::Names("node-b"), "");
+        assert!(old.for_task(&id).run_result(&session.session_id).await.is_err());
+        let intake = next.session_inventory().await.unwrap();
+        let listed = &intake.sessions[0];
+        assert_eq!((listed.task_id.as_str(), listed.session_id.as_str()), (id.as_str(), session.session_id.as_str()));
+        assert_eq!(listed.submitted_offset, Some(0));
+        next.for_task(&id).attach_session(&session.session_id).await.unwrap();
+        let outcome = next.for_task(&id).run_result(&session.session_id).await.unwrap();
+        assert_eq!(outcome.text.as_deref(), Some("ran: builder result"));
+        next.for_task(&id).close(&session.session_id).await.unwrap();
+        let inventory = next.session_inventory().await.unwrap();
+        assert!(!inventory.sessions[0].alive, "a closed session retains its result");
+        let archived = next.for_task(&id).run_result(&session.session_id).await.unwrap();
+        assert_eq!(archived.text.as_deref(), Some("ran: builder result"));
+        assert_eq!(host.spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(host.typed.lock().unwrap().as_slice(), &["builder result"]);
+    }
+
+    #[tokio::test]
     async fn orphans_are_reaped_and_shutdown_closes_all() {
         let dir = tempfile::tempdir().unwrap();
         let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
@@ -2388,6 +2699,8 @@ pub(crate) mod tests {
                 ino: std::sync::Mutex::new(0),
                 last_seen: std::sync::Mutex::new(Instant::now() - Duration::from_secs(3600)),
                 workdir: None,
+                submitted_offset: std::sync::Mutex::new(None),
+                adoption: None,
             }),
         );
         assert_eq!(state.reap_orphans().await, 1);
@@ -2404,6 +2717,8 @@ pub(crate) mod tests {
             transcript_path: dir.join(format!("{sid}.jsonl")),
             ino: 0,
             workdir: None,
+            submitted_offset: None,
+            adoption: None,
         }
     }
 

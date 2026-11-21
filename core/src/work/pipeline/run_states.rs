@@ -49,6 +49,11 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
                 return Ok(());
             }
         }
+        if matches!(state, RS::Building | RS::Testing | RS::Reviewing | RS::Publishing)
+            && super::run::recover_after_takeover(ctx, run, state).await?
+        {
+            return Ok(());
+        }
         match state {
             RS::Queued => step_queued(ctx, run).await,
             RS::Planning => {

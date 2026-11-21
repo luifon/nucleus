@@ -417,6 +417,21 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     if let Err(e) = cancel_migrated_tasks(ctx).await {
         r.errors.push(format!("cancelling tasks of migrated runs: {e:#}"));
     }
+    // The work ledger can contain a remote builder whose task row was
+    // newer than the cloned tasks ledger. Discover it before following
+    // builder states, so the running session is not replaced.
+    if let Ok(local) = crate::swarm::role::Local::load(&ctx.ws) {
+        if local.cfg.enabled {
+            match tokio::time::timeout(
+                crate::swarm::gate::TICK_UNIT_MAX,
+                tasks::refresh_after_takeover(&ctx.ws, &ctx.tasks_db, &local.node, &ctx.nodes.clients),
+            ).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => r.errors.push(format!("recovering takeover tasks: {error:#}")),
+                Err(_) => r.errors.push("takeover task discovery reached the work unit limit".into()),
+            }
+        }
+    }
     let mut ids: Vec<i64> = store::active_run_ids(&ctx.db).await?;
     ids.extend(store::cleanup_candidates(&ctx.db).await?);
     // A PR closed without a merge is read again for a while (reopened or

@@ -37,6 +37,7 @@ pub enum StopReason {
     SandboxSetup,
     /// An earlier publication could not be checked.
     PublicationUnclear,
+    TakeoverJoinLost,
 }
 
 impl StopReason {
@@ -58,11 +59,12 @@ impl StopReason {
             K::SecretsFound => StopReason::SecretsFound,
             K::SandboxSetup => StopReason::SandboxSetup,
             K::PublicationUnclear => StopReason::PublicationUnclear,
+            K::TakeoverJoinLost => StopReason::TakeoverJoinLost,
             _ => return None,
         })
     }
 
-    pub const ALL: [StopReason; 12] = [
+    pub const ALL: [StopReason; 13] = [
         StopReason::Hidden,
         StopReason::StepFailed,
         StopReason::LeadBlocked,
@@ -75,6 +77,7 @@ impl StopReason {
         StopReason::SecretsFound,
         StopReason::SandboxSetup,
         StopReason::PublicationUnclear,
+        StopReason::TakeoverJoinLost,
     ];
 
     /// The kind's text in `[work.texts.notice_reasons]`.
@@ -92,6 +95,7 @@ impl StopReason {
             StopReason::SecretsFound => &t.secrets_found,
             StopReason::SandboxSetup => &t.sandbox_setup,
             StopReason::PublicationUnclear => &t.publication_unclear,
+            StopReason::TakeoverJoinLost => &t.takeover_join_lost,
         }
     }
 }
@@ -162,6 +166,7 @@ pub struct NoticeReasons {
     pub secrets_found: String,
     pub sandbox_setup: String,
     pub publication_unclear: String,
+    pub takeover_join_lost: String,
 }
 
 impl Default for NoticeReasons {
@@ -179,6 +184,7 @@ impl Default for NoticeReasons {
             secrets_found: "the secrets check found something".into(),
             sandbox_setup: "the command sandbox is not set up for this repository".into(),
             publication_unclear: "an earlier publication could not be checked".into(),
+            takeover_join_lost: "the new primary could not reconstruct the join".into(),
         }
     }
 }

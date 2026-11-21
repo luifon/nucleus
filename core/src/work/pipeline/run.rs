@@ -161,6 +161,125 @@ async fn clear_stale_claim(ctx: &Ctx, item: &store::Item, claim: &str) -> Result
     Ok(())
 }
 
+/// Reconcile assets that lived on the previous primary. Only an enabled
+/// primary enters here. Git fetch first tests whether the original commit
+/// can be restored as recorded, before constructing a replacement.
+pub(super) async fn recover_after_takeover(ctx: &Ctx, run: &Run, state: RS) -> Result<bool> {
+    use crate::swarm::switch::NodeRole;
+    if !matches!(crate::swarm::switch::role_now(&ctx.ws), NodeRole::Primary { .. }) {
+        return Ok(false);
+    }
+    let items = store::items(&ctx.db, run.id).await?;
+    let integration = store::integration(&ctx.db, run.id).await?;
+    if items.is_empty() && integration.integration_sha.is_none() {
+        return Ok(false);
+    }
+    let wd = clones_dir(ctx)?;
+    let remote = remote_for(ctx, &run.repo)?;
+    let mut mirror = git::open_mirror(&wd, &run.repo, &remote).await?;
+    let mut fetched = false;
+    if let Some(recorded) = integration.integration_sha.as_deref() {
+        let reference = join::integration_ref(run.id);
+        if join::read_ref(&mirror, recorded).await?.is_none() {
+            mirror = git::sync_mirror(&wd, &run.repo, &remote).await?;
+            fetched = true;
+        }
+        if join::read_ref(&mirror, recorded).await?.is_none() {
+            if published(ctx, run).await?.push_intent.is_some() {
+                run_states::block(ctx, run, state, RE::TakeoverJoinLost,
+                    "the integration commit is missing and a publish intent needs the operator's review").await?;
+                return Ok(true);
+            }
+            let Some((rebuilt, joins)) = rebuild_join(ctx, run, &items, &mirror).await? else {
+                run_states::block(ctx, run, state, RE::TakeoverJoinLost,
+                    "the integration commit is absent from the mirror and remote and the recorded items cannot reconstruct it").await?;
+                return Ok(true);
+            };
+            // The commit is already in the mirror. Record it before creating
+            // the ref so a crash can restore it using the durable SHA.
+            if store::record_takeover_join(&ctx.db, run.id, state, recorded, &rebuilt, &joins).await?
+            {
+                if join::read_ref(&mirror, &reference).await?.is_none() {
+                    join::create_ref(&mirror, &reference, &rebuilt).await?;
+                }
+            }
+            return Ok(true);
+        }
+        if join::read_ref(&mirror, &reference).await?.is_none() {
+            join::create_ref(&mirror, &reference, recorded).await?;
+        }
+    }
+    for item in &items {
+        let from = match ItemState::parse(&item.state) {
+            Some(ItemState::Building) => {
+                if item.host.is_some() || item.clone_path.as_deref().is_none_or(|path| Path::new(path).is_dir()) {
+                    continue;
+                }
+                if let Some(id) = item.current_task_id.as_deref() {
+                    if store::claim_age_secs(id).is_some() {
+                        continue;
+                    }
+                    if let Ok(task) = tasks::get(&ctx.tasks_db, id, &Scope::Operator).await {
+                        if !task.status().is_terminal() {
+                            continue;
+                        }
+                    }
+                }
+                ItemState::Building
+            }
+            Some(from @ (ItemState::Collected | ItemState::Built)) => {
+                let Some(head) = item.head_sha.as_deref() else { continue };
+                let mut has_head = join::read_ref(&mirror, head).await?.is_some();
+                if !has_head && !fetched {
+                    mirror = git::sync_mirror(&wd, &run.repo, &remote).await?;
+                    fetched = true;
+                    has_head = join::read_ref(&mirror, head).await?.is_some();
+                }
+                if has_head {
+                    let reference = item_commit_ref(run, item);
+                    if join::read_ref(&mirror, &reference).await?.is_none() {
+                        join::create_ref(&mirror, &reference, head).await?;
+                    }
+                    continue;
+                }
+                from
+            }
+            _ => continue,
+        };
+        let set = vec![
+            ("clone_path", Val::Text(None)),
+            ("base_sha", Val::Text(None)),
+            ("head_sha", Val::Text(None)),
+            ("commit_ref", Val::Text(None)),
+            ("last_task_id", Val::Text(item.current_task_id.clone().or_else(|| item.last_task_id.clone()))),
+            ("current_task_id", Val::Text(None)),
+        ];
+        store::advance_item(&ctx.db, item.id, from, ItemEvent::TakeoverArtifactsLost, Who::Code,
+            "the new primary lacks the builder's local clone or recorded commit; the item starts again without counting an attempt", set).await?;
+    }
+    Ok(false)
+}
+
+async fn rebuild_join(ctx: &Ctx, run: &Run, items: &[store::Item], mirror: &Path) -> Result<Option<(String, Vec<(i64, String)>)>> {
+    let Some(base) = run.base_sha.as_deref() else { return Ok(None) };
+    if join::read_ref(mirror, base).await?.is_none() {
+        return Ok(None);
+    }
+    let mut integration = base.to_string();
+    let mut joins = Vec::new();
+    for item in items.iter().filter(|i| i.state == ItemState::Joined.as_str()) {
+        let (Some(head), Some(item_base)) = (item.head_sha.as_deref(), item.base_sha.as_deref()) else { return Ok(None) };
+        if join::read_ref(mirror, head).await?.is_none() || join::read_ref(mirror, item_base).await?.is_none() {
+            return Ok(None);
+        }
+        let join::Merge::Clean(tree) = join::merge(mirror, item_base, &integration, head).await? else { return Ok(None) };
+        join::check_links(mirror, &tree, base).await?;
+        integration = join::commit(mirror, &tree, &integration, &join::join_message(run.id, item.seq), &join_identity(ctx)).await?;
+        joins.push((item.id, integration.clone()));
+    }
+    Ok(Some((integration, joins)))
+}
+
 /// Start the builder of a ready item: claim its slot (compare-and-set), make
 /// its clone at its base, create the task (engineer profile, profile `code`,
 /// the level and the runner and model chosen for it as the links `level:`,
@@ -466,6 +585,11 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
     }
     let status = match tasks::get(&ctx.tasks_db, &id, &Scope::Operator).await {
         Ok(t) => Ok(t),
+        Err(_) if item.host.is_some() && crate::swarm::role::Local::load(&ctx.ws).is_ok_and(|local| local.cfg.enabled) => {
+            tracing::warn!(run = run.id, item = item.seq, task = id,
+                "work: waiting for the node to reconcile a builder missing from the cloned task ledger");
+            return Ok(());
+        }
         Err(_) => Err(format!("the task {id} is missing from the ledger")),
     };
     let refusal = match &status {

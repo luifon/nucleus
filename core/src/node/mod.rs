@@ -85,6 +85,70 @@ pub struct RunResult {
     pub text: Option<String>,
 }
 
+/// The original task's bounded display and delivery metadata, needed
+/// when the new primary has not received any copy of its ledger row yet.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdoptionTask {
+    pub kind: String,
+    pub title: String,
+    pub origin: String,
+    pub origin_ref: Option<String>,
+    pub requested_by: String,
+    pub profile: String,
+    pub created_at: String,
+}
+
+impl From<&crate::tasks::Task> for AdoptionTask {
+    fn from(task: &crate::tasks::Task) -> Self {
+        Self {
+            kind: task.kind.clone(), title: task.title.clone(), origin: task.origin.clone(),
+            origin_ref: task.origin_ref.clone(), requested_by: task.requested_by.clone(),
+            profile: task.profile.clone(), created_at: task.created_at.clone(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionStart {
+    #[serde(flatten)]
+    pub worker: SpawnWorker,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<AdoptionTask>,
+}
+
+/// One session a primary can attach to after a takeover. The offset is
+/// returned by the original submit; an absent offset means no brief was
+/// confirmed and the new driver must not submit a second one.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionOverview {
+    pub session_id: String,
+    pub task_id: String,
+    pub tmux_target: String,
+    pub alive: bool,
+    pub submitted_offset: Option<u64>,
+    #[serde(default)]
+    pub task: Option<AdoptionTask>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionInventory {
+    pub sessions: Vec<SessionOverview>,
+    pub owned: Vec<OwnedTaskSummary>,
+    pub after: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct OwnedTaskSummary {
+    pub id: String,
+    pub terminal: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ResultReceipt {
+    pub sha256: String,
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Spawned {
     pub session_id: String,

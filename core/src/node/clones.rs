@@ -407,6 +407,34 @@ pub async fn session_folder(state: &NodeState, caller: &str, requested: &Path) -
     Some(work.await)
 }
 
+/// Transfer only the prepared clone of an already authenticated session.
+/// The regular clone routes continue to require the owner in its record.
+pub(super) async fn adopt_session_clone(state: &NodeState, caller: &str, task: &str, workdir: &Path) -> Result<()> {
+    let Some(id) = super::clone_id_for_task(task) else { bail!("the session has no valid task id") };
+    if state.cfg.clone_roots.is_empty() {
+        return Ok(());
+    }
+    let guard = lock_of(state, &format!("clone:{id}"));
+    let _held = guard.lock().await;
+    let _role = crate::swarm::state::role_lock(&state.workspace_root)?;
+    anyhow::ensure!(super::server::adoption_caller(state, caller), "the primary changed before attaching the clone");
+    let path = record_path(state, &id)?;
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut record: CloneRecord = serde_json::from_reader(file)?;
+    anyhow::ensure!(record.id == id && git::check_repo_name(&record.repo).is_ok(), "the session clone record is invalid");
+    let folder = checked_ready(state, &record).map_err(|e| anyhow::anyhow!("{}", e.1))?;
+    anyhow::ensure!(workdir == folder, "the session's recorded folder differs from the prepared clone");
+    if record.owner != caller {
+        record.owner = caller.to_string();
+        save(state, &record)?;
+    }
+    Ok(())
+}
+
 fn reply<T: Serialize>(r: Answer<T>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
@@ -872,4 +900,45 @@ fn sha256_file(path: &Path) -> Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn the_adopted_builder_can_use_the_same_clone_through_the_existing_owner_check() {
+        use crate::node::{server::tests::test_node_cfg, sign::Signer};
+        use crate::swarm::test_support::{set_gate, Gate};
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let ws = home.join("ws");
+        let clones = home.join("clones");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&clones).unwrap();
+        set_gate(&ws, Gate::Names("node-b"), "");
+        let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let (state, _) = test_node_cfg(&ws, &ws, &signer, 1, true, |cfg| {
+            cfg.clone_roots = vec![clones.to_str().unwrap().into()];
+            cfg.clone_records_dir = Some(home.join("records").to_str().unwrap().into());
+        });
+        let task = "a".repeat(32);
+        let id = crate::node::clone_id_for_task(&task).unwrap();
+        let mut record = CloneRecord {
+            id: id.clone(), owner: "node-a".into(), repo: "test/repo".into(), base_sha: "b".repeat(40),
+            state: CloneState::Ready, received: 0, dev: 0, ino: 0, out_len: 0, created_unix: 0,
+        };
+        let path = clone_path(&clones, &record).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let metadata = path.metadata().unwrap();
+        (record.dev, record.ino) = (metadata.dev(), metadata.ino());
+        save(&state, &record).unwrap();
+        assert!(load(&state, "node-a", &id).is_ok());
+        assert!(adopt_session_clone(&state, "node-a", &task, &path).await.is_err());
+        adopt_session_clone(&state, "node-b", &task, &path).await.unwrap();
+        assert!(load(&state, "node-a", &id).is_err());
+        assert!(load(&state, "node-b", &id).is_ok());
+    }
 }

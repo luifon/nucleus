@@ -391,9 +391,42 @@ impl NodeClient {
         self.call_some(reqwest::Method::GET, "/v1/health", None, Duration::from_secs(15)).await
     }
 
+    pub(crate) async fn session_inventory(&self) -> Result<super::SessionInventory> {
+        let mut all = super::SessionInventory { sessions: Vec::new(), owned: Vec::new(), after: None };
+        loop {
+            let path = all.after.as_ref().map_or_else(|| "/v1/sessions".to_string(),
+                |after| format!("/v1/sessions?after={after}"));
+            let page: super::SessionInventory = self.call_some(reqwest::Method::GET, &path, None, Duration::from_secs(30)).await?;
+            all.sessions.extend(page.sessions);
+            all.owned.extend(page.owned);
+            let Some(after) = page.after else { return Ok(all) };
+            anyhow::ensure!(super::is_task_id(&after) || super::is_session_id(&after), "invalid session inventory cursor");
+            anyhow::ensure!(all.after.as_ref().is_none_or(|previous| &after > previous), "the node repeated a session inventory page");
+            all.after = Some(after);
+        }
+    }
+
+    pub(crate) async fn owned_result(&self, id: &str) -> Result<crate::tasks::OwnedTask> {
+        self.for_task(id).call_some(reqwest::Method::GET, &format!("/v1/sessions/{id}/owned-result"),
+            None, Duration::from_secs(30)).await
+    }
+
+    pub(crate) async fn receipt_owned_result(&self, id: &str, sha256: String) -> Result<()> {
+        let receipt = super::ResultReceipt { sha256 };
+        let _: Option<serde_json::Value> = self.for_task(id)
+            .call(reqwest::Method::POST, &format!("/v1/sessions/{id}/owned-result"),
+                Some(serde_json::to_value(receipt)?), Duration::from_secs(30)).await?;
+        Ok(())
+    }
+
     pub async fn spawn_worker(&self, req: &SpawnWorker) -> Result<Spawned> {
+        self.spawn_worker_with_adoption(req, None).await
+    }
+
+    pub(crate) async fn spawn_worker_with_adoption(&self, req: &SpawnWorker, adoption: Option<super::AdoptionTask>) -> Result<Spawned> {
+        let body = serde_json::to_value(super::SessionStart { worker: req.clone(), adoption })?;
         let s: Spawned = self
-            .call_some(reqwest::Method::POST, "/v1/sessions", Some(serde_json::to_value(req)?), Duration::from_secs(180))
+            .call_some(reqwest::Method::POST, "/v1/sessions", Some(body), Duration::from_secs(180))
             .await?;
         // A windowless run (ADR-049 C3) has no window: its target is empty.
         let windowless = req.runner.as_deref().and_then(crate::runner::RunnerId::parse).is_some_and(|r| !r.supports(crate::runner::Operation::Window));
@@ -405,6 +438,12 @@ impl NodeClient {
             check_spawned(&self.peer.name, &s)?;
         }
         Ok(s)
+    }
+
+    pub(crate) async fn attach_session(&self, session: &str) -> Result<()> {
+        let _: Option<serde_json::Value> = self.call(reqwest::Method::POST,
+            &format!("/v1/sessions/{session}/attach"), None, Duration::from_secs(30)).await?;
+        Ok(())
     }
 
     pub async fn submit(&self, session: &str, text: &str) -> Result<u64> {

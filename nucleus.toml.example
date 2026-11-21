@@ -598,6 +598,9 @@ max_runtime_hours = 12
 #   (ADR-049 C13: the service watch's one notice per outage; the watch list
 #   itself is [[service]] in the private registry, .nucleus/agents/)
 
+# [work.texts.notice_reasons]
+# takeover_join_lost = "the new primary could not reconstruct the join"
+
 # ADR-042 agent profiles. Engineers and area agents live in the private
 # registry .nucleus/agents/registry.toml (never in a tracked file); each
 # repository in [[work.repos]] gets an engineer without an entry there.

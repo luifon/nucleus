@@ -109,7 +109,11 @@ enum Cmd {
     /// Internal: the detached worker process for one task. Needs the
     /// one-time run token `tasks start` writes to its stdin.
     #[command(hide = true)]
-    Run { id: String },
+    Run {
+        id: String,
+        #[arg(long)]
+        adopt: bool,
+    },
 }
 
 /// What the caller may do, from `crate::caller` (pure; tested below).
@@ -197,7 +201,7 @@ pub async fn start_profile_task(
         bail!("--requested-by must be operator or model");
     }
     let pool = tasks::open(ws).await?;
-    let swept = tasks::sweep(ws, &pool, &settings.tasks).await?;
+    let swept = tasks::sweep_for_settings(ws, &pool, settings).await?;
     tasks::close_remote_sessions(settings, &swept).await;
     let task = tasks::create(
         &pool,
@@ -252,11 +256,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         None => settings.workspace_root()?,
     };
 
-    if let Cmd::Run { id } = &cli.cmd {
+    if let Cmd::Run { id, adopt } = &cli.cmd {
         // The detached worker itself: `launch_worker` wrote its one-time run
         // token to stdin. Without the token the task is refused.
         let mut token = String::new();
         std::io::stdin().read_line(&mut token).context("reading the run token")?;
+        if *adopt {
+            return tasks::run_adopted(&settings, &ws, id, &token).await;
+        }
         return tasks::run_worker(&settings, &ws, id, &token).await;
     }
 
@@ -266,7 +273,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let pool = tasks::open(&ws).await?;
     // Every operator-facing command first settles tasks whose worker died
     // and retries unfinished deliveries, so what it prints is true.
-    let swept = tasks::sweep(&ws, &pool, &settings.tasks).await?;
+    let swept = tasks::sweep_for_settings(&ws, &pool, &settings).await?;
     tasks::close_remote_sessions(&settings, &swept).await;
 
     match cli.cmd {
@@ -581,7 +588,7 @@ mod tests {
             Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "5511999999999@s.whatsapp.net".into() }
         );
         assert!(authorize(&caller(chat.clone(), 0), &Cmd::Sweep).is_err());
-        assert!(authorize(&caller(chat.clone(), 0), &Cmd::Run { id: "abcd".into() }).is_err());
+        assert!(authorize(&caller(chat.clone(), 0), &Cmd::Run { id: "abcd".into(), adopt: false }).is_err());
         assert!(authorize(&caller(Role::Worker { task_id: None }, 0), &Cmd::List { all: true, limit: 5, json: false }).is_err());
         assert!(authorize(&caller(Role::UnscopedChat, 0), &Cmd::List { all: true, limit: 5, json: false }).is_err());
         // A turn reacting to an agent message may read, not start or cancel.
@@ -590,7 +597,7 @@ mod tests {
         assert!(authorize(&caller(chat, 1), &Cmd::Status { id: "abcd".into(), json: false }).is_ok());
         assert!(authorize(&caller(Role::Operator, 1), &start()).is_err());
         // `tasks run` is never authorized by role: only the run token opens it.
-        assert!(authorize(&caller(Role::Operator, 0), &Cmd::Run { id: "abcd".into() }).is_err());
+        assert!(authorize(&caller(Role::Operator, 0), &Cmd::Run { id: "abcd".into(), adopt: false }).is_err());
         // Other Nucleus sessions, detached and unidentified processes never
         // fall back to the operator.
         let list = || Cmd::List { all: true, limit: 5, json: false };

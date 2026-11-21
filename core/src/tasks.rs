@@ -1211,6 +1211,11 @@ fn is_window_id(s: &str) -> bool {
     s.len() > 1 && s.starts_with('@') && s[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+#[path = "tasks/takeover.rs"]
+mod takeover;
+pub(crate) use takeover::{ack_owned_result, owned_result, owned_results, refresh as refresh_after_takeover, run_adopted};
+pub use takeover::sweep_for_settings;
+
 /// Mark tasks whose worker process is gone as interrupted, stop their
 /// sessions, and report each one to its origin once; then settle queued
 /// WhatsApp deliveries and retry every delivery that did not complete. A task is interrupted only when its
@@ -1219,6 +1224,15 @@ fn is_window_id(s: &str) -> bool {
 /// was only asleep (a closed laptop) and wrote a heartbeat meanwhile is left
 /// alone. Returns the tasks it marked.
 pub async fn sweep(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) -> Result<Vec<Task>> {
+    sweep_except(workspace_root, pool, cfg, &std::collections::HashSet::new()).await
+}
+
+async fn sweep_except(
+    workspace_root: &Path,
+    pool: &SqlitePool,
+    cfg: &TasksConfig,
+    protected: &std::collections::HashSet<String>,
+) -> Result<Vec<Task>> {
     let candidates: Vec<Task> =
         sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status IN ('queued','running')"))
             .fetch_all(pool)
@@ -1227,7 +1241,7 @@ pub async fn sweep(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) 
     for t in candidates {
         let last = t.heartbeat_at.clone().unwrap_or_else(|| t.created_at.clone());
         let stale = age(&last).map(|a| a > STALE_AFTER).unwrap_or(true);
-        if !stale || worker_alive(t.runner_pid, &t.id) {
+        if !stale || protected.contains(&t.id) || worker_alive(t.runner_pid, &t.id) {
             continue;
         }
         let by_install = was_stopped_by_install(workspace_root, &t.id);
@@ -1347,13 +1361,7 @@ pub(crate) fn worker_message(task: &Task) -> String {
 /// caller's session variables ([`crate::proc_tree::SESSION_VARS`]): it is
 /// not the caller, and a tmux server it starts must not carry them either.
 pub async fn launch_worker(workspace_root: &Path, pool: &SqlitePool, task_id: &str) -> Result<u32> {
-    use std::io::Write;
-    use std::os::unix::process::CommandExt;
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let token = run_token();
     let armed = sqlx::query("UPDATE tasks SET run_token_sha256 = ?2 WHERE id = ?1 AND status = 'queued'")
         .bind(task_id)
         .bind(crate::caller::scope_token_hash(&token))
@@ -1363,13 +1371,34 @@ pub async fn launch_worker(workspace_root: &Path, pool: &SqlitePool, task_id: &s
     if armed != 1 {
         bail!("task {task_id} is not queued");
     }
+    let pid = spawn_worker_process(workspace_root, task_id, &token, false)?;
+    sqlx::query("UPDATE tasks SET runner_pid = ?2, heartbeat_at = ?3 WHERE id = ?1 AND status = 'queued'")
+        .bind(task_id)
+        .bind(pid as i64)
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?;
+    Ok(pid)
+}
+
+fn run_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt: bool) -> Result<u32> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().context("locating the nucleus binary")?;
     let log_dir = workspace_root.join("memory/logs/tasks");
     std::fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join(format!("{task_id}.log"));
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["tasks", "run", task_id, "--workspace-root"])
+    cmd.args(["tasks", "run", task_id]);
+    if adopt {
+        cmd.arg("--adopt");
+    }
+    cmd.arg("--workspace-root")
         .arg(workspace_root)
         .current_dir(workspace_root)
         .stdin(std::process::Stdio::piped())
@@ -1393,12 +1422,6 @@ pub async fn launch_worker(workspace_root: &Path, pool: &SqlitePool, task_id: &s
         stdin.write_all(format!("{token}\n").as_bytes()).context("passing the run token")?;
     }
     let pid = child.id();
-    sqlx::query("UPDATE tasks SET runner_pid = ?2, heartbeat_at = ?3 WHERE id = ?1 AND status = 'queued'")
-        .bind(task_id)
-        .bind(pid as i64)
-        .bind(crate::timestamp::now())
-        .execute(pool)
-        .await?;
     Ok(pid)
 }
 
@@ -1601,11 +1624,26 @@ async fn run_worker_steps(
         Err(e) => Ok(Outcome::Failed(format!("placement: {e:#}"))),
         Ok(None) => drive_session(settings, workspace_root, &pool, &task, &mut sup).await,
         Ok(Some(client)) => {
+            if let Some((ws, record)) = sup.owned.as_mut() {
+                record.task.host = Some(client.node().into());
+                record.save(ws)?;
+            }
             let posture = WorkerProfile::parse(&task.profile).map(|p| worker_posture(settings, p)).unwrap_or_default();
             let approvals = RemoteApprovals { cfg: settings.approvals.clone(), public_url: settings.public_urls.nucleus.clone() };
             drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture, &approvals).await
         }
     };
+    settle_worker_outcome(settings, workspace_root, &pool, &task, &mut sup, outcome).await
+}
+
+async fn settle_worker_outcome(
+    settings: &Settings,
+    workspace_root: &Path,
+    pool: &SqlitePool,
+    task: &Task,
+    sup: &mut Supervisor,
+    outcome: Result<Outcome>,
+) -> Result<()> {
     let mut result_notes = None;
     let (status, result, error) = match outcome {
         Ok(Outcome::Superseded) => {
@@ -2723,8 +2761,9 @@ async fn drive_remote(
         model: model.clone(),
         provider: links.iter().find(|(k,_)|k==crate::models::PROVIDER_LINK).map(|(_,v)|v.clone()),
     };
+    let adoption = sup.owned.as_ref().map(|_| crate::node::AdoptionTask::from(task));
     let setup = async {
-        let s = client.spawn_worker(&req).await?;
+        let s = client.spawn_worker_with_adoption(&req, adoption).await?;
         let recorded = sqlx::query(
             "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4 WHERE id = ?1",
         )
@@ -2889,7 +2928,7 @@ async fn follow_remote(
                 if c.pending_asks > 0 {
                     answer_asks(workspace_root, approvals, pool, task, client, sid).await;
                 }
-                if !c.alive {
+                if !c.alive && c.chunk.is_empty() {
                     return Ok(Outcome::Failed(format!("the worker session window on node {} closed", client.node())));
                 }
             }
