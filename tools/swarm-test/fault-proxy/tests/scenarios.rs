@@ -331,7 +331,8 @@ async fn a_clone_transfer_cut_at_random_points() {
         {
             let clock = SystemClock;
             let a = swarm_proto::wire::Answer {
-                to: "node-w".into(),
+                observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: "node-w".into(),
                 seq: 1,
                 instance_kind: swarm_proto::wire::InstanceKind::Test,
                 primary: Some("node-p".into()),

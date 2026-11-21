@@ -27,7 +27,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use swarm_proto::clock::Clock;
 use swarm_proto::keys::SigningKey;
-use swarm_proto::wire::{self, Answer, Check, CloneInfo, NodeState, Reason, Report, SelfCheck, Signed};
+use swarm_proto::wire::{self, Answer, Check, NodeState, Reason, Report, SelfCheck, Signed};
 
 use super::beat::{self, Beat};
 use super::role::{self, Local, StoredAnswer};
@@ -209,6 +209,7 @@ impl Reporter<'_> {
         save_state(&self.ws, &rs)?;
         let list_version = stored.as_ref().and_then(|s| role::verified(&self.local, s).ok()).map(|a| a.list_version);
         let report = Report {
+            operator: super::notices::local_status(&self.ws, &self.local, &state).await?,
             node: self.local.node.clone(),
             instance_kind: self.local.instance,
             seq,
@@ -217,7 +218,7 @@ impl Reporter<'_> {
             state,
             term_seen: stored.as_ref().map(|s| s.highest_term).unwrap_or(0),
             list_version,
-            clone: CloneInfo::default(),
+            clone: super::notices::clone_info(&self.ws).await?,
             want_validity_ms: super::long_act::wanted(&self.ws, self.clock),
             reconciling,
         };
@@ -443,6 +444,12 @@ pub async fn run(ws: &Path) -> Result<()> {
                 }
             }
             Err(e) => eprintln!("swarm report: {e:#}"),
+        }
+        if let Err(e) = super::notices::record_events(ws, &local, &clock).await {
+            eprintln!("swarm report: history: {e:#}");
+        }
+        if let Err(e) = super::notices::step(ws, &local, &clock).await {
+            eprintln!("swarm report: notices: {e:#}");
         }
         tokio::time::sleep(t.report_every.saturating_sub(started.elapsed())).await;
     }

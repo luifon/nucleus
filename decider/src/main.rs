@@ -72,6 +72,11 @@ fn serve(cfg: Config) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let decider = Arc::new(Decider::new(cfg, key, Arc::new(SystemClock)));
+        let push_decider=decider.clone();
+        tokio::spawn(async move {loop {
+            if let Err(word)=nucleus_decider::push::tick(&push_decider).await {eprintln!("decider: {word}")}
+            tokio::time::sleep(push_decider.config().push_every).await;
+        }});
         let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("listening on {listen}: {e}"))?;
         eprintln!("decider: listening on {listen}");
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;

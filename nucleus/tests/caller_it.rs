@@ -238,7 +238,8 @@ fn on_a_worker_the_operators_session_forwards_and_a_nucleus_session_does_not() {
     std::fs::write(ws.join("nucleus.toml"), common::test_instance(&ws, &toml)).unwrap();
     let clock = swarm_proto::clock::SystemClock;
     let a = swarm_proto::wire::Answer {
-        to: "node-w".into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: "node-w".into(),
         seq: 1,
         instance_kind: swarm_proto::wire::InstanceKind::Test,
         primary: Some("node-p".into()),

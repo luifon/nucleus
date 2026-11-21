@@ -10,6 +10,7 @@ name = "nucleus_dashboard"
 path = "src/lib.rs"
 
 [dependencies]
+swarm-proto = { path = "../../swarm/proto" }
 nucleus-core = { workspace = true }
 reminders = { workspace = true }
 news-fetcher = { workspace = true }

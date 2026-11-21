@@ -34,6 +34,7 @@ impl Node {
     fn report_with(&self, clock: &FakeClock, working: bool, seq: u64, list_version: Option<String>) -> Signed {
         let ok = Check::Ok;
         let r = Report {
+            operator: Default::default(),
             node: self.name.into(),
             instance_kind: self.kind,
             seq,
@@ -411,7 +412,7 @@ fn after_init_or_an_older_state_file_the_first_naming_waits_for_the_bound() {
         state::init(&f.cfg.state_file, &f.cfg.list, 8, WALL0).unwrap();
         if older {
             // A format-1 file: no stored validity.
-            let text = std::fs::read_to_string(&f.cfg.state_file).unwrap().replace("\"format\":2", "\"format\":1");
+            let text = std::fs::read_to_string(&f.cfg.state_file).unwrap().replace(&format!("\"format\":{}", crate::state::FORMAT), "\"format\":1");
             std::fs::write(&f.cfg.state_file, text).unwrap();
         }
         let start = f.clock.now();
@@ -547,4 +548,41 @@ fn a_node_new_in_the_list_waits_for_the_previous_lists_hold() {
     }
     let at = first_c.expect("node-c is named in the end (it returns first in rank)");
     assert!(at >= applied_at + 62 * S, "node-c named {:?} after the list applied", at - applied_at);
+}
+
+#[test]
+fn s13_problem_keys_survive_restart_and_change_only_after_recovery() {
+    let f=fixture();let d=f.start();
+    let signed=f.a.report(&f.clock,true);let mut r:Report=wire::open(&f.a.key.public_key_b64(),InstanceKind::Test,&signed).unwrap();
+    r.operator.alerts=vec![wire::AlertKind::LinkDevice];r.operator.return_id=Some("return-1".into());
+    let first=f.answer(&d.report(&wire::seal(&f.a.key,&r)).unwrap());let key=first.observations[0].problems[0].key.clone();
+    drop(d);let d=f.restart();r.seq+=1;
+    let second=f.answer(&d.report(&wire::seal(&f.a.key,&r)).unwrap());assert_eq!(second.observations[0].problems[0].key,key);
+    r.seq+=1;r.operator.alerts.clear();d.report(&wire::seal(&f.a.key,&r)).unwrap();
+    r.seq+=1;r.operator.alerts.push(wire::AlertKind::LinkDevice);
+    let third=f.answer(&d.report(&wire::seal(&f.a.key,&r)).unwrap());assert_ne!(third.observations[0].problems[0].key,key);
+    let third_key=third.observations[0].problems[0].key.clone();
+    r.seq+=1;r.operator.episodes=vec![wire::AlertEpisode {kind:wire::AlertKind::LinkDevice,key:"new-episode".into()}];
+    let fourth=f.answer(&d.report(&wire::seal(&f.a.key,&r)).unwrap());assert_ne!(fourth.observations[0].problems[0].key,third_key,"a locally observed recovery need not fit between reports");
+    assert!(third.observations[0].return_since_wall.is_some());
+}
+#[tokio::test]
+async fn s13_no_primary_push_is_once_per_phone_and_outage_across_restarts() {
+    tokio::time::timeout(Duration::from_secs(20),async {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let f=fixture();let d=Arc::new(f.start());
+        // No notifications before the first primary ever existed.
+        let count=Arc::new(AtomicUsize::new(0));
+        let deliver=|_:wire::Subscribe,text:String,_:i64| {count.fetch_add(1,Ordering::SeqCst);assert!(text.starts_with("Nucleus has no primary."));async {Ok(())}};
+        crate::push::tick_with(&d,deliver).await.unwrap();assert_eq!(count.load(Ordering::SeqCst),0);
+        d.report(&f.a.report(&f.clock,true)).unwrap();
+        let pk=swarm_proto::push::generate().unwrap();
+        let q=wire::Subscribe {node:"node-a".into(),instance_kind:InstanceKind::Test,sent_at_wall:f.clock.wall_ms(),subscription:wire::PushSubscription {endpoint:"https://push.example.test/phone".into(),p256dh:swarm_proto::push::public_key(&pk).unwrap(),auth:swarm_proto::push::encode(&[7;16])},vapid_pkcs8:pk,notice_text:"Nucleus has no primary. Open the dashboard to check the nodes. https://dash.example.test/swarm".into(),dashboard_link:"https://dash.example.test/swarm".into()};
+        let _ = crate::push::subscribe_route(State(d.clone()),Json(wire::seal(&f.a.key,&q))).await.unwrap();
+        f.clock.advance(599*S);crate::push::tick_with(&d,deliver).await.unwrap();assert_eq!(count.load(Ordering::SeqCst),0);
+        f.clock.advance(S);crate::push::tick_with(&d,deliver).await.unwrap();crate::push::tick_with(&d,deliver).await.unwrap();assert_eq!(count.load(Ordering::SeqCst),1);
+        drop(d);let d=f.restart();crate::push::tick_with(&d,deliver).await.unwrap();assert_eq!(count.load(Ordering::SeqCst),1);
+        d.report(&f.a.report(&f.clock,true)).unwrap();f.clock.advance(600*S);
+        crate::push::tick_with(&d,deliver).await.unwrap();assert_eq!(count.load(Ordering::SeqCst),2);
+    }).await.unwrap();
 }

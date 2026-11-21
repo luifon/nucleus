@@ -116,7 +116,7 @@ async fn every_route_answers_by_its_class() {
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
-        "/api/health", "/news/api", "/reminders/api", "/agents/api", "/usage/api", "/broker/api", "/vault/api", "/api/dashboard",
+        "/api/swarm-push-worker.js", "/api/health", "/news/api", "/reminders/api", "/agents/api", "/usage/api", "/broker/api", "/vault/api", "/api/dashboard",
         "/chat/api", "/skills/api", "/tasks/api", "/work/api", "/approvals/api", "/needs-you/api", "/diary/api", "/documents/api",
         "/documents/files",
     ] {
@@ -126,6 +126,8 @@ async fn every_route_answers_by_its_class() {
     let open: BTreeSet<(String, &str)> =
         routes.iter().filter(|e| e.class == Class::Open).map(|e| (e.path.clone(), e.method.as_str())).collect();
     let want: BTreeSet<(String, &str)> = [
+        ("/api/swarm-push-worker.js", "GET"),
+        ("/api/swarm.webmanifest", "GET"),
         ("/api/health", "GET"),
         ("/approvals/api/unlock", "GET"),
         ("/approvals/api/unlock", "POST"),

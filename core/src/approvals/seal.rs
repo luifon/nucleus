@@ -421,6 +421,8 @@ impl Protected {
         }
         // The dashboard's device-cookie key and epoch (ruled 2026-11-20):
         // never read, never written by a session.
+        no_read.push(crate::swarm::push::secret_dir(&cfg.dashboard.totp_secret_file));
+        no_write.push(crate::swarm::push::secret_dir(&cfg.dashboard.totp_secret_file));
         no_read.push(super::device::key_path(&cfg.dashboard.totp_secret_file));
         no_write.push(super::device::epoch_path(&cfg.dashboard.totp_secret_file));
         let totp = super::totp::expand(&cfg.dashboard.totp_secret_file);

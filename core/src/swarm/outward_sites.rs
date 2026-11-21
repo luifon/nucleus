@@ -42,6 +42,8 @@ pub enum Class {
     /// Not an outward site: a program or connection that stays on this
     /// machine (a listed exception with its reason, Q4 iii).
     Local(&'static str),
+    /// Section 2.9: only the separate decider sends no-primary Web Push.
+    DeciderAuthority,
 }
 
 pub struct Site {
@@ -65,6 +67,9 @@ const OWN_BINARY: Class = Local("this Nucleus binary as a subprocess; its own ou
 
 /// Every site, with its class. Keep the order of the scan (file, key).
 pub const SITES: &[Site] = &[
+    s("core/src/swarm/notices.rs", "Command::new(&program)", 1, Local("bounded status read from this machine's tailnet program; no network act")),
+    s("core/src/swarm/push.rs", "reqwest::Client::builder(", 1, Gated { gate: "super::gate::act(", limit: "timeout(permit.max())" }),
+    s("decider/src/push.rs", "reqwest::Client::builder(", 1, DeciderAuthority),
     s("core/src/swarm/base_schema.rs", "Command::new(\"node\")", 1, Local("the fixed local schema-only WhatsApp module runs owning database constructors on private snapshots; no transport, session or outward act")),
     s("core/src/swarm/whatsapp.rs", "Command::new(\"node\")", 1, Local("the fixed local pairing module; its device locks and socket factory require the primary send gate, or swarm off")),
     // S3 fix round, S3-08: sites the earlier scan did not reach.
@@ -417,6 +422,10 @@ mod tests {
                 }
                 Class::Read { gate, .. } => assert!(application_contains(&text, gate), "{}: the read {} takes no permit", site.file, site.key),
                 Class::Reason(r) => assert!(["(a)", "(b)", "(c)", "(d)", "(e)"].iter().any(|p| r.starts_with(p)), "{r}"),
+                Class::DeciderAuthority => {
+                    assert_eq!(site.file,"decider/src/push.rs","this authority never applies to node code");
+                    assert!(text.contains("INSERT OR IGNORE INTO deliveries")&&text.contains("timeout(timeout)"),"the decider claims the outage uniquely and bounds transmission");
+                }
                 Class::S9(_) | Class::Local(_) => {}
             }
         }

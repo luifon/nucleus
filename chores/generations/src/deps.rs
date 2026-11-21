@@ -560,6 +560,13 @@ impl Alerter for ChannelAlerter {
     fn alert(&self, key: &str, text: &str) {
         let line = serde_json::json!({ "at": store::now(), "key": key, "text": text });
         let _ = store::append_line(&self.log, &line.to_string());
+        // Only the primary turns the closed alert kind into an operator notice.
+        let active = generation_needs_action(key);
+        match nucleus_core::swarm::notices::record_local(&self.root, nucleus_core::swarm::wire::AlertKind::Generations, active) {
+            Ok(true) => return,
+            Ok(false) => {},
+            Err(e) => { eprintln!("update alert could not be recorded: {e:#}"); return; }
+        }
         for ch in &self.channels_here() {
             let res = deliver(&self.root, ch, key, text);
             // `deliver` closed its database; the supervisor, which runs for
@@ -572,6 +579,18 @@ impl Alerter for ChannelAlerter {
             }
         }
     }
+}
+
+/// Success/recovery events have local history only in a swarm. The keys
+/// are code-owned by the installer, guard and supervisor, never error text.
+fn generation_needs_action(key:&str)->bool {
+    !(key.contains(":recovered:") || [":accepted",":rolled-back",":recovered-rollback",":install-abandoned",":rollback-undone",":services-started",":guard"].iter().any(|s|key.ends_with(s)))
+}
+#[cfg(test)]
+#[test]
+fn s13_update_recoveries_are_history_and_failed_work_needs_the_operator() {
+    for suffix in ["accepted","rolled-back","recovered-rollback","install-abandoned","rollback-undone","services-started","guard","recovered:123"] {assert!(!generation_needs_action(&format!("window:{suffix}")),"{suffix}");}
+    for suffix in ["recovery-failed","settings","abandoned","reserve","rollback-blocked","rollback-interrupted","failed:123"] {assert!(generation_needs_action(&format!("window:{suffix}")),"{suffix}");}
 }
 
 fn deliver(root: &Path, channel: &str, key: &str, text: &str) -> Result<()> {

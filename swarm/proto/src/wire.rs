@@ -59,6 +59,7 @@ pub enum Kind {
     ChangeAnswer,
     ReturnAck,
     TakeOver,
+    PushSubscription,
 }
 
 /// The signature domain of `kind` for `instance`.
@@ -83,6 +84,8 @@ pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
         (Kind::ChangeAnswer, Test) => "nucleus-swarm-change-answer-test-v1",
         (Kind::ReturnAck, Live) => "nucleus-swarm-return-ack-v1",
         (Kind::ReturnAck, Test) => "nucleus-swarm-return-ack-test-v1",
+        (Kind::PushSubscription, Live) => "nucleus-swarm-push-v1",
+        (Kind::PushSubscription, Test) => "nucleus-swarm-push-test-v1",
         (Kind::TakeOver, Live) => "nucleus-swarm-take-over-v1",
         (Kind::TakeOver, Test) => "nucleus-swarm-take-over-test-v1",
     }
@@ -214,6 +217,8 @@ pub struct CloneInfo {
 /// A node's report about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default)]
+    pub operator: OperatorStatus,
     pub node: String,
     pub instance_kind: InstanceKind,
     /// Increases with every report of this node (the replay check).
@@ -332,6 +337,12 @@ impl Note {
 /// The decider's answer to one report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
+    #[serde(default)]
+    pub push_receipts: Vec<PushReceipt>,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub observations: Vec<Observation>,
     /// The node whose report this answers.
     pub to: String,
     /// The `seq` of the report this answers.
@@ -631,6 +642,7 @@ mod tests {
     fn report(kind: InstanceKind) -> Report {
         let ok = Check::Ok;
         Report {
+            operator: Default::default(),
             node: "node-a".into(),
             instance_kind: kind,
             seq: 1,
@@ -683,3 +695,82 @@ mod tests {
         assert_eq!(v, list_version(&[a, NodeKey { name: "b".into(), public_key: " K2 ".into() }]));
     }
 }
+
+/// Closed vocabulary only: a worker never sends an error body or agent text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind { LinkDevice, RenewTailnetKey, Backup, OffsiteBackup, Generations, Disk, Jobs, Ticks, WhatsApp, Approvals }
+impl AlertKind {
+    pub fn word(self) -> &'static str { match self {
+        Self::LinkDevice=>"link-device", Self::RenewTailnetKey=>"renew-tailnet-key", Self::Backup=>"backup", Self::OffsiteBackup=>"offsite-backup",
+        Self::Generations=>"generations", Self::Disk=>"disk", Self::Jobs=>"jobs", Self::Ticks=>"ticks", Self::WhatsApp=>"whatsapp", Self::Approvals=>"approvals",
+    }}
+    pub fn text(self) -> &'static str { match self {
+        Self::LinkDevice=>"link its WhatsApp device", Self::RenewTailnetKey=>"renew its private network key",
+        Self::Backup=>"check its backup", Self::OffsiteBackup=>"check its off-site backup", Self::Generations=>"check its update", Self::Disk=>"make disk space",
+        Self::Jobs=>"check its local jobs", Self::Ticks=>"check its control jobs", Self::WhatsApp=>"check its WhatsApp connection", Self::Approvals=>"review approvals after the takeover",
+    }}
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorStatus {
+    #[serde(default)]
+    pub sent_notices: Vec<SentNotice>,
+    #[serde(default)]
+    pub episodes: Vec<AlertEpisode>,
+    #[serde(default)]
+    pub pending_approvals: u64,
+    #[serde(default)]
+    pub answer_remaining_ms: Option<u64>,
+    pub alerts: Vec<AlertKind>,
+    pub tailnet_key_expiry_wall: Option<i64>,
+    pub return_id: Option<String>,
+    #[serde(default)]
+    pub return_started_wall: Option<i64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem { pub kind: AlertKind, pub key: String, pub since_wall: i64 }
+/// Signed by the decider as part of its answer; display/notice input only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub report: Report,
+    pub received_wall: i64,
+    pub problems: Vec<Problem>,
+    pub down_since_wall: Option<i64>,
+    pub return_since_wall: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushSubscription {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+/// The operator's act route uploads this private material over signed HTTPS.
+/// It is never included in an answer, report, history or dashboard read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscribe {
+    pub node: String,
+    pub instance_kind: InstanceKind,
+    pub sent_at_wall: i64,
+    pub subscription: PushSubscription,
+    pub vapid_pkcs8: String,
+    pub dashboard_link: String,
+    pub notice_text: String,
+}
+impl Message for Subscribe {
+    const KIND: Kind = Kind::PushSubscription;
+    fn instance_kind(&self)->InstanceKind { self.instance_kind }
+}
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct PushReceipt {pub at_wall:i64,pub state:String}
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct AlertEpisode {pub kind:AlertKind,pub key:String}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="kebab-case")]
+pub enum NoticeKind {Blocked,Action,FirstDown,DeciderOutage}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct SentNotice {pub kind:NoticeKind,pub at_wall:i64}

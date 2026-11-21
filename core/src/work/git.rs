@@ -2560,12 +2560,18 @@ mod tests {
     }
 
     fn sh(dir: &Path, script: &str) {
-        let out = std::process::Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
+        // Other guard tests deliberately alter process-wide git folder
+        // variables. A fixture always belongs to its explicit directory.
+        let mut cmd=std::process::Command::new("sh");
+        for name in FOLDER_ENV {cmd.env_remove(name);}
+        let out = cmd.arg("-c").arg(script).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     fn out(dir: &Path, args: &[&str]) -> String {
-        let o = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        let mut cmd=std::process::Command::new("git");
+        for name in FOLDER_ENV {cmd.env_remove(name);}
+        let o = cmd.args(args).current_dir(dir).output().unwrap();
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
 

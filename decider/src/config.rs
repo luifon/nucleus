@@ -36,6 +36,12 @@ struct Raw {
     grace: String,
     #[serde(default = "d_no_primary")]
     no_primary_after: String,
+    #[serde(default="d_push_every")]
+    push_every:String,
+    #[serde(default="d_push_timeout")]
+    push_timeout:String,
+    #[serde(default="d_push_ttl")]
+    push_ttl:String,
     #[serde(default = "d_window")]
     replay_window: String,
     #[serde(default = "d_rate")]
@@ -69,6 +75,9 @@ fn d_gap() -> String {
 fn d_grace() -> String {
     "2s".into()
 }
+fn d_push_every()->String {"5s".into()}
+fn d_push_timeout()->String {"5s".into()}
+fn d_push_ttl()->String {"10m".into()}
 fn d_no_primary() -> String {
     "10m".into()
 }
@@ -105,6 +114,9 @@ pub struct Config {
     /// After how long without a primary package S13's message goes out (not
     /// used by S1).
     pub no_primary_after: Duration,
+    pub push_every:Duration,
+    pub push_timeout:Duration,
+    pub push_ttl:Duration,
     /// A signed request whose wall-clock time differs from the decider's by
     /// more than this is refused.
     pub replay_window: Duration,
@@ -153,6 +165,7 @@ impl Config {
         if !drift_covered(timing.validity, timing.grace) {
             return Err(format!("grace is too short for validity: validity × {} must be below (validity + grace) × {}", 1.0 + RHO, 1.0 - RHO));
         }
+        if d("push_ttl",&raw.push_ttl)?.as_secs()>86_400 {return Err("push_ttl must be at most 24h (VAPID)".into())}
         if raw.order.is_empty() {
             return Err("order is empty: list the nodes that can be primary".into());
         }
@@ -187,6 +200,9 @@ impl Config {
             key_file: raw.key_file,
             list,
             timing,
+            push_every:d("push_every",&raw.push_every)?,
+            push_timeout:d("push_timeout",&raw.push_timeout)?,
+            push_ttl:d("push_ttl",&raw.push_ttl)?,
             no_primary_after: d("no_primary_after", &raw.no_primary_after)?,
             replay_window: d("replay_window", &raw.replay_window)?,
             max_reports_per_minute: raw.max_reports_per_minute,

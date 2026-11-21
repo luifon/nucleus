@@ -714,7 +714,8 @@ mod tests {
         fn answer(&self, primary: Option<&str>, term: u64) {
             use swarm_proto::clock::Clock;
             let a = swarm_proto::wire::Answer {
-                to: "node-w".into(),
+                observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: "node-w".into(),
                 seq: term,
                 instance_kind: swarm_proto::wire::InstanceKind::Test,
                 primary: primary.map(String::from),
@@ -953,6 +954,7 @@ mod tests {
         let local = Local::load(dir.path()).unwrap();
         let clock = swarm_proto::clock::SystemClock;
         let a = swarm_proto::wire::Answer {
+            observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
             to: "node-p".into(),
             seq: 1,
             instance_kind: swarm_proto::wire::InstanceKind::Test,

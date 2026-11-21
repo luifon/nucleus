@@ -1059,3 +1059,15 @@ impl Source for UnownedTranscripts {
         Ok((count > 0).then(|| Entry::new(Pending::UnownedTranscripts { count })).into_iter().collect())
     }
 }
+
+/// S13: one line per problem, including one private-network key expiry item.
+pub struct SwarmProblems { pub workspace_root: PathBuf }
+#[async_trait::async_trait]
+impl Source for SwarmProblems {
+    fn name(&self)->&'static str { "swarm" }
+    async fn pending(&self)->Result<Vec<Entry>> {
+        Ok(crate::swarm::notices::pending(&self.workspace_root)?.into_iter().map(|p|
+            Entry::new(Pending::Swarm { state: p.text }).with_source_text(p.node)
+        ).collect())
+    }
+}

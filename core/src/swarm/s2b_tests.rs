@@ -52,7 +52,8 @@ pub(super) fn node(name: &'static str, decider_public: &str, enabled: bool, test
 /// Store an answer for `n` signed by the decider key `kd`, sent now.
 pub(super) fn store_answer(n: &Node, kd: &SigningKey, primary: Option<&str>, term: u64, seq: u64, nodes: &[NodeKey]) {
     let a = Answer {
-        to: n.name.into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: n.name.into(),
         seq,
         instance_kind: InstanceKind::of(n.test),
         primary: primary.map(String::from),

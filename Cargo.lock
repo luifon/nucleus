@@ -2087,6 +2087,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "swarm-proto",
  "tempfile",
  "tokio",
  "tower",
@@ -2102,8 +2103,10 @@ name = "nucleus-decider"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "reqwest",
  "serde",
  "serde_json",
+ "sqlx",
  "swarm-proto",
  "tempfile",
  "tokio",

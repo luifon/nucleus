@@ -8,8 +8,8 @@ describe("sidebar", () => {
     expect(SIDEBAR_GROUPS).toEqual(["daily", "manage", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["dashboard", "needs you", "chat", "work", "approvals", "documents", "news"]);
-    expect(labels("manage")).toEqual(["reminders", "skills", "vault", "logins"]);
-    expect(labels("observability")).toEqual(["agents", "tasks", "node returns", "WhatsApp backlog", "diary", "usage"]);
+    expect(labels("manage")).toEqual(["reminders", "skills", "vault", "logins", "settings"]);
+    expect(labels("observability")).toEqual(["agents", "tasks", "swarm", "node returns", "WhatsApp backlog", "diary", "usage"]);
   });
 });
 

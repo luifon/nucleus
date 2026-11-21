@@ -203,7 +203,11 @@ pub async fn tick<Tz: TimeZone>(
     };
     let day_s = day.format("%Y-%m-%d").to_string();
     // The message never carries source text; the default rules redact none.
-    let list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
+    let mut list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
+    // S13: swarm problems have their own once-per-problem notices. Their
+    // dashboard entries must not become a second, daily notification path.
+    list.lines.retain(|line| !matches!(line.kind, super::Kind::Swarm | super::Kind::SwarmReturn));
+    list.unreadable.retain(|name| name != "swarm" && name != "node returns");
     if !list.unreadable.is_empty() {
         let since = crate::chore_state::watermark(workspace_root, UNREADABLE_SINCE_KEY).await?;
         let first = since
@@ -366,6 +370,26 @@ mod tests {
         let last = m.last().unwrap();
         assert!(last.contains(&format!("… and {} more, see the dashboard", 400 - listed)), "{last}");
         assert!(last.ends_with("/needs-you"));
+    }
+
+    #[tokio::test]
+    async fn swarm_dashboard_items_never_repeat_in_the_daily_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = NeedsYouConfig::default();
+        let swarm = || vec![Entry::new(Pending::Swarm { state: "SWARM NOTICE".into() }), Entry::new(Pending::SwarmReturn { records: 2 })];
+        let only: Vec<Box<dyn Source>> = vec![Box::new(Fixed(swarm()))];
+        for day in ["2026-11-14", "2026-11-15"] {
+            assert_eq!(tick(tmp.path(), &cfg, Some(URL), &only, &at(day, "09:00")).await.unwrap(), Outcome::Empty);
+        }
+        let mut entries = swarm();
+        entries.push(Entry::new(Pending::WorkPlan { item: 3, version: 1 }));
+        let mixed: Vec<Box<dyn Source>> = vec![Box::new(Fixed(entries))];
+        let Outcome::Queued(rows) = tick(tmp.path(), &cfg, Some(URL), &mixed, &at("2026-11-16", "09:00")).await.unwrap() else { panic!("ordinary daily item remains") };
+        let db = crate::whatsapp_queue::open(tmp.path()).await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT body FROM outbound_queue WHERE id=?").bind(rows[0]).fetch_one(&db).await.unwrap();
+        assert!(body.contains("work #3"));
+        assert!(!body.contains("SWARM NOTICE") && !body.contains("node return"));
+        db.close().await;
     }
 
     #[tokio::test]

@@ -1,19 +1,27 @@
 //! Operator decisions for a returning node; all row values stay data.
-use std::{path::PathBuf, sync::Arc};
 use axum::{extract::State, http::StatusCode, response::Json, Router};
 use nucleus_core::swarm::agent::{self, Action, OpenRecord};
 use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc};
 
 pub const PREFIX: &str = "/swarm/api";
 
-pub fn router(ws: PathBuf, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
-    use crate::route_policy::{Method::{Get, Post}, Routes};
+pub fn router(ws: PathBuf, totp: String, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+    use crate::route_policy::{
+        Method::{Get, Post},
+        Routes,
+    };
     Routes::new(PREFIX, gate)
+        .read(Get, "/status", status)
+        .act(Post, "/push/key", push_key)
+        .act(Post, "/approvals-reviewed", approvals_reviewed)
+        .act(Post, "/push-subscription", subscribe)
         .read(Get, "/returns", list)
         .read(Get, "/whatsapp-backlog", whatsapp_backlog)
         .act(Post, "/returns/decide", decide)
         .act(Post, "/returns/undo", undo)
-        .finish().with_state(Arc::new(ws))
+        .finish()
+        .with_state(Arc::new(SwarmState { ws, totp }))
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -25,27 +33,362 @@ struct ReturnBoard {
 
 #[derive(Deserialize, ts_rs::TS)]
 #[ts(export)]
-struct ReturnDecisionReq { record: String, action: Action }
+struct ReturnDecisionReq {
+    record: String,
+    action: Action,
+}
 #[derive(Deserialize, ts_rs::TS)]
 #[ts(export)]
-struct ReturnUndoReq { record: String }
+struct ReturnUndoReq {
+    record: String,
+}
+
+struct SwarmState {
+    ws: PathBuf,
+    totp: String,
+}
 
 type Error = (StatusCode, Json<serde_json::Value>);
 fn error(e: anyhow::Error) -> Error {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("{e:#}")})))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": format!("{e:#}")})),
+    )
 }
-async fn list(State(ws): State<Arc<PathBuf>>) -> Result<Json<ReturnBoard>, Error> {
-    Ok(Json(ReturnBoard { records: agent::open_records(&ws).await.map_err(error)?, history: agent::decision_history(&ws).await.map_err(error)? }))
+async fn list(State(ws): State<Arc<SwarmState>>) -> Result<Json<ReturnBoard>, Error> {
+    Ok(Json(ReturnBoard {
+        records: agent::open_records(&ws.ws).await.map_err(error)?,
+        history: agent::decision_history(&ws.ws).await.map_err(error)?,
+    }))
 }
-async fn decide(State(ws): State<Arc<PathBuf>>, Json(req): Json<ReturnDecisionReq>) -> Result<Json<serde_json::Value>, Error> {
-    agent::decide(&ws, &req.record, req.action).await.map_err(error)?;
+async fn decide(
+    State(ws): State<Arc<SwarmState>>,
+    Json(req): Json<ReturnDecisionReq>,
+) -> Result<Json<serde_json::Value>, Error> {
+    agent::decide(&ws.ws, &req.record, req.action)
+        .await
+        .map_err(error)?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
-async fn undo(State(ws): State<Arc<PathBuf>>, Json(req): Json<ReturnUndoReq>) -> Result<Json<serde_json::Value>, Error> {
-    agent::undo(&ws, &req.record).await.map_err(error)?;
+async fn undo(
+    State(ws): State<Arc<SwarmState>>,
+    Json(req): Json<ReturnUndoReq>,
+) -> Result<Json<serde_json::Value>, Error> {
+    agent::undo(&ws.ws, &req.record).await.map_err(error)?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-async fn whatsapp_backlog(State(ws):State<Arc<PathBuf>>)->Result<Json<Vec<nucleus_core::swarm::whatsapp::WhatsAppBacklogRow>>,Error> {
-    Ok(Json(nucleus_core::swarm::whatsapp::backlog(&ws).await.map_err(error)?))
+async fn whatsapp_backlog(
+    State(ws): State<Arc<SwarmState>>,
+) -> Result<Json<Vec<nucleus_core::swarm::whatsapp::WhatsAppBacklogRow>>, Error> {
+    Ok(Json(
+        nucleus_core::swarm::whatsapp::backlog(&ws.ws)
+            .await
+            .map_err(error)?,
+    ))
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct PushKey {
+    public_key: String,
+}
+#[derive(Deserialize, ts_rs::TS)]
+#[ts(export)]
+struct PushSubscriptionReq {
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+async fn push_key(State(s): State<Arc<SwarmState>>) -> Result<Json<PushKey>, Error> {
+    Ok(Json(PushKey {
+        public_key: nucleus_core::swarm::push::prepare(&s.ws, &s.totp).map_err(error)?,
+    }))
+}
+async fn subscribe(
+    State(s): State<Arc<SwarmState>>,
+    Json(q): Json<PushSubscriptionReq>,
+) -> Result<Json<serde_json::Value>, Error> {
+    nucleus_core::swarm::push::subscribe(
+        &s.ws,
+        &s.totp,
+        nucleus_core::swarm::wire::PushSubscription {
+            endpoint: q.endpoint,
+            p256dh: q.p256dh,
+            auth: q.auth,
+        },
+    )
+    .await
+    .map_err(error)?;
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct SwarmNode {
+    name: String,
+    role: String,
+    #[ts(type = "number")]
+    term: u64,
+    #[ts(type = "number | null")]
+    remaining_ms: Option<u64>,
+    #[ts(type = "number | null")]
+    clone_age_ms: Option<i64>,
+    returning: bool,
+    #[ts(type = "number")]
+    open: u64,
+    #[ts(type = "number")]
+    waiting: u64,
+    #[ts(type = "number")]
+    closed: u64,
+    #[ts(type = "number | null")]
+    tailnet_key_expiry_wall: Option<i64>,
+    problems: Vec<String>,
+    last_messages: Vec<String>,
+}
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct SwarmNotice {
+    node: String,
+    body: String,
+    state: String,
+    #[ts(type = "number")]
+    at_wall: i64,
+}
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct SwarmSnapshot {
+    #[ts(type = "number | null")]
+    approval_review_term: Option<u64>,
+    enabled: bool,
+    state: String,
+    nodes: Vec<SwarmNode>,
+    messages: Vec<SwarmNotice>,
+    history: Vec<String>,
+}
+async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>, Error> {
+    use nucleus_core::swarm::{
+        role::{self, Local},
+        store,
+    };
+    use swarm_proto::clock::{Clock, SystemClock};
+    let local = Local::load(&s.ws).map_err(error)?;
+    let stored = role::load(&s.ws)
+        .map_err(anyhow::Error::msg)
+        .map_err(error)?;
+    let a = stored
+        .as_ref()
+        .map(|s| role::verified(&local, s))
+        .transpose()
+        .map_err(anyhow::Error::msg)
+        .map_err(error)?;
+    let mut result = SwarmSnapshot {
+        approval_review_term: None,
+        enabled: local.cfg.enabled,
+        state: if local.cfg.enabled {
+            "No primary permit is confirmed on this dashboard."
+        } else {
+            "Swarm is off."
+        }
+        .into(),
+        nodes: vec![],
+        messages: vec![],
+        history: vec![],
+    };
+    let now = SystemClock.wall_ms();
+    if let (Some(a), Some(stored)) = (a, stored) {
+        let remaining = (SystemClock.boot_id().as_deref() == Some(&stored.boot_id)).then(|| {
+            (stored.sent_at_boot_ms + a.validity_ms)
+                .saturating_sub(SystemClock.now().as_millis() as u64)
+        });
+        result.state = if remaining.is_some_and(|r| r > 0) {
+            a.primary
+                .as_ref()
+                .map(|n| format!("The decider names {n}. This dashboard reads its local copy."))
+                .unwrap_or_else(|| {
+                    "Nucleus has no primary. Nodes send no WhatsApp message without a permit."
+                        .into()
+                })
+        } else {
+            "The decider answer has expired. This dashboard shows the last known state; check every node. WhatsApp waits without a permit.".into()
+        };
+        result.approval_review_term =
+            nucleus_core::swarm::notices::approval_review_term(&s.ws, &local, &a).map_err(error)?;
+        for receipt in &a.push_receipts {
+            result.messages.push(SwarmNotice {
+                node: "decider".into(),
+                body: "Nucleus has no primary. Open the dashboard to check the nodes.".into(),
+                state: receipt.state.clone(),
+                at_wall: receipt.at_wall,
+            });
+        }
+        result.history = a
+            .history
+            .iter()
+            .rev()
+            .map(|h| format!("Term {}: {:?} at {}", h.term, h.change, h.at_wall))
+            .collect();
+        if remaining.is_some_and(|r| r == 0)
+            && matches!(
+                nucleus_core::swarm::switch::role_now(&s.ws),
+                nucleus_core::swarm::switch::NodeRole::Primary { .. }
+            )
+        {
+            result.state="The decider answer expired. This node continues under a permit on its peers' promises; the dashboard retains the last known reports.".into();
+        }
+        let all_problems =
+            nucleus_core::swarm::notices::problems(&local, &a, now, "/swarm").map_err(error)?;
+        for n in &a.nodes {
+            let observation = a.observations.iter().find(|o| o.report.node == n.name);
+            let report = observation.map(|o| &o.report);
+            let counts = report.and_then(|r| r.reconciling).unwrap_or_default();
+            let clone = report.and_then(|r| r.clone.last_received_wall.or(r.clone.last_sent_wall));
+            result.nodes.push(SwarmNode {
+                name: n.name.clone(),
+                role: if a.primary.as_ref() == Some(&n.name) {
+                    "primary (last answer)"
+                } else {
+                    "worker (last answer)"
+                }
+                .into(),
+                term: report.map(|r| r.term_seen).unwrap_or(0),
+                remaining_ms: if n.name == local.node {
+                    remaining
+                } else {
+                    report.and_then(|r| {
+                        r.operator.answer_remaining_ms.map(|ms| {
+                            ms.saturating_sub(now.saturating_sub(r.sent_at_wall).max(0) as u64)
+                        })
+                    })
+                },
+                clone_age_ms: clone.map(|c| now.saturating_sub(c).max(0)),
+                returning: report.is_some_and(|r| r.operator.return_id.is_some()),
+                open: counts.open,
+                waiting: counts.waiting,
+                closed: counts.closed,
+                tailnet_key_expiry_wall: report.and_then(|r| r.operator.tailnet_key_expiry_wall),
+                last_messages: report
+                    .map(|r| {
+                        r.operator
+                            .sent_notices
+                            .iter()
+                            .map(|m| format!("{:?} notice sent (queued at {})", m.kind, m.at_wall))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                problems: all_problems
+                    .iter()
+                    .filter(|p| p.node == n.name)
+                    .map(|p| p.text.clone())
+                    .collect(),
+            });
+        }
+    }
+    if s.ws.join(store::DB_PATH).exists() {
+        use sqlx::Row;
+        let db = nucleus_core::db::open_read_only(&s.ws.join(store::DB_PATH))
+            .await
+            .map_err(error)?;
+        let has: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='operator_notices')",
+        )
+        .fetch_one(&db)
+        .await
+        .map_err(anyhow::Error::from)
+        .map_err(error)?;
+        if has {
+            let rows=sqlx::query("SELECT node,body,queued_at,problem_key FROM operator_notices ORDER BY queued_at DESC LIMIT 50").fetch_all(&db).await.map_err(anyhow::Error::from).map_err(error)?;
+            let wa = if s.ws.join("memory/whatsapp.db").exists() {
+                Some(
+                    nucleus_core::db::open_read_only(&s.ws.join("memory/whatsapp.db"))
+                        .await
+                        .map_err(error)?,
+                )
+            } else {
+                None
+            };
+            for r in rows {
+                let state = if let Some(wa) = &wa {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT status FROM outbound_queue WHERE dedup_key=?",
+                    )
+                    .bind(r.get::<String, _>("problem_key"))
+                    .fetch_optional(wa)
+                    .await
+                    .unwrap_or(None)
+                    .unwrap_or_else(|| "not determined".into())
+                } else {
+                    "not determined".into()
+                };
+                result.messages.push(SwarmNotice {
+                    node: r.get("node"),
+                    body: r.get("body"),
+                    at_wall: r.get("queued_at"),
+                    state,
+                });
+            }
+            if let Some(wa) = wa {
+                wa.close().await
+            }
+        }
+        if has {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT body FROM operator_events ORDER BY at_wall DESC LIMIT 100",
+            )
+            .fetch_all(&db)
+            .await
+            .map_err(anyhow::Error::from)
+            .map_err(error)?;
+            result.history.extend(rows);
+        }
+        let rows = sqlx::query(
+            "SELECT term,kind,at_wall FROM switch_history ORDER BY at_wall DESC LIMIT 100",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default();
+        result.history.extend(rows.iter().map(|r| {
+            format!(
+                "Term {}: {} at {}",
+                r.get::<i64, _>("term"),
+                r.get::<String, _>("kind"),
+                r.get::<i64, _>("at_wall")
+            )
+        }));
+        db.close().await;
+    }
+    Ok(Json(result))
+}
+
+#[derive(Deserialize, ts_rs::TS)]
+#[ts(export)]
+struct ApprovalsReviewedReq {
+    #[ts(type = "number")]
+    term: u64,
+}
+async fn approvals_reviewed(
+    State(s): State<Arc<SwarmState>>,
+    Json(q): Json<ApprovalsReviewedReq>,
+) -> Result<Json<serde_json::Value>, Error> {
+    nucleus_core::swarm::notices::acknowledge_approvals(&s.ws, q.term).map_err(error)?;
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+#[cfg(test)]
+mod s13_tests {
+    use super::*;
+    #[tokio::test]
+    async fn sent_status_follows_the_unique_key_after_a_clone_remaps_integer_ids() {
+        tokio::time::timeout(std::time::Duration::from_secs(20),async {
+            let d=tempfile::tempdir().unwrap();let ws=d.path();
+            let ledger=nucleus_core::swarm::store::open(ws).await.unwrap();
+            let queue=nucleus_core::whatsapp_queue::open(ws).await.unwrap();
+            let wrong=nucleus_core::whatsapp_queue::enqueue_text_once(&queue,"dm","Another notice","swarm","other").await.unwrap();
+            nucleus_core::whatsapp_queue::enqueue_text_once(&queue,"dm","Nucleus needs you. /swarm","swarm","wanted").await.unwrap();
+            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE dedup_key='wanted'").execute(&queue).await.unwrap();
+            sqlx::query("INSERT INTO operator_notices(problem_key,node,kind,body,queued_at,outbound_id) VALUES ('wanted','node-a','action','Nucleus needs you. /swarm',1,?)").bind(wrong).execute(&ledger).await.unwrap();
+            ledger.close().await;queue.close().await;
+            let Json(snapshot)=status(State(Arc::new(SwarmState {ws:ws.to_path_buf(),totp:ws.join("secret/totp").display().to_string()}))).await.unwrap();
+            assert_eq!(snapshot.messages.len(),1);assert_eq!(snapshot.messages[0].state,"sent");
+        }).await.unwrap();
+    }
 }

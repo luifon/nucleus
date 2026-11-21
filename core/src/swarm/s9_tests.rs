@@ -37,7 +37,8 @@ async fn report(
 ) -> Result<role::StoredAnswer, String> {
     *seq += 1;
     let report = wire::Report {
-        node: name.into(),
+        operator: Default::default(),
+            node: name.into(),
         instance_kind: InstanceKind::Test,
         seq: *seq,
         sent_at_wall: clock.wall_ms(),

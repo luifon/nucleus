@@ -37,7 +37,8 @@ fn primary() -> tempfile::TempDir {
     std::fs::write(ws.join("agents.toml"), "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"launchd-daemon\"\nlaunchd_label = \"x\"\ntmux_session = \"nucleus-whatsapp\"\n").unwrap();
     let clock = swarm_proto::clock::SystemClock;
     let a = Answer {
-        to: "homelab".into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: "homelab".into(),
         seq: 1,
         instance_kind: InstanceKind::Test,
         primary: Some("homelab".into()),

@@ -119,7 +119,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     );
 
     let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
-    app = app.nest(handlers::swarm::PREFIX, handlers::swarm::router(workspace_root.clone(), operator_gate.clone()));
+    app = app.nest(handlers::swarm::PREFIX, handlers::swarm::router(workspace_root.clone(), settings.approvals.dashboard.totp_secret_file.clone(), operator_gate.clone()));
 
     if let Some(pool) = news_pool.clone() {
         let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
@@ -436,6 +436,8 @@ fn logins_router(
 fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
     route_policy::Routes::new("/api", gate.clone())
         .open(route_policy::Method::Get, "/health", "the process answers; no content", health)
+        .open(route_policy::Method::Get, "/swarm-push-worker.js", "static notification worker code; no instance data", push_worker)
+        .open(route_policy::Method::Get, "/swarm.webmanifest", "static web app manifest; no instance data", push_manifest)
         .read(route_policy::Method::Get, "/role", node_role)
         .finish()
         .with_state(gate)
@@ -720,4 +722,12 @@ mod logins_tests {
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("not_through_proxy"), "{body}");
     }
+}
+
+async fn push_worker()->impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE,"application/javascript"),(axum::http::header::CACHE_CONTROL,"no-cache"),(axum::http::HeaderName::from_static("service-worker-allowed"),"/")],include_str!("../../web/public/swarm-push-worker.js"))
+}
+
+async fn push_manifest()->impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE,"application/manifest+json")],r##"{"name":"Nucleus","short_name":"Nucleus","start_url":"/","scope":"/","display":"standalone","theme_color":"#0a0a0a","background_color":"#0a0a0a"}"##)
 }

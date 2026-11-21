@@ -87,20 +87,21 @@ struct Bucket {
     at: Duration,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     /// The stored state, or why there is none.
-    state: Result<StateFile, Note>,
+    pub(crate) state: Result<StateFile, Note>,
     live: Live,
     seen: BTreeMap<String, Seen>,
     buckets: HashMap<String, Bucket>,
+    pub(crate) push_receipts:Vec<wire::PushReceipt>,
 }
 
 /// The decider.
 pub struct Decider {
     cfg: Config,
     key: SigningKey,
-    clock: Arc<dyn Clock>,
-    inner: Mutex<Inner>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) inner: Mutex<Inner>,
 }
 
 impl Decider {
@@ -134,7 +135,7 @@ impl Decider {
             last_answer_to_primary: t.as_ref().map(|t| Duration::from_millis(t.boot_ms)),
             t_this_boot: t.is_some(),
         };
-        Decider { cfg, key, clock, inner: Mutex::new(Inner { state, live, seen: BTreeMap::new(), buckets: HashMap::new() }) }
+        Decider { cfg, key, clock, inner: Mutex::new(Inner { state, live, seen: BTreeMap::new(), buckets: HashMap::new(),push_receipts:Vec::new() }) }
     }
 
     pub fn config(&self) -> &Config {
@@ -151,7 +152,7 @@ impl Decider {
     /// Verify `signed` (review S1-04: the key is read under a short lock,
     /// the signature is checked outside the decider's lock, so a flood of
     /// bad requests does not hold up real reports).
-    fn open<M: wire::Message>(&self, signed: &Signed) -> Result<M, Refusal> {
+    pub(crate) fn open<M: wire::Message>(&self, signed: &Signed) -> Result<M, Refusal> {
         let node = wire::claimed_node(signed).ok_or(Refusal::Malformed)?;
         let key = {
             let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -165,7 +166,7 @@ impl Decider {
         })
     }
 
-    fn in_window(&self, sent_at_wall: i64) -> Result<(), Refusal> {
+    pub(crate) fn in_window(&self, sent_at_wall: i64) -> Result<(), Refusal> {
         let skew = (self.clock.wall_ms() - sent_at_wall).unsigned_abs();
         if skew > self.cfg.replay_window.as_millis() as u64 {
             return Err(Refusal::OutsideWindow);
@@ -189,6 +190,7 @@ impl Decider {
     /// Handle one report.
     pub fn report(&self, signed: &Signed) -> Result<Signed, Refusal> {
         let r: Report = self.open(signed)?;
+        if r.operator.episodes.len()>16 || r.operator.episodes.iter().any(|e| e.key.len()>64 || !e.key.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-') || !r.operator.alerts.contains(&e.kind)) || r.operator.alerts.len()>16 || r.operator.return_id.as_ref().is_some_and(|s|s.len()>96||!s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')) {return Err(Refusal::Malformed)}
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
         self.in_window(r.sent_at_wall)?;
@@ -205,7 +207,7 @@ impl Decider {
         let Ok(current) = &inner.state else {
             // No usable state: name nobody, store nothing.
             let note = inner.state.as_ref().err().copied();
-            return Ok(self.answer(&r, None, 0, note, &[], self.cfg.timing.validity));
+            return Ok(self.answer(&r, None, 0, note, &[], self.cfg.timing.validity, &[], &[], &inner.push_receipts));
         };
         let held = match (current.held_validity_ms, current.held_grace_ms) {
             (Some(v), Some(g)) => Some(rule::Held { validity: Duration::from_millis(v), grace: Duration::from_millis(g) }),
@@ -264,6 +266,7 @@ impl Decider {
             next.held_validity_ms = Some(validity.max(reach).as_millis() as u64);
             next.held_grace_ms = Some(self.cfg.timing.grace.as_millis() as u64);
         }
+        crate::push::observe(&mut next, &r, wall, self.cfg.timing.takeover_after);
         // A3: stored and flushed before the answer is sent.
         if let Err(e) = state::store(&self.cfg.state_file, &next) {
             eprintln!("decider: the state could not be stored ({e}); no answer sent");
@@ -277,8 +280,10 @@ impl Decider {
         }
         let applied = next.list.clone();
         let term = next.term;
+        let history = next.history.clone();
+        let observations = next.observations.clone();
         inner.state = Ok(next);
-        Ok(self.answer(&r, d.names, term, d.note, &applied, validity))
+        Ok(self.answer(&r, d.names, term, d.note, &applied, validity, &observations, &history, &inner.push_receipts))
     }
 
     /// The validity an answer to `r` is given with (package S3): the
@@ -293,7 +298,7 @@ impl Decider {
         }
     }
 
-    fn answer(&self, r: &Report, primary: Option<String>, term: u64, note: Option<Note>, applied: &[NodeKey], validity: Duration) -> Signed {
+    fn answer(&self, r: &Report, primary: Option<String>, term: u64, note: Option<Note>, applied: &[NodeKey], validity: Duration, observations: &[wire::Observation], history: &[HistoryEntry],push_receipts:&[wire::PushReceipt]) -> Signed {
         // The newest list, and while a change waits the nodes of both (a node
         // that continues on promises asks every node that could be named,
         // package S2b).
@@ -304,6 +309,9 @@ impl Decider {
             }
         }
         let a = Answer {
+            observations: observations.to_vec(),
+            history: history.iter().skip(history.len().saturating_sub(100)).cloned().collect(),
+            push_receipts:push_receipts.to_vec(),
             to: r.node.clone(),
             seq: r.seq,
             instance_kind: self.cfg.instance,
@@ -374,6 +382,7 @@ pub fn router(d: Arc<Decider>) -> Router {
     Router::new()
         .route("/v1/report", post(report_route))
         .route("/v1/history", post(history_route))
+        .route("/v1/push-subscription", post(crate::push::subscribe_route))
         .route("/v1/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(limit))
         .with_state(d)

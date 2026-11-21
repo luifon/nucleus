@@ -47,7 +47,8 @@ fn node_ws(name: &str, kd: &SigningKey, rate: u32) -> (tempfile::TempDir, Signin
 fn answer_now(_ws: &Path, kd: &SigningKey, to: &str, primary: Option<&str>, term: u64, nodes: &[(&str, &SigningKey)]) -> StoredAnswer {
     let clock = SystemClock;
     let a = Answer {
-        to: to.into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: to.into(),
         seq: term,
         instance_kind: InstanceKind::Live,
         primary: primary.map(String::from),

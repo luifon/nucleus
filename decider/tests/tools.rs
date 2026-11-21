@@ -15,8 +15,8 @@ fn the_example_settings_parse() {
 
 /// D-S1.1 and the task (review S1-05): nothing in the decider's resolved
 /// dependency graph (Cargo.lock, followed from nucleus-decider through
-/// every dependency, path crates included) is nucleus-core, sqlx, reqwest
-/// or reminders.
+/// every dependency, path crates included) is nucleus-core or reminders.
+/// S13 adds reqwest for Web Push and sqlx for its unique delivery index.
 #[test]
 fn the_decider_does_not_depend_on_nucleus_core() {
     let lock = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
@@ -39,7 +39,7 @@ fn the_decider_does_not_depend_on_nucleus_core() {
         stack.extend(deps.get(&n).cloned().unwrap_or_default());
     }
     assert!(seen.contains("swarm-proto") && seen.contains("axum"), "the graph was read");
-    for forbidden in ["nucleus-core", "sqlx", "reqwest", "reminders"] {
+    for forbidden in ["nucleus-core", "reminders"] {
         assert!(!seen.contains(forbidden), "the decider's closure contains {forbidden}");
     }
 }

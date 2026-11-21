@@ -12772,3 +12772,194 @@ model table and usage guard cannot supply an eligible Claude account.
 Detached reconciliation sessions count conservatively against each
 eligible provider's limit. Their result files remain on the originating
 machine for recovery and operator inspection.
+
+
+## Package S13
+
+The operator receives only problems that need him, once per problem. The
+plan and D-S13.3 replace worker-local alert sends with closed alert kinds in
+the worker report; only the primary queues them. The more specific S2b
+ruling adds a fifth notice to the four in ADR-049 section 2.9. Takeovers,
+returns, role switches and promise rounds never queue an operator message.
+The draft texts below are code-owned defaults in `[swarm.texts]`, shown in
+the builder's review output before the complete runs; no final real-device
+run is authorized or performed by this package.
+
+| Message | Event / end | Unique key and channel |
+|---|---|---|
+| `blocked`: "Nucleus needs you: {node} is still waiting to finish its return. {link}" | Return waits for `return_notice_after` (default one hour); ends when that return finishes. | `swarm:blocked:<node>:<return id>` in the outbound queue's unique dedup index; operator WhatsApp DM. |
+| `action`: "Nucleus needs you: {node} needs you to {action}. {link}" | A device, private-network key, backup, update, disk, local job or connection needs intervention; ends when a fresh report clears that kind. | `swarm:action:<node>:<kind>:<problem key>`; the decider persists the problem key until recovery, a recurrence gets a new sequence key; same unique queue index and DM. |
+| `first_down`: "Nucleus needs you: the first node, {node}, is still down. {link}" | First node unavailable for `first_down_notice_after` (default one hour); ends with a working report. | `swarm:first-down:<node>:<down since>`; same unique queue index and DM. |
+| `no_primary`: "Nucleus has no primary. Open the dashboard to check the nodes. {link}" | No working report for the decider's `no_primary_after` (default ten minutes), after a primary existed; ends with a new working report. | Decider SQLite `deliveries` primary key `(outage_key, endpoint)`; `swarm:no-primary:<last working>`; encrypted Web Push to each registered browser. |
+| Decider outage: "The decider cannot be reached from any node; Nucleus continues on {node}. {link}" | S2b's stored notice becomes due after thirty minutes on promises; ends on a successful decider report or lapse. | S2b's exact `swarm:decider-out:<started>` key in the unique queue index; operator DM, only under a valid outage permit. |
+
+Node names are bounded operator settings. Action words are a closed code
+list; report errors, addresses, tables, rows and agent text are never notice
+arguments. Every notice includes the sending dashboard's configured link.
+A missing dashboard URL is a named error and the dashboard retains problems.
+The queue, drain and socket retain their permits, target policy and secret
+filter; a unique insert, not a prior lookup, deduplicates delivery.
+
+When no primary exists, **no node sends WhatsApp or Web Push**. Only the
+separate decider sends its section 2.9 notification, under that protocol's
+own authority; it is not a node with an exception to the send gate. Each
+node's dashboard continues serving its local snapshot with the device
+cookie: a valid answer naming nobody says so, an expired answer explicitly
+says last-known state and asks the operator to check every node. If the
+decider itself is down and all permits expire, no notification can be sent;
+the operator must read the per-node dashboards. This follows the plan and
+S2b strict-stop ruling over any reading of "every send" that would require
+the no-primary decider to hold a node's permit.
+
+The new read route `/swarm/api/status` and act routes `/swarm/api/push/key`
+and `/swarm/api/push-subscription` use the route helper. The notification
+worker is public static program text at `/api/swarm-push-worker.js`, with
+scope `/`; it returns no instance data. The route-class snapshot changes
+intentionally. `/swarm` uses the existing page and visual components;
+reports, needs-you lines, notices and history render as literal text.
+The page includes roles, terms, answer validity (unknown when unavailable),
+clone age, return counts, local send status and history. Tailnet expiry is
+read only from the node's own bounded `tailscale status --json`, if present;
+absent, unknown or malformed output is "not determined". Within fourteen
+days there is one needs-you item for the key, cleared by a renewed report.
+
+Dashboard VAPID keys and subscriptions live in a workspace-hashed file under
+`swarm-push/` next to the configured TOTP secret (folder 0700, file 0600),
+covered by the dashboard secret read rules and explicit hook protection.
+No read API returns them. The act route signs the bounded HTTPS upload to
+`POST /v1/push-subscription`; the decider keeps its private SQLite store next
+to its own instance key. It is never cloned or exposed in reports. VAPID
+uses ring P-256 signing; RFC 8291 payload encryption uses ring ECDH, HKDF
+and AES-GCM. No third-party notification application/service is integrated;
+Web Push necessarily uses the browser's standard push endpoint.
+
+### Operator step and F11
+
+On the selected primary dashboard's settings page, open HTTPS on the phone,
+add it to the Home Screen first where the browser requires an installed
+web app, tap **Enable phone notifications**, allow notifications and complete
+the existing short dashboard unlock. Do this once per phone on the chosen
+dashboard origin; the decider retains that subscription across role changes.
+Private-network HTTPS must have a certificate the phone trusts. Browser
+secure-context support, platform installation requirements, push reachability
+and an actual phone notification were not verifiable without a phone and
+outside connections; F11 stays open for the final operator runs. No machine,
+WhatsApp device, push endpoint or provider was contacted here. A delivery
+claim is durable before transmission: a crash or transport uncertainty is
+recorded as unknown/failed-or-unknown, logged and never retried blindly (to
+preserve at-most-once). The decider's delivery ledger and its bounded signed receipt summaries on
+node dashboards are the evidence after an uncertain notification. A node
+without a fresh answer may not yet have that receipt.
+
+### Changes for a live instance
+
+The takeover-complete interlock remains closed. With swarm off, backup and
+update notifications retain their previous paths. Enabling a future complete
+build adds per-machine swarm migration 10, typed report observations, the
+optional private push files, the static web app manifest, two notice thresholds and the bounded tailnet
+status timeout. Both node and decider builds must be updated together.
+
+### Verification
+
+Focused and complete-run results are recorded below before commit.
+
+S13 also reports a count of pending approvals, never their content. A new
+primary with evidence of pending approvals in the former primary's report
+shows one review problem; the operator checks/re-requests what is still
+needed and acknowledges that term through the act-class
+`/swarm/api/approvals-reviewed` route. The acknowledgement ends that problem
+and never grants or transfers an approval. Requests created after the last
+report remain an explicitly unknown part of the accepted replication gap;
+no count is guessed. Promise rounds and completed returns have dashboard-only
+history records in the per-machine store. The decider's small-crate test now
+permits `reqwest` and `sqlx` for encrypted push and its unique delivery index;
+it still forbids the node core and reminders in the dependency closure.
+
+Worker producers retain an episode identifier as well as the closed kind.
+A failure that recovers and recurs between two reports is therefore a new
+problem even when the decider did not see the intermediate recovery. An
+unchanged local failure retains its episode across process restarts. The
+swarm page distinguishes a genuinely expired permit from a primary that is
+continuing under S2b's peer promises. Answer history is bounded to the last
+100 transitions so that the signed response remains within the reporter's
+body limit as the durable history grows.
+
+The no-primary push describes the decider's report view after ten minutes
+without a working report. S2b can independently keep a node serving under
+peer promises while it cannot report; that node's dashboard explicitly
+shows the continuing outage permit. Neither state grants a permit from a
+notification. The static manifest and service worker support browser
+installation; notification permission is the browser's required permission
+step, while dashboard actions use the existing inline unlock panel.
+
+Update recovery, safe undo, accepted windows and restarted services are
+history-only. Failed checks, unreadable settings, insufficient reserve,
+abandonment and a blocked/interrupted recovery keep one typed update
+problem until recovery clears it. Local producer logs preserve the detailed
+cause; no detail or error text is put into the swarm alert or WhatsApp.
+
+Each node also reports its five latest confirmed notice kinds and their
+queue times, without copying a message body into the report. The page shows
+these per node and retains the detailed local notice list. Delivery lookup
+uses the unique queue key, so a clone or reconciliation that remaps integer
+row identifiers cannot attach an old ledger entry to a different send.
+
+The complete run found a pre-existing test-fixture race: one guard test
+sets process-wide `GIT_WORK_TREE` to a temporary live directory while raw
+Git fixture commands in another test inherit it. The latter failed inside
+fixture creation with "Invalid path ... No such file or directory" after
+the other fixture ended. The test helpers `work::git::tests::sh` and `out`
+now clear the existing `FOLDER_ENV` list for their explicitly named fixture;
+production Git handling and every assertion stay unchanged. This is an
+additional test-only fix justified by the complete run, outside S13's
+product scope. Approval review identity follows an actual primary handover;
+a later reinstatement of the same primary does not create a second notice.
+
+The two age-based texts deliberately omit the duration, so shortened test
+thresholds or operator-configured waits cannot make a message claim an
+unelapsed hour. Their defaults still trigger after one hour. Tailnet status
+uses the existing `[nodes] tailscale_bin`, including a configured absolute
+or workspace-relative program, and falls back to PATH only for a bare
+program name. Tests exercise an isolated fake program and an absent one.
+The S2b due key remains the identity of its notice; the queue's sent state
+and the notice ledger are the delivery authority, rather than trusting a
+text copied from the outage JSON.
+
+The decider writes state format 3 for durable problem identities; older
+binaries refuse this newer format instead of erasing the once-per-problem
+record during a downgrade. Formats 1 and 2 remain readable.
+
+S13 validation: the single complete workspace run exercised every integration
+binary: 2,694 passed, 28 ignored, and three failed. One source-list assertion
+needed the new swarm needs-you source; the Git fixture race is explained
+above and all 26 Git tests pass with the fixture fix. The unchanged three-node
+property hit its 360-second limit under the concurrent property load; three
+isolated runs at its normal 25-history count passed (111, 111 and 111 seconds).
+The eight final notice tests, all 430 affected package/API tests (four ignored),
+and the final-source workspace doc checks pass. The first full run's doc
+compilation saw a mixed dependency build while the last source additions
+were being made; the final-source doc-only run rebuilt it successfully.
+The web suite passes all 309 tests; its production build found and corrected
+a missing type argument in the new push-key call, then passed.
+
+A failed or absent tailnet status is not evidence of renewal: an existing
+renew-key problem and its identity stay until a successful status reports
+a key more than fourteen days from expiry. Its expiry display is still
+"not determined" while the program cannot answer; initially unknown status
+creates no invented expiry warning. The regression test covers this gap.
+
+The operator's once-per-problem rule also excludes swarm needs-you and
+return-review entries from the daily digest inputs, including their source
+warnings: they stay visible on the dashboard and use the dedicated keyed
+notice path. The formatter and every other daily entry keep their existing
+format. This more specific operator rule governs the S13/S11 source
+integration; a multi-day regression proves no duplicate daily swarm path.
+
+The final focused run passes all eight notice tests and the multi-day daily
+digest regression with the other needs-you tests. The bot production build
+and suite pass (376 passed, six skipped); all eleven shell suites pass
+(208 wrapper cases, including the Python watchdog suite), as do the web
+production build and final `npm run check:api`. All verification commands
+used time limits, niceness 19, at most three build/test workers, offline
+Cargo and the dedicated worktree target; no real send or remote service
+was used. The secret guard also checked the staged diff before commit.

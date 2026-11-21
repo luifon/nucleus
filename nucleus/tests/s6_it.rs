@@ -51,7 +51,8 @@ fn workspace(name: &str, kd: &SigningKey) -> tempfile::TempDir {
 fn answer_now(ws: &Path, kd: &SigningKey, to: &str, primary: Option<&str>, term: u64) {
     let clock = SystemClock;
     let a = Answer {
-        to: to.into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: to.into(),
         seq: term,
         instance_kind: InstanceKind::Test,
         primary: primary.map(String::from),

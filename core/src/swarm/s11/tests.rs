@@ -44,7 +44,8 @@ fn node_ws(name: &str, kd: &SigningKey, runs: u32) -> (tempfile::TempDir, Signin
 fn stored(kd: &SigningKey, to: &str, primary: &str, term: u64, nodes: &[(&str, &SigningKey)]) -> StoredAnswer {
     let clock = SystemClock;
     let a = Answer {
-        to: to.into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: to.into(),
         seq: term,
         instance_kind: InstanceKind::Live,
         primary: Some(primary.into()),

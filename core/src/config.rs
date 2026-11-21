@@ -3039,6 +3039,14 @@ pub fn load_install(workspace_root: &Path) -> Result<InstallConfig> {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmConfig {
+    #[serde(default = "d_swarm_notice_after")]
+    pub return_notice_after: String,
+    #[serde(default = "d_swarm_notice_after")]
+    pub first_down_notice_after: String,
+    #[serde(default)]
+    pub texts: crate::swarm::notices::Texts,
+    #[serde(default = "d_swarm_tailnet_status_timeout")]
+    pub tailnet_status_timeout: String,
     #[serde(default)]
     pub enabled: bool,
     /// How often the reporter reports.
@@ -3179,6 +3187,9 @@ pub struct SwarmConfig {
     #[serde(default = "d_swarm_act_max")]
     pub act_max: String,
 }
+
+fn d_swarm_tailnet_status_timeout()->String { "3s".into() }
+fn d_swarm_notice_after()->String { "1h".into() }
 
 fn d_swarm_validity() -> String {
     "60s".into()
@@ -3333,6 +3344,9 @@ pub const SWARM_LONG_ACT_MAX: std::time::Duration = std::time::Duration::from_se
 
 impl SwarmConfig {
     pub fn timing(&self) -> Result<SwarmTiming> {
+        parse_duration(&self.return_notice_after)?;
+        parse_duration(&self.first_down_notice_after)?;
+        parse_duration(&self.tailnet_status_timeout)?;
         Ok(SwarmTiming {
             report_every: parse_duration(&self.report_every).context("report_every")?,
             send_margin: parse_duration(&self.send_margin).context("send_margin")?,

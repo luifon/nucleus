@@ -35,7 +35,8 @@ fn workspace(enabled: bool, test: bool, decider_key: &str) -> tempfile::TempDir 
 
 fn answer(to: &str, primary: Option<&str>, term: u64, seq: u64, kind: InstanceKind) -> Answer {
     Answer {
-        to: to.into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: to.into(),
         seq,
         instance_kind: kind,
         primary: primary.map(String::from),

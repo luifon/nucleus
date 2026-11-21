@@ -242,6 +242,13 @@ crate::migrate::Migration {
         )",
     ),
 },
+crate::migrate::Migration {
+    version: 13, name: "adr049-s13-notices",
+    step: crate::migrate::Step::Sql("CREATE TABLE operator_notices (
+        problem_key TEXT PRIMARY KEY, node TEXT NOT NULL, kind TEXT NOT NULL,
+        body TEXT NOT NULL, queued_at INTEGER NOT NULL, outbound_id INTEGER NOT NULL
+    ); CREATE TABLE operator_events (event_key TEXT PRIMARY KEY, body TEXT NOT NULL, at_wall INTEGER NOT NULL)"),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

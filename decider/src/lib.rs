@@ -10,7 +10,10 @@
 //! What it holds: its settings (node names, public keys, timing values), its
 //! own signing key, and the state file ([`state`]: the term, the primary,
 //! node names and keys, report numbers, times, the history of changes).
-//! Reports are kept in memory only. Whoever controls the public machine can
+//! Closed report metadata and problem identities are durable; private push
+//! subscriptions live in a separate, permission-restricted instance database.
+//! No message body, task content or operator data is copied from reports.
+//! Whoever controls the public machine can
 //! make the decider name two primaries or none (duplicates or an outage), but
 //! finds no operator data on it.
 
@@ -18,3 +21,5 @@ pub mod config;
 pub mod rule;
 pub mod server;
 pub mod state;
+
+pub mod push;

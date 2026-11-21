@@ -35,6 +35,8 @@ import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
 import ApprovalsPage from "./pages/ApprovalsPage";
 import SwarmReturnsPage from "./pages/SwarmReturnsPage";
+import SwarmPage from "./pages/SwarmPage";
+import SettingsPage from "./pages/SettingsPage";
 import WhatsAppBacklogPage from "./pages/WhatsAppBacklogPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
 import LoginsPage from "./pages/LoginsPage";
@@ -75,6 +77,8 @@ export const ROUTES: RouteEntry[] = [
   { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
   { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
+  { path: "/swarm", label: "swarm", icon: Boxes, group: "observability", impl: "scaffolded" },
+  { path: "/settings", label: "settings", icon: KeyRound, group: "manage", impl: "scaffolded" },
   { path: "/swarm/returns", label: "node returns", icon: Inbox, group: "observability", impl: "scaffolded" },
   { path: "/swarm/whatsapp-backlog", label: "WhatsApp backlog", icon: MessageSquare, group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
@@ -150,6 +154,8 @@ export default function App() {
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/work" element={<WorkPage />} />
               <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/swarm" element={<SwarmPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
               <Route path="/swarm/returns" element={<SwarmReturnsPage />} />
               <Route path="/swarm/whatsapp-backlog" element={<WhatsAppBacklogPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
@@ -248,7 +254,7 @@ function SidebarSection({
           <li key={r.path}>
             <NavLink
               to={r.path}
-              end={r.path === "/"}
+              end={r.path === "/" || r.path === "/swarm"}
               onClick={onNavigate}
               className={({ isActive }) =>
                 [
@@ -280,7 +286,7 @@ function SidebarSection({
 
 function TopBar({ onMenuToggle, navOpen, waiting }: { onMenuToggle: () => void; navOpen: boolean; waiting: number }) {
   const location = useLocation();
-  const current = ROUTES.find((r) => (r.path === "/" ? location.pathname === "/" : location.pathname.startsWith(r.path)));
+  const current = ROUTES.filter((r) => (r.path === "/" ? location.pathname === "/" : location.pathname.startsWith(r.path))).sort((a,b)=>b.path.length-a.path.length)[0];
   const Icon = current?.icon ?? LayoutDashboard;
 
   return (

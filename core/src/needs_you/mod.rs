@@ -81,6 +81,7 @@ pub enum Kind {
     /// primary refused and that were skipped.
     LearnerSkipped,
     UnownedTranscripts,
+    Swarm,
 }
 
 impl Kind {
@@ -102,6 +103,7 @@ impl Kind {
             Kind::Model => "model",
             Kind::ModelPin => "model pin",
             Kind::ModelFallback => "model fallback",
+            Kind::Swarm => "swarm",
             Kind::SwarmReturn => "node return",
             Kind::LearnerSkipped => "learner window",
             Kind::UnownedTranscripts => "session transcripts",
@@ -241,6 +243,7 @@ pub enum Pending {
     /// nodes were skipped in the last 7 days (refused by this node).
     LearnerSkipped { windows: i64 },
     UnownedTranscripts { count: i64 },
+    Swarm { state: String },
 }
 
 /// A line's code-written parts.
@@ -281,6 +284,7 @@ impl Pending {
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
             Pending::ModelPin { .. } => Kind::ModelPin,
             Pending::ModelFallback { .. } => Kind::ModelFallback,
+            Pending::Swarm { .. } => Kind::Swarm,
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
             Pending::UnownedTranscripts { .. } => Kind::UnownedTranscripts,
@@ -502,6 +506,9 @@ impl Pending {
                 format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
+            Pending::Swarm { ref state } => Written {
+                numbered: false, ..w(0, state.clone(), "open the swarm page on the primary and review this node".into(), "/swarm".into())
+            },
             Pending::SwarmReturn { id, records, kept } => Written {
                 numbered: false,
                 ..w(
@@ -750,6 +757,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::ModelTable { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::SwarmProblems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SwarmReturns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::LearnerSkipped { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::UnownedTranscripts { workspace_root: workspace_root.to_path_buf() }),
@@ -783,6 +791,7 @@ mod tests {
                 "vault conflicts",
                 "off-site backup",
                 "model table",
+                "swarm",
                 "node returns",
                 "skipped learner windows",
                 "unowned session transcripts",

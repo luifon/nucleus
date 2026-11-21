@@ -61,7 +61,8 @@ fn store_answer_signed(ws: &Path, gate: Gate, k: &SigningKey) {
     };
     let c = SystemClock;
     let a = Answer {
-        to: "node-a".into(),
+        observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
+            to: "node-a".into(),
         seq: 1,
         instance_kind: InstanceKind::Test,
         primary: primary.map(String::from),

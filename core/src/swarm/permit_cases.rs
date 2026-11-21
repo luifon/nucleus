@@ -147,6 +147,7 @@ struct Gen {
 impl Gen {
     fn answer(&self, to: &str, primary: Option<&str>, term: u64, validity_ms: u64) -> Answer {
         Answer {
+            observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
             to: to.into(),
             seq: 7,
             instance_kind: InstanceKind::Test,

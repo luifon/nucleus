@@ -4,7 +4,7 @@
 //! effect, the time of the last answer that named the primary to itself, the
 //! last accepted report number of each node (the replay check across a
 //! restart) and the history of changes (bounded). It holds node names,
-//! public keys, numbers and times only.
+//! public keys, closed problem kinds and identities, numbers and times only.
 //!
 //! [`store`] writes a temporary file in the same folder, flushes it, renames
 //! it over the state file and flushes the folder, so that after a crash the
@@ -23,7 +23,9 @@ use swarm_proto::wire::{Change, HistoryEntry, NodeKey, Note};
 /// The format this build writes. Format 1 (the build before review S1-01)
 /// is read too: it has no stored validity, so the hold after a start uses
 /// the bound (`rule::MAX_VALIDITY`).
-pub const FORMAT: u32 = 2;
+// Format 3 persists operator problem identities; an older binary must not
+// silently erase them and send the same problem again.
+pub const FORMAT: u32 = 3;
 /// History entries kept.
 pub const HISTORY_MAX: usize = 1000;
 
@@ -58,6 +60,12 @@ pub struct StateFile {
     pub new_nodes_prev_version: Option<String>,
     #[serde(default)]
     pub new_nodes_until: Option<Stamp>,
+    #[serde(default)]
+    pub observations: Vec<swarm_proto::wire::Observation>,
+    #[serde(default)]
+    pub last_working_wall: Option<i64>,
+    #[serde(default)]
+    pub last_working_key: Option<String>,
     pub seqs: BTreeMap<String, u64>,
     pub history: Vec<HistoryEntry>,
 }
@@ -114,7 +122,14 @@ fn load_any(path: &Path) -> Load {
 pub fn store(path: &Path, state: &StateFile) -> std::io::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("state")));
-    let text = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    if state.format > FORMAT {
+        return Err(std::io::Error::other("refusing to overwrite newer decider state"));
+    }
+    // Loading an older format is supported, but every write upgrades its
+    // label so an old binary cannot later erase the durable notice keys.
+    let mut current = state.clone();
+    current.format = FORMAT;
+    let text = serde_json::to_vec(&current).map_err(std::io::Error::other)?;
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
@@ -144,6 +159,9 @@ pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Res
         new_nodes: Vec::new(),
         new_nodes_prev_version: None,
         new_nodes_until: None,
+        observations: Vec::new(),
+        last_working_wall: None,
+        last_working_key: None,
         seqs: BTreeMap::new(),
         history: vec![HistoryEntry { term: term_floor, primary: None, at_wall: wall_ms, change: Change::Init }],
     };
@@ -161,11 +179,29 @@ mod tests {
         assert!(matches!(load(&p), Load::Missing));
         std::fs::write(&p, "{not json").unwrap();
         assert!(matches!(load(&p), Load::Damaged(_)));
-        std::fs::write(&p, r#"{"format": 3, "anything": 1}"#).unwrap();
-        assert!(matches!(load(&p), Load::Newer(3)));
+        std::fs::write(&p, r#"{"format": 4, "anything": 1}"#).unwrap();
+        assert!(matches!(load(&p), Load::Newer(4)));
         std::fs::write(&p, r#"{"format": 1, "term": "x"}"#).unwrap();
         assert!(matches!(load(&p), Load::Damaged(_)));
         assert_eq!(Load::Missing.note(), Some(Note::StateMissing));
+    }
+
+    #[test]
+    fn saving_an_older_state_upgrades_its_label_without_losing_notice_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("state.json");
+        init(&path, &[], 0, 1).unwrap();
+        let Load::Ok(mut state) = load(&path) else { panic!() };
+        state.last_working_key = Some("node-a:9".into());
+        for old in [1, 2] {
+            state.format = old;
+            store(&path, &state).unwrap();
+            let Load::Ok(saved) = load(&path) else { panic!() };
+            assert_eq!(saved.format, FORMAT);
+            assert_eq!(saved.last_working_key, state.last_working_key);
+        }
+        state.format = FORMAT + 1;
+        assert!(store(&path, &state).is_err());
     }
 
     #[test]

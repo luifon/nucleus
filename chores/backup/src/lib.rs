@@ -827,6 +827,11 @@ async fn finish_scheduled(
 ) -> Result<()> {
     use nucleus_core::chore_state::{set_watermark, watermark};
     let key = occurrence.to_rfc3339();
+    if nucleus_core::swarm::notices::record_local(ws, nucleus_core::swarm::wire::AlertKind::Backup, !report.ok())? {
+        if report.ok() { set_watermark(ws, WM_SCHEDULED, &now.to_rfc3339()).await?; return Ok(()); }
+        set_watermark(ws, WM_LAST_FAILED_ATTEMPT, &now.to_rfc3339()).await?;
+        bail!("backup failed: {}", report.reason());
+    }
     if report.backup_ok() {
         set_watermark(ws, WM_SCHEDULED, &now.to_rfc3339()).await?;
         set_watermark(ws, WM_LAST_FAILED_ATTEMPT, "").await?;
@@ -859,6 +864,7 @@ async fn finish_scheduled(
 /// retired machine the WhatsApp queue is refused, so `whatsapp-dm` is sent
 /// through ntfy there).
 async fn notify(ws: &Path, alerts: &Alerts, source: &str, text: &str) -> Result<bool> {
+    if nucleus_core::swarm::notices::record_local(ws, if source.starts_with("backup-offsite:") {nucleus_core::swarm::wire::AlertKind::OffsiteBackup} else {nucleus_core::swarm::wire::AlertKind::Backup}, !source.ends_with(":recovered"))? {return Ok(true)}
     if !alerts.enabled {
         return Ok(false);
     }

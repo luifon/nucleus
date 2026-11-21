@@ -1,0 +1,837 @@
+//! Operator notices (S13). The queue's unique index is the authority,
+//! including after a crash/restart; inputs are closed code-owned words.
+use super::{
+    role::{self, Local},
+    wire::{self, AlertKind, CloneInfo, NodeState, OperatorStatus},
+};
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::{path::Path, time::Duration};
+use swarm_proto::clock::Clock;
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Texts {
+    pub blocked: String,
+    pub action: String,
+    pub first_down: String,
+    pub no_primary: String,
+    pub decider_outage: String,
+}
+impl Default for Texts {
+    fn default() -> Self {
+        Self {
+            blocked: "Nucleus needs you: {node} is still waiting to finish its return. {link}"
+                .into(),
+            action: "Nucleus needs you: {node} needs you to {action}. {link}".into(),
+            first_down: "Nucleus needs you: the first node, {node}, is still down. {link}".into(),
+            no_primary: "Nucleus has no primary. Open the dashboard to check the nodes. {link}"
+                .into(),
+            decider_outage:
+                "The decider cannot be reached from any node; Nucleus continues on {node}. {link}"
+                    .into(),
+        }
+    }
+}
+const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
+/// Per-machine producers report only a kind. Success clears the problem;
+/// recoveries stay in history. Unreadable state is an error.
+pub fn record_local(ws: &Path, kind: AlertKind, active: bool) -> Result<bool> {
+    let local = Local::load(ws)?;
+    if !local.cfg.enabled {
+        return Ok(false);
+    }
+    let _lock = super::state::role_lock(ws)?;
+    let mut alerts = read_local(ws)?;
+    if active == alerts.iter().any(|a| a.kind == kind) {
+        return Ok(true);
+    }
+    alerts.retain(|a| a.kind != kind);
+    if active {
+        alerts.push(wire::AlertEpisode {
+            kind,
+            key: uuid::Uuid::new_v4().to_string(),
+        })
+    }
+    role::write_private(&ws.join(LOCAL_ALERTS), &serde_json::to_vec(&alerts)?)?;
+    Ok(true)
+}
+fn read_local(ws: &Path) -> Result<Vec<wire::AlertEpisode>> {
+    match std::fs::read(ws.join(LOCAL_ALERTS)) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.into()),
+    }
+}
+pub async fn clone_info(ws: &Path) -> Result<CloneInfo> {
+    let rows = super::store::list(ws).await?;
+    Ok(CloneInfo {
+        last_sent_wall: rows
+            .iter()
+            .filter(|r| r.direction == "sent")
+            .map(|r| r.at_wall)
+            .min(),
+        last_received_wall: rows
+            .iter()
+            .filter(|r| r.direction == "received")
+            .map(|r| r.at_wall)
+            .min(),
+    })
+}
+pub fn parse_key_expiry(bytes: &[u8]) -> Option<i64> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let s = v.get("Self")?.get("KeyExpiry")?.as_str()?;
+    let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    (t.timestamp() > 0).then_some(t.timestamp_millis())
+}
+/// Local status only. Absent program, bad output or timeout: not determined.
+fn tailnet_program(ws: &Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(ws.join("nucleus.toml")).ok()?;
+    let settings: toml::Value = toml::from_str(&text).ok()?;
+    let bin = settings
+        .get("nodes")
+        .and_then(|n| n.get("tailscale_bin"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tailscale");
+    let expanded = crate::config::expand_home(bin);
+    let path = if expanded.is_absolute() || bin.contains('/') {
+        let path = if expanded.is_absolute() {
+            expanded
+        } else {
+            ws.join(expanded)
+        };
+        path.is_file().then_some(path)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|p| p.join(bin))
+            .find(|p| p.is_file())
+    }?;
+    path.canonicalize().ok()
+}
+async fn key_expiry(ws: &Path, timeout: Duration) -> Option<i64> {
+    let program = tailnet_program(ws)?;
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(["status", "--json"]).kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_key_expiry(&out.stdout))
+        .flatten()
+}
+// Unknown status cannot end a known problem or give it a new identity.
+fn observe_key_expiry(ws: &Path, expiry: Option<i64>, now: i64) -> Result<()> {
+    if let Some(expiry) = expiry {
+        record_local(ws, AlertKind::RenewTailnetKey, expiry <= now + 14 * 86_400_000)?;
+    }
+    Ok(())
+}
+pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result<OperatorStatus> {
+    let expiry = if local.instance == wire::InstanceKind::Test {
+        None
+    } else {
+        key_expiry(
+            ws,
+            crate::config::parse_duration(&local.cfg.tailnet_status_timeout)?,
+        )
+        .await
+    };
+    observe_key_expiry(ws, expiry, chrono::Utc::now().timestamp_millis())?;
+    let episodes = read_local(ws)?;
+    let mut alerts: Vec<AlertKind> = episodes.iter().map(|a| a.kind).collect();
+    for why in &state.why {
+        let k = match why {
+            wire::Reason::NoWhatsAppDevice => AlertKind::LinkDevice,
+            wire::Reason::DiskLow => AlertKind::Disk,
+            wire::Reason::JobsNotRunning => AlertKind::Jobs,
+            wire::Reason::TicksNotRunning => AlertKind::Ticks,
+            wire::Reason::WhatsAppDown => AlertKind::WhatsApp,
+            _ => continue,
+        };
+        if !alerts.contains(&k) {
+            alerts.push(k)
+        }
+    }
+    let returning = super::state::returning(ws)?;
+    let return_id = returning
+        .as_ref()
+        .map(|r| format!("{}-{}", r.since_term, r.at_wall));
+    let return_started_wall = returning.map(|r| r.at_wall);
+    let stored = role::load(ws).map_err(anyhow::Error::msg)?;
+    let answer_remaining_ms = stored.as_ref().and_then(|s| {
+        use swarm_proto::clock::{Clock, SystemClock};
+        let a = role::verified(local, s).ok()?;
+        (SystemClock.boot_id().as_deref() == Some(&s.boot_id)).then(|| {
+            (s.sent_at_boot_ms + a.validity_ms).saturating_sub(SystemClock.now().as_millis() as u64)
+        })
+    });
+    let pending_approvals = approval_count(ws).await?;
+    if let Some(stored) = &stored {
+        let a = role::verified(local, stored).map_err(anyhow::Error::msg)?;
+        if approval_loss_pending(ws, local, &a)? {
+            alerts.push(AlertKind::Approvals)
+        }
+    }
+    Ok(OperatorStatus {
+        sent_notices: sent_notices(ws).await?,
+        episodes,
+        pending_approvals,
+        answer_remaining_ms,
+        alerts,
+        tailnet_key_expiry_wall: expiry,
+        return_id,
+        return_started_wall,
+    })
+}
+
+/// Reports carry only closed message kinds and times, never a queue body.
+async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
+    if !ws.join(super::store::DB_PATH).exists()
+        || !ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH).exists()
+    {
+        return Ok(vec![]);
+    }
+    let db = crate::db::open_read_only(&ws.join(super::store::DB_PATH)).await?;
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='operator_notices')",
+    )
+    .fetch_one(&db)
+    .await?;
+    if !has {
+        db.close().await;
+        return Ok(vec![]);
+    }
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT problem_key,kind,queued_at FROM operator_notices ORDER BY queued_at DESC LIMIT 50",
+    )
+    .fetch_all(&db)
+    .await?;
+    db.close().await;
+    let queue =
+        crate::db::open_read_only(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await?;
+    let mut out = vec![];
+    for (key, kind, at_wall) in rows {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM outbound_queue WHERE dedup_key=? AND source='swarm'",
+        )
+        .bind(key)
+        .fetch_optional(&queue)
+        .await?;
+        if status.as_deref() != Some("sent") {
+            continue;
+        }
+        let kind = match kind.as_str() {
+            "blocked" => wire::NoticeKind::Blocked,
+            "action" => wire::NoticeKind::Action,
+            "first-down" => wire::NoticeKind::FirstDown,
+            "decider-outage" => wire::NoticeKind::DeciderOutage,
+            _ => bail!("swarm-notice-kind-unknown"),
+        };
+        out.push(wire::SentNotice { kind, at_wall });
+        if out.len() == 5 {
+            break;
+        }
+    }
+    queue.close().await;
+    Ok(out)
+}
+async fn approval_count(ws: &Path) -> Result<u64> {
+    use crate::approvals;
+    let Some(db) = approvals::store::open_read_only(ws).await? else {
+        return Ok(0);
+    };
+    let result = if let Some(epoch) = approvals::epoch::existing(ws) {
+        approvals::store::open_requests(&db, &epoch.token)
+            .await
+            .map(|r| r.len() as u64)
+    } else if ws.join(approvals::epoch::EPOCH_PATH).exists() {
+        Err(anyhow::anyhow!("swarm-approval-epoch-unreadable"))
+    } else {
+        Ok(0)
+    };
+    db.close().await;
+    result
+}
+/// A takeover needs an approvals review only with evidence in the previous
+/// primary's report. It never transfers grants or claims knowledge of an
+/// unreported request. One acknowledgement ends the per-term problem.
+
+pub fn approval_review_term(ws: &Path, local: &Local, a: &wire::Answer) -> Result<Option<u64>> {
+    if a.primary.as_deref() != Some(&local.node) {
+        return Ok(None);
+    }
+    let Some(index) = a.history.iter().rposition(|h| {
+        h.primary.as_deref() == Some(&local.node)
+            && matches!(
+                h.change,
+                wire::Change::Takeover | wire::Change::Return | wire::Change::NotAllowed
+            )
+    }) else {
+        return Ok(None);
+    };
+    let term = a.history[index].term;
+    let prior = a.history[..index]
+        .iter()
+        .rev()
+        .find_map(|h| h.primary.as_ref().filter(|n| *n != &local.node));
+    let lost = prior.is_some_and(|n| {
+        a.observations
+            .iter()
+            .any(|o| &o.report.node == n && o.report.operator.pending_approvals > 0)
+    });
+    if !lost {
+        return Ok(None);
+    }
+    let ack = match std::fs::read_to_string(ws.join("memory/swarm/approvals-reviewed")) {
+        Ok(s) => Some(
+            s.trim()
+                .parse::<u64>()
+                .context("swarm-approval-review-unreadable")?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((ack != Some(term)).then_some(term))
+}
+pub fn approval_loss_pending(ws: &Path, local: &Local, a: &wire::Answer) -> Result<bool> {
+    Ok(approval_review_term(ws, local, a)?.is_some())
+}
+pub fn acknowledge_approvals(ws: &Path, term: u64) -> Result<()> {
+    let _lock = super::state::role_lock(ws)?;
+    let local = Local::load(ws)?;
+    let stored = role::load(ws)
+        .map_err(anyhow::Error::msg)?
+        .context("swarm-answer-missing")?;
+    let a = role::verified(&local, &stored).map_err(anyhow::Error::msg)?;
+    if approval_review_term(ws, &local, &a)? != Some(term) {
+        bail!("swarm-approval-review-stale")
+    }
+    role::write_private(
+        &ws.join("memory/swarm/approvals-reviewed"),
+        term.to_string().as_bytes(),
+    )
+}
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub key: String,
+    pub node: String,
+    pub kind: &'static str,
+    pub text: String,
+}
+fn node_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+pub fn dashboard_link(ws: &Path) -> Option<String> {
+    let base = crate::instance::env_file_value(&ws.join(".env"), "NUCLEUS_PUBLIC_URL")
+        .or_else(|| std::env::var("NUCLEUS_PUBLIC_URL").ok())?;
+    let u = reqwest::Url::parse(base.trim()).ok()?;
+    if !["https", "http"].contains(&u.scheme())
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return None;
+    }
+    Some(format!("{}/swarm", base.trim().trim_end_matches('/')))
+}
+fn render(template: &str, node: &str, action: &str, link: &str) -> Result<String> {
+    if !node_ok(node) {
+        bail!("swarm-notice-invalid-node")
+    }
+    let t = template
+        .replace("{node}", node)
+        .replace("{action}", action)
+        .replace("{link}", link);
+    if t.len() > 1000 || t.contains(['\n', '\r', '{', '}']) || !t.contains(link) {
+        bail!("swarm-notice-invalid-text")
+    }
+    Ok(t)
+}
+/// Display/notice times never decide election or permission. Needs-you uses
+/// the same computation as the WhatsApp producer.
+pub fn problems(local: &Local, a: &wire::Answer, now: i64, link: &str) -> Result<Vec<Pending>> {
+    let mut out = Vec::new();
+    let cfg = &local.cfg;
+    let blocked = crate::config::parse_duration(&cfg.return_notice_after)?.as_millis() as i64;
+    let down = crate::config::parse_duration(&cfg.first_down_notice_after)?.as_millis() as i64;
+    for o in &a.observations {
+        let name = &o.report.node;
+        if !a.nodes.iter().any(|n| &n.name == name) || !node_ok(name) {
+            continue;
+        }
+        if let (Some(id), Some(since)) = (&o.report.operator.return_id, o.return_since_wall) {
+            if now.saturating_sub(since) >= blocked {
+                out.push(Pending {
+                    key: format!("swarm:blocked:{name}:{id}"),
+                    node: name.clone(),
+                    kind: "blocked",
+                    text: render(&cfg.texts.blocked, name, "", link)?,
+                });
+            }
+        }
+        for p in &o.problems {
+            out.push(Pending {
+                key: format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
+                node: name.clone(),
+                kind: "action",
+                text: render(&cfg.texts.action, name, p.kind.text(), link)?,
+            });
+        }
+        if a.nodes.first().is_some_and(|n| &n.name == name) {
+            if let Some(since) = o.down_since_wall.filter(|s| now.saturating_sub(*s) >= down) {
+                out.push(Pending {
+                    key: format!("swarm:first-down:{name}:{since}"),
+                    node: name.clone(),
+                    kind: "first-down",
+                    text: render(&cfg.texts.first_down, name, "", link)?,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+pub fn pending(ws: &Path) -> Result<Vec<Pending>> {
+    let local = Local::load(ws)?;
+    if !local.cfg.enabled {
+        return Ok(vec![]);
+    }
+    let Some(stored) = role::load(ws).map_err(anyhow::Error::msg)? else {
+        return Ok(vec![]);
+    };
+    let a = role::verified(&local, &stored).map_err(anyhow::Error::msg)?;
+    problems(&local, &a, chrono::Utc::now().timestamp_millis(), "/swarm")
+}
+/// A crash between queue and ledger retries the same unique queue key.
+/// Actual transport takes another permit in the bot drain/socket wrapper.
+pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
+    use super::gate::{self, Action, ActionKind};
+    if !local.cfg.enabled {
+        return Ok(());
+    }
+    let Some(stored) = role::load(ws).map_err(anyhow::Error::msg)? else {
+        return Ok(());
+    };
+    let a = role::verified(local, &stored).map_err(anyhow::Error::msg)?;
+    let Some(link) = dashboard_link(ws) else {
+        bail!("swarm-notice-dashboard-link-missing: set NUCLEUS_PUBLIC_URL; problems stay on the dashboard")
+    };
+    let mut due = problems(local, &a, clock.wall_ms(), &link)?;
+    let outage = super::outage::load(ws);
+    if outage.active {
+        if let Some(n) = outage.notice {
+            due.push(Pending {
+                key: n.key,
+                node: local.node.clone(),
+                kind: "decider-outage",
+                text: render(&local.cfg.texts.decider_outage, &local.node, "", &link)?,
+            });
+        }
+    }
+    let _permit = match gate::permit_with(
+        ws,
+        local,
+        clock,
+        &Action {
+            kind: ActionKind::WhatsAppSend,
+            max: Duration::from_secs(20),
+        },
+    ) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    if ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH).exists() {
+        let queue = crate::whatsapp_queue::open(ws).await?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id,dedup_key FROM outbound_queue WHERE source='swarm' AND status='pending'",
+        )
+        .fetch_all(&queue)
+        .await?;
+        for (id, key) in rows {
+            if !due.iter().any(|p| p.key == key) {
+                sqlx::query("UPDATE outbound_queue SET status='failed',last_error='swarm-problem-ended' WHERE id=? AND status='pending'").bind(id).execute(&queue).await?;
+            }
+        }
+        queue.close().await;
+    }
+    if due.is_empty() {
+        return Ok(());
+    }
+    for p in due {
+        let _permit = match gate::permit_with(
+            ws,
+            local,
+            clock,
+            &Action {
+                kind: ActionKind::WhatsAppSend,
+                max: Duration::from_secs(20),
+            },
+        ) {
+            Ok(p) => p,
+            Err(_) => return Ok(()),
+        };
+        let queue = crate::whatsapp_queue::open(ws).await?;
+        let id = crate::whatsapp_queue::enqueue_text_once(
+            &queue,
+            crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+            &p.text,
+            "swarm",
+            &p.key,
+        )
+        .await?;
+        queue.close().await;
+        let db = super::store::open(ws).await?;
+        sqlx::query("INSERT OR IGNORE INTO operator_notices(problem_key,node,kind,body,queued_at,outbound_id) VALUES (?,?,?,?,?,?)")
+            .bind(&p.key).bind(&p.node).bind(p.kind).bind(&p.text).bind(clock.wall_ms()).bind(id).execute(&db).await?;
+        db.close().await;
+    }
+    Ok(())
+}
+
+/// Dashboard-only history. No branch here queues or delivers a message.
+pub async fn record_events(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
+    if !local.cfg.enabled {
+        return Ok(());
+    }
+    let db = super::store::open(ws).await?;
+    let outage = super::outage::load(ws);
+    if outage.round > 0 {
+        let key = format!(
+            "promise:{}:{}:{}",
+            local.node, outage.started_wall, outage.round
+        );
+        let body = format!(
+            "{}: promise round {}, path {}, renewals {}",
+            local.node,
+            outage.round,
+            if outage.active { "active" } else { "ended" },
+            if outage.renewals_ended {
+                "ended"
+            } else {
+                "continuing"
+            }
+        );
+        sqlx::query("INSERT OR IGNORE INTO operator_events VALUES (?,?,?)")
+            .bind(key)
+            .bind(body)
+            .bind(clock.wall_ms())
+            .execute(&db)
+            .await?;
+    }
+    if let Some(r) = super::state::returning(ws)? {
+        sqlx::query("INSERT OR IGNORE INTO operator_events VALUES (?,?,?)")
+            .bind(format!("return:{}:{}", local.node, r.at_wall))
+            .bind(format!(
+                "{}: return began in term {}",
+                local.node, r.since_term
+            ))
+            .bind(r.at_wall)
+            .execute(&db)
+            .await?;
+    }
+    let returns:Vec<(i64,String,i64)>=sqlx::query_as("SELECT id,node,closed_at FROM returns WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 100").fetch_all(&db).await?;
+    for (id, node, at) in returns {
+        if node_ok(&node) {
+            sqlx::query("INSERT OR IGNORE INTO operator_events VALUES (?,?,?)")
+                .bind(format!("return-done:{id}"))
+                .bind(format!("{node}: return finished"))
+                .bind(at)
+                .execute(&db)
+                .await?;
+        }
+    }
+    db.close().await;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swarm_proto::{
+        clock::{Clock, FakeClock},
+        keys::SigningKey,
+        wire::*,
+    };
+    fn setup() -> (tempfile::TempDir, SigningKey, Local, FakeClock, Answer) {
+        let ws = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"),format!("[swarm]\nenabled=true\ndecider_key=\"{}\"\n[nodes]\nname=\"node-a\"\n[instance]\ntest=true\n",key.public_key_b64())).unwrap();
+        std::fs::write(
+            ws.path().join(".env"),
+            "NUCLEUS_PUBLIC_URL=https://dash.example.test\n",
+        )
+        .unwrap();
+        let local = Local::load(ws.path()).unwrap();
+        let clock = FakeClock::new(Duration::from_secs(1000), 1_800_000_000_000);
+        let report = Report {
+            operator: OperatorStatus {
+                alerts: vec![AlertKind::LinkDevice],
+                return_id: Some("return-1".into()),
+                ..Default::default()
+            },
+            node: "node-a".into(),
+            instance_kind: InstanceKind::Test,
+            seq: 1,
+            sent_at_wall: clock.wall_ms(),
+            self_check: SelfCheck {
+                internet: Check::Ok,
+                disk: Check::Ok,
+                jobs: Check::Ok,
+                ticks: Check::Ok,
+                whatsapp: Check::Ok,
+            },
+            state: NodeState {
+                working: true,
+                may_be_primary: true,
+                why: vec![],
+            },
+            term_seen: 1,
+            list_version: None,
+            clone: Default::default(),
+            want_validity_ms: None,
+            reconciling: Some(Default::default()),
+        };
+        let a = Answer {
+            push_receipts: vec![],
+            history: vec![],
+            to: "node-a".into(),
+            seq: 1,
+            instance_kind: InstanceKind::Test,
+            primary: Some("node-a".into()),
+            term: 1,
+            validity_ms: 60000,
+            list_version: "v".into(),
+            nodes: vec![NodeKey {
+                name: "node-a".into(),
+                public_key: key.public_key_b64(),
+            }],
+            as_of_wall: clock.wall_ms(),
+            note: None,
+            observations: vec![Observation {
+                report,
+                received_wall: clock.wall_ms(),
+                problems: vec![Problem {
+                    kind: AlertKind::LinkDevice,
+                    key: "problem-1".into(),
+                    since_wall: clock.wall_ms(),
+                }],
+                down_since_wall: Some(clock.wall_ms() - 3_600_000),
+                return_since_wall: Some(clock.wall_ms() - 3_600_000),
+            }],
+        };
+        (ws, key, local, clock, a)
+    }
+    fn store(ws: &Path, k: &SigningKey, c: &FakeClock, a: &Answer) {
+        role::store(
+            ws,
+            &role::StoredAnswer {
+                format: role::ANSWER_FORMAT,
+                answer: seal(k, a),
+                sent_at_boot_ms: c.now().as_millis() as u64,
+                boot_id: c.boot_id().unwrap(),
+                sent_at_wall: c.wall_ms(),
+                received_at_wall: c.wall_ms(),
+                highest_term: a.term,
+                named_since_boot_ms: None,
+                named_term: Some(a.term),
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_real_decider_reports_three_faults_to_the_primary_once() {
+        tokio::time::timeout(Duration::from_secs(20),async {
+            let (ws,decider_key,mut local,clock,fixture)=setup();
+            local.cfg.return_notice_after="1s".into();local.cfg.first_down_notice_after="1s".into();
+            let a_key=SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
+            let b_key=SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
+            let cfg=nucleus_decider::config::Config::parse(&format!("instance='test'\nstate_file='{}'\nkey_file='{}'\norder=['node-b','node-a']\n[[node]]\nname='node-a'\npublic_key='{}'\n[[node]]\nname='node-b'\npublic_key='{}'\n",ws.path().join("decider.json").display(),ws.path().join("decider.key").display(),a_key.public_key_b64(),b_key.public_key_b64())).unwrap();
+            nucleus_decider::state::init(&cfg.state_file,&cfg.list,0,clock.wall_ms()).unwrap();
+            let decider=nucleus_decider::server::Decider::new(cfg,decider_key,std::sync::Arc::new(clock.clone()));
+            clock.advance(Duration::from_secs(302));
+            let mut a=fixture.observations[0].report.clone();a.operator=Default::default();a.seq=1;a.sent_at_wall=clock.wall_ms();
+            decider.report(&seal(&a_key,&a)).unwrap();
+            let mut b=a.clone();b.node="node-b".into();b.state.working=false;b.state.may_be_primary=false;b.operator.alerts=vec![AlertKind::LinkDevice];b.operator.return_id=Some("return-1".into());b.operator.return_started_wall=Some(clock.wall_ms());b.reconciling=Some(ReconcileCounts {waiting:1,..Default::default()});
+            decider.report(&seal(&b_key,&b)).unwrap();
+            clock.advance(Duration::from_secs(2));a.seq+=1;a.sent_at_wall=clock.wall_ms();
+            let signed=decider.report(&seal(&a_key,&a)).unwrap();
+            let answer:Answer=open(&local.cfg.decider_key,InstanceKind::Test,&signed).unwrap();assert_eq!(answer.primary.as_deref(),Some("node-a"));
+            // A fresh, verified answer gives the sender its actual permit.
+            role::store(ws.path(),&role::StoredAnswer {format:role::ANSWER_FORMAT,answer:signed,sent_at_boot_ms:clock.now().as_millis() as u64,boot_id:clock.boot_id().unwrap(),sent_at_wall:clock.wall_ms(),received_at_wall:clock.wall_ms(),highest_term:answer.term,named_since_boot_ms:None,named_term:Some(answer.term)}).unwrap();
+            step(ws.path(),&local,&clock).await.unwrap();step(ws.path(),&local,&clock).await.unwrap();
+            let queue=crate::whatsapp_queue::open(ws.path()).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue WHERE source='swarm'").fetch_one(&queue).await.unwrap(),3);
+            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE source='swarm'").execute(&queue).await.unwrap();queue.close().await;
+            assert_eq!(sent_notices(ws.path()).await.unwrap().len(),3);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_configured_tailnet_program_is_used_and_absence_is_not_guessed() {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::time::timeout(Duration::from_secs(5),async {
+            let d=tempfile::tempdir().unwrap();let program=d.path().join("tailnet");
+            std::fs::write(&program,"#!/bin/sh\n[ \"$1\" = status ] && [ \"$2\" = --json ] || exit 4\nprintf '%s' '{\"Self\":{\"KeyExpiry\":\"1970-01-02T00:00:00Z\"}}'\n").unwrap();
+            std::fs::set_permissions(&program,std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(d.path().join("nucleus.toml"),format!("[nodes]\ntailscale_bin='{}'\n",program.display())).unwrap();
+            assert_eq!(key_expiry(d.path(),Duration::from_secs(1)).await,Some(86_400_000));
+            std::fs::write(d.path().join("nucleus.toml"),"[nodes]\ntailscale_bin='missing/program'\n").unwrap();
+            assert_eq!(key_expiry(d.path(),Duration::from_secs(1)).await,None);
+        }).await.unwrap();
+    }
+    #[test]
+    fn an_unknown_key_status_never_clears_a_known_renewal_problem() {
+        let (ws, _, _, _, _) = setup();
+        observe_key_expiry(ws.path(), Some(1), 0).unwrap();
+        let first = read_local(ws.path()).unwrap();
+        observe_key_expiry(ws.path(), None, 0).unwrap();
+        observe_key_expiry(ws.path(), Some(1), 0).unwrap();
+        assert_eq!(read_local(ws.path()).unwrap(), first);
+        observe_key_expiry(ws.path(), Some(30 * 86_400_000), 0).unwrap();
+        assert!(read_local(ws.path()).unwrap().is_empty());
+    }
+    #[test]
+    fn a_local_recurrence_between_reports_retains_a_new_episode() {
+        let (ws, _, _, _, _) = setup();
+        record_local(ws.path(), AlertKind::Backup, true).unwrap();
+        let first = read_local(ws.path()).unwrap();
+        record_local(ws.path(), AlertKind::Backup, true).unwrap();
+        assert_eq!(read_local(ws.path()).unwrap(), first);
+        record_local(ws.path(), AlertKind::Backup, false).unwrap();
+        record_local(ws.path(), AlertKind::Backup, true).unwrap();
+        assert_ne!(read_local(ws.path()).unwrap(), first);
+    }
+    #[test]
+    fn lost_approvals_are_one_review_bound_to_the_promotion_term() {
+        let (ws, key, local, clock, mut a) = setup();
+        a.history.push(HistoryEntry {
+            term: 0,
+            primary: Some("node-b".into()),
+            at_wall: 0,
+            change: Change::First,
+        });
+        a.history.push(HistoryEntry {
+            term: 1,
+            primary: Some("node-a".into()),
+            at_wall: 1,
+            change: Change::Takeover,
+        });
+        let mut previous = a.observations[0].clone();
+        previous.report.node = "node-b".into();
+        previous.report.operator.pending_approvals = 5;
+        a.observations.push(previous);
+        store(ws.path(), &key, &clock, &a);
+        assert!(approval_loss_pending(ws.path(), &local, &a).unwrap());
+        assert!(acknowledge_approvals(ws.path(), 0).is_err());
+        acknowledge_approvals(ws.path(), 1).unwrap();
+        assert!(!approval_loss_pending(ws.path(), &local, &a).unwrap());
+        a.term = 2;
+        a.history.push(HistoryEntry {
+            term: 2,
+            primary: Some("node-a".into()),
+            at_wall: 2,
+            change: Change::Reinstated,
+        });
+        store(ws.path(), &key, &clock, &a);
+        assert!(
+            !approval_loss_pending(ws.path(), &local, &a).unwrap(),
+            "a role reinstatement is history only"
+        );
+        a.history.push(HistoryEntry {
+            term: 3,
+            primary: Some("node-b".into()),
+            at_wall: 3,
+            change: Change::Takeover,
+        });
+        a.history.push(HistoryEntry {
+            term: 4,
+            primary: Some("node-a".into()),
+            at_wall: 4,
+            change: Change::Takeover,
+        });
+        a.term = 4;
+        store(ws.path(), &key, &clock, &a);
+        assert_eq!(
+            approval_review_term(ws.path(), &local, &a).unwrap(),
+            Some(4)
+        );
+    }
+    #[tokio::test]
+    async fn notices_are_once_across_restarts_and_recurring_problems_get_new_keys() {
+        tokio::time::timeout(Duration::from_secs(20),async {
+            let (ws,key,local,clock,mut a)=setup();store(ws.path(),&key,&clock,&a);
+            for _ in 0..3 {step(ws.path(),&Local::load(ws.path()).unwrap(),&clock).await.unwrap()}
+            let db=crate::whatsapp_queue::open(ws.path()).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),3);
+            let rows:Vec<String>=sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_all(&db).await.unwrap();
+            assert!(rows.iter().all(|t|t.contains("https://dash.example.test/swarm")&&!t.contains("problem-1")));
+            a.observations[0].problems.clear();store(ws.path(),&key,&clock,&a);
+            assert_eq!(problems(&local,&a,clock.wall_ms(),"/swarm").unwrap().len(),2);
+            a.observations[0].problems.push(Problem {kind:AlertKind::LinkDevice,key:"problem-2".into(),since_wall:clock.wall_ms()});store(ws.path(),&key,&clock,&a);
+            step(ws.path(),&local,&clock).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),4);
+            super::super::outage::save(ws.path(),&super::super::outage::OutageState {
+                active:true,notice:Some(super::super::outage::OutageNotice {key:"swarm:decider-out:fixture".into(),text:"raw outside text must not be used".into(),due_at_wall:clock.wall_ms()}),..Default::default()
+            }).unwrap();
+            step(ws.path(),&local,&clock).await.unwrap();step(ws.path(),&local,&clock).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue WHERE dedup_key='swarm:decider-out:fixture'").fetch_one(&db).await.unwrap(),1);
+            assert!(!sqlx::query_scalar::<_,String>("SELECT body FROM outbound_queue WHERE dedup_key='swarm:decider-out:fixture'").fetch_one(&db).await.unwrap().contains("raw outside"));
+            a.primary=None;store(ws.path(),&key,&clock,&a);
+            a.observations[0].problems[0].key="problem-3".into();store(ws.path(),&key,&clock,&a);
+            step(ws.path(),&local,&clock).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),5,"a node without a permit cannot announce no primary or any other event");
+            db.close().await;
+        }).await.unwrap();
+    }
+    #[test]
+    fn thresholds_and_plain_code_owned_text_and_key_expiry() {
+        let (_, _, local, clock, mut a) = setup();
+        assert_eq!(
+            problems(&local, &a, clock.wall_ms(), "/swarm")
+                .unwrap()
+                .len(),
+            3
+        );
+        a.observations[0].return_since_wall = Some(clock.wall_ms() - 3_599_999);
+        a.observations[0].down_since_wall = Some(clock.wall_ms() - 3_599_999);
+        assert_eq!(
+            problems(&local, &a, clock.wall_ms(), "/swarm")
+                .unwrap()
+                .len(),
+            1
+        );
+        a.observations[0].report.node = "<script>".into();
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+            .unwrap()
+            .is_empty());
+        assert!(parse_key_expiry(br#"{"Self":{"KeyExpiry":"2026-01-01T00:00:00Z"}}"#).is_some());
+        assert_eq!(
+            parse_key_expiry(br#"{"Self":{"KeyExpiry":"0001-01-01T00:00:00Z"}}"#),
+            None
+        );
+        assert_eq!(parse_key_expiry(b"not JSON"), None);
+    }
+    #[test]
+    fn push_secrets_are_per_instance_and_denied_to_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        let b = d.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let secret = d.path().join("secrets/totp").display().to_string();
+        assert_ne!(
+            super::super::push::prepare(&a, &secret).unwrap(),
+            super::super::push::prepare(&b, &secret).unwrap()
+        );
+        let mut cfg = crate::config::ApprovalsConfig::default();
+        cfg.dashboard.totp_secret_file = secret.clone();
+        let protected = crate::approvals::seal::Protected::for_workspace(&a, &cfg);
+        assert!(protected
+            .read_hit(&super::super::push::secret_dir(&secret))
+            .is_some());
+    }
+}
