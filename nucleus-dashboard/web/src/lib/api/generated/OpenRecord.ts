@@ -8,4 +8,4 @@ export type OpenRecord = { id: string, node: string, db: string, table: string, 
 /**
  * Code-owned: why it waits for him.
  */
-why: string | null, options: Array<ReconcileAction>, returning_after: Record<string, unknown> | null, primary_now: Record<string, unknown> | null, };
+why: string | null, options: Array<ReconcileAction>, cannot_undo: { [key in string]: string }, returning_after: Record<string, unknown> | null, primary_now: Record<string, unknown> | null, dependencies: Array<{db: string, table: string, row: Record<string, unknown> | null}>, };

@@ -369,6 +369,9 @@ export class ChatSessionStore {
     `);
   }
 
+  /** Close this owner connection after a private schema-only migration. */
+  close(): void { this.db.close(); }
+
   /** Most recently active chat whose id normalizes to one of `digits` — the
    *  chat key the operator's DM currently runs under (@s.whatsapp.net or
    *  @lid). */

@@ -127,7 +127,7 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
                 let ret = return_of(&pool, from).await?;
                 sqlx::query(
                     "INSERT INTO held_records (id, return_id, node, db, tbl, op, record, state, at_wall)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8) ON CONFLICT(id) DO NOTHING",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING",
                 )
                 .bind(&rec.id)
                 .bind(ret)
@@ -136,6 +136,7 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
                 .bind(&rec.table)
                 .bind(rec.op.word())
                 .bind(serde_json::to_string(rec)?)
+                .bind(if rec.operator_only {OPERATOR} else {PENDING})
                 .bind(now_ms())
                 .execute(&pool)
                 .await?;
@@ -144,6 +145,11 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
             Some((state, action, new_id)) if state == APPLIED => match action.as_deref().and_then(Action::parse) {
                 Some(Action::KeepPrimary) => Held::KeptPrimary,
                 _ => Held::Applied { new_id: new_id.and_then(|t| serde_json::from_str(&t).ok()) },
+            },
+            Some((state,_,_)) if rec.operator_only && matches!(state.as_str(),PENDING|IN_RUN|OPERATOR)=>{
+                sqlx::query("UPDATE held_records SET record=?2,state='operator',error='the return now requires the operator' WHERE id=?1")
+                    .bind(&rec.id).bind(serde_json::to_string(rec)?).execute(&pool).await?;
+                Held::Waiting
             },
             Some(_) => Held::Waiting,
         })
@@ -162,6 +168,8 @@ pub struct Plan {
     pub action: Action,
     pub forward: Option<ChangeRecord>,
     pub inverse: Option<ChangeRecord>,
+    #[serde(default)]
+    pub cannot_undo: Option<String>,
     /// D-S10.1: the old and new id when the row gets a new id.
     pub new_id: Option<(String, String)>,
 }
@@ -201,16 +209,32 @@ async fn primary_row(ws: &Path, rec: &ChangeRecord) -> Result<(Option<Map<String
     r
 }
 
+async fn primary_for_record(ws:&Path,rec:&ChangeRecord)->Result<Option<Map<String,Value>>> {
+    let mut resolved=rec.clone();
+    if let Some(key)=changes::resolve_origin_key(ws,rec).await?{resolved.key=key;}
+    Ok(primary_row(ws,&resolved).await?.0)
+}
+
 /// The actions offered for `rec` with their changes and inverses: only an
 /// action whose inverse can be computed. `agent`: whether "ask operator" is
 /// offered (to the agent, not to the operator).
 pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<Plan>> {
+    let mut resolved=rec.clone();
+    let identity=changes::resolve_origin_key(ws,rec).await?;
+    if let Some(key)=&identity {
+        resolved.key=key.clone();
+        if let Some(after)=resolved.after.as_mut(){for(k,v)in key{after.insert(k.clone(),v.clone());}}
+    }
+    let rec=&resolved;
     let (row, int_pk, max) = primary_row(ws, rec).await?;
-    let mut out = vec![Plan { action: Action::KeepPrimary, forward: None, inverse: None, new_id: None }];
+    let mut out = vec![Plan { action: Action::KeepPrimary, forward: None, inverse: None, cannot_undo: None, new_id: None }];
     let keyed = !rec.key.contains_key("rowid") && !rec.key.is_empty();
-    if let (Some(after), true) = (rec.after.clone(), keyed) {
+    // A new decision after an undo gets new outcome ids. A partial
+    // decision instead reuses its stored journal, below.
+    let revision=uuid::Uuid::new_v4().simple().to_string();
+    if let (Some(after), true) = (rec.after.clone(), keyed && !(identity.is_some() && row.is_none())) {
         let at = |key: Map<String, Value>, after: Map<String, Value>, op: Op, what: &str| ChangeRecord {
-            id: derived_id(&rec.id, what),
+            id: derived_id(&format!("{}|{revision}",rec.id), what),
             db: rec.db.clone(),
             table: rec.table.clone(),
             op,
@@ -218,6 +242,8 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             before: None,
             after: Some(after),
             for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
             // Fix round of S10: a decision's change carries the record's
             // origin and references (resolved on this node); an inverse
             // names rows of this node only.
@@ -231,11 +257,11 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
                 let fwd = at(rec.key.clone(), after.clone(), Op::Insert, "forward");
                 let mut inv = at(rec.key.clone(), Map::new(), Op::Delete, "inverse");
                 inv.after = None;
-                out.push(Plan { action: Action::InsertAsNew, forward: Some(fwd), inverse: Some(inv), new_id: None });
+                out.push(Plan { action: Action::InsertAsNew, forward: Some(fwd), inverse: Some(inv), cannot_undo: None, new_id: None });
             }
             Some(primary) => {
                 // A taken integer key: insert under the next free one.
-                if let (Some(k), Op::Insert | Op::Update) = (&int_pk, rec.op) {
+                if let (Some(k), Op::Insert | Op::Update, None) = (&int_pk, rec.op, &identity) {
                     let new = max + 1;
                     let mut key = Map::new();
                     key.insert(k.clone(), Value::from(new));
@@ -248,21 +274,107 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
                     let fwd = at(key.clone(), a, Op::Insert, "forward");
                     let mut inv = at(key, Map::new(), Op::Delete, "inverse");
                     inv.after = None;
-                    out.push(Plan { action: Action::InsertAsNew, forward: Some(fwd), inverse: Some(inv), new_id: old.map(|o| (o, new.to_string())) });
+                    out.push(Plan { action: Action::InsertAsNew, forward: Some(fwd), inverse: Some(inv), cannot_undo: None, new_id: old.map(|o| (o, new.to_string())) });
                 }
                 // Replace the primary's row; undo by writing it back.
                 if rec.op != Op::Delete && primary != &after {
                     let fwd = at(rec.key.clone(), after.clone(), Op::Update, "forward");
                     let inv = at(rec.key.clone(), primary.clone(), Op::Update, "inverse");
-                    out.push(Plan { action: Action::ApplyUpdate, forward: Some(fwd), inverse: Some(inv), new_id: None });
+                    out.push(Plan { action: Action::ApplyUpdate, forward: Some(fwd), inverse: Some(inv), cannot_undo: None, new_id: None });
                 }
             }
         }
     }
+    if !rec.dependencies.is_empty() {
+        let mut forwards=Vec::new();let mut inverses=Vec::new();let mut possible=true;
+        for parent in &rec.dependencies {
+            let known=changes::resolve_origin_key(ws,parent).await?;
+            if let Some(key)=known {
+                let mut p=parent.clone();p.key=key;
+                if primary_row(ws,&p).await?.0.is_none(){possible=false;break;}
+                continue;
+            }
+            let plans=Box::pin(options(ws,parent,false)).await?;
+            let Some(plan)=plans.into_iter().find(|p|p.action==Action::InsertAsNew) else {possible=false;break;};
+            if let Some(p)=plan.forward {forwards.push(p);}
+            if let Some(p)=plan.inverse {inverses.push(p);}
+        }
+        if possible {
+            for plan in out.iter_mut().filter(|p|p.action!=Action::KeepPrimary) {
+                if let Some(f)=plan.forward.as_mut(){f.dependencies=forwards.clone();}
+                if let Some(i)=plan.inverse.as_mut(){i.dependencies=inverses.clone();}
+            }
+        } else {out.retain(|p|p.action==Action::KeepPrimary);}
+    }
+    for plan in &mut out {
+        if let (Some(fwd),Some(inv))=(&mut plan.forward,&mut plan.inverse) {
+            reserve_group_keys(ws,fwd,inv,&mut std::collections::BTreeSet::new()).await?;
+        }
+    }
+    let mut permitted=Vec::new();
+    let mut irreversible=false;
+    for mut plan in out {
+        if let Some(fwd)=plan.forward.as_mut(){normalize_group(fwd);}
+        if let Some(fwd)=&plan.forward {
+            let before=if fwd.op==Op::Insert && fwd.key!=rec.key {None} else {row.as_ref()};
+            if changes::check_floor(&rec.db,&rec.table,before,fwd.after.as_ref()).is_err(){continue;}
+            plan.cannot_undo=plan.inverse.as_ref().and_then(|inv| changes::check_floor(&rec.db,&rec.table,fwd.after.as_ref(),inv.after.as_ref()).err());
+            if plan.cannot_undo.is_none() {
+                plan.cannot_undo=group_inverse_floor(fwd,plan.inverse.as_ref());
+            }
+        }
+        if agent && plan.cannot_undo.is_some(){irreversible=true;continue;}
+        permitted.push(plan);
+    }
+    let mut out=permitted;
+    if agent && irreversible && !out.iter().any(|p|p.forward.is_some()){out.clear();}
     if agent {
-        out.push(Plan { action: Action::AskOperator, forward: None, inverse: None, new_id: None });
+        out.push(Plan { action: Action::AskOperator, forward: None, inverse: None, cannot_undo: None, new_id: None });
     }
     Ok(out)
+}
+
+/// Reserve distinct integer keys for an entire journalled group, before
+/// any member is applied. Its references still resolve by origin, not by
+/// these provisional numbers.
+fn reserve_group_keys<'a>(ws:&'a Path,forward:&'a mut ChangeRecord,inverse:&'a mut ChangeRecord,used:&'a mut std::collections::BTreeSet<(String,String,String)>)->std::pin::Pin<Box<dyn std::future::Future<Output=Result<()>>+Send+'a>> {
+    Box::pin(async move {
+        for (parent,undo) in forward.dependencies.iter_mut().zip(&mut inverse.dependencies) {
+            reserve_group_keys(ws,parent,undo,used).await?;
+        }
+        if forward.op==Op::Insert {
+            let token=|r:&ChangeRecord|(r.db.clone(),r.table.clone(),serde_json::to_string(&r.key).unwrap());
+            if used.contains(&token(forward)) {
+                let (_,integer,max)=primary_row(ws,forward).await?;
+                let Some(column)=integer else {bail!("dependency group has conflicting noninteger keys");};
+                let mut n=max+1;
+                loop {
+                    forward.key.insert(column.clone(),Value::from(n));
+                    if !used.contains(&token(forward)){break;}n+=1;
+                }
+                if let Some(row)=forward.after.as_mut(){row.insert(column.clone(),Value::from(n));}
+                inverse.key=forward.key.clone();
+                if let Some(row)=inverse.after.as_mut(){row.insert(column,Value::from(n));}
+            }
+            used.insert(token(forward));
+        }
+        Ok(())
+    })
+}
+
+fn group_inverse_floor(forward:&ChangeRecord,inverse:Option<&ChangeRecord>)->Option<String> {
+    for (i,parent) in forward.dependencies.iter().enumerate() {
+        let inverse=inverse.and_then(|r|r.dependencies.get(i));
+        if let Err(why)=changes::check_floor(&parent.db,&parent.table,parent.after.as_ref(),inverse.and_then(|r|r.after.as_ref())){return Some(why);}
+        if let Some(why)=group_inverse_floor(parent,inverse){return Some(why);}
+    }
+    None
+}
+
+fn normalize_group(rec:&mut ChangeRecord) {
+    if rec.db=="whatsapp.db" || rec.db=="jobs.db" {crate::whatsapp_queue::settle(rec,Rule::Exact);}
+    if rec.db=="tasks.db" {crate::tasks::settle_swarm_change(rec,Rule::Exact);}
+    for parent in &mut rec.dependencies {normalize_group(parent);}
 }
 
 /// Store `plan` (its inverse first) for held record `id`, then apply it
@@ -274,7 +386,7 @@ pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence
     let r = async {
         // The inverse is stored before the action is applied.
         let n = sqlx::query(
-            "UPDATE held_records SET state = 'decided', action = ?2, decided_by = ?3, evidence = ?4, inverse = ?5, forward = ?6, new_id = ?7, decided_at = ?8, error = NULL
+            "UPDATE held_records SET state = 'decided', action = ?2, decided_by = ?3, evidence = ?4, inverse = ?5, forward = ?6, new_id = ?7, decided_at = ?8, cannot_undo = ?9, error = NULL
               WHERE id = ?1 AND state IN ('pending', 'in_run', 'operator')",
         )
         .bind(id)
@@ -285,6 +397,7 @@ pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence
         .bind(plan.forward.as_ref().map(serde_json::to_string).transpose()?)
         .bind(plan.new_id.as_ref().map(serde_json::to_string).transpose()?)
         .bind(now_ms())
+        .bind(&plan.cannot_undo)
         .execute(&pool)
         .await?
         .rows_affected();
@@ -293,7 +406,7 @@ pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence
         }
         let applied = match &plan.forward {
             None => Ok(Applied::Already),
-            Some(f) => changes::apply_record_exact(ws, f).await,
+            Some(f) => changes::apply_record_group(ws, f, false).await,
         };
         match applied {
             Ok(_) => {
@@ -301,6 +414,9 @@ pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence
                 Ok(())
             }
             Err(why) => {
+                let why=if let Some(forward)=&plan.forward {
+                    if group_has_outcome(ws,forward).await? {format!("{why}; committed group members are retained: keep-primary acknowledges them and closes this record, or retry the original action") }else{why}
+                }else{why};
                 sqlx::query("UPDATE held_records SET state = 'operator', error = ?2 WHERE id = ?1").bind(id).bind(why.chars().take(500).collect::<String>()).execute(&pool).await?;
                 bail!("the decision could not be applied: {why}")
             }
@@ -316,13 +432,14 @@ pub async fn apply_decision(ws: &Path, id: &str, plan: &Plan, by: &str, evidence
 pub async fn undo(ws: &Path, id: &str) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let r = async {
-        let (state, inverse): (String, Option<String>) = sqlx::query_as("SELECT state, inverse FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
+        let (state, inverse, cannot_undo): (String, Option<String>, Option<String>) = sqlx::query_as("SELECT state, inverse, cannot_undo FROM held_records WHERE id = ?1").bind(id).fetch_one(&pool).await?;
         if state != APPLIED {
             bail!("record {id} has no applied decision");
         }
+        if let Some(why)=cannot_undo {bail!("cannot be undone: {why}");}
         if let Some(inv) = inverse {
             let inv: ChangeRecord = serde_json::from_str(&inv)?;
-            changes::apply_record_exact(ws, &inv).await.map_err(anyhow::Error::msg)?;
+            changes::apply_record_group(ws, &inv, true).await.map_err(anyhow::Error::msg)?;
         }
         sqlx::query("UPDATE held_records SET state = 'operator', action = NULL, decided_by = NULL, applied_at = NULL, error = 'undone' WHERE id = ?1")
             .bind(id)
@@ -614,9 +731,14 @@ pub async fn step(ws: &Path, local: &super::role::Local, runner: &dyn Runner) ->
                 for text in &pending {
                     let rec: ChangeRecord = serde_json::from_str(text)?;
                     let plans = options(ws, &rec, true).await?;
-                    let (primary, _, _) = primary_row(ws, &rec).await?;
+                    if plans.iter().all(|p|p.action==Action::AskOperator) {
+                        to_operator(&pool,&rec.id,"a forward final-state decision cannot be undone; only the operator may apply it").await?;
+                        out.to_operator+=1;continue;
+                    }
+                    let primary=primary_for_record(ws,&rec).await?;
                     offered.push(Offered { actions: plans.iter().map(|p| p.action).collect(), rec, primary });
                 }
+                if offered.is_empty(){continue;}
                 let title = format!("Reconcile {} record(s) of a node's return", offered.len());
                 if let Some(task) = runner.start(ws, &title, &brief(&offered)).await? {
                     let list: Vec<(String, Vec<Action>)> = offered.iter().map(|o| (o.rec.id.clone(), o.actions.clone())).collect();
@@ -673,9 +795,25 @@ async fn run_to_operator(pool: &sqlx::SqlitePool, offered: &[(String, Vec<Action
 async fn decide_inner(ws: &Path, pool: &sqlx::SqlitePool, id: &str, action: Action, by: &str, task: Option<&str>) -> Result<()> {
     let text: String = sqlx::query_scalar("SELECT record FROM held_records WHERE id = ?1").bind(id).fetch_one(pool).await?;
     let rec: ChangeRecord = serde_json::from_str(&text)?;
+    if by=="agent" && rec.operator_only {bail!("this return record now requires the operator; an earlier agent offer cannot decide it");}
+    // A group may have committed a parent before a later owner refused.
+    // Retry the exact stored journal, preserving the original inverse.
+    let prior: (Option<String>,Option<String>,Option<String>,Option<String>,Option<String>,Option<i64>)=
+        sqlx::query_as("SELECT action,forward,inverse,new_id,cannot_undo,applied_at FROM held_records WHERE id=?1").bind(id).fetch_one(pool).await?;
+    let prior_forward=prior.1.as_ref().map(|s|serde_json::from_str::<ChangeRecord>(s)).transpose()?;
+    if prior.0.is_some() && prior.5.is_none() && match &prior_forward {Some(f)=>group_has_outcome(ws,f).await?,None=>false} {
+        if action==Action::KeepPrimary && by=="operator" {
+            let journal=serde_json::json!({"action":prior.0,"forward":prior_forward,"inverse":prior.2,"new_id":prior.3,"cannot_undo":prior.4});
+            let plan=Plan{action,forward:None,inverse:None,new_id:None,cannot_undo:Some("the operator retained committed members of a partial dependency group; this acknowledgement cannot undo them".into())};
+            return apply_decision(ws,id,&plan,by,&serde_json::json!({"retained_partial_journal":journal,"record":rec,"decided_by":by})).await;
+        }
+        if prior.0.as_deref()!=Some(action.word()){bail!("a partial dependency decision must be resumed with its original action");}
+        let plan=Plan{action,forward:prior.1.map(|s|serde_json::from_str(&s)).transpose()?,inverse:prior.2.map(|s|serde_json::from_str(&s)).transpose()?,new_id:prior.3.map(|s|serde_json::from_str(&s)).transpose()?,cannot_undo:prior.4};
+        return apply_decision(ws,id,&plan,by,&serde_json::json!({"resumed_journal":true,"record":rec})).await;
+    }
     let plans = options(ws, &rec, by == "agent").await?;
     let plan = plans.into_iter().find(|p| p.action == action).with_context(|| format!("{} is not offered for record {id} now", action.word()))?;
-    let (primary, _, _) = primary_row(ws, &rec).await?;
+    let primary=primary_for_record(ws,&rec).await?;
     let evidence = serde_json::json!({
         "record": rec,
         "primary_at_decision": primary,
@@ -683,6 +821,18 @@ async fn decide_inner(ws: &Path, pool: &sqlx::SqlitePool, id: &str, action: Acti
         "agent_task": task,
     });
     apply_decision(ws, id, &plan, by, &evidence).await
+}
+
+fn group_has_outcome<'a>(ws:&'a Path,record:&'a ChangeRecord)->std::pin::Pin<Box<dyn std::future::Future<Output=Result<bool>>+Send+'a>> {
+    Box::pin(async move {
+        for parent in &record.dependencies {if group_has_outcome(ws,parent).await?{return Ok(true);}}
+        let path=ws.join("memory").join(&record.db);
+        if !path.exists(){return Ok(false);}
+        let mut connection=super::compare::open_ro(&path).await?;
+        let outcome=changes::stored_outcome(&mut connection,&record.id).await;
+        use sqlx::Connection;connection.close().await?;
+        match outcome {Ok(value)=>Ok(value.is_some()),Err(e) if e.to_string().contains("no such table")=>Ok(false),Err(e)=>Err(e.into())}
+    })
 }
 
 // ── the operator's side ─────────────────────────────────────────────────
@@ -699,11 +849,16 @@ pub struct OpenRecord {
     /// Code-owned: why it waits for him.
     pub why: Option<String>,
     pub options: Vec<Action>,
+    pub cannot_undo: std::collections::BTreeMap<String,String>,
     #[ts(type = "Record<string, unknown> | null")]
     pub returning_after: Option<Map<String, Value>>,
     #[ts(type = "Record<string, unknown> | null")]
     pub primary_now: Option<Map<String, Value>>,
+    #[ts(type="Array<{db: string, table: string, row: Record<string, unknown> | null}>")]
+    pub dependencies: Vec<DependencyView>,
 }
+#[derive(Debug,Clone,PartialEq,Serialize)]
+pub struct DependencyView {pub db:String,pub table:String,pub row:Option<Map<String,Value>>}
 
 /// The records waiting for the operator, per return (a page and the
 /// terminal list them; nothing of a row is markup).
@@ -718,11 +873,19 @@ pub async fn open_records(ws: &Path) -> Result<Vec<OpenRecord>> {
     let mut out = Vec::new();
     for (id, node, text, why) in rows {
         let rec: ChangeRecord = serde_json::from_str(&text)?;
-        let options = options(ws, &rec, false).await?.into_iter().map(|p| p.action).collect();
-        let (primary, _, _) = primary_row(ws, &rec).await?;
-        out.push(OpenRecord { id, node, db: rec.db.clone(), table: rec.table.clone(), op: rec.op.word().into(), why, options, returning_after: rec.after.clone(), primary_now: primary });
+        let plans=options(ws,&rec,false).await?;
+        let cannot_undo=plans.iter().filter_map(|p|p.cannot_undo.as_ref().map(|why|(p.action.word().to_string(),why.clone()))).collect();
+        let options=plans.into_iter().map(|p|p.action).collect();
+        let primary=primary_for_record(ws,&rec).await?;
+        out.push(OpenRecord { id, node, db: rec.db.clone(), table: rec.table.clone(), op: rec.op.word().into(), why, options, cannot_undo, returning_after: rec.after.clone(), primary_now: primary, dependencies: dependency_views(&rec) });
     }
     Ok(out)
+}
+
+fn dependency_views(rec:&ChangeRecord)->Vec<DependencyView> {
+    let mut out=Vec::new();
+    for p in &rec.dependencies {out.extend(dependency_views(p));out.push(DependencyView{db:p.db.clone(),table:p.table.clone(),row:p.after.clone()});}
+    out
 }
 
 /// The operator's decision of held record `id` (the terminal; a page at the
@@ -780,6 +943,7 @@ pub struct DecisionHistory {
     pub action: Option<String>,
     pub decided_by: Option<String>,
     pub evidence: Option<String>,
+    pub cannot_undo: Option<String>,
     #[ts(type = "number | null")]
     pub decided_at: Option<i64>,
 }
@@ -788,7 +952,7 @@ pub async fn decision_history(ws: &Path) -> Result<Vec<DecisionHistory>> {
     let path = ws.join(super::store::DB_PATH);
     if !path.exists() { return Ok(Vec::new()); }
     let pool = crate::db::open_read_only(&path).await?;
-    let result = sqlx::query_as("SELECT id, node, state, action, decided_by, evidence, decided_at FROM held_records WHERE decided_at IS NOT NULL ORDER BY decided_at DESC, id LIMIT 200").fetch_all(&pool).await;
+    let result = sqlx::query_as("SELECT id, node, state, action, decided_by, evidence, cannot_undo, decided_at FROM held_records WHERE decided_at IS NOT NULL ORDER BY decided_at DESC, id LIMIT 200").fetch_all(&pool).await;
     pool.close().await;
     Ok(result?)
 }

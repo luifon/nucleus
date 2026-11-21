@@ -157,7 +157,9 @@ pub(crate) async fn all_columns(d: &Path) -> BTreeMap<(String, String), Vec<(Str
             if let Some(e) = end {
                 let stmt = tail[..e].replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE IF NOT EXISTS").replace("${", "x_");
                 let stmt = stmt.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1).replace("IF NOT EXISTS IF NOT EXISTS", "IF NOT EXISTS");
-                let _ = sqlx::query(&stmt).execute(&pool).await;
+                if !stmt.contains("${") && !stmt.starts_with("CREATE TABLE IF NOT EXISTS t ") {
+                    sqlx::query(&stmt).execute(&pool).await.unwrap_or_else(|error|panic!("{fname}: inventory statement must be readable: {error}; {stmt}"));
+                }
             }
             rest = &rest[i + 1..];
         }
@@ -224,4 +226,175 @@ async fn every_reference_and_machine_local_column_is_listed() {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// Value inventory, independent of column names: equality, prefixed text,
+/// and recursively decoded JSON are checked against fixture row keys. The
+/// schema walk visits every column, including columns with no stored value;
+/// the nonempty fixtures below are deliberately independent of REFS.
+#[tokio::test]
+async fn every_column_value_is_scanned_for_embedded_keys_and_machine_state() {
+    tokio::time::timeout(std::time::Duration::from_secs(90),async {
+        use serde_json::{json,Value};
+        use nucleus_core::swarm::rules::{REFS,NOT_REFS,MACHINE_LOCAL,NOT_MACHINE_LOCAL};
+        let fixtures=vec![
+            ("intake.db","arrivals",json!({"id":713,"external_id":"source-713","event_id":917})),
+            ("tasks.db","tasks",json!({"id":"task-key-fixture","parent_id":"parent-key-fixture","delivery_ref":811,"delivery_inbox_ref":823,"workdir":"/node-fixture/private/work","run_group":"{\"pid\":4242,\"pgid\":4242}"})),
+            ("tasks.db","task_links",json!({"task_id":"task-key-fixture","rel":"intake","target":"arrival-713"})),
+            ("work.db","events",json!({"id":917,"external_id":"source-event-917"})),
+            ("intake.db","assignments",json!({"arrival_id":713,"started_ref":"run:919"})),
+            ("news.db","items",json!({"id":"item-key-fixture","source_id":929})),
+            ("news.db","briefs",json!({"run_id":"fetch-key-fixture","item_ids":"[\"item-key-fixture\"]"})),
+            ("news.db","votes",json!({"item_id":"item-key-fixture","reason_key":"reason-word"})),
+            ("skill_learner.db","skill_uses",json!({"task_id":"task-key-fixture","session_id":"local-transcript-fixture"})),
+            ("work.db","items",json!({"run_id":919,"current_task_id":"task-key-fixture","clone_path":"/node-fixture/private/clone"})),
+            ("whatsapp.db","outbound_queue",json!({"id":811,"media_path":"/node-fixture/private/media"})),
+            ("whatsapp.db","session_inbox",json!({"id":823,"reply_outbound_id":811})),
+        ];
+        let keys=vec![json!(713),json!(917),json!(919),json!(929),json!(811),json!(823),json!("task-key-fixture"),json!("parent-key-fixture"),json!("item-key-fixture"),json!("fetch-key-fixture")];
+        fn contains(value:&Value,key:&Value)->bool {
+            if value==key{return true;}
+            match value {
+                Value::String(s)=> {
+                    if let Ok(json)=serde_json::from_str::<Value>(s) {if &json!=value && contains(&json,key){return true;}}
+                    let word=key.as_str().map(String::from).unwrap_or_else(||key.to_string());
+                    s.match_indices(&word).any(|(at,_)| {
+                        let alnum=|b:u8|b.is_ascii_alphanumeric()||b==b'_';
+                        (at==0 || !alnum(s.as_bytes()[at-1])) && (at+word.len()==s.len() || !alnum(s.as_bytes()[at+word.len()]))
+                    })
+                }
+                Value::Array(a)=>a.iter().any(|v|contains(v,key)),
+                Value::Object(m)=>m.values().any(|v|contains(v,key)),
+                _=>false,
+            }
+        }
+        let d=tempfile::tempdir().unwrap();let schema=all_columns(d.path()).await;
+        let mut missing=Vec::new();let mut visited=0;let mut values=0;
+        for ((db,table),columns) in &schema {
+            for (column,_) in columns {
+                visited+=1;
+                for (_,_,row) in fixtures.iter().filter(|(d,t,_)|d==db && t==table) {
+                    let Some(value)=row.get(column) else{continue};values+=1;
+                    let listed=REFS.iter().any(|r|r.db==db && r.table==table && r.column==column);
+                    let own=column=="id" || (table=="briefs" && column=="run_id");
+                    let excused=NOT_REFS.iter().any(|(c,_)|*c==column || *c==format!("{table}.{column}"));
+                    if !own && !listed && !excused && keys.iter().any(|key|contains(value,key)) {missing.push(format!("{db}:{table}.{column}: embedded row key"));}
+                    let text=value.to_string();
+                    let machine=text.contains("/node-fixture/") || text.contains("\\\"pid\\\"") || text.contains("\\\"pgid\\\"");
+                    let listed_local=MACHINE_LOCAL.iter().any(|(d,t,cols)|*d==db && *t==table && cols.contains(&column.as_str()));
+                    let excused_local=NOT_MACHINE_LOCAL.iter().any(|(c,_)|*c==column);
+                    if machine && !listed_local && !excused_local {missing.push(format!("{db}:{table}.{column}: machine value"));}
+                }
+            }
+        }
+        assert!(visited>400 && values>20,"the actual registered schemas and the nonempty fixtures were scanned: {visited}/{values}");
+        assert!(missing.is_empty(),"unlisted values: {}",missing.join("\n"));
+        // These values defeat the old *_id/*_path heuristics. Removing the
+        // listed entries must therefore be caught by this scan's predicates.
+        assert!(contains(&json!("arrival-713"),&json!(713)));
+        assert!(contains(&json!("{\"nested\":[\"item-key-fixture\"]}"),&json!("item-key-fixture")));
+        assert!(REFS.iter().any(|r|r.db=="tasks.db" && r.table=="task_links" && r.column=="target"));
+        println!("value inventory: {visited} schema columns visited, {values} nonempty fixture cells; opaque prose and source payloads require the manual audit recorded in the notes");
+    }).await.expect("value-inventory time limit");
+}
+
+#[tokio::test]
+async fn json_references_follow_the_actual_alias_through_a_third_nodes_clone() {
+    use nucleus_core::swarm::{changes::{self,Applier,ChangeRecord,Applied},rules::Rule};
+    use serde_json::json;
+    let cases=std::env::var("NUCLEUS_PROPERTY_CASES").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(25);
+    tokio::time::timeout(std::time::Duration::from_secs(60+cases*3),async {
+        for seed in 1..=cases {
+            let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();let c=tempfile::tempdir().unwrap();
+            for ws in [a.path(),b.path(),c.path()] {std::fs::create_dir_all(ws.join("memory")).unwrap();}
+            let mut old_ids=Vec::new();let mut new_ids=Vec::new();
+            for ws in [a.path(),b.path()] {
+                let pool=nucleus_core::db::open(&ws.join("memory/news.db")).await.unwrap();
+                nucleus_core::migrate::migrate(&pool,&news_fetcher::store::SCHEMA).await.unwrap();
+                sqlx::query("INSERT INTO sources(id,name,url) VALUES(1,'fixture','https://source.invalid')").execute(&pool).await.unwrap();
+                pool.close().await;
+            }
+            let pool=nucleus_core::db::open(&b.path().join("memory/news.db")).await.unwrap();
+            for index in 0..1+seed%3 {
+                let old=format!("old-item-{seed}-{index}");let new=format!("primary-item-{seed}-{index}");let url=format!("https://item.invalid/{index}");
+                sqlx::query("INSERT INTO items(id,source_id,url,canonical_url,title,published_at,published_date,fetched_at,fetch_date) VALUES(?1,1,?2,?2,'t','now','today','now','today')").bind(&new).bind(&url).execute(&pool).await.unwrap();
+                let mut item:ChangeRecord=serde_json::from_value(json!({"id":format!("natural-item-alias-{seed}-{index}"),"db":"news.db","table":"items","op":"insert","key":{"id":old},"before":null,"after":{"id":old,"source_id":1,"url":url,"canonical_url":url,"title":"t","published_at":"now","published_date":"today","fetched_at":"now","fetch_date":"today"},"origin":{"node":"node-a@0","key":{"id":old}}})).unwrap();
+                item.here=Some("node-b@0".into());
+                // The source file exists separately, with the old key.
+                news_fetcher::store::ChangeApplier.apply(a.path(),&item,Rule::Exact).await.unwrap();
+                assert_eq!(changes::apply_with(&pool,&item,Rule::KeptBy(&["canonical_url"]),&|_|Ok(())).await.unwrap(),Applied::NewId{old:old.clone(),new:new.clone()});
+                old_ids.push(old);new_ids.push(new);
+            }
+            sqlx::query("INSERT INTO fetcher_runs(run_id,started_at) VALUES('fixture-run','now')").execute(&pool).await.unwrap();pool.close().await;
+            let refs:Vec<_>=old_ids.iter().map(|id|json!({"node":{"node":"node-a@0","key":id}})).collect();
+            let mut brief:ChangeRecord=serde_json::from_value(json!({"id":format!("brief-with-json-ref-{seed}"),"db":"news.db","table":"briefs","op":"insert","key":{"run_id":"fixture-run"},"before":null,"after":{"run_id":"fixture-run","created_at":"now","text":"fixture","item_ids":serde_json::to_string(&old_ids).unwrap()},"refs":[{"column":"item_ids","target_db":"news.db","target_table":"items","idents":refs}]})).unwrap();
+            // Briefs remain primary-owned derived data in automatic returns;
+            // this explicit operator application exercises the real owner.
+            news_fetcher::store::ChangeApplier.apply(b.path(),&brief,Rule::Exact).await.unwrap();
+            let pool=nucleus_core::db::open(&b.path().join("memory/news.db")).await.unwrap();
+            sqlx::query("VACUUM INTO ?1").bind(c.path().join("memory/news.db").to_str().unwrap()).execute(&pool).await.unwrap();pool.close().await;
+            brief.op=nucleus_core::swarm::compare::Op::Update;brief.id=format!("third-node-json-update-{seed}");
+            news_fetcher::store::ChangeApplier.apply(c.path(),&brief,Rule::Exact).await.unwrap();
+            let pool=nucleus_core::db::open_read_only(&c.path().join("memory/news.db")).await.unwrap();
+            let ids:String=sqlx::query_scalar("SELECT item_ids FROM briefs WHERE run_id='fixture-run'").fetch_one(&pool).await.unwrap();pool.close().await;
+            assert_eq!(serde_json::from_str::<Vec<String>>(&ids).unwrap(),new_ids,"seed {seed}: every JSON reference follows its alias after a third-file clone");
+        }
+        println!("JSON owner property: {cases} cases, three separate source/import/clone files, 1-3 aliases per JSON array");
+    }).await.expect("JSON owner property time limit");
+}
+
+#[tokio::test]
+async fn reminder_decisions_and_undo_cannot_rewind_a_recorded_fire() {
+    tokio::time::timeout(std::time::Duration::from_secs(60),async {
+        use nucleus_core::swarm::{agent::{self,Action},changes::{self,Applier,ChangeRecord},rules::Rule};
+        use serde_json::json;
+        changes::register(std::sync::Arc::new(reminders::store::ChangeApplier));
+        let d=tempfile::tempdir().unwrap();std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool=reminders::store::open(&d.path().join("memory/reminders.db")).await.unwrap();
+        sqlx::query("INSERT INTO reminders(id,body,status,next_fire_at,created_at) VALUES(7,'fixture','active','2030-01-01T12:00:00Z','now')").execute(&pool).await.unwrap();pool.close().await;
+        let record:ChangeRecord=serde_json::from_value(json!({"id":"fired-reminder-choice","db":"reminders.db","table":"reminders","op":"update","key":{"id":7},"before":null,"after":{"id":7,"body":"fixture","status":"fired","next_fire_at":null,"last_fired_at":"2030-01-01T12:00:00Z","created_at":"now"}})).unwrap();
+        assert!(agent::options(d.path(),&record,true).await.unwrap().iter().all(|p|p.action==Action::AskOperator));
+        let plan=agent::options(d.path(),&record,false).await.unwrap().into_iter().find(|p|p.action==Action::ApplyUpdate).unwrap();
+        assert!(plan.cannot_undo.is_some());
+        reminders::store::ChangeApplier.apply(d.path(),plan.forward.as_ref().unwrap(),Rule::Exact).await.unwrap();
+        assert!(reminders::store::ChangeApplier.apply(d.path(),plan.inverse.as_ref().unwrap(),Rule::Exact).await.unwrap_err().contains("terminal-state floor"));
+        // A repeating reminder stays active after a fire: its schedule slot
+        // and recorded fire must also survive exact decisions.
+        let pool=reminders::store::open(&d.path().join("memory/reminders.db")).await.unwrap();
+        sqlx::query("UPDATE reminders SET status='active',cron='0 12 * * *',next_fire_at='2030-01-02T12:00:00Z' WHERE id=7").execute(&pool).await.unwrap();pool.close().await;
+        let mut old=record.clone();old.id="repeat-slot-rewind".into();old.after.as_mut().unwrap().insert("status".into(),json!("active"));old.after.as_mut().unwrap().insert("next_fire_at".into(),json!("2030-01-01T12:00:00Z"));
+        assert!(!agent::options(d.path(),&old,false).await.unwrap().iter().any(|p|p.action==Action::ApplyUpdate));
+        assert!(reminders::store::ChangeApplier.apply(d.path(),&old,Rule::Exact).await.unwrap_err().contains("schedule slot"));
+    }).await.expect("reminder floor time limit");
+}
+
+#[tokio::test]
+async fn a_partially_applied_dependency_group_keeps_its_journal_and_has_an_operator_exit() {
+    tokio::time::timeout(std::time::Duration::from_secs(60),async {
+        use nucleus_core::swarm::{agent::{self,Action},changes::{self,ChangeRecord}};
+        use serde_json::json;
+        changes::register(std::sync::Arc::new(news_fetcher::store::ChangeApplier));
+        let d=tempfile::tempdir().unwrap();std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool=nucleus_core::db::open(&d.path().join("memory/news.db")).await.unwrap();
+        nucleus_core::migrate::migrate(&pool,&news_fetcher::store::SCHEMA).await.unwrap();
+        sqlx::query("INSERT INTO sources(id,name,url) VALUES(7,'primary source','https://primary.invalid')").execute(&pool).await.unwrap();pool.close().await;
+        let source=json!({"id":"01".repeat(16),"db":"news.db","table":"sources","op":"insert","key":{"id":7},"before":null,"after":{"id":7,"name":"returning source","url":"https://returning.invalid","kind":"feed","enabled":1},"origin":{"node":"node-a@0","key":{"id":7}}});
+        let item=json!({"id":"02".repeat(16),"db":"news.db","table":"items","op":"insert","key":{"id":"returning-item"},"before":null,"after":{"id":"returning-item","source_id":7,"url":"https://item.invalid","canonical_url":"https://item.invalid","title":"fixture","published_at":"now","published_date":"today","fetched_at":"now","fetch_date":"today"},"origin":{"node":"node-a@0","key":{"id":"returning-item"}},"refs":[{"column":"source_id","target_db":"news.db","target_table":"sources","idents":[{"node":{"node":"node-a@0","key":7}}]}],"dependencies":[source]});
+        let record:ChangeRecord=serde_json::from_value(json!({"id":"03".repeat(16),"db":"news.db","table":"votes","op":"insert","key":{"vote_id":"returning-vote"},"before":null,"after":{"vote_id":"returning-vote","item_id":"returning-item","vote":4,"origin":"fixture","created_at":"now"},"operator_only":true,"origin":{"node":"node-a@0","key":{"vote_id":"returning-vote"}},"refs":[{"column":"item_id","target_db":"news.db","target_table":"items","idents":[{"node":{"node":"node-a@0","key":"returning-item"}}]}],"dependencies":[item]})).unwrap();
+        agent::hold(d.path(),"node-a",&record).await.unwrap();
+        assert!(agent::decide(d.path(),&record.id,Action::InsertAsNew).await.is_err(),"the owner's vote constraint refuses after its valid parents committed");
+        let pool=nucleus_core::db::open_read_only(&d.path().join("memory/news.db")).await.unwrap();
+        let source_id:i64=sqlx::query_scalar("SELECT source_id FROM items WHERE id='returning-item'").fetch_one(&pool).await.unwrap();
+        assert_ne!(source_id,7);pool.close().await;
+        // Retrying uses the exact stored outcome ids, so parents stay once.
+        assert!(agent::decide(d.path(),&record.id,Action::InsertAsNew).await.is_err());
+        agent::decide(d.path(),&record.id,Action::KeepPrimary).await.unwrap();
+        let history=agent::decision_history(d.path()).await.unwrap();
+        let saved=history.iter().find(|h|h.id==record.id).unwrap();
+        assert!(saved.cannot_undo.is_some());assert!(saved.evidence.as_ref().unwrap().contains("retained_partial_journal"));
+        assert!(agent::undo(d.path(),&record.id).await.unwrap_err().to_string().contains("cannot be undone"));
+        let pool=nucleus_core::db::open_read_only(&d.path().join("memory/news.db")).await.unwrap();
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM sources),(SELECT COUNT(*) FROM items),(SELECT COUNT(*) FROM votes)").fetch_one(&pool).await.unwrap();pool.close().await;
+        assert_eq!(counts,(2,1,0));
+    }).await.expect("partial group time limit");
 }

@@ -99,7 +99,7 @@ impl Rule {
 /// keeps the primary's. `nucleus/src/s10_rules_tests.rs` fails for a column
 /// whose name marks it as machine-local and that is in neither list.
 pub const MACHINE_LOCAL: &[(&str, &str, &[&str])] = &[
-    ("tasks.db", "tasks", &["runner_pid", "tmux_window", "session_id", "transcript_path"]),
+    ("tasks.db", "tasks", &["runner_pid", "tmux_window", "session_id", "transcript_path", "workdir", "run_group"]),
     ("jobs.db", "jobs", &["tmux_window", "session_id"]),
     ("chat.db", "obsidian_chats", &["claude_session_id"]),
     ("whatsapp.db", "outbound_queue", &["media_path"]),
@@ -160,6 +160,7 @@ pub const REFS: &[Ref] = &[
     rf("chat.db", "obsidian_messages", "chat_id", "chat.db", "obsidian_chats"),
     rf("documents.db", "doc_audit", "doc_id", "documents.db", "documents"),
     rf("intake.db", "arrivals", "event_id", "work.db", "events"),
+    Ref { form: RefForm::Prefixed("arrival-"), when: Some(("rel", "intake")), ..rf("tasks.db", "task_links", "target", "intake.db", "arrivals") },
     rf("intake.db", "assignments", "arrival_id", "intake.db", "arrivals"),
     Ref { form: RefForm::Prefixed("task:"), ..rf("intake.db", "assignments", "started_ref", "tasks.db", "tasks") },
     Ref { form: RefForm::Prefixed("run:"), ..rf("intake.db", "assignments", "started_ref", "work.db", "runs") },
@@ -349,6 +350,8 @@ const fn r(db: &'static str, table: &'static str, rule: Rule, why: &'static str)
 /// Fix round of S10, H5: in every shared database, the origin of each row a
 /// record applied (the node it came from and its key there), written in the
 /// same transaction as the row; it travels with the clones.
+pub const ALIASES_TABLE: &str = "swarm_row_aliases";
+
 pub const ORIGINS_TABLE: &str = "swarm_row_origins";
 
 /// Tables of every shared database (each also has these).
@@ -357,6 +360,7 @@ pub const EVERY_DB: &[TableRule] = &[
     r("*", crate::migrate::ATTEMPTS_TABLE, Rule::PrimaryWins, "a migration's own bookkeeping"),
     r("*", "sqlite_sequence", Rule::PrimaryWins, "SQLite's counters; a new id is taken on the primary"),
     r("*", super::forward::REQUEST_TABLE, Rule::BothKept, "two rows with the same request id are one request: keep one"),
+    r("*", ALIASES_TABLE, Rule::PrimaryWins, "all origins that name a shared row, cloned with it"),
     r("*", ORIGINS_TABLE, Rule::PrimaryWins, "each node's own record of where the rows it applied came from; a record carries its row's origin"),
 ];
 

@@ -208,6 +208,9 @@ export class DocStore {
     }
   }
 
+  /** Close this owner connection after a private schema-only migration. */
+  close(): void { this.db.close(); }
+
   pathFor(record: Pick<DocRecord, "id" | "ext">): string {
     return path.join(this.documentsDir, storedName(record.id, record.ext));
   }

@@ -846,6 +846,11 @@ forward_keep = "24h"
 # reconcile_rate change records per second to the primary; the files it
 # moves aside at the end of its return are kept for keep_returned.
 reconcile_rate = 5
+# A refused record reaches the return's operator queue after this many
+# refusals, with its unresolved dependencies shown (never an endless retry).
+reconcile_refusals = 3
+# Local schema migration of one private return snapshot (never a kept file).
+base_migrate_timeout = "60s"
 keep_returned = "168h"
 # The role switch (package S7): the resident processes read this node's role
 # from the stored answer every role_watch_every; a demotion waits at most

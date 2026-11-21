@@ -1790,6 +1790,23 @@ impl nucleus_core::swarm::changes::Applier for ChangeApplier {
         "reminders.db"
     }
 
+    fn final_state(&self, table: &str, row: &serde_json::Map<String,serde_json::Value>) -> bool {
+        let status=row.get("status").and_then(|v|v.as_str()).unwrap_or_default();
+        match table { "reminders" => TERMINAL.contains(&status), "reminder_channels" => matches!(status,"sent"|"failed"), _ => false }
+    }
+
+    fn floor(&self,table:&str,before:Option<&serde_json::Map<String,serde_json::Value>>,after:Option<&serde_json::Map<String,serde_json::Value>>)->std::result::Result<(),String> {
+        let text=|row:&serde_json::Map<String,serde_json::Value>,column:&str|row.get(column).and_then(|v|v.as_str()).map(String::from);
+        nucleus_core::swarm::changes::terminal_floor(self.db(),table,before,after,&|r|self.final_state(table,r))?;
+        if table=="reminders" {
+            if let Some(before)=before.filter(|r|text(r,"last_fired_at").is_some()) {
+                let advanced=after.is_some_and(|r|text(r,"last_fired_at").is_some() && text(r,"next_fire_at")>=text(before,"next_fire_at"));
+                if !advanced {return Err("terminal-state floor: a recorded reminder fire and its next schedule slot cannot be rewound or deleted".into());}
+            }
+        }
+        Ok(())
+    }
+
     async fn apply(
         &self,
         ws: &Path,
@@ -1797,7 +1814,11 @@ impl nucleus_core::swarm::changes::Applier for ChangeApplier {
         rule: nucleus_core::swarm::rules::Rule,
     ) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
         let pool = open(&ws.join("memory/reminders.db")).await.map_err(|e| format!("{e:#}"))?;
-        let r = if rec.table == "reminders" {
+        let r = if rule == nucleus_core::swarm::rules::Rule::Exact {
+            nucleus_core::swarm::changes::apply_with_floor(&pool,rec,rule,&|row| {
+                nucleus_core::swarm::changes::check_state(row,"status",if rec.table=="reminders" {STATUSES} else {&["pending","failed","sent"]})
+            },&|before,after| self.floor(&rec.table,before,after)).await
+        } else if rec.table == "reminders" {
             apply_reminder(&pool, rec).await
         } else {
             nucleus_core::swarm::changes::apply_with(&pool, rec, rule, &|row| {
@@ -1833,6 +1854,7 @@ async fn apply_reminder(pool: &SqlitePool, rec: &nucleus_core::swarm::changes::C
     let rec = &rec;
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('reminders')").fetch_all(&mut *conn).await.map_err(err)?;
     let names: Vec<&str> = cols.iter().map(String::as_str).collect();
+    nucleus_core::swarm::changes::check_columns(rec,&names)?;
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(err)?;
     if let Some(done) = nucleus_core::swarm::changes::stored_outcome(&mut conn, &rec.id).await.map_err(err)? {
         let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -1937,6 +1959,8 @@ mod s10_tests {
             before: None,
             after: Some(serde_json::from_value(after).unwrap()),
             for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
             origin: None,
             refs: Vec::new(),
             here: None,
@@ -2029,6 +2053,8 @@ mod s10_fix_tests {
             before: None,
             after: Some(serde_json::from_value(after).unwrap()),
             for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
             origin: None,
             refs: Vec::new(),
             here: Some("node-q@0".into()),

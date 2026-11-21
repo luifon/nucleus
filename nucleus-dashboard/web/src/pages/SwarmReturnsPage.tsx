@@ -36,8 +36,9 @@ export default function SwarmReturnsPage() {
     <h2 className="mb-2 mt-6 text-xs uppercase tracking-widest text-[var(--color-nucleus-faint)]">decision history</h2>
     {(board.data?.history ?? []).map((h) => <article key={h.id} className="mb-3 rounded border border-[var(--color-nucleus-border)] p-4 text-sm">
       <p>{h.node} · {h.action} · {h.decided_by} · {h.state}</p>
+      {h.cannot_undo && <p>Cannot be undone: {h.cannot_undo}</p>}
       <details><summary>evidence</summary><pre className="whitespace-pre-wrap break-words">{h.evidence}</pre></details>
-      {h.state === "applied" && <button className={button} disabled={busy} onClick={() => setPending({ record: h.id, undo: true })}>undo decision</button>}
+      {h.state === "applied" && !h.cannot_undo && <button className={button} disabled={busy} onClick={() => setPending({ record: h.id, undo: true })}>undo decision</button>}
     </article>)}
   </PageShell>;
 }
@@ -46,7 +47,8 @@ export function ReturnRecords({ data, busy, onDecide }: { data: ReturnBoard | nu
   if (!data.records.length) return <p>No records wait for your decision.</p>;
   return <div className="space-y-4">{data.records.map((r) => <article key={r.id} className="rounded border border-[var(--color-nucleus-border)] p-4 text-sm">
     <h2>{r.node} · {r.db} · {r.table} · {r.op}</h2><p>{r.why}</p>
+    {r.dependencies.length > 0 && <details open><summary>Dependency group · these parent rows are decided with this record</summary><pre className="whitespace-pre-wrap break-words">{JSON.stringify(r.dependencies, null, 2)}</pre></details>}
     <div className="my-3 grid gap-3 md:grid-cols-2">{[["Returning version", r.returning_after], ["Primary now", r.primary_now]].map(([label, row]) => <details key={String(label)} open><summary>{String(label)}</summary><pre className="whitespace-pre-wrap break-words">{JSON.stringify(row, null, 2)}</pre></details>)}</div>
-    <div className="flex flex-wrap gap-2">{r.options.filter((a) => a !== "ask-operator").map((a) => <button key={a} className={button} disabled={busy} onClick={() => onDecide({ record: r.id, action: a })}>{labels[a]}</button>)}</div>
+    <div className="flex flex-wrap gap-2">{r.options.filter((a) => a !== "ask-operator").map((a) => <div key={a}><button className={button} disabled={busy} onClick={() => onDecide({ record: r.id, action: a })}>{labels[a]}</button>{r.cannot_undo[a] && <p className="mt-1 text-xs">Cannot be undone: {r.cannot_undo[a]}</p>}</div>)}</div>
   </article>)}</div>;
 }

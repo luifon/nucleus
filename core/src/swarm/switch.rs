@@ -233,12 +233,12 @@ pub fn wanted(ws: &Path, local: &Local) -> Option<(Kind, u64)> {
 /// asks for when it differs from the last completed one. Returns the
 /// journal at the end (None: nothing ran).
 pub async fn run(ws: &Path, local: &Local, hooks: &dyn Hooks) -> Result<Option<Journal>> {
-    let mut j = match journal(ws)? {
-        Some(j) if !j.finished => j,
+    let mut j = {let _lock=super::state::role_lock(ws)?;match journal(ws)? {
+        Some(j) if !j.finished && wanted(ws,local)==Some((j.kind,j.term)) => j,
         last => {
             let Some((kind, term)) = wanted(ws, local) else { return Ok(None) };
             match last {
-                Some(l) if l.kind == kind => return Ok(None),
+                Some(l) if l.kind == kind && l.term == term => return Ok(None),
                 // A node that never switched is a worker: only a promotion
                 // starts a first sequence.
                 None if kind == Kind::Demote => return Ok(None),
@@ -258,26 +258,32 @@ pub async fn run(ws: &Path, local: &Local, hooks: &dyn Hooks) -> Result<Option<J
             save(ws, &j)?;
             j
         }
-    };
+    }};
     for step in j.kind.steps() {
+        { let _lock=require_sequence(ws,local,&j)?; }
         if j.has(step) {
             continue;
         }
         do_step(ws, local, &mut j, step, hooks).await?;
-        j.done.push(step.to_string());
-        save(ws, &j)?;
+        {let _lock=require_sequence(ws,local,&j)?;
+            j.done.push(step.to_string());save(ws,&j)?;}
         hooks.after(step)?;
     }
-    j.finished = true;
-    save(ws, &j)?;
+    {let _lock=require_sequence(ws,local,&j)?;j.finished = true;save(ws, &j)?;}
     tracing::info!(kind = j.kind.as_str(), term = j.term, "swarm: the role switch is complete");
     Ok(Some(j))
+}
+
+fn require_sequence(ws:&Path,local:&Local,j:&Journal)->Result<super::state::RoleLock> {
+    let lock=super::state::role_lock(ws)?;
+    anyhow::ensure!(wanted(ws,local)==Some((j.kind,j.term)),"the role changed; this switch sequence is abandoned before its next step");
+    Ok(lock)
 }
 
 async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &dyn Hooks) -> Result<()> {
     match (j.kind, step) {
         (Kind::Promote, "receiver-stopped") => {
-            let _l = super::state::role_lock(ws)?;
+            let _l = require_sequence(ws,local,j)?;
             role::write_private(&ws.join(RECEIVER_STOPPED), format!("term {}\n", j.term).as_bytes())
         }
         // Made by `state::store_answer` under the role lock when the answer
@@ -288,7 +294,7 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
             Ok(())
         }
         (Kind::Promote, "database-modes") => {
-            let _l = super::state::role_lock(ws)?;
+            let _l = require_sequence(ws,local,j)?;
             for db in super::shared::shared_names() {
                 to_wal(&ws.join("memory").join(db)).await;
             }
@@ -299,13 +305,14 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         // D-S7.4: exactly once. The epoch before the bump is recorded first;
         // a resumed step that finds a later epoch does not bump again.
         (Kind::Promote, "epoch") => {
-            let _l = super::state::role_lock(ws)?;
+            let _l = require_sequence(ws,local,j)?;
             match j.epoch_before {
                 Some(before) if crate::authz_epoch::current(ws)? > before => Ok(()),
                 _ => {
                     j.epoch_before = Some(crate::authz_epoch::current(ws)?);
                     save(ws, j)?;
                     hooks.after("epoch-recorded")?;
+                    let _current=require_sequence(ws,local,j)?;
                     crate::authz_epoch::bump(ws, &format!("swarm promotion in term {}", j.term)).map(|_| ())
                 }
             }
@@ -314,17 +321,19 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         (Kind::Demote, "waited") => {
             let limit = hooks.wait_limit(local.cfg.timing().map(|t| t.demote_wait).unwrap_or(Duration::from_secs(120)));
             let left = wait_for_work(ws, limit, hooks).await;
+            {let _lock=require_sequence(ws,local,j)?;}
             j.wait = Some(if left.is_empty() { "nothing left running".into() } else { format!("still running at the limit: {}", left.join(", ")) });
             Ok(())
         }
         (Kind::Demote, "receiver-started") => {
-            let _l = super::state::role_lock(ws)?;
+            let _l = require_sequence(ws,local,j)?;
             match std::fs::remove_file(ws.join(RECEIVER_STOPPED)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),
             }
         }
         (k, "history") => {
+            let _lock=require_sequence(ws,local,j)?;
             let pool = super::store::open(ws).await?;
             let detail = match k {
                 Kind::Promote => format!("promoted; epoch before {:?}", j.epoch_before),

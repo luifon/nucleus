@@ -60,6 +60,37 @@ pub const END_JOURNAL: &str = "memory/swarm/return-end.json";
 /// The marker of a database with no certain base: its next clone is
 /// received into [`COMPARE_DIR`] (the primary's copy), not over the file.
 pub const NEED_COPY_DIR: &str = "memory/swarm/need-copy";
+pub const UNCERTAIN_FILE: &str = "memory/swarm/uncertain.json";
+
+/// The promotion manifest is also its journal: unknown is flushed before
+/// snapshotting starts; a finished snapshot replaces it before role admission.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TakeOverManifest {
+    pub term: u64,
+    pub hashes: std::collections::BTreeMap<String,String>,
+    #[serde(default)]
+    pub databases: std::collections::BTreeMap<String,swarm_proto::wire::TakeOverDatabase>,
+}
+
+pub fn promotion_manifest(ws: &Path, term:u64, copied:&[&str]) -> TakeOverManifest {
+    use swarm_proto::wire::TakeOverDatabase as D;
+    let mut databases=std::collections::BTreeMap::new();
+    let mut hashes=std::collections::BTreeMap::new();
+    for db in super::shared::shared_names() {
+        let state=if !ws.join("memory").join(db).exists() {D::Absent}
+        else if copied.contains(&db) {
+            match super::receive::content_sha256(&ws.join(super::clone::BASE_DIR).join(db)) {
+                Ok(sha256)=>{hashes.insert(db.to_string(),sha256.clone());D::Hash{sha256}},Err(_)=>D::Unknown,
+            }
+        } else {D::Unknown};
+        databases.insert(db.to_string(),state);
+    }
+    TakeOverManifest{term,hashes,databases}
+}
+
+pub fn save_promotion(ws:&Path, manifest:&TakeOverManifest)->Result<()> {
+    super::role::write_private(&ws.join(TAKE_OVER_FILE),&serde_json::to_vec(manifest)?)
+}
 
 /// One change of the returning node, as it travels to the primary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +111,13 @@ pub struct ChangeRecord {
     /// a record to the agent, never past it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_agent: bool,
+    /// No rule or model may decide this group without the operator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator_only: bool,
+    /// Parents whose primary-wins rule deliberately sends no row. They are
+    /// shown and decided with this record, in dependency order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<ChangeRecord>,
     /// Fix round of S10, H5: where the row came from when it reached the
     /// sender through another node's record (that node and its key there,
     /// from the sender's row origins); `None`: the sender's own row. The
@@ -140,6 +178,8 @@ impl ChangeRecord {
             before: d.before.clone(),
             after: d.after.clone(),
             for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
             origin: None,
             refs: Vec::new(),
             here: None,
@@ -255,6 +295,7 @@ struct Idents<'a> {
     ws: &'a Path,
     me: &'a str,
     conns: std::collections::HashMap<PathBuf, Option<sqlx::SqliteConnection>>,
+    visiting: std::collections::HashSet<String>,
 }
 
 impl Idents<'_> {
@@ -267,14 +308,14 @@ impl Idents<'_> {
     }
 
     async fn pk(&mut self, db: &str, table: &str) -> Option<String> {
-        let c = self.conn(self.ws.join("memory").join(db)).await?;
+        let c = self.conn(super::base_schema::current(self.ws,db)).await?;
         let pk: Vec<String> = sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}') WHERE pk > 0")).fetch_all(&mut *c).await.ok()?;
         (pk.len() == 1).then(|| pk[0].clone())
     }
 
     /// The origin of `table`'s row `key` in `db`'s current file.
     async fn origin(&mut self, db: &str, table: &str, key: &Map<String, Value>) -> Option<Origin> {
-        let c = self.conn(self.ws.join("memory").join(db)).await?;
+        let c = self.conn(super::base_schema::current(self.ws,db)).await?;
         let r: Option<(String, String)> = sqlx::query_as(&format!("SELECT origin_node, origin_key FROM {} WHERE tbl = ?1 AND key = ?2", rules::ORIGINS_TABLE))
             .bind(table)
             .bind(serde_json::to_string(key).ok()?)
@@ -298,7 +339,7 @@ impl Idents<'_> {
         // A reference to a row this node does not have either stays as
         // written (nothing to resolve).
         let sql = format!("SELECT 1 FROM \"{table}\" WHERE \"{pk}\" = ?1");
-        if let Some(c) = self.conn(self.ws.join("memory").join(db)).await {
+        if let Some(c) = self.conn(super::base_schema::current(self.ws,db)).await {
             let mut q = sqlx::query(&sql);
             q = compare::bind_value(q, &v);
             if !q.fetch_optional(&mut *c).await.ok().flatten().is_some() {
@@ -306,12 +347,11 @@ impl Idents<'_> {
             }
         }
         // No certain base for `db`: a row that is the same on the primary's
-        // copy (every column the two have) is the same row; any other row
+        // owner-normalised copy is the same row; any other row
         // is identified by this node (its record goes to the operator,
         // whose decision records where it went).
-        let copy = self.ws.join(COMPARE_DIR).join(db);
-        if !self.ws.join(RETURN_BASE_DIR).join(db).exists() && copy.exists() {
-            let mine = match self.conn(self.ws.join("memory").join(db)).await {
+        if let Some(copy) = super::base_schema::primary_copy(self.ws,db) {
+            let mine = match self.conn(super::base_schema::current(self.ws,db)).await {
                 Some(c) => compare::row_by(c, table, &pk, &v).await,
                 None => None,
             };
@@ -321,32 +361,35 @@ impl Idents<'_> {
             };
             if let (Some(a), Some(b)) = (mine, theirs) {
                 let local = rules::machine_local(db, table);
-                if a.iter().filter(|(c, _)| !local.contains(&c.as_str()) && b.contains_key(*c)).all(|(c, x)| b.get(c) == Some(x)) {
+                let shared=|row:Map<String,Value>|row.into_iter().filter(|(c,_)|!local.contains(&c.as_str())).collect::<Map<String,Value>>();
+                if shared(a)==shared(b) {
                     return Ident::Base { key: v };
                 }
             }
         }
-        let base = self.ws.join(RETURN_BASE_DIR).join(db);
-        if let Some(c) = self.conn(base).await {
+        if let Some(base) = super::base_schema::base(self.ws,db) {
+          if let Some(c) = self.conn(base).await {
             let sql = format!("SELECT 1 FROM \"{table}\" WHERE \"{pk}\" = ?1");
             let mut q = sqlx::query(&sql);
             q = compare::bind_value(q, &v);
             if q.fetch_optional(&mut *c).await.ok().flatten().is_some() {
                 return Ident::Base { key: v };
             }
+          }
         }
         Ident::Node { node: self.me.into(), key: v }
     }
 
     /// The record's origin and references.
     async fn annotate(&mut self, rec: &mut ChangeRecord) {
+        if !self.visiting.insert(rec.id.clone()) {return;}
         if !rec.key.contains_key("rowid") {
             rec.origin = Some(match self.origin(&rec.db, &rec.table, &rec.key).await {
                 Some(o) => o,
                 None => Origin { node: self.me.to_string(), key: rec.key.clone() },
             });
         }
-        let Some(after) = rec.after.clone() else { return };
+        let Some(after) = rec.after.clone() else {self.visiting.remove(&rec.id);return};
         for r in rules::refs_of(&rec.db, &rec.table) {
             if let Some((col, val)) = r.when {
                 if after.get(col).and_then(|v| v.as_str()) != Some(val) {
@@ -368,10 +411,28 @@ impl Idents<'_> {
             };
             let mut idents = Vec::new();
             for v in ids {
-                idents.push(self.ident(r.target_db, r.target_table, v).await);
+                let ident=self.ident(r.target_db,r.target_table,v.clone()).await;
+                if matches!(&ident,Ident::Node{..}) && rules::rule_of(r.target_db,r.target_table).is_some_and(|t|!t.rule.sends()) {
+                    if let Some(pk)=self.pk(r.target_db,r.target_table).await {
+                        let row=match self.conn(super::base_schema::current(self.ws,r.target_db)).await {Some(c)=>compare::row_by(c,r.target_table,&pk,&v).await,None=>None};
+                        if let Some(row)=row {
+                            let mut key=Map::new();key.insert(pk,v);
+                            let diff=compare::Diff{table:r.target_table.into(),op:Op::Insert,key,before:None,after:Some(row)};
+                            let mut parent=ChangeRecord::from_diff(r.target_db,&diff);
+                            if !self.visiting.contains(&parent.id) {
+                                Box::pin(self.annotate(&mut parent)).await;
+                                parent.for_agent=true;parent.operator_only=true;
+                                rec.dependencies.push(parent);
+                            }
+                            rec.for_agent=true;rec.operator_only=true;
+                        }
+                    }
+                }
+                idents.push(ident);
             }
             rec.refs.push(RefVal { column: r.column.into(), target_db: r.target_db.into(), target_table: r.target_table.into(), idents });
         }
+        self.visiting.remove(&rec.id);
     }
 }
 
@@ -384,24 +445,20 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
     let me_id = identity(ws, me);
     let me = me_id.as_str();
     let pool = super::store::open(ws).await?;
-    // Every database's base first (frozen when certain): a reference names
-    // rows of another database, identified against that database's base.
-    // A database with no base waits for the primary's copy, and the others
-    // wait with it (their references are identified against it).
-    let mut missing = Vec::new();
+    // The hash-selected input is never migrated. Both sides are normalised
+    // only in private snapshots through their actual owning migrations.
+    let limit=Local::load(ws).ok().and_then(|l|l.cfg.timing().ok()).map(|t|t.base_migrate_timeout).unwrap_or(Duration::from_secs(60));
+    let mut uncertain=ws.join(UNCERTAIN_FILE).exists();
+    let mut prepared=std::collections::BTreeMap::new();
     for db in super::shared::shared_names() {
-        if ws.join("memory").join(db).exists() && computed(&pool, db).await.is_none_or(|(k, _)| k == "none") && base_by_hash(ws, db, take_over.get(db).map(String::as_str))? == Base::None {
-            missing.push(db);
-        }
+        let source=ws.join("memory").join(db);
+        if !source.exists() || computed(&pool,db).await.is_some_and(|(kind,_)|kind!="none"){continue;}
+        let selected=base_by_hash(ws,db,take_over.get(db).map(String::as_str))?;
+        let snapshot=super::base_schema::prepare(ws,db,&source,selected,limit).await?;
+        if snapshot.evolved || !matches!(snapshot.base,Base::Kept(_)|Base::Promotion(_)){uncertain=true;}
+        prepared.insert(db,snapshot);
     }
-    if !missing.is_empty() {
-        std::fs::create_dir_all(ws.join(NEED_COPY_DIR))?;
-        for db in missing {
-            std::fs::write(ws.join(NEED_COPY_DIR).join(db), b"")?;
-        }
-        pool.close().await;
-        return Ok(());
-    }
+    if uncertain {super::role::write_private(&ws.join(UNCERTAIN_FILE),b"true")?;}
     for db in super::shared::shared_names() {
         let current = ws.join("memory").join(db);
         if !current.exists() {
@@ -411,7 +468,9 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
         if stored.as_ref().is_some_and(|(k, _)| k != "none") {
             continue;
         }
-        let base = base_by_hash(ws, db, take_over.get(db).map(String::as_str))?;
+        let snapshot=prepared.remove(db).context("a returning database had no prepared snapshot")?;
+        let base=snapshot.base;
+        let comparison_current=snapshot.current;
         let kind = match &base {
             Base::Kept(_) | Base::Promotion(_) => "hash",
             Base::PrimaryCopy(_) => "primary-copy",
@@ -421,8 +480,8 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             continue;
         }
         let (diffs, certain) = match &base {
-            Base::Kept(p) | Base::Promotion(p) => (compare::compare(p, &current).await?, true),
-            Base::PrimaryCopy(p) => (compare::compare(p, &current).await?, false),
+            Base::Kept(p) | Base::Promotion(p) => (compare::compare(p, &comparison_current).await?, true),
+            Base::PrimaryCopy(p) => (compare::compare(p, &comparison_current).await?, false),
             Base::None => {
                 std::fs::create_dir_all(ws.join(NEED_COPY_DIR))?;
                 std::fs::write(ws.join(NEED_COPY_DIR).join(db), b"")?;
@@ -432,7 +491,7 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
         if !matches!(base, Base::None) {
             let _ = std::fs::remove_file(ws.join(NEED_COPY_DIR).join(db));
         }
-        let mut idents = Idents { ws, me, conns: Default::default() };
+        let mut idents = Idents { ws, me, conns: Default::default(), visiting:Default::default() };
         for d in &diffs {
             let mut rec = ChangeRecord::from_diff(db, d);
             let table_rule = rules::rule_of(db, &d.table).map(|r| r.rule).unwrap_or(Rule::Agent);
@@ -442,8 +501,9 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             // case (found by the fix round's property test); the request
             // table needs no base either (a request id names one request on
             // every node).
-            let rule = if certain || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
+            let mut rule = if (certain && !uncertain) || !table_rule.sends() || d.table == super::forward::REQUEST_TABLE { table_rule.for_op(d.op) } else { Rule::Agent };
             rec.for_agent = rule == Rule::Agent;
+            rec.operator_only = uncertain && table_rule.sends() && d.table != super::forward::REQUEST_TABLE;
             let (state, reason) = match rule {
                 Rule::PrimaryWins => (CLOSED, Some("primary wins: not sent".to_string())),
                 Rule::BothKept | Rule::KeptBy(_) if d.op != Op::Insert => (CLOSED, Some("kept from both: an update or delete is not sent".to_string())),
@@ -451,6 +511,7 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             };
             if state == OPEN {
                 idents.annotate(&mut rec).await;
+                if rec.operator_only { rule=Rule::Agent; }
             }
             sqlx::query(
                 "INSERT INTO change_records (id, db, tbl, op, record, rule, state, reason, at_wall, ord)
@@ -594,6 +655,13 @@ pub enum Stepped {
 /// One step of the return: compare, send at most `max` records at the
 /// configured rate, end the return when nothing is left.
 pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> Result<Stepped> {
+    step_with_end_stops(ws,local,sender,max,&|_|Ok(())).await
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum EndStep { Journal, ArchivedDb, Cleared }
+
+pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn Sender, max: usize, stop:&(dyn Fn(EndStep)->Result<()>+Send+Sync)) -> Result<Stepped> {
     let Ok(Some(returning)) = super::state::returning(ws) else {
         // The journal of a last step that ended after its locked step.
         let _ = std::fs::remove_file(ws.join(END_JOURNAL));
@@ -601,17 +669,36 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
     };
     let stored = super::role::load(ws).ok().flatten().context("no stored answer")?;
     let a = super::role::verified(local, &stored).map_err(|e| anyhow::anyhow!(e.why))?;
-    let _ = returning;
-    // M4: a last step that a crash interrupted is completed first.
-    if ws.join(END_JOURNAL).exists() {
-        finish(ws, local).await?;
-        return Ok(Stepped::Ended);
-    }
+    // A role change takes precedence over a partial return-end journal.
     if a.primary.as_deref() == Some(local.node.as_str()) {
         let closed = supersede(ws, local).await?;
         return Ok(Stepped::Superseded { closed });
     }
+    if ws.join(END_JOURNAL).exists() {
+        return Ok(if finish(ws,local,stop).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
+    }
     let Some(primary) = a.primary.clone() else { return Ok(Stepped::Holding) };
+    // A closed answer belongs to its recipient. When a third node takes
+    // over during this return it may never have received those rows. Send
+    // them again by durable origin, and require operator judgment because
+    // the frozen comparison was made against another promotion.
+    let context=ws.join("memory/swarm/return-context.json");
+    let wanted=(primary.clone(),a.term);
+    let previous=std::fs::read(&context).ok().and_then(|b|serde_json::from_slice::<(String,u64)>(&b).ok());
+    if previous.as_ref().is_some_and(|p|p!=&wanted) || (previous.is_none() && returning.primary.as_deref()!=Some(primary.as_str())) {
+        super::role::write_private(&ws.join(UNCERTAIN_FILE),b"true")?;
+        let pool=super::store::open(ws).await?;
+        let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,record FROM change_records WHERE rule!='primary-wins' AND (state!='closed' OR answer IS NOT NULL)").fetch_all(&pool).await?;
+        for (id,text) in rows {
+            let mut record:ChangeRecord=serde_json::from_str(&text)?;
+            let is_request=record.table==super::forward::REQUEST_TABLE;
+            if !is_request {record.for_agent=true;record.operator_only=true;}
+            sqlx::query("UPDATE change_records SET record=?2,rule=CASE WHEN ?3 THEN rule ELSE 'agent' END,state='open',attempted_at=NULL,answer=NULL,reason='the primary changed during this return' WHERE id=?1")
+                .bind(id).bind(serde_json::to_string(&record)?).bind(is_request).execute(&pool).await?;
+        }
+        pool.close().await;
+    }
+    super::role::write_private(&context,&serde_json::to_vec(&wanted)?)?;
     // Once per return (M3): the bases by the primary's take-over hashes (H4).
     if needs_compute(ws).await? {
         let signed = sender.take_over(&primary).await.context("the primary's take-over hashes")?;
@@ -620,7 +707,21 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
         if t.node != primary || t.to != local.node {
             anyhow::bail!("the take-over hashes are for another node");
         }
-        compute(ws, &local.node, &t.hashes).await?;
+        let fresh=super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok());
+        if !fresh.is_some_and(|current|current.term==a.term && current.primary==Some(primary.clone())) {return Ok(Stepped::Holding);}
+        // A signed but stale promotion is no evidence for this election.
+        let evidence = if t.term == a.term { t } else {
+            let m=promotion_manifest(ws,a.term,&[]);
+            swarm_proto::wire::TakeOver { node:primary.clone(),to:local.node.clone(),instance_kind:local.instance,term:a.term,hashes:Default::default(),databases:m.databases.into_iter().map(|(db,_)|(db,swarm_proto::wire::TakeOverDatabase::Unknown)).collect() }
+        };
+        for (db,state) in &evidence.databases {
+            if super::shared::shared_name(db).is_none(){continue;}
+            if matches!(state,swarm_proto::wire::TakeOverDatabase::Absent) && ws.join("memory").join(db).exists() {
+                let target=ws.join(COMPARE_DIR).join(db);
+                if !target.exists() { compare::empty_like(&ws.join("memory").join(db),&target).await?; }
+            }
+        }
+        compute(ws, &local.node, &evidence.hashes).await?;
     }
     let rate = local.cfg.reconcile_rate.max(1);
     let pool = super::store::open(ws).await?;
@@ -687,6 +788,14 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
                     .await?;
             }
             _ => {
+                sqlx::query("UPDATE change_records SET refusals=refusals+1 WHERE id=?1").bind(&rec.id).execute(&pool).await?;
+                let refusals:i64=sqlx::query_scalar("SELECT refusals FROM change_records WHERE id=?1").bind(&rec.id).fetch_one(&pool).await?;
+                if refusals >= local.cfg.reconcile_refusals.max(1) as i64 || ans.reason.as_deref().is_some_and(|why|why.starts_with("unsupported-column:")) {
+                    let mut rec=rec.clone();rec.for_agent=true;rec.operator_only=true;
+                    sqlx::query("UPDATE change_records SET record=?2, rule='agent', reason='the primary refused this record; the operator decides', attempted_at=NULL WHERE id=?1")
+                        .bind(&rec.id).bind(serde_json::to_string(&rec)?).execute(&pool).await?;
+                    continue;
+                }
                 sqlx::query("UPDATE change_records SET reason = ?2, attempted_at = ?3 WHERE id = ?1")
                     .bind(&rec.id)
                     .bind(ans.reason.unwrap_or_else(|| "refused".into()))
@@ -699,8 +808,7 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
     pool.close().await;
     let left = counts(ws).await;
     if left.open == 0 && left.waiting == 0 {
-        finish(ws, local).await?;
-        return Ok(Stepped::Ended);
+        return Ok(if finish(ws,local,stop).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
     }
     Ok(Stepped::Sent { sent, left })
 }
@@ -722,6 +830,9 @@ async fn needs_compute(ws: &Path) -> Result<bool> {
 /// take-over hash rule); the rows it had applied from this node's records
 /// carry their origin, so they never come back here as new rows.
 async fn supersede(ws: &Path, local: &Local) -> Result<u64> {
+    let _lock=super::state::role_lock(ws)?;
+    anyhow::ensure!(super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str())),"the role changed before superseding the return");
+    abandon_end_for_promotion_locked(ws)?;
     let pool = super::store::open(ws).await?;
     let n = sqlx::query("UPDATE change_records SET state = 'closed', reason = 'superseded: this node was named and serves' WHERE state IN ('open', 'waiting')")
         .execute(&pool)
@@ -735,6 +846,8 @@ async fn supersede(ws: &Path, local: &Local) -> Result<u64> {
     let _ = std::fs::remove_dir_all(ws.join(COMPARE_DIR));
     let _ = std::fs::remove_dir_all(ws.join(NEED_COPY_DIR));
     super::state::end_return_locked(ws, local)?;
+    let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
+    let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
     tracing::info!(closed = n, "swarm return: named while returning; open records superseded, the return ended");
     Ok(n)
 }
@@ -799,7 +912,7 @@ fn value_text(v: &Value) -> String {
 /// The end of the return, under the role lock: the old files moved aside,
 /// the returning state and the marks cleared, the moved databases listed as
 /// waiting for their next clone.
-async fn finish(ws: &Path, local: &Local) -> Result<()> {
+async fn finish(ws: &Path, local: &Local, stop:&(dyn Fn(EndStep)->Result<()>+Send+Sync)) -> Result<bool> {
     // Fix round of S10, M4: the last step is journalled. Before the first
     // rename, under the role lock, the journal names the folder and every
     // database to move, and the awaiting list gets them (merged, never
@@ -812,12 +925,16 @@ async fn finish(ws: &Path, local: &Local) -> Result<()> {
         dbs: Vec<String>,
     }
     let _lock = super::state::role_lock(ws)?;
+    if super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str())) {
+        abandon_end_for_promotion_locked(ws)?;
+        return Ok(false);
+    }
     let jpath = ws.join(END_JOURNAL);
     let j: Journal = match std::fs::read(&jpath).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
         Some(j) => j,
         None => {
             let j = Journal {
-                stamp: chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
+                stamp: format!("{}-{}",chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),uuid::Uuid::new_v4().simple()),
                 dbs: super::shared::shared_names().filter(|db| ws.join("memory").join(db).exists()).map(String::from).collect(),
             };
             super::role::write_private(&jpath, &serde_json::to_vec(&j)?)?;
@@ -831,9 +948,12 @@ async fn finish(ws: &Path, local: &Local) -> Result<()> {
         }
     }
     super::role::write_private(&ws.join(AWAITING_FILE), &serde_json::to_vec(&waiting)?)?;
+    stop(EndStep::Journal)?;
     // The files are replaced: this node's keys of the old files name other
     // rows from now on (once per journal).
-    bump_generation(ws, &j.stamp)?;
+    let generation=generation_of(ws);
+    let old_generation=if generation.stamp==j.stamp {generation.gen.saturating_sub(1)} else {generation.gen};
+    let archived_identity=format!("{}@{old_generation}",local.node);
     let dir = ws.join(RETURNED_DIR).join(&j.stamp);
     std::fs::create_dir_all(&dir)?;
     let pool = super::store::open(ws).await?;
@@ -850,7 +970,14 @@ async fn finish(ws: &Path, local: &Local) -> Result<()> {
                 std::fs::rename(&p, dir.join(format!("{db}{suffix}")))?;
             }
         }
+        // These files are snapshots now, not serving databases. Complete
+        // their old-generation identities before a possible later promotion
+        // restores them; incrementing first could relabel native rows.
+        let archived=dir.join(db);
+        if archived.exists(){stamp_native_origins(&archived,&archived_identity).await?;}
+        stop(EndStep::ArchivedDb)?;
     }
+    bump_generation(ws,&j.stamp)?;
     sqlx::query("DELETE FROM change_records").execute(&pool).await?;
     sqlx::query("DELETE FROM return_dbs").execute(&pool).await?;
     pool.close().await;
@@ -858,9 +985,12 @@ async fn finish(ws: &Path, local: &Local) -> Result<()> {
     let _ = std::fs::remove_dir_all(ws.join(RETURN_BASE_DIR));
     let _ = std::fs::remove_dir_all(ws.join(NEED_COPY_DIR));
     super::state::end_return_locked(ws, local)?;
+    stop(EndStep::Cleared)?;
     std::fs::remove_file(&jpath)?;
     prune_returned(ws, local);
-    Ok(())
+    let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
+    let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
+    Ok(true)
 }
 
 /// This node's file generation (machine-local, `GENERATION_FILE`): it
@@ -923,9 +1053,45 @@ pub enum Applied {
 #[async_trait::async_trait]
 pub trait Applier: Send + Sync {
     fn db(&self) -> &'static str;
+    /// The owning store's final-state predicate, also used when offering
+    /// reconciliation decisions. A final row cannot be deleted or reopened.
+    fn final_state(&self, _table: &str, _row: &Map<String, Value>) -> bool { false }
+    fn floor(&self,table:&str,before:Option<&Map<String,Value>>,after:Option<&Map<String,Value>>)->std::result::Result<(),String> {
+        terminal_floor(self.db(),table,before,after,&|r|self.final_state(table,r))
+    }
     /// Apply `rec` under `rule` in one transaction; `Err` is the owning
     /// module's refusal (the record stays open with it).
     async fn apply(&self, ws: &Path, rec: &ChangeRecord, rule: Rule) -> std::result::Result<Applied, String>;
+}
+
+/// Terminal-state floor for decisions and undo. The actual write checks
+/// this again after BEGIN IMMEDIATE, against the current row.
+pub fn check_floor(db: &str, table: &str, before: Option<&Map<String, Value>>, after: Option<&Map<String, Value>>) -> std::result::Result<(), String> {
+    let owner=registry().lock().unwrap_or_else(|e|e.into_inner()).iter().find(|a|a.db()==db).cloned();
+    if let Some(owner)=owner {return owner.floor(table,before,after);}
+    let final_state = |row: &Map<String, Value>| {
+        match db {
+            "tasks.db" => crate::tasks::swarm_final_state(table,row),
+            "work.db" => crate::work::store::swarm_final_state(table,row),
+            "whatsapp.db" | "jobs.db" => crate::whatsapp_queue::swarm_final_state(db,table,row),
+            _ => false,
+        }
+    };
+    terminal_floor(db,table,before,after,&final_state)
+}
+
+/// The owning store defines finality; the same declared later-state order
+/// also prevents moving between final states in the wrong direction (for
+/// example sent -> failed, or done -> interrupted).
+pub fn terminal_floor(db:&str,table:&str,before:Option<&Map<String,Value>>,after:Option<&Map<String,Value>>,final_state:&dyn Fn(&Map<String,Value>)->bool)->std::result::Result<(),String> {
+    if !before.is_some_and(final_state){return Ok(());}
+    let backwards=match rules::rule_of(db,table).map(|r|r.rule) {
+        Some(Rule::LaterState(Order::Status{column,states}))=>{
+            let rank=|row:Option<&Map<String,Value>>|rules::rank(states,row.and_then(|r|r.get(column)).and_then(|v|v.as_str()));
+            rank(after)<rank(before)
+        },_=>false,
+    };
+    if !after.is_some_and(final_state) || backwards {Err(format!("terminal-state floor: {db}:{table} cannot be deleted or moved from a final state to an earlier state"))}else{Ok(())}
 }
 
 type Registry = std::sync::Mutex<Vec<std::sync::Arc<dyn Applier>>>;
@@ -981,14 +1147,15 @@ pub fn take_over_answer(ws: &Path, to: &str) -> std::result::Result<swarm_proto:
     if !local.cfg.enabled {
         return Err((403, "swarm-off: [swarm] enabled = false on this node".into()));
     }
-    #[derive(Deserialize, Default)]
-    struct File {
-        term: u64,
-        hashes: std::collections::BTreeMap<String, String>,
-    }
-    let f: File = std::fs::read(ws.join(TAKE_OVER_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let _lock=super::state::role_lock(ws).map_err(|e|(500,e.to_string()))?;
+    let permit=super::gate::permit(ws,&super::gate::Action::read()).map_err(|r|(409,format!("not-primary: {}",r.text())))?;
+    let stored=super::role::load(ws).ok().flatten().ok_or((409,"no stored answer".into()))?;
+    let answer=super::role::verified(&local,&stored).map_err(|e|(409,e.why))?;
+    if answer.primary.as_deref()!=Some(local.node.as_str()) || permit.term()!=answer.term {return Err((409,"this node has not stored its promotion".into()));}
+    let unknown=promotion_manifest(ws,answer.term,&[]);
+    let manifest=std::fs::read(ws.join(TAKE_OVER_FILE)).ok().and_then(|b|serde_json::from_slice::<TakeOverManifest>(&b).ok()).filter(|m|m.term==answer.term).unwrap_or(unknown);
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(|e| (500, format!("the reporter key: {e}")))?;
-    let t = swarm_proto::wire::TakeOver { node: local.node.clone(), to: to.to_string(), instance_kind: local.instance, term: f.term, hashes: f.hashes };
+    let t = swarm_proto::wire::TakeOver { node:local.node.clone(),to:to.into(),instance_kind:local.instance,term:manifest.term,hashes:manifest.hashes,databases:manifest.databases };
     Ok(swarm_proto::wire::seal(&key, &t))
 }
 
@@ -1038,6 +1205,8 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
         return Err((403, format!("{}:{} takes no records (its rule does not send)", rec.db, rec.table)));
     };
     let rule = table_rule.for_op(rec.op);
+    validate_group(&rec,0,&mut 0).map_err(|why|(403,why))?;
+    if !rec.dependencies.is_empty(){rec.for_agent=true;rec.operator_only=true;}
     // Fix round of S10, L5: the route's own limit per sending node.
     if !route_allows(from, local.cfg.reconcile_rate.max(1) * 120) {
         return Err((429, "too many change records from this node in the last minute".into()));
@@ -1078,6 +1247,20 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     Ok(swarm_proto::wire::seal(&key, &ans))
 }
 
+fn validate_group(rec:&ChangeRecord,depth:usize,count:&mut usize)->std::result::Result<(),String> {
+    *count+=1;
+    if depth>12 || *count>64{return Err("a dependency group exceeds its bounded size".into());}
+    for parent in &rec.dependencies {
+        if !super::forward::valid_id(&parent.id) || super::shared::shared_name(&parent.db).is_none() || parent.op!=Op::Insert || !rules::rule_of(&parent.db,&parent.table).is_some_and(|r|r.rule==Rule::PrimaryWins) {
+            return Err("a dependency parent must be a snapshot of a listed, deliberately unsent table".into());
+        }
+        let declared=rules::refs_of(&rec.db,&rec.table).any(|r|r.target_db==parent.db && r.target_table==parent.table && rec.refs.iter().any(|value|value.column==r.column && value.target_db==parent.db && value.target_table==parent.table));
+        if !declared{return Err("a dependency parent is not named by a declared reference of its child".into());}
+        validate_group(parent,depth+1,count)?;
+    }
+    Ok(())
+}
+
 // ── the generic apply, called by the owning modules ─────────────────────
 
 /// Apply `rec` under `rule` to the table in `pool`'s database in one
@@ -1090,6 +1273,16 @@ pub async fn apply_with(
     rec: &ChangeRecord,
     rule: Rule,
     validate: &(dyn Fn(&Map<String, Value>) -> std::result::Result<(), String> + Send + Sync),
+) -> std::result::Result<Applied, String> {
+    apply_with_floor(pool,rec,rule,validate,&|before,after|check_floor(&rec.db,&rec.table,before,after)).await
+}
+
+pub async fn apply_with_floor(
+    pool: &sqlx::SqlitePool,
+    rec: &ChangeRecord,
+    rule: Rule,
+    validate: &(dyn Fn(&Map<String, Value>) -> std::result::Result<(), String> + Send + Sync),
+    floor: &(dyn Fn(Option<&Map<String, Value>>,Option<&Map<String, Value>>) -> std::result::Result<(), String> + Send + Sync),
 ) -> std::result::Result<Applied, String> {
     let err = |e: sqlx::Error| format!("{e}");
     if !rec.table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1122,6 +1315,7 @@ pub async fn apply_with(
             a.remove(*c);
         }
     }
+    check_columns(&rec_owned,&names)?;
     // Fix round of S10, H1, H5, H6: the references resolved to this node's
     // rows, and the row's identity from its origin.
     let mem_dir = pool.connect_options().get_filename().parent().map(Path::to_path_buf);
@@ -1139,13 +1333,21 @@ pub async fn apply_with(
         let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
         return Ok(done);
     }
-    let r: std::result::Result<Applied, String> = async {
+    let mut r: std::result::Result<Applied, String> = async {
         // The existing row, by the record's key (or by every column when the
         // key is the rowid, which differs between nodes).
         let by: Map<String, Value> = if rec.key.contains_key("rowid") { rec.after.clone().or(rec.before.clone()).unwrap_or_default() } else { rec.key.clone() };
         let by: Vec<(String, Value)> = by.into_iter().filter(|(k, _)| names.contains(&k.as_str())).collect();
         let existing = select_row(&mut conn, &rec.table, &by).await.map_err(err)?;
+        if let (Some(row),Some(here))=(&existing,&rec.here) {
+            let key=pk.iter().filter_map(|c|row.get(&c.0).cloned().map(|v|(c.0.clone(),v))).collect();
+            native_origin(&mut conn,&rec.table,&key,here).await.map_err(err)?;
+        }
         let after = rec.after.clone().unwrap_or_default();
+        if rule == Rule::Exact {
+            let effective=rec.after.as_ref().map(|after| {let mut row=existing.clone().unwrap_or_default();row.extend(after.clone());row});
+            floor(existing.as_ref(),effective.as_ref())?;
+        }
         // A row whose origin is this node, or one applied here before from
         // the same origin, is that row (H5): never a new row; the rule
         // decides an update. A row removed here since is not brought back.
@@ -1183,7 +1385,11 @@ pub async fn apply_with(
                 return Ok(Applied::Already);
             }
             let natural: Vec<(String, Value)> = cols.iter().map(|c| (c.to_string(), after.get(*c).cloned().unwrap_or(Value::Null))).collect();
-            if select_row(&mut conn, &rec.table, &natural).await.map_err(err)?.is_some() {
+            if let Some(row)=select_row(&mut conn, &rec.table, &natural).await.map_err(err)? {
+                if let Some(here)=&rec.here {
+                    let key=pk.iter().filter_map(|c|row.get(&c.0).cloned().map(|v|(c.0.clone(),v))).collect();
+                    native_origin(&mut conn,&rec.table,&key,here).await.map_err(err)?;
+                }
                 return Ok(Applied::Already);
             }
             return match existing {
@@ -1298,20 +1504,39 @@ pub async fn apply_with(
         }
     }
     .await;
+    // Natural-key matches also return the actual integer key and retain an
+    // alias for the incoming origin, in this same transaction (F4).
+    let mut matched_key = None;
+    if r.is_ok() {
+        if let Rule::KeptBy(columns) = rule {
+            let after = rec.after.as_ref().cloned().unwrap_or_default();
+            let natural: Vec<_> = columns.iter().map(|c| (c.to_string(), after.get(*c).cloned().unwrap_or(Value::Null))).collect();
+            if let Some(row) = select_row(&mut conn, &rec.table, &natural).await.map_err(err)? {
+                let key: Map<_,_> = pk.iter().filter_map(|c| row.get(&c.0).cloned().map(|v| (c.0.clone(),v))).collect();
+                if pk.len() == 1 {
+                    let column = &pk[0].0;
+                    if let (Some(old),Some(new)) = (rec.origin.as_ref().and_then(|o|o.key.get(column)).or_else(||rec.key.get(column)), key.get(column)) {
+                        if old != new { r = Ok(Applied::NewId { old:value_text(old), new:value_text(new) }); }
+                    }
+                }
+                matched_key = Some(key);
+            }
+        }
+    }
     match &r {
         Ok(a) => {
             // The row's origin, beside it (H5): where a row this record added
             // or changed came from, kept as long as the database.
             if !identity {
-                let local = match (a, pk.first()) {
+                let local = matched_key.clone().or_else(|| match (a, pk.first()) {
                     (Applied::NewId { new, .. }, Some(p)) => {
                         let mut m = Map::new();
                         m.insert(p.0.clone(), new.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(new.clone())));
                         Some(m)
                     }
-                    (Applied::Applied, _) if !rec.key.contains_key("rowid") => Some(rec.key.clone()),
+                    (Applied::Applied | Applied::Already, _) if !rec.key.contains_key("rowid") => Some(rec.key.clone()),
                     _ => None,
-                };
+                });
                 if let (Some(local), Some(o)) = (local, rec.origin.as_ref()) {
                     if rec.here.as_deref() != Some(o.node.as_str()) {
                         record_origin(&mut conn, &rec.table, &local, o, &rec.id).await.map_err(err)?;
@@ -1338,6 +1563,7 @@ pub async fn ensure_origins(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<(
     .execute(&mut *conn)
     .await?;
     sqlx::query(&format!("CREATE INDEX IF NOT EXISTS {t}_by_origin ON {t} (tbl, origin_node, origin_key)", t = rules::ORIGINS_TABLE)).execute(&mut *conn).await?;
+    sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {} (tbl TEXT NOT NULL, origin_node TEXT NOT NULL, origin_key TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(tbl,origin_node,origin_key))", rules::ALIASES_TABLE)).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -1346,7 +1572,7 @@ pub async fn ensure_origins(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<(
 pub async fn record_origin(conn: &mut sqlx::SqliteConnection, table: &str, key: &Map<String, Value>, origin: &Origin, record: &str) -> sqlx::Result<()> {
     sqlx::query(&format!(
         "INSERT INTO {} (tbl, key, origin_node, origin_key, record, at_wall) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(tbl, key) DO UPDATE SET origin_node = excluded.origin_node, origin_key = excluded.origin_key, record = excluded.record",
+         ON CONFLICT(tbl, key) DO NOTHING",
         rules::ORIGINS_TABLE
     ))
     .bind(table)
@@ -1357,11 +1583,23 @@ pub async fn record_origin(conn: &mut sqlx::SqliteConnection, table: &str, key: 
     .bind(chrono::Utc::now().timestamp_millis())
     .execute(&mut *conn)
     .await?;
+    sqlx::query(&format!("INSERT INTO {} (tbl,origin_node,origin_key,key) VALUES(?1,?2,?3,?4) ON CONFLICT(tbl,origin_node,origin_key) DO UPDATE SET key=excluded.key", rules::ALIASES_TABLE))
+        .bind(table).bind(&origin.node).bind(serde_json::to_string(&origin.key).unwrap_or_default()).bind(serde_json::to_string(key).unwrap_or_default()).execute(&mut *conn).await?;
+    Ok(())
+}
+
+async fn native_origin(conn:&mut sqlx::SqliteConnection,table:&str,key:&Map<String,Value>,here:&str)->sqlx::Result<()> {
+    if key.is_empty(){return Ok(());}
+    let exists:Option<i64>=sqlx::query_scalar(&format!("SELECT 1 FROM {} WHERE tbl=?1 AND key=?2",rules::ORIGINS_TABLE)).bind(table).bind(serde_json::to_string(key).unwrap()).fetch_optional(&mut *conn).await?;
+    if exists.is_none(){record_origin(conn,table,key,&Origin{node:here.into(),key:key.clone()},"native").await?;}
     Ok(())
 }
 
 /// This node's key of the row that came from `origin`, if one did.
 async fn mapped(conn: &mut sqlx::SqliteConnection, table: &str, origin: &Origin) -> sqlx::Result<Option<Map<String, Value>>> {
+    let alias: Option<String> = sqlx::query_scalar(&format!("SELECT key FROM {} WHERE tbl=?1 AND origin_node=?2 AND origin_key=?3",rules::ALIASES_TABLE))
+        .bind(table).bind(&origin.node).bind(serde_json::to_string(&origin.key).unwrap_or_default()).fetch_optional(&mut *conn).await.or_else(|e|if e.to_string().contains("no such table"){Ok(None)}else{Err(e)})?;
+    if let Some(k)=alias { return Ok(serde_json::from_str(&k).ok()); }
     let k: Option<String> = sqlx::query_scalar(&format!("SELECT key FROM {} WHERE tbl = ?1 AND origin_node = ?2 AND origin_key = ?3", rules::ORIGINS_TABLE))
         .bind(table)
         .bind(&origin.node)
@@ -1409,6 +1647,17 @@ pub async fn prepare(conn: &mut sqlx::SqliteConnection, mem_dir: Option<&Path>, 
                     }
                 }
             };
+            // Aliases retain tombstones. A mapping is not evidence that its
+            // target row still exists, especially across databases without
+            // SQLite foreign keys. Refuse rather than install a dangling key.
+            let target=mem_dir.map(|d|d.join(&r.target_db)).filter(|p|p.exists()).ok_or_else(||format!("reference target database {} is absent",r.target_db))?;
+            let target_pk=target_pk(&target,&r.target_table).await.ok_or_else(||format!("{}:{} has no single reference key",r.target_db,r.target_table))?;
+            let exists=if r.target_db==rec.db {compare::row_by(conn,&r.target_table,&target_pk,&v).await.is_some()}else{
+                let mut target_conn=compare::open_ro(&target).await.map_err(|e|format!("{e:#}"))?;
+                let exists=compare::row_by(&mut target_conn,&r.target_table,&target_pk,&v).await.is_some();
+                use sqlx::Connection;target_conn.close().await.ok();exists
+            };
+            if !exists{return Err(format!("reference target no longer exists ({}:{})",r.target_db,r.target_table));}
             resolved.push(v);
         }
         let Some(after) = rec.after.as_mut() else { continue };
@@ -1554,6 +1803,12 @@ pub async fn update_row(conn: &mut sqlx::SqliteConnection, table: &str, row: &Ma
     Ok(())
 }
 
+/// No unknown field is silently filtered out by an owning applier.
+pub fn check_columns(rec:&ChangeRecord,names:&[&str])->std::result::Result<(),String> {
+    let unknown:std::collections::BTreeSet<_>=rec.after.iter().flat_map(|row|row.keys()).chain(rec.key.keys()).filter(|name|!names.contains(&name.as_str()) && !(name.as_str()=="rowid" && rec.key.contains_key("rowid"))).cloned().collect();
+    if unknown.is_empty(){Ok(())}else{Err(format!("unsupported-column: {}:{} does not know {}",rec.db,rec.table,unknown.into_iter().collect::<Vec<_>>().join(", ")))}
+}
+
 /// A status value check for owning modules: the column's value, when
 /// present, is one of `states`.
 pub fn check_state(row: &Map<String, Value>, column: &str, states: &[&str]) -> std::result::Result<(), String> {
@@ -1562,4 +1817,93 @@ pub fn check_state(row: &Map<String, Value>, column: &str, states: &[&str]) -> s
         Some(Value::String(s)) if states.contains(&s.as_str()) => Ok(()),
         Some(v) => Err(format!("{column} = {v} is not one of {states:?}")),
     }
+}
+
+/// Complete native row identities on a clone's local candidate before its
+/// hash is recorded. Existing canonical identities and aliases survive the
+/// clone unchanged; an unstamped native row belongs to the sending generation.
+pub async fn stamp_native_origins(path: &Path, node: &str) -> Result<()> {
+    use sqlx::Connection;
+    anyhow::ensure!(path.is_file(),"the origin snapshot is missing");
+    // Private candidates and archived files use the common gated opener
+    // too. Detach one admitted connection for the explicit transaction.
+    let pool=crate::db::open(path).await?;
+    let mut c=pool.acquire().await?.detach();
+    pool.close().await;
+    ensure_origins(&mut c).await?;
+    let tables = compare::tables(&mut c).await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut c).await?;
+    let result: Result<()> = async {
+        for table in tables {
+            if table == rules::ORIGINS_TABLE || table == rules::ALIASES_TABLE { continue; }
+            let (columns,rowid) = compare::key_columns(&mut c,&table).await?;
+            if rowid { continue; }
+            for (_, (key,_)) in compare::rows(&mut c,&table,&columns,false).await? {
+                let existing: Option<i64> = sqlx::query_scalar(&format!("SELECT 1 FROM {} WHERE tbl=?1 AND key=?2",rules::ORIGINS_TABLE)).bind(&table).bind(serde_json::to_string(&key)?).fetch_optional(&mut c).await?;
+                if existing.is_none() { record_origin(&mut c,&table,&key,&Origin {node:node.into(),key:key.clone()},"native").await?; }
+            }
+        }
+        Ok(())
+    }.await;
+    match result { Ok(()) => {sqlx::query("COMMIT").execute(&mut c).await?;},Err(e)=>{let _=sqlx::query("ROLLBACK").execute(&mut c).await;c.close().await.ok();return Err(e);} }
+    c.close().await?;
+    Ok(())
+}
+
+/// Abandon a partial return-end before admitting a promotion. Missing
+/// serving files are restored from the journal's archive; a serving file
+/// that already exists is never overwritten. Archives and decision evidence
+/// remain available under the normal returned-file retention policy.
+/// Caller holds the role lock; no network or child process is involved.
+pub fn abandon_end_for_promotion_locked(ws:&Path)->Result<()> {
+    let path=ws.join(END_JOURNAL);
+    let Some(bytes)=std::fs::read(&path).ok() else {return Ok(())};
+    #[derive(Deserialize)] struct End {stamp:String,dbs:Vec<String>}
+    let end:End=serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(!end.stamp.is_empty() && end.stamp.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'),"invalid return journal folder");
+    let archive=ws.join(RETURNED_DIR).join(&end.stamp);
+    for db in &end.dbs {
+        anyhow::ensure!(super::shared::shared_name(db).is_some(),"unknown return journal database");
+        // Main file and sidecars belong together. Never bring an old log
+        // beside a newer serving main file.
+        if !ws.join("memory").join(db).exists() {
+            for suffix in ["","-wal","-shm","-journal"] {
+                let from=archive.join(format!("{db}{suffix}"));
+                if from.exists(){std::fs::rename(from,ws.join("memory").join(format!("{db}{suffix}")))?;}
+            }
+        }
+    }
+    let waiting:Vec<_>=awaiting(ws).into_iter().filter(|db|!end.dbs.contains(db)).collect();
+    super::role::write_private(&ws.join(AWAITING_FILE),&serde_json::to_vec(&waiting)?)?;
+    super::role::write_private(&ws.join("memory/swarm/abandoned-return-end.json"),&bytes)?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+/// A known origin is a row already held here, including its tombstone.
+pub async fn resolve_origin_key(ws:&Path,rec:&ChangeRecord)->Result<Option<Map<String,Value>>> {
+    let Some(origin)=&rec.origin else {return Ok(None)};
+    if Local::load(ws).ok().is_some_and(|l|identity(ws,&l.node)==origin.node){return Ok(Some(origin.key.clone()));}
+    let path=ws.join("memory").join(&rec.db);
+    if !path.exists(){return Ok(None);}
+    let mut c=compare::open_ro(&path).await?;
+    let key=mapped(&mut c,&rec.table,origin).await?;
+    use sqlx::Connection;c.close().await?;
+    Ok(key)
+}
+
+/// A dependency group's plan is stored by the operator journal before its
+/// first effect. Forward application is parent first; undo is child first.
+/// Every member still uses its owning module and transaction's outcome id.
+pub fn apply_record_group<'a>(ws:&'a Path,rec:&'a ChangeRecord,inverse:bool)->std::pin::Pin<Box<dyn std::future::Future<Output=std::result::Result<Applied,String>>+Send+'a>> {
+    Box::pin(async move {
+        if inverse {
+            let result=apply_record_exact(ws,rec).await?;
+            for parent in rec.dependencies.iter().rev(){apply_record_group(ws,parent,true).await?;}
+            Ok(result)
+        } else {
+            for parent in &rec.dependencies {apply_record_group(ws,parent,false).await?;}
+            apply_record_exact(ws,rec).await
+        }
+    })
 }

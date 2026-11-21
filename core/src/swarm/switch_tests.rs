@@ -219,3 +219,43 @@ async fn the_steps_take_the_role_lock_and_the_wait_holds_none() {
     })
     .await;
 }
+
+// Keep one decider key for the lifetime of a process: the production
+// database admission intentionally caches settings until the next start.
+fn signed_role(ws:&Path,key:&swarm_proto::keys::SigningKey,primary:bool) {
+    let mut stored=role::load(ws).unwrap().unwrap();
+    let mut answer:swarm_proto::wire::Answer=serde_json::from_str(&stored.answer.body).unwrap();
+    let old=local(ws).cfg.decider_key;
+    let path=ws.join("nucleus.toml");
+    std::fs::write(&path,std::fs::read_to_string(&path).unwrap().replace(&old,&key.public_key_b64())).unwrap();
+    answer.primary=Some(if primary{"node-a"}else{"node-b"}.into());answer.term+=1;answer.seq+=1;
+    stored.highest_term=answer.term;stored.named_term=primary.then_some(answer.term);
+    stored.answer=swarm_proto::wire::seal(key,&answer);role::store(ws,&stored).unwrap();
+}
+
+#[tokio::test]
+async fn every_partial_switch_is_abandoned_when_its_role_changes() {
+    limited(async {
+        for stop in PROMOTE_STEPS.iter().copied().chain(std::iter::once("epoch-recorded")) {
+            let d=test_support::ws(PRIMARY);let ws=d.path();
+            let key=swarm_proto::keys::SigningKey::from_pkcs8(&swarm_proto::keys::SigningKey::generate().unwrap()).unwrap();signed_role(ws,&key,true);
+            assert!(run(ws,&local(ws),&Test::stop_at(stop)).await.is_err());
+            let epoch=crate::authz_epoch::current(ws).unwrap();
+            signed_role(ws,&key,false);
+            let j=run(ws,&local(ws),&Test::none()).await.unwrap().unwrap();
+            assert_eq!(j.kind,Kind::Demote,"{stop}");
+            assert_eq!(crate::authz_epoch::current(ws).unwrap(),epoch,"{stop}: no old promotion's epoch step resumes");
+            assert!(!receiver_stopped(ws),"{stop}: the actual worker can receive");
+        }
+        for stop in DEMOTE_STEPS {
+            let d=test_support::ws(PRIMARY);let ws=d.path();
+            let key=swarm_proto::keys::SigningKey::from_pkcs8(&swarm_proto::keys::SigningKey::generate().unwrap()).unwrap();signed_role(ws,&key,true);
+            run(ws,&local(ws),&Test::none()).await.unwrap();
+            signed_role(ws,&key,false);
+            assert!(run(ws,&local(ws),&Test::stop_at(stop)).await.is_err());
+            signed_role(ws,&key,true);
+            let j=run(ws,&local(ws),&Test::none()).await.unwrap().unwrap();
+            assert_eq!(j.kind,Kind::Promote,"{stop}");assert!(receiver_stopped(ws));
+        }
+    }).await;
+}

@@ -25,6 +25,7 @@ pub mod shared;
 pub mod rules;
 pub mod compare;
 pub mod changes;
+mod base_schema;
 pub mod agent;
 pub mod control_jobs;
 pub mod state;

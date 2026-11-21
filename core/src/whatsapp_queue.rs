@@ -997,9 +997,29 @@ mod tests {
 /// it at a restart (`turn_store.sweepInterrupted`, `jobs.sweepOrphans`, the
 /// plan and classification expiry), so the primary's bot does not act on it
 /// (no "interrupted" note, no expiry note): applying a record sends nothing.
-fn settle(rec: &mut crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) {
+pub fn swarm_final_state(db: &str, table: &str, row: &serde_json::Map<String,serde_json::Value>) -> bool {
+    let status=row.get("status").and_then(|v|v.as_str()).unwrap_or_default();
+    match (db,table) {
+        ("whatsapp.db","outbound_queue") => matches!(status,"sent"|"failed"),
+        ("whatsapp.db","session_inbox") => matches!(status,"delivered"|"failed"),
+        _ => match crate::swarm::rules::rule_of(db,table).map(|r|r.rule) {
+            Some(crate::swarm::rules::Rule::LaterState(crate::swarm::rules::Order::Settled{column,open})) => row.get(column).and_then(|v|v.as_str()).is_some_and(|s|!open.contains(&s)),
+            _ => false,
+        },
+    }
+}
+
+pub(crate) fn settle(rec: &mut crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) {
     use serde_json::Value;
     if rule == crate::swarm::rules::Rule::Exact {
+        // An unsent inbox parent imported with an operator dependency group
+        // is historical evidence; it must never be typed into a new session.
+        if rec.table == "session_inbox" && rec.origin.is_some() {
+            if let Some(a)=rec.after.as_mut() {
+                a.insert("status".into(),Value::from("delivered"));
+                a.insert("delivered_at".into(),Value::from(chrono::Utc::now().to_rfc3339()));
+            }
+        }
         return;
     }
     let now = chrono::Utc::now().to_rfc3339();

@@ -10156,12 +10156,14 @@ node stays sent.
   setting bounds the load (`the_rate_limit_and_the_primary_serves_meanwhile`:
   ten records at 5 per second while the primary writes its own tasks.db
   every 50 ms; each write took less than half of the reconciliation).
-- The primary changes: the open records go to the new primary; the base
-  stays the one chosen for the first (`the_primary_changes_and_the_node_is_named_again`).
+- The primary changes: the frozen base stays, but certainty does not. Open
+  records and records acknowledged by the former primary are reoffered by
+  origin to the new primary, requiring the operator (the second fix round).
 - The node is named primary again while it holds open records: it serves
-  (it holds the permit; S4's rule lets it write), sends nothing while it is
-  named, and keeps every record; when another node is named again the
-  records go there.
+  (the gate permits it; S4 lets it write), sends nothing while named, keeps
+  its serving files and supersedes its pending comparison records. A later
+  return computes its new differences; durable origins prevent re-adding
+  rows already exchanged.
 - The report to the decider: "may not be primary" with the reason
   `reconciling` and the counts (open, waiting, closed), nothing else.
 
@@ -10882,6 +10884,22 @@ as the ruling states.
 
 ## Package S11: reconciliation by an agent
 
+**Second S10 fix-round ruling on final states (supersedes the original
+"only reversible decisions" text below).** Every decision and every undo
+has the owning store's terminal-state floor, checked in its write
+transaction. A sent message, a finished task, a fired reminder (including
+its already advanced recurring schedule slot), or a closed/merged run
+cannot become pending, due or open again, and its recorded terminal row
+cannot be deleted by an inverse. A forward choice that crosses this floor
+is not offered. A choice whose inverse would cross it is shown to the
+operator with **cannot be undone**, stored with that reason, and its undo
+is refused by name. The agent is offered only reversible choices; terminal tiers also cannot regress (sent to failed, or done to interrupted). A record
+with only an irreversible change goes directly to the operator. There is
+no operator exception: an intentional new send or task retry uses the
+normal command and its new row/permit. Historical decisions without the
+new label still face the floor when their inverse is written.
+
+
 The records no rule covers are decided on the primary by an agent, then by
 the operator once (`core/src/swarm/agent.rs`, ruling D-S11.1). The dashboard
 part is not on this branch (below: what the join adds).
@@ -11130,3 +11148,211 @@ With `[swarm]` off, the machine jobs remain idle and the nightly jobs retain
 their old work. The live-instance interlock remains false; this join does not
 enable the incomplete takeover half. With it on in a test instance, swarm.db
 reaches migration 8 and the dashboard gains the return decision board.
+
+## Package S10, second fix round
+
+The independent review of the first fix round found F1–F9 (seven high,
+two medium). Each had a failing reproduction before these changes: nine
+failures, no passes, against the joined implementation. No provider,
+WhatsApp device, remote machine or installed service was used.
+
+### Changes and the review findings
+
+| Finding | Change |
+|---|---|
+| F1 | `tasks.task_links.target` when `rel=intake` is the prefixed reference `arrival-<id>` to `intake.arrivals`; real compute, collision, operator decision and application assert its rewritten target. |
+| F2 | A deliberately unsent parent becomes an operator dependency group with its child. The board shows the parent snapshots; one journal stores all forward records and inverses before application, applies parents first and undoes children first. Missing mapped/tombstoned parents do not retain an unchecked integer. Group keys are reserved together; a partial application resumes its original journal. The operator can instead keep the committed members and close a refused child; its original journal is retained in evidence and that acknowledgement is marked irreversible. A refusal before any commit leaves the ordinary choices available. Repeated owner refusals reach the operator after `reconcile_refusals` (default 3), rather than retrying forever. A historical inbox parent is imported delivered, so it starts no session. |
+| F3 | The signed promotion manifest distinguishes `hash`, `absent` and `unknown` for every shared database. An absent primary file is compared with an empty file of the returning file's schema, and its differences wait for the operator. Waiting for one actual copy no longer blocks other databases' comparison. |
+| F4 | The work-event adapter preserves its integer key and origin while deduplicating by `(source,external_id)`. The generic applier records the actual primary key, including natural-key matches, and retains every incoming alias in `swarm_row_aliases`. Canonical origins are preserved; a deduplicated native primary row keeps its original identity. |
+| F5 | A promotion invalidates old evidence before snapshot work. Failure leaves an explicit unknown manifest for the new term; the route serves only the currently stored primary's term, under the role lock and gate. The returning node requires that exact term and rechecks its stored answer after the hash request. |
+| F6 | Return-end and switch journals recheck the role under `role.lock` before resuming effects. A new primary abandons the old return end, restores archived files only where no serving file exists, keeps current files and write marks, and retains the abandoned journal as evidence. An old switch direction/term is abandoned. Lock ownership follows a Tokio task across threads; a cross-thread drop cannot leave a false reentrant depth. |
+| F7 | `tasks.workdir` and `tasks.run_group` join the machine-local filter. Real task application checks both; the value inventory detects private paths and process-group JSON independent of column-name suffixes. |
+| F8 | Missing evidence for any database makes the return persistently uncertain: all sending differences require the operator, except the global request-id deduplication table. |
+| F9 | Every native row in a clone candidate gets its durable origin before hashing/transferring; existing origins and aliases travel with every clone. A third primary recognizes a cloned row whose send it already recorded. A primary/term change during a partial return reoffers even records acknowledged by the former primary, by origin, under operator judgment. |
+
+The wildcard metadata rules now include `swarm_row_aliases` (primary wins:
+all origins naming a row, cloned with that row). Neither metadata table is
+an independent outward work queue. The wire manifest retains `hashes` as a
+projection for old diagnostics; its explicit per-database states are the
+new protocol. Nodes must run this build together.
+
+The verified-clone property also caught a representation mismatch: a
+candidate kept a WAL-mode header while the receiver installed DELETE mode,
+so its kept hash could not match the next promotion copy. Candidates now
+enter DELETE mode before hashing; the real receiver's installed file and
+the kept candidate have the same content hash. The board, agent brief and
+decision evidence use the resolved local row after an origin alias, rather
+than displaying an unrelated row under the returning node's old integer.
+
+### Journal and generation boundaries
+
+The real return end has injectable stop boundaries after its durable
+journal, after each archived database, and after clearing returning but
+before removing the journal. Production supplies no stop. The generated
+three-node history stops there, promotes the returning node before resume,
+writes new serving work and reconciles the intervening primary's rows.
+Archived snapshots get their old-generation native origins before the
+generation advances; otherwise a promotion restoring an archived native
+row could relabel it as a new generation and duplicate it later. Return
+folder/journal stamps include a random suffix, so two returns in one second
+cannot share an idempotence token. Restoring an archive never overwrites a
+new serving file or attaches an old WAL to it.
+
+### Final states and S11
+
+The coordinator ruled that final states are a floor for **both** application
+and undo. The owning store supplies finality (`TaskStatus::is_terminal`,
+`RunState::is_terminal`, the queue's closed/settled states, and the reminder
+store's terminal states and advanced fire slot). The floor is checked after
+`BEGIN IMMEDIATE`, against the actual existing row and effective write,
+including a decision computed before another writer finished the row.
+Choices that reopen a final row are omitted for both agent and operator.
+Irreversible forward choices are operator-only, labelled **cannot be
+undone** when offered and in the stored decision/history; their undo is
+refused with the floor's reason. This specifically narrows S11's earlier
+"the agent applies only decisions that can be undone" ruling: the agent
+still does, while the operator may knowingly advance to an irreversible
+final state. The S11 section above records this ruling too.
+
+### Inventory and verification scope
+
+The schema inventory walks registered migrations, Rust WhatsApp tables and
+literal TypeScript table statements. Literal SQL failures now fail the
+inventory instead of disappearing. A value scan visits every inventoried
+column and checks nonempty independent fixtures against known row keys,
+including equality, prefixed text and recursively decoded JSON; it checks
+private paths and process ids by value as well. The original declared-key
+and column-name checks remain. The nonempty value fixtures cover tasks,
+intake, work events/items, news items/briefs/votes, learner uses and the
+outbound/inbox queues. The generated history separately exercises actual
+owning schemas and computed records, not a second merge model.
+
+Manual audit of values not decoded as relational ids: `events.raw_json`
+is source payload; `events.labels_json` labels; intake `reading_json` is a
+closed kind/profile/level/repository answer (not a row key); work
+`conflict_json` is git merge conflict evidence; learner evidence/quotes are
+transcript provenance; document/queue quoted-message JSON uses external
+message ids; source URLs, git refs, vault paths and free prose are data.
+These remain literal evidence and are not rewritten by guessing numbers
+inside prose. `news.briefs.item_ids` is the JSON id array that *is* decoded;
+its real owning applier has a separate generated alias-resolution property over three source/import/clone files (briefs stay
+primary-owned derived data in automatic reconciliation). The value scan is
+bounded fixture evidence, not a proof that arbitrary future prose contains
+no reference: schema/decoder additions require extending this audit.
+
+### P1–P9 assessment
+
+"Holds" here is under the ADR's assumptions and the stated reconciliation
+rules; the tests are bounded histories, not an exhaustive proof of every
+possible future schema or external service outcome.
+
+| Property | Assessment | Evidence and limit |
+|---|---|---|
+| P1: rows and recorded acts survive reconciliation | holds under the stated rules and supported owner migrations | The three-node histories preserve each generated message/task once, preserve the recorded send, and resolve each task's own parent, including a promotion during the return and during end-journal recovery. The old-schema regression preserves a write confined to a new column; migration failure uses the operator path without blocking another database. An actual send with no recorded acknowledgement remains the ADR's accepted unknown-send exception. Operator keep/drop choices are intentional, not a promise to retain discarded rows. |
+| P2: exact promotion evidence or the operator | holds | Per-database hash/absent/unknown evidence is bound to the serving term; any missing base or primary change makes the return operator-only. One absent file does not block the other comparisons. |
+| P3: references name the correct rows | holds | Conditional text, cross-database integers, natural-key aliases and JSON id arrays have real applier assertions; deliberately unsent parents are decided together. A retained alias to a deleted target refuses rather than creating a dangling cross-database key. New schemas/decoders and opaque evidence still require the inventory/manual audit above. |
+| P4: imported and native row identity survives clones | holds | Canonical origins plus aliases are shared metadata, stamped before clone hashing and before an archived generation can be restored. Natural-key deduplication returns the actual key; a third primary does not add a recorded send again. |
+| P5: a node named again supersedes the return | holds | Current serving files and write marks remain; a partial end journal is abandoned, not replayed over new work. |
+| P6: reconciliation does not apply another node's machine-local fields | holds | Both name and value checks cover private paths/process JSON; real task application and generated imports check cleared machine fields. Provenance exceptions remain explicit. |
+| P7: final states never rewind | holds | Owning-store finality and the declared state order are checked in the write transaction for decisions and undo; irreversible forward choices are operator-only and labelled. A recurring reminder's recorded fire/advanced slot cannot be rewound. |
+| P8: bounded comparison and recoverable return end | holds | Frozen comparisons stay fixed, refusals are bounded before operator escalation, partial groups retain their journal, and all real end/switch stop boundaries are exercised before role changes. Eligibility waits for verified replacement clones. |
+| P9: no build-feature bypass of the interlock | holds | No feature or production bypass was added; the one incomplete-takeover constant remains false, and the existing integration binary checks the real built program. |
+
+The review's L3 schema-evolution counterexample required a further ruling:
+the retained base can predate a migration even when both nodes now run the
+same build. There is no same-schema precondition. Before comparison, the
+hash-selected base and the returning file are copied privately under
+`memory/swarm/return-base/schema`, and their actual owning migrations run
+on those copies. The kept file and serving file are never migrated here.
+Rust uses the registered schema; the three TypeScript-owned databases use
+a fixed local schema-only module importing their existing store owners,
+without a socket or session. Each migration has the configurable
+`base_migrate_timeout` (default 60 seconds).
+
+Migration defaults are materialised on both private sides, so defaults
+alone do not become changes. A value written only in a newly added column
+does become a change. A failed migration records its reason privately and
+uses the existing no-certain-base/operator path for that database; other
+databases continue. The conservative decision beyond the ruling is that
+schema evolution itself makes this return operator-only: an ordinary
+status tie must not silently discard a new field. Unknown columns in an
+owning applier's write or key are refused as `unsupported-column`, naming
+the columns, and immediately routed to the operator rather than filtered
+away. The regression exercises an old tasks base, migration defaults, a
+new `delivery_ref` write and its real operator application, plus a failed
+base migration alongside a second database's successful comparison.
+The private snapshot also retains its certainty kind. Normalising a
+primary copy never turns it into a hash-matched base: reference identity
+uses whole shared-row equality for that copy and otherwise retains the
+returning origin. Both generators caught a collision when that distinction
+was initially missing; the small regression now checks the actual computed
+reference and its final owning-store application.
+
+### Verification
+
+The nine original reproductions failed before the fixes. The focused
+regressions now pass, including the actual imported event's mapping, the
+real colliding intake link, a missing primary database applied by its owner,
+all repeated-refusal states, and a partial news dependency group with a
+retained journal/operator exit. The schema inventory visits **1,001
+columns**, with **31 nonempty independent fixture cells** checked by value;
+the named-key and declared-FK inventory still runs too.
+
+The two-node generator passes **25 and 100 cases** (30 generated operations
+per case). The new three-node generator passes **25 and 100 cases**: real
+promotion storage; real sender candidates; verified receiver installation
+and signed receipts, including lost receipts; a database created on only
+one node; colliding integer keys and conditional text references; three
+promotions; takeover during a partial return; and each real return-end
+journal boundary before a role change. Persisted record states are audited
+after generated transitions. The separate real news-owner JSON property
+passes **25 and 100 cases** over three source/import/clone files, with 1–3
+aliases per array. Derived news
+briefs remain primary-owned; that property exercises an explicit operator
+application rather than changing their automatic rule.
+
+The dependency-order mutation sets every depth to zero: the new regression
+fails by asserting that the first actual sending unit was a task instead
+of its outbound parent (exit 101, not a build failure). The source was
+restored byte-for-byte before subsequent checks. This catches the mutation
+that the previous 16-test suite missed.
+
+The single complete workspace run reported **2,669 passed, 3 failed,
+28 ignored**; all 1,879 core tests passed. One failure was the existing
+direct-SQLite-open invariant: the new native-origin snapshot writer now
+uses the common gated opener, and that unchanged invariant passes alone
+three times. The two route-class failures and the real-recorder shell
+failure were caused by editing the example setting after the running
+binaries had compiled; rebuilt route binaries and the real recorder pass.
+No known load-sensitive test was changed. The final schema filter passes
+38 tests, plus the separately added collision regression; the S11 filter
+passes 7, outward-site invariants 5 and schema/owner checks 7. The final
+100-case generators pass together in 460 seconds. The initial focused run
+of the migration work caught the primary-copy certainty bug described
+above; its directed regression and both normal/larger generators now pass.
+
+The web tests pass **306 tests in 29 files**, the web bundle builds, and the
+bot passes **351 tests with 5 skipped**, including the private migration
+module test; its TypeScript build passes. All **11 shell suites** pass,
+including the rebuilt real-recorder run. The fault proxy's three scenarios
+pass in the workspace run. API generation and `check:api` are clean, and
+the final `cargo check --workspace --tests` passes offline. The complete
+diff from the join's starting commit passes `tools/check-secrets.sh`.
+Build the local bot before running the Rust S10 filters: their temporary
+workspaces deliberately use that same built TypeScript owner module,
+rather than a second schema implementation in Rust.
+
+### Changes for a live instance
+
+With swarm off the return engine still does not run. With it on, all nodes
+need this protocol/build; `swarm.db` migration 9 adds refusal counts and the
+stored irreversible-decision reason. Existing shared databases acquire the
+origin-alias metadata in their owning write transactions or clone
+snapshots. New per-machine files are `return-context.json`,
+`uncertain.json` and abandoned-return-end evidence, under `memory/swarm`;
+they are not cloned databases. The default `reconcile_refusals = 3` is in
+the example, alongside `base_migrate_timeout = "60s"`. The bot build must
+include the local schema-only module; if it is unavailable, reconciliation
+uses the operator path rather than guessing a schema. The existing
+interlock, the one role lock and the one act
+maximum remain.

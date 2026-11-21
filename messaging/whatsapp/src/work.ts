@@ -378,6 +378,9 @@ export class WorkStore {
     if (!cols.includes("wa_ts")) this.db.exec(`ALTER TABLE work_inbound ADD COLUMN wa_ts INTEGER`);
   }
 
+  /** Close this owner connection after a private schema-only migration. */
+  close(): void { this.db.close(); }
+
   /** Store an operator message for the pipeline, after the caller checked
    *  that the sender is the operator's own identity (`sender`; the Rust side
    *  interprets no other row). A message stored before (the same WhatsApp

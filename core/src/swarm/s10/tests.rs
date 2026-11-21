@@ -168,7 +168,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
     let k: Map<String, Value> = serde_json::from_value(key).unwrap();
     let a: Option<Map<String, Value>> = after.map(|v| serde_json::from_value(v).unwrap());
     let id: String = format!("{:032x}", rand_u128());
-    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, origin: None, refs: Vec::new(), here: None }
+    ChangeRecord { id, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None }
 }
 
 fn rand_u128() -> u128 {
@@ -277,15 +277,10 @@ async fn the_base_is_the_file_the_primary_took_over_with() {
 /// The take-over hashes a primary answers: its replicas' content hashes
 /// at the moment it was named (as `state::store_answer_with` records them).
 fn record_take_over(ws: &Path) {
-    let mut hashes = std::collections::BTreeMap::new();
-    for db in super::shared::shared_names() {
-        let p = ws.join("memory").join(db);
-        if p.exists() {
-            hashes.insert(db.to_string(), super::receive::content_sha256(&p).unwrap());
-        }
-    }
-    std::fs::create_dir_all(ws.join("memory/swarm")).unwrap();
-    std::fs::write(ws.join(changes::TAKE_OVER_FILE), serde_json::to_vec(&json!({"term": 4, "hashes": hashes})).unwrap()).unwrap();
+    let local=Local::load(ws).unwrap();
+    let term=role::load(ws).ok().flatten().and_then(|s|role::verified(&local,&s).ok()).map(|a|a.term).unwrap_or(4);
+    let dbs=super::clone::copy_base(ws).unwrap();
+    changes::save_promotion(ws,&changes::promotion_manifest(ws,term,&dbs)).unwrap();
 }
 
 /// The promotion copy is made when an answer first names this node.
@@ -361,6 +356,15 @@ async fn schema_into(ws: &Path, db: &str) {
             sql(&plain.path().join("memory/whatsapp.db"), &["CREATE TABLE IF NOT EXISTS seen_messages (chat_id TEXT NOT NULL, wa_msg_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (chat_id, wa_msg_id))"]).await;
         }
         other => panic!("{other}"),
+    }
+    if db=="whatsapp.db" {
+        // The real TypeScript owner supplies the rest of this shared schema.
+        let dir=plain.path().join(changes::RETURN_BASE_DIR).join("schema");std::fs::create_dir_all(&dir).unwrap();
+        let private=dir.join("current-whatsapp.db");
+        fold(&plain.path().join("memory").join(db)).await;
+        std::fs::rename(plain.path().join("memory").join(db),&private).unwrap();
+        super::base_schema::migrate_copy(plain.path(),db,&private).await.unwrap();
+        fold(&private).await;std::fs::rename(private,plain.path().join("memory").join(db)).unwrap();
     }
     fold(&plain.path().join("memory").join(db)).await;
     std::fs::copy(plain.path().join("memory").join(db), ws.join("memory").join(db)).unwrap();
@@ -516,6 +520,14 @@ async fn the_primary_changes_during_the_return() {
                 ended = true;
                 break;
             }
+            // A different promotion invalidates the old comparison's
+            // certainty. Its operator explicitly keeps rows already cloned
+            // by R and inserts the other two, rather than auto-readding.
+            for record in super::agent::open_records(r.path()).await.unwrap() {
+                let action=if record.primary_now.is_none(){super::agent::Action::InsertAsNew}else{super::agent::Action::KeepPrimary};
+                super::agent::decide(r.path(),&record.id,action).await.unwrap();
+            }
+            let pool=super::store::open(p).await.unwrap();sqlx::query("UPDATE change_records SET attempted_at=NULL WHERE state!='closed'").execute(&pool).await.unwrap();pool.close().await;
         }
         assert!(ended);
         assert!(sender.sent.lock().unwrap().iter().all(|(to, _)| to == "node-r"));
@@ -560,6 +572,7 @@ async fn h3_a_node_named_again_supersedes_its_records() {
         std::fs::write(p.join(state::WROTE_FILE), br#"{"terms":[5]}"#).unwrap();
         std::fs::write(p.join(state::RETURNING_FILE), br#"{"since_term":6,"primary":"node-q","wrote_terms":[5],"at_wall":0}"#).unwrap();
         pair.name_q(6);
+        record_take_over(pair.q.path());
         let mut ended = false;
         for _ in 0..5 {
             if changes::step(p, &local, &sender, 100).await.unwrap() == Stepped::Ended {
@@ -1149,3 +1162,6 @@ async fn the_property_over_random_cut_offs_and_returns() {
     .await
     .expect("time limit");
 }
+
+#[path = "second_fix_tests.rs"]
+mod second_fix_tests;

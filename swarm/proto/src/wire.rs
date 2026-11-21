@@ -570,8 +570,16 @@ pub struct TakeOver {
     pub to: String,
     pub instance_kind: InstanceKind,
     pub term: u64,
+    /// Compatibility projection of the hash entries in `databases`.
     pub hashes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub databases: std::collections::BTreeMap<String, TakeOverDatabase>,
 }
+
+/// Explicit promotion evidence for every shared database (S10 F3/F5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag="state", rename_all="kebab-case", deny_unknown_fields)]
+pub enum TakeOverDatabase { Hash { sha256: String }, Absent, Unknown }
 
 impl Message for TakeOver {
     const KIND: Kind = Kind::TakeOver;

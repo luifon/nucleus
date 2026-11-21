@@ -24,6 +24,8 @@ fn record(id: &str, db: &str, table: &str, op: Op, key: Value, after: Value) -> 
         before: None,
         after: Some(obj(after)),
         for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
         origin: None,
         refs: Vec::new(),
         here: Some("node-q@0".into()),
@@ -159,9 +161,9 @@ async fn m1_a_finished_task_wins_over_interrupted() {
     .expect("time limit");
 }
 
-/// L3: a column only one file has is not a difference.
+/// L3 second ruling: missing columns remain visible without migration.
 #[tokio::test]
-async fn l3_a_new_column_is_not_a_difference() {
+async fn l3_a_missing_column_is_visible_until_the_owner_migrates_the_base() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = (d.path().join("a.db"), d.path().join("b.db"));
     for (p, extra) in [(&a, ""), (&b, ", added TEXT")] {
@@ -170,5 +172,7 @@ async fn l3_a_new_column_is_not_a_difference() {
         sqlx::query("INSERT INTO t (id, v) VALUES (1, 'same')").execute(&pool).await.unwrap();
         pool.close().await;
     }
-    assert!(super::compare::compare(&a, &b).await.unwrap().is_empty());
+    let differences=super::compare::compare(&a,&b).await.unwrap();
+    assert_eq!(differences.len(),1);
+    assert_eq!(differences[0].after.as_ref().unwrap().get("added"),Some(&Value::Null));
 }

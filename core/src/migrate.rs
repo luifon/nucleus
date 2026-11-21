@@ -84,6 +84,11 @@ pub fn install_registry(all: &'static [&'static Schema]) {
     let _ = REGISTRY.set(all);
 }
 
+/// The owning migration list, also used on private reconciliation copies.
+pub fn registered_schema(db: &str) -> Option<&'static Schema> {
+    REGISTRY.get()?.iter().copied().find(|s| s.db.strip_prefix("memory/").unwrap_or(s.db)==db)
+}
+
 /// Ok when `schema` is the registered schema of its database, or no
 /// registry is installed (tests of a single crate).
 pub fn check_registered(schema: &Schema) -> Result<()> {

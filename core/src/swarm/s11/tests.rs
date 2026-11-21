@@ -114,6 +114,7 @@ async fn learner_db_into(ws: &[&Path]) {
     sql(
         &db,
         &[
+            "INSERT INTO suggestions(id,kind,name,draft,rationale,origin,created_at,updated_at) VALUES(7,'create','fixture-seven','fixture','fixture','manual','now','now'),(8,'create','fixture-eight','fixture','fixture','manual','now','now')",
             "INSERT INTO auto_reviews (id, target_kind, suggestion_id, reviewer, verdict, outcome, created_at) VALUES (1, 'skill', 7, 'codex', 'pass', 'applied', '2026-11-20')",
             "INSERT INTO auto_reviews (id, target_kind, suggestion_id, reviewer, verdict, outcome, created_at) VALUES (2, 'skill', 8, 'codex', 'pass', 'applied', '2026-11-20')",
         ],
@@ -153,6 +154,8 @@ fn rec(id: &str, op: Op, key: i64, after: Option<Map<String, Value>>) -> ChangeR
         before: None,
         after,
         for_agent: true,
+            operator_only: false,
+            dependencies: Vec::new(),
         origin: None,
         refs: Vec::new(),
         here: None,
@@ -302,6 +305,12 @@ async fn each_action_and_its_inverse() {
             assert_eq!(all().await, before, "{action:?} undone");
             assert_eq!(outward().await, (0, 0), "no message and no task");
         }
+        // A deliberate new decision after undo is a new journal revision,
+        // rather than replaying the first decision's stored outcome.
+        let id="01".repeat(16);
+        agent::decide(ws,&id,Action::InsertAsNew).await.unwrap();
+        assert!(all().await.contains(&(10,"new-free".into())));
+        agent::undo(ws,&id).await.unwrap();assert_eq!(all().await,before);
         // A delete of the returning node: only keep-primary (and ask).
         let del = rec(&"05".repeat(16), Op::Delete, 1, None);
         let offered: Vec<Action> = agent::options(ws, &del, true).await.unwrap().into_iter().map(|p| p.action).collect();
@@ -521,13 +530,15 @@ async fn the_rules_that_replace_the_agent() {
             before: None,
             after: Some(serde_json::from_value(after).unwrap()),
             for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
             origin: None,
             refs: Vec::new(),
             here: None,
         };
         // The same message received on both nodes (another row id): one row.
         let same = r("work_inbound", Op::Insert, json!({"id": 5}), json!({"id": 5, "item_key": "chat", "chat_id": "c", "wa_msg_id": "w1", "text": "approve", "received_at": "now", "input_kind": "text"}));
-        assert_eq!(crate::whatsapp_queue::apply_change(ws, &same, rule("work_inbound")).await, Ok(changes::Applied::Already));
+        assert_eq!(crate::whatsapp_queue::apply_change(ws, &same, rule("work_inbound")).await, Ok(changes::Applied::NewId{old:"5".into(),new:"1".into()}));
         // Another message under a taken id: added with a new id.
         let other = r("work_inbound", Op::Insert, json!({"id": 1}), json!({"id": 1, "item_key": "chat", "chat_id": "c", "wa_msg_id": "w2", "text": "cancel", "received_at": "now", "input_kind": "text"}));
         assert!(matches!(crate::whatsapp_queue::apply_change(ws, &other, rule("work_inbound")).await, Ok(changes::Applied::NewId { .. })));

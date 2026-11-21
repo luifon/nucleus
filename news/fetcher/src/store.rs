@@ -1031,7 +1031,7 @@ impl nucleus_core::swarm::changes::Applier for ChangeApplier {
         rec: &nucleus_core::swarm::changes::ChangeRecord,
         rule: nucleus_core::swarm::rules::Rule,
     ) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
-        if !matches!(rec.table.as_str(), "opens" | "votes") {
+        if !matches!(rec.table.as_str(), "opens" | "votes") && !(rule==nucleus_core::swarm::rules::Rule::Exact && nucleus_core::swarm::rules::rule_of("news.db",&rec.table).is_some()) {
             return Err(format!("news.db:{} takes no records", rec.table));
         }
         let pool = nucleus_core::db::open(&ws.join("memory/news.db")).await.map_err(|e| format!("{e:#}"))?;

@@ -3458,6 +3458,13 @@ pub async fn has_lead_choice(pool: &SqlitePool, run_id: i64) -> Result<bool> {
 /// ADR-049 S10: apply a returning node's change record to work.db in one
 /// transaction: an event of the returning node is added unless the primary
 /// has one with the same source and id (the store's own deduplication).
+pub fn swarm_final_state(table: &str, row: &serde_json::Map<String,serde_json::Value>) -> bool {
+    match table {
+        "runs" => row.get("stage").and_then(|v|v.as_str()).and_then(crate::work::run_state::RunState::parse).is_some_and(crate::work::run_state::RunState::is_terminal),
+        _ => false,
+    }
+}
+
 pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
     // ADR-049 S11: a decision of the agent or the operator about a run's
     // rows is applied exactly (the store's CHECK constraints apply).
@@ -3471,23 +3478,10 @@ pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::Ch
         return Err(format!("work.db:{} takes no records", rec.table));
     }
     let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
-    let mut rec = rec.clone();
-    // The event's identity is its source and external id, not the row id.
-    if let Some(a) = &rec.after {
-        let mut k = serde_json::Map::new();
-        for c in ["source", "external_id"] {
-            if let Some(v) = a.get(c) {
-                k.insert(c.into(), v.clone());
-            }
-        }
-        if k.len() == 2 {
-            rec.key = k;
-            if let Some(a) = rec.after.as_mut() {
-                a.remove("id");
-            }
-        }
-    }
-    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &|row| {
+    // Keep the integer key and origin. The common applier deduplicates by
+    // this natural key and records/returns the actual integer key it matched.
+    let rule = crate::swarm::rules::Rule::KeptBy(&["source", "external_id"]);
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|row| {
         if row.get("source").and_then(|v| v.as_str()).is_none_or(|s| s.is_empty()) {
             return Err("an event names no source".into());
         }

@@ -94,7 +94,7 @@ pub async fn tables(conn: &mut SqliteConnection) -> Result<Vec<String>> {
 
 /// The key columns of `table`: the primary key, or `rowid`, or every column
 /// of a `WITHOUT ROWID` table without one.
-async fn key_columns(conn: &mut SqliteConnection, table: &str) -> Result<(Vec<String>, bool)> {
+pub(crate) async fn key_columns(conn: &mut SqliteConnection, table: &str) -> Result<(Vec<String>, bool)> {
     let info: Vec<(String, i64)> = sqlx::query_as(&format!("SELECT name, pk FROM pragma_table_info('{table}') ORDER BY pk"))
         .fetch_all(&mut *conn)
         .await?;
@@ -111,7 +111,7 @@ async fn key_columns(conn: &mut SqliteConnection, table: &str) -> Result<(Vec<St
 }
 
 /// Every row of `table` keyed by its key's JSON text.
-async fn rows(conn: &mut SqliteConnection, table: &str, key: &[String], rowid: bool) -> Result<BTreeMap<String, (Map<String, Value>, Map<String, Value>)>> {
+pub(crate) async fn rows(conn: &mut SqliteConnection, table: &str, key: &[String], rowid: bool) -> Result<BTreeMap<String, (Map<String, Value>, Map<String, Value>)>> {
     let select = if rowid { format!("SELECT rowid AS rowid, * FROM \"{table}\"") } else { format!("SELECT * FROM \"{table}\"") };
     let all = sqlx::query(&select).fetch_all(&mut *conn).await?;
     let mut out = BTreeMap::new();
@@ -151,13 +151,13 @@ pub async fn compare(base: &Path, current: &Path) -> Result<Vec<Diff>> {
         let (key, rowid) = key_columns(&mut cur, &t).await?;
         let now = rows(&mut cur, &t, &key, rowid).await?;
         let then = if base_tables.contains(&t) { rows(&mut old, &t, &key, rowid).await.unwrap_or_default() } else { BTreeMap::new() };
-        // Fix round of S10, L3: a column only one of the two files has (a
-        // migration between them) is not a difference.
-        let common = |a: &Map<String, Value>, b: &Map<String, Value>| a.iter().filter(|(c, _)| b.contains_key(*c)).all(|(c, v)| b.get(c) == Some(v));
+        // Known migration defaults have already been materialised in the
+        // private snapshots. A missing column here is data uncertainty, not
+        // permission to ignore a value.
         for (k, (keymap, row)) in &now {
             match then.get(k) {
                 None => out.push(Diff { table: t.clone(), op: Op::Insert, key: keymap.clone(), before: None, after: Some(row.clone()) }),
-                Some((_, b)) if !common(row, b) => out.push(Diff { table: t.clone(), op: Op::Update, key: keymap.clone(), before: Some(b.clone()), after: Some(row.clone()) }),
+                Some((_, b)) if row != b => out.push(Diff { table: t.clone(), op: Op::Update, key: keymap.clone(), before: Some(b.clone()), after: Some(row.clone()) }),
                 Some(_) => {}
             }
         }
@@ -212,4 +212,30 @@ pub fn bind_value<'q>(q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::Sqli
         },
         Value::Array(_) => q.bind(v.to_string()),
     }
+}
+
+/// An absent primary database is compared with its schema and no rows.
+/// Only ordinary tables are created; no trigger, virtual table or external
+/// program from a returning database is executed.
+pub async fn empty_like(source:&Path,target:&Path)->Result<()> {
+    let mut source=open_ro(source).await?;
+    let mut statements=Vec::new();
+    for table in tables(&mut source).await? {
+        if table.starts_with("sqlite_"){continue;}
+        if let Some(sql)=sqlx::query_scalar::<_,Option<String>>("SELECT sql FROM sqlite_master WHERE type='table' AND name=?1").bind(&table).fetch_optional(&mut source).await?.flatten() { statements.push(sql); }
+    }
+    source.close().await?;
+    if let Some(p)=target.parent(){std::fs::create_dir_all(p)?;}
+    let tmp=target.with_extension("empty-tmp");
+    // A previous attempt may have stopped after creating only some tables.
+    // This file is ours, never an input or a serving database.
+    for suffix in ["","-wal","-shm","-journal"] {
+        match std::fs::remove_file(format!("{}{suffix}",tmp.display())) {Err(e) if e.kind()!=std::io::ErrorKind::NotFound=>return Err(e.into()),_=>{}}
+    }
+    let mut c=sqlx::sqlite::SqliteConnectOptions::new().filename(&tmp).create_if_missing(true).foreign_keys(false).journal_mode(sqlx::sqlite::SqliteJournalMode::Delete).connect().await?;
+    let result:Result<()>=async {for sql in statements {sqlx::query(&sql).execute(&mut c).await?;}Ok(())}.await;
+    let closed=c.close().await;
+    if let Err(error)=result {let _=std::fs::remove_file(&tmp);return Err(error);}
+    closed?;
+    std::fs::rename(tmp,target)?;Ok(())
 }

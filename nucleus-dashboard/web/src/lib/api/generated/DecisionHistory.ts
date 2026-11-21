@@ -3,4 +3,4 @@
 /**
  * Stored decisions and evidence; read without creating any state.
  */
-export type DecisionHistory = { id: string, node: string, state: string, action: string | null, decided_by: string | null, evidence: string | null, decided_at: number | null, };
+export type DecisionHistory = { id: string, node: string, state: string, action: string | null, decided_by: string | null, evidence: string | null, cannot_undo: string | null, decided_at: number | null, };

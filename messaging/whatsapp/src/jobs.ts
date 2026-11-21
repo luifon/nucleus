@@ -129,6 +129,9 @@ export class JobStore {
     );
   }
 
+  /** Close this owner connection after a private schema-only migration. */
+  close(): void { this.db.close(); }
+
   /** Insert a running job. Throws when a job with `sourceKey` exists. */
   insert(i: { kind: JobKind; chatId: string; docId?: string; instruction: string; sourceKey?: string | null }): string {
     const id = randomUUID();

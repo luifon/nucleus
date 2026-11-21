@@ -34,30 +34,30 @@ pub const RETURNING_FILE: &str = "memory/swarm/returning.json";
 /// The role as the WhatsApp package reads it before each write transaction.
 pub const WRITES_FILE: &str = "memory/swarm/writes.json";
 
-/// The held role lock; released when the outermost guard of the thread is
+/// The held role lock; released when the last guard of the owner is
 /// dropped.
 pub struct RoleLock {
-    _file: Option<std::fs::File>,
+    _file: std::sync::Arc<std::fs::File>,
     key: PathBuf,
+    owner: LockOwner,
 }
 
-thread_local! {
-    /// The role locks this thread holds, by lock file, with their depth.
-    static HELD: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> = Default::default();
+// An async guard can resume and drop on another thread. Remember the owner
+// at acquisition; a thread-local depth counter leaks a false reentrant lock
+// when that happens (F6's journal-resume audit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LockOwner { Task(tokio::task::Id), Thread(std::thread::ThreadId) }
+fn lock_owner()->LockOwner {tokio::task::try_id().map(LockOwner::Task).unwrap_or_else(||LockOwner::Thread(std::thread::current().id()))}
+type HeldLocks=std::collections::HashMap<(PathBuf,LockOwner),(usize,std::sync::Arc<std::fs::File>)>;
+fn held_locks()->&'static std::sync::Mutex<HeldLocks> {
+    static HELD:std::sync::OnceLock<std::sync::Mutex<HeldLocks>>=std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default)
 }
-
 impl Drop for RoleLock {
     fn drop(&mut self) {
-        HELD.with(|h| {
-            let mut h = h.borrow_mut();
-            if let Some(d) = h.get_mut(&self.key) {
-                *d -= 1;
-                if *d == 0 {
-                    h.remove(&self.key);
-                }
-            }
-        });
-        // `_file` drops after this: the flock ends with the outermost guard.
+        let mut held=held_locks().lock().unwrap_or_else(|e|e.into_inner());
+        let k=(self.key.clone(),self.owner);
+        if let Some((depth,_))=held.get_mut(&k) {*depth-=1;if *depth==0 {held.remove(&k);}}
     }
 }
 
@@ -66,25 +66,20 @@ impl Drop for RoleLock {
 /// step and never across a network call or a child process). The one lock
 /// of every writer of the swarm's state (the join of S3, S2b's fix round
 /// and S4–S10): the answer, the promise, the outage state, the returning
-/// state, the write mark and the receiver's final step. A thread that holds
+/// state, the write mark and the receiver's final step. A task (or synchronous thread) that holds
 /// it gets it again without a second `flock` (the receiver's final step
 /// checks the permit, which reads and may rewrite the promise), so a holder
 /// never waits on itself.
 pub fn role_lock(ws: &Path) -> Result<RoleLock> {
     use std::os::unix::fs::OpenOptionsExt;
     let key = ws.join(ROLE_LOCK);
-    let again = HELD.with(|h| {
-        let mut h = h.borrow_mut();
-        match h.get_mut(&key) {
-            Some(d) => {
-                *d += 1;
-                true
-            }
-            None => false,
+    let owner=lock_owner();
+    {
+        let mut held=held_locks().lock().unwrap_or_else(|e|e.into_inner());
+        if let Some((depth,file))=held.get_mut(&(key.clone(),owner)) {
+            *depth+=1;
+            return Ok(RoleLock{_file:file.clone(),key,owner});
         }
-    });
-    if again {
-        return Ok(RoleLock { _file: None, key });
     }
     let dir = ws.join(super::SWARM_DIR);
     std::fs::create_dir_all(&dir)?;
@@ -100,8 +95,9 @@ pub fn role_lock(ws: &Path) -> Result<RoleLock> {
         .open(ws.join(ROLE_LOCK))
         .context("opening the role lock")?;
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).context("taking the role lock")?;
-    HELD.with(|h| h.borrow_mut().insert(key.clone(), 1));
-    Ok(RoleLock { _file: Some(file), key })
+    let file=std::sync::Arc::new(file);
+    held_locks().lock().unwrap_or_else(|e|e.into_inner()).insert((key.clone(),owner),(1,file.clone()));
+    Ok(RoleLock { _file:file, key, owner })
 }
 
 /// A point at which a step can stop (tests inject a stop there, as a crash
@@ -294,20 +290,20 @@ pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn 
     // over with (`memory/swarm/take-over.json`), which a returning node asks
     // for to choose its base. A return in progress keeps its own frozen base
     // (`swarm::changes`), so the copy is made also while returning.
-    if names_me(s) && !role::load(ws).ok().flatten().as_ref().is_some_and(names_me) {
+    let incoming_term=answer_term(local,s).unwrap_or(s.highest_term);
+    if names_me(s) && !role::load(ws).ok().flatten().as_ref().is_some_and(|old|names_me(old) && answer_term(local,old)==Some(incoming_term)) {
+        // Invalidate earlier evidence before any promotion work (F5). If a
+        // full disk prevents this write, the route's term check still gives
+        // explicit unknown evidence for the serving term.
+        let unknown=super::changes::promotion_manifest(ws,incoming_term,&[]);
+        if let Err(e)=super::changes::save_promotion(ws,&unknown) {tracing::warn!(err=%e,"swarm: promotion evidence is unknown");}
+        super::changes::abandon_end_for_promotion_locked(ws)?;
         match super::clone::copy_base(ws) {
-            Ok(dbs) => {
-                let term = role::verified(local, s).map(|a| a.term).unwrap_or(0);
-                let hashes: std::collections::BTreeMap<String, String> = dbs
-                    .into_iter()
-                    .filter_map(|db| super::receive::content_sha256(&ws.join(super::clone::BASE_DIR).join(db)).ok().map(|h| (db.to_string(), h)))
-                    .collect();
-                let body = serde_json::json!({ "term": term, "hashes": hashes });
-                if let Err(e) = role::write_private(&ws.join(super::changes::TAKE_OVER_FILE), &serde_json::to_vec(&body).unwrap_or_default()) {
-                    tracing::warn!(err = %format!("{e:#}"), "swarm: the take-over hashes could not be recorded");
-                }
-            }
-            Err(e) => tracing::warn!(err = %format!("{e:#}"), "swarm: the promotion copy could not be made"),
+            Ok(dbs)=>{
+                let manifest=super::changes::promotion_manifest(ws,incoming_term,&dbs);
+                if let Err(e)=super::changes::save_promotion(ws,&manifest) {tracing::warn!(err=%e,"swarm: promotion evidence remains unknown");}
+            },
+            Err(e)=>tracing::warn!(err=%e,"swarm: the promotion copy is unknown for this term"),
         }
     }
     if let Err(np) = role::writes_with_stored(local, s) {
@@ -391,7 +387,9 @@ pub fn leave_wal(ws: &Path) -> Vec<&'static str> {
 /// holds the role lock: the returning state and the write marks cleared
 /// (the receiver accepts clones again), the role file rewritten.
 pub fn end_return_locked(ws: &Path, local: &Local) -> Result<()> {
-    for f in [RETURNING_FILE, WROTE_FILE] {
+    let still_primary=role::load(ws).ok().flatten().and_then(|s|role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str()));
+    let files=if still_primary {vec![RETURNING_FILE]} else {vec![RETURNING_FILE,WROTE_FILE]};
+    for f in files {
         match std::fs::remove_file(ws.join(f)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

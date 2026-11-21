@@ -284,6 +284,11 @@ impl<'a> Sender<'a> {
                     remove_db_files(&candidate);
                     self.transfer.copy_local(&path, &candidate, self.limit).await?;
                     fold_log(&candidate).await?;
+                    // Native row identities are shared data too (F9). Stamp
+                    // the completed local snapshot before hashing or sending.
+                    let local = super::role::Local::load(&self.ws)?;
+                    super::changes::stamp_native_origins(&candidate, &super::changes::identity(&self.ws, &local.node)).await?;
+                    fold_log(&candidate).await?;
                     let sha = super::receive::content_sha256(&candidate)?;
                     super::store::record_candidate(&self.ws, peer, db, &sha).await?;
                     anyhow::Ok(sha)
@@ -363,6 +368,11 @@ async fn fold_log(candidate: &Path) -> Result<()> {
         .await
         .context("opening the candidate")?;
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut conn).await?;
+    // The installed replica is in DELETE mode. Hash that same single-file
+    // representation, including its journal-mode header bytes, rather than
+    // keeping a WAL-mode candidate whose hash cannot match a promotion copy.
+    let mode:String=sqlx::query_scalar("PRAGMA journal_mode = DELETE").fetch_one(&mut conn).await?;
+    if !mode.eq_ignore_ascii_case("delete"){bail!("the candidate cannot enter rollback-journal mode");}
     conn.close().await.ok();
     if std::fs::metadata(format!("{}-wal", candidate.display())).map(|m| m.len()).unwrap_or(0) > 0 {
         bail!("the candidate's log could not be folded into it");
@@ -387,6 +397,8 @@ pub fn copy_base(ws: &Path) -> Result<Vec<&'static str>> {
     for db in super::shared::shared_names() {
         let replica = ws.join("memory").join(db);
         if replica.exists() {
+            // A live log is not a complete one-file promotion snapshot.
+            if std::fs::metadata(format!("{}-wal",replica.display())).is_ok_and(|m|m.len()>0) {bail!("the promotion snapshot of {db} has an active log");}
             let tmp = dir.join(format!(".{db}.tmp"));
             std::fs::copy(&replica, &tmp)?;
             std::fs::rename(&tmp, dir.join(db))?;

@@ -3094,6 +3094,13 @@ pub struct SwarmConfig {
     /// most (the primary serves during a reconciliation).
     #[serde(default = "d_swarm_reconcile_rate")]
     pub reconcile_rate: u32,
+    /// A primary refusal is retried only this many times before the record
+    /// is put in its return's operator queue (S10 F2).
+    #[serde(default = "d_swarm_reconcile_refusals")]
+    pub reconcile_refusals: u32,
+    /// Time limit for migrating one private reconciliation snapshot.
+    #[serde(default = "d_swarm_base_migrate_timeout")]
+    pub base_migrate_timeout: String,
     /// Package S11: agent runs per return of a node at most; then every
     /// record left waits for the operator.
     #[serde(default = "d_swarm_reconcile_agent_runs")]
@@ -3216,6 +3223,8 @@ fn d_swarm_clone_timeout() -> String {
 fn d_swarm_receive_timeout() -> String {
     "25s".into()
 }
+fn d_swarm_reconcile_refusals() -> u32 { 3 }
+fn d_swarm_base_migrate_timeout()->String {"60s".into()}
 fn d_swarm_reconcile_rate() -> u32 {
     5
 }
@@ -3269,6 +3278,7 @@ pub struct SwarmTiming {
     pub demote_wait: std::time::Duration,
     pub held_every: std::time::Duration,
     pub forward_keep: std::time::Duration,
+    pub base_migrate_timeout: std::time::Duration,
 }
 
 impl SwarmTiming {
@@ -3314,6 +3324,7 @@ impl SwarmConfig {
             demote_wait: parse_duration(&self.demote_wait).context("demote_wait")?,
             held_every: parse_duration(&self.held_every).context("held_every")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
+            base_migrate_timeout: parse_duration(&self.base_migrate_timeout).context("base_migrate_timeout")?,
         })
     }
 
@@ -3329,6 +3340,7 @@ impl SwarmConfig {
     /// The durations' bounds only (the send gate's check, L-1).
     pub fn validate_timing(&self) -> Result<()> {
         let t = self.timing()?;
+        if t.base_migrate_timeout.is_zero(){bail!("base_migrate_timeout must be more than 0");}
         if t.request_timeout >= t.report_every {
             bail!("request_timeout must be shorter than report_every");
         }

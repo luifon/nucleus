@@ -181,6 +181,11 @@ crate::migrate::Migration {
         )",
     ),
 },
+crate::migrate::Migration {
+    version: 9,
+    name: "adr049-s10-second-refusals",
+    step: crate::migrate::Step::Sql("ALTER TABLE change_records ADD COLUMN refusals INTEGER NOT NULL DEFAULT 0; ALTER TABLE held_records ADD COLUMN cannot_undo TEXT"),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per
