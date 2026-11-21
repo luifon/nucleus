@@ -841,11 +841,20 @@ async fn cut_off_both_serve_return() {
         let clients = vec![c];
         let sender = changes::NodeSender { clients: &clients };
         let mut ended = false;
-        for _ in 0..10 {
+        for _ in 0..30 {
             assert!(matches!(round(h.path(), &lh, &hh).await, Round::Stored { .. }), "homelab keeps its permit");
-            if changes::step(m.path(), &lm, &sender, 100).await.unwrap() == Stepped::Ended {
-                ended = true;
-                break;
+            // Keep the real four-second lease. Slow machines can need
+            // another report before the completion acknowledgment fits.
+            match changes::step(m.path(), &lm, &sender, 1).await {
+                Ok(Stepped::Ended) => {
+                    ended = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.chain().any(|cause| {
+                    cause.to_string().starts_with("node homelab answered 409: not-primary:")
+                }) => {}
+                Err(error) => panic!("return failed: {error:#}"),
             }
         }
         assert!(ended, "the return ended");

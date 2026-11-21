@@ -26,7 +26,7 @@ fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
         ("core/src/swarm/state.rs", "leave_wal"), // ADR-049 S4b fix round F4: a worker puts its replicas in rollback-journal mode, under the role lock
         ("core/src/swarm/switch.rs", "to_wal"), // ADR-049 S7: the promotion puts the shared databases in write-ahead-log mode, under the role lock
         ("core/src/swarm/compare.rs", "read_only(true)"), // ADR-049 S10: the comparison reads the base and the current file read-only
-        ("core/src/swarm/changes.rs", "read_only(true)"), // ADR-049 S10: a returning node reads its own file's foreign keys read-only to rewrite open records
+        ("core/src/swarm/changes.rs", "crate::restore_gate::admit_db(path)?"), // ADR-049 S10: origin writes use the restore check; return finalization also holds the role lock
     ];
     let pat = [
         "SqliteConnectOptions",

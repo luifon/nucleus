@@ -405,7 +405,11 @@ impl Protected {
             no_write.push(ws.join("nucleus.toml"));
             no_write.push(ws.join(".env"));
         }
-        let mut no_read = Vec::new();
+        // Older installations can still contain credentials in an export
+        // directory. Retiring its tools leaves those files private.
+        let legacy_exports = ws.join("memory/moved-out");
+        let mut no_read = vec![legacy_exports.clone()];
+        no_write.push(legacy_exports.clone());
         if let Ok(h) = home() {
             no_write.push(h.join(HOOK_DIR));
             no_write.push(h.join(".config/git/hooks"));
@@ -415,15 +419,20 @@ impl Protected {
         }
         // The dashboard's device-cookie key and epoch (ruled 2026-11-20):
         // never read, never written by a session.
-        no_read.push(crate::swarm::push::secret_dir(&cfg.dashboard.totp_secret_file));
-        no_write.push(crate::swarm::push::secret_dir(&cfg.dashboard.totp_secret_file));
+        let push_secrets = crate::swarm::push::secret_dir(&cfg.dashboard.totp_secret_file);
+        no_read.push(push_secrets.clone());
+        no_write.push(push_secrets.clone());
         no_read.push(super::device::key_path(&cfg.dashboard.totp_secret_file));
         no_write.push(super::device::epoch_path(&cfg.dashboard.totp_secret_file));
         let totp = super::totp::expand(&cfg.dashboard.totp_secret_file);
         no_read.push(totp.clone());
         no_read.extend(super::totp::SIDECARS.iter().map(|ext| super::totp::sidecar(&totp, ext)));
         no_read.push(super::totp::temp_path(&totp));
-        let mut secret_dirs: Vec<PathBuf> = totp.parent().map(Path::to_path_buf).into_iter().collect();
+        let mut secret_dirs = vec![push_secrets];
+        if legacy_exports.exists() {
+            secret_dirs.push(legacy_exports);
+        }
+        secret_dirs.extend(totp.parent().map(Path::to_path_buf));
         if let Ok(h) = home() {
             if let Some(d) = h.join(KEY_FILE).parent() {
                 secret_dirs.push(d.to_path_buf());

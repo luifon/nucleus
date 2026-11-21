@@ -307,6 +307,7 @@ async fn calls_on_the_files_approvals_depend_on_are_refused() {
     let d = ws();
     let home = std::env::var("HOME").unwrap();
     let push_key = crate::swarm::push::secret_dir(&ApprovalsConfig::default().dashboard.totp_secret_file).join("instance.json");
+    std::fs::create_dir_all(d.path().join("memory/moved-out/old")).unwrap();
     for (tool, input) in [
         ("Write", json!({"file_path": d.path().join("memory/approvals.db").to_string_lossy()})),
         ("Edit", json!({"file_path": "nucleus.toml", "old_string": "a", "new_string": "b"})),
@@ -324,6 +325,8 @@ async fn calls_on_the_files_approvals_depend_on_are_refused() {
         ("Bash", json!({"command": "grep id /tmp/elsewhere/approvals-key"})),
         // Per-instance dashboard push keys remain unavailable to sessions.
         ("Read", json!({"file_path": push_key.to_string_lossy()})),
+        ("Read", json!({"file_path": d.path().join("memory/moved-out/old/hand-over.key").to_string_lossy()})),
+        ("Bash", json!({"command": "rg --files --follow memory/moved-out"})),
         ("Write", json!({"file_path": push_key.to_string_lossy()})),
         ("Bash", json!({"command": format!("cat {}", push_key.display())})),
         ("Bash", json!({"command": format!("cp {} /tmp/k", push_key.display())})),

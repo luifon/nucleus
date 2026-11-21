@@ -13075,3 +13075,20 @@ The bounded inputs also avoid the existing guard helper's early `grep -q`
 pipe closure, which printed `Broken pipe` in S13's commit hook; no guard
 code or user settings were changed. The final notes delta is checked again
 before committing. Scratch logs are removed at the end as requested.
+
+## Joining operator notices and retiring the manual move
+
+The S13 dashboard routes keep the existing route classes and add their
+own entries to the snapshot. Display telemetry is bounded and optional
+for the report that carries the current role state. A separate bounded
+notice step leaves the report loop free to renew permissions. Notices
+write keyed queue entries using the existing gate. The bot's existing
+socket wrapper sends those entries. The decider's authenticated push
+subscription and durable outage delivery stay on the decider.
+
+Migration 13 adds the S13 notice and event tables after the S10 and S11
+journals. The decider reads older state and writes format 3. The approvals
+hook and runner sandboxes protect the push subscription credentials and
+any credential files left by the retired export. S8 removes the old move
+commands, standby routing and the readers that implemented them. The
+signed session, clone, task and return routes retain their existing uses.

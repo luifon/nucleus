@@ -403,6 +403,20 @@ async fn the_permit_is_measured_from_the_send_and_a_slow_decider_gives_none() {
     assert_eq!(f.permit(0), Err(Refusal::Expired { term: 2 }));
 }
 
+#[tokio::test]
+async fn damaged_notice_state_does_not_prevent_a_new_role_answer() {
+    let f = fx();
+    let notices = f.ws.path().join("memory/swarm/operator-alerts.json");
+    std::fs::create_dir_all(notices.parent().unwrap()).unwrap();
+    std::fs::write(&notices, b"broken notice state").unwrap();
+
+    assert_eq!(
+        reporter(&f, &fake(&f)).round(true).await.unwrap(),
+        Round::Stored { primary: Some("node-a".into()), term: 1 }
+    );
+    assert_eq!(std::fs::read(notices).unwrap(), b"broken notice state");
+}
+
 /// Answers that must not be stored, and a failed request that keeps the
 /// stored answer (which expires by itself).
 #[tokio::test]

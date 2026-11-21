@@ -376,7 +376,12 @@ mod tests {
     async fn swarm_dashboard_items_never_repeat_in_the_daily_digest() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = NeedsYouConfig::default();
-        let swarm = || vec![Entry::new(Pending::Swarm { state: "SWARM NOTICE".into() }), Entry::new(Pending::SwarmReturn { records: 2 })];
+        let swarm = || {
+            vec![
+                Entry::new(Pending::Swarm { state: "SWARM NOTICE".into() }),
+                Entry::new(Pending::SwarmReturn { id: 9, records: 2, kept: 1 }),
+            ]
+        };
         let only: Vec<Box<dyn Source>> = vec![Box::new(Fixed(swarm()))];
         for day in ["2026-11-14", "2026-11-15"] {
             assert_eq!(tick(tmp.path(), &cfg, Some(URL), &only, &at(day, "09:00")).await.unwrap(), Outcome::Empty);

@@ -208,8 +208,32 @@ impl Reporter<'_> {
         rs.last_attempt_wall = Some(self.clock.wall_ms());
         save_state(&self.ws, &rs)?;
         let list_version = stored.as_ref().and_then(|s| role::verified(&self.local, s).ok()).map(|a| a.list_version);
+        // Display telemetry must not prevent a report from renewing the
+        // term or from telling the decider that this node is returning.
+        let telemetry = tokio::time::timeout(t.request_timeout, async {
+            tokio::join!(
+                super::notices::local_status(&self.ws, &self.local, &state),
+                super::notices::clone_info(&self.ws),
+            )
+        }).await;
+        let (operator, clone) = match telemetry {
+            Ok((operator, clone)) => (
+                operator.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "swarm report: operator status unavailable");
+                    Default::default()
+                }),
+                clone.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "swarm report: clone status unavailable");
+                    Default::default()
+                }),
+            ),
+            Err(_) => {
+                tracing::warn!("swarm report: display telemetry exceeded its time limit");
+                Default::default()
+            }
+        };
         let report = Report {
-            operator: super::notices::local_status(&self.ws, &self.local, &state).await?,
+            operator,
             node: self.local.node.clone(),
             instance_kind: self.local.instance,
             seq,
@@ -218,7 +242,7 @@ impl Reporter<'_> {
             state,
             term_seen: stored.as_ref().map(|s| s.highest_term).unwrap_or(0),
             list_version,
-            clone: super::notices::clone_info(&self.ws).await?,
+            clone,
             want_validity_ms: super::long_act::wanted(&self.ws, self.clock),
             reconciling,
         };
@@ -416,6 +440,7 @@ pub async fn run(ws: &Path) -> Result<()> {
     let mut last_round: Option<std::time::Instant> = None;
     // Package S7: a sequence a crash left unfinished is completed at start.
     super::switch::kick(ws, &local);
+    let mut notice_step: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         let started = std::time::Instant::now();
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
@@ -445,11 +470,28 @@ pub async fn run(ws: &Path) -> Result<()> {
             }
             Err(e) => eprintln!("swarm report: {e:#}"),
         }
-        if let Err(e) = super::notices::record_events(ws, &local, &clock).await {
-            eprintln!("swarm report: history: {e:#}");
-        }
-        if let Err(e) = super::notices::step(ws, &local, &clock).await {
-            eprintln!("swarm report: notices: {e:#}");
+        if notice_step.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            if let Some(previous) = notice_step.take() {
+                if let Err(error) = previous.await {
+                    tracing::warn!(%error, "swarm report: operator notice task ended");
+                }
+            }
+            let (ws, local) = (ws.to_path_buf(), local.clone());
+            let limit = t.act_max;
+            notice_step = Some(tokio::spawn(async move {
+                let clock = swarm_proto::clock::SystemClock;
+                let work = async {
+                    if let Err(error) = super::notices::record_events(&ws, &local, &clock).await {
+                        tracing::warn!(%error, "swarm report: operator history unavailable");
+                    }
+                    super::notices::step(&ws, &local, &clock).await
+                };
+                match tokio::time::timeout(limit, work).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "swarm report: operator notice failed"),
+                    Err(_) => tracing::warn!("swarm report: operator notices exceeded their time limit"),
+                }
+            }));
         }
         tokio::time::sleep(t.report_every.saturating_sub(started.elapsed())).await;
     }
