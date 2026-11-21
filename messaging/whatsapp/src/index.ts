@@ -27,7 +27,7 @@ import { loadConfig, normalizeSenderId, type Config } from "./config.js";
 import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction_lock.js";
 import { INTAKE_HANDLED, ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
-import { enterInstance, requireInstanceCheck } from "./instance.js";
+import { enterInstance, requireInstanceCheck, whatsappAuthDir } from "./instance.js";
 import { botTransport } from "./file_transport.js";
 import { FakeTransport } from "./fake_transport.js";
 import { WhatsAppBeat } from "./swarm_beat.js";
@@ -102,7 +102,7 @@ import { JobStore, JOBS_TMUX_SESSION, startJob, withQuickWindow } from "./jobs.j
 import { DocStore } from "./docstore.js";
 import { makeVaultManifestHook } from "./docstore_vault.js";
 import { transcribe } from "./transcribe.js";
-import { GroupAllowlist, pickOperatorDm, resolveQueuedTarget } from "./target_policy.js";
+import { testGroupSocketOptions, redirectTestTarget, acceptsInboundTarget, acceptsRetryTarget, isTestGroupSelfMessage, GroupAllowlist, pickOperatorDm, resolveQueuedTarget } from "./target_policy.js";
 import { handleBrainDump, sweepExpiredPlans, type BraindumpDeps } from "./braindump_flow.js";
 import {
   CHAT_KEY,
@@ -145,17 +145,23 @@ let abortedForPermit = false;
 /** S3-04: the send gate for the socket's own sends (presence, media
  *  re-upload, group leave); set at start. */
 let socketGate: wa.Gate | null = null;
+/** Only set for the explicit test-group transport. */
+let testGroupConfig: Config | null = null;
 
 /** Presence on the current connection; nothing while the link is down.
  *  Handlers that outlive a reconnect (a long transcription, the plan
  *  sweep) must not use the socket they were created with. */
 async function livePresence(state: "recording" | "composing" | "paused" | "available" | "unavailable", chatId: string): Promise<void> {
-  await wa.sendPresence(liveSock, socketGate, state, chatId);
+  const target = testGroupConfig ? redirectTestTarget(chatId, testGroupConfig) : chatId;
+  if (target) await wa.sendPresence(liveSock, socketGate, state, target);
 }
 
 /** Media re-upload request (an expired media URL) on the current
  *  connection. */
 function liveReupload(msg: WAMessage): Promise<WAMessage> {
+  if (testGroupConfig && !acceptsInboundTarget(testGroupConfig, msg.key.remoteJid, extractText(msg))) {
+    return Promise.reject(new Error("test group transport refused a foreign reupload"));
+  }
   const sock = liveSock;
   if (!sock) return Promise.reject(new Error("Connection Closed (no live socket)"));
   return wa.reuploadMedia(sock, socketGate, msg);
@@ -420,6 +426,8 @@ async function main() {
   // ADR-049 §6 step 2: a test instance starts only when `nucleus instance
   // check` passes (every outward action off, its paths inside the root).
   requireInstanceCheck(config.testInstance, config.nucleusBin, workspaceRoot);
+  testGroupConfig = config.testWhatsApp.mode === "group" ? config : null;
+  if (testGroupConfig) groupAllowlist = new GroupAllowlist(config);
   const scriptedDevice=config.fakeScript?new FakeTransport(workspaceRoot,config.fakeScript):null;
   scriptedDevice?.startScript();
   const roleSettings=readSettings(workspaceRoot);
@@ -591,7 +599,7 @@ async function main() {
       format: formatReply,
       outboundTarget: (chatId) => chatId,
       presence: (chatId, state) => {
-        void wa.sendPresence(liveSock, socketGate, state, chatId);
+        void livePresence(state, chatId);
       },
       log: {
         info: (o, m) => log.info(o, `whatsapp: ${m}`),
@@ -879,7 +887,7 @@ async function connect(bot: Bot): Promise<void> {
   let sock:WASocket;
   if(bot.fake){sock=bot.fake.connect();}
   else {
-  const authDir = path.join(config.workspaceRoot, "messaging/whatsapp/auth");
+  const authDir = whatsappAuthDir(config.workspaceRoot, config.testWhatsApp);
   fs.mkdirSync(authDir, { recursive: true });
   const { state, saveCreds:save } = await useMultiFileAuthState(authDir);
   saveCreds=save;
@@ -897,6 +905,7 @@ async function connect(bot: Bot): Promise<void> {
   log.info({ version, source, err: resolved.error }, "whatsapp: protocol version");
 
   sock = await wa.openSocket({
+    ...testGroupSocketOptions(config),
     version,
     auth: {
       creds: state.creds,
@@ -908,7 +917,12 @@ async function connect(bot: Bot): Promise<void> {
     logger: baileysLogger as any,
     // Retry requests for our messages are answered from the stored content;
     // undefined (not stored) leaves the retry unanswered.
-    getMessage: async (key) => sent.get(key.id),
+    getMessage: async (key) => {
+      const stored = sent.lookup(key.id);
+      if (!stored || !acceptsRetryTarget(config, key.remoteJid, stored.jid,
+          extractText({ message: stored.message } as WAMessage))) return undefined;
+      return stored.message;
+    },
     msgRetryCounterCache,
     ...(readSettings(config.workspaceRoot)?.enabled?{connectTimeoutMs:readSettings(config.workspaceRoot)!.whatsappConnectTimeoutMs}:{}),
   },(maxMs,key)=>swarmPermit(config.workspaceRoot,roleClock,maxMs,key),readSettings(config.workspaceRoot)?.whatsappConnectTimeoutMs??30_000);
@@ -930,7 +944,7 @@ async function connect(bot: Bot): Promise<void> {
       // Render to terminal as ASCII (small enough to fit) AND save as PNG, then
       // open the PNG in the system image viewer for a clean scan target.
       qrcodeTerminal.generate(qr, { small: true });
-      const qrPath = path.join(config.workspaceRoot, "messaging/whatsapp/auth/qr.png");
+      const qrPath = path.join(authDir, "qr.png");
       qrcodeImg
         .toFile(qrPath, qr, { width: 512, margin: 4, errorCorrectionLevel: "M" })
         .then(() => {
@@ -1078,9 +1092,10 @@ async function connect(bot: Bot): Promise<void> {
       await incoming.push(type,messages);return;
     }
     if (type !== "notify") return;
-    // ADR-036: every message's arrival, stamped before any await.
-    for (const [m, a] of stampBatch(messages, (x) => x.messageTimestamp)) arrivals.set(m, a);
-    for (const msg of messages) {
+    const accepted = messages.filter((m) => acceptsInboundTarget(config, m.key.remoteJid, extractText(m)));
+    // Filter before any logging, LID lookup, stamping or database write.
+    for (const [m, a] of stampBatch(accepted, (x) => x.messageTimestamp)) arrivals.set(m, a);
+    for (const msg of accepted) {
       await handleMessage(sock, msg, bot).catch((e) => {
         log.error({ err: e?.message }, "whatsapp: handler failed");
       });
@@ -1093,6 +1108,7 @@ async function connect(bot: Bot): Promise<void> {
   wa.onEvent(sock,"messages.update", (updates) => {
     if(roleStopping||liveSock!==sock)return;
     for (const u of updates) {
+      if (!acceptsInboundTarget(config, u.key?.remoteJid)) continue;
       const status = (u.update as { status?: number } | undefined)?.status;
       if (u.key?.fromMe && u.key.id && typeof status === "number" && status >= 2) {
         drain.onServerAck(u.key.id);
@@ -1121,6 +1137,8 @@ async function waitForPermitAfterAbort(workspaceRoot: string, bin: string): Prom
 let legacyGroupCleanupStarted = false;
 
 async function runLegacyGroupCleanup(bot: Bot): Promise<void> {
+  // Copied live rows must never make a test device leave another group.
+  if (bot.config.testWhatsApp.mode === "group") return;
   const r = await cleanupLegacyGroups({
     store: bot.workStore,
     api: {
@@ -1162,7 +1180,7 @@ async function runLegacyGroupCleanup(bot: Bot): Promise<void> {
 async function resolveAllowlist(sock: WASocket, config: Config): Promise<void> {
   // Configured JIDs apply at once; configured names need the group list.
   groupAllowlist = new GroupAllowlist(config);
-  const requested = config.allowedGroupNames.length + config.brainDumpGroupNames.length;
+  const requested = config.testWhatsApp.mode === "group" ? 0 : config.allowedGroupNames.length + config.brainDumpGroupNames.length;
   if (requested === 0) {
     log.info({ allowedJids: Object.fromEntries(groupAllowlist.roles) }, "whatsapp: allowlist resolved (no group lookups needed)");
     return;
@@ -1292,7 +1310,7 @@ async function isSenderAllowed(
 async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<void> {
   const { config, store } = bot;
   const chatId = msg.key.remoteJid;
-  if (!chatId) return;
+  if (!chatId || !acceptsInboundTarget(config, chatId, extractText(msg))) return;
 
   if (config.discoverMode) {
     const preview = extractText(msg).slice(0, 80);
@@ -1324,7 +1342,7 @@ async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<
   if (kind === "group" && !chatId.endsWith("@g.us")) return;
 
   // 3. Don't reply to ourselves — would loop. Silent skip, not a warn.
-  if (msg.key.fromMe) return;
+  if (msg.key.fromMe && !isTestGroupSelfMessage(config, chatId, msg.key.fromMe, extractText(msg))) return;
 
   if (kind === "group") {
     // 4G. Per-sender allowlist. Pre-bot-number-split this gate didn't exist
@@ -1334,7 +1352,7 @@ async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<
     //     anyone who creates a group with the same name as one of yours and
     //     adds the bot could spam it.
     const participant = msg.key.participant ?? "";
-    const senderOk = await isSenderAllowed(sock, participant, config.allowedSenders);
+    const senderOk = isTestGroupSelfMessage(config, chatId, msg.key.fromMe, extractText(msg)) || await isSenderAllowed(sock, participant, config.allowedSenders);
     if (!senderOk) {
       log.warn(
         { chatId, participant },
@@ -1725,6 +1743,8 @@ function extractText(msg: WAMessage): string {
   if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
   if (m.imageMessage?.caption) return m.imageMessage.caption;
   if (m.videoMessage?.caption) return m.videoMessage.caption;
+  const document = m.documentMessage ?? m.documentWithCaptionMessage?.message?.documentMessage;
+  if (document?.caption) return document.caption;
   return "";
 }
 

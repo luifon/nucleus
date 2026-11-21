@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolvePersona } from "./persona.js";
 import { textsFrom } from "./texts.js";
-import { markedTest } from "./instance.js";
+import { markedTest, readInstanceWhatsApp, type InstanceWhatsApp } from "./instance.js";
 
 /** Minimal TOML reader — supports tables (dotted names nest), arrays of
  * tables (`[[a.b]]`), scalars, single-line AND multi-line string arrays.
@@ -228,11 +228,13 @@ export interface Config {
    *  links in issue-pipeline notices; null when unset. */
   publicUrl: string | null;
   /** ADR-049 §6 step 2: `[instance] test = true` in nucleus.toml. The bot
-   *  opens no WhatsApp connection and writes outbound messages to a file
+   *  defaults to no WhatsApp connection and writes outbound messages to a file
    *  (instance.ts). */
   testInstance: boolean;
   /** S9: local scripted transport, allowed only in a marked test instance. */
   fakeScript?:string;
+  /** Closed-by-default, explicit test-group transport (ADR-049 S14). */
+  testWhatsApp: InstanceWhatsApp;
 }
 
 export type { Config as default };
@@ -318,6 +320,7 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     // 1.0 parsing, fail closed), not this file's minimal parser (review F1).
     testInstance,
     ...(fakeScript?{fakeScript}:{}),
+    testWhatsApp: readInstanceWhatsApp(workspaceRoot),
   };
 }
 

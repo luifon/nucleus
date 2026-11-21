@@ -12138,3 +12138,106 @@ out and restored afterward, passed **347, skipped 5, failed 0** (352 total,
 staged diff passed `tools/check-secrets.sh`; `git diff --cached --check`
 was clean. The final tree's complete core run under load is also recorded
 with the later C7 review fixes, after these repetition proofs.
+
+## Test-instance WhatsApp group transport
+
+S14's final acceptance runs need a narrow exception to the default file
+transport. `[instance] test = true` still defaults to file and makes no
+connection. Group mode additionally requires `whatsapp_transport = "group"`,
+`allow_real_whatsapp_to_test_group = true`, an own valid instance prefix,
+and `NUCLEUS_TEST_WHATSAPP_GROUP_JID` in that instance's untracked `.env`.
+No process-level group override is read. Live instances refuse even partial
+test-group settings. The shared fixture `core/fixtures/instance-whatsapp-cases.json`
+is read by Rust and TypeScript; its identifiers are invented and split.
+
+`redirectTestTarget` in `target_policy.ts` is the one redirect: `dm`, the
+primary operator's phone/JID and known operator LIDs become the selected
+group; that same group is allowed; every other contact, group or name is
+refused, including other contacts in the copied DM allowlist. The outbound
+drain calls `resolveQueuedTarget`; `send.ts` calls `sendToAllowedTarget`;
+`ack.ts` and `enqueue-media.ts` call `enqueueRefusal` before queueing and the
+drain checks again. `prepareTestGroupSend` prefixes visible text or media
+captions with `[Nucleus test <instance prefix>] `. Unsupported unlabelled
+message kinds fail closed. There is no new raw socket call. These existing
+send and presence call sites can join the main branch's socket wrapper;
+none needs an additional wrapper at join.
+
+The socket's `shouldIgnoreJid`, supplied by `testGroupSocketOptions`,
+drops foreign chat stanzas before decoding. Application guards also
+discard foreign inbound messages before discovery, logging, LID
+lookup, arrival stamping, deduplication or application storage. Updates and
+retry requests for foreign chats are also ignored. Retry content must match
+the selected chat and carry a test-instance prefix. Messages from any test
+instance's prefix are ignored to prevent loops between linked test devices.
+The operator's own unprefixed group input is accepted even when WhatsApp
+marks it `fromMe`; normal group persona/session and participant membership
+rules remain. Copied legacy-group cleanup never runs in group mode, so it
+cannot leave a real group on the copied database's instructions.
+
+The instance-check WhatsApp row is **ON**, prints only the first three and
+last four characters of the group id with an ellipsis, and is admitted only as this
+explicit one-group exception. All other instance checks still apply.
+Credentials live in `<test root>/.nucleus/whatsapp-group-auth`, a new owned
+0700 folder inside that instance. Linked auth parents and credential files (including hard links) are refused. Existing
+live auth is neither read nor copied into it. Stop closes the socket with
+`end`, never `logout`.
+
+### Messaging changes for the wrapper join
+
+- `config.ts`: `Config`/`loadConfig` carry the validated transport.
+- `instance.ts`: `instanceWhatsApp`/`readInstanceWhatsApp` validate switches and the private target; `whatsappAuthDir` checks the auth folder; `resolveInstance` refuses live/partial settings.
+- `target_policy.ts`: `redirectTestTarget`, `prepareTestGroupSend`, `sendToAllowedTarget`, `testGroupSocketOptions`, `acceptsInboundTarget`, `acceptsRetryTarget`, `isTestGroupSelfMessage`, and existing resolution/enqueue/group-list functions enforce the one-group boundary.
+- `file_transport.ts`: `botTransport` chooses file/live/group and applies the visible prefix before the existing send.
+- `index.ts`: `main`, `connect`, `handleMessage`, `resolveAllowlist`, `livePresence`, `liveReupload`, `runLegacyGroupCleanup` and `extractText` wire the existing socket to the policy and private credentials.
+- `send.ts`: `main` checks the group target before connecting, uses private auth and sends through the policy callback.
+- `test_group_transport.test.ts`: fake send/drain/inbound/auth checks and the shared fixtures; no WhatsApp connection.
+
+### Operator steps for the acceptance devices
+
+These steps are for the operator; no device was linked and no message was
+sent during this package. Documentation read on 2026-11-20:
+[create a group](https://faq.whatsapp.com/3242937609289432/?cms_platform=android&locale=en_US),
+[mute a group](https://faq.whatsapp.com/694350718331007/?cms_platform=android&locale=en_US),
+and [linked devices](https://faq.whatsapp.com/378279804439436/?cms_platform=android&locale=en_US).
+
+1. On the operator's own WhatsApp account, create an acceptance group using
+   “Add members later”; verify its participant list contains only the
+   operator. Open the group's notification controls and mute messages and
+   calls with the Always option. Obtain its group JID through the operator's
+   trusted account tooling; an invite URL is not a JID.
+2. On each test device, use only its own test root, databases, private `.env`
+   and non-live `NUCLEUS_LAUNCHD_PREFIX`. Put the group JID in
+   `NUCLEUS_TEST_WHATSAPP_GROUP_JID`; set the two switches above under its
+   existing `[instance] test = true`. Install matching core and bot builds.
+   Never copy the live device's WhatsApp auth folder. Check the linked-device
+   budget required by the takeover runbook before linking another device.
+3. Run `nucleus instance check` in that test root. Check its ON WhatsApp row
+   names the shortened intended group and every other row/path passes.
+   Start the test bot from that same root; scan its QR through the phone's
+   Linked devices controls. The credentials must appear only under that
+   test root's `.nucleus/whatsapp-group-auth`.
+4. Run the final S14 acceptance scenarios through that group. Confirm each
+   output has the correct test-instance prefix; a DM or another chat must
+   produce no handled/stored input and no outgoing reply there. Stop through
+   the normal bot stop path, which closes the socket. To return to file
+   transport, stop it, remove the two group switches and private group key,
+   and recheck before restarting.
+
+### Verification
+
+The Rust instance and tree-invariant filter passed **34/34** (including
+three new group tests and all 20 shared configuration cases). The bot
+build passed; its final complete suite passed **354, skipped 5, failed 0**
+(359 total, 90.14 seconds). The seven new fake tests have five- or ten-second
+limits; the suite has a 120-second per-test and 1,800-second outer limit.
+The socket-ignore callback, direct send, drain, ack/media enqueue decisions,
+text/media prefixes, foreign inbound/retry rejection, live refusal and
+private auth/link rules run without a real socket. Rust instance/invariant
+filters have a 300-second outer limit. Staged secret and whitespace checks
+passed.
+
+For a live instance, install matching core and bot builds and leave both
+test-group switches and the private group variable absent. No database
+migration or live auth-folder change is needed.
+Real linking, device budget, group membership/mute state and final S14 runs
+remain operator checks; this package makes none of them itself.

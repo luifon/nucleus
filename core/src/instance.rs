@@ -1,7 +1,7 @@
 //! The test instance (ADR-049 §6 step 2).
 //!
 //! A test instance is a complete Nucleus instance that runs on another
-//! machine with a copy of the live databases. It must act on nothing real.
+//! machine with a copy of the live databases. It defaults to acting on nothing real.
 //! `[instance] test = true` in `nucleus.toml` marks it. Without the setting
 //! nothing in this module changes behaviour, except that `nucleus instance
 //! check` prints its report.
@@ -18,8 +18,9 @@
 //!   started in a root of the other kind, and in a test instance runs the
 //!   check and moves the process to the instance's own tmux server. The
 //!   WhatsApp package does the same in `messaging/whatsapp/src/instance.ts`;
-//! - the WhatsApp bot opens no connection and writes the messages it would
-//!   send to a file (`messaging/whatsapp/src/file_transport.ts`).
+//! - by default the WhatsApp bot opens no connection and writes outgoing
+//!   messages to a file; S14 permits one explicitly confirmed test group
+//!   with a separate device/auth folder (`messaging/whatsapp/src/file_transport.ts`).
 //!
 //! Whether a folder is a test instance is read from its `nucleus.toml`
 //! ([`marked_test`]). Only a clean "false or absent" is a live instance: a
@@ -48,6 +49,91 @@ pub struct InstanceConfig {
     /// This instance is a test instance (ADR-049 §6 step 2). Default false.
     #[serde(default)]
     pub test: bool,
+    /// S14's explicit, default-closed real WhatsApp exception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whatsapp_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_real_whatsapp_to_test_group: Option<bool>,
+}
+
+pub const TEST_GROUP_ENV: &str = "NUCLEUS_TEST_WHATSAPP_GROUP_JID";
+const WHATSAPP_SETTINGS_RULE: &str = "WhatsApp transport settings";
+pub const TEST_GROUP_AUTH: &str = ".nucleus/whatsapp-group-auth";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhatsAppMode { Live, File, Group(String) }
+
+fn valid_test_group_jid(jid: &str) -> bool {
+    if jid.len() > 100 { return false; }
+    let Some(head) = jid.strip_suffix("@g.us") else { return false; };
+    let mut parts = head.split('-');
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c|c.is_ascii_digit());
+    parts.next().is_some_and(digits) && parts.next().is_none_or(digits) && parts.next().is_none()
+}
+
+/// Mirrored by instance.ts and one shared fixture file. A live instance
+/// refuses even a partial test-group setting; a test defaults to file.
+pub fn whatsapp_mode(test: bool, transport: Option<&str>, confirmed: Option<bool>, group: Option<&str>, prefix: Option<&str>) -> Result<WhatsAppMode, String> {
+    let group = group.map(str::trim).filter(|s|!s.is_empty());
+    if !test {
+        if transport.is_some() || confirmed.is_some() || group.is_some() {
+            return Err("test WhatsApp group settings are refused in a live instance".into());
+        }
+        return Ok(WhatsAppMode::Live);
+    }
+    if transport.is_none() || transport == Some("file") {
+        if confirmed == Some(true) || group.is_some() {
+            return Err("test group settings require whatsapp_transport = group and explicit confirmation".into());
+        }
+        return Ok(WhatsAppMode::File);
+    }
+    let Some(group) = group.filter(|g|valid_test_group_jid(g)) else {
+        return Err("group transport requires a group JID in this instance's .env and allow_real_whatsapp_to_test_group = true".into());
+    };
+    if transport != Some("group") || confirmed != Some(true) {
+        return Err("group transport requires a group JID in this instance's .env and allow_real_whatsapp_to_test_group = true".into());
+    }
+    if let Some(why) = prefix_problem(prefix) { return Err(why); }
+    Ok(WhatsAppMode::Group(group.into()))
+}
+
+fn whatsapp_mode_at(root: &Path) -> Result<WhatsAppMode> {
+    let config: InstanceConfig = match std::fs::read_to_string(root.join("nucleus.toml")) {
+        Ok(text) => {
+            let doc: toml::Value = toml::from_str(&text)?;
+            doc.get("instance").cloned().map(toml::Value::try_into).transpose()?.unwrap_or_default()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => InstanceConfig::default(),
+        Err(e) => return Err(e.into()),
+    };
+    whatsapp_mode(config.test, config.whatsapp_transport.as_deref(), config.allow_real_whatsapp_to_test_group,
+        env_file_value(&root.join(".env"), TEST_GROUP_ENV).as_deref(), instance_prefix(root).as_deref()).map_err(anyhow::Error::msg)
+}
+
+fn test_group_auth_safe(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !inside(root, &root.join(TEST_GROUP_AUTH)) { return false; }
+    for (path, private) in [(root.join(".nucleus"), false), (root.join(TEST_GROUP_AUTH), true)] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_dir() || m.file_type().is_symlink() || m.uid() != unsafe { libc::geteuid() }
+                || (private && m.mode() & 0o077 != 0) => return false,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return false,
+            _ => {},
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join(TEST_GROUP_AUTH)) {
+        for entry in entries {
+            let Ok(entry) = entry else {return false};
+            let Ok(m) = std::fs::symlink_metadata(entry.path()) else {return false};
+            if !m.is_file() || m.file_type().is_symlink() || m.uid() != unsafe {libc::geteuid()} || m.nlink()!=1 {return false;}
+        }
+    } else if root.join(TEST_GROUP_AUTH).exists() {return false;}
+    true
+}
+
+fn short_test_group(group: &str) -> String {
+    let head=group.split('@').next().unwrap_or("");
+    format!("{}…{}@g.us",&head[..head.len().min(3)],&head[head.len().saturating_sub(4)..])
 }
 
 /// True when `<root>/nucleus.toml` sets `[instance] test = true`, or exists
@@ -416,6 +502,8 @@ pub enum State {
     /// Allowed in a test instance: nodes work only with other test
     /// instances (`crate::node::sign`, `crate::node::client`).
     TestPeersOnly,
+    /// Explicitly allowed one-group exception, rendered ON, never a general live switch.
+    TestGroup,
     On,
 }
 
@@ -426,7 +514,7 @@ impl State {
             State::File => "file",
             State::Scratch => "scratch",
             State::TestPeersOnly => "test peers only",
-            State::On => "ON",
+            State::On | State::TestGroup => "ON",
         }
     }
 }
@@ -457,7 +545,7 @@ impl Report {
     /// False when the process mixes kinds of roots, or in a test instance
     /// with an action ON or a path refused.
     pub fn passes(&self) -> bool {
-        self.paths.iter().filter(|p| p.name == ROOT_KIND).all(|p| p.ok)
+        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE).all(|p| p.ok)
             && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
@@ -482,7 +570,7 @@ impl Report {
             s.push_str(if self.passes() {
                 "\nResult: the test instance may start.\n"
             } else {
-                "\nResult: the test instance may NOT start; turn off every action marked ON and fix every path marked REFUSED.\n"
+                "\nResult: the test instance may NOT start; turn off every unapproved action marked ON and fix every path marked REFUSED; the explicitly confirmed test-group row is the sole ON exception.\n"
             });
         }
         s
@@ -494,6 +582,9 @@ impl Report {
 #[derive(Debug, Clone)]
 pub struct Inputs {
     pub test: bool,
+    pub whatsapp_transport: Option<String>,
+    pub whatsapp_confirmed: Option<bool>,
+    pub whatsapp_group: Option<String>,
     /// `NUCLEUS_WORKSPACE_ROOT`.
     pub workspace_root: PathBuf,
     /// The folder the command runs in.
@@ -562,6 +653,7 @@ impl Default for Inputs {
     fn default() -> Self {
         Inputs {
             test: false,
+            whatsapp_transport: None, whatsapp_confirmed: None, whatsapp_group: None,
             workspace_root: PathBuf::new(),
             current_dir: None,
             tier2_dir: None,
@@ -600,14 +692,16 @@ impl Default for Inputs {
 pub fn report(i: &Inputs) -> Report {
     let on_off = |on: bool| if on { State::On } else { State::Off };
     let mut actions = Vec::new();
-    actions.push(Action {
-        name: "WhatsApp",
-        state: if i.test { State::File } else { State::On },
-        detail: if i.test {
-            format!("no connection; the outbound queue is written to {}", whatsapp_file(&i.workspace_root).display())
-        } else {
-            "the bot connects when its job runs".into()
-        },
+    let whatsapp = whatsapp_mode(i.test, i.whatsapp_transport.as_deref(), i.whatsapp_confirmed,
+        i.whatsapp_group.as_deref(), i.prefix.as_deref());
+    actions.push(match &whatsapp {
+        Ok(WhatsAppMode::File) => Action { name: "WhatsApp", state: State::File,
+            detail: format!("no connection; the outbound queue is written to {}", whatsapp_file(&i.workspace_root).display()) },
+        Ok(WhatsAppMode::Live) => Action { name: "WhatsApp", state: State::On,
+            detail: "the bot connects when its job runs".into() },
+        Ok(WhatsAppMode::Group(group)) => Action { name: "WhatsApp", state: State::TestGroup,
+            detail: format!("only test group {}; explicit real-service confirmation; device auth in {TEST_GROUP_AUTH}", short_test_group(group)) },
+        Err(why) => Action { name: "WhatsApp", state: State::On, detail: why.clone() },
     });
     actions.push(Action {
         name: "Claude account connectors",
@@ -701,6 +795,12 @@ pub fn report(i: &Inputs) -> Report {
 
     let mut paths = Vec::new();
     let root = &i.workspace_root;
+    paths.push(PathRule { name: WHATSAPP_SETTINGS_RULE, ok: whatsapp.is_ok(),
+        detail: whatsapp.as_ref().err().cloned().unwrap_or_else(||"closed by default; group mode requires all explicit settings".into()) });
+    if matches!(whatsapp, Ok(WhatsAppMode::Group(_))) {
+        paths.push(PathRule { name: "Test WhatsApp device auth", ok: test_group_auth_safe(root),
+            detail: format!("{TEST_GROUP_AUTH}; owned private folder in this instance, no linked folders") });
+    }
     paths.push(PathRule {
         name: ROOT_KIND,
         ok: i.kind_conflict.is_none(),
@@ -975,6 +1075,9 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
     let tier2 = settings.identity.tier2_dir.clone();
     Inputs {
         test: settings.instance.test,
+        whatsapp_transport: settings.instance.whatsapp_transport.clone(),
+        whatsapp_confirmed: settings.instance.allow_real_whatsapp_to_test_group,
+        whatsapp_group: env_file_value(&root.join(".env"), TEST_GROUP_ENV),
         current_dir: std::env::current_dir().ok().map(|c| nearest_root(&c).unwrap_or(c)),
         tier2_dir: (!tier2.as_os_str().is_empty()).then_some(tier2),
         vault_dir: settings.obsidian.vault_dir(),
@@ -1166,6 +1269,9 @@ pub fn gate_under(
     let test = marked_test(&roots.resolved);
     let prefix = instance_prefix(&roots.resolved);
     if !test {
+        // The live gate still does not need the complete settings loader,
+        // but test-group settings must be refused on both kinds of root.
+        whatsapp_mode_at(&roots.resolved)?;
         return Ok(Admitted { test, prefix, root: roots.resolved.clone() });
     }
     if let Some(why) = refused_in_test(command, args) {
@@ -1824,5 +1930,66 @@ mod third_runner_tests {
         std::fs::write(ws.path().join("nucleus.toml"),"[instance]\ntest=true\n").unwrap();
         assert!(crate::runner::opencode::check_endpoint(ws.path(),"https://example.com/v1").is_err());
         assert!(crate::runner::opencode::check_endpoint(ws.path(),"http://127.0.0.1:12345/v1").is_ok());
+    }
+}
+
+
+#[cfg(test)]
+mod whatsapp_group_tests {
+    use super::*;
+    #[test]
+    fn shared_whatsapp_transport_cases() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!("../fixtures/instance-whatsapp-cases.json")).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let mut raw = serde_json::json!({"test":case["test"]});
+            if let Some(v) = case.get("mode") { raw["whatsapp_transport"] = v.clone(); }
+            if let Some(v) = case.get("confirmed") { raw["allow_real_whatsapp_to_test_group"] = v.clone(); }
+            let parsed: std::result::Result<InstanceConfig,_> = serde_json::from_value(raw);
+            let group = case["group_parts"].as_array().map(|v|v.iter().map(|v|v.as_str().unwrap()).collect::<Vec<_>>().join("@"));
+            let result = parsed.map_err(|e|e.to_string()).and_then(|c|whatsapp_mode(c.test,c.whatsapp_transport.as_deref(),c.allow_real_whatsapp_to_test_group,group.as_deref(),case["prefix"].as_str()));
+            let got = match result { Ok(WhatsAppMode::Live)=>"whatsapp",Ok(WhatsAppMode::File)=>"file",Ok(WhatsAppMode::Group(_))=>"group",Err(_)=>"refused" };
+            assert_eq!(got,case["expected"].as_str().unwrap(),"{}",case["name"]);
+        }
+    }
+
+    #[test]
+    fn group_is_on_only_for_its_one_explicit_test_exception() {
+        let t = tempfile::tempdir().unwrap();
+        let mut i = super::tests::passing(t.path());
+        let group = ["12345", "g.us"].join("@");
+        i.whatsapp_transport = Some("group".into()); i.whatsapp_confirmed=Some(true); i.whatsapp_group=Some(group.clone());
+        let report = super::report(&i);
+        let row=report.actions.iter().find(|a|a.name=="WhatsApp").unwrap();
+        assert_eq!(row.state.label(),"ON"); assert_eq!(row.state,State::TestGroup);
+        assert!(!row.detail.contains(&group)); assert!(row.detail.contains('…'));
+        assert!(report.passes(),"{}",report.render());
+        i.discord_token=true; assert!(!super::report(&i).passes(),"no other real-service exception");
+        i.discord_token=false; i.test=false; assert!(!super::report(&i).passes(),"live refuses these settings");
+        i.test=true; i.whatsapp_confirmed=None; assert!(!super::report(&i).passes());
+    }
+
+    #[test]
+    fn live_gate_refuses_test_group_settings_and_auth_never_follows_links() {
+        let t=tempfile::tempdir().unwrap();
+        let group=["12345","g.us"].join("@");
+        std::fs::write(t.path().join("nucleus.toml"),"[instance]\ntest=false\n").unwrap();
+        std::fs::write(t.path().join(".env"),format!("{TEST_GROUP_ENV}={group}\n")).unwrap();
+        let roots=Roots {resolved:t.path().into(),starts:vec![t.path().into()]};
+        assert!(gate("tasks",&[],&roots,&||panic!("the live gate needs no complete settings loader")).is_err());
+        let other=tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(),t.path().join(".nucleus")).unwrap();
+        let mut i=super::tests::passing(t.path());
+        i.whatsapp_transport=Some("group".into());i.whatsapp_confirmed=Some(true);i.whatsapp_group=Some(group);
+        assert!(!report(&i).passes(),"a linked auth parent refuses before a connection");
+        std::fs::remove_file(t.path().join(".nucleus")).unwrap();
+        std::fs::create_dir_all(t.path().join(TEST_GROUP_AUTH)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(t.path().join(TEST_GROUP_AUTH),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside=other.path().join("creds.json");std::fs::write(&outside,"{}").unwrap();
+        let credential=t.path().join(TEST_GROUP_AUTH).join("creds.json");
+        std::os::unix::fs::symlink(&outside,&credential).unwrap();
+        assert!(!report(&i).passes(),"a linked credential also refuses");
+        std::fs::remove_file(&credential).unwrap();std::fs::hard_link(&outside,&credential).unwrap();
+        assert!(!report(&i).passes(),"a credential must not share the live file's inode");
     }
 }

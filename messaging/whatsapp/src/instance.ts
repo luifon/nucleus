@@ -2,7 +2,7 @@
 //
 // `[instance] test = true` in `nucleus.toml` marks a test instance: a
 // complete Nucleus instance on another machine with a copy of the live
-// databases, which must act on nothing real. Mirror of
+// databases, which default to acting on nothing real. Mirror of
 // `nucleus_core::instance` (core/src/instance.rs). In a test instance:
 //
 // - every script resolves its workspace root through `enterInstance`: the
@@ -16,11 +16,12 @@
 //   place that builds a session's arguments);
 // - the bot runs `nucleus instance check` at start and exits when it fails
 //   (`requireInstanceCheck`);
-// - the bot opens no WhatsApp connection: the outbound queue is written to a
+// - by default the bot opens no WhatsApp connection: outbound is written to a
 //   file (file_transport.ts `botTransport`), and the start-up step that
-//   leaves old groups never runs (it runs only on an open connection);
-// - the scripts that open their own connection (send, list-groups, check)
-//   refuse to run (`exitIfTestInstance`).
+//   leaves old groups never runs; S14 permits one explicitly confirmed group
+//   with its own device credentials and visibly prefixed output;
+// - scripts that open their own connection (send, list-groups, check)
+//   refuse to run (`exitIfTestInstance`), except send in confirmed group mode.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -119,6 +120,82 @@ export function prefixProblem(prefix: string | null): string | null {
   return null;
 }
 
+/** Explicit real-service exception for takeover acceptance. The target is
+ *  read only from this instance's .env, never another process's settings. */
+export const TEST_GROUP_ENV = "NUCLEUS_TEST_WHATSAPP_GROUP_JID";
+export type InstanceWhatsApp =
+  | { mode: "file" | "whatsapp"; group: null; confirmed: false; instanceName: null }
+  | { mode: "group"; group: string; confirmed: true; instanceName: string };
+
+export function validTestGroupJid(jid: string): boolean {
+  return jid.length <= 100 && /^[0-9]+(?:-[0-9]+)?@g\.us$/.test(jid);
+}
+
+/** Same cases as core/fixtures/instance-whatsapp-cases.json and Rust. */
+export function instanceWhatsApp(
+  test: boolean, mode: unknown, confirmed: unknown, group: string | null, prefix: string | null,
+): InstanceWhatsApp {
+  group = group?.trim() || null;
+  if (!test) {
+    if (mode !== undefined || confirmed !== undefined || group !== null) {
+      throw new Error("test WhatsApp group settings are refused in a live instance");
+    }
+    return { mode: "whatsapp", group: null, confirmed: false, instanceName: null };
+  }
+  if (confirmed !== undefined && typeof confirmed !== "boolean") throw new Error("allow_real_whatsapp_to_test_group must be a boolean");
+  if (mode === undefined || mode === "file") {
+    if (confirmed === true || group !== null) throw new Error("test group settings require whatsapp_transport = group and explicit confirmation");
+    return { mode: "file", group: null, confirmed: false, instanceName: null };
+  }
+  if (mode !== "group" || confirmed !== true || group === null || !validTestGroupJid(group)) {
+    throw new Error("group transport requires a group JID in this instance's .env and allow_real_whatsapp_to_test_group = true");
+  }
+  const why = prefixProblem(prefix);
+  if (why) throw new Error(why);
+  return { mode: "group", group, confirmed: true, instanceName: prefix! };
+}
+
+/** Strict TOML for the new switches, while preserving the existing marker's
+ *  fail-closed handling of malformed files that name none of these switches. */
+export function readInstanceWhatsApp(root: string, env: NodeJS.ProcessEnv = process.env): InstanceWhatsApp {
+  const group = envFileValue(path.join(root, ".env"), TEST_GROUP_ENV);
+  let doc: Record<string, any> = {};
+  try {
+    doc = parseTomlStrict(fs.readFileSync(path.join(root, "nucleus.toml"), "utf8")) as Record<string, any>;
+  } catch (e) {
+    let text = "";
+    try { text = fs.readFileSync(path.join(root, "nucleus.toml"), "utf8"); } catch { /* marker handles it */ }
+    if (group || /whatsapp_transport|allow_real_whatsapp_to_test_group/.test(text)) throw e;
+  }
+  return instanceWhatsApp(markedTest(root), doc.instance?.whatsapp_transport,
+    doc.instance?.allow_real_whatsapp_to_test_group, group, instancePrefix(root, env));
+}
+
+/** A separate auth folder prevents a copied live auth tree being reused.
+ *  Refuse links before making a directory, including a linked private parent. */
+export function whatsappAuthDir(root: string, mode: InstanceWhatsApp): string {
+  if (mode.mode !== "group") return path.join(root, "messaging/whatsapp/auth");
+  const canonical = fs.realpathSync(root);
+  let current = canonical;
+  for (const name of [".nucleus", "whatsapp-group-auth"]) {
+    current = path.join(current, name);
+    try { fs.mkdirSync(current, { mode: 0o700 }); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+    const st = fs.lstatSync(current);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.()) {
+      throw new Error("the test group's auth path must be an owned directory inside this instance");
+    }
+  }
+  if ((fs.statSync(current).mode & 0o077) !== 0) throw new Error("the test group's auth folder must have mode 0700");
+  for (const name of fs.readdirSync(current)) {
+    const st = fs.lstatSync(path.join(current, name));
+    if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid?.() || st.nlink !== 1) {
+      throw new Error("the test group's auth files must be owned regular files with no links");
+    }
+  }
+  return current;
+}
+
 /** The folder of a test instance's own tmux server (TMUX_TMPDIR). */
 export function tmuxTmpdir(prefix: string): string {
   return path.join("/tmp", `${prefix}.tmux`);
@@ -145,6 +222,8 @@ export function resolveInstance(
   if (conflict) return { ok: false, reason: conflict };
   const test = markedTest(roots.resolved);
   const prefix = instancePrefix(roots.resolved, env);
+  try { readInstanceWhatsApp(roots.resolved, env); }
+  catch (e) { return { ok: false, reason: (e as Error).message }; }
   if (test) {
     const why = prefixProblem(prefix);
     if (why) return { ok: false, reason: why };

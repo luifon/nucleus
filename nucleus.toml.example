@@ -3,8 +3,8 @@
 # in `.env` (gitignored). See `.env.example`.
 
 # A test instance (ADR-049 §6 step 2): a second, complete instance on another
-# machine with a copy of the live databases, which must act on nothing real.
-# With `test = true`: the WhatsApp bot opens no connection and writes each
+# machine with a copy of the live databases, which defaults to acting on nothing real.
+# With `test = true` by default: the WhatsApp bot opens no connection and writes each
 # outbound message to memory/whatsapp-outbound.jsonl; every session starts
 # with the Claude account's connector tools disallowed; and every
 # long-running entry point (bot, dashboard, ticks, node daemon) refuses to
@@ -13,6 +13,11 @@
 # Leave it out (or false) on the live instance.
 # [instance]
 # test = true
+# The S14 acceptance-only exception connects a separate test device and sends
+# only to NUCLEUS_TEST_WHATSAPP_GROUP_JID in this instance's own .env. The
+# WhatsApp check row is ON for that one confirmed group; all other checks apply.
+# whatsapp_transport = "group"
+# allow_real_whatsapp_to_test_group = true
 
 [claude]
 binary = "claude"

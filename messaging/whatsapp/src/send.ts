@@ -19,14 +19,14 @@ import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
-import { enterInstance, exitIfTestInstance } from "./instance.js";
+import { enterInstance, exitIfTestInstance, whatsappAuthDir, requireInstanceCheck } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
 import { SentMessageStore } from "./sent_store.js";
 import path from "node:path";
 import { findNucleusBin, loadConfig } from "./config.js";
 import { refuseUnlessAllowed } from "./caller_guard.js";
-import { enqueueRefusal, GroupAllowlist, isOperatorDm, resolveTarget } from "./target_policy.js";
+import { enqueueRefusal, GroupAllowlist, isOperatorDm, resolveTarget, sendToAllowedTarget, testGroupSocketOptions } from "./target_policy.js";
 import { enterScriptGate } from "./swarm_gate.js";
 
 const log = pino({ level: process.env.NUCLEUS_LOG ?? "info" });
@@ -53,27 +53,29 @@ async function main() {
     process.exit(2);
   }
   // `dm` is the operator's DM (the first WHATSAPP_ALLOWED_DM_JIDS entry).
-  const target = args[0] === "dm" ? ([...config.allowedDmSenders][0] ?? "") : args[0];
+  const target = args[0] === "dm" && config.testWhatsApp.mode !== "group" ? ([...config.allowedDmSenders][0] ?? "") : args[0];
   const message = args.slice(1).join(" ");
   // Only the operator's DM or a configured group, whoever the caller is. A
   // group JID that is not configured by JID may still be a configured group
   // by name: that is decided from the group list once connected.
-  const early = target.endsWith("@g.us") ? null : enqueueRefusal(target, config);
+  const early = config.testWhatsApp.mode === "group" ? enqueueRefusal(target, config) : target.endsWith("@g.us") ? null : enqueueRefusal(target, config);
   if (early) refuseTarget(target, early);
   // Direct sends are for the operator's own terminal only (ADR-033).
   refuseUnlessAllowed("send", "send", config.dbPath);
 
   exitWhileGateClosed(workspaceRoot, "send");
-  // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
-  exitIfTestInstance(instance, "send");
+  // ADR-049 §6 step 2: file is the default; S14 allows one confirmed group.
+  if (config.testWhatsApp.mode === "group") requireInstanceCheck(true, config.nucleusBin, workspaceRoot);
+  else exitIfTestInstance(instance, "send");
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.
   await enterScriptGate("send", workspaceRoot, findNucleusBin(workspaceRoot));
-  const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
+  const authDir = whatsappAuthDir(workspaceRoot, config.testWhatsApp);
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), maxAgeMs: config.link.waVersionMaxAgeMs, log });
 
   const sock = await wa.openScriptSocket({
+    ...testGroupSocketOptions(config),
     version,
     auth: {
       creds: state.creds,
@@ -91,7 +93,7 @@ async function main() {
       const { connection } = update;
       if (connection === "open") {
         try {
-          const groups = isOperatorDm(target, config)
+          const groups = config.testWhatsApp.mode === "group" || isOperatorDm(target, config)
             ? new GroupAllowlist(config)
             : new GroupAllowlist(
                 config,
@@ -107,7 +109,7 @@ async function main() {
           }
 
           log.info({ jid, len: message.length }, "send: dispatching message");
-          const sent = await wa.sendMessage(sock, jid, { text: message }, undefined, "script-gate");
+          const sent = await sendToAllowedTarget(target, { text: message }, config, groups, (to, content) => wa.sendMessage(sock, to, content, undefined, "script-gate"));
           log.info({ id: sent?.key.id, jid }, "send: ok");
           // The bot answers later retry requests for this message from the
           // stored content (sent_store.ts); best-effort.

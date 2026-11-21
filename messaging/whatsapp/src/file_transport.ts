@@ -1,4 +1,4 @@
-// The outbound transport of a test instance (ADR-049 §6 step 2): instead of
+// The default test-instance transport (ADR-049 §6 step 2): instead of
 // a WhatsApp send, each message the drain would send is appended as one JSON
 // line to `memory/whatsapp-outbound.jsonl` (the name `nucleus instance check`
 // prints, core/src/instance.rs WHATSAPP_FILE). The drain then marks the row
@@ -19,6 +19,7 @@ import path from "node:path";
 import type { AnyMessageContent, WAMessage } from "@whiskeysockets/baileys";
 import type { OutboundRow } from "./db.js";
 import { FakeTransport } from "./fake_transport.js";
+import { prepareTestGroupSend, type TestGroupConfig } from "./target_policy.js";
 
 export const OUTBOUND_FILE = "whatsapp-outbound.jsonl";
 
@@ -118,7 +119,7 @@ type Send = (
  *  file in a test instance, the WhatsApp connection otherwise. index.ts
  *  takes the drain's `send`, its file mode and the start from here. */
 export interface Transport {
-  mode: "file" | "whatsapp" | "fake";
+  mode: "file" | "whatsapp" | "fake" | "group";
   fake?:FakeTransport;
   send: Send;
   /** File mode: run `onFileMode` and never `connect`; else `connect`. */
@@ -127,7 +128,7 @@ export interface Transport {
 }
 
 export function botTransport(
-  config: { testInstance: boolean; workspaceRoot: string; fakeScript?:string },
+  config: { testInstance: boolean; workspaceRoot: string; fakeScript?:string } & TestGroupConfig,
   live: { send: Send; connect: () => Promise<void> },
   scriptedDevice?:FakeTransport,
 ): Transport {
@@ -137,6 +138,17 @@ export function botTransport(
     const fake=scriptedDevice??new FakeTransport(config.workspaceRoot,config.fakeScript);
     if(fake.workspaceRoot!==config.workspaceRoot)throw Error("the scripted device must belong to this instance");
     return {mode:"fake",fake,send:fake.send,outboundFile,start:()=>live.connect()};
+  }
+  if (config.testWhatsApp?.mode === "group") {
+    // Validate before the existing connection function can be called.
+    prepareTestGroupSend("dm", { text: "" }, config);
+    return { mode: "group", outboundFile,
+      start: () => live.connect(),
+      send: (jid, content, opts, row) => {
+        const prepared = prepareTestGroupSend(jid, content, config);
+        return live.send(prepared.jid, prepared.content, opts, row);
+      },
+    };
   }
   if (config.testInstance) {
     const send = fileSender(outboundFile);
