@@ -27,7 +27,13 @@ pub enum Request {
     Lock,
     /// Log in for `reference` in the broker's own browser and return the
     /// storage state.
-    Login { reference: String },
+    Login {
+        reference: String,
+        /// ADR-049 S3 fix round, S3-07: the act's maximum; the broker ends
+        /// the login at it (absent: no limit, an older client).
+        #[serde(default)]
+        limit_ms: Option<u64>,
+    },
     /// Return the value of `reference` to a registered executable running
     /// as the reference's consumer OS user.
     Value { reference: String },
@@ -193,7 +199,11 @@ pub enum OutRequest<'a> {
     Status,
     Unlock { master: &'a str },
     Lock,
-    Login { reference: &'a str },
+    Login {
+        reference: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit_ms: Option<u64>,
+    },
     Value { reference: &'a str },
     LoginContinue { step: &'a str },
     Steps,

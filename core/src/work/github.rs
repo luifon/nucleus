@@ -53,6 +53,16 @@ pub fn gh_is_read(args: &[String]) -> bool {
     match a.as_slice() {
         ["pr", "view", ..] | ["pr", "list", ..] | ["issue", "view", ..] | ["repo", "view", ..] => true,
         ["api", rest @ ..] => {
+            // Review L-4: `-XPOST` and `--method=POST` too; any other option
+            // this rule does not know makes the call a write.
+            let joined = rest.iter().find_map(|x| x.strip_prefix("--method=").or_else(|| x.strip_prefix("-X").filter(|m| !m.is_empty()))).map(|m| m.to_ascii_uppercase());
+            let known = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header", "--paginate", "--jq", "-q", "--silent", "--hostname"];
+            if rest.iter().any(|x| x.starts_with('-') && !known.contains(x) && !x.starts_with("--method=") && !(x.starts_with("-X") && x.len() > 2)) {
+                return false;
+            }
+            if let Some(m) = joined {
+                return m == "GET";
+            }
             let method = rest.iter().position(|x| *x == "-X" || *x == "--method").and_then(|i| rest.get(i + 1)).map(|m| m.to_ascii_uppercase());
             if let Some(m) = method {
                 return m == "GET";
@@ -101,6 +111,11 @@ impl GhRunner for NoGh {
     }
 }
 
+/// A gh write runs at most its permit's maximum (review mutation M3).
+fn gh_write_limit(p: &crate::swarm::gate::Permit) -> Duration {
+    p.max()
+}
+
 #[async_trait::async_trait]
 impl GhRunner for GhCli {
     async fn run(&self, args: &[String], cwd: Option<&Path>) -> Result<GhOut> {
@@ -113,7 +128,7 @@ impl GhRunner for GhCli {
             (act(&self.gate_root, &Action::read())?, GH_READ_LIMIT)
         } else {
             let p = act_long(&self.gate_root, &Action { kind: ActionKind::GitHubWrite, max: GH_WRITE_MAX }, &gh_write_key(args))?;
-            let m = p.max();
+            let m = gh_write_limit(&p);
             (p, m)
         };
         let mut cmd = self.pin.start(super::tools::Tool::Gh, &refs)?;
@@ -121,10 +136,8 @@ impl GhRunner for GhCli {
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
-        let out = tokio::time::timeout(limit, cmd.output())
-            .await
-            .with_context(|| format!("gh did not finish within {} s", limit.as_secs()))?
-            .with_context(|| format!("running {}", self.pin.path.display()))?;
+        // S3-02: the whole process group ends at the permit's maximum.
+        let out = super::tools::output_in_group(cmd, limit, "gh").await?;
         drop(permit);
         Ok(GhOut {
             ok: out.status.success(),
@@ -795,6 +808,17 @@ mod tempfile_lite {
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// Review mutation M3: a gh write's real limit is its permit's maximum,
+    /// never more.
+    #[test]
+    fn a_gh_write_runs_at_most_its_permits_maximum() {
+        use crate::swarm::gate::{self, ActionKind};
+        for max in [std::time::Duration::from_secs(1), GH_WRITE_MAX] {
+            let p = gate::test_support::test_permit_max(ActionKind::GitHubWrite, max);
+            assert_eq!(super::gh_write_limit(&p), max);
+        }
+    }
     use super::*;
     use std::sync::Mutex;
 

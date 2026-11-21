@@ -690,3 +690,30 @@ fn two_writers_never_share_a_temporary_file() {
     }
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "400", "every increment kept");
 }
+
+/// Review S2b-03r (the review's timeline): a record of another boot, met
+/// first by a promise request after the reboot (before any permit check),
+/// still binds for the longest promise from the request; a promise of the
+/// node's own shorter `promise_for` does not replace it.
+#[tokio::test]
+async fn a_promise_request_after_a_reboot_keeps_the_longest_binding() {
+    let s = swarm();
+    let old = promise::PromiseRecord {
+        format: 1,
+        boot_id: "the-boot-before".into(),
+        made_at_boot_ms: 0,
+        length_ms: promise::MAX_PROMISE.as_millis() as u64,
+        to: "node-a".into(),
+        to_term: 3,
+    };
+    promise::store(s.b.ws.path(), &old).unwrap();
+    let req = s.request(&s.a, "node-b", 3);
+    promise::answer_request(s.b.ws.path(), &s.b.local(), &s.b.clock, &s.b.key(), &req, || async { false }).await.unwrap();
+    s.b.clock.advance(100 * S);
+    assert!(
+        matches!(promise::check(s.b.ws.path(), &s.b.clock), Err(Refusal::PromiseRunning { .. })),
+        "100 s after the request the longest binding still refuses"
+    );
+    s.b.clock.advance(promise::MAX_PROMISE);
+    assert!(promise::check(s.b.ws.path(), &s.b.clock).is_ok(), "it ends");
+}

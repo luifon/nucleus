@@ -1205,3 +1205,23 @@ fn test_instance_claude_folder_is_protected() {
     assert_eq!(live_lists, again);
     assert!(!live_lists[0].deny_write.iter().any(|d| d.contains("claude-config")));
 }
+
+/// Review DA-1: every profile's settings deny Claude Code's file tools the
+/// folders of the approvals secrets, with the sandbox on or off (a
+/// relocated one-time-code secret's folder too).
+#[test]
+fn every_session_denies_reading_the_secret_folders() {
+    let f = fixture();
+    let mut a = crate::config::ApprovalsConfig::default();
+    let secret = f.vault.join("private/operator-totp");
+    a.dashboard.totp_secret_file = s(&secret);
+    for enabled in [true, false] {
+        let sb = Sandbox::new(SandboxConfig { enabled, ..Default::default() }, paths(&f).with_approvals(&f.ws, &a)).unwrap();
+        for p in WriteProfile::ALL {
+            let v = sb.settings_value(p);
+            let deny: Vec<String> = v["permissions"]["deny"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+            assert!(deny.contains(&format!("Read(/{}/**)", s(&f.vault.join("private")))), "{} (sandbox {enabled}): {deny:?}", p.as_str());
+            assert!(deny.iter().any(|d| d.ends_with("/.config/nucleus/**)")), "{deny:?}");
+        }
+    }
+}

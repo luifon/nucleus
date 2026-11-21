@@ -65,13 +65,21 @@ const OWN_BINARY: Class = Local("this Nucleus binary as a subprocess; its own ou
 
 /// Every site, with its class. Keep the order of the scan (file, key).
 pub const SITES: &[Site] = &[
+    // S3 fix round, S3-08: sites the earlier scan did not reach.
+    s("chores/reminders/src/lib.rs", "Command::new(\"sh\")", 1, Gated { gate: "command_permit(", limit: "output_in_group(" }),
+    s("core/src/swarm/receive.rs", "Command::new(exe)", 1, Local("the clone receiver starts this binary's `swarm receive` (S5); the sender holds the transfer's permit")),
+    s("news/fetcher/src/feed.rs", "reqwest::Client::builder(", 1, Local("the feeds' HTTP client; each GET takes a read permit in news/fetcher/src/lib.rs (GATED_CALLS)")),
+    s("news/fetcher/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("tools/hooks/delete-guard/src/approval.rs", "Command::new(&link.program)", 1, Local("the delete guard runs this binary's approval request on this machine")),
+    s("tools/hooks/delete-guard/src/docker.rs", "UnixStream::connect(", 1, Local("the local Docker socket: lists this machine's containers")),
+    s("tools/hooks/delete-guard/src/gitro.rs", "Command::new(&bin)", 1, LOCAL_GIT),
+    s("tools/swarm-test/fault-proxy/src/lib.rs", "TcpStream::connect(", 1, Local("the test fault proxy's upstream on loopback (a test tool)")),
     s("chores/backup/src/guard.rs", "Command::new(\"/bin/sh\")", 1, Reason("(c) the backup's guard on this machine (D-S3.2)")),
     s("chores/backup/src/guard.rs", "Command::new(\"ssh\")", 1, Reason("(c) the backup reaches this machine's own repository (D-S3.2)")),
     s("chores/backup/src/offsite.rs", "Command::new(\"ssh\")", 1, Reason("(c) the off-site copy of this machine's backup (D-S3.2)")),
     s("chores/backup/src/offsite.rs", "Command::new(&self.cfg.restic_bin)", 1, Reason("(c) restic for the off-site copy (D-S3.2)")),
     s("chores/backup/src/offsite/s3.rs", "reqwest::Client::builder(", 1, Reason("(c) the off-site copy's object store (D-S3.2)")),
     s("chores/backup/src/restic.rs", "Command::new(&self.bin)", 1, Reason("(c) restic, this machine's backup (D-S3.2)")),
-    s("chores/deploy/src/holders.rs", "Command::new(\"/bin/sh\")", 1, Local("the install's check of which processes hold a file")),
     s("chores/deploy/src/holders.rs", "Command::new(\"/usr/sbin/lsof\")", 1, PS),
     s("chores/deploy/src/lib.rs", ".say(", 3, Local("the install's own terminal output (a function named say, not a client)")),
     s("chores/deploy/src/services.rs", "Command::new(&c[0])", 1, Local("the install's configured service check of this machine")),
@@ -88,7 +96,7 @@ pub const SITES: &[Site] = &[
     s("chores/generations/src/deps/systemd.rs", "Command::new(&self.systemctl)", 1, SERVICE_CTL),
     s("chores/skill-gap-learner/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
     s("core/src/agent_msg.rs", "Command::new(\"tmux\")", 1, TMUX),
-    s("core/src/agents/private_git.rs", "Command::new(&pin.path)", 3, LOCAL_GIT),
+    s("core/src/agents/private_git.rs", "Command::new(&pin.path)", 2, LOCAL_GIT),
     s("core/src/agents/repo_key.rs", "Command::new(&pin.path)", 1, LOCAL_GIT),
     s("core/src/agents/trust.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
     s("core/src/approvals/remote.rs", "UnixStream::connect(", 1, Local("the approvals socket on this machine")),
@@ -164,7 +172,7 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("core/src/work/git.rs", "without a permit of the send gate"),
     // gh: a read with maximum 0, a write as a long act with its limit.
     ("core/src/work/github.rs", "act_long(&self.gate_root, &Action { kind: ActionKind::GitHubWrite, max: GH_WRITE_MAX }"),
-    ("core/src/work/github.rs", "tokio::time::timeout(limit, cmd.output())"),
+    ("core/src/work/github.rs", "super::tools::output_in_group(cmd, limit, \"gh\")"),
     // A prompt typed into a session (Claude Code and Codex).
     ("core/src/claude_session.rs", "session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt, Duration::ZERO)"),
     ("core/src/runner/codex.rs", "ActionKind::SessionPrompt, max: Duration::ZERO"),
@@ -178,8 +186,16 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("core/src/swarm/clone.rs", "gate::permit(&self.0, &Action { kind: ActionKind::CloneTransfer, max })"),
     ("core/src/swarm/forward.rs", "super::gate::ActionKind::ForwardedCommand, max: timing.act_max"),
     ("core/src/swarm/changes.rs", "super::gate::ActionKind::ForwardedCommand, max }"),
-    // The approved reminder commands (a condition, a fallback) are reads.
-    ("chores/reminders/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?"),
+    // S3-08: the news fetcher's feed reads.
+    ("news/fetcher/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;"),
+    // S3 fix round, S3-01: the approvals hook takes a permit before every
+    // outward tool call of a session Nucleus started (one site).
+    ("core/src/approvals/outward.rs", "ActionKind::SessionToolCall, max }"),
+    ("core/src/approvals/hook.rs", "super::outward::refusal(ws, tool, tool_input)"),
+    // S3 fix round, S3-06: the approved reminder commands (a condition, a
+    // fallback) are acts with their own limit as maximum, in a process group.
+    ("chores/reminders/src/lib.rs", "let _permit = command_permit(workspace_root, Duration::from_secs(timeout_secs)"),
+    ("chores/reminders/src/lib.rs", "nucleus_core::work::tools::output_in_group(reminder_shell(cmd, workspace_root)"),
 ];
 
 /// Every route of the node daemon (`node::server`), its client call and its
@@ -222,6 +238,10 @@ const FORMS: &[&str] = &[
     "reqwest::Client::new(",
     "reqwest::Client::builder(",
     "reqwest::get(",
+    "reqwest::Client::default(",
+    "reqwest::ClientBuilder::new(",
+    "TcpStream::connect_timeout(",
+    "lookup_host(",
     "TcpStream::connect(",
     "UdpSocket::bind(",
     "UnixStream::connect(",
@@ -236,42 +256,26 @@ const FORMS: &[&str] = &[
     "\"new-window\"",
 ];
 
-/// The production text of a Rust file: a test module at the end is cut.
-fn production(text: &str) -> &str {
-    let re = regex::Regex::new(r"\n#\[cfg\(test\)\]\n(pub(\(crate\))? )?mod \w+ \{").unwrap();
-    match re.find(text) {
-        Some(m) => &text[..m.start()],
-        None => text,
-    }
+/// The production text of a Rust file (S3-08: by its parsed structure;
+/// every test item blanked, wherever it is).
+fn production(text: &str) -> String {
+    crate::source_scan::production(text).unwrap_or_else(|e| panic!("a source file does not parse: {e}"))
 }
 
 /// (file, key) → count over the production code under `root`.
 pub fn scan(root: &Path) -> BTreeMap<(String, String), usize> {
     let mut out = BTreeMap::new();
-    for top in ["core/src", "chores", "messaging/discord/src", "messaging/gmail/src", "nucleus/src", "nucleus-dashboard/api/src", "decider/src", "swarm/proto/src"] {
-        let mut stack = vec![root.join(top)];
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = p.file_name().unwrap().to_string_lossy().to_string();
-                if p.is_dir() {
-                    if name != "target" && name != "tests" && name != "node_modules" {
-                        stack.push(p);
-                    }
-                    continue;
-                }
-                if !name.ends_with(".rs") || name.contains("tests") {
-                    continue;
-                }
+    for p in crate::source_scan::workspace_sources(root) {
+        {
+            {
                 let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
                 if TEST_ONLY_FILES.contains(&rel.as_str()) {
                     continue;
                 }
                 let text = std::fs::read_to_string(&p).unwrap();
                 for line in production(&text).lines() {
-                    let l = line.trim_start();
-                    if l.starts_with("//") {
+                    let l = crate::source_scan::code_of(line.trim_start());
+                    if l.is_empty() {
                         continue;
                     }
                     for f in FORMS {
@@ -332,7 +336,9 @@ mod tests {
         let changed: Vec<_> = listed.iter().filter(|(k, n)| found.get(*k) != Some(n)).map(|(k, n)| (k, n, found.get(k))).collect();
         assert!(changed.is_empty(), "listed sites whose count changed (listed, found): {changed:#?}");
         for site in SITES {
-            let text = std::fs::read_to_string(root.join(site.file)).unwrap();
+            let raw = std::fs::read_to_string(root.join(site.file)).unwrap();
+            // S3-08: a gate named only in a comment or a test does not count.
+            let text: String = production(&raw).lines().map(crate::source_scan::code_of).collect::<Vec<_>>().join("\n");
             match site.class {
                 Class::Gated { gate, limit } => {
                     assert!(text.contains(gate), "{}: {} takes no permit (expected {gate:?})", site.file, site.key);
@@ -344,9 +350,26 @@ mod tests {
             }
         }
         for (file, text) in GATED_CALLS {
-            let t = std::fs::read_to_string(root.join(file)).unwrap();
+            let t: String = production(&std::fs::read_to_string(root.join(file)).unwrap()).lines().map(crate::source_scan::code_of).collect::<Vec<_>>().join("\n");
             assert!(t.contains(text), "{file}: {text:?}");
         }
+    }
+
+    /// S3-08: the scan reads every Rust source of every workspace member
+    /// (the list is printed with `--nocapture`); none is left out.
+    #[test]
+    fn every_source_file_is_scanned() {
+        let root = repo_root();
+        let files = crate::source_scan::workspace_sources(&root);
+        let rel: Vec<String> = files.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().to_string()).collect();
+        for must in ["chores/reminders/src/lib.rs", "news/fetcher/src/feed.rs", "tools/hooks/delete-guard/src/main.rs", "decider/src/rule.rs", "nucleus/src/main.rs"] {
+            assert!(rel.iter().any(|r| r == must), "{must} is scanned");
+        }
+        for r in &rel {
+            eprintln!("scanned: {r}");
+            crate::source_scan::production(&std::fs::read_to_string(root.join(r)).unwrap()).unwrap_or_else(|e| panic!("{r}: {e}"));
+        }
+        assert!(rel.len() > 300, "{}", rel.len());
     }
 
     /// The join of S4–S10: every route of the node daemon is in

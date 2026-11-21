@@ -279,10 +279,33 @@ where
     let tool = input.tool_name.as_deref().unwrap_or("");
     let null = serde_json::Value::Null;
     let tool_input = input.tool_input.as_ref().unwrap_or(&null);
-    if !resolve::candidate(tool, tool_input) {
+    // ADR-049 S3 fix round, S3-01: an outward tool call of a session Nucleus
+    // started takes a permit of the send gate for its maximum; without one
+    // it is refused (the operator's own sessions and terminal: D-S3.1).
+    let outward = super::outward::classify(tool, tool_input).is_some();
+    if !outward && !resolve::candidate(tool, tool_input) {
         return Reply::Pass;
     }
     let cwd = PathBuf::from(input.cwd.clone().unwrap_or_else(|| ".".into()));
+    let mut detect = Some(detect);
+    let mut ctx_cache: Option<CallerContext> = None;
+    if outward {
+        if let Ok((ws, _)) = &loaded {
+            let ctx = match detect.take().expect("detect once").await {
+                Ok(c) => c,
+                Err(e) => return Reply::Deny(format!("The approval hook could not identify its caller ({e:#}); the action was not run.")),
+            };
+            if !ctx.operator && !ctx.terminal {
+                if let Some(why) = super::outward::refusal(ws, tool, tool_input) {
+                    return Reply::Deny(why);
+                }
+            }
+            ctx_cache = Some(ctx);
+        }
+        if !resolve::candidate(tool, tool_input) {
+            return Reply::Pass;
+        }
+    }
     let (ws, hs) = match loaded {
         Ok(x) => x,
         Err(e) => {
@@ -318,9 +341,12 @@ where
     if resolve::FILE_TOOLS.contains(&tool) {
         return Reply::Pass;
     }
-    let ctx = match detect.await {
-        Ok(c) => c,
-        Err(e) => return Reply::Deny(format!("The approval hook could not identify its caller ({e:#}); the action was not run.")),
+    let ctx = match ctx_cache {
+        Some(c) => c,
+        None => match detect.take().expect("detect once").await {
+            Ok(c) => c,
+            Err(e) => return Reply::Deny(format!("The approval hook could not identify its caller ({e:#}); the action was not run.")),
+        },
     };
     pre_tool_use(&ws, &hs, input, &ctx).await
 }
@@ -334,6 +360,28 @@ const READ_ONLY: &[&str] = &[
 
 /// Why a call on the files the approvals depend on is refused, if it is
 /// (review H3). See the module documentation.
+/// Review DA-1: a program call that reads a folder tree: `rg`, `ag`, `ack`,
+/// `find`, `tar`, `zip`, `rsync`, `tree`, `du` always; `grep` with `-r`, `-R`
+/// or `--recursive`; `cp` with `-r`, `-R` or `-a`; `ls` with `-R`.
+fn recursive_reader(prog: &str, words: &[&str]) -> bool {
+    let flag = |f: &[&str]| words.iter().any(|w| f.contains(w) || (w.starts_with('-') && !w.starts_with("--") && f.iter().any(|x| x.len() == 2 && w.contains(&x[1..]))));
+    match prog {
+        "rg" | "ag" | "ack" | "find" | "tar" | "zip" | "rsync" | "tree" => true,
+        "grep" | "egrep" | "fgrep" => flag(&["-r", "-R", "--recursive"]),
+        "cp" => flag(&["-r", "-R", "-a", "--recursive"]),
+        "ls" => flag(&["-R", "--recursive"]),
+        _ => false,
+    }
+}
+
+fn expand_tilde(w: &str) -> String {
+    match w.strip_prefix("~/") {
+        Some(rest) => std::env::var("HOME").map(|h| format!("{h}/{rest}")).unwrap_or_else(|_| w.to_string()),
+        None if w == "~" => std::env::var("HOME").unwrap_or_else(|_| w.to_string()),
+        None => w.to_string(),
+    }
+}
+
 pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, cwd: &Path) -> Option<String> {
     let refuse = |why: String| {
         Some(format!(
@@ -342,10 +390,35 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
         ))
     };
     if resolve::FILE_TOOLS.contains(&tool) {
-        let path = ["file_path", "notebook_path", "path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str()))?;
-        let path = if Path::new(path).is_absolute() { PathBuf::from(path) } else { cwd.join(path) };
-        let reads = matches!(tool, "Read" | "Grep" | "Glob");
-        let hit = if reads { p.read_hit(&path) } else { p.write_hit(&path) };
+        // Review DA-1: Grep and Glob search recursively, from `path` or,
+        // without one, from the working folder; an ancestor of a secret
+        // folder is refused.
+        let given = ["file_path", "notebook_path", "path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str()));
+        let recursive = matches!(tool, "Grep" | "Glob");
+        let path = match given {
+            Some(path) => {
+                if Path::new(path).is_absolute() {
+                    PathBuf::from(path)
+                } else {
+                    cwd.join(path)
+                }
+            }
+            None if recursive => cwd.to_path_buf(),
+            None => return None,
+        };
+        // A Glob pattern names files below the path too.
+        let pattern_root = (tool == "Glob")
+            .then(|| input.get("pattern").and_then(|v| v.as_str()))
+            .flatten()
+            .filter(|pat| Path::new(pat).is_absolute())
+            .map(|pat| PathBuf::from(pat.split(['*', '?', '[', '{']).next().unwrap_or(pat)));
+        let hit = if recursive {
+            p.recursive_read_hit(&path).or_else(|| pattern_root.and_then(|r| p.recursive_read_hit(&r)))
+        } else if tool == "Read" {
+            p.read_hit(&path)
+        } else {
+            p.write_hit(&path)
+        };
         return hit.and_then(refuse);
     }
     let command = resolve::command_of(tool, input)?;
@@ -405,6 +478,28 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
             })
         {
             return refuse("the command types an approval answer into a session".into());
+        }
+        // Review DA-1: a recursive search, listing or copy whose start is an
+        // ancestor of a secret folder (or, given no folder, the working
+        // folder) is refused.
+        if recursive_reader(&prog, &words) {
+            let starts: Vec<PathBuf> = words
+                .iter()
+                .skip(1)
+                .filter(|w| !w.starts_with('-'))
+                .map(|w| {
+                    let w = expand_tilde(w);
+                    if Path::new(&w).is_absolute() {
+                        PathBuf::from(w)
+                    } else {
+                        cwd.join(w)
+                    }
+                })
+                .collect();
+            let starts = if starts.iter().any(|s| s.exists()) { starts } else { vec![cwd.to_path_buf()] };
+            if let Some(why) = starts.iter().find_map(|s| p.recursive_read_hit(s)) {
+                return refuse(why);
+            }
         }
         let read_only = READ_ONLY.contains(&prog.as_str())
             || (prog == "git" && words.get(1).is_some_and(|s| matches!(*s, "diff" | "log" | "show" | "status" | "blame")));

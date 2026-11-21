@@ -550,9 +550,11 @@ async fn run_pass_into(
                 }
                 Err(e @ ReviewError::Infra(_)) => {
                     let msg = e.to_string();
-                    ledger::finish_run(env.pool, run_id, "failed", None, 0, 0, Some(&msg)).await?;
-                    report.error = Some(msg);
-                    report.stopped = Some("the reviewer could not be reached".into());
+                    let waited = e.waits();
+                    ledger::finish_run(env.pool, run_id, if waited { "waited" } else { "failed" }, None, 0, 0, Some(&msg)).await?;
+                    // A wait at the send gate is not an error (S3-05).
+                    report.error = (!waited).then(|| msg.clone());
+                    report.stopped = Some(if waited { "the review waited at the send gate".into() } else { "the reviewer could not be reached".into() });
                     report.remaining = candidates.len() - i;
                     break 'sessions;
                 }
@@ -633,6 +635,9 @@ mod tests {
         prompts: Arc<Mutex<Vec<String>>>,
         opened: Arc<Mutex<usize>>,
         fail_open: bool,
+        /// The session start waits at the send gate (a refused permit) in
+        /// this workspace.
+        waits_in: Option<PathBuf>,
         /// SQL run when a review session closes (before its items are
         /// filed), to make a later step of the pass fail.
         on_close: Option<(SqlitePool, &'static str)>,
@@ -675,6 +680,11 @@ mod tests {
         async fn open(&self, _window: &str) -> Result<Box<dyn ReviewSession>> {
             if self.fail_open {
                 anyhow::bail!("spawn failed");
+            }
+            if let Some(ws) = &self.waits_in {
+                // The permit ends between the unit's check and the start.
+                nucleus_core::swarm::test_support::set_gate(ws, nucleus_core::swarm::test_support::Gate::NotPrimary, "");
+                nucleus_core::swarm::gate::act(ws, &nucleus_core::swarm::gate::Action::read())?;
             }
             let mut n = self.opened.lock().unwrap();
             *n += 1;
@@ -1006,6 +1016,24 @@ mod tests {
         let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
         assert!(r.error.is_some(), "{}", r.summary());
         assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s1"));
+    }
+
+    /// S3-05: a review whose session waited at the send gate is recorded as
+    /// waited, not failed; the pass reports no error and the ledger stays.
+    #[tokio::test]
+    async fn a_review_that_waited_is_no_failure() {
+        use nucleus_core::swarm::test_support::{self, Gate};
+        let w = world().await;
+        transcript(&w, "s1", &[user("deploy"), user("no, wrong host"), asst("ok")], 5 * 86_400);
+        test_support::set_gate(&w.ws, test_support::PRIMARY, "");
+        let _ = Gate::Off;
+        let fake = Fake { waits_in: Some(w.ws.clone()), ..Fake::default() };
+        let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
+        assert!(r.error.is_none(), "{}", r.summary());
+        assert!(r.stopped.as_deref().unwrap().contains("waited at the send gate"));
+        let outcome: String = sqlx::query_scalar("SELECT outcome FROM review_runs ORDER BY rowid DESC LIMIT 1").fetch_one(&w.pool).await.unwrap();
+        assert_eq!(outcome, "waited");
+        assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s1"), "the ledger did not move");
     }
 
     /// ADR-049 S6: a pass whose control permit ends between two reviews

@@ -385,6 +385,11 @@ pub struct Protected {
     /// File-name prefixes that count wherever they are (the store and its
     /// journal files, the epoch marker).
     pub names: Vec<&'static str>,
+    /// Review DA-1: the folders that hold secrets (the one-time-code secret
+    /// with the device key and epoch; the approvals key): no file in them is
+    /// read, and no recursive search or copy starts at one of their
+    /// ancestors.
+    pub secret_dirs: Vec<PathBuf>,
 }
 
 impl Protected {
@@ -422,6 +427,12 @@ impl Protected {
         no_read.push(totp.clone());
         no_read.extend(super::totp::SIDECARS.iter().map(|ext| super::totp::sidecar(&totp, ext)));
         no_read.push(super::totp::temp_path(&totp));
+        let mut secret_dirs: Vec<PathBuf> = totp.parent().map(Path::to_path_buf).into_iter().collect();
+        if let Ok(h) = home() {
+            if let Some(d) = h.join(KEY_FILE).parent() {
+                secret_dirs.push(d.to_path_buf());
+            }
+        }
         let passkeys = super::passkey::Store::from_config(&cfg.dashboard).path;
         no_read.extend(super::passkey::SIDECARS.iter().map(|ext| super::passkey::sidecar(&passkeys, ext)));
         no_read.push(passkeys);
@@ -439,6 +450,7 @@ impl Protected {
         Protected {
             no_write: both(no_write),
             no_read: both(no_read),
+            secret_dirs: both(secret_dirs),
             names: vec![
                 "approvals.db",
                 "authorization-epoch",
@@ -481,9 +493,11 @@ impl Protected {
             }
             out
         };
+        let secret_dirs: Vec<PathBuf> = home().ok().and_then(|h| h.join(KEY_FILE).parent().map(Path::to_path_buf)).into_iter().collect();
         Protected {
             no_write: both(no_write),
             no_read: both(no_read),
+            secret_dirs: both(secret_dirs),
             names: vec!["approvals-key", "authorization-epoch", REMINDER_COMMANDS_NAME],
         }
     }
@@ -508,6 +522,27 @@ impl Protected {
         for cand in [p, c.as_path()] {
             if let Some(r) = self.no_read.iter().find(|r| cand.starts_with(r)) {
                 return Some(format!("{} is an approvals secret ({})", p.display(), r.display()));
+            }
+            // Review DA-1: any file in a folder that holds secrets.
+            if let Some(r) = self.secret_dirs.iter().find(|r| cand.starts_with(r)) {
+                return Some(format!("{} is in {}, the folder of the approvals secrets", p.display(), r.display()));
+            }
+        }
+        None
+    }
+
+    /// Review DA-1: why a recursive search, listing or copy starting at `p`
+    /// is refused: `p` is a folder of secrets, inside one, or an ancestor of
+    /// one (the search would reach it; the hook does not rely on a tool's
+    /// own exclusions).
+    pub fn recursive_read_hit(&self, p: &Path) -> Option<String> {
+        if let Some(why) = self.read_hit(p) {
+            return Some(why);
+        }
+        let c = canonical_prefix(p);
+        for cand in [p, c.as_path()] {
+            if let Some(r) = self.secret_dirs.iter().find(|r| r.starts_with(cand)) {
+                return Some(format!("a recursive read of {} would reach {}, an approvals secret", p.display(), r.display()));
             }
         }
         None

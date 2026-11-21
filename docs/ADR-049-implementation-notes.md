@@ -10461,3 +10461,69 @@ None while `[swarm]` is refused on a live instance (the interlock). With it
 on: `swarm.db` migration 6; the settings `role_watch_every`, `demote_wait`
 and each peer's `dashboard_url`; the signer broker's user needs read access
 to `memory/swarm/`.
+
+## Package S3, fix round
+
+Review of S3, the S2b fix round and the dashboard fix round: 8 high, 6
+medium, 7 low findings, plus S3-09 from a review of another branch. Each
+finding was first confirmed on the code as a timeline (what runs, then what
+the clock or another node does); all were confirmed. Every high and medium
+finding has a test that fails without its fix.
+
+| finding | timeline that confirmed it | fix | test |
+|---|---|---|---|
+| S3-01 | a session's start permit ends 10 s after `tmux new-window`; its tool calls run for minutes after, on any node | the approvals hook takes a permit before an outward tool call of a session Nucleus started (`approvals::outward`); without one: "not the primary now: this action waits"; reads not gated; the operator's own sessions stay under D-S3.1; the hook is one row of `GATED_CALLS` | `an_outward_tool_call_of_a_nucleus_session_takes_a_permit` (with a permit, without, a read, `[swarm]` off) |
+| S3-02 | the 280 s timeout drops gh's future; gh and git's helpers keep running | gh and git network commands run in their own process group with the P11 marker (`work::tools::output_in_group`); at the maximum the whole group is ended and waited for; the outcome is `NotCompleted` | `group_tests` (a child that ignores its parent's end), `a_gh_write_runs_at_most_its_permits_maximum` (M3) |
+| S3-03 | a send that passes `permit.maxMs` keeps running and is marked sent when it completes | at the maximum the drain closes the connection; it reopens only with a new permit; a late completion is not marked sent | `outbound_drain.test.ts` (the late completion case) |
+| S3-04 | `groupLeave`, `sendPresenceUpdate`, `updateMediaMessage` send with no permit | every socket method is called only in `wa_socket.ts`; each sending one is gated there | `every socket method call is in wa_socket.ts and listed there` |
+| S2b-01r | with `promise_for` above `validity + 2 × grace` a peer's promise outlasts the decider's hold before a node new in the list is named | the loader refuses `promise_for > validity`; the decider names a node new in the list only after `MAX_PROMISE` from the apply (a stored hold, `new_nodes_until`) | `a_node_new_in_the_list_waits_the_longest_promise_after_the_apply`, the loader test |
+| S2b-03r | after a reboot `answer_request` replaced a record of another boot with one of the current `promise_for` | one function (`promise::binding`) for a record of another boot or an unreadable one: the longest binding | `a_promise_request_after_a_reboot_keeps_the_longest_binding` |
+| DA-1 | Grep with the secret's parent folder as `path` reads the one-time-code secret | (a) the hook refuses the secret folders and recursive searches of an ancestor of one, per tool; (b) every session's `--settings` denies reading the secret folders | `the_secret_folders_and_their_ancestors_are_not_searched`, `every_session_denies_reading_the_secret_folders` |
+| S3-05 | a refused session start was recorded as a failed news run and a failed learner review | a refused permit is "waits" at every site: nothing recorded as failed | `a_run_that_waited_leaves_no_failure_record`, `a_review_that_waited_is_no_failure` (mail, distiller and vault-check only pass the error on) |
+| S3-06 | a reminder condition (up to 55 s) or fallback (90 s) ran under a maximum-0 permit; its children survived the timeout | each command is an act with its own limit as maximum (a long act above `act_max`, keyed by reminder and kind), inside the tick's control permit, in its own process group ended at the limit | `a_command_ends_with_its_children_and_needs_a_permit` |
+| S3-07 | the broker's login ran on after the client dropped the socket | bounded: the login request carries the act's maximum (`limit_ms`) and the broker ends the login there with `login-past-its-limit`; a held step stays "waits for the operator" (maximum 0, its own 15 min) | `a_login_ends_at_its_limit` |
+| S3-08, DG-4r | the scans cut a file at its first test module (reminders scanned to line 1762; `handlers/agents.rs` before its router) | `source_scan::production` blanks test items by the parsed structure (syn) and keeps the rest; the Rust scan reads every source of every workspace member (`source_scan::workspace_sources`), gates are read from code only (comments and tests do not count); the TypeScript scan parses each file with the TypeScript compiler and walks every folder; new forms `reqwest::Client::default(`, `reqwest::ClientBuilder::new(`, `TcpStream::connect_timeout(`, `lookup_host(`, `exec(`, `fork(` | `every_source_file_is_scanned` (lists the files with `--nocapture`), the TS test's file-list check, M9 below |
+| DG-11 | a route moved from act to read passed every test (M7) | the committed `tests/route_classes.snapshot` fixes every route's class; a route that is not a GET is never a read | `every_route_answers_by_its_class` |
+| S2b-09r | the hold offset lost its sign; no generator varied the settings | the directed generator keeps the sign (each step 1 s ± the offset), changes the list at the boundary (three nodes: the last node leaves at the boundary and returns as a node new in the list), and both generators cycle three settings: the defaults (`promise_for` = `validity` = 60 s), the shortest accepted promise (20 s, `act_max` 5 s) and a middle one (30 s, step 10 s, grace 5 s, `act_max` 8 s) | the two property tests |
+| S3-09 | `session_permit` passed a task's clone as the workspace; the gate read no `nucleus.toml` there and treated `[swarm]` as off | the gate always reads the instance: a folder without `nucleus.toml` resolves to `NUCLEUS_WORKSPACE_ROOT`, then the root of the running binary (`gate::instance_root`); every caller goes through `permit_keyed` | `a_clone_without_settings_is_gated_by_its_instance` |
+
+Lows: L-1 the TypeScript gate takes a second clock reading after its
+decision (same boot, the act still fits) and gets the Rust loader's check of
+the settings from `nucleus swarm clock --workspace`; the Rust gate refuses
+settings the loader's checks refuse. L-2 a fallback or an alert that waits
+withdraws the channel's attempt and records no alert. L-3 `tmux new-window`
+has `kill_on_drop`. L-4 `gh_is_read` fixed. L-6 a name counts as a tailnet
+peer only under `NUCLEUS_TAILNET_SUFFIX` (`.env`); without it only tailnet
+addresses and loopback. L-7 the device epoch file holds the number and its
+MAC under the device key and is written with the key; a missing, unsigned or
+forged file refuses every device cookie until the next unlock writes a new
+epoch. **L-5 not fixed:** a unit's decisions are written in transactions and
+its outward acts take their own permits; a hard limit on a unit would end it
+between two writes. It stays as the review states it.
+
+Mutations: M3 (`a_gh_write_runs_at_most_its_permits_maximum`), M7 (the
+snapshot), M9 (the session start's permit commented out: the table test
+fails, "takes no permit").
+
+The hook's outward classes (S3-01): **connector** (a mail, calendar,
+drive, docs, chat or messaging connector tool whose verb is not a read),
+**browser** (click, type, fill, select, upload, drag, drop, press, evaluate,
+run code, dialog, hover), **send script** (`send.ts`, `ack.ts`,
+`enqueue-media.ts` from a shell), **git push** and **gh write** (long acts,
+`SWARM_LONG_ACT_MAX`). Ordinary classes take `act_max`.
+
+Windowless runners (Codex): they have no Claude Code hook, so their tool
+calls are not gated one by one. They take the start permit and a prompt
+permit; what they do inside a turn is bounded by the runner's own runtime
+limit, not by a permit.
+
+What remains of DA-1 (c): an unsandboxed process of the user can still read
+the secret; the operator's own sessions are covered by (a) only. A relocated
+secret makes its ancestor folders unsearchable by recursive tools.
+
+Changes for a live instance: every session's `--settings` gains
+`permissions.deny` read rules for the secret folders; the device epoch file
+changes format, so the first dashboard visit after the update needs one
+unlock; `nucleus.toml` with `promise_for` above `validity` is refused at
+load; set `NUCLEUS_TAILNET_SUFFIX` in `.env` for service checks of tailnet
+names to run on a worker.

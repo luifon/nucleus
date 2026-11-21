@@ -402,6 +402,16 @@ impl Nightly {
         self.lines.push(msg.clone());
         self.error.get_or_insert(msg);
     }
+
+    /// [`Self::fail`], except for a wait at the send gate (ADR-049 S3
+    /// fix round, S3-05): one line, no error, nothing counted.
+    fn fail_or_wait(&mut self, e: &anyhow::Error, msg: String) {
+        if nucleus_core::swarm::gate::waits(e).is_some() {
+            self.lines.push(format!("waited at the send gate (not the primary now): {msg}"));
+        } else {
+            self.fail(msg);
+        }
+    }
 }
 
 /// Steps 1 and 2 of the nightly run.
@@ -523,10 +533,12 @@ async fn library_review(
             Ok((format!("{pass}: {detail}"), filed))
         }
         Err(e) => {
-            let outcome = if matches!(e, review::ReviewError::Infra(_)) { "failed" } else { "unparsable" };
+            let outcome = if e.waits() { "waited" } else if matches!(e, review::ReviewError::Infra(_)) { "failed" } else { "unparsable" };
             ledger::finish_run(&pool, run_id, outcome, None, 0, 0, Some(&e.to_string())).await?;
             match e {
-                review::ReviewError::Infra(_) => bail!("{pass}: {e}"),
+                // The cause stays in the chain, so a wait at the send gate
+                // is still seen as one by the caller (S3-05).
+                review::ReviewError::Infra(inner) => Err(inner.context(format!("{pass}: review session failed"))),
                 _ => Ok((format!("{pass}: {e}"), Vec::new())),
             }
         }
@@ -558,7 +570,7 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
                         run.error.get_or_insert(e);
                     }
                 }
-                Err(e) => run.fail(format!("candidate promotion failed: {e:#}")),
+                Err(e) => run.fail_or_wait(&e, format!("candidate promotion failed: {e:#}")),
             }
         }
     } else {
@@ -639,7 +651,7 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
                 line
             }
             Err(e) => {
-                run.fail(format!("gap pass failed: {e:#}"));
+                run.fail_or_wait(&e, format!("gap pass failed: {e:#}"));
                 "gap: failed".into()
             }
         }
@@ -663,7 +675,7 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
                 line
             }
             Err(e) => {
-                run.fail(format!("curator failed: {e:#}"));
+                run.fail_or_wait(&e, format!("curator failed: {e:#}"));
                 "curate: failed".into()
             }
         }
@@ -766,7 +778,7 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
     {
         Ok(ids) if !ids.is_empty() => run.lines.push(format!("agent review: {} item(s) for this month", ids.len())),
         Ok(_) => {}
-        Err(e) => run.fail(format!("the monthly agent review failed: {e:#}")),
+        Err(e) => run.fail_or_wait(&e, format!("the monthly agent review failed: {e:#}")),
     }
 
     // ADR-049 C10: every undecided pending suggestion is applied when its

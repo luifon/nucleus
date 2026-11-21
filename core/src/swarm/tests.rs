@@ -685,12 +685,14 @@ fn the_loader_bounds_the_promise_its_grace_and_the_probe() {
         Local::load(d.path()).unwrap().cfg.validate().map_err(|e| e.to_string())
     };
     assert!(ok("").is_ok(), "{:?}", ok(""));
-    assert!(ok("promise_for = \"301s\"\npromise_grace = \"2s\"\n").unwrap_err().contains("at most 300 s"));
+    assert!(ok("validity = \"300s\"\npromise_for = \"301s\"\npromise_grace = \"2s\"\n").unwrap_err().contains("at most"));
+    // Review S2b-01r: a promise never outlasts the validity.
+    assert!(ok("promise_for = \"61s\"\n").unwrap_err().contains("promise_for must be at most validity"));
     // 2 × 0.001 × 300 s = 0.6 s: with promise_for at its bound, the
     // smallest grace the duration grammar allows (1 s) passes the drift
     // check; the check refuses only if MAX_PROMISE is raised above 500 s.
-    assert!(ok("promise_for = \"300s\"\npromise_grace = \"1s\"\n").is_ok());
-    assert!(ok("promise_for = \"300s\"\npromise_grace = \"2s\"\n").is_ok());
+    assert!(ok("validity = \"300s\"\npromise_for = \"300s\"\npromise_grace = \"1s\"\n").is_ok());
+    assert!(ok("validity = \"300s\"\npromise_for = \"300s\"\npromise_grace = \"2s\"\n").is_ok());
     assert!(ok("promise_probe_timeout = \"5s\"\n").unwrap_err().contains("promise_probe_timeout must be shorter than promise_every"));
 }
 

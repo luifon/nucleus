@@ -354,8 +354,9 @@ impl OperatorGate {
         let key = std::fs::read(nucleus_core::approvals::device::key_path(&self.cfg.totp_secret_file)).ok().filter(|k| k.len() == 32);
         if let (Some(key), Some(token)) = (key, Self::cookie_named(headers, DEVICE_COOKIE)) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            // L-7: no authenticated epoch, no device cookie.
             let epoch = nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file);
-            if nucleus_core::approvals::device::verify(&key, &self.instance, epoch, &token, now) {
+            if epoch.is_some_and(|epoch| nucleus_core::approvals::device::verify(&key, &self.instance, epoch, &token, now)) {
                 return Ok(());
             }
         }
@@ -374,7 +375,13 @@ impl OperatorGate {
             .ok()?;
         let days = self.cfg.device_days.max(1) as u64;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let epoch = nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file);
+        // L-7: an unlock with no authenticated epoch writes a new one first.
+        let epoch = match nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file) {
+            Some(e) => e,
+            None => nucleus_core::approvals::device::lock_all(&self.cfg.totp_secret_file)
+                .map_err(|e| tracing::warn!("operator gate: the device epoch cannot be written ({e:#}); no device cookie"))
+                .ok()?,
+        };
         let token = nucleus_core::approvals::device::issue(&key, &self.instance, epoch, now + days * 86_400);
         let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
         HeaderValue::from_str(&format!("{DEVICE_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}", days * 86_400)).ok()

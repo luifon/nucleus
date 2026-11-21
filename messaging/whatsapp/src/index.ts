@@ -1,4 +1,5 @@
 import { connectsOnThisNode } from "./swarm_role";
+import * as wa from "./wa_socket.js";
 import {
   default as makeWASocket,
   useMultiFileAuthState,
@@ -134,12 +135,18 @@ const ALL_TMUX_SESSIONS = [GROUP_TMUX_SESSION, DM_TMUX_SESSION, BRAINDUMP_TMUX_S
 // socket; anything that outlives one connection (the chat engine's presence
 // updates) reads it here instead of capturing a socket that may be closed.
 let liveSock: WASocket | null = null;
+/** S3-03: the connection was closed because a send outlived its permit;
+ *  the next connect waits for a permit of the send gate. */
+let abortedForPermit = false;
+/** S3-04: the send gate for the socket's own sends (presence, media
+ *  re-upload, group leave); set at start. */
+let socketGate: wa.Gate | null = null;
 
 /** Presence on the current connection; nothing while the link is down.
  *  Handlers that outlive a reconnect (a long transcription, the plan
  *  sweep) must not use the socket they were created with. */
 async function livePresence(state: "recording" | "composing" | "paused" | "available" | "unavailable", chatId: string): Promise<void> {
-  await liveSock?.sendPresenceUpdate(state, chatId).catch(() => {});
+  await wa.sendPresence(liveSock, socketGate, state, chatId);
 }
 
 /** Media re-upload request (an expired media URL) on the current
@@ -147,7 +154,7 @@ async function livePresence(state: "recording" | "composing" | "paused" | "avail
 function liveReupload(msg: WAMessage): Promise<WAMessage> {
   const sock = liveSock;
   if (!sock) return Promise.reject(new Error("Connection Closed (no live socket)"));
-  return sock.updateMediaMessage(msg);
+  return wa.reuploadMedia(sock, socketGate, msg);
 }
 
 // Synchronous destination — no worker-thread buffering. Logs appear in stdout
@@ -403,7 +410,7 @@ async function main() {
   // connection without logging out (Rule 8) and exit 0 (stop.ts).
   exitCleanlyOnStop(() => {
     try {
-      liveSock?.end(undefined);
+      wa.endSocket(liveSock, undefined);
     } catch {
       /* already closed */
     }
@@ -555,7 +562,7 @@ async function main() {
       format: formatReply,
       outboundTarget: (chatId) => chatId,
       presence: (chatId, state) => {
-        liveSock?.sendPresenceUpdate(state, chatId).catch(() => {});
+        void wa.sendPresence(liveSock, socketGate, state, chatId);
       },
       log: {
         info: (o, m) => log.info(o, `whatsapp: ${m}`),
@@ -668,7 +675,8 @@ async function main() {
   // of every send and uses the socket of the current connection.
   const secretRules = new SecretRuleSource(config.workspaceRoot);
   whatsappBeat = new WhatsAppBeat(config.workspaceRoot);
-  discordGate = (maxMs) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus"), maxMs);
+  discordGate = (maxMs) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus", config.workspaceRoot), maxMs);
+  socketGate = (maxMs, key) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus", config.workspaceRoot), maxMs, key);
   // ADR-049 §6 step 2: a test instance writes each message to a file and
   // never connects (file_transport.ts botTransport).
   const transport = botTransport(config, {
@@ -683,7 +691,8 @@ async function main() {
       if (!sock) return Promise.reject(new Error("Connection Closed (no live socket)"));
       // Store the content before returning, also for a send that resolves
       // after the drain's timeout: a retry request can come at any time.
-      return sock.sendMessage(jid, content, opts).then((m) => {
+      // The drain took this send's permit immediately before (S3).
+      return wa.sendMessage(sock, jid, content, opts, "script-gate").then((m) => {
         try {
           sent.record(m);
         } catch (e) {
@@ -700,9 +709,15 @@ async function main() {
     store: outbound,
     resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
     send: transport.send,
+    // S3-03: a send past its permit closes the connection (sock.end, never
+    // logout, Rule 8); the reconnect waits for a permit.
+    abort: () => {
+      abortedForPermit = true;
+      wa.endSocket(liveSock, new Error("a send outlived its permit"));
+    },
     fileMode: transport.mode === "file",
     newMessageId: () => generateMessageIDV2(liveSock?.user?.id),
-    gate: (maxMs, longKey) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus"), maxMs, longKey),
+    gate: (maxMs, longKey) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus", config.workspaceRoot), maxMs, longKey),
     rules: () => secretRules.current(),
     withheldNote: texts.secretsWithheld,
     mediaMaxBytes: config.mediaMaxBytes,
@@ -964,7 +979,7 @@ async function connect(bot: Bot): Promise<void> {
         "whatsapp: connection closed",
       );
       const reconnect = () =>
-        connect(bot).catch(
+        waitForPermitAfterAbort(config.workspaceRoot, config.nucleusBin ?? "nucleus").then(() => connect(bot)).catch(
           (e) => {
             log.error(e, "reconnect failed");
             // A connect() that throws never reaches connection.update —
@@ -1032,6 +1047,20 @@ async function connect(bot: Bot): Promise<void> {
   });
 }
 
+/** S3-03: after a connection closed for a send past its permit, reopen it
+ *  only with a new permit of the send gate (checked every 5 s). */
+async function waitForPermitAfterAbort(workspaceRoot: string, bin: string): Promise<void> {
+  while (abortedForPermit) {
+    const d = await swarmPermit(workspaceRoot, binaryClock(bin, workspaceRoot), 0, "wa-reconnect").catch(() => null);
+    if (d?.granted) {
+      d.release();
+      abortedForPermit = false;
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 5_000));
+  }
+}
+
 /** ADR-036: the cleanup of the removed per-item groups runs once per
  *  process, on the first open connection. */
 let legacyGroupCleanupStarted = false;
@@ -1043,13 +1072,13 @@ async function runLegacyGroupCleanup(bot: Bot): Promise<void> {
       leave: async (jid) => {
         const sock = liveSock;
         if (!sock) throw new Error("no live connection");
-        await withTimeout(sock.groupLeave(jid), 30_000);
+        await wa.leaveGroup(sock, socketGate, jid);
       },
       isMember: async (jid) => {
         const sock = liveSock;
         if (!sock) return null;
         try {
-          const meta = await withTimeout(sock.groupMetadata(jid), 30_000);
+          const meta = await withTimeout(wa.groupMetadata(sock, jid), 30_000);
           const self = selfIds();
           return meta.participants.some((p: { id: string }) => self.some((id) => normalizeSenderId(id) === normalizeSenderId(p.id)));
         } catch (e) {
@@ -1060,7 +1089,7 @@ async function runLegacyGroupCleanup(bot: Bot): Promise<void> {
       listParticipating: async () => {
         const sock = liveSock;
         if (!sock) throw new Error("no live connection");
-        const all = await withTimeout(sock.groupFetchAllParticipating(), 60_000);
+        const all = await withTimeout(wa.groupsParticipating(sock), 60_000);
         return Object.values(all).map((g: any) => ({ jid: g.id as string, subject: String(g.subject ?? "") }));
       },
     },
@@ -1084,7 +1113,7 @@ async function resolveAllowlist(sock: WASocket, config: Config): Promise<void> {
     return;
   }
   try {
-    const groups = await sock.groupFetchAllParticipating();
+    const groups = await wa.groupsParticipating(sock);
     groupAllowlist = new GroupAllowlist(
       config,
       Object.entries(groups).map(([jid, meta]) => ({ jid, subject: meta?.subject ?? "" })),
@@ -1265,7 +1294,7 @@ async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<
     //     allowlisted group, even if they never speak.
     let memberIds: string[] = [];
     try {
-      const metadata = await sock.groupMetadata(chatId);
+      const metadata = await wa.groupMetadata(sock, chatId);
       memberIds = metadata.participants.map((p: any) => p.id);
     } catch (e) {
       log.warn({ err: (e as Error).message }, "whatsapp: groupMetadata failed — refusing to respond");

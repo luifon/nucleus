@@ -200,6 +200,12 @@ pub enum ActionKind {
     SessionPrompt,
     /// A request to the login broker (from the workspace-side client).
     BrokerRequest,
+    /// S3 fix round, S3-01: an outward tool call of a session Nucleus
+    /// started (the approvals hook takes it).
+    SessionToolCall,
+    /// S3 fix round, S3-06: a reminder's approved condition or fallback
+    /// command (it can do anything): an act with its own limit as maximum.
+    ReminderCommand,
     /// Package S4b: a command a worker forwarded, run on the primary.
     ForwardedCommand,
     /// `nucleus swarm status`'s question "would an action get a permit".
@@ -527,11 +533,54 @@ pub fn permit_long(ws: &Path, action: &Action, key: &str) -> Result<Permit, Refu
 }
 
 fn permit_keyed(ws: &Path, action: &Action, key: Option<&str>) -> Result<Permit, Refusal> {
+    let root = instance_root(ws);
+    let ws = root.as_path();
     let local = Local::load(ws).map_err(|_| Refusal::Settings)?;
     if !local.cfg.enabled {
         return Ok(Permit { kind: action.kind, term: 0, deadline: None, max: action.max, long: None });
     }
+    // L-1: settings the loader's checks refuse give no permit (the same
+    // check the TypeScript gate gets from `nucleus swarm clock`).
+    if local.cfg.validate_timing().is_err() {
+        return Err(Refusal::Settings);
+    }
     decide(ws, &local, &swarm_proto::clock::SystemClock, action, key)
+}
+
+/// Whether the swarm settings of the instance of `ws` give permits at all:
+/// off, or on and accepted by the loader's checks (L-1).
+pub fn settings_ok(ws: &Path) -> bool {
+    Local::load(&instance_root(ws)).is_ok_and(|l| !l.cfg.enabled || l.cfg.validate_timing().is_ok())
+}
+
+#[cfg(any(test, feature = "test-soft"))]
+thread_local! {
+    /// Tests: this thread's `NUCLEUS_WORKSPACE_ROOT` (a process-wide variable
+    /// would change the gate of tests running in parallel).
+    pub static INSTANCE_FOR_TESTS: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// S3 fix round, S3-09: the gate reads the settings and the stored answer
+/// of the INSTANCE, never of a working folder. A folder that holds a
+/// `nucleus.toml` is an instance root; otherwise (a task's clone, a session's
+/// working folder) the instance root of this process: `NUCLEUS_WORKSPACE_ROOT`,
+/// then the root the running binary belongs to; the folder itself only when
+/// neither names an instance (as before: no settings, `[swarm]` off).
+pub fn instance_root(ws: &Path) -> std::path::PathBuf {
+    if ws.join("nucleus.toml").is_file() {
+        return ws.to_path_buf();
+    }
+    #[cfg(any(test, feature = "test-soft"))]
+    let env_root = INSTANCE_FOR_TESTS.with(|c| c.borrow().clone()).or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(std::path::PathBuf::from));
+    #[cfg(not(any(test, feature = "test-soft")))]
+    let env_root = std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(std::path::PathBuf::from);
+    let candidates = env_root.into_iter().chain(crate::instance::exe_root());
+    for c in candidates {
+        if c.join("nucleus.toml").is_file() {
+            return c;
+        }
+    }
+    ws.to_path_buf()
 }
 
 /// [`permit`] with given settings and clock (`[swarm]` on). An act above

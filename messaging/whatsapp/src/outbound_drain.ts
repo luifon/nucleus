@@ -127,6 +127,10 @@ export interface DrainDeps {
   log: DrainLog;
   /** Unrecoverable socket state: alert and exit. */
   fatal: (msg: string) => Promise<void>;
+  /** ADR-049 S3 fix round, S3-03: close the connection now, so that no
+   *  frame of a send whose permit ended leaves later (a send cannot be
+   *  cancelled in the library); the bot reopens it only with a new permit. */
+  abort?: () => void;
   timeoutFor?: (kind: OutboundRow["kind"]) => number;
   /** Override of ROT_MIN_SPAN_MS (tests). */
   rotMinSpanMs?: number;
@@ -324,18 +328,22 @@ export class OutboundDrain {
       outcome = await withTimeout(settled, permit.maxMs);
     } catch (e) {
       if (!(e instanceof SendTimeoutError)) throw e;
-      // The send may still succeed: keep the row in_flight (not retryable
-      // until the grace period passes with this promise settled), and let a
-      // late result decide. A timeout during which the link closed is the
-      // outage's, not the row's: no attempt, no rot count.
+      // S3-03: the send's permit ended with the send not settled. The
+      // connection is closed at once, so no frame queued in the library is
+      // sent after the permit; the bot reopens it only with a new permit.
+      // The row stays in_flight under the grace rule: after the grace a
+      // retry reuses the row's WhatsApp message id, which the server treats
+      // as the same message. Only the server's acknowledgement of that id
+      // (`onServerAck`) marks it sent, never the late promise. A timeout
+      // during which the link closed is the outage's, not the row's: no
+      // attempt, no rot count.
       const lost = linkLost();
+      this.d.abort?.();
       const { status } = this.d.store.markTimedOut(r.id, e.message, OUTBOUND_MAX_ATTEMPTS, !lost);
       if (!lost) this.countRot();
       void settled.then((late) => {
         if (late.ok) {
-          this.d.store.markSent(r.id, late.sent?.key?.id ?? msgId, waSeconds(late.sent?.messageTimestamp));
-          this.cleanup(r);
-          this.d.log.warn({ id: r.id }, "whatsapp: timed-out send completed late — marked sent");
+          this.d.log.warn({ id: r.id }, "whatsapp: a send past its permit completed in the library after the connection was closed — not marked sent; the server's acknowledgement decides");
         } else if (this.d.store.status(r.id) === "in_flight") {
           if (linkLost() || isLinkError(late.err)) {
             this.d.store.markLinkLost(r.id, late.err.message);

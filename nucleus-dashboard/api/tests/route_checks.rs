@@ -21,14 +21,10 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The text before the first test module (`#[cfg(test)]` followed by
 /// `mod`): test routers are not served.
-fn non_test(text: &str) -> &str {
-    let mut cut = text.len();
-    for (i, _) in text.match_indices("#[cfg(test)]") {
-        if text[i..].trim_start_matches("#[cfg(test)]").trim_start().starts_with("mod ") {
-            cut = cut.min(i);
-        }
-    }
-    &text[..cut]
+fn non_test(text: &str) -> String {
+    // S3 fix round, DG-4r: by the parsed structure (every test item blanked
+    // wherever it is; lines kept), not a cut at the first test module.
+    nucleus_core::source_scan::production(text).unwrap_or_else(|e| panic!("a source file does not parse: {e}"))
 }
 
 /// The lines of `text` (outside test modules) that add a route, a nested
@@ -37,7 +33,7 @@ fn non_test(text: &str) -> &str {
 fn plain_forms(text: &str) -> Vec<(usize, &'static str, String)> {
     let mut out = Vec::new();
     for (n, line) in non_test(text).lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
+        let code = nucleus_core::source_scan::code_of(line);
         for form in [".route(", ".nest_service(", ".route_service(", ".fallback(", ".fallback_service("] {
             if code.contains(form) {
                 out.push((n + 1, form, line.trim().to_string()));

@@ -204,7 +204,7 @@ impl Broker {
     pub async fn handle(&self, caller: &Caller, req: Request) -> Response {
         let verb = req.verb();
         let reference = match &req {
-            Request::Login { reference } | Request::Value { reference } => Some(reference.clone()),
+            Request::Login { reference, .. } | Request::Value { reference } => Some(reference.clone()),
             Request::LoginContinue { step } | Request::StepFrame { step, .. } | Request::StepInput { step, .. } => {
                 Some(format!("step:{step}"))
             }
@@ -247,7 +247,15 @@ impl Broker {
             Request::Status => Err(Refusal::NotAllowed("status is for the clients, the operator and the dashboard".into())),
             Request::Unlock { master } => self.unlock(caller, &master).await,
             Request::Lock => self.lock(caller).await,
-            Request::Login { reference } if self.is_client(uid) => self.login(&reference).await,
+            Request::Login { reference, limit_ms } if self.is_client(uid) => match limit_ms {
+                // S3-07: the login ends at the act's maximum; the browser
+                // work is dropped with it, and nothing of it is answered.
+                Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), self.login(&reference)).await {
+                    Ok(r) => r,
+                    Err(_) => Ok(Response::refuse("login-past-its-limit", format!("the login did not end within its limit of {} s; it was stopped", ms / 1000))),
+                },
+                None => self.login(&reference).await,
+            },
             Request::Login { .. } => Err(Refusal::NotAllowed("login is for the client users".into())),
             Request::Value { reference } => self.value(caller, &reference).await,
             Request::LoginContinue { step } if self.is_client(uid) => self.login_continue(&step).await,

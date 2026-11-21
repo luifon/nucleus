@@ -696,3 +696,21 @@ pub fn processes() -> Vec<(i32, Vec<String>, Vec<String>)> {
     let Some(pids) = sys::all_pids() else { return Vec::new() };
     pids.into_iter().filter_map(|p| sys::args(p).map(|a| (p, a.argv, a.env))).collect()
 }
+
+/// Every process that descends from `root` (by parent links, read now),
+/// `root` not included.
+pub fn descendants(root: i32) -> Vec<i32> {
+    let Some(pids) = sys::all_pids() else { return Vec::new() };
+    let parents: Vec<(i32, i32)> = pids.iter().filter_map(|p| sys::proc(*p).map(|pr| (*p, pr.ppid))).collect();
+    let mut out: Vec<i32> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(p) = frontier.pop() {
+        for (c, pp) in &parents {
+            if *pp == p && !out.contains(c) && *c != root {
+                out.push(*c);
+                frontier.push(*c);
+            }
+        }
+    }
+    out
+}

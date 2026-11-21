@@ -47,6 +47,7 @@ pub mod epoch;
 pub mod expand;
 pub mod hook;
 pub mod identity;
+pub mod outward;
 pub mod resolve;
 pub mod prepush;
 pub mod remote;

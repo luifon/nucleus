@@ -116,7 +116,7 @@ fn dotenv_root(dir: &Path) -> Option<String> {
 }
 
 /// The checkout of the running binary (`<root>/target/release/nucleus`).
-fn exe_root() -> Option<PathBuf> {
+pub(crate) fn exe_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     exe.parent().filter(|p| p.ends_with("target/release")).and_then(|p| p.parent()).and_then(|p| p.parent()).map(Path::to_path_buf)

@@ -30,7 +30,7 @@ interface Call {
   reject: (e: Error) => void;
 }
 
-function setup(envText = "", opts: { rotMinSpanMs?: number; linkUp?: boolean; gate?: DrainDeps["gate"] } = {}) {
+function setup(envText = "", opts: { rotMinSpanMs?: number; linkUp?: boolean; gate?: DrainDeps["gate"]; aborts?: { n: number } } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nucleus-drain-"));
   const dbPath = path.join(dir, "whatsapp.db");
   new ChatSessionStore(dbPath);
@@ -57,6 +57,9 @@ function setup(envText = "", opts: { rotMinSpanMs?: number; linkUp?: boolean; ga
       fatals.push(m);
     },
     timeoutFor: () => 50,
+    abort: () => {
+      if (opts.aborts) opts.aborts.n += 1;
+    },
   });
   if (opts.linkUp ?? true) drain.linkUp();
   return { store, drain, calls, warnings, fatals, dbPath };
@@ -77,19 +80,21 @@ function attempts(dbPath: string, id: number): { attempts: number; status: strin
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-test("a timed-out send is not retried while it can still succeed; a late success marks it sent (#3)", async () => {
-  const t = setup();
+test("S3-03: a send past its permit closes the connection; a late completion is not marked sent; the server's ack is", async () => {
+  const aborts = { n: 0 };
+  const t = setup("", { aborts });
   const id = t.store.enqueue({ target: CHAT, body: "hello", source: "chat-reply" });
-  await t.drain.tick(); // times out after 50ms
+  await t.drain.tick(); // times out after 50ms (the permit's maximum)
   assert.equal(t.calls.length, 1);
+  assert.equal(aborts.n, 1, "the connection is closed at the permit's end");
   assert.equal(t.store.status(id), "in_flight");
   await t.drain.tick();
-  assert.equal(t.calls.length, 1, "no second send while the first can still succeed");
+  assert.equal(t.calls.length, 1, "no second send while the first is unknown");
   t.calls[0].resolve({ key: { id: "ID1" } } as WAMessage);
   await wait(10);
-  assert.equal(t.store.status(id), "sent");
-  await t.drain.tick();
-  assert.equal(t.calls.length, 1);
+  assert.equal(t.store.status(id), "in_flight", "a late completion does not mark it sent");
+  t.drain.onServerAck("ID1");
+  assert.equal(t.store.status(id), "sent", "the server's acknowledgement of that id does");
 });
 
 test("a retry after the grace period reuses the message id; a server ack marks the row sent (#3)", async () => {
@@ -136,7 +141,12 @@ test("the secret filter redacts credentials everywhere and withholds identifying
   const group = t.store.enqueue({ target: GROUP, body: `mail me at ${MAIL}, SomeClientName`, source: "chat-reply" });
   for (let i = 0; i < 3; i++) {
     await t.drain.tick();
-    for (const c of t.calls) c.resolve({ key: { id: c.opts.messageId } } as WAMessage);
+    // The sends end after the 50 ms limit here: the server's
+    // acknowledgement marks them (S3-03).
+    for (const c of t.calls) {
+      c.resolve({ key: { id: c.opts.messageId } } as WAMessage);
+      t.drain.onServerAck(c.opts.messageId);
+    }
     await wait(5);
   }
   const texts = t.calls.map((c) => (c.content as { text: string }).text);
@@ -303,6 +313,7 @@ test("a send that waits at the send gate is not attempted and keeps its row pend
   await t.drain.tick();
   assert.equal(t.calls.length, 1);
   t.calls[0].resolve({ key: { id: "ID1" } } as WAMessage);
+  t.drain.onServerAck("ID1");
   await wait(10);
   assert.equal(t.store.status(id), "sent");
   assert.equal(asked.length, 2, "a permit per send, not per tick");

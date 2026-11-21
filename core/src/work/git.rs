@@ -424,10 +424,9 @@ pub(super) async fn run(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str,
 async fn run_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>, limit: Duration) -> Result<GitOut> {
     let mut cmd = git_command_net(cwd, pre, args, env, net)?;
     cmd.stdin(std::process::Stdio::null());
-    let out = tokio::time::timeout(limit, cmd.output())
-        .await
-        .with_context(|| format!("git did not finish within {} s", limit.as_secs()))?
-        .context("running git")?;
+    // S3-02: git and its helpers (remote-https, send-pack) end together at
+    // the limit (the permit's maximum for a push).
+    let out = super::tools::output_in_group(cmd, limit, "git").await?;
     Ok(GitOut {
         ok: out.status.success(),
         code: out.status.code(),

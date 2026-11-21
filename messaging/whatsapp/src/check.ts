@@ -5,6 +5,7 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
 } from "@whiskeysockets/baileys";
+import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
@@ -60,14 +61,14 @@ async function main() {
         for (const c of candidates) {
           const digits = c.replace(/\D/g, "");
           try {
-            const res = await sock.onWhatsApp(digits);
+            const res = await wa.onWhatsApp(sock, digits);
             const exists = res && res[0]?.exists;
             log.info({ candidate: c, digits, exists, jid: exists ? res[0].jid : null });
           } catch (e) {
             log.warn({ candidate: c, digits, err: (e as Error).message });
           }
         }
-        sock.end(undefined);
+        wa.endSocket(sock, undefined);
         resolve();
       }
     });

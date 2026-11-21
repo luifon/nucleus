@@ -133,3 +133,23 @@ pub fn http_counter() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>
 pub fn waits_code(e: &anyhow::Error) -> Option<&'static str> {
     super::gate::waits(e).map(|w| w.refusal.code())
 }
+
+/// S3 fix round, S3-09: a session whose working folder is a clone without a
+/// settings file, on an instance with `[swarm]` on and no permit, is refused
+/// (the gate reads the instance, not the folder).
+#[cfg(test)]
+#[test]
+fn a_clone_without_settings_is_gated_by_its_instance() {
+    use super::gate::{permit, Action, ActionKind, INSTANCE_FOR_TESTS};
+    let instance = ws(Gate::NotPrimary);
+    let clone = tempfile::tempdir().unwrap();
+    // This thread's process names the instance, as every Nucleus session's
+    // start environment does (`NUCLEUS_WORKSPACE_ROOT`).
+    INSTANCE_FOR_TESTS.with(|c| *c.borrow_mut() = Some(instance.path().to_path_buf()));
+    let act = Action { kind: ActionKind::SessionStart, max: Duration::from_secs(10) };
+    let refused = permit(clone.path(), &act);
+    let root = super::gate::instance_root(clone.path());
+    INSTANCE_FOR_TESTS.with(|c| *c.borrow_mut() = None);
+    assert_eq!(refused.unwrap_err().code(), "names-other", "the instance's answer decides");
+    assert_eq!(root, instance.path());
+}

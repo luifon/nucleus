@@ -63,21 +63,52 @@ pub fn load_or_create_key(totp_secret_file: &str) -> Result<Vec<u8>> {
             let hex = super::random_hex(32)?;
             let k: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
             write_private(&p, &k)?;
+            // L-7: the epoch is written with the key, so a missing epoch file
+            // afterwards means it was removed.
+            write_epoch(totp_secret_file, &k, 0)?;
             Ok(k)
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
     }
 }
 
-/// The current epoch (0 when never locked).
-pub fn epoch(totp_secret_file: &str) -> u64 {
-    std::fs::read_to_string(epoch_path(totp_secret_file)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+fn epoch_mac(key: &[u8], n: u64) -> String {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&k, format!("nucleus-device-epoch|{n}").as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_epoch(totp_secret_file: &str, key: &[u8], n: u64) -> Result<()> {
+    write_private(&epoch_path(totp_secret_file), format!("{n}.{}", epoch_mac(key, n)).as_bytes())
+}
+
+/// The current epoch, authenticated (S3 fix round, L-7): the file holds the
+/// number and its MAC under the device key. `None` when the key exists and
+/// the epoch file is missing, unreadable, unsigned or its MAC is wrong:
+/// every device cookie is refused until the next unlock writes a new epoch.
+/// `Some(0)` only when there is no key yet (no cookie can verify then).
+pub fn epoch(totp_secret_file: &str) -> Option<u64> {
+    let key = match std::fs::read(key_path(totp_secret_file)) {
+        Ok(k) if k.len() == 32 => k,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        _ => return None,
+    };
+    let text = std::fs::read_to_string(epoch_path(totp_secret_file)).ok()?;
+    let (n, mac) = text.trim().split_once('.')?;
+    let n: u64 = n.parse().ok()?;
+    // Compared as a MAC check (constant time), not as text.
+    let k = hmac::Key::new(hmac::HMAC_SHA256, &key);
+    let tag: Vec<u8> = (0..mac.len() / 2).map(|i| mac.get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<_>>()?;
+    hmac::verify(&k, format!("nucleus-device-epoch|{n}").as_bytes(), &tag).ok()?;
+    Some(n)
 }
 
 /// Lock all devices: raise the epoch (every cookie issued before is void).
+/// A missing or invalid epoch file starts above the number it held.
 pub fn lock_all(totp_secret_file: &str) -> Result<u64> {
-    let next = epoch(totp_secret_file) + 1;
-    write_private(&epoch_path(totp_secret_file), next.to_string().as_bytes())?;
+    let key = load_or_create_key(totp_secret_file)?;
+    let shown = std::fs::read_to_string(epoch_path(totp_secret_file)).ok().and_then(|t| t.trim().split('.').next().and_then(|n| n.parse::<u64>().ok()));
+    let next = epoch(totp_secret_file).or(shown).unwrap_or(0) + 1;
+    write_epoch(totp_secret_file, &key, next)?;
     Ok(next)
 }
 
@@ -131,7 +162,17 @@ mod tests {
         assert!(!verify(&[7u8; 32], "/ws", 0, &t, 1000), "another key");
         assert!(!verify(&k, "/ws", 0, &t.replace("v1.0.2000", "v1.0.9999"), 1000), "a changed expiry");
         assert_eq!(lock_all(&secret).unwrap(), 1);
-        assert!(!verify(&k, "/ws", epoch(&secret), &t, 1000), "locked: the epoch moved");
+        assert!(!verify(&k, "/ws", epoch(&secret).unwrap(), &t, 1000), "locked: the epoch moved");
+        // L-7: a removed, unsigned or forged epoch file refuses every cookie.
+        let t1 = issue(&k, "/ws", 1, 2000);
+        assert!(verify(&k, "/ws", epoch(&secret).unwrap(), &t1, 1000));
+        std::fs::remove_file(epoch_path(&secret)).unwrap();
+        assert_eq!(epoch(&secret), None, "a removed epoch file is no epoch 0");
+        std::fs::write(epoch_path(&secret), "0").unwrap();
+        assert_eq!(epoch(&secret), None, "unsigned");
+        std::fs::write(epoch_path(&secret), format!("0.{}", "0".repeat(64))).unwrap();
+        assert_eq!(epoch(&secret), None, "a wrong MAC");
+        assert_eq!(lock_all(&secret).unwrap(), 1, "the next unlock writes a new epoch");
         assert!(!verify(&k, "/ws", 0, "garbage", 1000));
     }
 }

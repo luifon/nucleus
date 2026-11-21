@@ -195,6 +195,8 @@ pub struct FakeBrowser {
     /// Every request, sent or blocked.
     pub requests: Arc<Mutex<Vec<Sent>>>,
     pub contexts_closed: Arc<AtomicUsize>,
+    /// A delay before each new context (a slow page; S3-07's test).
+    pub delay: Arc<Mutex<Option<std::time::Duration>>>,
 }
 
 impl FakeBrowser {
@@ -221,6 +223,10 @@ struct FakeContext {
 #[async_trait]
 impl LoginBrowser for FakeBrowser {
     async fn new_context(&self) -> Result<Box<dyn BrowserContext>, BrowserError> {
+        let delay = *self.delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         Ok(Box::new(FakeContext {
             pages: self.pages.clone(),
             current: None,
@@ -508,6 +514,7 @@ consumers = ["{user_built}"]
         /// A registered executable the test user (the workspace user) owns.
         user_built: PathBuf,
         _dir: tempfile::TempDir,
+        delay: Arc<Mutex<Option<std::time::Duration>>>,
     }
 
     fn root_owned_exe() -> PathBuf {
@@ -531,11 +538,12 @@ consumers = ["{user_built}"]
         let fills = b.fills.clone();
         let requests = b.requests.clone();
         let closed = b.contexts_closed.clone();
+        let delay = b.delay.clone();
         let list = allowlist(consumer.to_str().unwrap(), user_built.to_str().unwrap());
         // Protected means owned by root or the broker's user, never by the
         // workspace user (review T4).
         let broker = Broker::new(Arc::new(store.clone()), Arc::new(b), list, vec![0, BROKER_UID]);
-        Setup { broker, store, fills, requests, closed, consumer, user_built, _dir: dir }
+        Setup { broker, store, fills, requests, closed, consumer, user_built, delay, _dir: dir }
     }
 
     fn proc(pid: i32, exe: &str) -> Proc {
@@ -659,6 +667,20 @@ consumers = ["{user_built}"]
         assert_eq!(unlock_backoff(1).as_secs(), 120);
         assert_eq!(unlock_backoff(5).as_secs(), 60 * 32);
         assert_eq!(unlock_backoff(40).as_secs(), 24 * 3600);
+    }
+
+    /// ADR-049 S3 fix round, S3-07: a login that carries its limit ends at
+    /// it with a code-owned refusal; nothing of it is answered.
+    #[tokio::test]
+    async fn a_login_ends_at_its_limit() {
+        let s = setup();
+        assert!(unlock(&s).await.ok);
+        *s.delay.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        let r = s.broker.handle(&in_session("/usr/local/bin/nucleus"), req(r#"{"verb":"login","reference":"site","limit_ms":300}"#)).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "it ended at its limit");
+        assert!(!r.ok && r.storage_state.is_none(), "{r:?}");
+        assert_eq!(r.error.as_deref(), Some("login-past-its-limit"), "{r:?}");
     }
 
     /// Review T3: the context holds cookies and storage of other sites and
@@ -879,7 +901,7 @@ consumers = ["{user_built}"]
         let server = tokio::spawn(crate::broker::server::serve(listener, broker, Arc::new(crate::broker::peer::SystemProcessInfo)));
         let st = crate::broker::client::request(&sock, &OutRequest::Status).await.unwrap();
         assert!(st.ok && !st.state.unwrap().unlocked);
-        let r = crate::broker::client::request(&sock, &OutRequest::Login { reference: "site" }).await.unwrap();
+        let r = crate::broker::client::request(&sock, &OutRequest::Login { reference: "site", limit_ms: None }).await.unwrap();
         assert_eq!(r.error.as_deref(), Some("locked"));
         // Unknown fields are refused at the socket.
         let r = raw(&sock, r#"{"verb":"login","reference":"site","url":"https://evil.test/"}"#).await;

@@ -13,6 +13,7 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
 } from "@whiskeysockets/baileys";
+import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
@@ -61,7 +62,7 @@ async function main() {
     sock.ev.on("connection.update", async (update) => {
       if (update.connection === "open") {
         try {
-          const groups = await sock.groupFetchAllParticipating();
+          const groups = await wa.groupsParticipating(sock);
           const rows = Object.entries(groups)
             .map(([jid, meta]: [string, any]) => ({
               jid,
@@ -80,7 +81,7 @@ async function main() {
           console.log(JSON.stringify({ groups: rows }, null, 2));
 
           await new Promise((r) => setTimeout(r, 1000));
-          sock.end(undefined);
+          wa.endSocket(sock, undefined);
           resolve();
         } catch (e) {
           reject(e);

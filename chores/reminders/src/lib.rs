@@ -1202,9 +1202,22 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                     // so a dead session should cost the polish, not the
                     // message (2026-08-28: a day of scheduled reports was lost while
                     // the data script kept working).
+                    'give_up: {
                     let giving_up = channels.iter().any(|c| alert_on_this_attempt(c.attempts));
                     let fallback = if giving_up {
-                        let f = run_recorded_fallback(workspace_root, reminder.id, reminder.fallback_cmd.as_deref()).await;
+                        // S3 fix round, L-2: a fallback that waits at the send
+                        // gate is no bare alert: every channel stays pending
+                        // with no attempt counted, and no alert is recorded.
+                        let f = match run_recorded_fallback(workspace_root, reminder.id, reminder.fallback_cmd.as_deref()).await {
+                            Ok(f) => f,
+                            Err(e) => {
+                                tracing::info!(id = reminder.id, wait = %format!("{e:#}"), "the fallback waits at the send gate");
+                                for ch in &channels {
+                                    store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
+                                }
+                                break 'give_up;
+                            }
+                        };
                         match &f {
                             Some(c) => tracing::info!(
                                 id = reminder.id,
@@ -1256,7 +1269,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                                 ),
                             };
                             let alert_reminder = store::Reminder { body, ..reminder.clone() };
-                            let _ = deliver(
+                            let sent = deliver(
                                 settings,
                                 workspace_root,
                                 &mention,
@@ -1264,6 +1277,12 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                                 &ch.channel,
                             )
                             .await;
+                            // L-2: an alert that waited is not sent: no attempt,
+                            // no cooldown.
+                            if sent.as_ref().err().is_some_and(|e| nucleus_core::swarm::gate::waits(e).is_some()) {
+                                store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
+                                continue;
+                            }
                             alerted = true;
                         }
                         store::record_channel_fire(
@@ -1281,6 +1300,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                     }
                     if alerted {
                         let _ = store::record_alerted(&pool, reminder.id).await;
+                    }
                     }
                 }
             }
@@ -2097,16 +2117,38 @@ fn reminder_shell(cmd: &str, workspace_root: &Path) -> tokio::process::Command {
     c
 }
 
+/// The permit of a reminder command (S3-06): its own limit as maximum, a
+/// long act (keyed by the reminder) when that is above `[swarm] act_max`.
+fn command_permit(ws: &Path, max: Duration, key: &str) -> Result<nucleus_core::swarm::gate::Permit> {
+    use nucleus_core::swarm::gate::{act, act_long, Action, ActionKind};
+    let act_max = nucleus_core::swarm::role::Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
+    let a = Action { kind: ActionKind::ReminderCommand, max };
+    if max > act_max {
+        act_long(ws, &a, key)
+    } else {
+        act(ws, &a)
+    }
+}
+
+/// A reminder command's output, its whole process group ended at its limit
+/// (S3-06): a child cannot outlive it.
+async fn command_output(cmd: &str, workspace_root: &Path, limit_secs: u64) -> Result<std::process::Output> {
+    match nucleus_core::work::tools::output_in_group(reminder_shell(cmd, workspace_root), Duration::from_secs(limit_secs), "the reminder's command").await {
+        Err(e) if e.downcast_ref::<nucleus_core::work::tools::NotCompleted>().is_some() => Err(anyhow!("timed out after {limit_secs}s")),
+        other => other.context("spawn failed"),
+    }
+}
+
 /// [`eval_condition`] for reminder `id`, only when the protected store
 /// records `cmd` as its condition (ADR-041 M7). A condition that is not
 /// recorded (it waits for the operator's approval, or was written straight
 /// into `reminders.db`) does not run and counts as false; a store that
 /// cannot be read is an error (a broken watcher).
 async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: u64) -> Result<CondEval> {
-    // Package S3: an approved condition is a check whose output Nucleus
-    // reads; it takes a read permit (this node is primary now) and keeps
-    // its own time limit.
-    let _permit = nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;
+    // S3 fix round, S3-06: an approved condition is a shell command that
+    // can do anything: an act whose maximum is its own time limit (a long
+    // act above act_max), inside the tick's control permit.
+    let _permit = command_permit(workspace_root, Duration::from_secs(timeout_secs), &format!("reminder-{id}-condition"))?;
     let Some(files) = commands::recorded_files_at(workspace_root, id, commands::Kind::Condition, cmd).await? else {
         tracing::info!(id, "condition not recorded (waits for the operator's approval); counts as false");
         return Ok(CondEval { truthy: false, context: None });
@@ -2117,10 +2159,15 @@ async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: 
 /// [`run_fallback`] for reminder `id`, only when the protected store
 /// records `cmd` as its fallback (ADR-041 M7); otherwise `None`, the plain
 /// failure alert.
-async fn run_recorded_fallback(workspace_root: &Path, id: i64, cmd: Option<&str>) -> Option<String> {
-    let c = cmd?;
-    // Package S3: a read permit, as for a condition; none: no fallback.
-    let _permit = nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read()).ok()?;
+async fn run_recorded_fallback(workspace_root: &Path, id: i64, cmd: Option<&str>) -> Result<Option<String>> {
+    let Some(c) = cmd else { return Ok(None) };
+    // S3-06: an act with the fallback's limit as maximum; a refusal is the
+    // error (the caller withdraws the attempt, L-2).
+    let _permit = command_permit(workspace_root, Duration::from_secs(FALLBACK_TIMEOUT_SECS), &format!("reminder-{id}-fallback"))?;
+    Ok(run_recorded_fallback_permitted(workspace_root, id, c).await)
+}
+
+async fn run_recorded_fallback_permitted(workspace_root: &Path, id: i64, c: &str) -> Option<String> {
     match commands::recorded_files_at(workspace_root, id, commands::Kind::Fallback, c).await {
         Ok(Some(files)) => run_fallback_checked(workspace_root, Some(c), Some(&files)).await,
         Ok(None) => {
@@ -2157,13 +2204,7 @@ async fn eval_condition_checked(
             return Ok(CondEval { truthy: false, context: None });
         }
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        reminder_shell(cmd, workspace_root).output(),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out after {timeout_secs}s"))?
-    .context("spawn failed")?;
+    let out = command_output(cmd, workspace_root, timeout_secs).await?;
     if let Some(f) = files {
         if !commands::files_unchanged(workspace_root, cmd, f) {
             bail!("a file the command runs changed while it ran; its result is not used and it needs a new approval");
@@ -2258,14 +2299,10 @@ async fn run_fallback_checked(workspace_root: &Path, cmd: Option<&str>, files: O
         tracing::warn!("fallback not run: a file it runs changed after its record was checked");
         return None;
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(FALLBACK_TIMEOUT_SECS),
-        reminder_shell(cmd, workspace_root).output(),
-    )
-    .await;
+    let out = command_output(cmd, workspace_root, FALLBACK_TIMEOUT_SECS).await;
     let out = match out {
-        Ok(Ok(o)) if o.status.success() => o,
-        Ok(Ok(o)) => {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
             tracing::warn!(
                 "fallback exited {}: {}",
                 o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
@@ -2273,12 +2310,8 @@ async fn run_fallback_checked(workspace_root: &Path, cmd: Option<&str>, files: O
             );
             return None;
         }
-        Ok(Err(e)) => {
-            tracing::warn!("fallback spawn failed: {e}");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!("fallback timed out after {FALLBACK_TIMEOUT_SECS}s");
+        Err(e) => {
+            tracing::warn!("fallback not completed: {e:#}");
             return None;
         }
     };
@@ -2845,7 +2878,7 @@ mod recorded_command_tests {
         let cmd = format!("touch '{}'", marker.display());
         let gated = run_condition(d.path(), 3, &cmd, 5).await.expect("a gated condition is not a broken watcher");
         assert!(!gated.truthy, "a gated condition counts as false");
-        assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await, None);
+        assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await.unwrap(), None);
         assert!(!marker.exists(), "an unrecorded command ran");
 
         let pool = commands::open(d.path()).await.unwrap();
@@ -2855,7 +2888,7 @@ mod recorded_command_tests {
         assert!(marker.exists());
         // Recorded as a condition only: not a fallback, not another reminder's.
         std::fs::remove_file(&marker).unwrap();
-        assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await, None);
+        assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await.unwrap(), None);
         assert!(!run_condition(d.path(), 4, &cmd, 5).await.unwrap().truthy);
         assert!(!marker.exists());
     }
@@ -2938,13 +2971,13 @@ mod changed_while_running_tests {
         assert!(r.is_err(), "a condition whose script changed while it ran counts as broken: {:?}", r.map(|e| e.truthy));
         // Restore the approved bytes for the fallback run.
         std::fs::write(d.path().join("memory/check.sh"), script).unwrap();
-        assert_eq!(run_recorded_fallback(d.path(), 5, Some(cmd)).await, None, "fallback output after a change is not used");
+        assert_eq!(run_recorded_fallback(d.path(), 5, Some(cmd)).await.unwrap(), None, "fallback output after a change is not used");
         // Unchanged: the script runs and its result counts.
         std::fs::write(d.path().join("memory/check.sh"), "echo ok\n").unwrap();
         let store = commands::open(d.path()).await.unwrap();
         store.record(6, commands::Kind::Fallback, cmd).await.unwrap();
         store.close().await;
-        assert_eq!(run_recorded_fallback(d.path(), 6, Some(cmd)).await.as_deref(), Some("ok"));
+        assert_eq!(run_recorded_fallback(d.path(), 6, Some(cmd)).await.unwrap().as_deref(), Some("ok"));
     }
 }
 
@@ -3002,5 +3035,32 @@ mod unit_permit_tests {
         let delivered: Vec<i64> = tick.units(work, "reminders tick").map(|(r, _)| r.id).collect();
         unit_hook::clear();
         assert_eq!(delivered.len(), 1, "the second reminder waits for the next tick");
+    }
+}
+
+/// ADR-049 S3 fix round, S3-06: a reminder command is an act with its own
+/// limit as maximum, in its own process group ended at the limit.
+#[cfg(test)]
+mod command_act_tests {
+    use super::*;
+
+    /// A command whose child ignores the end of its parent does not finish
+    /// after the limit; on a worker the command does not get a permit.
+    #[tokio::test]
+    async fn a_command_ends_with_its_children_and_needs_a_permit() {
+        use nucleus_core::swarm::test_support::{self, Gate};
+        let d = tempfile::tempdir().unwrap();
+        let late = d.path().join("late");
+        let cmd = format!("(trap '' HUP TERM; sleep 2; touch {}) & wait", late.display());
+        let e = command_output(&cmd, d.path(), 1).await.unwrap_err();
+        assert!(format!("{e:#}").contains("timed out after 1s"), "{e:#}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!late.exists(), "the child did not finish the command");
+        // The permit: the command's limit; a worker gets none.
+        test_support::set_gate(d.path(), test_support::PRIMARY, "");
+        assert_eq!(command_permit(d.path(), Duration::from_secs(15), "reminder-1-condition").unwrap().max(), Duration::from_secs(15));
+        test_support::set_gate(d.path(), Gate::NotPrimary, "");
+        let e = command_permit(d.path(), Duration::from_secs(15), "reminder-1-condition").unwrap_err();
+        assert!(nucleus_core::swarm::gate::waits(&e).is_some());
     }
 }

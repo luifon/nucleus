@@ -1009,7 +1009,9 @@ async fn launch_window(
     // provider from its own process); the permit covers the window's
     // creation, which is given SESSION_START_MAX.
     let _permit = session_permit(opts, crate::swarm::gate::ActionKind::SessionStart, SESSION_START_MAX)?;
-    let out = tokio::time::timeout(SESSION_START_MAX, Command::new("tmux").args(&new_window).output())
+    // S3 fix round, L-3: a tmux that answers after the limit is ended, so
+    // it cannot create the window after the start permit.
+    let out = tokio::time::timeout(SESSION_START_MAX, Command::new("tmux").args(&new_window).kill_on_drop(true).output())
         .await
         .context("tmux new-window did not return within the session start's limit")?
         .context("tmux new-window")?;

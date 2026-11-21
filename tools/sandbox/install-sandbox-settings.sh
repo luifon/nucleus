@@ -115,9 +115,13 @@ fi
 
 # The complete form of the interactive settings: exactly these keys, the
 # sandbox on, failIfUnavailable on, both lists arrays of strings and a
-# non-empty denyWrite. Anything else is refused.
+# non-empty denyWrite; optionally the read denials of the secret folders
+# (ADR-049 S3 fix round, DA-1 (b): `permissions.deny`, only `Read(...)`
+# entries). Anything else is refused.
 valid='
-  (keys == ["sandbox"])
+  (keys == ["sandbox"] or keys == ["permissions", "sandbox"])
+  and ((has("permissions") | not) or ((.permissions | keys == ["deny"])
+    and (.permissions.deny | type == "array" and all(type == "string" and startswith("Read(")))))
   and (.sandbox | keys == ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
   and .sandbox.enabled == true and .sandbox.failIfUnavailable == true
   and (.sandbox.allowUnsandboxedCommands | type == "boolean")

@@ -86,6 +86,7 @@ pub trait Backend: Send + Sync {
 /// A failed review.
 #[derive(Debug)]
 pub enum ReviewError {
+    // (ADR-049 S3 fix round, S3-05: `waits` tells a refused permit apart.)
     /// The reviewer could not be reached or did not answer (spawn failure,
     /// timeout, usage limit). The run stops; the part is retried next run.
     Infra(anyhow::Error),
@@ -95,6 +96,14 @@ pub enum ReviewError {
     /// The prompt for this part would exceed the typed-prompt limit.
     /// Counted against the part like an unusable answer.
     TooLarge(String),
+}
+
+impl ReviewError {
+    /// The review session waited at the send gate (ADR-049 S3): not a
+    /// failure; nothing is counted.
+    pub fn waits(&self) -> bool {
+        matches!(self, ReviewError::Infra(e) if nucleus_core::swarm::gate::waits(e).is_some())
+    }
 }
 
 impl std::fmt::Display for ReviewError {

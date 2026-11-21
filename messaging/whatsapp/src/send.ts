@@ -16,6 +16,7 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
 } from "@whiskeysockets/baileys";
+import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
@@ -95,19 +96,19 @@ async function main() {
             ? new GroupAllowlist(config)
             : new GroupAllowlist(
                 config,
-                Object.entries(await sock.groupFetchAllParticipating()).map(([jid, meta]) => ({
+                Object.entries(await wa.groupsParticipating(sock)).map(([jid, meta]) => ({
                   jid,
                   subject: meta?.subject ?? "",
                 })),
               );
           const jid = resolveTarget(target, config, groups);
           if (!jid) {
-            sock.end(undefined);
+            wa.endSocket(sock, undefined);
             refuseTarget(target, "no configured group has this JID or name");
           }
 
           log.info({ jid, len: message.length }, "send: dispatching message");
-          const sent = await sock.sendMessage(jid, { text: message });
+          const sent = await wa.sendMessage(sock, jid, { text: message }, undefined, "script-gate");
           log.info({ id: sent?.key.id, jid }, "send: ok");
           // The bot answers later retry requests for this message from the
           // stored content (sent_store.ts); best-effort.
@@ -121,7 +122,7 @@ async function main() {
           await new Promise((r) => setTimeout(r, 1500));
           // end() closes the socket without invalidating the linked device —
           // logout() would unlink and force re-pairing on the next run.
-          sock.end(undefined);
+          wa.endSocket(sock, undefined);
           resolve();
         } catch (e) {
           reject(e);

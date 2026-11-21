@@ -597,3 +597,87 @@ async fn the_epoch_marker_is_protected_with_approvals_off() {
     // Reading it stays allowed (it holds no secret).
     assert_eq!(run_entry(w, off, "Bash", json!({"command": "cat memory/authorization-epoch.json"})).await, Reply::Pass);
 }
+
+/// Review DA-1: the one-time-code secret's folder (with the device key) and
+/// the approvals key's folder are read by no file tool: not a file in them,
+/// not the folder, and no recursive search, listing or copy that starts at
+/// an ancestor (Grep and Glob with a path or from the working folder, a
+/// Glob pattern, `grep -r`, `rg`, `find`, `cp -r`, `tar`, `ls -R`). A search
+/// elsewhere and a plain listing pass.
+#[tokio::test]
+async fn the_secret_folders_and_their_ancestors_are_not_searched() {
+    let d = ws();
+    let home = std::env::var("HOME").unwrap();
+    let cfgdir = format!("{home}/.config/nucleus");
+    for (tool, input) in [
+        ("Read", json!({"file_path": format!("{cfgdir}/dashboard-device-key")})),
+        ("Read", json!({"file_path": format!("{cfgdir}/anything")})),
+        ("Grep", json!({"pattern": ".", "path": cfgdir})),
+        ("Grep", json!({"pattern": ".", "path": format!("{home}/.config")})),
+        ("Grep", json!({"pattern": ".", "path": home})),
+        ("Grep", json!({"pattern": ".", "path": "/"})),
+        ("Glob", json!({"pattern": "**/*", "path": format!("{home}/.config")})),
+        ("Glob", json!({"pattern": format!("{home}/.config/**/*")})),
+        ("Bash", json!({"command": format!("grep -r . {home}/.config")})),
+        ("Bash", json!({"command": "grep -R x ~"})),
+        ("Bash", json!({"command": "rg . ~/.config"})),
+        ("Bash", json!({"command": "find ~ -type f"})),
+        ("Bash", json!({"command": "cp -r ~/.config /tmp/c"})),
+        ("Bash", json!({"command": "tar czf /tmp/c.tgz ~/.config"})),
+        ("Bash", json!({"command": "ls -R ~/.config"})),
+    ] {
+        match run_entry(d.path(), hs_in(d.path()), tool, input.clone()).await {
+            Reply::Deny(t) => assert!(t.contains("Refused (ADR-040)"), "{tool} {input}: {t}"),
+            other => panic!("{tool} {input}: {other:?}"),
+        }
+    }
+    // Grep from a working folder that is an ancestor (the home folder).
+    match run_entry(Path::new(&home), hs_in(d.path()), "Grep", json!({"pattern": "."})).await {
+        Reply::Deny(t) => assert!(t.contains("would reach"), "{t}"),
+        other => panic!("{other:?}"),
+    }
+    for (tool, input) in [
+        ("Grep", json!({"pattern": ".", "path": d.path().to_string_lossy()})),
+        ("Glob", json!({"pattern": "**/*.rs"})),
+        ("Bash", json!({"command": "ls -la"})),
+        ("Bash", json!({"command": "rg TODO src"})),
+        ("Bash", json!({"command": "ls ~/.config"})),
+    ] {
+        assert_eq!(run_entry(d.path(), hs_in(d.path()), tool, input.clone()).await, Reply::Pass, "{tool} {input}");
+    }
+}
+
+/// ADR-049 S3 fix round, S3-01: in a session Nucleus started, an outward
+/// tool call passes with a permit of the send gate and is refused without
+/// one, with the code-owned text; a read passes in both cases; `[swarm]`
+/// off changes nothing; the operator's own session is not gated (D-S3.1).
+#[tokio::test]
+async fn an_outward_tool_call_of_a_nucleus_session_takes_a_permit() {
+    use crate::swarm::test_support::{set_gate, Gate, PRIMARY};
+    let d = ws();
+    let nucleus = || CallerContext { operator: false, agent: "whatsapp".into(), ..chat_ctx() };
+    let send = ("mcp__claude_ai_Google_Drive__share_file", json!({"fileId": "x"}));
+    let read = ("mcp__claude_ai_Google_Drive__search_files", json!({"query": "x"}));
+    let push = ("Bash", json!({"command": "git push origin main"}));
+    let call = |tool: &'static str, input: serde_json::Value, ctx: CallerContext| {
+        let d = d.path().to_path_buf();
+        async move { entry(&entry_input(&d, tool, input), Ok((d.clone(), hs_in(&d))), async move { Ok(ctx) }).await }
+    };
+    for gate in [Gate::Off, PRIMARY] {
+        set_gate(d.path(), gate, "");
+        assert_eq!(call(send.0, send.1.clone(), nucleus()).await, Reply::Pass, "{gate:?}");
+        assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass, "{gate:?}");
+    }
+    set_gate(d.path(), Gate::NotPrimary, "");
+    match call(send.0, send.1.clone(), nucleus()).await {
+        Reply::Deny(t) => assert!(t.starts_with("not the primary now: this action waits"), "{t}"),
+        other => panic!("{other:?}"),
+    }
+    match call(push.0, push.1.clone(), nucleus()).await {
+        Reply::Deny(t) => assert!(t.starts_with("not the primary now: this action waits (git push"), "{t}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass, "a read is not gated");
+    let mine = chat_ctx();
+    assert_eq!(call(send.0, send.1.clone(), mine).await, Reply::Pass, "the operator's own session (D-S3.1)");
+}

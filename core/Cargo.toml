@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# ADR-049 S3 fix round, S3-08: other crates' structural source scans
+# (`source_scan`) through the test-soft feature; never in a release build.
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut", "clone-impls"], optional = true }
+proc-macro2 = { version = "1", features = ["span-locations"], optional = true }
+
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -75,7 +80,7 @@ rsa = { version = "0.9", features = ["sha1"] }
 [features]
 # The software passkey authenticator (`approvals::passkey::soft`) for other
 # crates' tests; never in a release build (review L7).
-test-soft = []
+test-soft = ["dep:syn", "dep:proc-macro2"]
 
 [dev-dependencies]
 # ADR-049 S2: the reporter's tests run the real decider in-process.
@@ -85,8 +90,8 @@ nucleus-decider = { path = "../decider" }
 swarm-fault-proxy = { path = "../tools/swarm-test/fault-proxy" }
 # ADR-049 C2 fix round (review C2-06): the model-id scan removes test
 # items by the parsed structure of each file.
-syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit-mut", "clone-impls"] }
-proc-macro2 = "1"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut", "clone-impls"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 # ADR-045: the real-browser login test serves HTTPS from a throwaway certificate.
 rcgen = "0.13"

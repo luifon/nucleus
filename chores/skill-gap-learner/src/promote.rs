@@ -238,7 +238,7 @@ async fn promote_one(env: &Env<'_>, c: &Candidate, backend: &dyn Backend, report
         }
         Err(e @ ReviewError::Infra(_)) => {
             let msg = e.to_string();
-            ledger::finish_run(env.pool, run_id, "failed", None, 0, 0, Some(&msg)).await?;
+            ledger::finish_run(env.pool, run_id, if e.waits() { "waited" } else { "failed" }, None, 0, 0, Some(&msg)).await?;
             Ok(Step::Stop(msg))
         }
     }

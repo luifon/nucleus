@@ -477,6 +477,8 @@ async fn schedule(seed: u64) -> Result<Stats, String> {
     }
     // Four nodes; the fourth joins the decider's list at a random time.
     let mut sim = Sim::new(seed, 4, 3, &rates);
+    // S2b-09r: the settings vary by schedule.
+    sim.set_settings(SETTINGS[(seed % SETTINGS.len() as u64) as usize]);
     sim.stats.extreme_drift = extreme;
     for i in 0..4 {
         sim.nodes[i].phase = rng.range(0, 4) + i as u64;
@@ -557,6 +559,30 @@ async fn schedule(seed: u64) -> Result<Stats, String> {
     sim.check()
 }
 
+/// S3 fix round, S2b-09r: the settings the generators vary, the extremes
+/// included: the defaults (`promise_for` equal to `validity`, 60 s), the
+/// shortest promise the loader accepts with these steps (20 s, act_max 5 s),
+/// and a middle one with a longer promise step and grace.
+const SETTINGS: [&str; 3] = [
+    "",
+    "promise_for = \"20s\"\nact_max = \"5s\"\ncontrol_tick_max = \"5s\"\n",
+    "promise_for = \"30s\"\npromise_every = \"10s\"\npromise_grace = \"5s\"\nact_max = \"8s\"\ncontrol_tick_max = \"8s\"\n",
+];
+
+impl Sim {
+    /// Every node's `[swarm]` settings get `extra` (checked by the loader).
+    fn set_settings(&mut self, extra: &str) {
+        for sn in &self.nodes {
+            let p = sn.n.ws.path().join("nucleus.toml");
+            let t = std::fs::read_to_string(&p).unwrap();
+            let t = t.replacen("internet_probe = \"127.0.0.1:9\"\n", &format!("internet_probe = \"127.0.0.1:9\"\n{extra}"), 1);
+            std::fs::write(&p, t).unwrap();
+            let l = sn.n.local();
+            l.cfg.validate().unwrap_or_else(|e| panic!("settings {extra:?}: {e}"));
+        }
+    }
+}
+
 /// A boundary the directed generator puts permits around.
 #[derive(Debug, Clone, Copy)]
 enum Boundary {
@@ -575,12 +601,13 @@ enum Boundary {
 /// One directed schedule: `count` nodes, `boundary`, an offset of
 /// `offset_ms` (both signs) at the boundary, the primary's clock at one
 /// drift extreme and the others' at the opposite one.
-async fn directed(count: usize, boundary: Boundary, offset_ms: i64, fast_primary: bool) -> Result<Stats, String> {
+async fn directed(count: usize, boundary: Boundary, offset_ms: i64, fast_primary: bool, settings: &str) -> Result<Stats, String> {
     let (p, o) = if fast_primary { (1.0 + RHO, 1.0 - RHO) } else { (1.0 - RHO, 1.0 + RHO) };
     let mut rates = vec![o, p];
     rates.extend(std::iter::repeat_n(o, count - 1));
     let seed = (count as u64) * 1_000_000 + (boundary as u64) * 10_000 + (offset_ms + 100) as u64 * 10 + fast_primary as u64;
     let mut sim = Sim::new(seed, count, count, &rates);
+    sim.set_settings(settings);
     sim.stats.extreme_drift = true;
     let quiet = (Duration::ZERO, Duration::ZERO);
     // Node a becomes primary; everyone reports for 70 s (the start hold).
@@ -602,6 +629,15 @@ async fn directed(count: usize, boundary: Boundary, offset_ms: i64, fast_primary
     }
     let margin = Duration::from_secs(5);
     for s in 0..400usize {
+        // S2b-09r: list changes at the boundary (three nodes): the last node
+        // leaves the list as the primary loses the decider and comes back
+        // as a node new in the list at the boundary's step.
+        if count == 3 && s == 0 {
+            sim.restart_decider(Some(2));
+        }
+        if count == 3 && s == 62 {
+            sim.restart_decider(Some(3));
+        }
         if matches!(boundary, Boundary::PromiseEnd) && s == 90 {
             // The decider returns for the others only.
             sim.decider_up = true;
@@ -650,12 +686,16 @@ async fn directed(count: usize, boundary: Boundary, offset_ms: i64, fast_primary
                 }
             }
         }
-        if matches!(boundary, Boundary::DeciderHold) {
-            // Shift each step by the offset: the next node's reports land at
-            // the decider's hold ± milliseconds across the schedules.
-            sim.clocks.advance(offset);
+        // S2b-09r: at the decider's hold each step is one second plus or
+        // minus the offset (its sign kept): the next node's reports land
+        // before or after the hold's actual value across the schedules.
+        if matches!(boundary, Boundary::DeciderHold) && sign < 0 {
+            sim.clocks.advance(Duration::from_secs(1).saturating_sub(offset));
+        } else if matches!(boundary, Boundary::DeciderHold) {
+            sim.clocks.advance(Duration::from_secs(1) + offset);
+        } else {
+            sim.clocks.advance(Duration::from_secs(1));
         }
-        sim.clocks.advance(Duration::from_secs(1));
     }
     sim.check()
 }
@@ -716,7 +756,8 @@ async fn no_two_nodes_ever_hold_overlapping_permits() {
 /// a few milliseconds on both sides, both drift extremes.
 #[tokio::test(flavor = "multi_thread")]
 async fn directed_schedules_around_each_boundary_never_overlap() {
-    tokio::time::timeout(Duration::from_secs(1500), async {
+    // S2b-09r: the list changes and settings take longer per schedule.
+    tokio::time::timeout(Duration::from_secs(2400), async {
         let mut cases = 0;
         let mut permits = 0;
         let mut outage = 0;
@@ -724,7 +765,8 @@ async fn directed_schedules_around_each_boundary_never_overlap() {
             for boundary in [Boundary::PermitEnd, Boundary::DeciderHold, Boundary::PromiseEnd] {
                 for offset in [-5i64, -2, -1, 0, 1, 2, 5] {
                     for fast in [false, true] {
-                        let st = directed(count, boundary, offset, fast).await.unwrap_or_else(|e| panic!("{boundary:?} {count} nodes offset {offset} ms fast {fast}: {e}"));
+                        let settings = SETTINGS[cases % SETTINGS.len()];
+                        let st = directed(count, boundary, offset, fast, settings).await.unwrap_or_else(|e| panic!("{boundary:?} {count} nodes offset {offset} ms fast {fast} settings {settings:?}: {e}"));
                         cases += 1;
                         permits += st.permits;
                         outage += st.outage_permits;

@@ -211,13 +211,38 @@ impl Decider {
             (Some(v), Some(g)) => Some(rule::Held { validity: Duration::from_millis(v), grace: Duration::from_millis(g) }),
             _ => None,
         };
-        let stored = Stored { term: current.term, primary: current.primary.clone(), withdrawn: current.withdrawn, list: current.list.clone(), held };
+        // Review S2b-01r: the new nodes' wait, on this clock; one stored on
+        // another boot waits the whole bound from this process's start.
+        let new_nodes = match (&current.new_nodes_prev_version, &current.new_nodes_until) {
+            (Some(prev), Some(stamp)) if !current.new_nodes.is_empty() => {
+                let until = if stamp.boot_id.is_some() && stamp.boot_id == self.clock.boot_id() {
+                    Duration::from_millis(stamp.boot_ms)
+                } else {
+                    inner.live.started_at + rule::MAX_PROMISE + self.cfg.timing.grace
+                };
+                Some(rule::NewNodes { names: current.new_nodes.clone(), prev_version: prev.clone(), until })
+            }
+            _ => None,
+        };
+        let stored = Stored { term: current.term, primary: current.primary.clone(), withdrawn: current.withdrawn, list: current.list.clone(), held, new_nodes };
         let d = rule::decide(&stored, &inner.live, &inner.seen, &self.cfg.list, now, &self.cfg.timing);
         let mut next = current.clone();
         next.term = d.stored.term;
         next.primary = d.stored.primary.clone();
         next.withdrawn = d.stored.withdrawn;
         next.list = d.stored.list.clone();
+        match &d.stored.new_nodes {
+            Some(n) => {
+                next.new_nodes = n.names.clone();
+                next.new_nodes_prev_version = Some(n.prev_version.clone());
+                next.new_nodes_until = Some(Stamp { boot_id: self.clock.boot_id(), boot_ms: n.until.as_millis() as u64, wall_ms: wall_at(self.clock.wall_ms(), now, n.until) });
+            }
+            None => {
+                next.new_nodes.clear();
+                next.new_nodes_prev_version = None;
+                next.new_nodes_until = None;
+            }
+        }
         next.seqs.insert(r.node.clone(), r.seq);
         let wall = self.clock.wall_ms();
         for c in &d.changes {
@@ -308,6 +333,11 @@ impl Decider {
         let a = HistoryAnswer { to: q.node, instance_kind: self.cfg.instance, entries, as_of_wall: self.clock.wall_ms() };
         Ok(wire::seal(&self.key, &a))
     }
+}
+
+/// The wall time of the clock reading `at`, from the pair (wall, now).
+fn wall_at(wall: i64, now: Duration, at: Duration) -> i64 {
+    wall + at.as_millis() as i64 - now.as_millis() as i64
 }
 
 /// Review S1-04: a refusal word is logged at most once a minute.

@@ -43,12 +43,22 @@ fn bounded(s: &str) -> String {
 /// peer for health and takes no permit. Any other target is a read that
 /// takes a permit with maximum 0 and keeps [`TIMEOUT`].
 pub fn tailnet_or_local(target: &Target) -> bool {
+    tailnet_or_local_with(target, std::env::var("NUCLEUS_TAILNET_SUFFIX").ok().as_deref())
+}
+
+/// S3 fix round, L-6: a name counts as a tailnet peer only under the
+/// operator's own tailnet suffix (`NUCLEUS_TAILNET_SUFFIX` in `.env`, for
+/// example `example-tailnet.ts.net`); any other `*.ts.net` name may be a
+/// public Funnel name and takes a read permit. Without the suffix only a
+/// tailnet address or loopback counts.
+fn tailnet_or_local_with(target: &Target, suffix: Option<&str>) -> bool {
     let host = match target {
         Target::Http { url, .. } => reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
         Target::Tcp { host, .. } => host.clone(),
     };
     let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".ts.net") {
+    let own = suffix.map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty());
+    if h == "localhost" || own.is_some_and(|s| h.ends_with(&format!(".{s}"))) {
         return true;
     }
     h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || crate::node::identity::is_tailnet_ip(ip))
@@ -128,7 +138,11 @@ mod gate_tests {
                 assert!(run(ws(g).path(), &public, false).await.is_some(), "{g:?}");
             }
             assert!(tailnet_or_local(&Target::Tcp { host: "100.64.0.10".into(), port: 1 }));
-            assert!(tailnet_or_local(&Target::Http { url: "https://box.example-tailnet.ts.net/x".into(), host: "box.example-tailnet.ts.net".into(), expect: 200 }));
+            let peer = Target::Http { url: "https://box.example-tailnet.ts.net/x".into(), host: "box.example-tailnet.ts.net".into(), expect: 200 };
+            assert!(tailnet_or_local_with(&peer, Some("example-tailnet.ts.net")));
+            // L-6: another tailnet's (or a Funnel) name is not a peer.
+            assert!(!tailnet_or_local_with(&peer, Some("other.ts.net")));
+            assert!(!tailnet_or_local_with(&peer, None));
             assert!(!tailnet_or_local(&public));
         })
         .await

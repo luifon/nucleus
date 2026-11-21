@@ -594,6 +594,12 @@ pub async fn record_run_start(pool: &SqlitePool, run_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remove a run's row (a run that waited at the send gate, S3-05).
+pub async fn forget_run(pool: &SqlitePool, run_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM fetcher_runs WHERE run_id = ?1").bind(run_id).execute(pool).await?;
+    Ok(())
+}
+
 pub async fn record_run_finish(
     pool: &SqlitePool,
     run_id: &str,

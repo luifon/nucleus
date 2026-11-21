@@ -50,6 +50,14 @@ pub struct StateFile {
     pub held_validity_ms: Option<u64>,
     #[serde(default)]
     pub held_grace_ms: Option<u64>,
+    /// Review S2b-01r: the nodes the last list change added, the version
+    /// before it, and when they may be named (with this machine's boot).
+    #[serde(default)]
+    pub new_nodes: Vec<String>,
+    #[serde(default)]
+    pub new_nodes_prev_version: Option<String>,
+    #[serde(default)]
+    pub new_nodes_until: Option<Stamp>,
     pub seqs: BTreeMap<String, u64>,
     pub history: Vec<HistoryEntry>,
 }
@@ -133,6 +141,9 @@ pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Res
         last_answer_to_primary: None,
         held_validity_ms: None,
         held_grace_ms: None,
+        new_nodes: Vec::new(),
+        new_nodes_prev_version: None,
+        new_nodes_until: None,
         seqs: BTreeMap::new(),
         history: vec![HistoryEntry { term: term_floor, primary: None, at_wall: wall_ms, change: Change::Init }],
     };

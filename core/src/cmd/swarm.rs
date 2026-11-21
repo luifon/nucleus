@@ -33,7 +33,12 @@ pub enum Cmd {
     /// JSON (`{"boot_id":…,"now_ms":…}`), the clock the gate measures with;
     /// the WhatsApp bot's gate reads it (Node.js has no clock that counts
     /// sleep on macOS).
-    Clock,
+    Clock {
+        /// L-1: also report whether the swarm settings of this workspace
+        /// pass the loader's checks (`settings_ok`).
+        #[arg(long)]
+        workspace: Option<std::path::PathBuf>,
+    },
     /// Whether this node may write the database `DB` (a file name under
     /// `memory/`, package S4): exit 0 when it may, 75 with the reason when
     /// it is a shared database on a node that is not its writer, 2 for a
@@ -93,10 +98,14 @@ pub enum CloneCmd {
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
-    if matches!(cli.cmd, Cmd::Clock) {
+    if let Cmd::Clock { workspace } = &cli.cmd {
         use swarm_proto::clock::Clock;
         let c = swarm_proto::clock::SystemClock;
-        println!("{}", serde_json::json!({ "boot_id": c.boot_id(), "now_ms": c.now().as_millis() as u64 }));
+        let mut v = serde_json::json!({ "boot_id": c.boot_id(), "now_ms": c.now().as_millis() as u64 });
+        if let Some(ws) = workspace {
+            v["settings_ok"] = serde_json::Value::Bool(crate::swarm::gate::settings_ok(ws));
+        }
+        println!("{v}");
         return Ok(());
     }
     let settings = crate::config::Settings::load().context("loading settings")?;
@@ -115,7 +124,7 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Report => report::run(ws).await,
-        Cmd::Clock => unreachable!("handled before the settings load"),
+        Cmd::Clock { .. } => unreachable!("handled before the settings load"),
         Cmd::Transport { .. } | Cmd::Clone { cmd: CloneCmd::Run } => anyhow::bail!("needs the settings (run through `nucleus swarm`)"),
         Cmd::Receive { db, sender, term, sha256 } => {
             use crate::swarm::receive;

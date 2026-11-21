@@ -90,31 +90,52 @@ pub fn check(ws: &Path, clock: &dyn Clock) -> std::result::Result<(), Refusal> {
     // interleave with another writer.
     let decided = (|| -> Result<std::result::Result<(), Refusal>> {
         let _lock = super::state::role_lock(ws)?;
-        let (usable, unreadable) = match load(ws) {
-            Ok(None) => return Ok(Ok(())),
-            Ok(Some(p)) if boot.as_deref() == Some(p.boot_id.as_str()) => (Some(p), false),
-            Ok(Some(_)) => (None, false),
-            Err(()) => (None, true),
-        };
-        let p = match usable {
-            Some(p) => p,
-            None => {
-                let Some(boot) = boot.clone() else { return Ok(Err(Refusal::PromiseOtherBoot)) };
-                let p = PromiseRecord {
-                    format: PROMISE_FORMAT,
-                    boot_id: boot,
-                    made_at_boot_ms: now.as_millis() as u64,
-                    length_ms: MAX_PROMISE.as_millis() as u64,
-                    to: String::new(),
-                    to_term: 0,
-                };
-                let _ = store(ws, &p);
+        let p = match binding(ws, now, boot.as_deref()) {
+            Binding::None => return Ok(Ok(())),
+            Binding::ThisBoot(p) => p,
+            Binding::Replaced { unreadable, .. } => {
                 return Ok(Err(if unreadable { Refusal::PromiseUnreadable } else { Refusal::PromiseOtherBoot }));
             }
+            Binding::NoBoot => return Ok(Err(Refusal::PromiseOtherBoot)),
         };
         Ok(if now < p.end() { Err(Refusal::PromiseRunning { remaining: p.end() - now }) } else { Ok(()) })
     })();
     decided.unwrap_or(Err(Refusal::PromiseUnreadable))
+}
+
+/// The stored promise as it binds now (the one function every path uses,
+/// review S2b-03r; the caller holds the role lock).
+enum Binding {
+    /// No promise is stored.
+    None,
+    /// A record of this boot: it binds until its own end.
+    ThisBoot(PromiseRecord),
+    /// A record of another boot, or one that cannot be read: it was
+    /// replaced by a record of [`MAX_PROMISE`] from now on this clock (or,
+    /// when that cannot be written, binds all the same: the caller refuses).
+    Replaced { record: PromiseRecord, unreadable: bool },
+    /// This machine's boot identity cannot be read.
+    NoBoot,
+}
+
+fn binding(ws: &Path, now: Duration, boot: Option<&str>) -> Binding {
+    let unreadable = match load(ws) {
+        Ok(None) => return Binding::None,
+        Ok(Some(p)) if boot == Some(p.boot_id.as_str()) => return Binding::ThisBoot(p),
+        Ok(Some(_)) => false,
+        Err(()) => true,
+    };
+    let Some(boot) = boot else { return Binding::NoBoot };
+    let record = PromiseRecord {
+        format: PROMISE_FORMAT,
+        boot_id: boot.to_string(),
+        made_at_boot_ms: now.as_millis() as u64,
+        length_ms: MAX_PROMISE.as_millis() as u64,
+        to: String::new(),
+        to_term: 0,
+    };
+    let _ = store(ws, &record);
+    Binding::Replaced { record, unreadable }
 }
 
 /// The longest promise (`swarm_proto::wire::MAX_PROMISE_MS`).
@@ -168,10 +189,11 @@ where
             to: req.node.clone(),
             to_term: req.term,
         };
-        if let Ok(Some(old)) = load(ws) {
-            if old.boot_id == boot && old.end() > p.end() {
-                p = old;
-            }
+        // Review S2b-03r: a record of another boot or an unreadable one
+        // binds for the longest promise from now, as in `check`.
+        match binding(ws, now, Some(&boot)) {
+            Binding::ThisBoot(old) | Binding::Replaced { record: old, .. } if old.end() > p.end() => p = old,
+            _ => {}
         }
         store(ws, &p)
     })()?;

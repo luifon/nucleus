@@ -152,7 +152,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Login { reference, storage_state } => {
-            let mut r = gated_request(&socket, &OutRequest::Login { reference: &reference }, false).await?;
+            let mut r = gated_request(&socket, &OutRequest::Login { reference: &reference, limit_ms: None }, false).await?;
             if let (Some("needs_operator"), Some(step)) = (r.error.as_deref(), r.step.clone()) {
                 // ADR-045 §6: the broker holds the page; the operator finishes
                 // the step in the dashboard's live login view and the login
@@ -401,6 +401,15 @@ async fn gated_request_in(ws: &std::path::Path, socket: &std::path::Path, req: &
     }
     let max = crate::config::load_swarm(&ws).ok().and_then(|(c, _, _)| c.timing().ok()).map(|t| t.act_max).unwrap_or(std::time::Duration::from_secs(40));
     let permit = crate::swarm::gate::act(&ws, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::BrokerRequest, max })?;
+    // S3-07: a login carries the permit's maximum; the broker stops it there.
+    let with_limit;
+    let req = match req {
+        OutRequest::Login { reference, .. } => {
+            with_limit = OutRequest::Login { reference, limit_ms: Some(permit.max().as_millis() as u64) };
+            &with_limit
+        }
+        other => other,
+    };
     tokio::time::timeout(permit.max(), broker::client::request(socket, req))
         .await
         .context("the broker did not answer within the request's limit")?

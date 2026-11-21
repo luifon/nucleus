@@ -279,6 +279,10 @@ pub struct Paths {
     /// sidecars wherever `totp_secret_file` points, the hook folder, the
     /// key, the seal and the approved copies.
     pub protected: Vec<PathBuf>,
+    /// Review DA-1: the folders of the approvals secrets, denied to Claude
+    /// Code's own file tools (Read, Grep, Glob) in every session Nucleus
+    /// starts.
+    pub secret_dirs: Vec<PathBuf>,
 }
 
 /// Environment variables that move a build tool's folder away from its
@@ -320,6 +324,7 @@ impl Paths {
         let mut v = p.no_write;
         v.extend(p.no_read);
         self.protected = v;
+        self.secret_dirs = p.secret_dirs;
         self
     }
 
@@ -337,7 +342,7 @@ impl Paths {
                 }
             }
         }
-        Ok(Paths { home, workspace_root, vault, tier2, delete_guard_state, tool_dirs: Vec::new(), protected: Vec::new() })
+        Ok(Paths { home, workspace_root, vault, tier2, delete_guard_state, tool_dirs: Vec::new(), protected: Vec::new(), secret_dirs: Vec::new() })
     }
 }
 
@@ -755,6 +760,18 @@ impl Sandbox {
     /// The `sandbox` settings object for `profile`. A bot profile while the
     /// switch is off, or without paths, gives `{"enabled": false}`.
     pub fn settings_value(&self, profile: WriteProfile) -> serde_json::Value {
+        let mut v = self.sandbox_value(profile);
+        // Review DA-1: Claude Code's own file tools never read the folders of
+        // the approvals secrets, sandbox on or off (a `Read` rule also
+        // applies to Grep and Glob; `//` makes the path absolute).
+        let deny: Vec<String> = self.paths.iter().flat_map(|p| p.secret_dirs.iter()).map(|d| format!("Read(/{}/**)", d.display())).collect();
+        if !deny.is_empty() {
+            v["permissions"] = serde_json::json!({ "deny": dedup(deny) });
+        }
+        v
+    }
+
+    fn sandbox_value(&self, profile: WriteProfile) -> serde_json::Value {
         let on = self.paths.is_some() && (!profile.is_bot() || self.config.enabled);
         if !on {
             return serde_json::json!({ "sandbox": { "enabled": false } });

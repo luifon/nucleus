@@ -102,7 +102,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     store::record_run_start(&pool, &run_id).await?;
 
     let mut diag = RunDiagnostics::default();
-    match pipeline(&pool, &workspace_root, &settings, &run_id, &mut diag).await {
+    let result = pipeline(&pool, &workspace_root, &settings, &run_id, &mut diag).await;
+    settle(&pool, &workspace_root, &run_id, &diag, result).await
+}
+
+/// Record a run's outcome: done, failed, or (S3-05) waited at the send gate,
+/// which leaves no run row and no diary line.
+async fn settle(pool: &SqlitePool, workspace_root: &std::path::Path, run_id: &str, diag: &RunDiagnostics, result: Result<()>) -> Result<()> {
+    let (pool, workspace_root, run_id) = (pool, workspace_root.to_path_buf(), run_id.to_string());
+    let diag = diag.clone();
+    match result {
         Ok(()) => {
             store::record_run_finish(&pool, &run_id, &diag, None).await?;
             tracing::info!(
@@ -132,6 +141,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 diary::Tag::Routine,
             );
             Ok(())
+        }
+        // ADR-049 S3 fix round, S3-05: a step that waited at the send gate is
+        // not a failure: the run's row is removed (no failed run, no diary
+        // line); the next run starts over.
+        Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
+            store::forget_run(&pool, &run_id).await?;
+            tracing::info!(why = %format!("{e:#}"), "news run waited at the send gate; nothing recorded");
+            Err(e)
         }
         Err(e) => {
             // The existing news.json is deliberately left alone — the widget
@@ -273,6 +290,9 @@ async fn fetch_all(pool: &SqlitePool, workspace_root: &std::path::Path, http: &r
         if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
             return Ok(None);
         }
+        // The feed read sends no state: a read permit (maximum 0), its own
+        // limit (S3-08).
+        nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;
         match feed::fetch_source(http, src).await {
             Ok(items) => {
                 tracing::info!(source = %src.name, parsed = items.len(), "fetched");
@@ -704,6 +724,30 @@ mod unit_permit_tests {
             }
         });
         (url, n)
+    }
+
+    /// S3-05: a run that waited at the send gate leaves no run row and no
+    /// diary line; a real failure is recorded.
+    #[tokio::test]
+    async fn a_run_that_waited_leaves_no_failure_record() {
+        use nucleus_core::swarm::test_support::{self, Gate};
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let pool = db::open(&ws.join("memory/news.db")).await.unwrap();
+        nucleus_core::migrate::migrate(&pool, &store::SCHEMA).await.unwrap();
+        test_support::set_gate(ws, Gate::NotPrimary, "");
+        let waited = nucleus_core::swarm::gate::act(ws, &nucleus_core::swarm::gate::Action::read()).unwrap_err();
+        assert!(nucleus_core::swarm::gate::waits(&waited).is_some());
+        store::record_run_start(&pool, "r1").await.unwrap();
+        assert!(settle(&pool, ws, "r1", &RunDiagnostics::default(), Err(waited)).await.is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fetcher_runs").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "no run row");
+        assert!(!ws.join("memory/diaries").exists(), "no diary line");
+        store::record_run_start(&pool, "r2").await.unwrap();
+        let _ = settle(&pool, ws, "r2", &RunDiagnostics::default(), Err(anyhow::anyhow!("feed parse error"))).await;
+        let err: Option<String> = sqlx::query_scalar("SELECT error FROM fetcher_runs WHERE run_id = 'r2'").fetch_one(&pool).await.unwrap();
+        assert_eq!(err.as_deref(), Some("feed parse error"), "a real failure is recorded");
     }
 
     /// ADR-049 S6: a run whose control permit ends between two sources stops

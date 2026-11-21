@@ -52,21 +52,27 @@ const LONG_REQUEST_LIFE_MS = 120_000;
 export interface ClockReading {
   nowMs: number;
   bootId: string | null;
+  /** L-1: the Rust loader's checks of the workspace's swarm settings
+   *  (absent: not asked). */
+  settingsOk?: boolean;
 }
 
 export type ClockSource = () => Promise<ClockReading>;
 
-/** `nucleus swarm clock`, with a 5 s limit. */
-export function binaryClock(nucleusBin: string): ClockSource {
+/** `nucleus swarm clock`, with a 5 s limit; with `ws`, also the loader's
+ *  check of that workspace's swarm settings (L-1). */
+export function binaryClock(nucleusBin: string, ws?: string): ClockSource {
   return () =>
     new Promise((resolve) => {
-      execFile(nucleusBin, ["swarm", "clock"], { timeout: 5_000, encoding: "utf8" }, (err, stdout) => {
-        if (err) return resolve({ nowMs: 0, bootId: null });
+      const args = ws ? ["swarm", "clock", "--workspace", ws] : ["swarm", "clock"];
+      execFile(nucleusBin, args, { timeout: 5_000, encoding: "utf8" }, (err, stdout) => {
+        if (err) return resolve({ nowMs: 0, bootId: null, settingsOk: ws ? false : undefined });
         try {
-          const v = JSON.parse(stdout) as { boot_id?: unknown; now_ms?: unknown };
+          const v = JSON.parse(stdout) as { boot_id?: unknown; now_ms?: unknown; settings_ok?: unknown };
           resolve({
             nowMs: typeof v.now_ms === "number" ? v.now_ms : 0,
             bootId: typeof v.boot_id === "string" && v.boot_id ? v.boot_id : null,
+            settingsOk: ws ? v.settings_ok === true : undefined,
           });
         } catch {
           resolve({ nowMs: 0, bootId: null });
@@ -411,7 +417,26 @@ export async function permit(ws: string, clock: ClockSource, maxMs: number, long
   const s = readSettings(ws);
   if (s === null) return refused("settings");
   if (!s.enabled) return { granted: true, maxMs, deadlineMs: null, release: noRelease };
-  return decideWith(ws, s, await clock(), maxMs, longKey);
+  const first = await clock();
+  // L-1: settings the Rust loader refuses give no permit here either.
+  if (first.settingsOk === false) return refused("settings");
+  const d = decideWith(ws, s, first, maxMs, longKey);
+  if (!d.granted) return d;
+  // L-1: a second reading after the decision: the decision holds only if
+  // the same boot is running and the act still fits at the later time
+  // (the time the reading and the decision took is no longer uncovered).
+  const second = await clock();
+  if (second.bootId === null || second.bootId !== first.bootId || second.nowMs < first.nowMs) {
+    d.release();
+    return refused("boot-id-unknown");
+  }
+  const again = decideWith(ws, s, second, maxMs, longKey);
+  if (!again.granted) {
+    d.release();
+    return again;
+  }
+  // `again` names the same long-act request as `d` (if any): not released.
+  return d;
 }
 
 /** A connected bot writes its beat every minute (swarm_beat.ts). */
@@ -442,7 +467,7 @@ export async function scriptGate(ws: string, clock: ClockSource, wallNowMs: numb
 /** [`scriptGate`] for a script's main: exits 4 when refused; with a permit,
  *  ends the process at its maximum (exit 5). */
 export async function enterScriptGate(name: string, ws: string, nucleusBin: string | null): Promise<void> {
-  const g = await scriptGate(ws, binaryClock(nucleusBin ?? "nucleus"));
+  const g = await scriptGate(ws, binaryClock(nucleusBin ?? "nucleus", ws));
   if ("refused" in g) {
     console.error(`${name}: waits (send gate): ${g.refused}`);
     process.exit(4);
@@ -460,9 +485,9 @@ export async function enterScriptGate(name: string, ws: string, nucleusBin: stri
 export function workspaceClock(ws: string): ClockSource {
   for (const p of ["target/release/nucleus", "target/debug/nucleus"]) {
     const full = path.join(ws, p);
-    if (fs.existsSync(full)) return binaryClock(full);
+    if (fs.existsSync(full)) return binaryClock(full, ws);
   }
-  return binaryClock("nucleus");
+  return binaryClock("nucleus", ws);
 }
 
 /** A refused permit as an error (the Rust `swarm::gate::Waits`): the act was

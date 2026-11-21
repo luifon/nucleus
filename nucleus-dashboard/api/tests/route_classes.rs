@@ -197,4 +197,25 @@ async fn every_route_answers_by_its_class() {
     for e in &routes {
         eprintln!("{:5} {:6} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path);
     }
+    // S3 fix round, DG-11: the class of every route is fixed by a committed
+    // list (`route_classes.snapshot`), written by hand from the notes'
+    // table; a route that changes class, appears or goes fails here. A
+    // route that is not a GET is an act unless it is one of the open routes.
+    let mut lines: Vec<String> =
+        routes.iter().map(|e| format!("{} {} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path)).collect();
+    lines.sort();
+    lines.dedup();
+    let snap_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/route_classes.snapshot");
+    if std::env::var_os("NUCLEUS_WRITE_ROUTE_SNAPSHOT").is_some() {
+        std::fs::write(&snap_path, lines.join("\n") + "\n").unwrap();
+    }
+    let snap = std::fs::read_to_string(&snap_path).unwrap();
+    let want: Vec<&str> = snap.lines().filter(|l| !l.is_empty()).collect();
+    let got: Vec<&str> = lines.iter().map(String::as_str).collect();
+    assert_eq!(got, want, "a route's class differs from tests/route_classes.snapshot");
+    for e in &routes {
+        if e.method.as_str() != "GET" {
+            assert!(e.class != Class::Read, "{} {}: a route that is not a GET is not a read", e.method.as_str(), e.path);
+        }
+    }
 }

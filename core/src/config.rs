@@ -3303,6 +3303,15 @@ impl SwarmConfig {
 
     /// Checked when `enabled`: the durations, the decider's key, the probe.
     pub fn validate(&self) -> Result<()> {
+        self.validate_timing()?;
+        if !swarm_proto::keys::valid_public_key(&self.decider_key) {
+            bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");
+        }
+        self.validate_probe()
+    }
+
+    /// The durations' bounds only (the send gate's check, L-1).
+    pub fn validate_timing(&self) -> Result<()> {
         let t = self.timing()?;
         if t.request_timeout >= t.report_every {
             bail!("request_timeout must be shorter than report_every");
@@ -3315,6 +3324,11 @@ impl SwarmConfig {
         }
         // Review S2b-03/S2b-04: the longest promise, and the grace that
         // covers two clocks drifting apart over a whole promise.
+        // Review S2b-01r: a promise never outlasts what an answer could have
+        // covered.
+        if t.promise_for > t.validity {
+            bail!("promise_for must be at most validity (a promise never outlasts what an answer could have covered)");
+        }
         if t.promise_for > std::time::Duration::from_millis(swarm_proto::wire::MAX_PROMISE_MS) {
             bail!("promise_for must be at most {} s", swarm_proto::wire::MAX_PROMISE_MS / 1000);
         }
@@ -3359,9 +3373,10 @@ impl SwarmConfig {
         if t.forward_keep < t.act_max * 10 {
             bail!("forward_keep must be at least ten times act_max");
         }
-        if !swarm_proto::keys::valid_public_key(&self.decider_key) {
-            bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");
-        }
+        Ok(())
+    }
+
+    fn validate_probe(&self) -> Result<()> {
         let probe = self.internet_probe.trim();
         let ok = probe.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0));
         if !ok {

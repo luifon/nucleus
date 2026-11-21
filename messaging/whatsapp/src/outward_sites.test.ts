@@ -13,6 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 type Class =
   | { gated: string[] } // texts that must be in the file: the permit and its limit
@@ -38,6 +39,9 @@ const FORMS = [
   "https.get(",
   "new WebSocket(",
   '"new-window"',
+  // S3 fix round, S3-08: the other child-process forms.
+  "exec(",
+  "fork(",
 ];
 
 const SCRIPT_GATE = { gated: ["await enterScriptGate("] };
@@ -62,12 +66,29 @@ const SITES: Record<string, { count: number; class: Class }> = {
   // rule and the write mark of this machine).
   "restore_gate.ts|execFileSync(": { count: 2, class: OWN_BINARY },
   "sandbox.ts|execFileSync(": { count: 1, class: OWN_BINARY },
+  "restore_gate.ts|exec(": { count: 1, class: { local: "a SQLite statement of the guarded database (not a program)" } },
+  "claude_session.ts|promisified exec call": { count: 2, class: { local: "tmux has-session/new-session on this machine" } },
+  "transcribe.ts|promisified exec call": { count: 2, class: { local: "local speech-to-text and audio conversion programs" } },
+  "wa_socket.ts|.sendMessage(": { count: 1, class: { local: "the one socket call of a message; its callers hold the permit (index.ts drain, send.ts)" } },
   "send.ts|.sendMessage(": { count: 1, class: SCRIPT_GATE },
   "send.ts|makeWASocket(": { count: 1, class: SCRIPT_GATE },
   "swarm_gate.ts|execFile(": { count: 1, class: { local: "`nucleus swarm clock`: this machine's clock" } },
   "transcribe.ts|promisify(exec)": { count: 1, class: { local: "local speech-to-text and audio conversion programs" } },
   "scripts/redact-signal-logs.mjs|spawnSync(": { count: 1, class: { local: "lsof: reads this machine's open files" } },
 };
+
+/** Every call of a promisified `exec` binding (`const x = promisify(exec)`)
+ *  counts as a site of its own (S3-08). */
+function promisifiedExecCalls(text: string): number {
+  const names = [...text.matchAll(/const\s+(\w+)\s*=\s*promisify\(exec\)/g)].map((m) => m[1]);
+  return names.reduce((n, name) => n + (text.match(new RegExp(`(?<![\\w.])${name}\\(`, "g")) ?? []).length, 0);
+}
+
+/** The file's text without comments (a gate named in a comment does not
+ *  count, S3-08). */
+function code(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+}
 
 /** Texts that must be in a file: gated calls that are not found by a form. */
 const GATED_CALLS: [string, string][] = [
@@ -78,20 +99,43 @@ const GATED_CALLS: [string, string][] = [
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
+/** S3 fix round, S3-08: every source file of the package (all folders but
+ *  node_modules and build output), tests excluded. */
+function sourceFiles(): string[] {
+  const out: string[] = [];
+  const walk = (rel: string) => {
+    for (const e of fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true })) {
+      const r = rel ? path.join(rel, e.name) : e.name;
+      if (e.isDirectory()) {
+        if (!["node_modules", "dist", ".git"].includes(e.name)) walk(r);
+      } else if (/\.(m?[jt]s)$/.test(e.name) && !/\.test\.[jt]s$/.test(e.name) && !e.name.endsWith(".d.ts")) {
+        out.push(r);
+      }
+    }
+  };
+  walk("");
+  return out.sort();
+}
+
+/** The code of a file by its parsed structure: the TypeScript compiler
+ *  prints it without comments (a form named in a comment does not count). */
+function structural(text: string, rel: string): string {
+  const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, rel.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+  return ts.createPrinter({ removeComments: true }).printFile(sf);
+}
+
+const SCANNED: string[] = [];
+
 function scan(): Map<string, number> {
   const out = new Map<string, number>();
-  const files: string[] = [];
-  for (const f of fs.readdirSync(path.join(ROOT, "src"))) {
-    if (f.endsWith(".ts") && !f.endsWith(".test.ts")) files.push(path.join("src", f));
-  }
-  for (const f of fs.readdirSync(path.join(ROOT, "scripts"))) {
-    if (/\.(m?js|ts)$/.test(f)) files.push(path.join("scripts", f));
-  }
+  const files = sourceFiles();
   for (const rel of files) {
+    SCANNED.push(rel);
     const key = rel.startsWith("src/") ? rel.slice(4) : rel;
-    for (const raw of fs.readFileSync(path.join(ROOT, rel), "utf8").split("\n")) {
+    const calls = promisifiedExecCalls(fs.readFileSync(path.join(ROOT, rel), "utf8"));
+    if (calls) out.set(`${key}|promisified exec call`, calls);
+    for (const raw of structural(fs.readFileSync(path.join(ROOT, rel), "utf8"), rel).split("\n")) {
       const l = raw.trim();
-      if (l.startsWith("//") || l.startsWith("*") || l.startsWith("/*")) continue;
       for (const form of FORMS) {
         const esc = form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const re = /^[A-Za-z]/.test(form) ? new RegExp(`(?<![\\w.])${esc}`, "g") : new RegExp(esc, "g");
@@ -105,16 +149,40 @@ function scan(): Map<string, number> {
 
 test("every outward site of the bot is listed with its gate or its reason", () => {
   const found = scan();
+  // S3-08: no source file is left out (the list prints with --test-reporter=spec).
+  assert.deepEqual(SCANNED, sourceFiles());
+  for (const must of ["src/index.ts", "src/wa_socket.ts", "scripts/redact-signal-logs.mjs"]) assert.ok(SCANNED.includes(must), must);
   const unlisted = [...found.keys()].filter((k) => !(k in SITES));
   assert.deepEqual(unlisted, [], "list each new site in outward_sites.test.ts with its gate or its reason");
   for (const [k, s] of Object.entries(SITES)) {
     assert.equal(found.get(k), s.count, `${k}: listed ${s.count}, found ${found.get(k)}`);
     const file = k.split("|")[0];
-    const text = fs.readFileSync(path.join(ROOT, file.startsWith("scripts/") ? file : path.join("src", file)), "utf8");
+    const text = code(fs.readFileSync(path.join(ROOT, file.startsWith("scripts/") ? file : path.join("src", file)), "utf8"));
     if ("gated" in s.class) for (const g of s.class.gated) assert.ok(text.includes(g), `${k}: expected ${JSON.stringify(g)}`);
     if ("reason" in s.class) assert.match(s.class.reason, /^\([a-d]\)/);
   }
   for (const [file, t] of GATED_CALLS) {
-    assert.ok(fs.readFileSync(path.join(ROOT, "src", file), "utf8").includes(t), `${file}: ${t}`);
+    assert.ok(code(fs.readFileSync(path.join(ROOT, "src", file), "utf8")).includes(t), `${file}: ${t}`);
+  }
+});
+
+/** S3-04: a method of the WhatsApp socket object is called only in
+ *  wa_socket.ts, and every method called there is listed with its class. */
+test("every socket method call is in wa_socket.ts and listed there", async () => {
+  const { SOCKET_METHODS } = await import("./wa_socket.js");
+  const outside: string[] = [];
+  for (const f of fs.readdirSync(path.join(ROOT, "src"))) {
+    if (!f.endsWith(".ts") || f.endsWith(".test.ts") || f === "wa_socket.ts") continue;
+    const text = code(fs.readFileSync(path.join(ROOT, "src", f), "utf8"));
+    for (const m of text.matchAll(/\b(sock|liveSock|socket)\??\.(\w+)\s*\(/g)) {
+      if (!["ev", "ws"].includes(m[2])) outside.push(`${f}: ${m[0]}`);
+    }
+  }
+  assert.deepEqual(outside, [], "call socket methods through wa_socket.ts");
+  const inside = code(fs.readFileSync(path.join(ROOT, "src", "wa_socket.ts"), "utf8"));
+  const called = new Set([...inside.matchAll(/\bsock\??\.(\w+)\s*\(/g)].map((m) => m[1]));
+  for (const name of called) assert.ok(name in SOCKET_METHODS, `wa_socket.ts calls ${name}, which is not listed`);
+  for (const [name, m] of Object.entries(SOCKET_METHODS)) {
+    if (m.class === "gated" && name !== "sendMessage") assert.match(inside, new RegExp(`gated\\(gate, \\w+_MAX_MS, "wa-[a-z]+", \\(\\) => sock\\.${name}\\(`), `${name} takes a permit`);
   }
 });

@@ -61,7 +61,26 @@ pub struct Stored {
     /// these, never the current settings. None when unknown (a state file
     /// of the build before them, or one `init` wrote).
     pub held: Option<Held>,
+    /// Review S2b-01r: the nodes new in the list version that applied last,
+    /// not named before `until` (this decider's clock).
+    pub new_nodes: Option<NewNodes>,
 }
+
+/// The nodes a list change added and how long they wait (review S2b-01r):
+/// a primary on the outage path may count a peer's promise made under the
+/// old list until the promise's end; every such promise was made before the
+/// list applied (before the last-named primary reported the new version),
+/// so it ends by the apply plus the longest promise and the grace. A later
+/// report under the old version moves `until` to that report plus the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewNodes {
+    pub names: Vec<String>,
+    pub prev_version: String,
+    pub until: Duration,
+}
+
+/// The longest promise a node can make (`swarm_proto::wire::MAX_PROMISE_MS`).
+pub const MAX_PROMISE: Duration = Duration::from_millis(swarm_proto::wire::MAX_PROMISE_MS);
 
 /// The validity and grace an answer was given with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,12 +155,33 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
     if s.list != configured {
         let reported = s.primary.as_ref().and_then(|p| seen.get(p)).and_then(|x| x.list_version.as_deref()) == Some(list_version(configured).as_str());
         if s.term == 0 || reported {
+            // Review S2b-01r: the nodes this version adds wait (not before
+            // the first term: no promise was made yet).
+            if s.term > 0 {
+                let names: Vec<String> = configured.iter().filter(|k| !s.list.iter().any(|o| o.name == k.name)).map(|k| k.name.clone()).collect();
+                if !names.is_empty() {
+                    s.new_nodes = Some(NewNodes { names, prev_version: list_version(&s.list), until: now + MAX_PROMISE + t.grace });
+                }
+            }
             s.list = configured.to_vec();
             changes.push(Change::ListApplied);
         }
     }
+    // A report under the old version after the apply moves the wait on; a
+    // wait that passed ends.
+    if let Some(n) = s.new_nodes.as_mut() {
+        for x in seen.values() {
+            if x.list_version.as_deref() == Some(n.prev_version.as_str()) {
+                n.until = n.until.max(x.last + MAX_PROMISE + t.grace);
+            }
+        }
+        if now >= n.until {
+            s.new_nodes = None;
+        }
+    }
+    let waiting_new: Vec<String> = s.new_nodes.as_ref().map(|n| n.names.clone()).unwrap_or_default();
 
-    let rank = |n: &str| s.list.iter().position(|k| k.name == n);
+    let rank = |n: &str| s.list.iter().position(|k| k.name == n).filter(|_| !waiting_new.iter().any(|w| w == n));
     let working = |n: &str| rank(n).is_some() && seen.get(n).is_some_and(|x| x.working && now.saturating_sub(x.last) <= t.takeover_after);
     let names_in_order = s.list.iter().map(|k| k.name.as_str());
     let allowed = names_in_order.clone().find(|n| working(n) && seen[*n].may_be_primary);
@@ -280,7 +320,7 @@ mod tests {
         fn new(names: &[&str]) -> Sim {
             let l = list(names);
             Sim {
-                stored: Stored { term: 0, primary: None, withdrawn: false, list: l.clone(), held: Some(Held { validity: 60 * S, grace: 2 * S }) },
+                stored: Stored { term: 0, primary: None, withdrawn: false, list: l.clone(), held: Some(Held { validity: 60 * S, grace: 2 * S }), new_nodes: None },
                 live: Live { started_at: Duration::ZERO, last_answer_to_primary: None, t_this_boot: true },
                 seen: BTreeMap::new(),
                 configured: l,
@@ -586,5 +626,41 @@ mod tests {
     fn a_report_of_a_node_outside_the_list_never_counts() {
         let mut s = Sim::new(&["a"]);
         assert_eq!(s.report(r(0, "x")), None);
+    }
+
+    /// Review S2b-01r, the review's timeline: P primary in term 5 with list
+    /// {P, W}; X added; W named in term 6 under the old list and reports the
+    /// new version at 135 (the list applies); W stops reporting. X is not
+    /// named at W's hold (192) or at its takeover time (255), only after
+    /// the apply plus the longest promise and the grace (437), and a stored
+    /// wait survives in the state.
+    #[test]
+    fn a_node_new_in_the_list_waits_the_longest_promise_after_the_apply() {
+        let old = list(&["node-p", "node-w"]);
+        let new = list(&["node-p", "node-w", "node-x"]);
+        let v_new = list_version(&new);
+        let mut stored = Stored { term: 6, primary: Some("node-w".into()), withdrawn: false, list: old.clone(), held: Some(Held { validity: 60 * S, grace: 2 * S }), new_nodes: None };
+        let live = Live { started_at: Duration::ZERO, last_answer_to_primary: Some(130 * S), t_this_boot: true };
+        let seen_at = |w_last: u32, x_last: u32| {
+            let mut m = BTreeMap::new();
+            m.insert("node-w".to_string(), Seen { last: w_last * S, working: true, may_be_primary: true, list_version: Some(v_new.clone()), working_since: Some(0 * S) });
+            m.insert("node-x".to_string(), Seen { last: x_last * S, working: true, may_be_primary: true, list_version: Some(v_new.clone()), working_since: Some(0 * S) });
+            m
+        };
+        // 135: W reports the new version: the list applies, X waits.
+        let d = decide(&stored, &live, &seen_at(135, 135), &new, 135 * S, &t());
+        assert!(d.changes.contains(&Change::ListApplied));
+        let n = d.stored.new_nodes.clone().expect("X waits");
+        assert_eq!((n.names.clone(), n.until), (vec!["node-x".to_string()], 135 * S + MAX_PROMISE + 2 * S));
+        stored = d.stored;
+        // W stops reporting at 136. X reports on.
+        for at in [192u32, 255, 300, 436] {
+            let d = decide(&stored, &live, &seen_at(136, at), &new, at * S, &t());
+            assert_ne!(d.names.as_deref(), Some("node-x"), "X is not named at {at}");
+            stored = d.stored;
+        }
+        let d = decide(&stored, &live, &seen_at(136, 438), &new, 438 * S, &t());
+        assert_eq!(d.names.as_deref(), Some("node-x"), "after the wait");
+        assert!(d.stored.new_nodes.is_none());
     }
 }

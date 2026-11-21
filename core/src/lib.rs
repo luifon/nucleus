@@ -48,6 +48,9 @@ pub mod migrate;
 pub mod models;
 pub mod needs_you;
 pub mod node;
+/// Structural source scans for the invariant tests (S3-08).
+#[cfg(any(test, feature = "test-soft"))]
+pub mod source_scan;
 pub mod ntfy;
 pub mod local_peer;
 pub mod proc_tree;
