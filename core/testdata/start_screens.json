@@ -28,6 +28,13 @@
     "source": "string table 2.1.327 (AddedFolderTrustPrompt; line order assumed)"
   },
   {
+    "name": "added directory confirmation of 2.1.330 as captured (unnumbered, no blank lines)",
+    "screen": "\n────────────────────────────────────────────────────────────────────────────────\n Adding a new directory:\n /srv/nucleus/.nucleus\n This session hasn't worked here before. Is this a directory you created or one\n you trust?\n Claude Code'll be able to read, edit, and execute files here. Its skills,\n commands, and agents load and can run commands, and so can the git settings of\n its repository. Your answer holds for this session.\n Security guide\n ❯ No, exit\n   Yes, add it\n Enter to confirm · Esc to cancel",
+    "expect": "added-folder-confirmation",
+    "notice": false,
+    "source": "captured from a real session: tmux capture-pane of Claude Code 2.1.330 on Linux (claude --add-dir), 80x24 pane, 2026-11-22 (test instance first real run)"
+  },
+  {
     "name": "folder trust screen",
     "screen": " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit",
     "expect": "folder-trust",
@@ -40,6 +47,13 @@
     "expect": "folder-trust",
     "notice": false,
     "source": "captured from a real session: tmux capture-pane of Claude Code 2.1.327 on Linux, 80x24 pane, 2026-11-22 (test instance first real run)"
+  },
+  {
+    "name": "folder trust screen without blank lines (the layout of 2.1.330's dialogs)",
+    "screen": "────────────────────────────────────────────────────────────────────────────────\n Accessing workspace:\n /srv/work-clones/acme__widget/item-6\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n Claude Code'll be able to read, edit, and execute files here.\n Security guide\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel",
+    "expect": "folder-trust",
+    "notice": false,
+    "source": "the 2.1.327 capture with its blank lines removed, as Claude Code 2.1.330 drew the added-directory dialog (captured 2026-11-22)"
   },
   {
     "name": "folder trust screen of 2.1.327 as captured after Down (Yes highlighted)",

@@ -42,7 +42,7 @@ export type Row = { starts: string } | { contains: string };
  *  - footerStatus: a status line below a complete input box that contains
  *    every text;
  *  - dialog: at least two consecutive option rows (`[❯] <n>. <text>`, or an
- *    unnumbered select, see `selectBlock`), each
+ *    unnumbered select, see `selectBlocks`), each
  *    row rule matching one, one highlighted when `highlight`, below them no
  *    input row and no conversation line; with a heading, the rows directly
  *    follow (blank lines allowed) a line that starts with it after spaces;
@@ -76,7 +76,7 @@ export const START_SCREENS: readonly StartScreen[] = [
   },
   {
     id: "added-folder-confirmation",
-    rule: { dialog: { heading: "Adding a new directory:", rows: [{ starts: "Yes, add it" }, { starts: "No, leave it out" }], highlight: true } },
+    rule: { dialog: { heading: "Adding a new directory:", rows: [{ starts: "Yes, add it" }], highlight: true } },
     action: "fail",
   },
   {
@@ -193,49 +193,50 @@ class Layout {
   }
 
   /** The candidate blocks of a dialog, each as the index after its last row
-   *  and its rows: a run of numbered option rows or an unnumbered select.
-   *  Mirror of core's `dialog_blocks`. */
+   *  and its rows: runs of numbered option rows (with a heading, the run
+   *  after each heading line) and the unnumbered selects of `selectBlocks`
+   *  (with a heading, those with a heading line above them). Mirror of
+   *  core's `dialog_blocks`. */
   private dialogBlocks(heading: string | null): [number, OptionRow[]][] {
     const n = this.lines.length;
-    const blockAt = (start: number): [number, OptionRow[]] | null => {
+    const runAt = (start: number): [number, OptionRow[]] => {
       let end = start;
       while (end < n && optionRow(this.lines[end]) !== null) end++;
-      if (end > start) return [end, this.lines.slice(start, end).map(optionRow).filter((r): r is OptionRow => r !== null)];
-      return this.selectBlock(start);
+      return [end, this.lines.slice(start, end).map(optionRow).filter((r): r is OptionRow => r !== null)];
     };
     const out: [number, OptionRow[]][] = [];
     for (let j = 0; j < n; j++) {
-      let b: [number, OptionRow[]] | null = null;
       if (heading !== null) {
         if (!this.lines[j].trimStart().startsWith(heading)) continue;
         let k = j + 1;
         while (k < n && isBlank(this.lines[k])) k++;
-        b = blockAt(k);
-      } else {
-        const startsBlock =
-          !isBlank(this.lines[j]) &&
-          (j === 0 || isBlank(this.lines[j - 1]) || (optionRow(this.lines[j]) !== null && optionRow(this.lines[j - 1]) === null));
-        if (startsBlock) b = blockAt(j);
+        out.push(runAt(k));
+      } else if (optionRow(this.lines[j]) !== null && (j === 0 || optionRow(this.lines[j - 1]) === null)) {
+        out.push(runAt(j));
       }
-      if (b) out.push(b);
+    }
+    for (const [start, end, rows] of this.selectBlocks()) {
+      let headed = heading === null;
+      for (let k = start - 1; k >= 0 && !headed; k--) {
+        if (isInputRow(this.lines[k])) break;
+        if (heading !== null && this.lines[k].trimStart().startsWith(heading)) headed = true;
+      }
+      if (headed) out.push([end, rows]);
     }
     return out;
   }
 
-  /** An unnumbered select starting at `start`, as Claude Code 2.1.327 draws
-   *  its folder trust screen (captured from a real session, 2026-11-22): at
-   *  least two consecutive non-blank lines, exactly one highlighted with
-   *  `❯`, every row's text in the same column, and after the block (blank
-   *  lines allowed) the footer line that starts with "Enter to confirm".
-   *  Mirror of core's `select_block`. */
-  private selectBlock(start: number): [number, OptionRow[]] | null {
-    const n = this.lines.length;
-    let end = start;
-    while (end < n && !isBlank(this.lines[end])) end++;
-    if (end - start < 2) return null;
-    const rows: OptionRow[] = [];
-    let column: number | null = null;
-    for (const l of this.lines.slice(start, end)) {
+  /** The unnumbered selects on the screen, as [start, end, rows]: Claude Code
+   *  2.1.327 and 2.1.330 draw their folder dialogs with hidden indexes and the
+   *  cancel row first (captured from real sessions, 2026-11-22). Each ends at
+   *  a footer line that starts with "Enter to confirm" (blank lines before it
+   *  allowed); its rows are the consecutive non-blank lines directly above
+   *  whose text starts in the column of the highlighted row: exactly one
+   *  highlighted with `❯`, at least two, none numbered. Mirror of core's
+   *  `select_blocks`. */
+  private selectBlocks(): [number, number, OptionRow[]][] {
+    const out: [number, number, OptionRow[]][] = [];
+    const rowOf = (l: string): { highlighted: boolean; col: number; text: string } | null => {
       const lead = l.length - l.replace(/^ +/u, "").length;
       const rest = l.slice(lead);
       let highlighted = false;
@@ -249,15 +250,35 @@ class Layout {
         col = lead + 1 + spaces;
         text = r.slice(spaces).trimEnd();
       }
-      if (text === "" || optionRow(text) !== null) return null;
-      if (column === null) column = col;
-      if (column !== col) return null;
-      rows.push({ highlighted, text });
-    }
-    if (rows.filter((r) => r.highlighted).length !== 1) return null;
-    let k = end;
-    while (k < n && isBlank(this.lines[k])) k++;
-    return k < n && this.lines[k].trimStart().startsWith(SELECT_FOOTER) ? [end, rows] : null;
+      return text !== "" && optionRow(text) === null ? { highlighted, col, text } : null;
+    };
+    this.lines.forEach((footer, f) => {
+      if (!footer.trimStart().startsWith(SELECT_FOOTER)) return;
+      let end = f;
+      while (end > 0 && isBlank(this.lines[end - 1])) end--;
+      let col: number | null = null;
+      for (let k = end - 1; k >= 0 && !isBlank(this.lines[k]); k--) {
+        const r = rowOf(this.lines[k]);
+        if (r && r.highlighted) {
+          col = r.col;
+          break;
+        }
+      }
+      if (col === null) return;
+      let start = end;
+      while (start > 0) {
+        const r = rowOf(this.lines[start - 1]);
+        if (!r || r.col !== col) break;
+        start--;
+      }
+      const rows = this.lines
+        .slice(start, end)
+        .map(rowOf)
+        .filter((r): r is { highlighted: boolean; col: number; text: string } => r !== null)
+        .map((r) => ({ highlighted: r.highlighted, text: r.text }));
+      if (rows.length >= 2 && rows.filter((r) => r.highlighted).length === 1) out.push([start, end, rows]);
+    });
+    return out;
   }
 }
 
