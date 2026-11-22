@@ -188,11 +188,36 @@ mod tests {
 
     fn script(dir: &Path, body: &str) -> String {
         let p = dir.join("nucleus-approvals");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\n[ \"$1\" != --fixture-ready ] || exit 0\n{body}\n"),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A concurrent fork can briefly hold the script's writable descriptor.
+            // Wait for the fixture to become executable before sending a real request.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match Command::new(&p).arg("--fixture-ready").status() {
+                    Ok(status) => {
+                        assert!(status.success(), "approval fixture readiness probe: {status}");
+                        break;
+                    }
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ETXTBSY)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("could not start approval fixture: {error}"),
+                }
+            }
         }
         p.to_string_lossy().into_owned()
     }
