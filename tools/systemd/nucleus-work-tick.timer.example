@@ -6,7 +6,10 @@
 # each configured repo when its poll interval has passed, reads operator
 # replies, and advances every open item. A no-op while [work] enabled is
 # false. Needs PATH for git, gh and claude (Rule 5): the tick runs git and gh,
-# and the task workers it starts run claude.
+# and the task workers it starts run claude. KillMode=process: a task worker
+# the tick starts runs in its own session and must outlive the tick; at the
+# end of a oneshot unit systemd otherwise kills every process left in its
+# cgroup (first real run, 2026-11-22).
 #
 # Starts nucleus-work-tick.service; enable the timer, not the service.
 

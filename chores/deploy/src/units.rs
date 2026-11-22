@@ -603,6 +603,29 @@ mod tests {
         }
     }
 
+    /// First real run (2026-11-22): the work tick starts task workers in
+    /// their own session (`setsid`, `tasks::launch_worker`), which outlives
+    /// a launchd job but not a systemd unit: at the end of a oneshot service
+    /// systemd kills every process left in its cgroup, so the lead's worker
+    /// died with the tick and the task stayed queued. A job that starts
+    /// task workers keeps them with `KillMode=process`.
+    #[test]
+    fn a_job_that_starts_task_workers_does_not_kill_them_when_it_ends() {
+        let m = Manifest::load(&repo()).unwrap();
+        let all = m.render_all().unwrap();
+        let mut seen = 0;
+        for j in &m.job {
+            let starts_workers = j.command.as_deref().is_some_and(|c| c[1..] == ["work".to_string(), "tick".to_string()]);
+            if !starts_workers {
+                continue;
+            }
+            seen += 1;
+            let unit = &all[&PathBuf::from(format!("tools/systemd/nucleus-{}.service.example", j.name))];
+            assert!(unit.lines().any(|l| l == "KillMode=process"), "{} kills its task workers when it ends:\n{unit}", j.name);
+        }
+        assert_eq!(seen, 1, "the work tick is in the manifest");
+    }
+
     /// Every job that launchd runs has a systemd unit, and the reverse.
     #[test]
     fn every_job_exists_on_both_platforms() {
