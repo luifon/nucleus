@@ -14169,3 +14169,29 @@ already records and exempts. Left as is: a tmux server first started by a
 worker lives in that worker's scope (no longer in the tick's unit), so a
 stop of that one scope also ends the tmux server and its windows; on
 macOS nothing changes (no scope, launchd keeps `setsid` workers).
+
+### A test instance and the OS user's shared folders (M4)
+
+`nucleus instance check` (and so the start gate of every gated command)
+has a new path rule in a test instance, "Shared folders": each of the
+instance's own paths outside the workspace that is in use (`[work]
+clones_dir` while work is configured, every `[nodes] clone_roots` entry
+while nodes are on, the TOTP and passkey files the dashboard confirmation
+names, `[swarm] key_file` while the swarm is on) is refused when it
+resolves to the home folder or `/`, or is in or holds one of
+`~/.config/nucleus`, `~/nucleus-work` (the default clones folder),
+`~/.claude`, `~/.codex`, `~/.local/share/nucleus`
+(`instance::SHARED_FOLDERS`). A test instance left on the default
+`clones_dir` therefore no longer starts. The approvals key and seal are
+fixed files under `~/.config/nucleus` (code, not a setting), so `nucleus
+approvals seal` is refused in a test instance (`refused_in_test`).
+
+Facts of this machine, recorded and not changed: the Claude Code program
+`~/.local/bin/claude` is one self-updating binary for every session of the
+OS user, live and test (it updated itself from 2.1.327 to 2.1.330 during
+the first run; Nucleus sessions now start with `DISABLE_AUTOUPDATER=1`, see
+below); a test instance's Codex runs use the OS user's Codex login
+(`~/.codex/auth.json`, intended); the toolchain caches (`~/.cargo`,
+`~/.npm`, `~/.cache/sccache`) are shared and written by test builders; the
+ADR-040/041 hooks under `~/.local/share/nucleus/hooks` and the approvals
+key are the OS user's.

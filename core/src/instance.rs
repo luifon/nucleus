@@ -736,6 +736,15 @@ pub struct Inputs {
     pub model_list_urls: Vec<String>,
     /// Third-runner endpoints, including unreferenced configured providers.
     pub low_cost_endpoints: Vec<String>,
+    /// The instance's own folders and files that its settings place
+    /// outside the workspace and that are in use, with the setting's name
+    /// (review of the first real run, M4): `[work] clones_dir` while work
+    /// is configured, `[nodes] clone_roots` while nodes are on, the TOTP
+    /// and passkey files the dashboard confirmation names, the swarm report
+    /// key while `[swarm]` is on.
+    pub own_paths: Vec<(&'static str, PathBuf)>,
+    /// The OS user's home folder; None when unknown.
+    pub home: Option<PathBuf>,
 }
 
 impl Default for Inputs {
@@ -774,6 +783,8 @@ impl Default for Inputs {
             decider_url: Err(String::new()),
             model_list_urls: Vec::new(),
             low_cost_endpoints: Vec::new(),
+            own_paths: Vec::new(),
+            home: None,
         }
     }
 }
@@ -965,12 +976,58 @@ pub fn report(i: &Inputs) -> Report {
             None => "the sessions use ~/.claude".into(),
         },
     });
+    if i.test {
+        let found = shared_path_problems(i);
+        paths.push(PathRule {
+            name: "Shared folders",
+            ok: found.is_empty(),
+            detail: if found.is_empty() {
+                format!(
+                    "{} setting(s) checked; none is in or above a folder the live instance or another tool of this OS \
+                     user keeps ({})",
+                    i.own_paths.len(),
+                    SHARED_FOLDERS.join(", ")
+                )
+            } else {
+                format!("{}; a test instance keeps its own folders", found.join("; "))
+            },
+        });
+    }
     paths.push(PathRule {
         name: "Broker socket",
         ok: !i.test || i.broker_socket != Path::new(crate::broker::client::DEFAULT_SOCKET),
         detail: format!("{}; a test instance never uses the live broker's socket", i.broker_socket.display()),
     });
     Report { test: i.test, actions, paths }
+}
+
+/// The folders under the OS user's home that the live instance or another
+/// tool keeps and a test instance must never use (review of the first real
+/// run, M4): the live instance's configuration and secrets, its default
+/// clones folder (`[work] clones_dir`'s default), Claude Code's and Codex's
+/// folders, and the installed hooks.
+pub const SHARED_FOLDERS: &[&str] = &["~/.config/nucleus", "~/nucleus-work", "~/.claude", "~/.codex", "~/.local/share/nucleus"];
+
+/// Each of the instance's own paths ([`Inputs::own_paths`]) that is one of
+/// [`SHARED_FOLDERS`], inside one, holds one, or is the home folder
+/// itself; named with its setting.
+fn shared_path_problems(i: &Inputs) -> Vec<String> {
+    let Some(home) = i.home.as_deref().and_then(resolve) else { return Vec::new() };
+    let shared: Vec<PathBuf> =
+        SHARED_FOLDERS.iter().filter_map(|f| resolve(&home.join(f.trim_start_matches("~/")))).collect();
+    let mut out = Vec::new();
+    for (name, p) in &i.own_paths {
+        let Some(r) = resolve(p) else {
+            out.push(format!("{name} = {} cannot be resolved", p.display()));
+            continue;
+        };
+        if r == home || r == Path::new("/") {
+            out.push(format!("{name} = {} is the home folder or the file-system root", p.display()));
+        } else if let Some(f) = shared.iter().find(|f| r.starts_with(f) || f.starts_with(&r)) {
+            out.push(format!("{name} = {} is in or holds {}", p.display(), f.display()));
+        }
+    }
+    out
 }
 
 /// A backup repository a test instance may use: an absolute local path (no
@@ -1206,8 +1263,33 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
             .filter_map(|p| p.model_list.as_ref().and_then(crate::models::check::ModelList::source).map(|s| s.url.clone()))
             .collect(),
         signer_command: false,
+        own_paths: own_paths(settings),
+        home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
         workspace_root: root,
     }
+}
+
+/// The settings' own paths outside the workspace that are in use
+/// ([`Inputs::own_paths`]).
+fn own_paths(settings: &crate::config::Settings) -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    if settings.work.enabled || !settings.work.repos.is_empty() {
+        out.push(("[work] clones_dir", settings.work.clones_dir_path()));
+    }
+    if settings.nodes.enabled {
+        out.extend(settings.nodes.clone_root_paths().into_iter().map(|p| ("[nodes] clone_roots", p)));
+    }
+    let methods = settings.approvals.dashboard.confirmation.to_ascii_lowercase();
+    if methods.contains("totp") {
+        out.push(("[approvals.dashboard] totp_secret_file", crate::config::expand_home(&settings.approvals.dashboard.totp_secret_file)));
+    }
+    if methods.contains("passkey") {
+        out.push(("[approvals.dashboard] passkey_file", crate::config::expand_home(&settings.approvals.dashboard.passkey_file)));
+    }
+    if settings.swarm.enabled {
+        out.push(("[swarm] key_file", crate::config::expand_home(&settings.swarm.key_file)));
+    }
+    out
 }
 
 fn engineer_draft_prs(root: &Path, settings: &crate::config::Settings) -> std::result::Result<usize, String> {
@@ -1344,6 +1426,12 @@ pub fn refused_in_test(command: &str, args: &[OsString]) -> Option<&'static str>
         "gmail-metabolism" => Some("the mail sweep works only through the Claude account's connector tools"),
         "backup" if a.as_deref() == Some("offsite") && b.as_deref() == Some("run") => {
             Some("the off-site copy uploads to the real bucket from a root-owned configuration")
+        }
+        // Review of the first real run, M4: the approvals key and seal are
+        // fixed files of the OS user (`~/.config/nucleus`), shared with the
+        // live instance; a test seal would replace the live one.
+        "approvals" if a.as_deref() == Some("seal") => {
+            Some("the approvals seal and key live in ~/.config/nucleus, which the live instance of this OS user uses")
         }
         _ => None,
     }
@@ -1493,6 +1581,43 @@ mod tests {
         assert!(r.passes(), "{}", r.render());
         let wa = r.actions.iter().find(|a| a.name == "WhatsApp").unwrap();
         assert_eq!(wa.state, State::File);
+    }
+
+    /// Review of the first real run, M4: a test instance's own folders may
+    /// not be, lie in, or hold a folder the live instance or another tool
+    /// of the OS user keeps (the default clones folder, ~/.config/nucleus,
+    /// ~/.claude, ~/.codex), nor be the home folder.
+    #[test]
+    fn instance_check_refuses_a_test_path_in_a_shared_folder() {
+        let d = root();
+        let home = d.path().join("home");
+        std::fs::create_dir_all(home.join(".config/nucleus")).unwrap();
+        std::fs::create_dir_all(home.join("nucleus-work")).unwrap();
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let base = |own: Vec<(&'static str, PathBuf)>| Inputs { home: Some(home.clone()), own_paths: own, ..passing(&ws) };
+        let ok = report(&base(vec![
+            ("[work] clones_dir", home.join("nucleus-test-work-clones")),
+            ("[approvals.dashboard] totp_secret_file", home.join(".config/test.nucleus/operator-totp")),
+        ]));
+        assert!(ok.passes(), "{}", ok.render());
+        for (name, p) in [
+            ("[work] clones_dir", home.join("nucleus-work")),
+            ("[work] clones_dir", home.join("nucleus-work/sub")),
+            ("[nodes] clone_roots", home.clone()),
+            ("[work] clones_dir", home.join(".config")),
+            ("[approvals.dashboard] totp_secret_file", home.join(".config/nucleus/operator-totp")),
+            ("[swarm] key_file", home.join(".config/nucleus/swarm/report.key")),
+            ("[work] clones_dir", home.join(".claude/clones")),
+        ] {
+            let r = report(&base(vec![(name, p.clone())]));
+            assert!(!r.passes(), "{name} = {}", p.display());
+            let rule = r.paths.iter().find(|x| x.name == "Shared folders").unwrap();
+            assert!(!rule.ok && rule.detail.contains(name), "{}", rule.detail);
+        }
+        // A live instance has no such rule.
+        let live = report(&Inputs { test: false, ..base(vec![("[work] clones_dir", home.join("nucleus-work"))]) });
+        assert!(!live.paths.iter().any(|x| x.name == "Shared folders"));
     }
 
     #[test]
@@ -1755,6 +1880,8 @@ mod tests {
         assert!(refused_in_test("gmail-metabolism", &a(&[])).is_some());
         assert!(refused_in_test("backup", &a(&["offsite", "run"])).is_some());
         assert!(refused_in_test("backup", &a(&["run"])).is_none());
+        assert!(refused_in_test("approvals", &a(&["seal"])).is_some(), "review M4: the seal is the OS user's");
+        assert!(refused_in_test("approvals", &a(&["list"])).is_none());
         assert!(runs_from_its_own_folder("node", &a(&["serve"])));
         assert!(!runs_from_its_own_folder("dashboard", &a(&[])));
         assert_eq!(override_root(&a(&["--workspace-root", "/w", "tick"])), Some(PathBuf::from("/w")));
