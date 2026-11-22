@@ -506,6 +506,7 @@ mod tests {
             state_root: None,
             no_tools: true,
             sandbox: None,
+            trust_folder: None,
         }
     }
 

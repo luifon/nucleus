@@ -293,6 +293,7 @@ export type StartErrorName =
   | "not-logged-in"
   | "login-picker"
   | "added-folder-confirmation"
+  | "folder-trust-not-allowed"
   | "resume-from-summary-stuck"
   | "not-ready";
 
@@ -309,6 +310,11 @@ export function startErrorText(name: StartErrorName, detail?: string): string {
       return "Claude Code shows its login method picker; log in once in this session's configuration folder";
     case "added-folder-confirmation":
       return "Claude Code asks to confirm a directory added with --add-dir; Nucleus has no rule to answer it, answer it once by hand";
+    case "folder-trust-not-allowed":
+      return (
+        "Claude Code asks whether to trust this session's working folder; Nucleus confirms that only for " +
+        "folders it created for its sessions, so answer it once by hand in this session's configuration folder"
+      );
     case "resume-from-summary-stuck":
       return `the resume-from-summary screen came back after ${detail ?? "2"} answers`;
     case "not-ready":

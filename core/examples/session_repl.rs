@@ -48,6 +48,7 @@ async fn main() -> Result<()> {
         state_root: None,
         no_tools: false,
         sandbox: None,
+        trust_folder: None,
     })
     .await?;
     println!(

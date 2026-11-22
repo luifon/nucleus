@@ -2008,7 +2008,11 @@ pub fn worker_profile_as(
     if let Some(n) = remote_node {
         p = p.env(crate::proc_tree::ENV_NODE_WORKER, n.to_string());
     }
+    // Claude Code's folder trust screen is confirmed only for a folder
+    // Nucleus created for its sessions (a run's clone, a profile's question
+    // folder); every other working folder fails the start at that screen.
     p.state_root(workspace_root)
+        .trust_folder(crate::runner::trust::TrustableFolder::of(settings, workspace_root, workdir))
         .extend_disallowed_tools(denied)
         .sandbox_profile(profile.write_profile())
 }

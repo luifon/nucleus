@@ -378,6 +378,11 @@ pub struct SpawnOptions {
     /// while `[sandbox] enabled` is false it renders
     /// `{"sandbox":{"enabled":false}}`.
     pub sandbox: Option<crate::sandbox::SandboxSpec>,
+    /// The working folder's Claude Code trust screen may be confirmed only
+    /// when this is the folder (a folder Nucleus created for its sessions,
+    /// [`crate::runner::trust`]); `None` = never: the screen fails the start
+    /// with [`crate::runner::StartError::FolderTrustNotAllowed`].
+    pub trust_folder: Option<crate::runner::trust::TrustableFolder>,
 }
 
 // NOTE (ADR-020): `Default` is deliberately NOT implemented for
@@ -1079,7 +1084,10 @@ async fn launch_window(
     // First-time visits to a cwd show a "trust this folder?" prompt that
     // blocks claude from booting. Any readiness failure must kill the
     // window we just created or repeated retries leak windows.
-    let ready = match dismiss_trust_prompt_if_present(&target, Duration::from_secs(5)).await {
+    // Nucleus confirms that prompt only for a folder it created for its
+    // sessions (crate::runner::trust); any other folder fails the start.
+    let may_trust = may_answer_trust(opts);
+    let ready = match dismiss_trust_prompt_if_present(&target, Duration::from_secs(5), may_trust).await {
         Ok(ready) => ready,
         Err(e) => {
             kill(target).await;
@@ -1091,7 +1099,7 @@ async fn launch_window(
     // that point send-keys is safe. Once a ready input prompt was seen, no
     // start-screen rule is evaluated again (crate::runner::start_screens).
     if !ready {
-        if let Err(e) = wait_for_tui_ready(&target, opts.ready_timeout).await {
+        if let Err(e) = wait_for_tui_ready_trusting(&target, opts.ready_timeout, may_trust).await {
             kill(target).await;
             return Err(e);
         }
@@ -1290,6 +1298,7 @@ impl SessionPool {
             state_root: None,
             no_tools: false,
             sandbox: self.config.sandbox.clone(),
+            trust_folder: None,
         }
     }
 
@@ -2929,7 +2938,7 @@ pub(crate) async fn type_and_submit_verified(
 /// found or not — the absence is the common case after first run.
 /// `Ok(true)`: the screen showed a ready input prompt
 /// ([`start_screens::assess`]), so the readiness wait is not needed.
-async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Result<bool> {
+async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration, may_trust: bool) -> Result<bool> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         let out = Command::new("tmux")
@@ -2951,6 +2960,9 @@ async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Res
             _ => {}
         }
         if matches!(assessed, Assessment::Screen(s) if s.action == ScreenAction::AnswerTrust) {
+            if !may_trust {
+                return Err(StartError::FolderTrustNotAllowed.into());
+            }
             // Move the highlight onto the "Yes" row before confirming. The
             // default changed between CLI versions: 2.1.263 opens with
             // "❯ No, exit" highlighted, and a blind Enter there exits claude
@@ -3033,7 +3045,22 @@ async fn wait_for_input_settled(
 /// prompt away fails at the timeout with [`StartError::NotReady`]. The
 /// screen text of that failure goes only to this process's log, redacted
 /// and bounded ([`start_screens::screen_for_log`]), never into the error.
+#[cfg(test)]
 async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
+    wait_for_tui_ready_trusting(target, timeout, false).await
+}
+
+/// Whether this start may confirm Claude Code's folder trust screen: only
+/// when the session's working directory, as it is now, is the folder
+/// Nucleus created for it ([`crate::runner::trust::TrustableFolder`]).
+fn may_answer_trust(opts: &SpawnOptions) -> bool {
+    opts.trust_folder.as_ref().is_some_and(|t| t.is(&opts.workspace_root))
+}
+
+/// [`wait_for_tui_ready`] with the trust decision of [`may_answer_trust`]:
+/// without it the folder trust screen fails the start at once with
+/// [`StartError::FolderTrustNotAllowed`] and no key is sent.
+async fn wait_for_tui_ready_trusting(target: &str, timeout: Duration, may_trust: bool) -> Result<()> {
     let start = Instant::now();
     let mut resume_dismiss_attempts: u8 = 0;
     const MAX_RESUME_DISMISSALS: u8 = 2;
@@ -3072,6 +3099,9 @@ async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
             // A cold claude can take longer than the trust-prompt dismisser's
             // window to show the trust picker; answer it here too (Down onto
             // "Yes", then Enter once the highlight is visibly there).
+            Some(ScreenAction::AnswerTrust) if !may_trust => {
+                return Err(StartError::FolderTrustNotAllowed.into());
+            }
             Some(ScreenAction::AnswerTrust) => {
                 let row = pane.lines().find(|l| l.trim_start().starts_with('❯')).unwrap_or("");
                 let key = if row.contains("No, exit") {
@@ -3774,6 +3804,7 @@ mod tests {
             state_root: None,
             no_tools: false,
             sandbox: None,
+            trust_folder: None,
         }
     }
 
@@ -4676,6 +4707,60 @@ mod tests {
         assert!(!START_EVENTS.lock().unwrap().contains(&"ready-timeout"), "the long readiness wait was never exhausted");
         assert_eq!(crate::runner::start_error(&e), Some(&StartError::AddedFolderConfirmation), "{e:#}");
         assert_eq!(window_count(&session).await, 1);
+        tmux_kill(&session).await;
+    }
+
+    /// The folder trust screen as Claude Code 2.1.327 draws it (captured
+    /// from a real session on the test instance, 2026-11-22).
+    const TRUST_SCREEN: &str = " Accessing workspace:\n\n /w/acme__widget/item-6\n\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel";
+
+    /// First real run: the trust screen of a folder Nucleus did not create
+    /// for the session (no trust folder, or another folder) fails the start
+    /// at once with its named error, and no key reaches the screen.
+    #[tokio::test]
+    async fn the_trust_screen_of_a_folder_nucleus_did_not_create_fails_without_a_key() {
+        if isolated_tmux("the_trust_screen_of_a_folder_nucleus_did_not_create_fails_without_a_key") { return; }
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        for case in ["none", "other"] {
+            let ws = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let session = format!("nucleus-test-runner-trust-{}-{case}", std::process::id());
+            let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), TRUST_SCREEN, 0, ""));
+            o.ready_timeout = Duration::from_secs(30);
+            if case == "other" {
+                o.trust_folder = Some(crate::runner::trust::TrustableFolder::for_test(other.path()));
+            }
+            START_EVENTS.lock().unwrap().clear();
+            let e = Session::spawn(o).await.err().expect("the start must fail");
+            assert!(!START_EVENTS.lock().unwrap().contains(&"ready-timeout"), "{case}: no readiness wait");
+            assert_eq!(crate::runner::start_error(&e), Some(&StartError::FolderTrustNotAllowed), "{case}: {e:#}");
+            let keys = std::fs::read(ws.path().join("keys")).unwrap_or_default();
+            assert!(keys.is_empty(), "{case}: no key was sent: {keys:?}");
+            tmux_kill(&session).await;
+        }
+    }
+
+    /// First real run: for the folder Nucleus created for the session, the
+    /// start moves the highlight off "No, exit" (it never presses Enter on
+    /// it).
+    #[tokio::test]
+    async fn the_trust_screen_of_a_folder_nucleus_created_is_answered() {
+        if isolated_tmux("the_trust_screen_of_a_folder_nucleus_created_is_answered") { return; }
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let session = format!("nucleus-test-runner-trust-yes-{}", std::process::id());
+        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), TRUST_SCREEN, 0, ""));
+        o.ready_timeout = Duration::from_secs(2);
+        o.trust_folder = Some(crate::runner::trust::TrustableFolder::for_test(ws.path()));
+        let e = Session::spawn(o).await.err().expect("the fake never becomes ready");
+        assert_ne!(crate::runner::start_error(&e), Some(&StartError::FolderTrustNotAllowed), "{e:#}");
+        let keys = String::from_utf8_lossy(&std::fs::read(ws.path().join("keys")).unwrap_or_default()).into_owned();
+        assert!(keys.contains("\u{1b}[B") || keys.contains("\u{1b}OB"), "Down was sent: {keys:?}");
+        assert!(!keys.contains('\r') && !keys.contains('\n'), "no Enter while No is highlighted: {keys:?}");
         tmux_kill(&session).await;
     }
 

@@ -55,6 +55,7 @@ async fn spawn_ask_close_round_trip() {
         state_root: None,
         no_tools: false,
         sandbox: None,
+        trust_folder: None,
     })
     .await
     .expect("spawn");

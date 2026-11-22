@@ -17,6 +17,7 @@ pub mod account;
 pub mod codex;
 pub mod opencode;
 pub mod start_screens;
+pub mod trust;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -208,6 +209,11 @@ pub enum StartError {
     /// code rule answers it.
     #[error("session start failed (added-folder-confirmation): {}", self.operator_text())]
     AddedFolderConfirmation,
+    /// Claude Code asks whether to trust the session's working folder, and
+    /// the folder is not one Nucleus created for its sessions
+    /// ([`trust::TrustableFolder`]): Nucleus never confirms it.
+    #[error("session start failed (folder-trust-not-allowed): {}", self.operator_text())]
+    FolderTrustNotAllowed,
     /// The resume-from-summary picker came back after the allowed answers.
     #[error("TUI blocked at interactive prompt: ResumeFromSummary (auto-dismiss failed after {attempts} attempts)")]
     ResumePickerStuck { attempts: u8 },
@@ -232,6 +238,7 @@ impl StartError {
             Self::NotLoggedIn => "not-logged-in",
             Self::LoginPicker => "login-picker",
             Self::AddedFolderConfirmation => "added-folder-confirmation",
+            Self::FolderTrustNotAllowed => "folder-trust-not-allowed",
             Self::ResumePickerStuck { .. } => "resume-from-summary-stuck",
             Self::NotReady { .. } => "not-ready",
             Self::ProgramNotStarted { .. } => "program-not-started",
@@ -250,6 +257,10 @@ impl StartError {
                 .into(),
             Self::AddedFolderConfirmation => "Claude Code asks to confirm a directory added with --add-dir; \
                                               Nucleus has no rule to answer it, answer it once by hand"
+                .into(),
+            Self::FolderTrustNotAllowed => "Claude Code asks whether to trust this session's working folder; Nucleus \
+                                            confirms that only for folders it created for its sessions, so answer it \
+                                            once by hand in this session's configuration folder"
                 .into(),
             Self::ResumePickerStuck { attempts } => {
                 format!("the resume-from-summary screen came back after {attempts} answers")

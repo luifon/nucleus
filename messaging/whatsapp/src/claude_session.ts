@@ -1631,7 +1631,8 @@ async function waitForInputSettled(
   }
 }
 
-/** Answer the folder trust screen if it shows. Resolves true when the screen
+/** Refuse the folder trust screen if it shows (a bot session never confirms
+ *  it). Resolves true when the screen
  *  showed a ready input prompt (the readiness wait is then not needed). */
 async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<boolean> {
   const start = Date.now();
@@ -1649,22 +1650,12 @@ async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<bo
       const failing = startErrorOf(assessed.screen);
       if (failing) throw failing;
     }
+    // The bot's sessions run in the workspace root, never in a folder
+    // Nucleus created for them, so Claude Code's folder trust screen is
+    // never confirmed here: the start fails with its named reason and no key
+    // is sent (core: runner::trust, first real run 2026-11-22).
     if (assessed.kind === "screen" && assessed.screen.action === "answer-trust") {
-      // Claude Code 2.1.26x+ opens the picker with "❯ No, exit" highlighted;
-      // a blind Enter exits claude. Move to "Yes" and press Enter only once
-      // the screen SHOWS the highlight on "Yes": a Down sent while the
-      // picker is still starting is dropped, and the Enter after it then
-      // exits (seen 2026-09-24 with 2.1.282). Mirror of core.
-      const row = stdout.split("\n").find((l) => l.trimStart().startsWith("❯"));
-      if (row && row.includes("No, exit")) {
-        await tmux(["send-keys", "-t", target, "Down"]).catch(() => {});
-        await sleep(300);
-        continue;
-      }
-      if (row && row.includes("Yes")) {
-        await tmux(["send-keys", "-t", target, "Enter"]).catch(() => {});
-        return false;
-      }
+      throw new StartError("folder-trust-not-allowed");
     }
     if (stdout.includes("❯") && !stdout.includes("trust")) return false;
     await sleep(200);
@@ -1705,18 +1696,10 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
       if (failing) throw failing;
     }
     const action = assessed.kind === "screen" ? assessed.screen.action : undefined;
-    // A cold claude can take longer than dismissTrustPrompt's window to show
-    // the trust picker; answer it here too (Down onto "Yes", then Enter once
-    // the highlight is visibly there).
+    // The folder trust screen is never confirmed for a bot session (see
+    // dismissTrustPrompt).
     if (action === "answer-trust") {
-      const row = stdout.split("\n").find((l) => l.trimStart().startsWith("❯")) ?? "";
-      if (row.includes("No, exit")) {
-        await tmux(["send-keys", "-t", target, "Down"]).catch(() => {});
-      } else if (row.includes("Yes")) {
-        await tmux(["send-keys", "-t", target, "Enter"]).catch(() => {});
-      }
-      await sleep(300);
-      continue;
+      throw new StartError("folder-trust-not-allowed");
     }
     if (action === "answer-resume-from-summary") {
       if (resumeDismissAttempts >= MAX_RESUME_DISMISSALS) {

@@ -98,6 +98,7 @@ fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
         state_root: None,
         no_tools: false,
         sandbox: Some(sandbox_spec(ctx, write)),
+        trust_folder: None,
     }
 }
 
@@ -237,6 +238,14 @@ impl SessionProfile {
     /// that run in another repository (ADR-036 worktrees).
     pub fn state_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.spawn.state_root = Some(root.into());
+        self
+    }
+
+    /// The folder Nucleus created for this session, whose Claude Code trust
+    /// screen the start may confirm ([`crate::runner::trust`]). `None`
+    /// leaves every folder unconfirmed.
+    pub fn trust_folder(mut self, folder: Option<crate::runner::trust::TrustableFolder>) -> Self {
+        self.spawn.trust_folder = folder;
         self
     }
 

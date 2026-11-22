@@ -964,6 +964,7 @@ env > env
                 sandbox: std::sync::Arc::new(crate::sandbox::Sandbox::default()),
                 profile: crate::sandbox::WriteProfile::Code,
             }),
+            trust_folder: None,
         };
         (ws, work, bin, opts)
     }

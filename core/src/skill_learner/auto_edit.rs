@@ -140,6 +140,7 @@ impl Reviewer for CodexReviewer {
             state_root: Some(self.workspace_root.clone()),
             no_tools: true,
             sandbox: None,
+            trust_folder: None,
         };
         let mut session = match Session::spawn(opts).await {
             Ok(s) => s,

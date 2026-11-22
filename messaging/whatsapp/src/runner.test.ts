@@ -145,6 +145,19 @@ test("runner: not logged in ends the readiness wait at once with its named error
   });
 });
 
+// First real run (2026-11-22): the folder trust screen as Claude Code 2.1.327
+// draws it (captured from a real session). A bot session never confirms it:
+// the start fails at once with its named reason.
+test("runner: the folder trust screen fails a bot session at once with its named error", async () => {
+  const seed =
+    " Quick safety check: Is this a project you created or one you trust?\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n";
+  await withPane("nucleus-ts-runner-trust", seed, async (target) => {
+    const t = Date.now();
+    await assert.rejects(waitForTuiReady(target, 20_000), (e: unknown) => e instanceof StartError && e.reason === "folder-trust-not-allowed");
+    assert.ok(Date.now() - t < 5_000);
+  });
+});
+
 // Review R2: the screen of an unknown start screen never reaches the error
 // (what the chat, jobs and brain-dump paths store and send), only the log.
 test("runner: an unknown screen fails at the timeout as not-ready, without its screen text", async () => {

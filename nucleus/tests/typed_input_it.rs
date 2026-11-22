@@ -71,6 +71,7 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
         state_root: None,
         no_tools: false,
         sandbox: None,
+        trust_folder: None,
     })
     .await
     .expect("spawn");
@@ -171,6 +172,7 @@ async fn typing_time_64k() {
         state_root: None,
         no_tools: false,
         sandbox: None,
+        trust_folder: None,
     })
     .await
     .expect("spawn");
