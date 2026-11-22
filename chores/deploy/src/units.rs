@@ -603,14 +603,14 @@ mod tests {
         }
     }
 
-    /// First real run (2026-11-22): the work tick starts task workers in
-    /// their own session (`setsid`, `tasks::launch_worker`), which outlives
-    /// a launchd job but not a systemd unit: at the end of a oneshot service
-    /// systemd kills every process left in its cgroup, so the lead's worker
-    /// died with the tick and the task stayed queued. A job that starts
-    /// task workers keeps them with `KillMode=process`.
+    /// First real run (2026-11-22) and its review (M3): the work tick
+    /// starts task workers, which on Linux run in their own transient scope
+    /// (`tasks::worker_scope`), so the tick's unit keeps systemd's default
+    /// kill mode: the tick's own children (git, gh, the test run) end with
+    /// it, at its end and at a stop. A job that runs `work tick` never sets
+    /// `KillMode=process`.
     #[test]
-    fn a_job_that_starts_task_workers_does_not_kill_them_when_it_ends() {
+    fn the_work_tick_ends_its_own_children_with_it() {
         let m = Manifest::load(&repo()).unwrap();
         let all = m.render_all().unwrap();
         let mut seen = 0;
@@ -621,7 +621,7 @@ mod tests {
             }
             seen += 1;
             let unit = &all[&PathBuf::from(format!("tools/systemd/nucleus-{}.service.example", j.name))];
-            assert!(unit.lines().any(|l| l == "KillMode=process"), "{} kills its task workers when it ends:\n{unit}", j.name);
+            assert!(!unit.lines().any(|l| l.starts_with("KillMode=")), "{} must keep the default kill mode:\n{unit}", j.name);
         }
         assert_eq!(seen, 1, "the work tick is in the manifest");
     }

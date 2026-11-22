@@ -14140,3 +14140,32 @@ A session in the workspace root still can, when the workspace's own
 `.mcp.json` names a server the configuration folder has not answered yet
 (as the operator's one-time trust session did in the first run); there the
 rule continues without that server instead of waiting for the timeout.
+
+### Task workers in their own scope; the tick keeps the default kill mode (M3)
+
+Chosen by cause: the worker, not the tick, is what must outlive the unit.
+`tasks::spawn_worker_process` starts a worker as `systemd-run --user
+--scope --collect --unit=<unit prefix>-task-<id>` when it runs inside a
+systemd unit (`INVOCATION_ID` set, Linux, `/usr/bin/systemd-run` present;
+`tasks::worker_scope`), with the same `setsid`, stdin token and log;
+systemd-run registers the scope and executes the worker in its own
+process. If systemd refuses the scope (systemd-run ends with a failure
+within 500 ms), the worker starts directly as before. `KillMode=process`
+is gone from `work-tick` (templates regenerated; `deploy` test
+`the_work_tick_ends_its_own_children_with_it`). Checked live with
+transient `test-nucleus-*` units: a scope started from a oneshot service
+kept running after the service ended (cgroup
+`app.slice/test-nucleus-task-scopecheck.scope`), a plain `setsid` child of
+the same service was killed at its end, and `systemctl --user stop` of the
+scope ended its process. The same now also holds for a worker the
+dashboard service starts (its restart killed such workers before).
+
+What a stop and an upgrade leave running: `systemctl --user stop
+<prefix>-work-tick` ends the tick and its git, gh and test-run children at
+once; running workers keep running in their scopes until their task ends
+(`systemctl --user stop '<prefix>-task-*.scope'` ends them). An upgrade
+leaves them on the replaced binary, which the generations installer
+already records and exempts. Left as is: a tmux server first started by a
+worker lives in that worker's scope (no longer in the tick's unit), so a
+stop of that one scope also ends the tmux server and its windows; on
+macOS nothing changes (no scope, launchd keeps `setsid` workers).

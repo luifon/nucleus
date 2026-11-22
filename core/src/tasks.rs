@@ -1461,6 +1461,29 @@ fn run_token() -> String {
 }
 
 fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt: bool) -> Result<u32> {
+    let scope = worker_scope(workspace_root, task_id, std::env::var_os("INVOCATION_ID").is_some(), SYSTEMD_RUN);
+    if scope.is_none() {
+        return Ok(spawn_worker_with(workspace_root, task_id, token, adopt, None)?.id());
+    }
+    let mut child = spawn_worker_with(workspace_root, task_id, token, adopt, scope)?;
+    // A scope that systemd refused (no user manager reachable) ends
+    // systemd-run within moments; the worker then starts directly, with the
+    // same run token (only the worker consumes it).
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(st)) if !st.success() => {
+                tracing::warn!(task = task_id, status = %st, "tasks: the worker's transient scope could not be made; starting it directly");
+                return Ok(spawn_worker_with(workspace_root, task_id, token, adopt, None)?.id());
+            }
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    Ok(child.id())
+}
+
+fn spawn_worker_with(workspace_root: &Path, task_id: &str, token: &str, adopt: bool, scope: Option<Vec<String>>) -> Result<std::process::Child> {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().context("locating the nucleus binary")?;
@@ -1468,7 +1491,14 @@ fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt
     std::fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join(format!("{task_id}.log"));
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = match &scope {
+        Some(args) => {
+            let mut c = std::process::Command::new(&args[0]);
+            c.args(&args[1..]).arg(&exe);
+            c
+        }
+        None => std::process::Command::new(&exe),
+    };
     cmd.args(["tasks", "run", task_id]);
     if adopt {
         cmd.arg("--adopt");
@@ -1496,8 +1526,45 @@ fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt
         let mut stdin = child.stdin.take().context("the worker's stdin")?;
         stdin.write_all(format!("{token}\n").as_bytes()).context("passing the run token")?;
     }
-    let pid = child.id();
-    Ok(pid)
+    Ok(child)
+}
+
+/// systemd's tool for transient units, at the path systemd installs it.
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+
+/// The command prefix that starts a worker in its own transient scope unit
+/// (review of the first real run, M3), or `None` to start it directly.
+///
+/// A worker runs in its own session (`setsid`), which outlives the process
+/// that started it everywhere but inside a systemd unit: the unit's cgroup
+/// holds it, and at the end of a oneshot service (the work tick) or a stop
+/// or restart of a service (the dashboard) systemd kills everything left
+/// there. Inside a unit (`INVOCATION_ID` set, Linux, `systemd-run` present)
+/// the worker therefore starts as `systemd-run --user --scope` in a scope
+/// named `<unit prefix>-task-<id>` (`instance::systemd_unit_prefix`, so a
+/// test instance's scopes carry its prefix). `systemd-run --scope` registers
+/// the scope and then executes the worker in its own process, so the pid,
+/// stdin (the run token) and the log stay the worker's. The tick's unit
+/// keeps systemd's default kill mode and its own children (git, gh, the
+/// test run) end with it; a stop of the scope ends the worker and what it
+/// started outside tmux. The tmux server and its session windows are not in
+/// the scope when the server ran before it.
+fn worker_scope(workspace_root: &Path, task_id: &str, in_unit: bool, systemd_run: &str) -> Option<Vec<String>> {
+    if !cfg!(target_os = "linux") || !in_unit || !Path::new(systemd_run).is_file() {
+        return None;
+    }
+    let prefix = crate::instance::systemd_unit_prefix(crate::instance::instance_prefix(workspace_root).as_deref());
+    let id: String = task_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    Some(vec![
+        systemd_run.to_string(),
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        format!("--unit={prefix}-task-{id}"),
+        "--description=Nucleus task worker".into(),
+        "--".into(),
+    ])
 }
 
 /// Take the worker role for `task_id` with the run token [`launch_worker`]
@@ -4171,6 +4238,32 @@ async fn deliver_inner(
 
 #[cfg(test)]
 mod tests {
+    /// Review of the first real run, M3: inside a systemd unit a worker
+    /// starts in its own transient scope named with the instance's unit
+    /// prefix; outside a unit, or without systemd-run, it starts directly.
+    #[test]
+    fn a_worker_started_inside_a_systemd_unit_gets_its_own_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let tool = t.path().join("systemd-run");
+        std::fs::write(&tool, "").unwrap();
+        let tool = tool.to_string_lossy().into_owned();
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=test.nucleus\n").unwrap();
+        assert_eq!(worker_scope(&ws, "ab12-cd", false, &tool), None, "not inside a unit");
+        assert_eq!(worker_scope(&ws, "ab12-cd", true, "/nonexistent/systemd-run"), None, "no systemd-run");
+        if std::env::var_os("NUCLEUS_LAUNCHD_PREFIX").is_some() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let args = worker_scope(&ws, "ab12-cd", true, &tool).unwrap();
+        assert_eq!(args[0], tool);
+        for a in ["--user", "--scope", "--collect", "--unit=test-nucleus-task-ab12-cd", "--"] {
+            assert!(args.iter().any(|x| x == a), "{a}: {args:?}");
+        }
+        assert_eq!(args.last().map(String::as_str), Some("--"), "the worker's own command follows");
+        assert!(!args.iter().any(|a| a.contains("KillMode")), "the scope keeps the default kill mode");
+    }
+
     use super::*;
 
     /// The one DM allowlist value every test in this crate uses (tests share
