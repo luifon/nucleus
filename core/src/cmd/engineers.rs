@@ -313,12 +313,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 async fn hook_context(dir: Option<PathBuf>) -> Result<()> {
     use std::io::Read;
     use crate::agents::session_hook;
-    if session_hook::skip_reason(std::env::var(crate::proc_tree::ENV_SESSION).ok().as_deref()).is_some() {
-        return Ok(());
-    }
     let mut raw = String::new();
     std::io::stdin().take(1 << 20).read_to_string(&mut raw)?;
     let input: session_hook::HookInput = serde_json::from_str(&raw).unwrap_or_default();
+    let hook_ws = std::env::current_dir()?;
+    crate::session_index::record_session_start(&hook_ws, &input)?;
+    if session_hook::skip_reason(std::env::var(crate::proc_tree::ENV_SESSION).ok().as_deref()).is_some() {
+        return Ok(());
+    }
     let Some(cwd) = dir.or_else(|| input.cwd.map(PathBuf::from)) else { return Ok(()) };
     let settings = crate::config::Settings::load()?;
     let ws = settings.workspace_root()?;

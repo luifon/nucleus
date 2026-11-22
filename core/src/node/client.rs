@@ -544,8 +544,8 @@ impl NodeClient {
         }
     }
 
-    pub(crate) async fn record_session_delivery(&self, session: &str, task: &str, status: &str) -> Result<()> {
-        let body = serde_json::to_value(super::SessionResultRecorded { task_id: task.to_owned(), status: status.to_owned() })?;
+    pub(crate) async fn record_session_delivery(&self, session: &str, task: &str, status: &str, result: Option<&str>) -> Result<()> {
+        let body = serde_json::to_value(super::SessionResultRecorded { task_id: task.to_owned(), status: status.to_owned(), result: result.map(str::to_owned) })?;
         let _: Option<serde_json::Value> = self
             .call(reqwest::Method::DELETE, &format!("/v1/sessions/{session}"), Some(body), POLL_TIMEOUT)
             .await?;

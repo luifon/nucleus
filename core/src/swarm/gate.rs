@@ -571,6 +571,20 @@ fn initial_swarm_is_off(ws: &Path, settings: &Path) -> bool {
     crate::config::load_swarm_at(settings, ws != settings).is_ok_and(|(cfg, _, _)| !cfg.enabled)
 }
 
+fn explicit_swarm_is_off(settings: &Path) -> bool {
+    crate::config::load_swarm_at(settings, true).is_ok_and(|(cfg, _, _)| !cfg.enabled)
+}
+
+/// An executable outside managed install paths can participate in standalone
+/// operation when its workspace has an explicit off setting.
+pub fn off_before_hooks() -> bool {
+    match process_binding() {
+        ProcessBinding::Off => true,
+        ProcessBinding::Bound(_, settings) => explicit_swarm_is_off(settings),
+        ProcessBinding::Unavailable => std::env::current_dir().is_ok_and(|ws| explicit_swarm_is_off(&ws)),
+    }
+}
+
 /// Authorize an act against the running executable's own installation.
 pub fn permit_for(action: &Action) -> Result<Permit, Refusal> {
     permit_keyed(Path::new(""), action.kind, Some(action.max), None)
@@ -622,8 +636,18 @@ fn permit_root(fixture: &Path) -> Result<Option<Binding>, Refusal> {
     }
     match process_binding() {
         ProcessBinding::Off => Ok(None),
-        ProcessBinding::Bound(ws, settings) => Ok(Some((ws.clone(), settings.clone()))),
+        ProcessBinding::Bound(ws, settings) => Ok((!explicit_swarm_is_off(settings)).then(|| (ws.clone(), settings.clone()))),
         ProcessBinding::Unavailable => {
+            let cwd;
+            let standalone = if fixture.as_os_str().is_empty() {
+                cwd = std::env::current_dir().map_err(|_| Refusal::Settings)?;
+                &cwd
+            } else {
+                fixture
+            };
+            if explicit_swarm_is_off(standalone) {
+                return Ok(None);
+            }
             #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
             {
                 if fixture.as_os_str().is_empty() {

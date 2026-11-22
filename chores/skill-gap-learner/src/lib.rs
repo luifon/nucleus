@@ -1169,7 +1169,7 @@ mod tests {
             let w = ws(Gate::NotPrimary);
             set_gate(w.path(), Gate::NotPrimary, "[sandbox]\nenabled = true\n");
             let program = w.path().join("fake-reviewer");
-            std::fs::write(&program, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.285; exit 0; fi\nstty -icanon -echo min 1\nprintf '❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)\n'\nexec cat >/dev/null\n").unwrap();
+            std::fs::write(&program, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.295; exit 0; fi\nstty -icanon -echo min 1\nprintf '❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)\n'\nexec cat >/dev/null\n").unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
             let claude = nucleus_core::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: std::sync::Arc::new(nucleus_core::sandbox::Sandbox::load_for_spawn(w.path()).unwrap()) };
             let backend = ClaudeBackend { workspace_root: w.path(), claude: &claude, machine: true };

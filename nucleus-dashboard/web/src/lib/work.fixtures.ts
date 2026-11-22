@@ -118,7 +118,7 @@ export function fixtureDetail(run: WorkRun = fixtureItem(), over: Partial<WorkDe
 
 /** A run view with no items yet. */
 export function fixtureRunView(over: Partial<WorkRunView> = {}): WorkRunView {
-  return { items: [], integration: null, gates: [], sandboxed: false, merge_blockers: [], reviews: [], lead_runner: null, lead_model: null, usage_wait: null, usage_wait_since: null, ...over };
+  return { items: [], integration: null, gates: [], sandboxed: false, merge_blockers: [], reviews: [], lead_runner: null, lead_model: null, usage_wait: null, usage_wait_since: null, windowless_restriction: null, ...over };
 }
 
 /** One item of a run's plan. */

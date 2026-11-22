@@ -287,7 +287,7 @@ where
     // ADR-049 S3 fix round, S3-01: an outward tool call of a session Nucleus
     // started takes a permit of the send gate for its maximum; without one
     // it is refused (the operator's own sessions and terminal: D-S3.1).
-    let outward = super::outward::needs_permit(tool);
+    let outward = !crate::swarm::gate::off_before_hooks() && super::outward::needs_permit(tool);
     if !outward && !resolve::candidate(tool, tool_input) {
         return Reply::Pass;
     }

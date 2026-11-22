@@ -2101,6 +2101,7 @@ fn a_real_child_binds_the_gate_to_its_executable_at_startup() {
                 std::fs::remove_file(exe).unwrap();
                 assert_eq!(gate::permit(&other, &act(1)).unwrap().deadline(), None);
             }
+            "scratch-off" => assert_eq!(gate::permit_for(&act(1)).unwrap().deadline(), None),
             _ => panic!("unexpected test mode"),
         }
         return;
@@ -2109,9 +2110,13 @@ fn a_real_child_binds_the_gate_to_its_executable_at_startup() {
     let off = ws(Gate::Off);
     std::fs::remove_file(off.path().join("nucleus.toml")).unwrap();
     let on = ws(Gate::NotPrimary);
+    let scratch = ws(Gate::Off);
     let executable = std::env::current_exe().unwrap();
-    for (mode, installed, unrelated) in [("on", on.path(), off.path()), ("off", off.path(), on.path())] {
-        let exe = installed.join("target/debug/nucleus");
+    for (mode, installed, unrelated) in [
+        ("on", on.path(), off.path()), ("off", off.path(), on.path()),
+        ("scratch-off", scratch.path(), scratch.path()),
+    ] {
+        let exe = installed.join(if mode == "scratch-off" { "scratch/nucleus" } else { "target/debug/nucleus" });
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         if std::fs::hard_link(&executable, &exe).is_err() {
             std::fs::copy(&executable, &exe).unwrap();

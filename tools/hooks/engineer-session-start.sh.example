@@ -13,10 +13,6 @@
 NUCLEUS_WORKSPACE="__NUCLEUS_WORKSPACE__"
 NUCLEUS_BIN="__NUCLEUS_BIN__"
 
-# Every session Nucleus starts (bots, task workers, reminder fires) carries
-# NUCLEUS_SESSION. Those sessions get their profile from Nucleus itself, or
-# have none, so the hook skips them.
-[ -n "${NUCLEUS_SESSION:-}" ] && exit 0
 [ -x "$NUCLEUS_BIN" ] || exit 0
 input="$(cat)"
 # The nucleus binary reads its settings from the workspace; the session's

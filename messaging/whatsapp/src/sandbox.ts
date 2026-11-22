@@ -82,13 +82,21 @@ export function isNucleusSessionKeys(v: any): boolean {
   if (extra.length) return false;
   const post = v.hooks?.PostToolUse;
   const hookKeys = Object.keys(v.hooks ?? {}).sort().join(",");
-  if (!["PostToolUse", "PostToolUse,PreToolUse"].includes(hookKeys) || !Array.isArray(post) || post.length !== 1) return false;
+  if (!["PostToolUse", "PostToolUse,PreToolUse", "PostToolUse,PreToolUse,SessionStart"].includes(hookKeys) || !Array.isArray(post) || post.length !== 1) return false;
   if (v.hooks.PreToolUse !== undefined) {
     const pre = v.hooks.PreToolUse;
     if (!Array.isArray(pre) || pre.length !== 1 || pre[0].matcher !== "*" || !Array.isArray(pre[0].hooks) || pre[0].hooks.length !== 1) return false;
     const gate = pre[0].hooks[0];
     if (gate.type !== "command" || typeof gate.command !== "string" || !gate.command.startsWith("cd '")
       || !gate.command.endsWith(" approvals connector-gate || exit 2") || gate.onFailure !== "block" || gate.timeout !== 30) return false;
+  }
+  if (v.hooks.SessionStart !== undefined) {
+    const start = v.hooks.SessionStart;
+    if (!Array.isArray(start) || start.length !== 1 || start[0].matcher !== "startup"
+      || !Array.isArray(start[0].hooks) || start[0].hooks.length !== 1) return false;
+    const hook = start[0].hooks[0];
+    if (hook?.type !== "command" || typeof hook.command !== "string" || !hook.command.startsWith("cd '")
+      || !hook.command.endsWith(" engineers context --hook")) return false;
   }
   if (post[0].matcher !== "Skill" || !Array.isArray(post[0].hooks) || post[0].hooks.length !== 1) return false;
   if (post[0].hooks[0].type !== "command" || !cmd(post[0].hooks[0].command, "skills record-use")) return false;
@@ -164,7 +172,15 @@ export function sandboxSettings(
   // ADR-049 C4: the keys come only with a complete sandbox, and only in the
   // shape the Rust builder gives.
   if (parsed && typeof parsed === "object" && C4_KEYS.some((k) => k in parsed)) {
-    const { statusLine, hooks, permissions, ...rest } = parsed;
+    const { statusLine, hooks, permissions, env, ...rest } = parsed;
+    if (rest.sandbox?.network !== undefined) {
+      if (!env || Object.keys(env).join(",") !== "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
+        || env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS !== "0") {
+        throw new Error("nucleus sandbox settings did not disable independent agent team sessions");
+      }
+    } else if (env !== undefined) {
+      throw new Error("nucleus sandbox settings printed an unexpected session environment");
+    }
     if (!isNucleusSessionKeys({ statusLine, hooks, permissions }) || !isCompleteBotSandbox(rest)
       || (rest.sandbox.network !== undefined && !hooks.PreToolUse)) {
       throw new Error("`nucleus sandbox settings` printed settings that are neither off nor a complete sandbox with Nucleus's session keys; the session is not started");

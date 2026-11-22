@@ -1063,6 +1063,54 @@ impl Sender for ThreeNodeSender<'_> {
     }
 }
 
+struct CompletionMismatch {
+    direct: Direct,
+    comparisons: std::sync::atomic::AtomicUsize,
+    outcomes: Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl Sender for CompletionMismatch {
+    async fn send(&self, primary: &str, record: &ChangeRecord) -> anyhow::Result<wire::Signed> {
+        self.direct.send(primary, record).await
+    }
+
+    async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
+        self.comparisons.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.direct.take_over(primary).await
+    }
+
+    async fn complete(&self, primary: &str, completion: &changes::Completion) -> anyhow::Result<wire::Signed> {
+        self.outcomes.lock().unwrap().push(completion.retries_exhausted);
+        let mut mismatch = completion.clone();
+        mismatch.databases.insert("tasks.db".into(), "different".into());
+        let ws = &self.direct.primaries.iter().find(|(name, _)| name == primary).unwrap().1;
+        changes::serve_completion(ws, "node-p", mismatch).await.map_err(|(status, message)| {
+            anyhow::Error::new(crate::node::client::NodeAnswered { node: primary.into(), status, message })
+        })
+    }
+}
+
+regression!(completion_mismatches_stop_after_three_recomparisons_and_can_be_retried, {
+    use std::sync::atomic::Ordering;
+    let pair = Pair::new(1000).await;
+    let sender = CompletionMismatch {
+        direct: direct(&pair), comparisons: Default::default(), outcomes: Default::default(),
+    };
+    for _ in 0..8 {
+        assert!(matches!(changes::step(pair.p.path(), &pair.p_local(), &sender, 100).await.unwrap(), changes::Stepped::Holding));
+    }
+    assert_eq!(sender.comparisons.load(Ordering::Relaxed), 4);
+    assert_eq!(*sender.outcomes.lock().unwrap(), [false, false, false, true]);
+    let store = super::super::store::open(pair.q.path()).await.unwrap();
+    let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM returns WHERE completion_problem IS NOT NULL")
+        .fetch_one(&store).await.unwrap();
+    assert_eq!(problems, 1);
+    changes::retry_completion(pair.p.path()).unwrap();
+    assert!(matches!(changes::step(pair.p.path(), &pair.p_local(), &sender, 100).await.unwrap(), changes::Stepped::Holding));
+    assert_eq!(*sender.outcomes.lock().unwrap(), [false, false, false, true, false]);
+});
+
 async fn settle_three(
     paths: &[PathBuf; 3],
     names: &[&str; 3],

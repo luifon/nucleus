@@ -545,7 +545,24 @@ async fn decide_terminal(ws: &Path, cfg: &crate::config::ApprovalsConfig, n: i64
 async fn run_hook(connector_only: bool) -> Result<()> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
-    let input: hook::HookInput = match serde_json::from_str(&text) {
+    run_hook_text(&text, connector_only).await
+}
+
+/// Whether a standalone hook needs the independent ADR-040 approval path.
+pub fn hook_needs_approvals(text: &str) -> bool {
+    let Ok(input) = serde_json::from_str::<hook::HookInput>(text) else { return false };
+    match input.hook_event_name.as_deref() {
+        Some("UserPromptSubmit") => true,
+        Some("PreToolUse") => approvals::resolve::candidate(
+            input.tool_name.as_deref().unwrap_or(""),
+            input.tool_input.as_ref().unwrap_or(&serde_json::Value::Null),
+        ),
+        _ => false,
+    }
+}
+
+pub async fn run_hook_text(text: &str, connector_only: bool) -> Result<()> {
+    let input: hook::HookInput = match serde_json::from_str(text) {
         Ok(i) => i,
         Err(error) if connector_only => return Err(error).context("invalid connector hook input"),
         Err(_) => return Ok(()), // not hook input: nothing to decide
@@ -588,7 +605,8 @@ async fn run_hook(connector_only: bool) -> Result<()> {
 async fn pre_tool_use(input: &hook::HookInput) -> hook::Reply {
     let tool = input.tool_name.as_deref().unwrap_or("");
     let null = serde_json::Value::Null;
-    if !approvals::outward::needs_permit(tool) && !approvals::resolve::candidate(tool, input.tool_input.as_ref().unwrap_or(&null)) {
+    if (crate::swarm::gate::off_before_hooks() || !approvals::outward::needs_permit(tool))
+        && !approvals::resolve::candidate(tool, input.tool_input.as_ref().unwrap_or(&null)) {
         return hook::Reply::Pass;
     }
     let loaded = Settings::load().and_then(|s| Ok((s.workspace_root()?, hook::HookSettings::from_settings(&s))));

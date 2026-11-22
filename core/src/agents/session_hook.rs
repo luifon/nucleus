@@ -2,13 +2,9 @@
 //! Claude Code sessions the knowledge of the repository's engineer
 //! (ADR-042 §3.6).
 //!
-//! - The script template is `tools/hooks/engineer-session-start.sh.example`
-//!   (Rule 3: a template with placeholders, filled at install). It skips
-//!   every session Nucleus started (`NUCLEUS_SESSION` is set in all of
-//!   them: venue bots, task workers, reminder fires; pipeline workers get
-//!   the knowledge in their system prompt instead), changes to the Nucleus
-//!   workspace so the binary finds its settings, and runs
-//!   `nucleus engineers context --hook` with the hook input.
+//! - The installed script changes to the Nucleus workspace and passes the
+//!   SessionStart input to the binary. The binary records a fresh start
+//!   and skips operator knowledge context when NUCLEUS_SESSION is set.
 //! - [`context_for`] resolves the session directory's repository key
 //!   ([`super::repo_key`]) to an engineer and returns its knowledge;
 //!   [`hook_output`] wraps it as `hookSpecificOutput.additionalContext`.
@@ -276,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn the_script_skips_bot_sessions_and_passes_the_input_to_the_binary() {
+    fn the_script_passes_operator_and_bot_start_input_to_the_binary() {
         let d = tempfile::tempdir().unwrap();
         let ws = d.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -303,7 +299,7 @@ mod tests {
         assert!(out.contains("args=engineers context --hook"), "{out}");
         assert!(out.contains(&format!("pwd={}", ws.canonicalize().unwrap().display())) || out.contains(&format!("pwd={}", ws.display())), "{out}");
         assert!(out.contains(r#"input={"cwd":"/somewhere"}"#), "{out}");
-        assert_eq!(run(Some("chat")), "", "a bot session gets nothing");
-        assert_eq!(run(Some("worker")), "");
+        assert_eq!(run(Some("chat")), out, "a bot start reaches the recorder");
+        assert_eq!(run(Some("worker")), out, "a worker start reaches the recorder");
     }
 }

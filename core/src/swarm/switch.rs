@@ -355,7 +355,10 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
                 }
             }
         }
-        (Kind::Demote, "outward-stopped") => Ok(()),
+        (Kind::Demote, "outward-stopped") => {
+            let _lock = require_sequence(ws, local, j)?;
+            crate::tasks::stamp_demoted_workers(ws, &local.node)
+        },
         (Kind::Demote, "waited") => {
             let limit = hooks.wait_limit(local.cfg.timing().map(|t| t.demote_wait).unwrap_or(Duration::from_secs(120)));
             let left = wait_for_work(ws, local, j, limit, hooks).await?;

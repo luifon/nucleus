@@ -1236,6 +1236,14 @@ pub fn check() -> Result<Report> {
     inputs.kind_conflict = kind_conflict(&roots);
     let mut report = report(&inputs);
     if settings.swarm.enabled {
+        if cfg!(target_os = "linux") {
+            let sockets = crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real);
+            report.paths.push(PathRule {
+                name: "Swarm Linux socket isolation",
+                ok: sockets.is_ok(),
+                detail: sockets.unwrap_or_else(|error| format!("{error:#}")),
+            });
+        }
         let node = crate::swarm::whatsapp_node(&inputs.workspace_root, &settings.swarm);
         report.paths.push(PathRule {
             name: "Swarm WhatsApp schema Node.js",

@@ -45,4 +45,4 @@ lead_runner: string | null, lead_model: string | null,
  * code-owned reason ("waiting for usage: …", or "no recent reading"
  * with the newest reading's age) and since when. `None`: not waiting.
  */
-usage_wait: string | null, usage_wait_since: string | null, };
+usage_wait: string | null, usage_wait_since: string | null, windowless_restriction: string | null, };

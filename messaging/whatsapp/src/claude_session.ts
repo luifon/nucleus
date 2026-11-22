@@ -872,8 +872,8 @@ function swarmClaudeProgram(): string {
   const version = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5_000 });
   const match = /^(\d+)\.(\d+)\.(\d+)(?:\s|$)/.exec(version.stdout?.trim() ?? "");
   const [major, minor, patch] = match?.slice(1).map(Number) ?? [];
-  if (version.status !== 0 || !(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 285))))) {
-    throw new Error("swarm-session-sandbox-version: Claude Code 2.1.285 or later is required");
+  if (version.status !== 0 || !(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 295))))) {
+    throw new Error("swarm-session-sandbox-version: Claude Code 2.1.295 or later is required");
   }
   return bin;
 }

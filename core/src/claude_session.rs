@@ -485,6 +485,9 @@ impl Session {
                 "swarm-session-sandbox-required: this Claude session has no enforced network sandbox"
             );
             if swarm.enabled {
+                if cfg!(target_os = "linux") {
+                    crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real)?;
+                }
                 let dir = session_config_dir(&opts)?.or_else(|| {
                     opts.env.iter().find(|(key, _)| key == "CLAUDE_CONFIG_DIR").map(|(_, dir)| PathBuf::from(dir))
                 }).or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from))
@@ -2087,7 +2090,7 @@ fn claude_program(opts: &SpawnOptions) -> Result<String> {
 fn supports_swarm_sandbox(version: &str) -> bool {
     let Some(version) = version.split_whitespace().next() else { return false };
     let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
-    parts.is_some_and(|parts| parts.len() == 3 && parts.as_slice() >= &[2, 1, 285])
+    parts.is_some_and(|parts| parts.len() == 3 && parts.as_slice() >= &[2, 1, 295])
 }
 
 async fn swarm_claude_program(name: &str) -> Result<String> {
@@ -2108,7 +2111,7 @@ async fn swarm_claude_program(name: &str) -> Result<String> {
         .context("swarm-session-sandbox-version: Claude Code version check timed out")?
         .context("swarm-session-sandbox-version: Claude Code version check failed")?;
     anyhow::ensure!(output.status.success() && supports_swarm_sandbox(&String::from_utf8_lossy(&output.stdout)),
-        "swarm-session-sandbox-version: Claude Code 2.1.285 or later is required");
+        "swarm-session-sandbox-version: Claude Code 2.1.295 or later is required");
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -4487,11 +4490,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_swarm_session_start_refuses_before_tmux_when_sandbox_settings_are_missing() {
+        let w = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
+        let mut o = args_test_opts(w.path(), vec![]);
+        o.placed_by_primary = true;
+        o.sandbox = None;
+        let error = Session::spawn(o).await.err().expect("must refuse a swarm start before launching tmux");
+        assert!(format!("{error:#}").contains("swarm-session-sandbox-required"), "{error:#}");
+    }
+
     #[test]
     fn the_required_sandbox_version_includes_repository_locks() {
         assert!(!supports_swarm_sandbox("2.1.284 (Claude Code)"));
-        assert!(supports_swarm_sandbox("2.1.285 (Claude Code)"));
-        assert!(!supports_swarm_sandbox("2.1.285-dev"));
+        assert!(!supports_swarm_sandbox("2.1.294 (Claude Code)"));
+        assert!(supports_swarm_sandbox("2.1.295 (Claude Code)"));
+        assert!(!supports_swarm_sandbox("2.1.295-dev"));
     }
 
     #[test]

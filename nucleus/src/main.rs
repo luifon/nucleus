@@ -89,6 +89,14 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     nucleus_core::swarm::gate::bind_process();
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("approvals"))
+        && args.next().as_deref() == Some(std::ffi::OsStr::new("connector-gate"))
+        && nucleus_core::swarm::gate::off_before_hooks()
+    {
+        return Ok(());
+    }
+
     // Keep the forwarded id before the runtime starts a thread.
     nucleus_core::swarm::forward::take_forward_env();
     let result = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_main());
@@ -159,6 +167,20 @@ async fn run_main() -> Result<()> {
             std::process::exit(0);
         });
     }
+
+    let approvals_input = if name == "approvals" && argv.len() == 2 && argv.get(1).is_some_and(|a| a == "hook")
+        && nucleus_core::swarm::gate::off_before_hooks()
+    {
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        if !nucleus_core::cmd::approvals::hook_needs_approvals(&input) {
+            return Ok(());
+        }
+        Some(input)
+    } else {
+        None
+    };
 
     // ADR-043 §4: while a rollback restores database snapshots, no command
     // that can write to them runs (the rollback and the checks still do).
@@ -310,7 +332,10 @@ async fn run_main() -> Result<()> {
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
-        "approvals" => nucleus_core::cmd::approvals::run(sub).await,
+        "approvals" => match approvals_input {
+            Some(input) => nucleus_core::cmd::approvals::run_hook_text(&input, false).await,
+            None => nucleus_core::cmd::approvals::run(sub).await,
+        },
         "actions" => nucleus_core::cmd::actions::run(sub).await,
         "generations" => generations::run(sub).await,
         "rollback" => generations::run_rollback(sub).await,

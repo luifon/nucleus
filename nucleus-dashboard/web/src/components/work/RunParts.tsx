@@ -44,6 +44,7 @@ export default function RunParts({ run, view }: { run: Pick<WorkRun, "plan_resul
         <div className={`mb-1.5 text-[10px] ${FAINT}`} data-lead>
           lead: runner {recordedLabel(view.lead_runner)} · model {recordedLabel(view.lead_model)}
         </div>
+        {view.windowless_restriction && <div className={FAINT}>{view.windowless_restriction}</div>}
         {view.usage_wait && (
           // ADR-049 C5: the usage guard holds a session of this run (a
           // code-owned text; no WhatsApp notice is sent for it).

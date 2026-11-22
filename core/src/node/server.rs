@@ -1995,7 +1995,7 @@ async fn close(
         match serde_json::from_slice::<super::SessionResultRecorded>(&body) {
             Ok(receipt) if super::is_task_id(&receipt.task_id) && adoption_caller(&state, &caller)
                 && crate::tasks::TaskStatus::parse(&receipt.status).is_some_and(|status| status.is_terminal()) => Some(super::SessionDelivery {
-                    session_id: id.clone(), task_id: receipt.task_id, status: receipt.status, recorded_at: crate::timestamp::now(),
+                    session_id: id.clone(), task_id: receipt.task_id, status: receipt.status, recorded_at: crate::timestamp::now(), result: receipt.result,
                 }),
             _ => return err(StatusCode::FORBIDDEN, "a session delivery receipt requires the serving primary and a task ID"),
         }
@@ -2829,10 +2829,10 @@ pub(crate) mod tests {
         // With no receipt, a successor whose clone predates this task can
         // recover it. Once delivery was recorded, the same archive is
         // remembered locally but cannot be offered to any later primary.
-        assert!(old.for_task(&id).record_session_delivery(&session.session_id, &id, "done").await.is_err());
-        assert!(next.for_task(&id).record_session_delivery(&session.session_id, &"b".repeat(32), "done").await.is_err());
-        next.for_task(&id).record_session_delivery(&session.session_id, &id, "done").await.unwrap();
-        next.for_task(&id).record_session_delivery(&session.session_id, &id, "done").await.unwrap();
+        assert!(old.for_task(&id).record_session_delivery(&session.session_id, &id, "done", None).await.is_err());
+        assert!(next.for_task(&id).record_session_delivery(&session.session_id, &"b".repeat(32), "done", None).await.is_err());
+        next.for_task(&id).record_session_delivery(&session.session_id, &id, "done", None).await.unwrap();
+        next.for_task(&id).record_session_delivery(&session.session_id, &id, "done", None).await.unwrap();
         assert!(next.session_inventory().await.unwrap().sessions.is_empty());
         test_support::set_gate(daemon.path(), Gate::Names("node-a"), "");
         assert!(old.session_inventory().await.unwrap().sessions.is_empty());
@@ -2857,7 +2857,7 @@ pub(crate) mod tests {
                 transcript: dir.path().join("fixture.jsonl"), ino: 0, result: None,
                 workdir: None, delivery: (n == 2).then(|| super::super::SessionDelivery {
                     session_id: id.clone(), task_id: "a".repeat(32), status: "done".into(),
-                    recorded_at: crate::timestamp::now(),
+                    recorded_at: crate::timestamp::now(), result: None,
                 }),
             }).unwrap();
         }

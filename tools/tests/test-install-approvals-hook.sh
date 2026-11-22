@@ -62,6 +62,22 @@ jq -e '.hooks.PreToolUse[] | select(.hooks[0].command == "other-hook")' "$SETTIN
 jq -e '.hooks.PreToolUse[] | select(.matcher == "*") | .hooks[0].onFailure == "block"' "$SETTINGS" >/dev/null || fail "the tool entry does not fail closed"
 echo "$OUT" | grep -q "already up to date" || fail "the second run changed the file: $OUT"
 
+case_ "publishing the binary always sees the instance binding"
+mkdir "$SCRATCH/bin"
+cat > "$SCRATCH/bin/mv" <<'EOF'
+#!/bin/sh
+for last do :; done
+case "$last" in
+  */nucleus-approvals) [ -f "$(dirname "$last")/instance-root" ] || exit 19 ;;
+esac
+exec /bin/mv "$@"
+EOF
+chmod 755 "$SCRATCH/bin/mv"
+fresh
+printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other-hook"}]}]}}' > "$SETTINGS"
+PATH="$SCRATCH/bin:$PATH" run
+[ "$RC" -eq 0 ] || fail "install published the binary before its binding: $OUT"
+
 case_ "the tool entry runs the wrapper from the workspace with the hook input"
 cmd="$(jq -r '.hooks.PreToolUse[] | select(.matcher == "*") | .hooks[0].command' "$SETTINGS")"
 answer="$(printf '{"hook_event_name":"PreToolUse"}' | sh -c "$cmd")"

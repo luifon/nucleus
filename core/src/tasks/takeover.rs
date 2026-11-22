@@ -48,11 +48,32 @@ pub(crate) fn owned_results(ws: &Path) -> Result<Vec<OwnedTask>> {
 
 fn read_owned(ws: &Path, id: &str) -> Result<Option<OwnedTask>> {
     let path = OwnedTask::path(ws, id)?;
-    match std::fs::File::open(path) {
-        Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
+    match std::fs::File::open(&path) {
+        Ok(file) => {
+            let mut record: OwnedTask = serde_json::from_reader(file)?;
+            if record.task.host.is_none() {
+                match std::fs::read_to_string(path.with_extension("owner")) {
+                    Ok(owner) => record.task.host = Some(owner),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(Some(record))
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The demotion journal commits local claims before the receiver restarts.
+/// The separate stamp survives subsequent saves by the still-running worker.
+pub(crate) fn stamp_demoted_workers(ws: &Path, node: &str) -> Result<()> {
+    for record in owned_results(ws)? {
+        if record.task.host.is_none() && record.task.runner_pid.is_some() && record.task.started_at.is_some() {
+            crate::swarm::role::write_private(&OwnedTask::path(ws, &record.task.id)?.with_extension("owner"), node.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn owned_result(ws: &Path, id: &str) -> Result<Option<OwnedTask>> {
@@ -150,11 +171,11 @@ async fn apply_session_delivery(
         return Ok(());
     }
     let changed = sqlx::query(
-        "UPDATE tasks SET status=?4, delivered_at=?5, finished_at=COALESCE(finished_at,?5),
+        "UPDATE tasks SET status=?4, delivered_at=?5, finished_at=COALESCE(finished_at,?5), result=COALESCE(result,?6),
           runner_pid=NULL, run_token_sha256=NULL, delivery_claimed_at=NULL
           WHERE id=?1 AND host=?2 AND session_id=?3 AND delivered_at IS NULL",
     )
-    .bind(task).bind(node).bind(session).bind(&receipt.status).bind(&receipt.recorded_at)
+    .bind(task).bind(node).bind(session).bind(&receipt.status).bind(&receipt.recorded_at).bind(&receipt.result)
     .execute(&mut *tx).await?.rows_affected();
     if changed != 0 {
         add_event_on(&mut tx, task, "delivered", "the remote node retained the previous primary's delivery receipt").await?;
@@ -173,7 +194,7 @@ pub(super) async fn notify_session_delivery(settings: &crate::config::Settings, 
     drop(conn);
     if let Some(status) = recorded {
         if let Some(client) = crate::node::client::clients(settings)?.into_iter().find(|client| client.node() == node) {
-            client.for_task(&task.id).record_session_delivery(session, &task.id, &status).await?;
+            client.for_task(&task.id).record_session_delivery(session, &task.id, &status, task.result.as_deref()).await?;
         }
     }
     Ok(())
@@ -209,6 +230,12 @@ pub(crate) async fn refresh(
             record.remove(ws)?;
         }
     }
+    let prior = crate::swarm::role::Local::load(ws).ok().and_then(|local| {
+        let answer = crate::swarm::role::load(ws).ok().flatten()?;
+        let answer = crate::swarm::role::verified(&local, &answer).ok()?;
+        answer.history.into_iter().filter(|entry| entry.term < answer.term && entry.primary.is_some())
+            .max_by_key(|entry| entry.term)?.primary
+    });
     for client in clients {
         let inventory = match client.session_inventory().await {
             Ok(list) => list,
@@ -230,7 +257,7 @@ pub(crate) async fn refresh(
                     record.task.id == summary.id && record.task.status().is_terminal(),
                     "owned result differs from the inventory"
                 );
-                if import_owned(pool, client.node(), &record, false).await? {
+                if import_owned_claim(pool, client.node(), &record, false, prior.as_deref() == Some(client.node())).await? {
                     client
                         .receipt_owned_result(&summary.id, result_hash(&record)?)
                         .await?;
@@ -269,7 +296,7 @@ pub(crate) async fn refresh(
                 }
             };
             if let Some(status) = recorded {
-                if let Err(e) = client.for_task(&id).record_session_delivery(&session.session_id, &id, &status).await {
+                if let Err(e) = client.for_task(&id).record_session_delivery(&session.session_id, &id, &status, get(pool, &id, &Scope::Operator).await?.result.as_deref()).await {
                     tracing::warn!(task = id, node = client.node(), error = %format!("{e:#}"), "tasks: session delivery receipt awaits retry");
                 }
                 continue;
@@ -308,6 +335,10 @@ async fn hidden(pool: &SqlitePool, task: &str) -> Result<bool> {
 }
 
 async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask, local: bool) -> Result<bool> {
+    import_owned_claim(pool, node, record, local, false).await
+}
+
+async fn import_owned_claim(pool: &SqlitePool, node: &str, record: &OwnedTask, local: bool, prior: bool) -> Result<bool> {
     let source = &record.task;
     anyhow::ensure!(
         crate::node::is_task_id(&source.id),
@@ -327,6 +358,12 @@ async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask, local: 
     crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
     if transfer_hides(&mut tx, pool.connect_options().get_filename(), &source.id).await? {
         return Ok(false);
+    }
+    if (prior || local) && source.host.as_deref() == Some(node) && source.runner_pid.is_some() && source.started_at.is_some() {
+        sqlx::query("UPDATE tasks SET host=?2 WHERE id=?1 AND host IS NULL AND created_at=?3
+                     AND status='running' AND started_at=?4 AND runner_pid=?5")
+            .bind(&source.id).bind(node).bind(&source.created_at).bind(&source.started_at).bind(source.runner_pid)
+            .execute(&mut *tx).await?;
     }
     let added = sqlx::query(
         "INSERT INTO tasks (id, kind, title, brief, origin, origin_ref, requested_by, status, created_at, started_at, host, profile)
@@ -736,9 +773,10 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         assert!(session_delivery_recorded(&mut conn, &id, "worker", &sid).await.unwrap().is_none());
         drop(conn);
+        sqlx::query("UPDATE tasks SET status='running' WHERE id=?1").bind(&id).execute(&pool).await.unwrap();
         let recorded_at = crate::timestamp::now();
         let receipt = crate::node::SessionDelivery {
-            session_id: sid.clone(), task_id: id.clone(), status: "done".into(), recorded_at: recorded_at.clone(),
+            session_id: sid.clone(), task_id: id.clone(), status: "done".into(), recorded_at: recorded_at.clone(), result: Some("stored result".into()),
         };
         apply_session_delivery(&pool, "another", &id, &sid, receipt.clone()).await.unwrap();
         assert!(get(&pool, &id, &Scope::Operator).await.unwrap().delivered_at.is_none());
@@ -746,6 +784,7 @@ mod tests {
         apply_session_delivery(&pool, "worker", &id, &sid, receipt).await.unwrap();
         let mut conn = pool.acquire().await.unwrap();
         assert_eq!(session_delivery_recorded(&mut conn, &id, "worker", &sid).await.unwrap().as_deref(), Some("done"));
+        assert_eq!(get(&pool, &id, &Scope::Operator).await.unwrap().result.as_deref(), Some("stored result"));
         assert!(session_delivery_recorded(&mut conn, &id, "another", &sid).await.unwrap().is_none());
         assert_eq!(events(&pool, &id).await.unwrap().iter().filter(|e| e.kind == "delivered").count(), 1);
     }
@@ -801,27 +840,36 @@ mod tests {
         )
         .await
         .unwrap();
+        let ws = old.path();
+        crate::swarm::switch::run(ws, &crate::swarm::role::Local::load(ws).unwrap(), &crate::swarm::switch::Live).await.unwrap().unwrap();
         let mut record = OwnedTask {
             task,
             result_notes: None,
         };
+        record.task.started_at = Some(crate::timestamp::now());
+        record.task.runner_pid = Some(123);
         record.task.status = "done".into();
         record.task.result = Some("result from its old worker".into());
         record.task.finished_at = Some(crate::timestamp::now());
         test_support::set_gate(old.path(), Gate::NotPrimary, "");
-        record.save(old.path()).unwrap();
+        record.save(ws).unwrap();
+        let demotion = crate::swarm::switch::run(ws, &crate::swarm::role::Local::load(ws).unwrap(), &crate::swarm::switch::Live).await.unwrap().unwrap();
+        assert_eq!(demotion.kind, crate::swarm::switch::Kind::Demote);
+        // A stale in-memory write by the worker must preserve the stamp.
+        record.save(ws).unwrap();
 
         let new = test_support::ws(PRIMARY);
         let pool = open(new.path()).await.unwrap();
         let read = owned_result(old.path(), &record.task.id).unwrap().unwrap();
-        assert!(import_owned(&pool, "node-a", &read, true).await.unwrap());
-        assert!(import_owned(&pool, "node-a", &read, true).await.unwrap());
+        assert!(import_owned(&pool, "node-a", &read, false).await.unwrap());
+        assert!(import_owned(&pool, "node-a", &read, false).await.unwrap());
         assert!(!ack_owned_result(old.path(), &record.task.id, "wrong").unwrap());
         assert!(
             ack_owned_result(old.path(), &record.task.id, &result_hash(&read).unwrap()).unwrap()
         );
         assert!(owned_result(old.path(), &record.task.id).unwrap().is_none());
         let published = get(&pool, &record.task.id, &Scope::Operator).await.unwrap();
+        assert_eq!(published.host.as_deref(), Some("node-a"));
         assert_eq!(
             (published.status(), published.result.as_deref()),
             (TaskStatus::Done, Some("result from its old worker"))

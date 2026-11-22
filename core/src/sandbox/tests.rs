@@ -1247,6 +1247,18 @@ fn a_swarm_session_requires_a_closed_registry_sandbox() {
     let settings = sandbox.settings_value(WriteProfile::Agentic);
     assert_eq!(settings.pointer("/sandbox/network/allowedDomains"), Some(&serde_json::json!([])));
     assert_eq!(settings.pointer("/sandbox/network/strictAllowlist"), Some(&serde_json::json!(true)));
+    let uid = crate::node::signer::current_uid();
+    assert_eq!(settings["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "0");
+    let deny = settings.pointer("/sandbox/filesystem/denyRead").and_then(serde_json::Value::as_array).unwrap();
+    for path in [
+        format!("/tmp/tmux-{uid}"), format!("/run/user/{uid}"),
+        "/run/tmux".into(), "/var/run/tmux".into(),
+        "/tmp/ssh-*".into(), "/var/run/docker.sock".into(),
+        "/run/podman".into(), "/run/containerd".into(),
+        crate::broker::client::DEFAULT_SOCKET.into(),
+    ] {
+        assert!(deny.contains(&serde_json::json!(path)), "missing IPC path: {path}");
+    }
     assert_eq!(settings.pointer("/sandbox/failIfUnavailable"), Some(&serde_json::json!(true)));
     assert_eq!(settings.pointer("/sandbox/allowUnsandboxedCommands"), Some(&serde_json::json!(false)));
     write("[sandbox]\nenabled = true\nswarm_build_domains = [\"registry.example.org\"]");
@@ -1266,6 +1278,15 @@ fn trusted_claude_settings_cannot_add_a_sandbox_exception() {
     assert!(check_swarm_policy_value(&json!({ "sandbox": { "network": { "allowedDomains": registries } } }), &registries).is_ok());
     for settings in [
         json!({"sandbox":{"excludedCommands":["fixture"]}}),
+        json!({"sandbox":{"enableWeakerNestedSandbox":true}}),
+        json!({"sandbox":{"failIfUnavailable":false}}),
+        json!({"sandbox":{"filesystem":{"allowRead":["/run/user/1000/bus"]}}}),
+        json!({"sandbox":{"network":{"allowUnixSockets":["/tmp/example.sock"]}}}),
+        json!({"sandbox":{"network":{"allowMachLookup":["fixture"]}}}),
+        json!({"sandbox":{"network":{"allowLocalBinding":true}}}),
+        json!({"sandbox":{"network":{"socksProxyPort":1080}}}),
+        json!({"allowManagedHooksOnly":true}),
+        json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"1"}}),
         json!({"sandbox":{"allowNestedUserNamespaces":true}}),
         json!({"sandbox":{"allowAppleEvents":true}}),
         json!({"sandbox":{"enableWeakerNetworkIsolation":true}}),

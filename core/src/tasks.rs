@@ -1278,7 +1278,7 @@ fn is_window_id(s: &str) -> bool {
 
 #[path = "tasks/takeover.rs"]
 mod takeover;
-pub(crate) use takeover::{session_delivery_recorded, ack_owned_result, owned_result, owned_results, refresh as refresh_after_takeover, run_adopted};
+pub(crate) use takeover::{session_delivery_recorded, ack_owned_result, owned_result, owned_results, stamp_demoted_workers, refresh as refresh_after_takeover, run_adopted};
 pub use takeover::sweep_for_settings;
 
 /// Mark tasks whose worker process is gone as interrupted, stop their
@@ -1629,7 +1629,13 @@ impl OwnedTask {
     }
 
     fn remove(&self, ws: &Path) -> Result<()> {
-        match std::fs::remove_file(Self::path(ws, &self.task.id)?) {
+        let path = Self::path(ws, &self.task.id)?;
+        match std::fs::remove_file(&path.with_extension("owner")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -1847,8 +1853,12 @@ impl Supervisor {
     }
 
     async fn bind_owner(&mut self, ws: &Path, pool: &SqlitePool) -> Result<()> {
-        let task = get(pool, &self.task_id, &Scope::Operator).await?;
+        let mut task = get(pool, &self.task_id, &Scope::Operator).await?;
         anyhow::ensure!(task.status() == TaskStatus::Running && task.runner_pid == Some(i64::from(self.pid)), "worker no longer owns its task");
+        let _lock = crate::swarm::state::role_lock(ws)?;
+        if task.host.is_none() && !crate::swarm::switch::role_now(ws).acts() {
+            task.host = Some(crate::swarm::role::Local::load(ws)?.node);
+        }
         let record = OwnedTask { task, result_notes: None };
         record.save(ws)?;
         self.owned = Some((ws.to_path_buf(), record));
@@ -4088,11 +4098,16 @@ async fn deliver_inner(
             } else {
                 digest_request_body(t, public_url.as_deref(), &notes)
             };
-            let staged = stage_whatsapp_result(pool, &t.id, &format!("{key}:whatsapp:r{redrives}"), &WhatsappResultPlan {
+            let plan = WhatsappResultPlan {
                 chat, body, sender, notes: notes.join("\n"),
                 // The digest's statements are checked from the task's start.
                 since: t.started_at.as_ref().unwrap_or(&t.created_at).clone(),
-            }).await?;
+            };
+            let staged = if crate::config::load_swarm(workspace_root)?.0.enabled {
+                stage_whatsapp_result(pool, &t.id, &format!("{key}:whatsapp:r{redrives}"), &plan).await?
+            } else {
+                plan
+            };
             let wa = crate::whatsapp_queue::open(workspace_root).await?;
             let _permit = crate::swarm::gate::act(workspace_root, &crate::swarm::gate::Action {
                 kind: crate::swarm::gate::ActionKind::WhatsAppSend,
@@ -5830,6 +5845,18 @@ mod tests {
         assert_eq!(deliver_done(&d, &pool, &t).await, other_chat);
         // An unknown LID is refused.
         assert!(create(&pool, dm_task("unknown", &format!("{}@lid", "111112222233333")), &Scope::Operator).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn standalone_whatsapp_delivery_does_not_stage_an_intent() {
+        let (d, pool) = temp_pool().await;
+        let chat = format!("{TEST_DM}@s.whatsapp.net");
+        let task = create(&pool, dm_task("standalone result", &chat), &Scope::Operator).await.unwrap();
+        assert_eq!(deliver_done(&d, &pool, &task).await, chat);
+        let staged = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_outbox WHERE task_id=?1")
+            .bind(&task.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(staged, 0);
+        assert!(!events(&pool, &task.id).await.unwrap().iter().any(|event| event.kind == "delivery_intent"));
     }
 
     #[tokio::test]

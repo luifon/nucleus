@@ -129,6 +129,7 @@ test("accepts the closed registry allowlist emitted by the Rust sandbox", () => 
   const toml = `[swarm]\nenabled = true\n[sandbox]\nenabled = true\nswarm_build_domains = ["registry.example.org"]`;
   const settings = {
     ...JSON.parse(ON), ...KEYS,
+    env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0" },
     hooks: { ...KEYS.hooks, PreToolUse: [{ matcher: "*", hooks: [{
       type: "command", command: "cd '/ws' && '/ws/target/release/nucleus' approvals connector-gate || exit 2", timeout: 30, onFailure: "block",
     }] }] },

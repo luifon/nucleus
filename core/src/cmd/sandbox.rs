@@ -142,6 +142,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
         }
         Cmd::Settings { profile: p, as_if_enabled, session, .. } => {
+            if session && cfg!(target_os = "linux") && crate::config::load_swarm(&ws)?.0.enabled {
+                crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real)?;
+            }
             let p = profile(p.as_deref().unwrap_or_default())?;
             // A bot profile follows the spawn rule (an invalid table with the
             // switch off gives the off settings, as in `Settings::load`); the

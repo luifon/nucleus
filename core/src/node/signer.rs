@@ -362,7 +362,7 @@ pub trait TaskLedger: Send + Sync {
         Ok(false)
     }
     /// The primary has durably recorded delivery of that exact session.
-    async fn session_delivery(&self, _task: &str, _peer: &str, _session: &str, _status: &str) -> Result<bool> {
+    async fn session_delivery(&self, _task: &str, _peer: &str, _session: &str, _status: &str, _result: Option<&str>) -> Result<bool> {
         Ok(false)
     }
     /// ADR-049 S5 fix round M2: whether `sha256` is the recorded clone
@@ -412,14 +412,22 @@ impl TaskLedger for SqliteLedger {
         ).bind(task).bind(format!("{peer}:{sha256}")).fetch_one(&mut conn).await?)
     }
 
-    async fn session_delivery(&self, task: &str, peer: &str, session: &str, status: &str) -> Result<bool> {
+    async fn session_delivery(&self, task: &str, peer: &str, session: &str, status: &str, result: Option<&str>) -> Result<bool> {
         use sqlx::ConnectOptions;
         let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
         let mut conn = opts.connect().await?;
         if crate::tasks::transfer_hides(&mut conn, &self.path, task).await? {
             return Ok(false);
         }
-        Ok(crate::tasks::session_delivery_recorded(&mut conn, task, peer, session).await?.as_deref() == Some(status))
+        if crate::tasks::session_delivery_recorded(&mut conn, task, peer, session).await?.as_deref() != Some(status) {
+            return Ok(false);
+        }
+        if let Some(result) = result {
+            return Ok(sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND host=?2 AND session_id=?3 AND status=?4 AND result=?5)"
+            ).bind(task).bind(peer).bind(session).bind(status).bind(result).fetch_one(&mut conn).await?);
+        }
+        Ok(true)
     }
 
     async fn clone_candidate(&self, peer: &str, db: &str, sha256: &str) -> Result<bool> {
@@ -757,7 +765,7 @@ impl BrokerPolicy {
             if !req.body.is_empty() {
                 let receipt: super::SessionResultRecorded = serde_json::from_str(&req.body)?;
                 anyhow::ensure!(
-                    self.ledger.session_delivery(&receipt.task_id, &req.target, session, &receipt.status).await?,
+                    self.ledger.session_delivery(&receipt.task_id, &req.target, session, &receipt.status, receipt.result.as_deref()).await?,
                     "the primary has no committed delivery for this session"
                 );
             }

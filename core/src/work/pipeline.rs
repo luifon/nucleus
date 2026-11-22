@@ -609,6 +609,7 @@ pub async fn record_event_from(ctx: &Ctx, e: &NewEvent, may_start: bool) -> Resu
 /// the only goal a brief carries outside the data fence, and the only one
 /// the hidden-content check does not read.
 pub const TERMINAL_SOURCE: &str = "terminal";
+const OUTSIDE_INTAKE_SOURCE: &str = "intake-outside";
 
 /// Longest goal `nucleus work start` takes.
 pub const MAX_GOAL_CHARS: usize = 8_000;
@@ -643,11 +644,12 @@ fn check_goal(ctx: &Ctx, repo: &str, goal: &str) -> Result<()> {
 /// A run for the operator's `goal` on `repo` bound to the operator event
 /// `external_id` (source `terminal`): a second call with the same
 /// reference returns the run it made (intake's at-most-once start).
-pub(crate) async fn start_run_as(ctx: &Ctx, repo: &str, goal: &str, external_id: &str) -> Result<Run> {
+pub(crate) async fn start_run_as(ctx: &Ctx, repo: &str, goal: &str, external_id: &str, operator_words: bool) -> Result<Run> {
     check_goal(ctx, repo, goal)?;
     let goal = goal.trim();
     let cfg = ctx.cfg.repo(repo).context("a configured repository")?;
-    if let Some(ev) = store::event_by_ref(&ctx.db, TERMINAL_SOURCE, external_id).await? {
+    let source = if operator_words { TERMINAL_SOURCE } else { OUTSIDE_INTAKE_SOURCE };
+    if let Some(ev) = store::event_by_ref(&ctx.db, source, external_id).await? {
         if let Some(run) = store::runs_for_event(&ctx.db, ev.id).await?.into_iter().next() {
             return Ok(run);
         }
@@ -657,10 +659,10 @@ pub(crate) async fn start_run_as(ctx: &Ctx, repo: &str, goal: &str, external_id:
     let (ev, _, _) = store::upsert_event(
         &ctx.db,
         &NewEvent {
-            source: TERMINAL_SOURCE.into(),
+            source: source.into(),
             external_id: external_id.to_string(),
             project: Some(cfg.repo.clone()),
-            kind: "goal".into(),
+            kind: if operator_words { "goal" } else { "outside-goal" }.into(),
             title: title.clone(),
             body: goal.to_string(),
             author: Some("operator".into()),
@@ -2778,7 +2780,8 @@ pub(super) async fn choose_session(
     .await?;
     let guard_level = if role == store::ChoiceRole::Reviewer { "hard" } else { level };
     let guard = session_guard(ctx, run_id, item_id, role, &table, guard_level).await?;
-    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard };
+    let outside_goal = restrict_windowless_for_run(&ctx.ws, &ctx.db, run_id).await?;
+    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard, outside_goal };
     let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
     // The reviewer is not the vendor that built, when the table allows it
     // (ADR-049 §3.3, C3): decided from the builders' recorded choices.
@@ -2815,10 +2818,22 @@ pub(super) async fn choose_session(
         }
         crate::models::Chosen::UsedUp => {
             tracing::warn!(run = run_id, level, "work: no entry of the level can start for this session; it waits for the operator");
+            if outside_goal {
+                tracing::info!(run = run_id, level, reason = crate::models::OUTSIDE_GOAL_RESTRICTION);
+            }
             store::set_choice_wait(&ctx.db, run_id, item_id, role, level).await?;
             Ok(None)
         }
     }
+}
+
+/// Whether this swarm run carries a goal from outside the operator's own words.
+pub async fn restrict_windowless_for_run(ws: &Path, db: &SqlitePool, run_id: i64) -> Result<bool> {
+    if !crate::config::load_swarm(ws)?.0.enabled {
+        return Ok(false);
+    }
+    let event = store::event(db, store::run(db, run_id).await?.event_id).await?;
+    Ok(event.source != TERMINAL_SOURCE || event.kind != "goal" || event.author.as_deref() != Some("operator"))
 }
 
 /// The usage guard's fact for a run session (ADR-049 §4.3, C5). Only run

@@ -457,6 +457,23 @@ fn linux(sys: &dyn System, out: &mut Vec<Check>) {
     ));
 }
 
+/// Claude Code exposes its optional filter status in the interactive
+/// sandbox panel. These version checks establish what can be checked
+/// from an instance command without starting a provider session.
+pub(crate) fn linux_swarm_dependencies(sys: &dyn System) -> anyhow::Result<String> {
+    let mut versions = Vec::new();
+    for (name, flag) in [("bwrap", "--version"), ("socat", "-V")] {
+        let path = sys.which(name).filter(|p| p.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("swarm-session-sandbox-dependency: {name} is missing"))?;
+        let (ok, output) = sys.run(&path, &[flag]);
+        let version = output.lines().find(|line| line.contains("version") || line.starts_with("bubblewrap "))
+            .unwrap_or(first_line(&output));
+        anyhow::ensure!(ok && !version.is_empty(), "swarm-session-sandbox-dependency: {name} version check failed");
+        versions.push(format!("{name}: {version}"));
+    }
+    Ok(format!("{}; socket filter not verified; this node relies on filesystem denial of socket paths", versions.join(", ")))
+}
+
 /// The configured lists on this machine: a `denyWrite` path that does not
 /// exist, and an `allowWrite` path that does not exist.
 fn lists(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
@@ -493,4 +510,35 @@ fn lists(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
 /// True when no check is `Missing`.
 pub fn passed(checks: &[Check]) -> bool {
     checks.iter().all(|c| c.status != Status::Missing)
+}
+
+#[cfg(test)]
+mod swarm_dependencies_tests {
+    use super::*;
+
+    struct LinuxReport { missing: Option<&'static str> }
+
+    impl System for LinuxReport {
+        fn os(&self) -> &str { "linux" }
+        fn which(&self, name: &str) -> Option<PathBuf> {
+            (Some(name) != self.missing).then(|| Path::new("/usr/bin").join(name))
+        }
+        fn read(&self, _: &Path) -> Option<String> { None }
+        fn exists(&self, _: &Path) -> bool { false }
+        fn run(&self, program: &Path, args: &[&str]) -> (bool, String) {
+            match (program.file_name().unwrap().to_str().unwrap(), args) {
+                ("bwrap", ["--version"]) => (true, "bubblewrap 0.11.0".into()),
+                ("socat", ["-V"]) => (true, "socat version 1.8.0.3".into()),
+                _ => panic!("unexpected dependency version check"),
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_dependency_versions_do_not_attest_the_claude_socket_filter() {
+        let report = linux_swarm_dependencies(&LinuxReport { missing: None }).unwrap();
+        assert_eq!(report, "bwrap: bubblewrap 0.11.0, socat: socat version 1.8.0.3; socket filter not verified; this node relies on filesystem denial of socket paths");
+        let error = linux_swarm_dependencies(&LinuxReport { missing: Some("socat") }).unwrap_err();
+        assert_eq!(error.to_string(), "swarm-session-sandbox-dependency: socat is missing");
+    }
 }

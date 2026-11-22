@@ -109,13 +109,14 @@ if [ "$uninstall" -eq 0 ]; then
     tmp="$(mktemp "$dest/.nucleus-approvals.XXXXXX")"
     cp "$workspace/target/release/nucleus" "$tmp"
     chmod 755 "$tmp"
-    mv -f "$tmp" "$bin_copy"
+    pending_bin="$tmp"
     # The copied executable binds the send gate to its own installer, with
     # no command-line or workspace environment redirect.
     tmp="$(mktemp "$dest/.instance-root.XXXXXX")"
     printf '%s\n' "$workspace" > "$tmp"
     chmod 600 "$tmp"
     mv -f "$tmp" "$dest/instance-root"
+    mv -f "$pending_bin" "$bin_copy"
     echo "files: copied the nucleus binary to $bin_copy"
   else
     echo "note: $workspace/target/release/nucleus does not exist yet; build it and run this again. Until then every tool call the hook reads is refused"

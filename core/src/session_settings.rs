@@ -197,6 +197,12 @@ pub fn build(s: Session<'_>) -> Built {
         }
         obj.insert("statusLine".into(), Value::Object(line));
         let mut hooks = json!({ "PostToolUse": [{ "matcher": "Skill", "hooks": [{ "type": "command", "command": skill_hook_command(program, s.root) }] }] });
+        if obj.get("sandbox").and_then(|sb| sb.pointer("/network/strictAllowlist")).and_then(Value::as_bool) == Some(true) {
+            hooks["SessionStart"] = json!([{ "matcher": "startup", "hooks": [{
+                "type": "command",
+                "command": format!("cd {} && {} engineers context --hook", quote(&s.root.to_string_lossy()), quote(&program.to_string_lossy()))
+            }]}]);
+        }
         if obj.get("sandbox").and_then(|sb| sb.pointer("/network/strictAllowlist")).and_then(Value::as_bool) == Some(true) && !s.no_tools {
             hooks["PreToolUse"] = json!([{ "matcher": "*", "hooks": [{
                 "type": "command", "command": connector_hook_command(program, s.root), "timeout": 30, "onFailure": "block"
@@ -259,6 +265,26 @@ mod tests {
         // A relative root, or no program: nothing added.
         assert!(!build(Session { sandbox: None, program: Some(prog), root: Path::new("."), cwd: root, no_tools: true, claude_dir: None }).added);
         assert!(!build(Session { sandbox: None, program: None, root, cwd: root, no_tools: true, claude_dir: None }).added);
+    }
+
+    #[test]
+    fn swarm_settings_install_the_fail_closed_gate_and_start_evidence_hook() {
+        let program = Path::new("/opt/acme/nucleus");
+        let root = Path::new("/srv/acme/nucleus");
+        let mut config = sandbox(true, &[], &[]);
+        config["sandbox"]["network"]["strictAllowlist"] = json!(true);
+        let built = build(Session { sandbox: Some(config), program: Some(program), root, cwd: root, no_tools: false, claude_dir: None });
+        let settings: Value = serde_json::from_str(&built.settings.unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["PreToolUse"], json!([{"matcher":"*","hooks":[{
+            "type":"command",
+            "command":"cd '/srv/acme/nucleus' && '/opt/acme/nucleus' approvals connector-gate || exit 2",
+            "timeout":30,
+            "onFailure":"block"
+        }]}]));
+        assert_eq!(settings["hooks"]["SessionStart"], json!([{"matcher":"startup","hooks":[{
+            "type":"command",
+            "command":"cd '/srv/acme/nucleus' && '/opt/acme/nucleus' engineers context --hook"
+        }]}]));
     }
 
     #[test]

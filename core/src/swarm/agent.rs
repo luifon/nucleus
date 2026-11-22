@@ -858,7 +858,7 @@ impl Runner for SessionRunner {
         for provider in &table.providers {
             sessions.entry(provider.name.clone()).or_insert(live);
         }
-        let facts = crate::models::Facts { sessions, guard };
+        let facts = crate::models::Facts { sessions, guard, ..Default::default() };
         let crate::models::Chosen::Use(choice) = crate::models::choose(&table, "hard", &facts, &[]) else {
             return Ok(None);
         };

@@ -393,6 +393,7 @@ impl ModelsConfig {
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub sessions: HashMap<String, u32>,
+    pub outside_goal: bool,
     /// The usage guard for this session (ADR-049 §4.3, C5): `Some` with a
     /// verdict that holds skips every guarded provider (and the built-in
     /// default, the operator's Claude Code account) as one at its session
@@ -457,6 +458,8 @@ pub fn skip_key(provider: Option<&str>, model: Option<&str>) -> (String, String)
     (provider.unwrap_or_default().to_string(), model.unwrap_or(DEFAULT_MODEL).to_string())
 }
 
+pub const OUTSIDE_GOAL_RESTRICTION: &str = "windowless credentials are not used for work from outside text";
+
 /// The choice for a session of `level`: the level's first entry that is not
 /// in `skip` (entries whose model could not start for this session, review
 /// C2-01) and whose provider has a free session (`max_sessions`), else the
@@ -487,6 +490,10 @@ pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String,
         let Some(p) = table.providers.iter().find(|p| p.name == u.provider) else { continue };
         if p.runner == "opencode" && (level != "simple" || p.main_vendor || crate::runner::opencode::validate_provider(p).is_err()) { continue; }
         if matches!(level, "lead" | "hard") && !p.main_vendor { continue; }
+        if facts.outside_goal && RunnerId::parse(&p.runner).is_some_and(|runner| !runner.supports(crate::runner::Operation::Window)) {
+            passed.push(format!("{}: {OUTSIDE_GOAL_RESTRICTION}", p.name));
+            continue;
+        }
         if skip.contains(&skip_key(Some(&p.name), u.model.as_deref())) {
             passed.push(format!("{} could not start", u.model.as_deref().unwrap_or(DEFAULT_MODEL)));
             continue;

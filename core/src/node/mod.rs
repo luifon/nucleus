@@ -136,6 +136,8 @@ pub struct SessionOverview {
 pub(crate) struct SessionResultRecorded {
     pub task_id: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -144,6 +146,8 @@ pub(crate) struct SessionDelivery {
     pub task_id: String,
     pub status: String,
     pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

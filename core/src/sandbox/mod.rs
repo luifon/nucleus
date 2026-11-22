@@ -378,6 +378,8 @@ fn check_swarm_policy_value(value: &serde_json::Value, registry_domains: &[Strin
     anyhow::ensure!(value.is_object(), "Claude settings must be an object");
     let enabled = |path: &str| value.pointer(path).is_some_and(|v| v != &Value::Bool(false));
     let populated = |path: &str| value.pointer(path).is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty));
+    anyhow::ensure!(value.pointer("/env/CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS").is_none_or(|v| v.as_str() == Some("0")),
+        "Claude settings can launch independent agent team sessions");
     anyhow::ensure!(!enabled("/disableAllHooks") && !enabled("/allowManagedHooksOnly"),
         "Claude settings disable the installed approval and connector hook");
     anyhow::ensure!(!populated("/sandbox/excludedCommands") && !enabled("/sandbox/allowUnsandboxedCommands")
@@ -393,6 +395,8 @@ fn check_swarm_policy_value(value: &serde_json::Value, registry_domains: &[Strin
         && value.pointer("/sandbox/network/strictAllowlist") != Some(&Value::Bool(false))
         && value.pointer("/sandbox/network/httpProxyPort").is_none() && value.pointer("/sandbox/network/socksProxyPort").is_none(),
         "Claude settings open an additional network or IPC path");
+    anyhow::ensure!(!populated("/sandbox/filesystem/allowRead"),
+        "Claude settings can reopen a protected IPC path");
     if let Some(domains) = value.pointer("/sandbox/network/allowedDomains") {
         anyhow::ensure!(domains.as_array().is_some_and(|domains| domains.iter().all(|d|
             d.as_str().is_some_and(|d| registry_domains.iter().any(|registry| registry.eq_ignore_ascii_case(d))))),
@@ -403,6 +407,76 @@ fn check_swarm_policy_value(value: &serde_json::Value, registry_domains: &[Strin
             "Claude settings include a WebFetch domain rule that can widen the sandbox");
     }
     Ok(())
+}
+
+/// Runtime IPC directories and socket paths which are outside the session
+/// sandbox. Preserve both the configured spelling and its resolved alias.
+fn swarm_ipc_paths(workspace: &Path) -> Vec<String> {
+    let uid = crate::node::signer::current_uid();
+    let runtime = format!("/run/user/{uid}");
+    let mut paths = vec![
+        PathBuf::from(format!("/tmp/tmux-{uid}")),
+        PathBuf::from(format!("/private/tmp/tmux-{uid}")),
+        PathBuf::from("/run/tmux"),
+        PathBuf::from("/var/run/tmux"),
+        PathBuf::from("/tmp/ssh-*"),
+        PathBuf::from("/private/tmp/ssh-*"),
+        PathBuf::from("/tmp/.docker"),
+        PathBuf::from(&runtime),
+        PathBuf::from(format!("/var{runtime}")),
+        PathBuf::from("/run/docker.sock"),
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/podman"),
+        PathBuf::from("/var/run/podman"),
+        PathBuf::from("/run/containerd"),
+        PathBuf::from("/var/run/containerd"),
+        PathBuf::from("/run/crio"),
+        PathBuf::from("/var/run/crio"),
+        PathBuf::from("/run/dbus"),
+        PathBuf::from("/var/run/dbus"),
+        PathBuf::from(crate::broker::client::DEFAULT_SOCKET),
+        crate::instance::broker_socket_of_this_process(),
+    ];
+    let prefix = crate::instance::instance_prefix(workspace);
+    if let Some(prefix) = prefix.as_deref() {
+        paths.push(crate::instance::tmux_tmpdir(prefix));
+        paths.push(crate::instance::broker_socket(prefix));
+    }
+    let names = crate::instance_names::names_for(prefix.as_deref(), crate::instance_names::Os::this());
+    for socket in [Path::new(crate::broker::client::DEFAULT_SOCKET), Path::new(&names.signer_socket)] {
+        if let Some(dir) = socket.parent() {
+            paths.push(dir.to_path_buf());
+        }
+    }
+    for key in ["TMUX_TMPDIR", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR"] {
+        if let Some(path) = std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute()) {
+            // TMUX_TMPDIR may be a general-purpose temp directory.
+            paths.push(if key == "TMUX_TMPDIR" { path.join(format!("tmux-{uid}")) } else { path });
+        }
+    }
+    if let Ok(tmux) = std::env::var("TMUX") {
+        if let Some(path) = tmux.split(',').next().map(PathBuf::from).filter(|p| p.is_absolute()) {
+            paths.push(path);
+        }
+    }
+    for (key, scheme) in [
+        ("DOCKER_HOST", "unix://"),
+        ("CONTAINER_HOST", "unix://"),
+        ("CONTAINERD_ADDRESS", "unix://"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path="),
+        ("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="),
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            for address in value.split(';') {
+                if let Some(path) = address.strip_prefix(scheme).and_then(|p| p.split(',').next()).map(PathBuf::from).filter(|p| p.is_absolute()) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    let aliases = paths.iter().filter_map(|p| p.canonicalize().ok()).collect::<Vec<_>>();
+    paths.extend(aliases);
+    dedup(paths.iter().map(|p| path_str(p)).collect())
 }
 
 /// The configuration and the paths: everything a session's settings come
@@ -846,6 +920,10 @@ impl Sandbox {
                 deny.push(c.join(n));
             }
         }
+        if self.swarm_network {
+            deny.push(ws.join(crate::session_index::SESSION_STARTS));
+            deny.push(crate::instance::claude_projects_dir(ws).join(crate::session_index::PROJECT_MACHINES));
+        }
         // The hooks and configuration of every git repository a profile can
         // write into: the operator's git commands run them unsandboxed.
         let mut repos = vec![ws.clone(), crate::skills::private_dir(ws)];
@@ -902,10 +980,18 @@ impl Sandbox {
                 }
             }
         });
-        if protect_secrets {
-            value["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(dedup(secret_dirs));
+        let mut deny_read = secret_dirs;
+        if self.swarm_network && profile.is_bot() {
+            if let Some(paths) = &self.paths {
+                deny_read.extend(swarm_ipc_paths(&paths.workspace_root));
+            }
+        }
+        if (protect_secrets || self.swarm_network && profile.is_bot()) && !deny_read.is_empty() {
+            value["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(dedup(deny_read));
         }
         if self.swarm_network && profile.is_bot() {
+            // Agent is local only with the experimental cross-session teams off.
+            value["env"] = serde_json::json!({ "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "0" });
             value["sandbox"]["network"] = serde_json::json!({
                 "allowedDomains": self.config.swarm_build_domains,
                 "strictAllowlist": true,

@@ -13678,3 +13678,116 @@ the installed executable's binding, the epoch intent recheck, task host
 ownership and the push intent. Two WhatsApp mutations failed their exact
 tests when a handler discarded a failed envelope and when admission
 skipped journaling. The mutations were restored.
+
+### The send gate, fourth fix round
+
+The PreToolUse send gate exempts these local tools by exact name.
+
+| Tool | Reason |
+| --- | --- |
+| Read | Reads a local file |
+| Write | Writes a local file |
+| Edit | Edits a local file |
+| Glob | Finds local paths |
+| Grep | Searches local files |
+| Bash | Runs inside the session sandbox |
+| NotebookEdit | Edits a local notebook |
+| TaskCreate | Creates an in-session task |
+| TaskGet | Reads an in-session task |
+| TaskList | Lists in-session tasks |
+| TaskUpdate | Updates an in-session task |
+| TodoWrite | Updates the in-session todo list |
+| EnterPlanMode | Enters planning mode in this session |
+| ExitPlanMode | Leaves planning mode in this session |
+| Agent | Starts a subagent in this session |
+
+The six exact read exceptions are `mcp__claude_ai_Gmail__search_threads`,
+`mcp__claude_ai_Google_Calendar__list_events`,
+`mcp__claude_ai_Google_Drive__search_files`,
+`mcp__playwright__browser_snapshot`, `WebFetch` and `WebSearch`. Every
+other name takes a permit. The swarm session settings set the documented
+agent-teams flag to zero so Agent starts only in-session subagents.
+This includes `SendMessage`, `RemoteTrigger`,
+`PushNotification`, `Artifact` and `Monitor`, which can open a WebSocket.
+
+Both launchers require Claude Code **2.1.295**. The vendor specifies
+2.1.219 for strict allowlisting, 2.1.284 for refusing allowed hostnames
+that resolve to local addresses, and 2.1.285 for the admin-required
+sandbox and the CLI read-deny and network locks against repository
+settings. The settings reference gives no separate introduction versions
+for sandbox enablement, startup refusal, the unsandboxed retry prohibition,
+filesystem lists or domain lists. The hooks reference gives no separate
+introduction versions for the command matcher and timeout. The last
+required feature is command-hook `onFailure: "block"` in 2.1.295, which
+makes startup failure, crash and timeout refuse the call.
+[Sandbox settings and enforcement](https://code.claude.com/docs/en/sandboxing.md)
+[Settings reference](https://code.claude.com/docs/en/settings-reference.md)
+[Hook failure policy](https://code.claude.com/docs/en/hooks.md#block-the-action-when-a-hook-fails)
+
+Linux session start and instance check inspect the versions of bubblewrap
+and socat. A missing dependency refuses launch as
+`swarm-session-sandbox-dependency`. Claude Code documents optional
+filter status in its interactive sandbox panel. The standalone
+sandbox-runtime CLI applies its own filter and gives no evidence about
+which filter the installed Claude Code process applies. The instance row
+says **socket filter not verified** and names filesystem denial as the
+guard for that node.
+
+Session read denials cover the default tmux directory under `/tmp`
+(including its `/private/tmp` alias), the distribution default at
+`/run/tmux` and its `/var/run` alias, the instance-specific tmux base,
+the process-specific `TMUX_TMPDIR` socket directory and the current
+`TMUX` socket. They also cover the login broker and node signer sockets,
+`/tmp/ssh-*`, the configured `SSH_AUTH_SOCK`, the per-user runtime
+directory containing the service manager bus, the system bus, Docker,
+Podman, containerd and CRI-O sockets. Configured runtime and socket
+overrides and their existing filesystem aliases are included. Nucleus
+refuses user and file-based managed settings that reopen denied paths.
+
+On the test instance:
+
+1. Open Claude Code's `/sandbox` panel. Expect **Mode**, **Overrides**
+   and **Config** with no **Dependencies** tab. A Dependencies tab naming
+   seccomp means the optional socket filter is missing.
+   [Linux dependency panel](https://code.claude.com/docs/en/sandboxing.md#set-up-linux-and-wsl2)
+2. In a swarm session ask Claude Code to run Bash with `tmux list-sessions`
+   against the instance server. Expect a nonzero exit reporting that it
+   could not connect to the socket and no session list.
+3. Give a disposable PreToolUse hook a one-second timeout and make its
+   command take longer. Expect `timed out` and a refused call with
+   `onFailure: "block"`. Repeat with a nonexistent hook command and
+   expect `failed; blocking because onFailure is "block"`.
+
+A run whose goal came from an issue or outside arrival skips windowless
+runners before spending an attempt. This includes account logins and
+provider keys in the instance namespace. The run page says these
+credentials are not used for work from outside text. Operator-authored
+goals can still select either kind of credential.
+
+The next windowless runner package has ten implementation steps.
+
+1. Give each run a private network namespace and remove direct network access.
+2. Start a Nucleus proxy with that run's lifecycle and deadline.
+3. Give the runner a dedicated connection to its proxy.
+4. Build the allowlist from the selected provider's configured HTTPS hosts.
+5. Reject destinations supplied by work text and all other hostnames.
+6. Resolve hosts in the proxy and reject local, private and link-local addresses.
+7. Enforce the configured port and TLS identity across redirects and retries.
+8. Bound connections, request sizes and lifetimes and omit credentials from logs.
+9. Test that the runner cannot reach a denied host or a local socket.
+10. Lift the outside-text credential restriction after enforcing the proxy on every path.
+
+The machine-wide engineer SessionStart hook invokes the binary for the
+operator's own sessions. Protected Nucleus session settings add the
+same command for startup. The binary records the session ID and node
+name in per-machine `memory/session-starts`. Resuming a session does not
+claim it. A second node's marker in the projects folder signals that it
+is shared, even when the settings describe it as private.
+
+Demotion stamps local worker ownership in the journalled outward-stop
+step. The stamp survives a final save by that worker. A verified previous
+primary can reconcile its matching running row, and the successor
+receipts the result after recording it. A queued row with no claim stays
+eligible for the successor. Delivery receipts carry the result text so
+a successor can recover it from a running row. Standalone WhatsApp
+delivery bypasses swarm result staging.

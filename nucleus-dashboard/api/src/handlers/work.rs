@@ -160,6 +160,7 @@ struct WorkRunView {
     /// with the newest reading's age) and since when. `None`: not waiting.
     usage_wait: Option<String>,
     usage_wait_since: Option<String>,
+    windowless_restriction: Option<String>,
 }
 
 /// One item of a run.
@@ -613,6 +614,8 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
         lead_model: lead.map(|l| l.1),
         usage_wait_since: usage_wait.as_ref().map(|w| w.since.clone()),
         usage_wait: usage_wait.map(|w| w.text),
+        windowless_restriction: nucleus_core::work::pipeline::restrict_windowless_for_run(&s.workspace_root, pool, run.id).await?
+            .then(|| nucleus_core::models::OUTSIDE_GOAL_RESTRICTION.to_owned()),
     })
 }
 

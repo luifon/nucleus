@@ -374,9 +374,9 @@ async fn start(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow) -> Re
             let run = match Origin::parse(&a.origin) {
                 // An issue's run is made by `admit_one`, which records it.
                 Some(Origin::Issue) => anyhow::bail!("an issue arrival is started by the issue pipeline"),
-                _ => {
+                origin => {
                     let goal = a.words.clone().unwrap_or_default();
-                    crate::work::pipeline::start_run_as(ctx.work, &repo, &goal, &format!("intake:{}", a.id)).await?
+                    crate::work::pipeline::start_run_as(ctx.work, &repo, &goal, &format!("intake:{}", a.id), matches!(origin, Some(Origin::WorkStart | Origin::Words))).await?
                 }
             };
             store::started(&ctx.db, a.id, &format!("run:{}", run.id)).await?;

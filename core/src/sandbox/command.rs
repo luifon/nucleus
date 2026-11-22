@@ -1920,6 +1920,17 @@ fn windowless_builds_cannot_allow_any_standard_operator_credential_path() {
     let clones = directory.path().join("clones");
     let mut paths = forbidden_paths(&workspace, &clones, &home);
     paths.extend(runner_credentials(&home));
+    assert_eq!(CREDENTIAL_PATHS, [
+    ".claude", ".claude.json", ".config/claude", ".codex",
+    ".config/opencode", ".local/share/opencode",
+    ".ssh", ".git-credentials", ".gitconfig", ".config/git", ".config/gh", ".config/nucleus",
+    ".config/commit-guard", ".gnupg", ".netrc", ".aws", ".azure", ".config/gcloud", ".docker", ".kube",
+    ".config/containers/auth.json", ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml",
+    ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".mozilla",
+    "Library/Keychains", "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium", "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge", "Library/Application Support/Firefox", "Library/Safari",
+]);
     for path in CREDENTIAL_PATHS {
         let candidate = home.join(path);
         assert!(read_path_refusal(&candidate, &paths, &home).is_some(), "{path}");

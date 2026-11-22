@@ -550,7 +550,7 @@ fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
     // The built-in default (no table) is the operator's Claude Code account.
     assert_eq!(choose(&ModelsConfig::default(), "hard", &with(&over), &[]), Chosen::Held(over.text()));
     // A provider at its session limit plus one held: still the guard's wait.
-    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into(), guard: Some(over.clone()) };
+    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into(), guard: Some(over.clone()), ..Default::default() };
     assert_eq!(choose(&t, "simple", &full, &[]), Chosen::Held(over.text()));
     // The reviewer's choice passes the guard's wait through.
     assert_eq!(choose_reviewer(&table(), &with(&over), &[], &["claude-code".into()]), Chosen::Held(over.text()));
@@ -573,7 +573,10 @@ fn third_runner_is_simple_only_and_its_session_limit_falls_back_or_waits() {
     assert_eq!(t.validate(),Ok(()));
     assert!(!level_on_main_vendors(&t,"simple"));
     assert!(matches!(choose(&t,"simple",&Facts::default(),&[]),Chosen::Use(c) if c.runner==RunnerId::OpenCode));
-    let full=Facts{sessions:std::collections::HashMap::from([("fictional".into(),1)]),guard:None};
+    let outside = Facts { outside_goal: true, ..Default::default() };
+    assert!(matches!(choose(&t, "simple", &outside, &[]),
+        Chosen::Use(c) if c.position == 1 && c.why.contains(OUTSIDE_GOAL_RESTRICTION)));
+    let full=Facts{sessions:std::collections::HashMap::from([("fictional".into(),1)]),guard:None,..Default::default()};
     assert!(matches!(choose(&t,"simple",&full,&[]),Chosen::Use(c) if c.runner!=RunnerId::OpenCode));
     t.levels.iter_mut().find(|l|l.level=="simple").unwrap().entries.truncate(1);
     assert_eq!(choose(&t,"simple",&full,&[]),Chosen::Wait);
@@ -597,4 +600,18 @@ fn runtime_main_vendor_guard_also_rejects_other_non_main_runners() {
     for level in ["lead","hard"] {
         assert_eq!(choose(&table,level,&Facts::default(),&[]),Chosen::UsedUp);
     }
+}
+
+#[test]
+fn outside_goals_skip_windowless_credentials_before_spending_an_attempt() {
+    let mut t = table();
+    t.providers.iter_mut().find(|p| p.name == "anthropic-small").unwrap().runner = "codex".into();
+    let operator = pick(&t, "simple", &Facts::default());
+    assert_eq!(operator.runner, RunnerId::Codex);
+    let outside = Facts { outside_goal: true, ..Default::default() };
+    let fallback = pick(&t, "simple", &outside);
+    assert_eq!((fallback.runner, fallback.position), (RunnerId::ClaudeCode, 1));
+    assert!(fallback.why.contains(OUTSIDE_GOAL_RESTRICTION));
+    t.levels.iter_mut().find(|l| l.level == "simple").unwrap().entries.truncate(1);
+    assert_eq!(choose(&t, "simple", &outside, &[]), Chosen::UsedUp);
 }
