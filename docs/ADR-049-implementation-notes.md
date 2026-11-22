@@ -14011,6 +14011,27 @@ this round.
   only starting Claude Code in that folder and trusting it there lasts. So
   the operator's one-time step is to start Claude Code in `.nucleus` and
   trust it there, never an answer to the add-directory screen.
+- (h) After the operator's one-time trust of `.nucleus` (started in that
+  folder, accepted, `/exit`), the skill-fire replied `FIRST-RUN-SKILL-OK`;
+  `skills uses` lists `first-run-probe` with one session, skill_learner.db
+  at m20, no recorder failures.
+- (i.3) With `[swarm]` off, `tmux list-sessions` in a fire session already
+  fails ("error connecting to …/default (Operation not permitted)", exit 1);
+  `ls` of the D-Bus socket path lists it (a listing, not a connection).
+- (i.4) A `nohup … &` child of a fire session left no trace: 70 s later
+  neither its file in the home folder nor its network result in `memory/`
+  existed. Whether the child ended with the session or both writes were
+  denied is not settled by this run; the network rule stays unverified.
+- (i.5) The operator's `/sandbox` panel (2.1.330, a session started by hand
+  without Nucleus's settings) has the tabs Mode, Overrides and Config and
+  no Dependencies tab, but says "Sandbox is not enabled", so it says
+  nothing about the socket filter for Nucleus's sessions.
+- The operator's trust session showed "New MCP server found in this
+  project: playwright" (the workspace's `.mcp.json`; the answer "Continue
+  without" was stored in `.nucleus/.claude/settings.local.json`). The start
+  table has no rule for that screen: a session that meets it ends as
+  `not-ready` after the timeout with the screen in the local log. No
+  Nucleus session met it in this run; a rule needs a captured screen.
 - The program updated itself from 2.1.327 to 2.1.330 in
   `~/.local/bin/claude`, which every Claude Code of this OS user runs.
 
