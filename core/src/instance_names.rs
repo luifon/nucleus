@@ -235,6 +235,8 @@ pub fn test_prefix_problem(prefix: Option<&str>) -> Option<String> {
 pub trait Machine {
     /// Whether an account (user or group) exists.
     fn account_exists(&self, name: &str) -> bool;
+    /// The uid of a user account.
+    fn user_uid(&self, name: &str) -> Option<u32>;
     /// `path` under the root, for file-system reads.
     fn path(&self, path: &str) -> PathBuf;
 }
@@ -251,15 +253,65 @@ impl Machine for RealMachine {
         // returned pointers are only compared with null.
         unsafe { !libc::getpwnam(c.as_ptr()).is_null() || !libc::getgrnam(c.as_ptr()).is_null() }
     }
+    fn user_uid(&self, name: &str) -> Option<u32> {
+        let c = std::ffi::CString::new(name).ok()?;
+        // SAFETY: getpwnam reads the account database; the pointer is
+        // checked for null before its uid field is read, at once.
+        unsafe {
+            let pw = libc::getpwnam(c.as_ptr());
+            (!pw.is_null()).then(|| (*pw).pw_uid)
+        }
+    }
     fn path(&self, path: &str) -> PathBuf {
         self.root.join(path.trim_start_matches('/'))
     }
 }
 
-fn dir_marker_is(dir: &Path, prefix: &str) -> bool {
+/// What a folder's install marker says, as far as this user can read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    This,
+    NotThis,
+    /// The folder or the marker is not readable by this user (a signer's
+    /// configuration and state folders are root's and the signer's own:
+    /// the workspace user that runs `tools/systemd/install.sh` cannot look
+    /// inside; first real run, 2026-11-22).
+    Unreadable,
+}
+
+fn dir_marker(dir: &Path, prefix: &str) -> Marker {
     let m = dir.join(MARKER_FILE);
-    std::fs::symlink_metadata(&m).is_ok_and(|md| md.is_file())
-        && std::fs::read_to_string(&m).is_ok_and(|t| t.trim() == prefix)
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    match std::fs::symlink_metadata(&m) {
+        Ok(md) if md.is_file() => match std::fs::read_to_string(&m) {
+            Ok(t) if t.trim() == prefix => Marker::This,
+            Ok(_) => Marker::NotThis,
+            Err(e) if denied(&e) => Marker::Unreadable,
+            Err(_) => Marker::NotThis,
+        },
+        Ok(_) => Marker::NotThis,
+        Err(e) if denied(&e) => Marker::Unreadable,
+        Err(_) => Marker::NotThis,
+    }
+}
+
+fn dir_marker_is(dir: &Path, prefix: &str) -> bool {
+    dir_marker(dir, prefix) == Marker::This
+}
+
+/// A signer folder whose marker this user cannot read counts as this
+/// prefix's only when all of these hold: it is owned by root or by the
+/// signer account, nobody but its owner (and group) can write it, and the
+/// signer's program folder, which the same run of
+/// `tools/deploy/setup-signer-user.sh` creates readable for everyone, carries
+/// this prefix's marker. The derived names of a valid test prefix are its
+/// own ([`test_prefix_problem`]), so another install with these exact names
+/// would have to have copied that marker.
+fn unreadable_signer_folder_is_ours(path: &Path, names: &Names, machine: &dyn Machine) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::symlink_metadata(path) else { return false };
+    let owner_ok = md.uid() == 0 || machine.user_uid(&names.signer_user) == Some(md.uid());
+    owner_ok && md.mode() & 0o002 == 0 && dir_marker_is(&machine.path(&names.signer_lib), &names.prefix)
 }
 
 fn file_marker_is(file: &Path, prefix: &str) -> bool {
@@ -274,20 +326,32 @@ fn file_marker_is(file: &Path, prefix: &str) -> bool {
 pub fn machine_collisions(names: &Names, machine: &dyn Machine, user_home: &Path) -> Vec<String> {
     let p = &names.prefix;
     let mut out = Vec::new();
-    let check_dir = |d: &str, out: &mut Vec<String>| {
+    let check_dir = |d: &str, signer: bool, out: &mut Vec<String>| {
         let path = machine.path(d);
         match std::fs::symlink_metadata(&path) {
             Err(_) => {}
             Ok(md) if md.file_type().is_symlink() => out.push(format!("{} is a symbolic link", path.display())),
             Ok(md) if !md.is_dir() => out.push(format!("{} exists and is not a folder", path.display())),
-            Ok(_) if !dir_marker_is(&path, p) => {
-                out.push(format!("{} exists and was not created for the prefix {p} (no {MARKER_FILE})", path.display()))
-            }
-            Ok(_) => {}
+            Ok(_) => match dir_marker(&path, p) {
+                Marker::This => {}
+                Marker::Unreadable if signer && unreadable_signer_folder_is_ours(&path, names, machine) => {}
+                Marker::Unreadable => out.push(format!(
+                    "{} exists and this user cannot read its {MARKER_FILE}; check it once as root \
+                     (sudo cat {}/{MARKER_FILE} must print {p})",
+                    path.display(),
+                    d.trim_end_matches('/'),
+                )),
+                Marker::NotThis => {
+                    out.push(format!("{} exists and was not created for the prefix {p} (no {MARKER_FILE})", path.display()))
+                }
+            },
         }
     };
-    for d in [&names.node_lib, &names.node_etc, &names.signer_lib, &names.signer_etc, &names.signer_state] {
-        check_dir(d, &mut out);
+    for d in [&names.node_lib, &names.node_etc, &names.signer_lib] {
+        check_dir(d, false, &mut out);
+    }
+    for d in [&names.signer_etc, &names.signer_state] {
+        check_dir(d, true, &mut out);
     }
     if let Some(sock_dir) = Path::new(&names.signer_socket).parent() {
         // The socket's folder (Linux: systemd's RuntimeDirectory, created at start).
@@ -305,7 +369,13 @@ pub fn machine_collisions(names: &Names, machine: &dyn Machine, user_home: &Path
     check_file(machine.path(&names.signer_unit), &mut out);
     check_file(user_home.join(".config/systemd/user").join(&names.node_user_unit), &mut out);
     check_file(user_home.join("Library/LaunchAgents").join(format!("{}.plist", names.node_label)), &mut out);
-    if machine.account_exists(&names.signer_user) && !dir_marker_is(&machine.path(&names.signer_state), p) {
+    let state = machine.path(&names.signer_state);
+    let state_ours = match dir_marker(&state, p) {
+        Marker::This => true,
+        Marker::Unreadable => unreadable_signer_folder_is_ours(&state, names, machine),
+        Marker::NotThis => false,
+    };
+    if machine.account_exists(&names.signer_user) && !state_ours {
         out.push(format!("the account {} exists and was not created for the prefix {p}", names.signer_user));
     }
     out
@@ -370,6 +440,11 @@ mod tests {
         fn account_exists(&self, n: &str) -> bool {
             self.accounts.iter().any(|a| a == n)
         }
+        fn user_uid(&self, n: &str) -> Option<u32> {
+            // The fake signer account is this test's own user, so the
+            // scratch folders it creates count as the signer's.
+            self.account_exists(n).then(|| unsafe { libc::getuid() })
+        }
         fn path(&self, p: &str) -> PathBuf {
             self.root.join(p.trim_start_matches('/'))
         }
@@ -407,5 +482,60 @@ mod tests {
         assert_eq!(machine_collisions(&names, &f, &home).len(), 1);
         std::fs::write(&unit, format!("# {}\n", marker_line("test.copy"))).unwrap();
         assert!(machine_collisions(&names, &f, &home).is_empty());
+    }
+
+    /// First real run (2026-11-22): the signer's configuration and state
+    /// folders are not readable by the workspace user, so their markers
+    /// cannot be read. Such a folder counts as this prefix's only when it is
+    /// owned by root or the signer account, is not writable by others, and
+    /// the readable program folder of the same install carries the marker;
+    /// otherwise the refusal names the one-time check as root.
+    #[test]
+    fn an_unreadable_signer_folder_is_this_prefixs_only_with_the_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads every folder; the case cannot arise
+        }
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let names = names_for(Some("test.copy"), Os::Linux);
+        let f = Fake { root: d.path().join("sys"), accounts: vec!["test-copy-signer".into()] };
+        let lib = f.path(&names.signer_lib);
+        let etc = f.path(&names.signer_etc);
+        let state = f.path(&names.signer_state);
+        for dir in [&lib, &etc, &state] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(MARKER_FILE), "test.copy\n").unwrap();
+        }
+        let lock = |dir: &Path, mode: u32| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        lock(&etc, 0o750);
+        lock(&state, 0o700);
+        assert!(machine_collisions(&names, &f, &home).is_empty(), "readable markers");
+        // The workspace user cannot look inside (mode 0 stands for root's folder).
+        lock(&etc, 0o000);
+        lock(&state, 0o000);
+        assert!(machine_collisions(&names, &f, &home).is_empty(), "the install's own folders, recognised");
+        // Without the program folder's marker the evidence is missing.
+        std::fs::write(lib.join(MARKER_FILE), "other\n").unwrap();
+        let out = machine_collisions(&names, &f, &home);
+        assert_eq!(out.len(), 4, "{out:?}"); // lib, etc, state, the account
+        assert!(out.iter().any(|l| l.contains("sudo cat /etc/test.copy-signer/.nucleus-instance must print test.copy")), "{out:?}");
+        std::fs::write(lib.join(MARKER_FILE), "test.copy\n").unwrap();
+        // A folder writable by others is never adopted.
+        lock(&etc, 0o002);
+        let out = machine_collisions(&names, &f, &home);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("cannot read"), "{out:?}");
+        // A node folder (not the signer's) never counts without its marker.
+        lock(&etc, 0o750);
+        let node_etc = f.path(&names.node_etc);
+        std::fs::create_dir_all(&node_etc).unwrap();
+        std::fs::write(node_etc.join(MARKER_FILE), "test.copy\n").unwrap();
+        lock(&node_etc, 0o000);
+        let out = machine_collisions(&names, &f, &home);
+        assert_eq!(out.len(), 1, "only the node folder: {out:?}");
+        for dir in [&etc, &state, &node_etc] {
+            lock(dir, 0o700);
+        }
     }
 }
