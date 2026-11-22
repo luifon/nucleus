@@ -195,6 +195,17 @@ pub fn claude_projects_dir(workspace_root: &Path, cfg: &UsageConfig) -> std::pat
     crate::config::expand_home(&cfg.claude_projects_dir)
 }
 
+/// `[usage] codex_sessions_dir`, except in a test instance: that folder
+/// (default `~/.codex/sessions`) holds the OS user's other Codex work, and a
+/// test instance counts only its own sessions (first real run, 2026-11-22).
+/// Nucleus's own Codex task runs are read from the workspace in both.
+pub fn codex_sessions_dir(workspace_root: &Path, cfg: &UsageConfig) -> Option<std::path::PathBuf> {
+    if crate::instance::session_instance(workspace_root, None).test {
+        return None;
+    }
+    Some(crate::config::expand_home(&cfg.codex_sessions_dir))
+}
+
 pub async fn refresh(workspace_root: &Path, cfg: &UsageConfig, opts: RefreshOptions) -> Result<RefreshStats> {
     let started = std::time::Instant::now();
     let lock = RefreshLock::acquire(workspace_root).await?;
@@ -249,7 +260,9 @@ async fn refresh_inner(
     }
 
     let mut sources = ingest::claude_sources(&claude_projects_dir(workspace_root, cfg));
-    ingest::codex_sources(&crate::config::expand_home(&cfg.codex_sessions_dir), &mut sources);
+    if let Some(dir) = codex_sessions_dir(workspace_root, cfg) {
+        ingest::codex_sources(&dir, &mut sources);
+    }
     // Nucleus's own Codex task runs: their usage lines only (ADR-049 C3
     // fix round, review C3-07).
     ingest::codex_sources(&workspace_root.join(codex::RUN_USAGE_DIR), &mut sources);
