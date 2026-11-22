@@ -255,8 +255,9 @@ impl StartError {
             Self::LoginPicker => "Claude Code shows its login method picker; log in once in this session's \
                                   configuration folder"
                 .into(),
-            Self::AddedFolderConfirmation => "Claude Code asks to confirm a directory added with --add-dir; \
-                                              Nucleus has no rule to answer it, answer it once by hand"
+            Self::AddedFolderConfirmation => "Claude Code asks to confirm a directory added with --add-dir, and an \
+                                              answer there holds for one session only; start Claude Code once in that \
+                                              directory with this session's configuration folder and trust it there"
                 .into(),
             Self::FolderTrustNotAllowed => "Claude Code asks whether to trust this session's working folder; Nucleus \
                                             confirms that only for folders it created for its sessions, so answer it \

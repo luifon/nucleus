@@ -330,7 +330,10 @@ export function startErrorText(name: StartErrorName, detail?: string): string {
     case "login-picker":
       return "Claude Code shows its login method picker; log in once in this session's configuration folder";
     case "added-folder-confirmation":
-      return "Claude Code asks to confirm a directory added with --add-dir; Nucleus has no rule to answer it, answer it once by hand";
+      return (
+        "Claude Code asks to confirm a directory added with --add-dir, and an answer there holds for one session only; " +
+        "start Claude Code once in that directory with this session's configuration folder and trust it there"
+      );
     case "folder-trust-not-allowed":
       return (
         "Claude Code asks whether to trust this session's working folder; Nucleus confirms that only for " +
