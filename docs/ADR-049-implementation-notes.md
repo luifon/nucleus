@@ -13889,3 +13889,136 @@ automatic public-registry request for npm version metadata, breaching the
 requested ban on outside services. Subsequent commands explicitly used
 `npm_config_offline=true` and `npm_config_update_notifier=false`; npm's
 logs record only that initial request. No package installation was needed.
+
+## The first real run on the test instance
+
+2026-11-22, on the Linux test instance (`[instance] test = true`, WhatsApp
+to a file, a scratch repository `acme/widget` inside the root), with real
+Claude Code sessions (2.1.327 at the start; the program updated itself to
+2.1.330 during the run). Every earlier pipeline test used a fake session.
+Each defect below has a test that failed before its fix.
+
+### Defects
+
+1. **The folder trust screen was not recognised** (`7a39dbc`). The first
+   lead failed as `not-ready` on "Accessing workspace: … Quick safety
+   check". Claude Code draws that dialog as a select with hidden indexes
+   and the cancel row first (`❯ No, exit` / `Yes, I trust this folder`
+   over `Enter to confirm · Esc to cancel`). The table only knew numbered
+   option rows; its fixtures were written from the string table with "line
+   order assumed", so no test saw a real screen. Both tables (Rust and
+   TypeScript) now read an unnumbered select; the captured screens are
+   fixtures with their source.
+2. **Folder trust was confirmed for any folder** (`9a4e349`). Nucleus now
+   confirms the trust screen only for a folder it created for its sessions:
+   a run's clone under `[work] clones_dir` or a `[nodes] clone_roots` entry
+   (`<root>/<owner__name>/{item-<n>,run-<n>-item-<n>,run-<n>-review,clone-<id>}`)
+   or a profile's question folder under `memory/agent-workdirs/`.
+   Enforced in `runner::trust::TrustableFolder` (only `TrustableFolder::of`
+   makes one), set by `tasks::worker_profile_as`, and checked again at the
+   screen against the session's working directory as it is then
+   (`claude_session::may_answer_trust`). Any other folder fails at once with
+   `folder-trust-not-allowed` and no key is sent; the WhatsApp bot never
+   confirms it. Nothing writes Claude Code's configuration files.
+3. **`tools/systemd/install.sh` refused every job of the test instance**
+   (`6780ef5`): "/etc/test.nucleus-signer exists and was not created for
+   the prefix test.nucleus (no .nucleus-instance)". The markers were there
+   (written by the same run of `setup-signer-user.sh` as the readable one in
+   `/usr/local/lib/test.nucleus-signer`); the signer's configuration folder
+   (0750 root:signer) and state folder (0700 signer) are not readable by the
+   workspace user, and an unreadable marker counted as none. Tests ran as a
+   user who could read every scratch folder. Such a signer folder now
+   counts as this prefix's only when it is owned by root or the signer
+   account, is not writable by others, and the readable program folder of
+   the same install carries the marker; otherwise the refusal says the
+   marker could not be read and names the one-time check as root
+   (`sudo cat <folder>/.nucleus-instance`). Node folders still need a
+   readable marker.
+4. **The work tick's systemd unit killed the task workers it started**
+   (`0131d0a`). A worker runs in its own session (`setsid`), which outlives
+   a launchd job but not a systemd oneshot unit: at its end systemd kills
+   every process left in the cgroup, and the lead's task stayed queued
+   until it failed as interrupted. The earlier test-instance runs had
+   started the tick by hand. The job now has `KillMode=process`; a test
+   checks every job that runs `work tick`. On the test instance the same
+   line was applied as a drop-in until its checkout has this commit.
+5. **A test instance read the OS user's Codex sessions** (`de7bc52`).
+   `usage refresh` read the instance's own Claude folder but still read
+   `[usage] codex_sessions_dir` (default `~/.codex/sessions`), so the report
+   listed 215.9M tokens of other tools. That folder is skipped in a test
+   instance; Nucleus's own Codex runs are still read from the workspace.
+6. **The added-directory screen of 2.1.330 was not recognised**
+   (`8583408`). The first skill-fire after `.nucleus/.claude/skills` existed
+   timed out as `not-ready` instead of failing at once with
+   `added-folder-confirmation`: 2.1.330 puts the path and text between the
+   heading and the rows, draws no blank lines between "Security guide", the
+   rows and the footer, and its cancel row is "No, exit". An unnumbered
+   select is now found from its footer line upwards and its heading may be
+   anywhere above it.
+
+### Finding: a self-update of Claude Code stops every workspace-root session
+
+Claude Code updated itself from 2.1.327 to 2.1.330 in `~/.local/bin/claude`
+during the run (the update notice appeared in a lead session). Under
+2.1.327 a session in the workspace root with `--add-dir <root>/.nucleus`
+started (the usage probe at 20:20); under 2.1.330 every such start shows
+"Adding a new directory: …/.nucleus" and fails, since `e683559` at once
+with `added-folder-confirmation`, before it, after 60 s as `not-ready`.
+That covers reminder fires, the bots' chat sessions, the usage probe and
+every other session started in the workspace root; clone sessions are not
+affected (they get no `--add-dir`). The program's text and source say an
+answer to that screen "holds for this session"; the lasting step is to
+start Claude Code once in `.nucleus` with the instance's configuration
+folder and trust it there. Consequence for a live instance: the day the
+program updates itself, every workspace-root session fails until the
+operator does that step once, and each failing fire sends its own alert
+(three attempts, one alert each, and a failed-fire line per reminder).
+
+Can the code detect it and tell the operator once? Yes, without guessing
+from versions: the code already reads `claude --version` once per process
+(`claude_session.rs`, `runlog` records it per session), but a version
+change does not say whether the new version asks. The screen itself is
+the reliable signal, and it is deterministic per configuration folder
+and directory. A follow-up can record the first `added-folder-confirmation`
+as one needs-you line (an operator step naming the folder and the
+command), and let later starts in that configuration folder fail without
+spawning a session until Claude Code records the trust for that folder
+(`projects[<folder>].hasTrustDialogAccepted` in the folder's
+`.claude.json`, read only; Nucleus never writes it). Not implemented in
+this round.
+
+### Results
+
+- (c) The coordinator ran `nucleus intake --words` from a terminal with no
+  session above it (it correctly refuses a Claude session): arrival #5
+  was assigned by the model to profile `widget`, `acme/widget`, level
+  `simple`, and started run #10 (cancelled); intake.db at m1–3.
+
+- (d) Run #7: trust screens answered by code for each clone, plan v1, one
+  builder, join, tests in bubblewrap (`tests_sandboxed = 1`), review, branch
+  `nucleus/run-7` pushed (VERSION 2, author "Nucleus test pipeline"), main
+  unchanged, notices `plan_ready` and `finished` (plus one `blocked` from
+  the failure of defect 4 before the retry), no process or window left.
+- (e) Run #8: item b started 24 s after item a was collected, never two
+  builders, both changes on `nucleus/run-8`.
+- (g) Readings from the sessions' status line (newest 3 minutes old), the
+  guard line, one usage probe, `usage.db` at m5, the run sessions in the
+  report from the instance's own folder.
+- O3: a clone session gets no `--add-dir`: `private_add_dir` looks for
+  `<working directory>/.nucleus`, which a clone does not have (lead command
+  line of run #9). Sessions in the workspace root get it. Claude Code's
+  source (2.1.330) says the add-directory answer "holds for this session";
+  only starting Claude Code in that folder and trusting it there lasts. So
+  the operator's one-time step is to start Claude Code in `.nucleus` and
+  trust it there, never an answer to the add-directory screen.
+- The program updated itself from 2.1.327 to 2.1.330 in
+  `~/.local/bin/claude`, which every Claude Code of this OS user runs.
+
+### Tests of this round
+
+Complete Rust suite (`cargo test --workspace --no-fail-fast -- --test-threads=6`,
+nice 19, six jobs, incremental off): 2818 passed, 0 failed, 28 ignored. Bot
+400 passed and 6 skipped (406), web 313 passed, the eleven shell scripts of
+`tools/tests` passed (the two that need a built binary given the debug build
+through `NUCLEUS_TEST_REAL_BIN` / `NUCLEUS_TEST_BIN`). `tools/check-secrets.sh`
+on the diff against `5b0b4c2` is clean.
