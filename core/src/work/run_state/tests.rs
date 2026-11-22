@@ -31,6 +31,7 @@ fn all_run_events() -> Vec<RunEvent> {
         E::PublishRefused,
         E::SecretsFound,
         E::DefaultBranchMoved,
+        E::RepoConfigChanged,
         E::BranchPushed,
         E::DraftPrOpened,
         E::SandboxSetup,
@@ -54,7 +55,7 @@ fn all_run_events() -> Vec<RunEvent> {
     }
     // Every kind is covered (a new event must be added here).
     let kinds: HashSet<RunEventKind> = v.iter().map(|e| e.kind()).collect();
-    assert_eq!(kinds.len(), 40, "a run event kind is missing from the test list");
+    assert_eq!(kinds.len(), 41, "a run event kind is missing from the test list");
     v
 }
 
@@ -105,6 +106,7 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     // The P11 fix round: a sandbox setup failure (P11-05) and migration
     // 26's publication lookup (P11-02).
     add(&[Building, Testing], E::SandboxSetup, code, Blocked);
+    add(&[Testing, Reviewing], E::RepoConfigChanged, code, Blocked);
     add(&[Queued, Planning, Building, Testing, Reviewing, Publishing], E::EarlierPrFound, code, InReview);
     add(&[Queued, Planning, Building, Testing, Reviewing, Publishing], E::PublicationUnclear, code, Blocked);
     add(&[Building, Testing, Reviewing, Publishing], E::TakeoverJoinLost, code, Blocked);

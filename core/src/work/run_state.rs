@@ -221,6 +221,11 @@ pub enum RunEvent {
     /// Mode merge: the default branch moved since the tested base; the run
     /// is joined again onto the new tip.
     DefaultBranchMoved,
+    /// The joined work adds or changes a Claude Code or Nucleus
+    /// configuration path (`.claude/`, `.mcp.json`, `.nucleus/`): held for
+    /// the operator before the tests and the reviewer (review of the first
+    /// real run, H2). A retry after it accepts that commit.
+    RepoConfigChanged,
     /// Mode branch: the run's branch was pushed.
     BranchPushed,
     /// Mode draft_pr: the branch was pushed, the draft pull request is open
@@ -288,6 +293,7 @@ pub enum RunEventKind {
     PublishRefused,
     SecretsFound,
     DefaultBranchMoved,
+    RepoConfigChanged,
     BranchPushed,
     DraftPrOpened,
     SandboxSetup,
@@ -335,6 +341,7 @@ impl RunEvent {
             E::PublishRefused => K::PublishRefused,
             E::SecretsFound => K::SecretsFound,
             E::DefaultBranchMoved => K::DefaultBranchMoved,
+            E::RepoConfigChanged => K::RepoConfigChanged,
             E::BranchPushed => K::BranchPushed,
             E::DraftPrOpened => K::DraftPrOpened,
             E::SandboxSetup => K::SandboxSetup,
@@ -392,6 +399,7 @@ impl RunEventKind {
             K::PublishRefused => "publish_refused",
             K::SecretsFound => "secrets_found",
             K::DefaultBranchMoved => "default_branch_moved",
+            K::RepoConfigChanged => "repo_config_changed",
             K::BranchPushed => "branch_pushed",
             K::DraftPrOpened => "draft_pr_opened",
             K::SandboxSetup => "sandbox_setup",
@@ -491,6 +499,8 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
           note: "mode branch: run branch pushed" },
     Row { from: &[S::Publishing], event: RunEventKind::DraftPrOpened, next: Next::To(S::InReview), who: CODE,
           note: "mode draft_pr: branch pushed, draft PR open, issue comment posted" },
+    Row { from: &[S::Testing, S::Reviewing], event: RunEventKind::RepoConfigChanged, next: Next::To(S::Blocked), who: CODE,
+          note: "the joined work adds or changes .claude/, .mcp.json or .nucleus/: the operator reads it, then retries or cancels (first real run fix round)" },
     Row { from: &[S::Building, S::Testing], event: RunEventKind::SandboxSetup, next: Next::To(S::Blocked), who: CODE,
           note: "a build check or the test run failed because of the sandbox's setup (added in the P11 fix round)" },
     Row { from: &[S::Queued, S::Planning, S::Building, S::Testing, S::Reviewing, S::Publishing], event: RunEventKind::EarlierPrFound,

@@ -38,6 +38,8 @@ pub enum StopReason {
     /// An earlier publication could not be checked.
     PublicationUnclear,
     TakeoverJoinLost,
+    /// The joined work changes a configuration path (`repo_config_changed`).
+    RepoConfig,
 }
 
 impl StopReason {
@@ -60,11 +62,12 @@ impl StopReason {
             K::SandboxSetup => StopReason::SandboxSetup,
             K::PublicationUnclear => StopReason::PublicationUnclear,
             K::TakeoverJoinLost => StopReason::TakeoverJoinLost,
+            K::RepoConfigChanged => StopReason::RepoConfig,
             _ => return None,
         })
     }
 
-    pub const ALL: [StopReason; 13] = [
+    pub const ALL: [StopReason; 14] = [
         StopReason::Hidden,
         StopReason::StepFailed,
         StopReason::LeadBlocked,
@@ -78,6 +81,7 @@ impl StopReason {
         StopReason::SandboxSetup,
         StopReason::PublicationUnclear,
         StopReason::TakeoverJoinLost,
+        StopReason::RepoConfig,
     ];
 
     /// The kind's text in `[work.texts.notice_reasons]`.
@@ -96,6 +100,7 @@ impl StopReason {
             StopReason::SandboxSetup => &t.sandbox_setup,
             StopReason::PublicationUnclear => &t.publication_unclear,
             StopReason::TakeoverJoinLost => &t.takeover_join_lost,
+            StopReason::RepoConfig => &t.repo_config,
         }
     }
 }
@@ -167,6 +172,7 @@ pub struct NoticeReasons {
     pub sandbox_setup: String,
     pub publication_unclear: String,
     pub takeover_join_lost: String,
+    pub repo_config: String,
 }
 
 impl Default for NoticeReasons {
@@ -185,6 +191,7 @@ impl Default for NoticeReasons {
             sandbox_setup: "the command sandbox is not set up for this repository".into(),
             publication_unclear: "an earlier publication could not be checked".into(),
             takeover_join_lost: "the new primary could not reconstruct the join".into(),
+            repo_config: "the change adds or changes Claude Code or Nucleus settings; read it, then retry or cancel".into(),
         }
     }
 }

@@ -600,6 +600,7 @@ max_runtime_hours = 12
 
 # [work.texts.notice_reasons]
 # takeover_join_lost = "the new primary could not reconstruct the join"
+# repo_config = "the change adds or changes Claude Code or Nucleus settings; read it, then retry or cancel"
 
 # ADR-042 agent profiles. Engineers and area agents live in the private
 # registry .nucleus/agents/registry.toml (never in a tracked file); each

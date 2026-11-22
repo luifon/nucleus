@@ -2518,7 +2518,7 @@ fn no_notice_exceeds_600_characters() {
     let url = Some("https://a-rather-long-dashboard-host-name.example.invalid/nucleus");
     let longest = |texts: Vec<&String>| texts.into_iter().max_by_key(|s| s.chars().count()).cloned().unwrap_or_default();
     let r = &t.notice_reasons;
-    let reason = longest(vec![&r.hidden, &r.step_failed, &r.lead_blocked, &r.plan_refused, &r.item_failed, &r.tests_failed, &r.review_high, &r.review_invalid, &r.publish_refused, &r.secrets_found, &r.sandbox_setup, &r.publication_unclear]);
+    let reason = longest(vec![&r.hidden, &r.step_failed, &r.lead_blocked, &r.plan_refused, &r.item_failed, &r.tests_failed, &r.review_high, &r.review_invalid, &r.publish_refused, &r.secrets_found, &r.sandbox_setup, &r.publication_unclear, &r.takeover_join_lost, &r.repo_config]);
     let rs = &t.notice_results;
     let result = longest(vec![&rs.branch_pushed, &rs.draft_pr_opened, &rs.merged, &rs.earlier_pr_found]);
     let extra: Vec<(&str, &str)> = vec![

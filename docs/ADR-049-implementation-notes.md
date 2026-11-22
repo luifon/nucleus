@@ -14087,3 +14087,20 @@ in place:
   refuses it otherwise (`question-folder-not-clean`), checked at task
   creation and again before each start. The old folder is no longer
   trusted.
+
+### A run that changes configuration paths is held for the operator (H2, run part)
+
+Before the tests and before the reviewer (`run::config_check`), the
+changed files of `base..integration` are read from the mirror; any path
+with a `.claude` or `.nucleus` component or ending in `.mcp.json`, in any
+letter case (`run::config_path`), blocks the run through the existing stop
+path with the new event `repo_config_changed` (testing or reviewing →
+blocked, code). The stored reason is code-owned, starts with
+`repo-config-changed:`, names the full integration commit and up to five
+paths; the WhatsApp notice carries only `[work.texts.notice_reasons]
+repo_config`. The operator reads the change on the dashboard, then
+retries (which accepts exactly that integration commit: the block's
+transition followed directly by the retry out of `blocked`, read from
+`run_transitions`, no schema change) or cancels; a later commit is checked
+again. No new stage: blocked already waits for the operator, and the
+hidden-content hold is bound to issue text, not to a commit.

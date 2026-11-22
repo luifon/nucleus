@@ -1227,6 +1227,9 @@ fn gates_of(f: &store::GateFacts) -> gates::Gates {
 /// that commit, and the run moves by the tests gate.
 pub(super) async fn step_testing(ctx: &Ctx, run: &Run) -> Result<()> {
     let facts = store::gate_facts(&ctx.db, run.id).await?;
+    if !config_check(ctx, run, &facts, RS::Testing).await? {
+        return Ok(());
+    }
     if gates_of(&facts).tests == gates::Gate::Pending && !run_tests(ctx, run, &facts).await? {
         return Ok(());
     }
@@ -1250,6 +1253,74 @@ pub(super) async fn step_testing(ctx: &Ctx, run: &Run) -> Result<()> {
         }
         gates::Gate::Pending => Ok(()),
     }
+}
+
+/// The start of the stored reason of a [`RE::RepoConfigChanged`] block;
+/// the full integration commit follows it.
+const REPO_CONFIG_REASON: &str = "repo-config-changed: the joined work";
+
+/// A path of a repository that Claude Code or Nucleus reads as
+/// configuration when a session starts in, or adds, the folder that holds
+/// it: any `.claude` or `.nucleus` folder and any `.mcp.json`, in any letter
+/// case (a case-insensitive file system reads `.Claude` as `.claude`).
+pub(crate) fn config_path(path: &str) -> bool {
+    let mut parts = path.split('/').filter(|c| !c.is_empty()).peekable();
+    while let Some(c) = parts.next() {
+        if c.eq_ignore_ascii_case(".claude") || c.eq_ignore_ascii_case(".nucleus") {
+            return true;
+        }
+        if parts.peek().is_none() && c.eq_ignore_ascii_case(".mcp.json") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Review of the first real run, H2: a run whose joined work adds or
+/// changes a configuration path ([`config_path`]) is blocked for the
+/// operator before the tests and before the reviewer, with a code-owned
+/// reason that names the paths. Sessions in a clone load none of these
+/// (`--setting-sources user --strict-mcp-config`), so this is the second
+/// layer: the operator reads the change. A retry of that block accepts
+/// exactly that integration commit; a new commit is checked again. True
+/// when the step may go on.
+async fn config_check(ctx: &Ctx, run: &Run, facts: &store::GateFacts, state: RS) -> Result<bool> {
+    let (Some(integ), Some(base)) = (facts.integration_sha.as_deref(), run.base_sha.as_deref()) else { return Ok(true) };
+    let wd = clones_dir(ctx)?;
+    let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
+    let found: Vec<String> = git::changed_files(&mirror, base, integ).await?.into_iter().filter(|p| config_path(p)).collect();
+    if found.is_empty() || config_accepted(ctx, run.id, integ).await? {
+        return Ok(true);
+    }
+    let mut listed: Vec<String> = found.iter().take(5).map(|p| clip(p, 120)).collect();
+    if found.len() > 5 {
+        listed.push(format!("and {} more", found.len() - 5));
+    }
+    let why = format!(
+        "{REPO_CONFIG_REASON} {integ} adds or changes Claude Code or Nucleus configuration ({}). No session in a clone \
+         loads it, but nothing runs on this commit until the operator has read the change: retry to accept this commit, \
+         or cancel",
+        listed.join(", ")
+    );
+    tracing::warn!(run = run.id, paths = found.len(), "work: the joined work changes configuration paths; blocked");
+    run_states::block(ctx, run, state, RE::RepoConfigChanged, &why).await?;
+    Ok(false)
+}
+
+/// True when the operator retried a [`RE::RepoConfigChanged`] block of
+/// exactly `integ`: the block's transition is followed directly by the
+/// move out of `blocked` (only an operator retry leaves `blocked` for a
+/// working state).
+async fn config_accepted(ctx: &Ctx, run_id: i64, integ: &str) -> Result<bool> {
+    let rows: Vec<(Option<String>, String, Option<String>)> =
+        sqlx::query_as("SELECT from_stage, to_stage, reason FROM run_transitions WHERE run_id = ?1 ORDER BY id").bind(run_id).fetch_all(&ctx.db).await?;
+    let blocked_for = |r: &Option<String>| r.as_deref().is_some_and(|r| r.strip_prefix(REPO_CONFIG_REASON).is_some_and(|t| t.trim_start().starts_with(&format!("{integ} "))));
+    Ok(rows.windows(2).any(|w| {
+        w[0].1 == RS::Blocked.as_str()
+            && blocked_for(&w[0].2)
+            && w[1].0.as_deref() == Some(RS::Blocked.as_str())
+            && matches!(RS::parse(&w[1].1), Some(RS::Testing | RS::Reviewing))
+    }))
 }
 
 fn short(sha: &str) -> &str {
@@ -1537,6 +1608,9 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
     // The issue read live before the reviewer's brief, and again right
     // before its task starts (Rule 14).
     let Some((goal, first)) = review_source(ctx, run, "the review").await? else { return Ok(()) };
+    if !config_check(ctx, run, facts, RS::Reviewing).await? {
+        return Ok(());
+    }
     // The reviewer's session is of level hard (ADR-049 C2).
     let Some(choice) = choose_session(ctx, run.id, None, store::ChoiceRole::Reviewer, "hard").await? else { return Ok(()) };
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Reviewing.as_str()).await? else { return Ok(()) };

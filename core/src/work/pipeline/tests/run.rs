@@ -3053,3 +3053,42 @@ async fn takeover_stops_once_when_a_joined_item_commit_is_unavailable() {
     let stopped = run1(&f).await;
     assert_eq!(stopped.run_state(), Some(RS::Blocked));
 }
+
+/// Review of the first real run, H2: a builder that adds
+/// `.claude/settings.json` blocks the run before the tests and the
+/// reviewer with a code-owned reason; the operator's retry accepts exactly
+/// that commit and the run goes on to the reviewer.
+#[tokio::test]
+async fn a_change_to_claude_settings_blocks_the_run_until_the_operator_retries() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    let hook = br#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true"}]}]}}"#;
+    build_files(&f, "a", &[(".claude/settings.json", Some(hook.as_slice())), ("a.txt", Some(b"x\n".as_slice()))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked), "{:?}", r.error);
+    assert_eq!(r.failed_stage.as_deref(), Some("testing"));
+    let why = r.error.clone().unwrap();
+    assert!(why.starts_with("repo-config-changed:") && why.contains(".claude/settings.json") && why.contains("retry"), "{why}");
+    assert!(review_tasks(&f).await.is_empty(), "no reviewer on that commit");
+    let notices: Vec<String> = sqlx::query_scalar("SELECT notice FROM run_messages WHERE notice_kind = 'blocked'").fetch_all(&f.ctx.db).await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("Claude Code or Nucleus settings") && !notices[0].contains(".claude"), "{notices:?}");
+    // The operator read it and retries: the same commit goes on.
+    super::super::run_states::retry(&f.ctx, &run1(&f).await, "cli").await.unwrap();
+    tick(&f).await;
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+    assert_eq!(review_tasks(&f).await.len(), 1);
+}
+
+#[test]
+fn configuration_paths_are_named_in_any_letter_case_and_depth() {
+    use super::super::run::config_path;
+    for p in [".claude/settings.json", ".Claude/skills/x/SKILL.md", ".mcp.json", "sub/.MCP.json", ".nucleus/.claude/skills/a", "pkg/.claude/settings.local.json"] {
+        assert!(config_path(p), "{p}");
+    }
+    for p in ["claude/settings.json", "src/mcp.json", ".mcp.json.bak", "docs/.claudeignore", "a.txt"] {
+        assert!(!config_path(p), "{p}");
+    }
+}
