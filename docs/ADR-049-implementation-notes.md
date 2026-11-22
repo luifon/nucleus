@@ -13552,17 +13552,55 @@ default. Nucleus refuses local user or file-based managed settings that
 open more domains, proxies or IPC paths, allow unsandboxed commands or
 suppress its hook.
 
-The repository's earlier vendor-document assessment cites Claude Code's
-[Sandboxing](https://code.claude.com/docs/en/sandboxing),
-[Settings](https://code.claude.com/docs/en/settings), and
-[Settings reference](https://code.claude.com/docs/en/settings-reference).
-The locally installed Claude Code describes strict allowlists this way:
-“the configured sandbox allowlist is the whole allowlist here.” The same
-binary identifies managed settings and a `--settings` file as sources of
-`allowUnsandboxedCommands: false`. The published pages were unavailable
-on this offline machine. The effective sandbox of a live Claude session,
-the treatment of remote or MDM-delivered policy and traffic to real
-registries remain unverified by a run.
+Vendor documentation checked on 2026-11-22.
+
+- “Command line sits above every file except managed,” explains [Settings
+  files and precedence](https://code.claude.com/docs/en/settings#settings-precedence).
+  Its list-merging rule means the CLI JSON alone is insufficient. With the
+  admin-required sandbox, project and local files cannot add allowed
+  domains, WebFetch domain grants, proxy ports or command exclusions.
+  The CLI's `enabled: true` outranks project, local and user booleans.
+  User settings can still add to the allowlist, so Nucleus checks the
+  selected user file for additional domains, WebFetch grants and proxy
+  settings. It also refuses incompatible local managed files. A managed
+  policy can outrank the CLI and is authoritative for its own settings.
+- “With the retry disabled, Claude Code ignores the
+  `dangerouslyDisableSandbox` parameter.” Nucleus passes
+  `allowUnsandboxedCommands: false` and `failIfUnavailable: true`. The
+  latter closes the startup fallback on the supported local environment.
+  The repository protections require Claude Code 2.1.285. Both launchers
+  now check the local executable before using it in a swarm. Nucleus also
+  refuses trusted settings that weaken isolation through nested sandboxes,
+  nested user namespaces or platform service access. [Configure the
+  sandboxed Bash tool](https://code.claude.com/docs/en/sandboxing#turn-off-the-retry-with-strict-sandbox-mode)
+- “Deny sandboxed commands access to hosts outside the allowlist instead
+  of prompting for approval.” `strictAllowlist` prevents adding domains
+  per command. With the trusted settings checks and the repository lock,
+  the operator's registry list sets the eligible DNS hosts. The vendor
+  treats an entry without a port as matching every port. [All
+  settings](https://code.claude.com/docs/en/settings-reference#sandboxnetworkstrictallowlist)
+- “The sandbox isolates shell commands and their child processes.”
+  The documentation describes a process boundary that applies to Bash
+  descendants. Detached children after the parent exits are **not
+  determined from documentation, to verify by a run on the test instance**.
+  The manually typed shell-mode prompt has its own rules and is outside
+  the Bash tool contract. [Configure the sandboxed Bash
+  tool](https://code.claude.com/docs/en/sandboxing#scope)
+
+Operator steps for the test instance
+
+1. Confirm the loaded settings sources in Claude Code's Status tab. Check
+   that no managed source, including MDM or server-managed policy, widens
+   the intended policy. Check the sandbox and its dependencies in
+   `/sandbox`. A local file check cannot attest to remote policy.
+2. Use an operator-controlled harmless test endpoint to verify the empty
+   list and one configured registry. Check that project-local settings
+   cannot add an unlisted host or switch the sandbox off, and that the
+   documented unsandboxed retry is unavailable.
+3. Verify that an ordinary local command works and that an isolated test
+   Bash child still cannot reach an unlisted test endpoint after the
+   parent exits. Record the installed Claude Code version and observations.
+   Live enforcement and registry traffic remain unverified by this run.
 
 Windowless runs end within 12 hours. A swarm Codex run gets either one
 configured provider key or its single read-only login file. OpenCode

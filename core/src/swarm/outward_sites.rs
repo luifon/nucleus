@@ -113,6 +113,7 @@ pub const SITES: &[Site] = &[
     s("core/src/claude_session.rs", "\"new-window\"", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "tokio::time::timeout(SESSION_START_MAX" }),
     s("core/src/claude_session.rs", "Command::new(\"tmux\")", 29, TMUX),
     s("core/src/claude_session.rs", "Command::new(claude_bin())", 1, Local("`claude --version`, which reaches nothing")),
+    s("core/src/claude_session.rs", "Command::new(&path)", 1, Local("the resolved Claude Code executable reports its version locally")),
     s("core/src/credential_scan/redact.rs", "Command::new(\"lsof\")", 1, PS),
     s("core/src/credential_scan/redact.rs", "Command::new(\"ps\")", 1, PS),
     s("core/src/credential_scan/redact.rs", "Command::new(\"tmux\")", 1, TMUX),

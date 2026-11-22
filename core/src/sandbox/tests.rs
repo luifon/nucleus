@@ -1266,6 +1266,10 @@ fn trusted_claude_settings_cannot_add_a_sandbox_exception() {
     assert!(check_swarm_policy_value(&json!({ "sandbox": { "network": { "allowedDomains": registries } } }), &registries).is_ok());
     for settings in [
         json!({"sandbox":{"excludedCommands":["fixture"]}}),
+        json!({"sandbox":{"allowNestedUserNamespaces":true}}),
+        json!({"sandbox":{"allowAppleEvents":true}}),
+        json!({"sandbox":{"enableWeakerNetworkIsolation":true}}),
+        json!({"sandbox":{"filesystem":{"disabled":true}}}),
         json!({"sandbox":{"allowUnsandboxedCommands":true}}),
         json!({"sandbox":{"enabled":false}}),
         json!({"sandbox":{"network":{"allowedDomains":["other.example.org"]}}}),

@@ -1036,7 +1036,10 @@ async fn launch_window(
     model_override: Option<&str>,
 ) -> Result<Option<String>> {
     let env = session_env(opts)?;
-    let bin = claude_program(opts)?;
+    let mut bin = claude_program(opts)?;
+    if opts.sandbox.as_ref().is_some_and(|spec| spec.sandbox.has_swarm_network()) {
+        bin = swarm_claude_program(&bin).await?;
+    }
     // Target the window by its server-unique id (`@N`), never by
     // `session:name`. Window names aren't unique — a stale window left
     // by a previous process (or a failed spawn) shares the chat-key
@@ -2079,6 +2082,34 @@ fn claude_program(opts: &SpawnOptions) -> Result<String> {
         Some(p) => Ok(p.checked_path()?.to_string_lossy().into_owned()),
         None => Ok(claude_bin()),
     }
+}
+
+fn supports_swarm_sandbox(version: &str) -> bool {
+    let Some(version) = version.split_whitespace().next() else { return false };
+    let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
+    parts.is_some_and(|parts| parts.len() == 3 && parts.as_slice() >= &[2, 1, 285])
+}
+
+async fn swarm_claude_program(name: &str) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = Path::new(name);
+    let path = if path.is_absolute() {
+        path.canonicalize().ok()
+    } else if path.components().count() == 1 {
+        std::env::var_os("PATH").into_iter().flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .filter(|dir| dir.is_absolute()).map(|dir| dir.join(path))
+            .find(|candidate| candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+            .and_then(|candidate| candidate.canonicalize().ok())
+    } else {
+        None
+    }.context("swarm-session-sandbox-version: cannot resolve the Claude Code executable")?;
+    let output = tokio::time::timeout(Duration::from_secs(5),
+        Command::new(&path).arg("--version").kill_on_drop(true).output()).await
+        .context("swarm-session-sandbox-version: Claude Code version check timed out")?
+        .context("swarm-session-sandbox-version: Claude Code version check failed")?;
+    anyhow::ensure!(output.status.success() && supports_swarm_sandbox(&String::from_utf8_lossy(&output.stdout)),
+        "swarm-session-sandbox-version: Claude Code 2.1.285 or later is required");
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// The `tmux new-window` arguments that start `claude` for a session: the
@@ -4454,6 +4485,13 @@ mod tests {
             let w = ws(g);
             assert!(session_permit(&args_test_opts(w.path(), vec![]), ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn the_required_sandbox_version_includes_repository_locks() {
+        assert!(!supports_swarm_sandbox("2.1.284 (Claude Code)"));
+        assert!(supports_swarm_sandbox("2.1.285 (Claude Code)"));
+        assert!(!supports_swarm_sandbox("2.1.285-dev"));
     }
 
     #[test]

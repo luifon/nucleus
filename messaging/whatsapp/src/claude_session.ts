@@ -8,7 +8,7 @@
 import { spawn, spawnSync, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -859,6 +859,25 @@ export function sessionConfigEnv(workspaceRoot: string): Record<string, string> 
  *  caller can retry with the fallback). Throws on hard spawn failure
  *  (window killed). `modelOverride` passes --model; undefined uses the
  *  configured/default model. */
+function swarmClaudeProgram(): string {
+  const program = (process.env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute)
+    .map(dir => path.join(dir, "claude")).find(candidate => {
+      try {
+        accessSync(candidate, constants.X_OK);
+        return statSync(candidate).isFile();
+      } catch { return false; }
+    });
+  if (!program) throw new Error("swarm-session-sandbox-version: cannot resolve Claude Code");
+  const bin = realpathSync(program);
+  const version = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5_000 });
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:\s|$)/.exec(version.stdout?.trim() ?? "");
+  const [major, minor, patch] = match?.slice(1).map(Number) ?? [];
+  if (version.status !== 0 || !(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 285))))) {
+    throw new Error("swarm-session-sandbox-version: Claude Code 2.1.285 or later is required");
+  }
+  return bin;
+}
+
 async function launchWindow(
   opts: SpawnOptions,
   sessionId: string,
@@ -871,12 +890,19 @@ async function launchWindow(
   // provider from its own process); the permit covers the window's
   // creation, which gets SESSION_START_MAX_MS. A refusal throws
   // SendGateWaits before any window exists.
-  const permit = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
+  const initial = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
+  let bin = "claude";
+  let permit = initial;
+  if (readSettings(opts.workspaceRoot)?.enabled) {
+    initial.release();
+    bin = swarmClaudeProgram();
+    permit = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
+  }
   // Target the window by its server-unique id (`@N`), never by
   // `session:name` — stale windows share chat-key names and tmux refuses
   // ambiguous matches (2026-06-11 DM outage). The name is cosmetic.
   const { stdout: windowIdRaw } = await Promise.race([
-    tmux(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env)),
+    tmux(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env, bin)),
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error("tmux new-window did not return within the session start's limit")), permit.maxMs).unref()),
   ]);
   const target = windowIdRaw.trim();
@@ -925,9 +951,10 @@ export function newWindowArgs(
   windowName: string,
   modelOverride: string | undefined,
   env: Record<string, string>,
+  bin = "claude",
 ): string[] {
   const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
-  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}claude ${args.map(shellQuote).join(" ")}`;
+  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}${bin === "claude" ? bin : shellQuote(bin)} ${args.map(shellQuote).join(" ")}`;
   return ["new-window", "-t", opts.tmuxSession, "-n", windowName, "-P", "-F", "#{window_id}", inner];
 }
 

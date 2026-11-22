@@ -381,6 +381,9 @@ fn check_swarm_policy_value(value: &serde_json::Value, registry_domains: &[Strin
     anyhow::ensure!(!enabled("/disableAllHooks") && !enabled("/allowManagedHooksOnly"),
         "Claude settings disable the installed approval and connector hook");
     anyhow::ensure!(!populated("/sandbox/excludedCommands") && !enabled("/sandbox/allowUnsandboxedCommands")
+        && !enabled("/sandbox/allowAppleEvents") && !enabled("/sandbox/allowNestedUserNamespaces")
+        && !enabled("/sandbox/enableWeakerNestedSandbox") && !enabled("/sandbox/enableWeakerNetworkIsolation")
+        && !enabled("/sandbox/filesystem/disabled")
         && value.pointer("/sandbox/enabled") != Some(&Value::Bool(false))
         && value.pointer("/sandbox/failIfUnavailable") != Some(&Value::Bool(false)),
         "Claude settings permit tool execution outside the required sandbox");
