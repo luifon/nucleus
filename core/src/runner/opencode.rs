@@ -1365,3 +1365,35 @@ mod linux_tests {
         }).await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[test]
+fn provider_credential_namespace_is_reserved_to_the_opencode_runner() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut dirs = ["core/src", "chores", "messaging"].map(|dir| root.join(dir)).to_vec();
+    let mut hits = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some("node_modules" | "target" | "dist" | "tests" | ".git")) {
+                    dirs.push(path);
+                }
+            } else if kind.is_file() && matches!(path.extension().and_then(|ext| ext.to_str()), Some("rs" | "ts" | "js" | "sh")) {
+                let relative = path.strip_prefix(root).unwrap();
+                if relative == std::path::Path::new("core/src/runner/opencode.rs")
+                    || entry.file_name() == "tests.rs"
+                    || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".test.ts"))
+                {
+                    continue;
+                }
+                if std::fs::read_to_string(&path).unwrap().contains("NUCLEUS_PROVIDER_") {
+                    hits.push(relative.to_path_buf());
+                }
+            }
+        }
+    }
+    assert!(hits.is_empty(), "the runner's provider credential namespace is used elsewhere: {hits:?}");
+}

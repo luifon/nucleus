@@ -12364,7 +12364,9 @@ and [linked devices](https://faq.whatsapp.com/378279804439436/?cms_platform=andr
    names the shortened intended group and every other row/path passes.
    Start the test bot from that same root; scan its QR through the phone's
    Linked devices controls. The credentials must appear only under that
-   test root's `.nucleus/whatsapp-group-auth`.
+   test root's `.nucleus/whatsapp-group-auth`. Keep the phone's linked-device
+   list open for several minutes and confirm the new device stays present
+   and receives a message in the configured test group.
 4. Run the final S14 acceptance scenarios through that group. Confirm each
    output has the correct test-instance prefix; a DM or another chat must
    produce no handled/stored input and no outgoing reply there. Stop through
@@ -13484,3 +13486,35 @@ failed their tests, including a correctly signed acknowledgement for the
 wrong serving term and publication while a record was still held. The
 host-preserving test fixture restricted TCP to loopback so tests of
 root-owned pinned tools could run against their local fakes.
+
+## Test isolation, WhatsApp group mode and the C7 fix round
+
+The Git guard and promisor tests run the product command builder in child
+test processes. The child really inherits the hostile Git variables, and
+both tests verify their removal and the installed pinned values as well as
+the repository outcome. The test-only command injection parameter is gone.
+The tmux isolation harness checks that its exact child test ran. The
+session tests check the measured notice settling and readiness timeout
+intervals, and the timezone test exercises the real environment and its
+precedence in subprocesses. The deploy move probe was removed with the
+obsolete manual move feature.
+
+The WhatsApp dispatcher and the presence, reupload and retry paths use
+the same tested boundaries as the bot. Wrapped ephemeral, view-once and
+edited text is unwrapped for label filtering. The instance check masks
+short group identifiers. For the first link, confirm on the phone that the
+device remains in the linked-device list for several minutes and that it
+receives a message in the configured test group. The socket's treatment of
+the account's own protocol traffic during first link still requires that
+live check.
+
+The Linux-only third-runner status comparison already uses the string
+representation of the status. The join `002ba6a` supplied that correction. The OpenCode preflight checks the startup
+configuration and source list. The task's writable run home might be
+read again by the real program during a turn. Loading of the working
+copy's TypeScript or package manifest by the runtime also remains unverified.
+The fake planted-configuration test covers Nucleus's environment argument
+and refusal of a differing source list. The real-program operator step
+still needs to confirm that planted project configuration is absent from
+the program's effective sources. A source inventory protects the reserved
+provider credential namespace.

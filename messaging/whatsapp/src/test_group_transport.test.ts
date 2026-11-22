@@ -7,6 +7,8 @@ import path from "node:path";
 import { instanceWhatsApp, readInstanceWhatsApp, whatsappAuthDir, TEST_GROUP_ENV } from "./instance.js";
 import { GroupAllowlist, redirectTestTarget, prepareTestGroupSend, sendToAllowedTarget,
   resolveQueuedTarget, resolveTarget, enqueueRefusal, testGroupSocketOptions, acceptsInboundTarget, acceptsRetryTarget, isTestGroupSelfMessage, type TargetConfig } from "./target_policy.js";
+import type { WAMessage } from "@whiskeysockets/baileys";
+import { withInboundMessage, sendPresenceToTarget, reuploadFromTarget, retryMessage } from "./test_group_transport.js";
 import { botTransport } from "./file_transport.js";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { OutboundDrain, OUTBOUND_MAX_ATTEMPTS } from "./outbound_drain.js";
@@ -14,6 +16,7 @@ import { buildRules } from "./secret_filter.js";
 
 const GROUP = ["12345", "g.us"].join("@");
 const FOREIGN = ["23456", "g.us"].join("@");
+const PERSONAL_JID_SUFFIX = "@s.whatsapp.net";
 const OP = ["1234", "5678"].join("");
 const OTHER = ["1234", "5679"].join("");
 const LID = ["8765", "4321"].join("");
@@ -24,7 +27,7 @@ const cfg: TargetConfig = {
   allowedChatIds: [FOREIGN], brainDumpChatIds: [FOREIGN],
   allowedGroupNames: ["Other group"], brainDumpGroupNames: ["Capture group"],
 };
-const allowed = ["dm", OP, `${OP}@s.whatsapp.net`, `${LID}@lid`, GROUP];
+const allowed = ["dm", OP, `${OP}${PERSONAL_JID_SUFFIX}`, `${LID}@lid`, GROUP];
 const denied = [OTHER, `${OTHER}@s.whatsapp.net`, FOREIGN, "Other group", "Capture group", "nobody", "status@broadcast"];
 const groups = new GroupAllowlist(cfg, [{ jid: FOREIGN, subject: "Other group" }]);
 const rules = () => buildRules("", "", "/no-home");
@@ -48,7 +51,7 @@ test("each target-policy path permits only the operator DM and exactly one group
     assert.equal(redirectTestTarget(target, cfg), want, target);
     assert.equal(resolveTarget(target, cfg, groups), want, target);
     assert.equal(await resolveQueuedTarget({ target, source: "work:1", config: cfg, groups,
-      operatorDm: () => `${OP}@s.whatsapp.net`, operatorPhone: OP, isOperator: async () => false }), want, target);
+      operatorDm: () => `${OP}${PERSONAL_JID_SUFFIX}`, operatorPhone: OP, isOperator: async () => false }), want, target);
     assert.equal(enqueueRefusal(target, cfg) === null, want !== null, target);
   }
   assert.equal(redirectTestTarget(OP, { ...cfg, testInstance: false }), null);
@@ -134,7 +137,7 @@ test("foreign inbound and test-device output are dropped before any fake storage
   assert.deepEqual(testGroupSocketOptions({ testInstance: false }), {});
   assert.equal(options.shouldIgnoreJid?.(FOREIGN), true);
   assert.equal(options.shouldIgnoreJid?.(GROUP), false);
-  for (const jid of [FOREIGN, `${OP}@s.whatsapp.net`, GROUP]) {
+  for (const jid of [FOREIGN, `${OP}${PERSONAL_JID_SUFFIX}`, GROUP]) {
     if (options.shouldIgnoreJid?.(jid)) continue;
     if (acceptsInboundTarget(cfg, jid, "operator text")) stored.push(jid);
   }
@@ -151,8 +154,10 @@ test("foreign inbound and test-device output are dropped before any fake storage
   assert.ok(source.includes("...testGroupSocketOptions(config)"));
   assert.ok(fs.readFileSync(path.join(import.meta.dirname, "send.ts"), "utf8").includes("...testGroupSocketOptions(config)"));
   const handler = source.slice(source.indexOf("async function handleMessage("));
-  assert.ok(handler.indexOf("acceptsInboundTarget") < handler.indexOf("config.discoverMode"));
-  assert.ok(handler.indexOf("acceptsInboundTarget") < handler.indexOf("bot.inbound.begin"));
+  assert.match(handler, /^async function handleMessage[^}]+withInboundMessage\(bot\.config, msg, \(chatId\) => handleAcceptedMessage/);
+  assert.match(source, /sendPresenceToTarget\(testGroupConfig, chatId,/);
+  assert.match(source, /reuploadFromTarget\(testGroupConfig, msg,/);
+  assert.match(source, /getMessage: \(key\) => retryMessage\(config, key,/);
   assert.match(source, /const accepted = messages\.filter/);
   const cleanup = source.slice(source.indexOf("async function runLegacyGroupCleanup("));
   assert.ok(cleanup.indexOf('testWhatsApp.mode === "group"') < cleanup.indexOf("cleanupLegacyGroups("));
@@ -179,4 +184,46 @@ test("auth and target settings belong to this instance and refuse linked folders
   assert.deepEqual(fs.readdirSync(outside), ["creds.json"], "nothing was created through the link");
   fs.writeFileSync(path.join(root, "nucleus.toml"), '[instance]\ntest = false\n');
   assert.throws(() => readInstanceWhatsApp(root, {}));
+});
+
+test("the dispatcher admits only input from the test group and skips labelled wrapped echoes", async () => {
+  const calls: string[] = [];
+  const receive = async (jid: string) => { calls.push(jid); };
+  const label = "[Nucleus test another-instance] reply";
+  const m = (jid: string, message: WAMessage["message"]): WAMessage =>
+    ({ key: { remoteJid: jid, fromMe: true }, message });
+  await withInboundMessage(cfg, m(FOREIGN, { conversation: "foreign" }), receive);
+  await withInboundMessage(cfg, m(GROUP, { conversation: label }), receive);
+  await withInboundMessage(cfg, m(GROUP, { ephemeralMessage: { message: { conversation: label } } }), receive);
+  await withInboundMessage(cfg, m(GROUP, { viewOnceMessage: { message: { imageMessage: { caption: label } } } }), receive);
+  await withInboundMessage(cfg, m(GROUP, { protocolMessage: { editedMessage: { extendedTextMessage: { text: label } } } }), receive);
+  await withInboundMessage(cfg, m(GROUP, { conversation: "operator input" }), receive);
+  assert.deepEqual(calls, [GROUP]);
+});
+
+test("presence redirects the operator and refuses every foreign destination", async () => {
+  const calls: string[] = [];
+  const send = async (jid: string) => { calls.push(jid); };
+  await sendPresenceToTarget(cfg, `${OP}${PERSONAL_JID_SUFFIX}`, send);
+  await sendPresenceToTarget(cfg, FOREIGN, send);
+  await sendPresenceToTarget(cfg, OTHER, send);
+  assert.deepEqual(calls, [GROUP]);
+});
+
+test("the current socket only reuploads admitted media", async () => {
+  const original = { key: { remoteJid: GROUP }, message: { imageMessage: { caption: "operator" } } };
+  let calls = 0;
+  const reupload = async () => { calls++; return original; };
+  await assert.rejects(reuploadFromTarget(cfg, { ...original, key: { remoteJid: FOREIGN } }, reupload));
+  assert.equal(await reuploadFromTarget(cfg, original, reupload), original);
+  assert.equal(calls, 1);
+});
+
+test("retry only returns its own visibly tagged message from the selected group", async () => {
+  const labelled = { conversation: "[Nucleus test this-instance] reply" };
+  const plain = { conversation: "live reply" };
+  assert.equal(await retryMessage(cfg, { remoteJid: FOREIGN }, () => ({ jid: FOREIGN, message: labelled })), undefined);
+  assert.equal(await retryMessage(cfg, { remoteJid: GROUP }, () => ({ jid: FOREIGN, message: labelled })), undefined);
+  assert.equal(await retryMessage(cfg, { remoteJid: GROUP }, () => ({ jid: GROUP, message: plain })), undefined);
+  assert.equal(await retryMessage(cfg, { remoteJid: GROUP }, () => ({ jid: GROUP, message: labelled })), labelled);
 });

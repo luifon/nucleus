@@ -359,16 +359,27 @@ mod tests {
     /// local read start the promisor's transport.
     #[tokio::test]
     async fn an_inherited_variable_and_a_per_protocol_allowance_start_no_transport() {
+        use crate::work::git::{GIT_TEST_ROOT, assert_cleared_git_environment, inherited_git_case};
+        if let Some(root) = std::env::var_os(GIT_TEST_ROOT) {
+            let root = std::path::PathBuf::from(root);
+            let ws = root.join("ws");
+            let marker = root.join("upload-pack-ran");
+            let mut cmd = crate::work::git::git_command(&ws, &[], &["ls-tree", "-r", "HEAD"], &[]).unwrap();
+            assert_cleared_git_environment(&cmd);
+            let output = cmd.output().await.unwrap();
+            assert!(!output.status.success(), "the missing tree is not fetched");
+            assert!(!marker.exists(), "the promisor's upload-pack was started");
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let (ws, marker) = promisor_workspace(&root);
         sh(&ws, "git config protocol.file.allow always && git config protocol.allow always");
-        // Inject the inherited value before the real command builder
-        // sanitises it. Sibling fixture commands never see this variable.
-        let mut cmd = crate::work::git::git_command_inherited(&ws, &[], &["ls-tree", "-r", "HEAD"], &[], None, &[("GIT_NO_LAZY_FETCH", "1")]).unwrap();
-        let out = cmd.output().await.unwrap();
-        assert!(!out.status.success(), "the missing tree is not fetched");
-        assert!(!marker.exists(), "the promisor's upload-pack was started");
+        std::fs::create_dir(root.join("live")).unwrap();
+        sh(&root.join("live"), "git init -q && git -c user.name=T -c user.email=t@example.invalid commit -q --allow-empty -m poison");
+        assert_eq!(ws, root.join("ws"));
+        assert_eq!(marker, root.join("upload-pack-ran"));
+        inherited_git_case("work::publish::tests::an_inherited_variable_and_a_per_protocol_allowance_start_no_transport", &root);
     }
 
     /// Review P5-02: the pipeline's no-git check and the script's normal mode

@@ -132,8 +132,12 @@ fn test_group_auth_safe(root: &Path) -> bool {
 }
 
 fn short_test_group(group: &str) -> String {
-    let head=group.split('@').next().unwrap_or("");
-    format!("{}…{}@g.us",&head[..head.len().min(3)],&head[head.len().saturating_sub(4)..])
+    let head = group.split('@').next().unwrap_or("");
+    let count = head.chars().count();
+    let prefix: String = head.chars().take(if count >= 12 { 3 } else { 0 }).collect();
+    let tail = count.saturating_sub(1).min(4);
+    let suffix: String = head.chars().skip(count - tail).collect();
+    format!("{prefix}…{suffix}@g.us")
 }
 
 /// True when `<root>/nucleus.toml` sets `[instance] test = true`, or exists
@@ -2072,5 +2076,22 @@ mod whatsapp_group_tests {
         assert!(!report(&i).passes(),"a linked credential also refuses");
         std::fs::remove_file(&credential).unwrap();std::fs::hard_link(&outside,&credential).unwrap();
         assert!(!report(&i).passes(),"a credential must not share the live file's inode");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shortened_test_group_never_displays_the_whole_short_id() {
+    let group_suffix = "@g.us";
+    for (id, masked) in [
+        ("12345", "…2345"),
+        ("123", "…23"),
+        ("1", "…"),
+        ("123456789012", "123…9012"),
+    ] {
+        assert_eq!(
+            short_test_group(&format!("{id}{group_suffix}")),
+            format!("{masked}{group_suffix}")
+        );
     }
 }

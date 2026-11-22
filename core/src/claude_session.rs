@@ -2142,7 +2142,10 @@ async fn wait_out_auto_mode_notice(target: &str, appear: Duration, settle: Durat
             last_change = Instant::now();
         }
         if seen && last_change.elapsed() >= settle {
-            #[cfg(test)] tests::start_event("auto-settled");
+            #[cfg(test)] {
+                *tests::AUTO_STILL.lock().unwrap() = Some(last_change.elapsed());
+                tests::start_event("auto-settled");
+            }
             return Ok(true);
         }
         if !seen && start.elapsed() >= appear {
@@ -3051,7 +3054,10 @@ async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
         last_pane = pane;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    #[cfg(test)] tests::start_event("ready-timeout");
+    #[cfg(test)] {
+        *tests::READY_WAITED.lock().unwrap() = Some(start.elapsed());
+        tests::start_event("ready-timeout");
+    }
     // The screen goes to the local log only (review R2): it can hold an
     // account, a URL with a credential or restored conversation text.
     tracing::warn!(
@@ -4202,6 +4208,8 @@ mod tests {
     }
 
 
+    pub(super) static AUTO_STILL: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+    pub(super) static READY_WAITED: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
     static START_EVENTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     pub(super) fn start_event(event: &'static str) {
         START_EVENTS.lock().unwrap().push(event);
@@ -4244,6 +4252,8 @@ mod tests {
         let _ = cleanup.arg("kill-server").output();
         let output = std::fs::read_to_string(dir.path().join("test.log")).unwrap();
         assert!(status.is_some_and(|s|s.success()), "waiting for isolated tmux test {name} (180-second safety limit):\n{output}");
+        assert!(output.contains("test result: ok. 1 passed"), "isolated tmux case {name} did not run exactly one test:
+{output}");
         true
     }
 
@@ -4531,9 +4541,11 @@ mod tests {
         let session = format!("nucleus-test-runner-unk-{}", std::process::id());
         let screen = "Choose the credential to use:\n  1. account-a SECRET_SENTINEL\n  2. account-b";
         let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
-        o.ready_timeout = Duration::from_millis(800);
+        let timeout = Duration::from_millis(800);
+        o.ready_timeout = timeout;
         let e = Session::spawn(o).await.err().expect("the start must fail");
         assert!(START_EVENTS.lock().unwrap().contains(&"ready-timeout"), "the unknown screen exhausted readiness");
+        assert!(READY_WAITED.lock().unwrap().is_some_and(|actual| actual >= timeout), "readiness ended before its configured timeout");
         assert!(matches!(crate::runner::start_error(&e), Some(StartError::NotReady { .. })), "{e:#}");
         // Review R2: no screen text in the error chain (what reminders,
         // tasks, the node daemon and the logs of their callers show and
@@ -4622,6 +4634,8 @@ mod tests {
             } else {
                 assert!(pane.contains("Auto mode lets"), "returned before the notice");
                 assert_eq!(events, ["auto-enter", "auto-seen", "auto-settled"], "notice appeared and settled before return");
+                assert!(AUTO_STILL.lock().unwrap().is_some_and(|actual| actual >= AUTO_NOTICE_SETTLE),
+                    "the last screen update must be at least one second before return");
             }
             // Retain the original input-observation settling interval; it
             // is not a wall-clock assertion about the runner's speed.
@@ -4906,10 +4920,30 @@ mod tests {
         assert_eq!(d.as_secs(), 24 * 3600);
     }
 
-    /// nucleus_tz honors NUCLEUS_TZ when set, falls back to UTC otherwise.
-    /// Uses explicit environment values; no sibling test observes a temporary timezone.
+    /// Run the production environment reader in a child so no other test
+    /// observes a changed timezone.
     #[test]
     fn nucleus_tz_reads_env() {
+        const CASE: &str = "NUCLEUS_TEST_TIMEZONE_CASE";
+        if let Ok(expected) = std::env::var(CASE) {
+            assert_eq!(nucleus_tz().name(), expected);
+            return;
+        }
+        for (primary, fallback, expected) in [
+            (Some("Europe/Berlin"), "Europe/London", "Europe/Berlin"),
+            (None, "Europe/London", "Europe/London"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "claude_session::tests::nucleus_tz_reads_env", "--test-threads=1"])
+                .env(CASE, expected).env("TZ", fallback).env_remove("NUCLEUS_TZ");
+            if let Some(primary) = primary {
+                cmd.env("NUCLEUS_TZ", primary);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        }
         assert_eq!(nucleus_tz_from([Some("Europe/Berlin".into()), None]), chrono_tz::Europe::Berlin);
         assert_eq!(nucleus_tz_from([None, None]), chrono_tz::UTC);
         assert_eq!(nucleus_tz_from([Some("invalid".into()), Some("Europe/Berlin".into())]), chrono_tz::Europe::Berlin);

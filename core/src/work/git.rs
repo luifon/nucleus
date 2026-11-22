@@ -353,12 +353,6 @@ fn network_remote<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// network subcommand to a remote that is not a local path is refused
 /// without one.
 fn git_command_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>) -> Result<tokio::process::Command> {
-    git_command_inherited(cwd, pre, args, env, net, &[])
-}
-
-/// Inject inherited values before the normal builder sanitises them. Tests
-/// use a child's environment, never the process-wide environment.
-pub(super) fn git_command_inherited(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>, inherited: &[(&str, &str)]) -> Result<tokio::process::Command> {
     check_live_folders(cwd, pre, args, env)?;
     // The test instance's spawn guard stays first (Pin::start), then the
     // send gate's permit (package S3).
@@ -369,9 +363,7 @@ pub(super) fn git_command_inherited(cwd: &Path, pre: &[String], args: &[&str], e
     // The environment, in this order (review P5-01): every inherited `GIT_*`
     // variable is removed first, then the final values are set, so an
     // inherited variable can never remove one of them.
-    for (key, value) in inherited { cmd.env(key, value); }
-    clear_inherited_git(&mut cmd, std::env::vars_os().map(|(key,_)|key)
-        .chain(inherited.iter().map(|(key,_)|std::ffi::OsString::from(key))));
+    clear_inherited_git(&mut cmd, std::env::vars_os().map(|(key, _)| key));
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -398,9 +390,7 @@ pub(super) fn git_command_inherited(cwd: &Path, pre: &[String], args: &[&str], e
     Ok(cmd)
 }
 
-/// Clear only the child's inherited Git environment. The iterator also
-/// lets the security test inject a hostile environment without mutating
-/// the test binary's environment (and unrelated fixture commands).
+/// Remove every inherited Git setting before installing the pinned settings.
 fn clear_inherited_git(cmd: &mut tokio::process::Command, keys: impl Iterator<Item = std::ffi::OsString>) {
     for key in keys {
         if key.to_string_lossy().starts_with("GIT_") { cmd.env_remove(key); }
@@ -2548,8 +2538,52 @@ pub async fn run_command(
 }
 
 #[cfg(test)]
+pub(super) use tests::{assert_cleared_git_environment, inherited_git_case, GIT_TEST_ROOT};
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(in crate::work) const GIT_TEST_ROOT: &str = "NUCLEUS_TEST_INHERITED_GIT_ROOT";
+
+    pub(in crate::work) fn inherited_git_case(test: &str, root: &Path) {
+        let poison = root.join("live");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env(GIT_TEST_ROOT, root)
+            .env("GIT_WORK_TREE", &poison)
+            .env("GIT_DIR", poison.join(".git"))
+            .env("GIT_COMMON_DIR", poison.join(".git"))
+            .env("GIT_INDEX_FILE", poison.join("foreign-index"))
+            .env("GIT_CONFIG_GLOBAL", poison.join("foreign-config"))
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.worktree")
+            .env("GIT_CONFIG_VALUE_0", &poison)
+            .env("GIT_OBJECT_DIRECTORY", poison.join(".git/objects"))
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", poison.join(".git/objects"))
+            .env("GIT_CONFIG_NOSYSTEM", "0")
+            .env("GIT_NO_LAZY_FETCH", "0")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{test}: {stdout}{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    pub(in crate::work) fn assert_cleared_git_environment(command: &tokio::process::Command) {
+        let cmd = command.as_std();
+        let vars: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES"]
+        {
+            assert!(std::env::var_os(name).is_some(), "{name} must exist in the test process");
+            assert_eq!(vars.get(std::ffi::OsStr::new(name)), Some(&None), "the pinned Git start must remove {name}");
+        }
+        for (name, expected) in [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_NO_LAZY_FETCH", "1")] {
+            let child_value = vars.get(std::ffi::OsStr::new(name)).copied().flatten();
+            assert_eq!(child_value, Some(std::ffi::OsStr::new(expected)), "{name} must take its pinned value");
+        }
+    }
 
     /// A checkout one level inside temporary folder `d`, so the command
     /// record beside it (`<checkout>.command`) is removed with `d`.
@@ -2609,6 +2643,17 @@ mod tests {
     /// removed.
     #[tokio::test]
     async fn the_guard_sees_every_way_into_a_live_folder() {
+        if let Some(root) = std::env::var_os(GIT_TEST_ROOT) {
+            let root = PathBuf::from(root);
+            let safe = root.join("safe");
+            add_live_folders([root.join("live")]);
+            let mut command = git_command_net(&safe, &[], &["rev-parse", "--show-toplevel"], &[], None).unwrap();
+            assert_cleared_git_environment(&command);
+            let output = command.output().await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(Path::new(String::from_utf8_lossy(&output.stdout).trim()).canonicalize().unwrap(), safe);
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         for dir in ["live", "safe", "linked"] {
@@ -2638,11 +2683,7 @@ mod tests {
         std::process::Command::new("git").arg("--git-dir").arg(safe.join(".git")).args(["config", "--unset", "core.worktree"]).status().unwrap();
         std::fs::create_dir_all(root.join("live/sub")).unwrap();
         assert!(refused(git(&root.join("live/sub"), &["status"]).await.unwrap_err()), "discovery from below the live folder");
-        // Inherited GIT_DIR does not reach git.
-        let mut cmd = git_command_inherited(&safe, &[], &["rev-parse", "--show-toplevel"], &[], None, &[("GIT_WORK_TREE", &live_s)]).unwrap();
-        let o = cmd.output().await.unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        assert_eq!(Path::new(String::from_utf8_lossy(&o.stdout).trim()).canonicalize().unwrap(), safe);
+        inherited_git_case("work::git::tests::the_guard_sees_every_way_into_a_live_folder", &root);
     }
 
     /// Review P9-03: a background process of the command ends when the

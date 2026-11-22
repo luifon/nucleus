@@ -102,7 +102,8 @@ import { JobStore, JOBS_TMUX_SESSION, startJob, withQuickWindow } from "./jobs.j
 import { DocStore } from "./docstore.js";
 import { makeVaultManifestHook } from "./docstore_vault.js";
 import { transcribe } from "./transcribe.js";
-import { testGroupSocketOptions, redirectTestTarget, acceptsInboundTarget, acceptsRetryTarget, isTestGroupSelfMessage, GroupAllowlist, pickOperatorDm, resolveQueuedTarget } from "./target_policy.js";
+import { extractText, reuploadFromTarget, retryMessage, sendPresenceToTarget, withInboundMessage } from "./test_group_transport.js";
+import { testGroupSocketOptions, acceptsInboundTarget, isTestGroupSelfMessage, GroupAllowlist, pickOperatorDm, resolveQueuedTarget } from "./target_policy.js";
 import { handleBrainDump, sweepExpiredPlans, type BraindumpDeps } from "./braindump_flow.js";
 import {
   CHAT_KEY,
@@ -152,19 +153,18 @@ let testGroupConfig: Config | null = null;
  *  Handlers that outlive a reconnect (a long transcription, the plan
  *  sweep) must not use the socket they were created with. */
 async function livePresence(state: "recording" | "composing" | "paused" | "available" | "unavailable", chatId: string): Promise<void> {
-  const target = testGroupConfig ? redirectTestTarget(chatId, testGroupConfig) : chatId;
-  if (target) await wa.sendPresence(liveSock, socketGate, state, target);
+  await sendPresenceToTarget(testGroupConfig, chatId, (target) =>
+    wa.sendPresence(liveSock, socketGate, state, target));
 }
 
 /** Media re-upload request (an expired media URL) on the current
  *  connection. */
 function liveReupload(msg: WAMessage): Promise<WAMessage> {
-  if (testGroupConfig && !acceptsInboundTarget(testGroupConfig, msg.key.remoteJid, extractText(msg))) {
-    return Promise.reject(new Error("test group transport refused a foreign reupload"));
-  }
-  const sock = liveSock;
-  if (!sock) return Promise.reject(new Error("Connection Closed (no live socket)"));
-  return wa.reuploadMedia(sock, socketGate, msg);
+  return reuploadFromTarget(testGroupConfig, msg, () => {
+    const sock = liveSock;
+    if (!sock) return Promise.reject(new Error("Connection Closed (no live socket)"));
+    return wa.reuploadMedia(sock, socketGate, msg);
+  });
 }
 
 // Synchronous destination — no worker-thread buffering. Logs appear in stdout
@@ -928,12 +928,7 @@ async function connect(bot: Bot): Promise<void> {
     logger: baileysLogger as any,
     // Retry requests for our messages are answered from the stored content;
     // undefined (not stored) leaves the retry unanswered.
-    getMessage: async (key) => {
-      const stored = sent.lookup(key.id);
-      if (!stored || !acceptsRetryTarget(config, key.remoteJid, stored.jid,
-          extractText({ message: stored.message } as WAMessage))) return undefined;
-      return stored.message;
-    },
+    getMessage: (key) => retryMessage(config, key, (id) => sent.lookup(id)),
     msgRetryCounterCache,
     ...(readSettings(config.workspaceRoot)?.enabled?{connectTimeoutMs:readSettings(config.workspaceRoot)!.whatsappConnectTimeoutMs}:{}),
   },(maxMs,key)=>swarmPermit(config.workspaceRoot,roleClock,maxMs,key),readSettings(config.workspaceRoot)?.whatsappConnectTimeoutMs??30_000);
@@ -1104,7 +1099,7 @@ async function connect(bot: Bot): Promise<void> {
       const accepted = [];
       for (const message of messages) {
         const jid = message.key.remoteJid;
-        const body = extractText(message);
+        const body = extractText(message, config.testWhatsApp.mode === "group");
         if (!jid || !message.key.id || !acceptsInboundTarget(config, jid, body)) continue;
         if (message.key.fromMe && !isTestGroupSelfMessage(config, jid, true, body)) continue;
         if (chatType(jid) === "group" && !isTestGroupSelfMessage(config, jid, message.key.fromMe, body)
@@ -1117,7 +1112,7 @@ async function connect(bot: Bot): Promise<void> {
       return;
     }
     if (type !== "notify") return;
-    const accepted = messages.filter((m) => acceptsInboundTarget(config, m.key.remoteJid, extractText(m)));
+    const accepted = messages.filter((m) => acceptsInboundTarget(config, m.key.remoteJid, extractText(m, config.testWhatsApp.mode === "group")));
     // Filter before any logging, LID lookup, stamping or database write.
     for (const [m, a] of stampBatch(accepted, (x) => x.messageTimestamp)) arrivals.set(m, a);
     for (const msg of accepted) {
@@ -1333,10 +1328,11 @@ async function isSenderAllowed(
 }
 
 async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<void> {
-  const { config, store } = bot;
-  const chatId = msg.key.remoteJid;
-  if (!chatId || !acceptsInboundTarget(config, chatId, extractText(msg))) return;
+  await withInboundMessage(bot.config, msg, (chatId) => handleAcceptedMessage(sock, msg, bot, chatId));
+}
 
+async function handleAcceptedMessage(sock: WASocket, msg: WAMessage, bot: Bot, chatId: string): Promise<void> {
+  const { config, store } = bot;
   if (config.discoverMode) {
     const preview = extractText(msg).slice(0, 80);
     log.info({ chatId, fromMe: msg.key.fromMe, preview }, "whatsapp: [discover]");
@@ -1760,18 +1756,6 @@ export function configurePersona(displayName: string): void {
  *  implementation, bound to the boot-time persona. */
 function formatReply(body: string): string {
   return sharedFormatReply(body, personaDisplayName);
-}
-
-function extractText(msg: WAMessage): string {
-  const m = msg.message;
-  if (!m) return "";
-  if (m.conversation) return m.conversation;
-  if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
-  if (m.imageMessage?.caption) return m.imageMessage.caption;
-  if (m.videoMessage?.caption) return m.videoMessage.caption;
-  const document = m.documentMessage ?? m.documentWithCaptionMessage?.message?.documentMessage;
-  if (document?.caption) return document.caption;
-  return "";
 }
 
 main().catch((e) => {

@@ -93,6 +93,8 @@ while time.monotonic()<end:
                                 os.killpg(child.pid, signal.SIGKILL)
                                 child.wait()
                                 raise
+                        if code == 0 and name not in command_cases and 'test result: ok. 1 passed' not in log.read_text(errors="replace"):
+                            code = 1
                         row = dict(phase=phase, name=name, iteration=iteration, code=code,
                                    seconds=round(time.monotonic()-started, 3))
                         results.append(row)
