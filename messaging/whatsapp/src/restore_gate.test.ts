@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -144,4 +145,29 @@ test("every write to a shared database checks the role, with a bound of one seco
   }
   db.close();
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("F6 F8 both obsolete roles refuse start; an unset role retains the old behavior", () => {
+  const ws=fs.mkdtempSync(path.join(os.tmpdir(),"wa-role-"));
+  try {
+    for (const role of ["control","node", ""]) {
+      fs.writeFileSync(path.join(ws,".env"),`NUCLEUS_MACHINE_ROLE=${role}\n`);
+      assert.match(gateClosed(ws) ?? "",/LegacyMachineRole.*NUCLEUS_MACHINE_ROLE is no longer used/);
+    }
+    fs.writeFileSync(path.join(ws,".env"),"");
+    assert.equal(gateClosed(ws),null);
+  } finally {fs.rmSync(ws,{recursive:true,force:true});}
+});
+
+test("F6 F8 an obsolete process environment is refused even without a workspace setting",()=>{
+  const ws=fs.mkdtempSync(path.join(os.tmpdir(),"wa-env-role-"));
+  try {
+    for (const role of ["control","node",""]) {
+      const child=spawnSync(process.execPath,["--import","tsx","--input-type=module","-e",
+        `import {gateClosed} from './src/restore_gate.ts'; console.log(gateClosed(${JSON.stringify(ws)}));`],
+        {cwd:new URL("..",import.meta.url),env:{...process.env,NUCLEUS_MACHINE_ROLE:role},encoding:"utf8",timeout:10000});
+      assert.equal(child.status,0,child.stderr);
+      assert.match(child.stdout,/LegacyMachineRole.*NUCLEUS_MACHINE_ROLE is no longer used/);
+    }
+  } finally {fs.rmSync(ws,{recursive:true,force:true});}
 });

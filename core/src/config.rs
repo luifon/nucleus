@@ -3041,6 +3041,8 @@ pub struct SwarmConfig {
     #[serde(default)]
     pub whatsapp_node_bin: Option<String>,
     #[serde(default = "d_swarm_notice_after")]
+    pub decider_outage_clear_hold: String,
+    #[serde(default = "d_swarm_notice_after")]
     pub return_notice_after: String,
     #[serde(default = "d_swarm_notice_after")]
     pub first_down_notice_after: String,
@@ -3345,6 +3347,7 @@ pub const SWARM_LONG_ACT_MAX: std::time::Duration = std::time::Duration::from_se
 
 impl SwarmConfig {
     pub fn timing(&self) -> Result<SwarmTiming> {
+        parse_duration(&self.decider_outage_clear_hold)?;
         parse_duration(&self.return_notice_after)?;
         parse_duration(&self.first_down_notice_after)?;
         parse_duration(&self.tailnet_status_timeout)?;
@@ -3680,6 +3683,7 @@ impl Settings {
     pub fn load() -> Result<Self> {
         use figment::providers::Format;
         let _ = dotenvy::dotenv();
+        crate::restore_gate::refuse_legacy_machine_role(None)?;
         if let Ok(text) = std::fs::read_to_string("nucleus.toml") {
             reject_pre_rename_work_config(&text)?;
         }

@@ -43,12 +43,20 @@ DOMAIN="gui/$(id -u)"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 
 # Load .env if present so NUCLEUS_LAUNCHD_PREFIX is visible without manual export.
+refuse_legacy_role() {
+  if [ "${NUCLEUS_MACHINE_ROLE+x}" = x ]; then
+    echo "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here" >&2
+    exit 2
+  fi
+}
+refuse_legacy_role
 if [ -f "$WORKSPACE_ROOT/.env" ]; then
   set -a
   # shellcheck disable=SC1091
   source "$WORKSPACE_ROOT/.env"
   set +a
 fi
+refuse_legacy_role
 
 # shellcheck source=tools/deploy/workspace-root.sh
 . "$WORKSPACE_ROOT/tools/deploy/workspace-root.sh"
@@ -100,12 +108,7 @@ install_caddy() {
   local rc=0
   "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null || rc=$?
   if [ "$rc" = 3 ]; then
-    # No site is configured; the loaded Caddy (KeepAlive) goes too.
-    if [ -f "$CADDY_SYS" ]; then
-      echo "removing ${PREFIX}.caddy: this node serves no Caddy site — sudo required"
-      sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true
-      sudo rm -f "$CADDY_SYS"
-    fi
+    echo "no site settings: existing Caddy configuration and service kept"
     return 0
   elif [ "$rc" != 0 ]; then
     echo "  caddy config generation failed (exit $rc; is tailscale up?) — perimeter not reloaded, the old files are unchanged"
@@ -258,8 +261,7 @@ if [ "$DRY_RUN" = 1 ]; then
   fi
   if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; } && caddy_configured; then
     if [ -z "${NUCLEUS_PUBLIC_URL:-}${NUCLEUS_LOGINS_PUBLIC_URL:-}${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
-      [ -f "$CADDY_SYS" ] && echo "would remove $CADDY_SYS (sudo launchctl bootout + rm: no site is configured)"
-      [ -f "$WORKSPACE_ROOT/tools/caddy/Caddyfile" ] && echo "would delete $WORKSPACE_ROOT/tools/caddy/Caddyfile"
+      echo "no site settings: existing Caddy configuration and service kept"
     else
       echo "would re-render the Caddy perimeter (tools/caddy/install.sh) and overwrite $CADDY_SYS (sudo)"
     fi

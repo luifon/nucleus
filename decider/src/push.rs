@@ -12,71 +12,219 @@ use swarm_proto::{
     wire::{Observation, Problem, Report, Signed, Subscribe},
 };
 
-/// Persistent problem identity; absence closes it, a recurrence gets a new
-/// sequence key. This does not participate in the election.
-pub fn observe(s: &mut StateFile, r: &Report, now: i64, recent: Duration) {
+pub const PROBLEM_KINDS: &[&str] = &[
+    "link-device",
+    "renew-tailnet-key",
+    "backup",
+    "offsite-backup",
+    "generations",
+    "disk",
+    "jobs",
+    "ticks",
+    "whatsapp",
+    "approvals",
+    "blocked",
+    "first-down",
+    "no-primary",
+];
+/// A condition ends only after fresh evidence has kept it clear for its hold.
+/// Producer episode IDs deliberately do not enter this identity.
+fn problem(
+    s: &mut StateFile,
+    node: &str,
+    kind: &str,
+    active: bool,
+    seq: u64,
+    now: i64,
+    since: i64,
+    hold: Duration,
+    max_clear_gap: Duration,
+) -> Option<crate::state::NoticeProblem> {
+    let index = s
+        .notice_problems
+        .iter()
+        .position(|p| p.node == node && p.kind == kind);
+    if let Some(i) = index {
+        let p = &mut s.notice_problems[i];
+        let complete = p
+            .clear_since_wall
+            .zip(p.last_clear_wall)
+            .is_some_and(|(start, last)| {
+                last.saturating_sub(start) >= hold.as_millis() as i64
+                    && now.saturating_sub(last) <= max_clear_gap.as_millis() as i64
+            });
+        if complete {
+            s.notice_problems.remove(i);
+        } else if active {
+            p.clear_since_wall = None;
+            p.last_clear_wall = None;
+            return Some(p.clone());
+        } else {
+            if p.last_clear_wall
+                .is_none_or(|last| now.saturating_sub(last) > max_clear_gap.as_millis() as i64)
+            {
+                p.clear_since_wall = Some(now);
+            }
+            p.last_clear_wall = Some(now);
+            if p.clear_since_wall
+                .is_some_and(|start| now.saturating_sub(start) >= hold.as_millis() as i64)
+            {
+                s.notice_problems.remove(i);
+            }
+            return None;
+        }
+    }
+    if !active {
+        return None;
+    }
+    let p = crate::state::NoticeProblem {
+        node: node.into(),
+        kind: kind.into(),
+        seq,
+        key: if node == "decider" && kind == "no-primary" {
+            s.last_working_key
+                .clone()
+                .unwrap_or_else(|| format!("{node}:{seq}"))
+        } else if kind == "approvals" {
+            s.approval_review
+                .as_ref()
+                .filter(|r| r.primary == node)
+                .map(|r| format!("{node}:takeover:{}", r.term))
+                .unwrap_or_else(|| format!("{node}:{seq}"))
+        } else {
+            format!("{node}:{seq}")
+        },
+        since_wall: since,
+        clear_since_wall: None,
+        last_clear_wall: None,
+    };
+    s.notice_problems.push(p.clone());
+    Some(p)
+}
+fn identity(p: &crate::state::NoticeProblem) -> String {
+    p.key.clone()
+}
+
+/// Durable minimal identity, with the full report held only in memory.
+pub fn observe(s: &mut StateFile, r: &Report, now: i64, cfg: &crate::config::Config) {
     if r.state.working {
         s.last_working_wall = Some(now);
         s.last_working_key = Some(format!("{}:{}", r.node, r.seq));
+        problem(
+            s,
+            "decider",
+            "no-primary",
+            false,
+            r.seq,
+            now,
+            now,
+            cfg.clear_hold("no-primary"),
+            cfg.timing.takeover_after,
+        );
     }
-    let previous = s
-        .observations
-        .iter()
-        .find(|o| o.report.node == r.node)
-        .cloned();
-    let problems = r
-        .operator
-        .alerts
-        .iter()
-        .take(16)
-        .map(|kind| {
-            previous
-                .as_ref()
-                .filter(|o| {
-                    o.report.operator.episodes.iter().find(|e| &e.kind == kind)
-                        == r.operator.episodes.iter().find(|e| &e.kind == kind)
-                })
-                .and_then(|o| o.problems.iter().find(|p| &p.kind == kind))
-                .cloned()
-                .unwrap_or_else(|| Problem {
-                    kind: *kind,
-                    key: format!("{}:{}", r.node, r.seq),
-                    since_wall: now,
-                })
-        })
-        .collect();
-    let return_since_wall = r.operator.return_id.as_ref().map(|id| {
-        previous
-            .as_ref()
-            .filter(|o| o.report.operator.return_id.as_ref() == Some(id))
-            .and_then(|o| o.return_since_wall)
-            .unwrap_or(r.operator.return_started_wall.unwrap_or(now))
-    });
-    let down_since_wall = if r.state.working {
-        None
-    } else {
-        Some(
-            previous
-                .as_ref()
-                .and_then(|o| o.down_since_wall)
-                .unwrap_or(now),
-        )
-    };
-    s.observations.retain(|o| o.report.node != r.node);
-    s.observations.push(Observation {
-        report: r.clone(),
-        received_wall: now,
-        problems,
-        down_since_wall,
-        return_since_wall,
-    });
-    for o in &mut s.observations {
-        if now.saturating_sub(o.received_wall) >= recent.as_millis() as i64
-            && o.down_since_wall.is_none()
-        {
-            o.down_since_wall = Some(o.received_wall + recent.as_millis() as i64);
+    let mut problems = vec![];
+    let review_needed = s
+        .approval_review
+        .as_ref()
+        .is_some_and(|review| review.primary == r.node && review.pending != Some(0));
+    for kind in swarm_proto::wire::ALERT_KINDS {
+        let active = r.operator.alerts.contains(kind)
+            && (*kind != swarm_proto::wire::AlertKind::Approvals || review_needed);
+        if r.operator.unknown_alerts.contains(kind) && !active {
+            if let Some(p) = s
+                .notice_problems
+                .iter_mut()
+                .find(|p| p.node == r.node && p.kind == kind.word())
+            {
+                p.clear_since_wall = None;
+                p.last_clear_wall = None;
+            }
+            continue;
+        }
+        if let Some(p) = problem(
+            s,
+            &r.node,
+            kind.word(),
+            active,
+            r.seq,
+            now,
+            now,
+            cfg.clear_hold(kind.word()),
+            cfg.timing.takeover_after,
+        ) {
+            problems.push(Problem {
+                kind: *kind,
+                key: identity(&p),
+                since_wall: p.since_wall,
+            });
         }
     }
+    let had_return = s
+        .notice_problems
+        .iter()
+        .any(|p| p.node == r.node && p.kind == "blocked");
+    if r.operator.return_unknown {
+        if let Some(p) = s
+            .notice_problems
+            .iter_mut()
+            .find(|p| p.node == r.node && p.kind == "blocked")
+        {
+            p.clear_since_wall = None;
+            p.last_clear_wall = None;
+        }
+    }
+    let mut returning = if r.operator.return_unknown {
+        None
+    } else {
+        problem(
+            s,
+            &r.node,
+            "blocked",
+            r.operator.return_id.is_some(),
+            r.seq,
+            now,
+            r.operator.return_started_wall.unwrap_or(now),
+            cfg.clear_hold("blocked"),
+            cfg.timing.takeover_after,
+        )
+    };
+    if !had_return {
+        if let (Some(p), Some(id)) = (&mut returning, &r.operator.return_id) {
+            if id
+                .split_once('-')
+                .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<i64>().is_ok())
+            {
+                p.key = id.clone();
+                if let Some(saved) = s
+                    .notice_problems
+                    .iter_mut()
+                    .find(|v| v.node == r.node && v.kind == "blocked")
+                {
+                    saved.key = id.clone();
+                }
+            }
+        }
+    }
+    let mut report = r.clone();
+    report
+        .operator
+        .alerts
+        .retain(|kind| *kind != swarm_proto::wire::AlertKind::Approvals || review_needed);
+    report.operator.return_id = returning.as_ref().map(identity);
+    // This field is owned by the decider, never by the reporting node.
+    report.operator.approval_review = s
+        .approval_review
+        .as_ref()
+        .filter(|a| a.primary == r.node)
+        .cloned();
+    s.observations.retain(|o| o.report.node != r.node);
+    s.observations.push(Observation {
+        report,
+        received_wall: now,
+        problems,
+        down_since_wall: None,
+        return_since_wall: returning.map(|p| p.since_wall),
+    });
     if s.history.iter().any(|h| h.primary.is_some()) {
         if let Some(first) = s
             .list
@@ -102,10 +250,44 @@ pub fn observe(s: &mut StateFile, r: &Report, now: i64, recent: Duration) {
             });
         }
     }
-    // Never emit for an unknown pre-election node. Once the swarm served,
-    // the first configured node's missing report is an observable outage.
+    // Fresh working reports clear a down condition; silence never clears it.
+    for i in 0..s.observations.len() {
+        let o = &s.observations[i];
+        let stale =
+            now.saturating_sub(o.received_wall) >= cfg.timing.takeover_after.as_millis() as i64;
+        let down = !o.report.state.working || stale;
+        let node = o.report.node.clone();
+        let seq = o.report.seq;
+        if !down && node != r.node {
+            s.observations[i].down_since_wall = None;
+            continue;
+        }
+        let since = if stale {
+            o.received_wall + cfg.timing.takeover_after.as_millis() as i64
+        } else {
+            now
+        };
+        let p = problem(
+            s,
+            &node,
+            "first-down",
+            down,
+            seq,
+            now,
+            since,
+            cfg.clear_hold("first-down"),
+            cfg.timing.takeover_after,
+        );
+        s.observations[i].down_since_wall = p.map(|p| p.since_wall);
+    }
     s.observations
         .retain(|o| s.list.iter().any(|n| n.name == o.report.node));
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Target {
+    subscription: swarm_proto::wire::PushSubscription,
+    vapid_pkcs8: String,
 }
 fn path(d: &Decider) -> PathBuf {
     d.config().key_file.with_extension("push.db")
@@ -124,35 +306,49 @@ async fn store(d: &Decider) -> Result<sqlx::SqlitePool, String> {
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(p)
+                .pragma("secure_delete", "ON")
                 .busy_timeout(Duration::from_secs(3)),
         )
         .await
         .map_err(|_| "push-store-open")?;
     sqlx::query("CREATE TABLE IF NOT EXISTS subscriptions(endpoint TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS deliveries(outage_key TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, at_wall INTEGER NOT NULL, PRIMARY KEY(outage_key,endpoint))").execute(&db).await.map_err(|_|"push-store-schema")?;
+    let rows = sqlx::query("SELECT endpoint,body FROM subscriptions")
+        .fetch_all(&db)
+        .await
+        .map_err(|_| "push-subscriptions-read")?;
+    for row in rows {
+        let endpoint: String = row.get("endpoint");
+        let parsed=serde_json::from_str::<serde_json::Value>(row.get("body")).ok().and_then(|v| {
+            serde_json::from_value::<Target>(serde_json::json!({"subscription":v.get("subscription")?,"vapid_pkcs8":v.get("vapid_pkcs8")?})).ok()
+        });
+        if let Some(q) = parsed {
+            sqlx::query("UPDATE subscriptions SET body=? WHERE endpoint=?")
+                .bind(serde_json::to_string(&q).map_err(|_| "push-subscription-damaged")?)
+                .bind(endpoint)
+                .execute(&db)
+                .await
+                .map_err(|_| "push-subscription-scrub")?;
+        } else {
+            eprintln!(
+                "decider: push subscription damaged; removing this row, other phones continue"
+            );
+            sqlx::query("DELETE FROM subscriptions WHERE endpoint=?")
+                .bind(endpoint)
+                .execute(&db)
+                .await
+                .map_err(|_| "push-subscription-remove")?;
+        }
+    }
     Ok(db)
 }
 fn validate(q: &Subscribe) -> Result<(), Refusal> {
     let u = reqwest::Url::parse(&q.subscription.endpoint).map_err(|_| Refusal::Malformed)?;
-    let link = reqwest::Url::parse(&q.dashboard_link).map_err(|_| Refusal::Malformed)?;
-    let secure_link = link.scheme() == "https"
-        || (link.scheme() == "http"
-            && link.host_str().is_some_and(|h| {
-                h == "localhost"
-                    || h.parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            }));
     if u.scheme() != "https"
         || u.host_str().is_none()
         || !u.username().is_empty()
         || u.password().is_some()
         || q.subscription.endpoint.len() > 2048
-        || !secure_link
-        || !link.username().is_empty()
-        || link.password().is_some()
-        || link.query().is_some()
-        || link.fragment().is_some()
-        || !link.path().ends_with("/swarm")
         || push::decode(&q.subscription.p256dh)
             .map_err(|_| Refusal::Malformed)?
             .len()
@@ -161,10 +357,6 @@ fn validate(q: &Subscribe) -> Result<(), Refusal> {
             .map_err(|_| Refusal::Malformed)?
             .len()
             != 16
-        || q.notice_text.len() > 1000
-        || q.notice_text.contains(['\n', '\r', '{', '}'])
-        || !q.notice_text.starts_with("Nucleus")
-        || !q.notice_text.ends_with(&q.dashboard_link)
         || push::public_key(&q.vapid_pkcs8).is_err()
     {
         return Err(Refusal::Malformed);
@@ -192,7 +384,7 @@ pub async fn subscribe_route(
     }
     let db = store(&d).await.map_err(|_| Refusal::StateWrite)?;
     let result=sqlx::query("INSERT INTO subscriptions(endpoint,body) VALUES (?,?) ON CONFLICT(endpoint) DO UPDATE SET body=excluded.body")
-        .bind(&q.subscription.endpoint).bind(serde_json::to_string(&q).map_err(|_|Refusal::Malformed)?).execute(&db).await;
+        .bind(&q.subscription.endpoint).bind(serde_json::to_string(&Target {subscription:q.subscription.clone(),vapid_pkcs8:q.vapid_pkcs8.clone()}).map_err(|_|Refusal::Malformed)?).execute(&db).await;
     db.close().await;
     result.map_err(|_| Refusal::StateWrite)?;
     Ok(Json(serde_json::json!({"ok":true})))
@@ -209,7 +401,7 @@ pub async fn tick(d: &Decider) -> Result<(), String> {
 }
 pub(crate) async fn tick_with<F, Fut>(d: &Decider, mut sender: F) -> Result<(), String>
 where
-    F: FnMut(Subscribe, String, i64) -> Fut,
+    F: FnMut(Target, String, i64) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     if path(d).exists() {
@@ -232,6 +424,11 @@ where
             .unwrap_or_else(|p| p.into_inner())
             .push_receipts = receipts;
     }
+    // Never count time while this process was stopped. Even a same-boot
+    // restart waits its stored validity + grace plus a full report window.
+    if d.clock.now() < d.push_not_before {
+        return Ok(());
+    }
     let snapshot = {
         let g = d.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.state.as_ref().ok().cloned()
@@ -248,28 +445,57 @@ where
     if now.saturating_sub(last) < d.config().no_primary_after.as_millis() as i64 {
         return Ok(());
     }
-    let outage = format!(
-        "swarm:no-primary:{}",
-        s.last_working_key
-            .as_deref()
-            .map(String::from)
-            .unwrap_or_else(|| last.to_string())
-    );
+    let (outage, text) = {
+        let mut guard = d.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(state) = &mut guard.state else {
+            return Ok(());
+        };
+        let p = problem(
+            state,
+            "decider",
+            "no-primary",
+            true,
+            state.seqs.values().copied().max().unwrap_or(0),
+            now,
+            last,
+            d.config().clear_hold("no-primary"),
+            d.config().timing.takeover_after,
+        )
+        .expect("active condition");
+        crate::state::store(&d.config().state_file, state).map_err(|_| "push-problem-store")?;
+        let any_recent = state.observations.iter().any(|o| {
+            now.saturating_sub(o.received_wall) < d.config().no_primary_after.as_millis() as i64
+        });
+        (
+            format!("swarm:no-primary:{}", identity(&p)),
+            if any_recent {
+                swarm_proto::wire::NO_WORKING_REPORTS_NOTICE
+            } else {
+                swarm_proto::wire::NO_REPORTS_NOTICE
+            },
+        )
+    };
     let db = store(d).await?;
     let rows = sqlx::query("SELECT body FROM subscriptions")
         .fetch_all(&db)
         .await
         .map_err(|_| "push-subscriptions-read")?;
     for row in rows {
-        let q: Subscribe =
+        let q: Target =
             serde_json::from_str(row.get("body")).map_err(|_| "push-subscription-damaged")?;
         let claim=sqlx::query("INSERT OR IGNORE INTO deliveries(outage_key,endpoint,state,at_wall) VALUES (?,?,'unknown',?)")
             .bind(&outage).bind(&q.subscription.endpoint).bind(now).execute(&db).await.map_err(|_|"push-claim")?;
         if claim.rows_affected() == 0 {
             continue;
         }
-        let text = q.notice_text.clone();
-        let result = sender(q.clone(), text, now).await;
+        let result = sender(q.clone(), text.into(), now).await;
+        if result.as_ref().err().map(String::as_str) == Some("push-gone") {
+            sqlx::query("DELETE FROM subscriptions WHERE endpoint=?")
+                .bind(&q.subscription.endpoint)
+                .execute(&db)
+                .await
+                .map_err(|_| "push-subscription-remove")?;
+        }
         let state = if result.is_ok() {
             "sent"
         } else {
@@ -292,7 +518,7 @@ where
     Ok(())
 }
 async fn send(
-    q: &Subscribe,
+    q: &Target,
     text: &str,
     now: i64,
     timeout: Duration,
@@ -303,7 +529,7 @@ async fn send(
     let auth = push::authorization(
         &q.vapid_pkcs8,
         &url.origin().ascii_serialization(),
-        &q.dashboard_link,
+        "https://nucleus.invalid/push",
         now / 1000 + ttl.as_secs() as i64,
     )?;
     let client = reqwest::Client::builder()
@@ -323,6 +549,8 @@ async fn send(
         .map_err(|_| "push-transport")?;
     if r.status().is_success() {
         Ok(())
+    } else if matches!(r.status().as_u16(), 404 | 410) {
+        Err("push-gone".into())
     } else {
         Err("push-refused".into())
     }

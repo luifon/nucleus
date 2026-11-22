@@ -42,12 +42,20 @@ NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 GENERATED_TAG="GENERATED from tools/jobs.toml"
 
+refuse_legacy_role() {
+  if [ "${NUCLEUS_MACHINE_ROLE+x}" = x ]; then
+    echo "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here" >&2
+    exit 2
+  fi
+}
+refuse_legacy_role
 if [ -f "$WORKSPACE_ROOT/.env" ]; then
   set -a
   # shellcheck disable=SC1091
   source "$WORKSPACE_ROOT/.env"
   set +a
 fi
+refuse_legacy_role
 
 # shellcheck source=tools/deploy/workspace-root.sh
 . "$WORKSPACE_ROOT/tools/deploy/workspace-root.sh"

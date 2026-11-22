@@ -106,25 +106,10 @@ fi
 CONF_D="${NUCLEUS_CADDY_CONF_D:-/etc/caddy/conf.d}"
 SITE_FILE="$CONF_D/nucleus.caddy"
 
-# A node with nothing to serve: no Caddyfile; an existing one is deleted
-# (listed first) and exit 3 tells tools/launchd/install.sh to remove this
-# machine's Caddy. --dry-run lists it and deletes nothing. On Linux the
-# installed site file is listed with the root steps that remove it.
+# Missing settings are not authorization to delete a working perimeter.
+# An explicit uninstall remains the operator's way to remove it.
 if [ "$SERVE_DASHBOARD" -eq 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ] && [ -z "$LOGINS_HOSTNAME" ]; then
-  if [ -e "$OUT_FILE" ]; then
-    if [ "$dry_run" -eq 1 ]; then
-      echo "would delete $OUT_FILE (this node serves no site):"
-    else
-      echo "deleting $OUT_FILE (this node serves no site):"
-    fi
-    sed 's/^/  /' "$OUT_FILE"
-    [ "$dry_run" -eq 1 ] || rm -f "$OUT_FILE"
-  fi
-  if [ "$OS" = Linux ] && [ -e "$SITE_FILE" ]; then
-    echo "the system Caddy still serves $SITE_FILE; remove it as root:"
-    echo "  sudo rm $SITE_FILE && sudo ${NUCLEUS_CADDY_BIN:-/usr/local/bin/caddy} reload --config ${NUCLEUS_CADDY_CONFIG:-/etc/caddy/Caddyfile} --adapter caddyfile"
-  fi
-  echo "no configured site to serve: no $(basename "$OUT_FILE") (exit 3: remove this machine's Caddy)"
+  echo "no configured site: existing Caddy configuration and service kept (exit 3)"
   exit 3
 fi
 

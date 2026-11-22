@@ -142,6 +142,46 @@ logf() { cat "$L/$1.log" 2>/dev/null; }
 
 UNITS=".config/systemd/user"
 
+# S8 fix round: old fixed-role environments must refuse before any job changes.
+for role in control node; do
+  for installer in launchd systemd; do
+    test_case "$installer refuses obsolete role $role from the workspace"
+    new_box
+    echo "NUCLEUS_MACHINE_ROLE=$role" > "$R/.env"
+    run "tools/$installer/install.sh" --dry-run
+    assert_eq "$RC" 2
+    assert_contains "$OUT" "LegacyMachineRole"
+    assert_contains "$OUT" "NUCLEUS_MACHINE_ROLE is no longer used"
+    [ -e "$H/Library/LaunchAgents" ] && fail_test "changed jobs before refusal"
+    [ -e "$H/.config/systemd" ] && fail_test "changed jobs before refusal"
+    test_case "$installer refuses obsolete role $role from the environment"
+    new_box
+    EXTRA_ENV="NUCLEUS_MACHINE_ROLE=$role" run "tools/$installer/install.sh" --dry-run
+    assert_eq "$RC" 2
+    assert_contains "$OUT" "LegacyMachineRole"
+  done
+done
+
+for role in control node; do
+  test_case "real Rust start refuses legacy environment role $role before dispatch"
+  new_box
+  printf 'exec "$NUCLEUS_TEST_REAL_BIN" --help\n' > "$R/start.sh"
+  EXTRA_ENV="NUCLEUS_MACHINE_ROLE=$role" run start.sh
+  [ "$RC" != 0 ] || fail_test "the start accepted an obsolete role"
+  assert_contains "$OUT" "LegacyMachineRole"
+  test_case "real Rust start refuses legacy workspace role $role"
+  printf 'NUCLEUS_MACHINE_ROLE=%s\n' "$role" > "$R/.env"
+  EXTRA_ENV="NUCLEUS_WORKSPACE_ROOT=$R" run start.sh
+  [ "$RC" != 0 ] || fail_test "the start accepted an obsolete workspace role"
+  assert_contains "$OUT" "LegacyMachineRole"
+done
+test_case "real Rust start with the role unset retains its behavior"
+new_box
+printf 'exec "$NUCLEUS_TEST_REAL_BIN" --help\n' > "$R/start.sh"
+run start.sh
+assert_eq "$RC" 0
+assert_contains "$OUT" "Usage: nucleus"
+
 # ── systemd install ────────────────────────────────────────────────────────
 # A binary that exists on Linux (/bin/true) and macOS (/usr/bin/true).
 TRUE_BIN="$(type -P true)"
@@ -297,18 +337,26 @@ assert_eq "$RC" 0
 assert_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "<string>$R/memory/"
 assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "Development/nucleus"
 
-test_case "launchd --dry-run lists the Caddy removal on a node and changes nothing (review L6)"
+test_case "launchd --dry-run keeps Caddy when site settings are missing (F19)"
 new_box
 mkdir -p "$H/.local/bin" && printf '#!/bin/sh\n' > "$H/.local/bin/caddy" && chmod +x "$H/.local/bin/caddy"
 printf 'CF_API_TOKEN=t0ken\n' > "$R/.env"
 echo old > "$R/tools/caddy/Caddyfile"
 run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0
-assert_contains "$OUT" "would delete $R/tools/caddy/Caddyfile"
+assert_contains "$OUT" "existing Caddy configuration and service kept"
 assert_contains "$OUT" "would install the log-rotation policy"
 assert_eq "$(cat "$R/tools/caddy/Caddyfile")" old
 [ -e "$H/Library/LaunchAgents" ] && fail_test "the dry run created LaunchAgents"
 assert_eq "$(logf sudo)" ""
+
+test_case "F19 missing site settings never delete the existing Caddy configuration"
+new_box
+echo old > "$R/tools/caddy/Caddyfile"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/caddy/install.sh
+assert_eq "$RC" 3
+assert_eq "$(cat "$R/tools/caddy/Caddyfile" 2>/dev/null)" old
+assert_contains "$OUT" "kept"
 
 # ── caddy ─────────────────────────────────────────────────────────────────
 test_case "caddy on a node with nothing else to serve: exit 3, no Caddyfile"
@@ -336,7 +384,7 @@ test_case "caddy --dry-run on a Linux node lists the deletion of the rendered si
 printf 'CF_API_TOKEN=t0ken\n' > "$R/.env"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/caddy/install.sh --dry-run
 assert_eq "$RC" 3
-assert_contains "$OUT" "would delete $R/tools/caddy/nucleus.caddy"
+assert_contains "$OUT" "existing Caddy configuration and service kept"
 [ -f "$R/tools/caddy/nucleus.caddy" ] || fail_test "the dry run deleted the site file"
 
 test_case "dns-point refuses a public address and makes no change in a dry run"

@@ -9,9 +9,11 @@
 //! (the rule of the node protocol, `nucleus-node-v1-test`). The body also
 //! carries the instance kind, checked after the signature.
 //!
-//! Nothing here is operator data: node names (from the decider's own
-//! settings and `[nodes] name`), public keys, terms, times, booleans and
-//! code-owned reason words.
+//! Reports and answers carry node names (from the decider's own settings
+//! and `[nodes] name`), public keys, terms, times, counts, booleans and
+//! code-owned reason words. The separate private push registration also
+//! carries the browser endpoint, its encryption keys and the VAPID private
+//! signing key; never a dashboard address or node-supplied notice text.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -329,7 +331,7 @@ impl Note {
             Self::RestartWaiting => "the decider restarted; it names no other node until the validity and the grace have passed",
             Self::StateMissing => "the decider's state file is missing; it names nobody until the operator restores it or runs init",
             Self::StateDamaged => "the decider's state file cannot be read; it names nobody",
-            Self::StateNewer => "the decider's state file is from a newer version; it names nobody",
+            Self::StateNewer => "the decider's state file is from a newer version; it names nobody and never guesses a conversion. To roll back: stop the decider and all nodes; record the greatest term in the state and every node; move the state and push store aside privately; run the selected binary init --term-floor with a value above that greatest term; start the decider, wait its full startup hold, then start nodes. Do not relabel the file. Open problem identities and push registrations are lost and must be restored or registered again; open problems may be announced again once",
         }
     }
 }
@@ -700,6 +702,10 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind { LinkDevice, RenewTailnetKey, Backup, OffsiteBackup, Generations, Disk, Jobs, Ticks, WhatsApp, Approvals }
+pub const ALERT_KINDS: &[AlertKind] = &[
+    AlertKind::LinkDevice,AlertKind::RenewTailnetKey,AlertKind::Backup,AlertKind::OffsiteBackup,
+    AlertKind::Generations,AlertKind::Disk,AlertKind::Jobs,AlertKind::Ticks,AlertKind::WhatsApp,AlertKind::Approvals,
+];
 impl AlertKind {
     pub fn word(self) -> &'static str { match self {
         Self::LinkDevice=>"link-device", Self::RenewTailnetKey=>"renew-tailnet-key", Self::Backup=>"backup", Self::OffsiteBackup=>"offsite-backup",
@@ -713,6 +719,17 @@ impl AlertKind {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperatorStatus {
+    /// Unknown is not a clear condition. Other independent kinds still report.
+    #[serde(default)]
+    pub unknown_alerts: Vec<AlertKind>,
+    #[serde(default)]
+    pub return_unknown: bool,
+    /// Decider-owned snapshot, taken once at promotion, never from a later count.
+    #[serde(default)]
+    pub approval_review: Option<ApprovalReview>,
+    /// A failed local read is unknown, never evidence of zero pending requests.
+    #[serde(default)]
+    pub approval_count_error: bool,
     #[serde(default)]
     pub sent_notices: Vec<SentNotice>,
     #[serde(default)]
@@ -755,8 +772,6 @@ pub struct Subscribe {
     pub sent_at_wall: i64,
     pub subscription: PushSubscription,
     pub vapid_pkcs8: String,
-    pub dashboard_link: String,
-    pub notice_text: String,
 }
 impl Message for Subscribe {
     const KIND: Kind = Kind::PushSubscription;
@@ -774,3 +789,15 @@ pub struct AlertEpisode {pub kind:AlertKind,pub key:String}
 pub enum NoticeKind {Blocked,Action,FirstDown,DeciderOutage}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct SentNotice {pub kind:NoticeKind,pub at_wall:i64}
+
+/// Only node names, a term and a count; no approval contents or grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalReview {
+    pub term: u64,
+    pub primary: String,
+    pub previous: String,
+    pub pending: Option<u64>,
+}
+/// Closed push texts. No registration carries a node's text or dashboard address.
+pub const NO_REPORTS_NOTICE: &str = "Nucleus: the decider receives no report from any node. If Nucleus still answers on WhatsApp, a node is serving and only the decider connection is affected. Open this dashboard to check the nodes.";
+pub const NO_WORKING_REPORTS_NOTICE: &str = "Nucleus: no node reports working to the decider. If Nucleus still answers on WhatsApp, a node is serving and only the decider connection is affected. Open this dashboard to check the nodes.";

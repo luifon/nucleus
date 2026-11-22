@@ -2047,3 +2047,40 @@ fn the_swarm_is_refused_on_a_live_instance_until_the_takeover_half_is_complete()
     std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
     assert!(crate::config::load_swarm(d.path()).is_ok(), "off: no refusal");
 }
+
+#[tokio::test]
+async fn f7_a_broken_notice_input_never_stops_the_report_round() {
+    let f=fx();let d=fake(&f);
+    std::fs::create_dir_all(f.ws.path().join("memory/swarm")).unwrap();
+    std::fs::write(f.ws.path().join(super::ANSWER_FILE),"broken").unwrap();
+    std::fs::write(f.ws.path().join("memory/swarm/operator-alerts.json"),"broken").unwrap();
+    let result=reporter(&f,&d).round(true).await.unwrap();
+    assert!(matches!(result,Round::Stored{..}));
+    assert!(role::load(f.ws.path()).unwrap().is_some(),"the new answer repairs the old answer");
+}
+
+#[tokio::test]
+async fn f7_an_approvals_read_error_is_unknown_and_does_not_stop_the_report() {
+    let f=fx();let d=fake(&f);
+    std::fs::create_dir_all(f.ws.path().join("memory")).unwrap();
+    crate::approvals::epoch::current(f.ws.path()).unwrap();
+    std::fs::write(f.ws.path().join(crate::approvals::APPROVALS_DB_PATH),"broken sqlite").unwrap();
+    assert!(matches!(reporter(&f,&d).round(true).await.unwrap(),Round::Stored{..}));
+    let status=super::notices::local_status(f.ws.path(),&f.local,&wire::NodeState{working:true,may_be_primary:true,why:vec![]}).await.unwrap();
+    assert!(status.approval_count_error);
+    assert!(super::notices::input_error_count("approvals-count")>0);
+}
+
+#[test]
+fn f1_decider_outage_recurrences_keep_the_key_until_the_clear_hold() {
+    let f=fx();f.primary();assert!(super::outage::on_report_failed(f.ws.path(),&f.local,&f.clock));
+    let first=super::outage::load(f.ws.path()).notice_started_wall;
+    super::outage::on_report_ok_with(f.ws.path(),&f.clock);f.clock.advance(30*S);f.primary();
+    assert!(super::outage::on_report_failed(f.ws.path(),&f.local,&f.clock));
+    assert_eq!(super::outage::load(f.ws.path()).notice_started_wall,first);
+    super::outage::on_report_ok_with(f.ws.path(),&f.clock);
+    for _ in 0..360 {f.clock.advance(10*S);super::outage::on_report_ok_with(f.ws.path(),&f.clock);}
+    f.primary();
+    assert!(super::outage::on_report_failed(f.ws.path(),&f.local,&f.clock));
+    assert_ne!(super::outage::load(f.ws.path()).notice_started_wall,first);
+}

@@ -63,22 +63,21 @@ run NUCLEUS_EXTRA_TAILNET_SERVICES=svc.example.test=8080
 grep -q '^svc.example.test {' "$CADDYFILE" || fail "no extra site"
 if grep -q 'logins' "$CADDYFILE"; then fail "a logins site without the URL"; fi
 
-case_ "node configured with nothing to serve: the Caddyfile is listed, deleted, exit 3"
+case_ "missing site settings keep the existing Caddyfile, exit 3 (F19)"
 echo "old.example.test { }" > "$CADDYFILE"
 run
 [ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
-[ ! -e "$CADDYFILE" ] || fail "the Caddyfile is still there"
-echo "$OUT" | grep -qF "deleting $CADDYFILE" || fail "the deletion was not listed: $OUT"
-echo "$OUT" | grep -qF "old.example.test" || fail "the deleted content was not shown: $OUT"
+[ "$(cat "$CADDYFILE")" = "old.example.test { }" ] || fail "the old Caddyfile changed"
+echo "$OUT" | grep -qF "service kept" || fail "the retained service was not explained: $OUT"
 
 # Review round 2 N6.
-case_ "--dry-run lists the delete and deletes nothing"
+case_ "--dry-run keeps the existing configuration when settings are missing"
 echo "old.example.test { }" > "$CADDYFILE"
 OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin bash "$WS/tools/caddy/install.sh" --dry-run 2>&1)"; RC=$?
 [ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
 [ -e "$CADDYFILE" ] || fail "the dry run deleted the Caddyfile"
-echo "$OUT" | grep -qF "would delete $CADDYFILE" || fail "the delete was not listed: $OUT"
-echo "$OUT" | grep -qF "old.example.test" || fail "the content was not shown: $OUT"
+[ "$(cat "$CADDYFILE")" = "old.example.test { }" ] || fail "the old Caddyfile changed"
+echo "$OUT" | grep -qF "service kept" || fail "the retained service was not explained: $OUT"
 
 case_ "--dry-run lists the writes and writes nothing"
 echo "old.example.test { }" > "$CADDYFILE"
@@ -273,12 +272,13 @@ ARGS=--apply run_linux "$DASH"
 [ -e "$SITE" ] && fail "a site file was installed"
 rm -f "$CONF_D/tunnel.caddy"
 
-case_ "linux node configured with nothing to serve: exit 3, the installed site file named with its removal"
+case_ "Linux missing site settings keep the existing system site, exit 3"
 printf '%s\n' "$OLD" > "$SITE"
 run_linux
 [ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
 [ -e "$SITE" ] || fail "the system file was deleted without root"
-echo "$OUT" | grep -qF "sudo rm $SITE" || fail "the removal was not named: $OUT"
+[ "$(cat "$SITE")" = "$OLD" ] || fail "the system site changed"
+echo "$OUT" | grep -qF "service kept" || fail "the retained service was not explained: $OUT"
 rm -f "$SITE"
 
 case_ "no separate Linux Caddy unit in the repository"

@@ -27,13 +27,19 @@ The daily bot recycle respects intentionally disabled jobs on both systems.
 Every node with `NUCLEUS_PUBLIC_URL` serves its own dashboard over its
 private-network Caddy site, including workers. A logins site and additional
 sites are selected by their own settings. No configured site means exit 3
-and an explicit removal plan; no public dashboard tunnel is added.
+and keeps any existing configuration and service; use explicit uninstall
+to remove them. No public dashboard tunnel is added.
 
 ## Existing instances
 
 See **Package S8 / changes for a live instance** in
 `docs/ADR-049-implementation-notes.md`. A leftover obsolete deployment file
-refuses startup with `LegacyMoveState`, naming the file. Check the actual
+refuses startup with `LegacyMoveState`, naming the file. A still-set
+`NUCLEUS_MACHINE_ROLE` in `.env` or the process environment refuses install
+and start with `LegacyMachineRole`; remove it after checking the actual
+writer, since swarm-off machines run all control jobs. The old export
+folder `memory/moved-out/` stays denied to sessions until privately archived
+and removed. Check the actual
 writer and data, archive old private exports outside session-readable
 folders, and only then remove the named file by hand. There is no automatic
 cleanup or old transfer command. Keep the live rollout interlock closed

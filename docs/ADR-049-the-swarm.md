@@ -76,8 +76,20 @@ names (§2.2). A node that is not primary is a worker.
 ### 2.2 The decider
 
 A small service on the public machine, reached over HTTPS on the public
-internet. It holds the ordered list and, for each node, the time and content
-of its last report. It holds no data of the operator and no WhatsApp device.
+internet. It holds the ordered list and each node's last full report in
+memory. Its state file holds node names and public keys, terms, report
+numbers, times, closed reason words and the numeric identities needed to
+keep a problem's notice stable. A promotion records the former primary's
+pending approval count once (or explicitly unknown), never approval content.
+Full reports, clone details and tailnet expiry are not written to disk.
+
+For optional phone push it also holds the browser subscription endpoint,
+its encryption keys and the VAPID private signing key in a private push
+store, plus delivery keys, states and times. It holds no dashboard URL or
+node-supplied notification text: registration carries neither; the honest
+program's push texts form a compiled closed list. The push vendor receives
+a fixed VAPID subject, not the dashboard address. It holds no WhatsApp device
+and no shared application databases.
 
 - Every node sends a signed report every few seconds: the result of its
   self-check (internet, WhatsApp connected, the ticks run) and its state
@@ -115,8 +127,12 @@ either, holds no answer that names it with an equal or higher term, and
 promises to take no permit for a stated time. If any node can reach the
 decider, or does not answer, the primary stops when its permit ends. This is
 a lease renewed by every other node, used only during a decider outage. Whoever controls the public machine
-can name two primaries or none: the result is duplicate messages or an
-outage, not access to data. A second decider on another public machine can be
+can name two primaries or none, causing duplicates or an outage. It also
+knows the push endpoint, which identifies the operator's browser at the push
+vendor, and can send a notification with any text to the operator's phone
+by replacing the honest program. It gains no access to the operator's data.
+The compiled texts constrain the honest implementation, not a party that
+controls the machine. A second decider on another public machine can be
 added later; then two of three must agree.
 
 ### 2.3 The send gate and the role switch
@@ -227,10 +243,37 @@ problem:
    renew a key);
 3. the first node of the list has been down for more than one hour.
 
-One more, sent by the decider when no node has reported "working" for more
-than 10 minutes: "Nucleus has no primary". It goes through the dashboard's own
-phone notification (web push). The decider holds the push subscription for
-this one message. No third-party notification service is used.
+A problem ends only after fresh evidence has kept its condition clear for
+a hold. Each kind defaults to one hour; `problem_clear_hold` on the decider
+sets each action kind, blocked return, first-down and no-primary separately.
+`[swarm] decider_outage_clear_hold` sets the continuing primary's outage
+notice hold, also one hour. A recurrence inside that hold uses the same
+key. Changing counts, times or producer episode IDs cannot change an open
+problem's key. An availability action on a node accounts for the same
+cause's later first-down condition; it produces no second notice.
+
+The decider sends one optional dashboard phone notification (Web Push) per
+report outage. After `no_primary_after` (default ten minutes) without a
+working report it says what it knows: it receives no report from any node,
+or that no node reports working when nonworking reports still arrive. Both
+compiled texts add: if Nucleus still answers on WhatsApp, a node is serving
+and only the decider connection is affected. After every process start,
+the decider first waits the stored validity plus grace used for naming
+(or the maximum validity when unknown), then a full `no_primary_after`
+window. Its own downtime never counts as node silence.
+
+The S2b continuing primary separately sends, once per outage after thirty
+minutes on peer promises: "The decider cannot be reached from any node;
+Nucleus continues on {node}." The two channels do not suppress each other.
+This is the one exception to one message per problem: if every inbound path
+to the decider breaks while it can still send push and a primary continues,
+the operator can receive both true halves of the same situation. Neither
+party can know whether the other delivered; suppressing one on that guess
+could hide a real problem, which is worse than this second message.
+
+The public decider's optional push material and the consequence of control
+of that machine are specified in §2.2. No external notification application
+is integrated; Web Push uses the browser vendor's standard push service.
 
 Takeovers, returns, repairs and reconciliation results go to the dashboard's
 history only.

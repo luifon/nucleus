@@ -340,12 +340,12 @@ retry_minutes = 60                   # after a failed scheduled run
 ssh_connect_timeout_secs = 20
 restic_bin = "restic"
 notify = true                        # alert on a scheduled failure
-alert_channels = ["whatsapp-dm"]     # and/or "ntfy"; a retired node (ADR-047) sends whatsapp-dm through ntfy
+alert_channels = ["whatsapp-dm"]     # and/or "ntfy"; swarm workers report problems to the primary
 # Off-site copy (ADR-039 amendment). The upload itself is configured on the
 # homelab in a root-owned file (tools/systemd/backup-offsite.toml.example);
 # here only where its status file is read from. "ssh:/path" reads it on the
-# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report. Set it only
-# on the control plane: a node (NUCLEUS_MACHINE_ROLE=node) ignores it.
+# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report. Each node
+# reads its own configured status; the swarm primary delivers notices.
 # offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
 offsite_overdue_hours = 30
 
@@ -810,6 +810,7 @@ enabled = false
 # On version-manager installations, set the full path if the reporter starts first.
 # whatsapp_node_bin = "/absolute/path/to/node"
 tailnet_status_timeout = "3s"
+decider_outage_clear_hold = "1h"     # a brief recovery retains the outage notice key
 return_notice_after = "1h"
 first_down_notice_after = "1h"
 # Durations: <n>s, <n>m or <n>h.
@@ -1066,5 +1067,4 @@ code = []
 blocked = "Nucleus needs you: {node} is still waiting to finish its return. {link}"
 action = "Nucleus needs you: {node} needs you to {action}. {link}"
 first_down = "Nucleus needs you: the first node, {node}, is still down. {link}"
-no_primary = "Nucleus has no primary. Open the dashboard to check the nodes. {link}"
 decider_outage = "The decider cannot be reached from any node; Nucleus continues on {node}. {link}"

@@ -23,9 +23,9 @@ use swarm_proto::wire::{Change, HistoryEntry, NodeKey, Note};
 /// The format this build writes. Format 1 (the build before review S1-01)
 /// is read too: it has no stored validity, so the hold after a start uses
 /// the bound (`rule::MAX_VALIDITY`).
-// Format 3 persists operator problem identities; an older binary must not
-// silently erase them and send the same problem again.
-pub const FORMAT: u32 = 3;
+// Format 4 stores minimal numeric problem identities, never full reports.
+// Older binaries refuse it; rollback requires the explicit operator procedure.
+pub const FORMAT: u32 = 4;
 /// History entries kept.
 pub const HISTORY_MAX: usize = 1000;
 
@@ -60,14 +60,32 @@ pub struct StateFile {
     pub new_nodes_prev_version: Option<String>,
     #[serde(default)]
     pub new_nodes_until: Option<Stamp>,
-    #[serde(default)]
+    /// Reports are in memory only. Older format-3 report bodies are ignored on load.
+    #[serde(skip)]
     pub observations: Vec<swarm_proto::wire::Observation>,
+    #[serde(default)]
+    pub notice_problems: Vec<NoticeProblem>,
+    #[serde(default)]
+    pub approval_review: Option<swarm_proto::wire::ApprovalReview>,
     #[serde(default)]
     pub last_working_wall: Option<i64>,
     #[serde(default)]
     pub last_working_key: Option<String>,
     pub seqs: BTreeMap<String, u64>,
     pub history: Vec<HistoryEntry>,
+}
+
+/// Minimal durable notice state: node names, closed reason words, numbers and times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeProblem {
+    pub node: String,
+    pub kind: String,
+    pub seq: u64,
+    pub key: String,
+    pub since_wall: i64,
+    pub clear_since_wall: Option<i64>,
+    #[serde(default)]
+    pub last_clear_wall: Option<i64>,
 }
 
 /// The result of reading the state file.
@@ -112,7 +130,73 @@ fn load_any(path: &Path) -> Load {
         Err(e) => return Load::Damaged(e.to_string()),
     }
     match serde_json::from_str::<StateFile>(&text) {
-        Ok(s) => Load::Ok(s),
+        Ok(mut s) => {
+            // Explicit format-3 migration: retain only durable numeric
+            // identities, never retain the old serialized report bodies.
+            if s.format == 3 {
+                let old: serde_json::Value = serde_json::from_str(&text).expect("parsed state");
+                if let Some(rows) = old.get("observations").and_then(|v| v.as_array()) {
+                    for value in rows {
+                        let Ok(o) =
+                            serde_json::from_value::<swarm_proto::wire::Observation>(value.clone())
+                        else {
+                            return Load::Damaged("format-3 observation".into());
+                        };
+                        if !s.list.iter().any(|n| n.name == o.report.node) {
+                            continue;
+                        }
+                        for p in o.problems {
+                            if let Some(seq) = p
+                                .key
+                                .strip_prefix(&format!("{}:", o.report.node))
+                                .and_then(|v| v.parse::<u64>().ok())
+                            {
+                                s.notice_problems.push(NoticeProblem {
+                                    node: o.report.node.clone(),
+                                    kind: p.kind.word().into(),
+                                    seq,
+                                    key: p.key,
+                                    since_wall: p.since_wall,
+                                    clear_since_wall: None,
+                                    last_clear_wall: None,
+                                });
+                            } else {
+                                return Load::Damaged("format-3 problem identity".into());
+                            }
+                        }
+                        if let Some(since) = o.down_since_wall {
+                            s.notice_problems.push(NoticeProblem {
+                                node: o.report.node.clone(),
+                                kind: "first-down".into(),
+                                seq: o.report.seq,
+                                key: format!("{}:{}", o.report.node, o.report.seq),
+                                since_wall: since,
+                                clear_since_wall: None,
+                                last_clear_wall: None,
+                            });
+                        }
+                        if let (Some(since), Some(id)) =
+                            (o.return_since_wall, o.report.operator.return_id)
+                        {
+                            if id.split_once('-').is_some_and(|(a, b)| {
+                                a.parse::<u64>().is_ok() && b.parse::<i64>().is_ok()
+                            }) {
+                                s.notice_problems.push(NoticeProblem {
+                                    node: o.report.node,
+                                    kind: "blocked".into(),
+                                    seq: o.report.seq,
+                                    key: id,
+                                    since_wall: since,
+                                    clear_since_wall: None,
+                                    last_clear_wall: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Load::Ok(s)
+        }
         Err(e) => Load::Damaged(e.to_string()),
     }
 }
@@ -120,10 +204,18 @@ fn load_any(path: &Path) -> Load {
 /// Write `state` to `path`: a temporary file, flushed, renamed, the folder
 /// flushed.
 pub fn store(path: &Path, state: &StateFile) -> std::io::Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("state")));
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state")
+    ));
     if state.format > FORMAT {
-        return Err(std::io::Error::other("refusing to overwrite newer decider state"));
+        return Err(std::io::Error::other(
+            "refusing to overwrite newer decider state",
+        ));
     }
     // Loading an older format is supported, but every write upgrades its
     // label so an old binary cannot later erase the durable notice keys.
@@ -132,7 +224,12 @@ pub fn store(path: &Path, state: &StateFile) -> std::io::Result<()> {
     let text = serde_json::to_vec(&current).map_err(std::io::Error::other)?;
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(&text)?;
         f.sync_all()?;
     }
@@ -145,7 +242,10 @@ pub fn store(path: &Path, state: &StateFile) -> std::io::Result<()> {
 /// a node has seen). Refuses to replace an existing file.
 pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Result<(), String> {
     if std::fs::symlink_metadata(path).is_ok() {
-        return Err(format!("{} exists; init never replaces a state file", path.display()));
+        return Err(format!(
+            "{} exists; init never replaces a state file",
+            path.display()
+        ));
     }
     let state = StateFile {
         format: FORMAT,
@@ -160,10 +260,17 @@ pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Res
         new_nodes_prev_version: None,
         new_nodes_until: None,
         observations: Vec::new(),
+        notice_problems: Vec::new(),
+        approval_review: None,
         last_working_wall: None,
         last_working_key: None,
         seqs: BTreeMap::new(),
-        history: vec![HistoryEntry { term: term_floor, primary: None, at_wall: wall_ms, change: Change::Init }],
+        history: vec![HistoryEntry {
+            term: term_floor,
+            primary: None,
+            at_wall: wall_ms,
+            change: Change::Init,
+        }],
     };
     store(path, &state).map_err(|e| format!("writing {}: {e}", path.display()))
 }
@@ -179,8 +286,8 @@ mod tests {
         assert!(matches!(load(&p), Load::Missing));
         std::fs::write(&p, "{not json").unwrap();
         assert!(matches!(load(&p), Load::Damaged(_)));
-        std::fs::write(&p, r#"{"format": 4, "anything": 1}"#).unwrap();
-        assert!(matches!(load(&p), Load::Newer(4)));
+        std::fs::write(&p, r#"{"format": 5, "anything": 1}"#).unwrap();
+        assert!(matches!(load(&p), Load::Newer(5)));
         std::fs::write(&p, r#"{"format": 1, "term": "x"}"#).unwrap();
         assert!(matches!(load(&p), Load::Damaged(_)));
         assert_eq!(Load::Missing.note(), Some(Note::StateMissing));
@@ -191,12 +298,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("state.json");
         init(&path, &[], 0, 1).unwrap();
-        let Load::Ok(mut state) = load(&path) else { panic!() };
+        let Load::Ok(mut state) = load(&path) else {
+            panic!()
+        };
         state.last_working_key = Some("node-a:9".into());
         for old in [1, 2] {
             state.format = old;
             store(&path, &state).unwrap();
-            let Load::Ok(saved) = load(&path) else { panic!() };
+            let Load::Ok(saved) = load(&path) else {
+                panic!()
+            };
             assert_eq!(saved.format, FORMAT);
             assert_eq!(saved.last_working_key, state.last_working_key);
         }
@@ -208,18 +319,27 @@ mod tests {
     fn init_writes_once_and_store_replaces_whole() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("state.json");
-        let list = vec![NodeKey { name: "a".into(), public_key: "k".into() }];
+        let list = vec![NodeKey {
+            name: "a".into(),
+            public_key: "k".into(),
+        }];
         init(&p, &list, 7, 1).unwrap();
         assert!(init(&p, &list, 0, 1).is_err());
         let Load::Ok(mut s) = load(&p) else { panic!() };
-        assert_eq!((s.term, s.primary.as_deref(), s.history.len()), (7, None, 1));
+        assert_eq!(
+            (s.term, s.primary.as_deref(), s.history.len()),
+            (7, None, 1)
+        );
         s.term = 8;
         s.primary = Some("a".into());
         store(&p, &s).unwrap();
         let Load::Ok(back) = load(&p) else { panic!() };
         assert_eq!(back, s);
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(!d.path().join(".state.json.tmp").exists());
     }
 }

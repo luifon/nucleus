@@ -327,7 +327,18 @@ impl std::fmt::Display for LegacyMoveState {
 }
 impl std::error::Error for LegacyMoveState {}
 /// Presence alone refuses obsolete deployment state, including broken symlinks.
+pub fn refuse_legacy_machine_role(root: Option<&Path>) -> Result<()> {
+    const OLD_ROLE: &str = "NUCLEUS_MACHINE_ROLE";
+    let in_file=root.and_then(|root|dotenvy::from_path_iter(root.join(".env")).ok())
+        .is_some_and(|mut entries|entries.any(|entry|entry.is_ok_and(|(key,_)|key==OLD_ROLE)));
+    if std::env::var_os(OLD_ROLE).is_some() || in_file {
+        anyhow::bail!("LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here")
+    }
+    Ok(())
+}
+
 pub fn refuse_legacy_move(root: &Path) -> Result<()> {
+    refuse_legacy_machine_role(Some(root))?;
     for name in [
         "memory/move-fence.json",
         "memory/control-plane-elsewhere.json",
@@ -367,6 +378,7 @@ pub fn roots_of_this_process() -> Vec<PathBuf> {
 /// Refuse `command` while a restore holds the gate in any of `roots` (the
 /// early check at the start of the binary).
 pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
+    refuse_legacy_machine_role(None)?;
     for root in roots { refuse_legacy_move(root)?; }
     if EXEMPT.contains(&command) {
         return Ok(());
@@ -1007,5 +1019,21 @@ mod tests {
         assert_eq!(old.txn, "i-7");
         open(&root, "i-7").unwrap();
         release_shared(&root);
+    }
+}
+
+#[cfg(test)]
+mod legacy_role_fix_tests {
+    use super::*;
+    #[test]
+    fn f6_f8_start_refuses_both_obsolete_workspace_roles_and_accepts_unset() {
+        let d=tempfile::tempdir().unwrap();
+        for value in ["control","node",""] {
+            std::fs::write(d.path().join(".env"),format!("NUCLEUS_MACHINE_ROLE={value}\n")).unwrap();
+            let error=check("help",&[d.path().to_path_buf()]).unwrap_err().to_string();
+            assert!(error.contains("LegacyMachineRole") && error.contains("no longer used") && error.contains("remove"),"{error}");
+        }
+        std::fs::write(d.path().join(".env"),"").unwrap();
+        check("help",&[d.path().to_path_buf()]).unwrap();
     }
 }

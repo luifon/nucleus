@@ -6377,9 +6377,12 @@ Contents of the state file and the logs: node names from the decider's own
 settings, public keys, terms, report numbers, times, the reason words. The
 logs (standard error, the journal) have one line per change of what is named
 and one line per refused request with its reason word; no addresses and no
-request bodies. Reports stay in memory. So whoever controls the public
-machine can make the decider name two primaries or none, and finds no
-operator data there.
+request bodies. Reports stay in memory. S13's fix round below adds durable
+minimal notice identities and optional private push material: whoever
+controls the public machine can also notify the subscribed phone with any
+text and knows its push endpoint, which identifies the browser at the push
+vendor; it gains no access to the operator's data. See the disclosed
+operator decision in "Packages S13 and S8, fix round".
 
 ### Request limits
 
@@ -12788,16 +12791,17 @@ run is authorized or performed by this package.
 
 | Message | Event / end | Unique key and channel |
 |---|---|---|
-| `blocked`: "Nucleus needs you: {node} is still waiting to finish its return. {link}" | Return waits for `return_notice_after` (default one hour); ends when that return finishes. | `swarm:blocked:<node>:<return id>` in the outbound queue's unique dedup index; operator WhatsApp DM. |
-| `action`: "Nucleus needs you: {node} needs you to {action}. {link}" | A device, private-network key, backup, update, disk, local job or connection needs intervention; ends when a fresh report clears that kind. | `swarm:action:<node>:<kind>:<problem key>`; the decider persists the problem key until recovery, a recurrence gets a new sequence key; same unique queue index and DM. |
-| `first_down`: "Nucleus needs you: the first node, {node}, is still down. {link}" | First node unavailable for `first_down_notice_after` (default one hour); ends with a working report. | `swarm:first-down:<node>:<down since>`; same unique queue index and DM. |
-| `no_primary`: "Nucleus has no primary. Open the dashboard to check the nodes. {link}" | No working report for the decider's `no_primary_after` (default ten minutes), after a primary existed; ends with a new working report. | Decider SQLite `deliveries` primary key `(outage_key, endpoint)`; `swarm:no-primary:<last working>`; encrypted Web Push to each registered browser. |
+| `blocked`: "Nucleus needs you: {node} is still waiting to finish its return. {link}" | Return waits for `return_notice_after` (default one hour); ends when that return finishes and remains clear for its hold. | `swarm:blocked:<node>:<return id>` in the outbound queue's unique dedup index; operator WhatsApp DM. |
+| `action`: "Nucleus needs you: {node} needs you to {action}. {link}" | A device, private-network key, backup, update, disk, local job or connection needs intervention; ends only after the kind stays clear for its configured hold (one hour by default). | `swarm:action:<node>:<kind>:<problem key>`; the decider persists the problem key until recovery, a recurrence inside the clear hold reuses the same key; same unique queue index and DM. |
+| `first_down`: "Nucleus needs you: the first node, {node}, is still down. {link}" | First node unavailable for `first_down_notice_after` (default one hour); its identity ends after the sustained clear hold. | `swarm:first-down:<node>:<down since>`; same unique queue index and DM. |
+| `no_primary`: the compiled report-view texts specified in the fix round below | No working report for the decider's `no_primary_after` (default ten minutes), after a primary existed; ends after the sustained clear hold. | Decider SQLite `deliveries` primary key `(outage_key, endpoint)`; `swarm:no-primary:<last working>`; encrypted Web Push to each registered browser. |
 | Decider outage: "The decider cannot be reached from any node; Nucleus continues on {node}. {link}" | S2b's stored notice becomes due after thirty minutes on promises; ends on a successful decider report or lapse. | S2b's exact `swarm:decider-out:<started>` key in the unique queue index; operator DM, only under a valid outage permit. |
 
 Node names are bounded operator settings. Action words are a closed code
 list; report errors, addresses, tables, rows and agent text are never notice
-arguments. Every notice includes the sending dashboard's configured link.
-A missing dashboard URL is a named error and the dashboard retains problems.
+arguments. Every WhatsApp notice includes the sending dashboard's configured link;
+push clicks use the subscribing browser's own origin.
+A missing dashboard URL is a named error for WhatsApp and the dashboard retains problems; the fixed push uses the subscribing browser's own origin.
 The queue, drain and socket retain their permits, target policy and secret
 filter; a unique insert, not a prior lookup, deduplicates delivery.
 
@@ -12858,7 +12862,10 @@ The takeover-complete interlock remains closed. With swarm off, backup and
 update notifications retain their previous paths. Enabling a future complete
 build adds per-machine swarm migration 10, typed report observations, the
 optional private push files, the static web app manifest, two notice thresholds and the bounded tailnet
-status timeout. Both node and decider builds must be updated together.
+status timeout. Node and decider builds must be coordinated: stop and update the pair,
+then follow the startup holds; simultaneous live replacement is not required.
+Remove an old `[swarm.texts] no_primary` override if present, since push
+texts now belong to the compiled decider.
 
 ### Verification
 
@@ -12877,18 +12884,21 @@ permits `reqwest` and `sqlx` for encrypted push and its unique delivery index;
 it still forbids the node core and reminders in the dependency closure.
 
 Worker producers retain an episode identifier as well as the closed kind.
-A failure that recovers and recurs between two reports is therefore a new
-problem even when the decider did not see the intermediate recovery. An
-unchanged local failure retains its episode across process restarts. The
+Producer episode changes do not by themselves end a problem. The S13/S8
+fix round below requires a sustained clear hold; brief recoveries, including
+ones entirely between reports, retain the decider's same problem key.
+An unchanged local failure retains its episode across process restarts. The
 swarm page distinguishes a genuinely expired permit from a primary that is
 continuing under S2b's peer promises. Answer history is bounded to the last
 100 transitions so that the signed response remains within the reporter's
 body limit as the durable history grows.
 
-The no-primary push describes the decider's report view after ten minutes
-without a working report. S2b can independently keep a node serving under
-peer promises while it cannot report; that node's dashboard explicitly
-shows the continuing outage permit. Neither state grants a permit from a
+The push describes only the decider's report view after ten minutes
+without a working report, with an additional hold plus full report window
+after each start. S2b can independently keep a node serving under peer
+promises while it cannot report; that node's dashboard explicitly shows the
+continuing outage permit. The fix round below documents the coordinator's
+exception allowing both true outage notices when all inbound paths fail. Neither state grants a permit from a
 notification. The static manifest and service worker support browser
 installation; notification permission is the browser's required permission
 step, while dashboard actions use the existing inline unlock panel.
@@ -12920,15 +12930,19 @@ The two age-based texts deliberately omit the duration, so shortened test
 thresholds or operator-configured waits cannot make a message claim an
 unelapsed hour. Their defaults still trigger after one hour. Tailnet status
 uses the existing `[nodes] tailscale_bin`, including a configured absolute
-or workspace-relative program, and falls back to PATH only for a bare
-program name. Tests exercise an isolated fake program and an absent one.
+program outside the workspace, and falls back to PATH only for a bare
+program name. The fix round refuses any resolved workspace program and
+caches the status for one hour. Tests exercise an isolated fake program and an absent one.
 The S2b due key remains the identity of its notice; the queue's sent state
 and the notice ledger are the delivery authority, rather than trusting a
 text copied from the outage JSON.
 
 The decider writes state format 3 for durable problem identities; older
 binaries refuse this newer format instead of erasing the once-per-problem
-record during a downgrade. Formats 1 and 2 remain readable.
+record during a downgrade. Formats 1 and 2 remain readable. The fix round writes format 4, explicitly
+migrates format 3's numeric notice identities and drops its serialized full
+reports; its rollback procedure below applies before selecting an older
+binary.
 
 S13 validation: the single complete workspace run exercised every integration
 binary: 2,694 passed, 28 ignored, and three failed. One source-list assertion
@@ -12998,19 +13012,34 @@ writes also check their explicitly selected root.
 
 ### changes for a live instance
 
-Before upgrading, identify the actual writer and reconcile any unfinished
-old transfer with the operator's records; do not infer the correct copy
-from a stale marker or start a second live instance. Privately archive old
-export bundles, stale device copies and one-time transfer keys outside
-session-readable folders, then remove the old export directories when safe.
-After checking the data and writer, remove any `memory/move-fence.json` or
-`memory/control-plane-elsewhere.json` by hand; each remaining filename causes
-`LegacyMoveState` at start. Do not clear a genuine restore/install gate as
-part of this step. Remove `NUCLEUS_MACHINE_ROLE` from each instance's private environment. Regenerate and review units, then inspect installer
-dry runs: every supported job is now installed and enabled, with its swarm
-permit deciding control work. Keep the live rollout interlock closed until
-S14's tests and operator rollout; this builder changed no running job.
-Off-site jobs/reporting use only this machine's own backup configuration.
+Before upgrading, use the **old build** to run `nucleus deploy move live`
+and `nucleus deploy move status` on each former instance, and compare the
+result with the operator's writer and data records. The new build removes
+those commands and refuses every start while an obsolete marker remains.
+Do not infer the writer from a marker alone.
+
+For the verified current writer after a cancelled or rolled-back old move,
+reconcile any unfinished transfer first. Privately archive old exports,
+device copies and one-time keys outside session-readable paths; remove the
+old export folder only when safe. `memory/moved-out/` retains session
+read/write/copy denial for as long as it exists, even with approvals off.
+Only after checking the actual writer and data, remove any old
+`memory/move-fence.json` or `memory/control-plane-elsewhere.json` by hand.
+Keep genuine restore/install gates. Remove `NUCLEUS_MACHINE_ROLE` from both
+the instance's `.env` and its process environment; install and start now
+refuse any still-set value with `LegacyMachineRole` instead of silently
+changing which jobs run. With it unset and swarm off the installed and
+started jobs are exactly the pre-S8 unset-variable set.
+
+For a genuinely retired former node, keep it fully stopped or on its prior
+release and **retain** its markers until the reviewed S14 rollout provides
+valid swarm permits. Do not remove them as part of a standalone S8 upgrade,
+and do not start both former machines with swarm off. These are distinct
+cases; only evidence from the old build and the checked writer/data selects
+one. Regenerate and review units and installer dry runs after that check.
+Missing site settings keep an existing Caddy configuration and job; explicit
+uninstall is required to remove them. The live rollout interlock remains
+closed until S14; this fix changes no running job.
 
 Current manuals and ADR-047's status, fixed-layout section and install
 sequence now point to the takeover. The old implementation notes remain
@@ -13034,8 +13063,8 @@ the refusal markers until the reviewed S14 rollout provides valid swarm
 permits. Only then, after checking the actual writer and data, remove the
 named files by hand. Do not start both former roles with the swarm off.
 Old export records under `memory/moved-out/`, bundles and stale device copies
-must be privately archived before upgrading: the removed export feature no
-longer contributes a special secret-folder rule for that old directory.
+must be privately archived before removal; the fix round retains the
+session deny rule for that old directory for as long as it exists.
 
 S8's one complete workspace run executed 26 integration binaries and 62
 harnesses: 2,656 passed, one failed, 28 ignored. The core result was 1,897
@@ -13149,3 +13178,241 @@ earlier S3 fix already covers receiver aliases.
 The three-node property now includes an older third node, and each
 generated history has a separate three-minute ceiling. Swarm remains
 disabled by default with the live interlock off.
+
+## Packages S13 and S8, fix round
+
+The operator's binding rule is to message only about what needs him, once
+per problem. F1–F10 and F20 have direct regression coverage; the previously
+surviving changing-key and unauthorised push-route mutations are now caught.
+The following supersedes the initial S13/S8 descriptions above where they
+differ.
+
+### Problem identity and grouped causes (F1, F2, F5, F11, F20)
+
+A condition ends after sustained fresh clear evidence. Every action kind
+(`link-device`, `renew-tailnet-key`, `backup`, `offsite-backup`, `generations`,
+`disk`, `jobs`, `ticks`, `whatsapp`, `approvals`), `blocked`, `first-down` and
+`no-primary` defaults to a **one-hour clear hold**. The decider's
+`[problem_clear_hold]` table configures each kind separately. Unknown kinds
+and zero durations are refused. The primary's `[swarm]
+decider_outage_clear_hold` separately defaults to one hour. A brief recovery
+or a changed producer episode reuses the same durable identity; only a
+full clear hold allows a new key. Gaps in fresh evidence restart the clear
+hold; silence is never proof of recovery. Active actions still announce at once.
+Return and first-down active thresholds remain one hour, decider push ten
+minutes and continuing-primary WhatsApp thirty minutes. Counts and the
+sender's current clock never enter an existing key. A brief clear can
+cancel an unattempted queued row; if it recurs under the same held key,
+that same row may resume only when attempts, message id, send time and
+in-flight time prove it was never attempted. A sent or uncertain row never
+resumes, preserving at-most-once without silently losing a never-attempted
+notice. Fresh signed report
+views bound the two age thresholds; a stranded answer cannot age into a new
+return or first-down notice while the decider is unreachable.
+
+An open availability action on a node suppresses the later first-down
+notice for that cause. Backup and other independent intervention causes
+remain separate. At an actual promotion, the decider records once the former
+primary's pending approval count, the two node names and the term. An
+unavailable count is explicitly unknown and requires one review rather
+than being guessed to be zero. Later reports never invent or change a
+takeover review. The approval notice key is the recorded promotion term:
+acknowledgement loss or a later count cannot reannounce the same takeover,
+even after a clear hold. A genuinely different promotion is a different
+cause and gets its own review key immediately; the specific F2 episode
+rule takes precedence over grouping separate promotions by kind.
+Acknowledgement ends that episode's review and grants or transfers nothing;
+reinstatement is history only.
+
+### The two views of a decider outage (F3)
+
+Every decider process start holds push for its stored validity plus grace
+(the maximum validity when unknown), followed by a complete
+`no_primary_after` report window. Default: 62 seconds plus ten minutes when
+both saved validity and grace are known; 302 seconds plus ten minutes after
+init or when either saved half is unknown, matching the naming hold. Time while the process was down never counts as
+node silence, even on the same boot. Reports can resume before any push is
+eligible.
+
+The compiled push says: "Nucleus: the decider receives no report from any
+node. If Nucleus still answers on WhatsApp, a node is serving and only the
+decider connection is affected. Open this dashboard to check the nodes."
+When nonworking reports still arrive, the first sentence instead says:
+"Nucleus: no node reports working to the decider." Both describe evidence,
+never claim that nothing is serving. The WhatsApp text remains: "The decider
+cannot be reached from any node; Nucleus continues on {node}. {link}"
+
+**Coordinator ruling and the sole exception:** no cross-suppression or
+reservation between these channels. When every inbound path fails but the
+decider can still push and a primary continues on promises, both true
+messages may arrive, each once by its own outage key. Neither side can
+reliably learn the other's delivery; suppressing one on a guess risks
+silence about a real problem, worse than the second message. Delaying push
+past the WhatsApp threshold alone cannot solve that information limit.
+
+### Decision disclosed to the operator: the public machine (F4, F12–F14)
+
+The decider's optional private push store holds exactly the endpoint, the
+subscription encryption keys (`p256dh`, `auth`) and VAPID private signing
+key, plus delivery outage keys, endpoints, states and times. Its signed
+registration accepts **no dashboard URL and no free text**. Push texts are a
+compiled closed list in the honest decider. The browser accepts bounded
+Nucleus notification text; this is not an authenticity boundary against a
+party controlling that public machine. Legacy subscription
+rows are scrubbed to that whitelist with SQLite secure deletion. A damaged
+row is logged and removed without stopping other phones; HTTP 404/410
+removes an expired subscription. An authenticated current primary with a
+fresh signed registration remains mandatory. The VAPID subject is the
+fixed `https://nucleus.invalid/push`, so the vendor gets no dashboard URL in that claim.
+
+State format 4 holds the S1 election fields and minimal node names, terms,
+report numbers, times, closed reason words, numeric problem identities and
+the promotion's count or unknown value. Full reports, clone details,
+tailnet expiry and sent-notice observations stay in memory. The explicit
+format-3 migration retains only the old numeric notice identities and
+scrubs full reports before the new decider serves or ticks. Formats 1 and 2 remain
+readable. Neither state nor push store contains application data, approval
+contents or a WhatsApp device.
+
+**Whoever controls that public machine knows the push endpoint, which
+identifies the operator's browser at the push vendor, and can send a
+notification with any text to the operator's phone. It gains no access to
+the operator's data.** The honest code's closed texts do not constrain an
+attacker replacing that code. This is a decision the operator is told about,
+not the former claim that the public machine holds no operator data.
+
+The worker opens its own subscribing origin's `/swarm`, never an address
+sent by a node. Alternate dashboard origins no longer silently discard a
+push. The click still opens the subscribing origin; if that dashboard's
+machine is unreachable, the operator must open another node's dashboard.
+No node address is uploaded to the public decider.
+The default push TTL is 24 hours (maximum allowed here), rather than ten
+minutes. A durable claim still precedes its one transport attempt: a crash,
+transport uncertainty, TTL expiry or a phone offline longer than the TTL
+can lose a notification; blind retries would violate at-most-once. The
+ledger says sent to the push service, not confirmed read on the phone.
+Real-device delivery remains for the operator's final test swarm; no
+outside service or phone was contacted in this fix round.
+
+### Reporter isolation and remaining compatibility fixes (F6–F9, F15–F19)
+
+Notice inputs are independent: local producer alerts, return state,
+approvals count/review, stored-answer display, sent-notice history and clone
+times each log their kind and increment a per-kind process counter on
+failure. A failed input cannot abort the liveness report; successful kinds
+and the self-check still report. Unknown alert/return inputs are explicit
+and break clear evidence rather than ending an existing problem. Local
+episode input is bounded and validated before signing; malformed keys or
+duplicate kinds become unknown instead of a permanent decider rejection. A fresh answer can replace an unverifiable
+or damaged stored answer. An unreadable approvals count is unknown. The
+status page also retains an unavailable-answer snapshot instead of failing
+the whole page.
+
+Installers check the old role variable before and after loading `.env`;
+Rust and WhatsApp starts check the workspace and process environment.
+Both `control` and `node`, including an explicitly empty setting, refuse
+with `LegacyMachineRole`, naming the variable, its removal and the reason
+swarm-off machines must not start duplicate control jobs. An unset variable
+retains the pre-S8 unset-variable job set. `memory/moved-out/` remains denied
+to sessions with approvals on or off until it is privately archived and
+removed. The S8 steps above distinguish the actual writer after a cancelled
+move from a retired node and require the old build's status commands before
+upgrading. Existing instances without the variable or historical paths retain
+their behavior; the guards apply wherever those values or paths are present.
+
+`[backup] notify = false` suppresses the swarm alert as well as the old
+notification path and clears an earlier backup problem. The local tailnet
+status is cached for one hour; a resolved workspace program is never run,
+including a workspace-relative path or a PATH entry resolving there. Unknown
+status never clears an earlier renewal problem. The removal scan includes
+current examples, README, TypeScript and dashboard assets; the obsolete role
+name is allowed only inside explicit compatibility refusals. Missing Caddy
+site settings keep the installed configuration and service; removal requires
+an explicit uninstall.
+
+### Rolling the decider back (F10)
+
+Never relabel or guess a conversion of a newer state. Before selecting an
+older binary, stop the decider **and every node** (including a primary on
+promises), preserve a private backup, and record the greatest term in the
+state and every node's stored answer. Select the older binary's matching
+backed-up configuration as well: newer settings (including
+`problem_clear_hold` and, for builds before S13, push settings) are not
+accepted by an older parser. Check its instance, node order and keys,
+signing key and selected state path against the recorded setup; never
+guess them. Move the state file and its private push database aside,
+outside the running paths. Run the selected decider's
+`init --term-floor <value>` with a value **strictly above that greatest
+term**, then start the decider, wait its full startup hold, and start nodes.
+Never let init overwrite an existing state. If the maximum
+term or all stopped nodes cannot be established, remain stopped until they
+can be established.
+
+Resetting state loses durable problem identities, replay counters and
+history; the term floor and stopped nodes prevent old permits from being
+reused. Open problems may therefore be announced again once. A rollback to a build before S13 has no phone push. Re-register phone
+subscriptions through the dashboard once the selected build supports push
+and a compatible primary exists; do not feed a newer push store to an older
+binary. The decider's own
+`StateNewer` refusal names these steps and consequences. Upgrade pairs may
+be stopped and updated together; no simultaneous live replacement is
+assumed. Existing older binaries cannot gain new error text retroactively,
+so this procedure must be read before the rollback.
+
+### Verification
+
+All high and medium regressions were observed failing against the former
+behavior or the corresponding reverted mutation before passing with the fix.
+The time-varying notice-key mutation, the push primary/window bypass, and
+the window-only bypass each failed the new tests. Reverse checks also caught
+stale-answer ageing, damaged subscriptions, disabled backup notifications,
+workspace tailnet programs, obsolete example/installer roles and the old
+browser worker behavior.
+
+Regression map for the high and medium findings (each was first confirmed
+against the old behavior or the named mutation):
+
+| Finding | Regression |
+|---|---|
+| F1 | `f1_a_brief_clear_and_a_producer_episode_change_keep_the_problem_key`, `f1_state_and_producer_actions_end_only_after_their_clear_hold`, and the held-queue regression |
+| F2 | `f2_later_approvals_cannot_invent_a_takeover_loss` and `f2_approvals_are_snapshotted_once_at_promotion_not_at_a_later_report` |
+| F3 | `f3_a_restart_never_counts_its_own_downtime_as_node_silence` and `f3_startup_push_waits_the_stored_hold_plus_a_complete_report_window` |
+| F4 | `f4_registration_rejects_node_supplied_text_and_dashboard_address`, `f4_the_state_file_never_persists_full_reports`, and the format-3 migration regression |
+| F5 | `f5_an_action_suppresses_the_same_nodes_later_first_down_notice` and the separate-cause regression |
+| F6 | `f6_f8_start_refuses_both_obsolete_workspace_roles_and_accepts_unset` and installer/start fixtures for control and unset |
+| F7 | `f7_a_broken_notice_input_never_stops_the_report_round`, the actual approvals-read error and API unavailable-answer regressions |
+| F8 | The same named refusal regression and installer/start fixtures for node and unset |
+| F9 | `f9_old_export_secrets_stay_denied_until_the_folder_is_gone`, with approvals enabled and disabled |
+| F10 | `f10_newer_state_refusal_includes_the_explicit_rollback_procedure` and the existing missing/damaged/newer-state refusal tests |
+| F20 | `f20_all_notice_keys_are_stable_as_the_senders_clock_advances` and `f20_push_registration_requires_the_primary_its_key_and_the_time_window` |
+
+Validation for this fix round:
+
+- Final focused runs: decider **62** (58 unit and four tool tests), notice
+  helpers **21**, injected report-input failures **6**, local outage hold
+  **1**, backup **56**, dashboard API **219**, outward invariants **5** and
+  shared-open invariants **3** passed; the removed-move, SQLite-opener and
+  generated-unit checks also passed.
+- Dashboard web: **311** tests across 32 files and the production build
+  passed; WhatsApp: **377 passed, six skipped**, across 48 files, and its
+  TypeScript build passed, with file concurrency capped at three.
+- All **11** repository shell suites passed, covering **189** wrapper cases;
+  Linux-only netwatch installer checks were skipped on Darwin.
+- The one complete `cargo test --offline --workspace --no-fail-fast --
+  --test-threads=3` run finished in **1,701 seconds**: **2,693 passed, one
+  failed, 28 ignored**, in 62 harnesses (20 unit, **26 integration binaries**,
+  16 documentation). The sole failure was the unchanged three-node property
+  reaching its **360-second** deadline while sharing the three test slots
+  with the other swarm properties; no assertion failed. Both the normal
+  **84** directed boundary histories and **six** permit histories passed.
+  The exact same property then passed alone with its normal **25 histories**
+  in **120 seconds** (121 seconds including Cargo), with no source change,
+  deadline change or history-count override.
+- `npm run check:api` passed using the offline Cargo wrapper, with no
+  generated API drift; `git diff --cached --check` and
+  `tools/check-secrets.sh` on the final staged diff passed.
+
+All builds used the separate worktree target, three Cargo jobs, incremental
+compilation off and offline dependencies; tests used at most three threads.
+There was one build or test run at a time, after the disk-space check.
+No live instance, launchd job, outside service or phone was changed or contacted.

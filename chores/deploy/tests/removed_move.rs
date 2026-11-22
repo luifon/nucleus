@@ -41,12 +41,24 @@ fn the_old_manual_move_is_gone_from_the_code() {
         let text = nucleus_core::source_scan::production(&std::fs::read_to_string(&file).unwrap())
             .unwrap();
         for old in banned {
+            if old == "NUCLEUS_MACHINE_ROLE" && file.ends_with("core/src/restore_gate.rs") {
+                assert!(text.contains("LegacyMachineRole") && text.contains("no longer used"));
+                assert_eq!(
+                    text.matches(old).count(),
+                    2,
+                    "only the presence check and named refusal may mention {old}"
+                );
+                continue;
+            }
             assert!(!text.contains(old), "{} still names {old}", file.display());
         }
     }
     let mut scripts = vec![
         root.join("tools/restart-bots.sh"),
         root.join("tools/jobs.toml"),
+        root.join("nucleus.toml.example"),
+        root.join(".env.example"),
+        root.join("README.md"),
         root.join("messaging/whatsapp/src/restore_gate.ts"),
     ];
     for dir in [
@@ -61,22 +73,91 @@ fn the_old_manual_move_is_gone_from_the_code() {
                 .filter(|p| p.extension().is_some_and(|x| x == "sh" || x == "example")),
         );
     }
+    for dir in [
+        "messaging/whatsapp/src",
+        "nucleus-dashboard/web/src",
+        "nucleus-dashboard/web/public",
+    ] {
+        scripts.extend(files(&root.join(dir)).into_iter().filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            !name.contains(".test.")
+                && !p.ends_with("restore_gate.ts")
+                && p.extension()
+                    .is_some_and(|x| x == "ts" || x == "tsx" || x == "js")
+        }));
+    }
     for file in scripts {
         let text = std::fs::read_to_string(&file).unwrap();
         for old in banned {
+            if old == "NUCLEUS_MACHINE_ROLE"
+                && [
+                    "tools/launchd/install.sh",
+                    "tools/systemd/install.sh",
+                    "messaging/whatsapp/src/restore_gate.ts",
+                ]
+                .iter()
+                .any(|p| file.ends_with(p))
+            {
+                assert!(text.contains("LegacyMachineRole") && text.contains("no longer used"));
+                let allowed = if file.ends_with("restore_gate.ts") {
+                    3
+                } else {
+                    2
+                };
+                assert_eq!(
+                    text.matches(old).count(),
+                    allowed,
+                    "{} adds a role reference outside the compatibility refusal",
+                    file.display()
+                );
+                continue;
+            }
             assert!(!text.contains(old), "{} still names {old}", file.display());
         }
     }
     let gate = std::fs::read_to_string(root.join("core/src/restore_gate.rs")).unwrap();
-    for old in ["pub const FENCE_PATH:", "pub const ELSEWHERE_PATH:", "pub struct Fence", "pub struct Elsewhere", "pub fn fence(", "pub fn fence_path(", "pub fn set_fence(", "pub fn clear_fence(", "pub fn elsewhere(", "pub fn elsewhere_path(", "pub fn set_elsewhere(", "pub fn clear_elsewhere(", "pub fn runs_on_a_node(", "pub fn opens_on_a_node("] {
-        assert!(!gate.contains(old), "restore gate recovered removed API {old}");
+    for old in [
+        "pub const FENCE_PATH:",
+        "pub const ELSEWHERE_PATH:",
+        "pub struct Fence",
+        "pub struct Elsewhere",
+        "pub fn fence(",
+        "pub fn fence_path(",
+        "pub fn set_fence(",
+        "pub fn clear_fence(",
+        "pub fn elsewhere(",
+        "pub fn elsewhere_path(",
+        "pub fn set_elsewhere(",
+        "pub fn clear_elsewhere(",
+        "pub fn runs_on_a_node(",
+        "pub fn opens_on_a_node(",
+    ] {
+        assert!(
+            !gate.contains(old),
+            "restore gate recovered removed API {old}"
+        );
     }
     let units = std::fs::read_to_string(root.join("chores/deploy/src/units.rs")).unwrap();
-    for old in ["pub roles:", "pub gate:", "node_job_commands", "node_jobs_rs", "roles_of("] {
-        assert!(!units.contains(old), "job manifest recovered removed API {old}");
+    for old in [
+        "pub roles:",
+        "pub gate:",
+        "node_job_commands",
+        "node_jobs_rs",
+        "roles_of(",
+    ] {
+        assert!(
+            !units.contains(old),
+            "job manifest recovered removed API {old}"
+        );
     }
     let cli = std::fs::read_to_string(root.join("chores/deploy/src/lib.rs")).unwrap();
-    for old in ["MoveCmd", "HandOverCmd", "run_move(", "LIVE_STANDBY_EXIT", "LIVE_UNKNOWN_EXIT"] {
+    for old in [
+        "MoveCmd",
+        "HandOverCmd",
+        "run_move(",
+        "LIVE_STANDBY_EXIT",
+        "LIVE_UNKNOWN_EXIT",
+    ] {
         assert!(!cli.contains(old), "CLI recovered removed API {old}");
     }
     let manifest = std::fs::read_to_string(root.join("tools/jobs.toml")).unwrap();

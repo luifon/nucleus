@@ -123,4 +123,4 @@ caddyfile`, and `dns-point.sh` back to the Mac's address.
 
 Every node with `NUCLEUS_PUBLIC_URL` serves its own dashboard, including
 workers. Without that URL it serves only independently configured sites;
-with no site configured it exits 3 and prints the removal plan.
+with no site configured it exits 3 and keeps the existing configuration and service; explicit uninstall is required to remove them.

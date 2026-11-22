@@ -78,20 +78,12 @@ pub async fn subscribe(ws: &Path, totp: &str, subscription: PushSubscription) ->
         save(&path, &private)?;
         private
     };
-    let dashboard_link =
-        super::notices::dashboard_link(ws).context("push-dashboard-link-missing")?;
     let q = Subscribe {
         node: local.node.clone(),
         instance_kind: local.instance,
         sent_at_wall: swarm_proto::clock::wall_ms(),
         subscription,
         vapid_pkcs8: private.vapid_pkcs8,
-        notice_text: local
-            .cfg
-            .texts
-            .no_primary
-            .replace("{link}", &dashboard_link),
-        dashboard_link,
     };
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file))
         .map_err(anyhow::Error::msg)?;

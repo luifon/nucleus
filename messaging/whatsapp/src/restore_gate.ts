@@ -27,6 +27,10 @@ function readMarker(p: string, describe: (v: Record<string, unknown>) => string)
 
 /** A named refusal for either obsolete deployment file; never interpret its contents. */
 export function gateClosed(workspaceRoot: string): string | null {
+  let oldRole=Object.hasOwn(process.env,"NUCLEUS_MACHINE_ROLE");
+  try { oldRole ||= /^\s*(?:export\s+)?NUCLEUS_MACHINE_ROLE\s*=/m.test(fs.readFileSync(path.join(workspaceRoot,".env"),"utf8")); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") return "LegacyMachineRole: cannot check workspace .env"; }
+  if (oldRole) return "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here";
   for (const name of ["memory/move-fence.json", "memory/control-plane-elsewhere.json"]) {
     const file = path.join(workspaceRoot, name);
     try {

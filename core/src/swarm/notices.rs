@@ -15,7 +15,6 @@ pub struct Texts {
     pub blocked: String,
     pub action: String,
     pub first_down: String,
-    pub no_primary: String,
     pub decider_outage: String,
 }
 impl Default for Texts {
@@ -25,8 +24,6 @@ impl Default for Texts {
                 .into(),
             action: "Nucleus needs you: {node} needs you to {action}. {link}".into(),
             first_down: "Nucleus needs you: the first node, {node}, is still down. {link}".into(),
-            no_primary: "Nucleus has no primary. Open the dashboard to check the nodes. {link}"
-                .into(),
             decider_outage:
                 "The decider cannot be reached from any node; Nucleus continues on {node}. {link}"
                     .into(),
@@ -57,8 +54,30 @@ pub fn record_local(ws: &Path, kind: AlertKind, active: bool) -> Result<bool> {
     Ok(true)
 }
 fn read_local(ws: &Path) -> Result<Vec<wire::AlertEpisode>> {
-    match std::fs::read(ws.join(LOCAL_ALERTS)) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
+    use std::io::Read;
+    match std::fs::File::open(ws.join(LOCAL_ALERTS)) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > 16 * 1024 {
+                bail!("swarm-local-alerts-too-large");
+            }
+            let alerts: Vec<wire::AlertEpisode> = serde_json::from_slice(&bytes)?;
+            if alerts.len() > wire::ALERT_KINDS.len()
+                || alerts.iter().enumerate().any(|(i, a)| {
+                    a.key.is_empty()
+                        || a.key.len() > 64
+                        || !a
+                            .key
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        || alerts[..i].iter().any(|b| b.kind == a.kind)
+                })
+            {
+                bail!("swarm-local-alerts-malformed");
+            }
+            Ok(alerts)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e.into()),
     }
@@ -106,27 +125,71 @@ fn tailnet_program(ws: &Path) -> Option<std::path::PathBuf> {
             .map(|p| p.join(bin))
             .find(|p| p.is_file())
     }?;
-    path.canonicalize().ok()
+    let path = path.canonicalize().ok()?;
+    let workspace = ws.canonicalize().ok()?;
+    (!path.starts_with(workspace)).then_some(path)
 }
 async fn key_expiry(ws: &Path, timeout: Duration) -> Option<i64> {
     let program = tailnet_program(ws)?;
+    type Cache = std::collections::BTreeMap<std::path::PathBuf, (std::time::Instant, Option<i64>)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    {
+        let g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, value)) = g.as_ref().and_then(|c| c.get(&program)) {
+            if at.elapsed() < Duration::from_secs(3600) {
+                return *value;
+            }
+        }
+    }
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(["status", "--json"]).kill_on_drop(true);
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    out.status
-        .success()
-        .then(|| parse_key_expiry(&out.stdout))
-        .flatten()
+    let value = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => parse_key_expiry(&out.stdout),
+        _ => None,
+    };
+    CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(program, (std::time::Instant::now(), value));
+    value
 }
 // Unknown status cannot end a known problem or give it a new identity.
 fn observe_key_expiry(ws: &Path, expiry: Option<i64>, now: i64) -> Result<()> {
     if let Some(expiry) = expiry {
-        record_local(ws, AlertKind::RenewTailnetKey, expiry <= now + 14 * 86_400_000)?;
+        record_local(
+            ws,
+            AlertKind::RenewTailnetKey,
+            expiry <= now + 14 * 86_400_000,
+        )?;
     }
     Ok(())
+}
+/// Count and identify every failed notice input; an observer can never
+/// prevent a liveness report. Callers retain independent successful kinds.
+static INPUT_ERRORS: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub fn input_error_count(kind: &str) -> u64 {
+    INPUT_ERRORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(kind)
+        .copied()
+        .unwrap_or(0)
+}
+pub fn input_or_default<T: Default>(kind: &'static str, result: Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let mut counts = INPUT_ERRORS.lock().unwrap_or_else(|p| p.into_inner());
+            *counts.entry(kind).or_default() += 1;
+            eprintln!(
+                "swarm notice input {kind}: {error:#}; report continues (errors {})",
+                counts[kind]
+            );
+            T::default()
+        }
+    }
 }
 pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result<OperatorStatus> {
     let expiry = if local.instance == wire::InstanceKind::Test {
@@ -134,15 +197,27 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
     } else {
         key_expiry(
             ws,
-            crate::config::parse_duration(&local.cfg.tailnet_status_timeout)?,
+            input_or_default(
+                "renew-tailnet-key",
+                crate::config::parse_duration(&local.cfg.tailnet_status_timeout),
+            ),
         )
         .await
     };
-    observe_key_expiry(ws, expiry, chrono::Utc::now().timestamp_millis())?;
-    let episodes = read_local(ws)?;
+    input_or_default(
+        "renew-tailnet-key",
+        observe_key_expiry(ws, expiry, chrono::Utc::now().timestamp_millis()),
+    );
+    let local_alerts = read_local(ws);
+    let mut unknown_alerts = if local_alerts.is_err() {
+        wire::ALERT_KINDS.to_vec()
+    } else {
+        vec![]
+    };
+    let episodes = input_or_default("local-alerts", local_alerts);
     let mut alerts: Vec<AlertKind> = episodes.iter().map(|a| a.kind).collect();
     for why in &state.why {
-        let k = match why {
+        let kind = match why {
             wire::Reason::NoWhatsAppDevice => AlertKind::LinkDevice,
             wire::Reason::DiskLow => AlertKind::Disk,
             wire::Reason::JobsNotRunning => AlertKind::Jobs,
@@ -150,39 +225,62 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
             wire::Reason::WhatsAppDown => AlertKind::WhatsApp,
             _ => continue,
         };
-        if !alerts.contains(&k) {
-            alerts.push(k)
+        if !alerts.contains(&kind) {
+            alerts.push(kind);
         }
     }
-    let returning = super::state::returning(ws)?;
-    let return_id = returning
-        .as_ref()
-        .map(|r| format!("{}-{}", r.since_term, r.at_wall));
-    let return_started_wall = returning.map(|r| r.at_wall);
-    let stored = role::load(ws).map_err(anyhow::Error::msg)?;
-    let answer_remaining_ms = stored.as_ref().and_then(|s| {
+    let returning = super::state::returning(ws);
+    let return_unknown = returning.is_err();
+    let returning = input_or_default("blocked", returning);
+    let stored = role::load(ws).map_err(anyhow::Error::msg);
+    let answer_unknown = stored.is_err();
+    let stored = input_or_default("answer", stored);
+    let verified = stored.as_ref().and_then(|s| {
+        input_or_default(
+            "approvals",
+            role::verified(local, s)
+                .map(Some)
+                .map_err(anyhow::Error::msg),
+        )
+    });
+    if (answer_unknown || (stored.is_some() && verified.is_none()))
+        && !unknown_alerts.contains(&AlertKind::Approvals)
+    {
+        unknown_alerts.push(AlertKind::Approvals);
+    }
+    let answer_remaining_ms = stored.as_ref().zip(verified.as_ref()).and_then(|(s, a)| {
         use swarm_proto::clock::{Clock, SystemClock};
-        let a = role::verified(local, s).ok()?;
         (SystemClock.boot_id().as_deref() == Some(&s.boot_id)).then(|| {
             (s.sent_at_boot_ms + a.validity_ms).saturating_sub(SystemClock.now().as_millis() as u64)
         })
     });
-    let pending_approvals = approval_count(ws).await?;
-    if let Some(stored) = &stored {
-        let a = role::verified(local, stored).map_err(anyhow::Error::msg)?;
-        if approval_loss_pending(ws, local, &a)? {
-            alerts.push(AlertKind::Approvals)
+    let count = approval_count(ws).await;
+    let approval_count_error = count.is_err();
+    let pending_approvals = input_or_default("approvals-count", count);
+    if let Some(a) = verified {
+        let review = approval_loss_pending(ws, local, &a);
+        if review.is_err() && !unknown_alerts.contains(&AlertKind::Approvals) {
+            unknown_alerts.push(AlertKind::Approvals);
+        }
+        if input_or_default("approvals-review", review) {
+            alerts.push(AlertKind::Approvals);
         }
     }
     Ok(OperatorStatus {
-        sent_notices: sent_notices(ws).await?,
+        unknown_alerts,
+        return_unknown,
+        sent_notices: input_or_default("sent-notices", sent_notices(ws).await),
         episodes,
         pending_approvals,
+        approval_count_error,
+        approval_review: None,
         answer_remaining_ms,
         alerts,
         tailnet_key_expiry_wall: expiry,
-        return_id,
-        return_started_wall,
+        return_id: returning
+            .as_ref()
+            .map(|r| format!("{}-{}", r.since_term, r.at_wall)),
+        return_started_wall: returning.map(|r| r.at_wall),
     })
 }
 
@@ -262,28 +360,16 @@ pub fn approval_review_term(ws: &Path, local: &Local, a: &wire::Answer) -> Resul
     if a.primary.as_deref() != Some(&local.node) {
         return Ok(None);
     }
-    let Some(index) = a.history.iter().rposition(|h| {
-        h.primary.as_deref() == Some(&local.node)
-            && matches!(
-                h.change,
-                wire::Change::Takeover | wire::Change::Return | wire::Change::NotAllowed
-            )
-    }) else {
+    let Some(snapshot) = a
+        .observations
+        .iter()
+        .find(|o| o.report.node == local.node)
+        .and_then(|o| o.report.operator.approval_review.as_ref())
+        .filter(|r| r.primary == local.node && r.pending != Some(0))
+    else {
         return Ok(None);
     };
-    let term = a.history[index].term;
-    let prior = a.history[..index]
-        .iter()
-        .rev()
-        .find_map(|h| h.primary.as_ref().filter(|n| *n != &local.node));
-    let lost = prior.is_some_and(|n| {
-        a.observations
-            .iter()
-            .any(|o| &o.report.node == n && o.report.operator.pending_approvals > 0)
-    });
-    if !lost {
-        return Ok(None);
-    }
+    let term = snapshot.term;
     let ack = match std::fs::read_to_string(ws.join("memory/swarm/approvals-reviewed")) {
         Ok(s) => Some(
             s.trim()
@@ -352,44 +438,87 @@ fn render(template: &str, node: &str, action: &str, link: &str) -> Result<String
     }
     Ok(t)
 }
+fn add_pending(
+    out: &mut Vec<Pending>,
+    key: String,
+    node: &str,
+    kind: &'static str,
+    rendered: Result<String>,
+) {
+    if let Some(text) = input_or_default(kind, rendered.map(Some)) {
+        out.push(Pending {
+            key,
+            node: node.into(),
+            kind,
+            text,
+        });
+    }
+}
 /// Display/notice times never decide election or permission. Needs-you uses
 /// the same computation as the WhatsApp producer.
 pub fn problems(local: &Local, a: &wire::Answer, now: i64, link: &str) -> Result<Vec<Pending>> {
     let mut out = Vec::new();
+    // Age thresholds advance only with a fresh signed report view, never
+    // against an answer stranded by a decider outage.
+    let now = now.min(a.as_of_wall);
     let cfg = &local.cfg;
-    let blocked = crate::config::parse_duration(&cfg.return_notice_after)?.as_millis() as i64;
-    let down = crate::config::parse_duration(&cfg.first_down_notice_after)?.as_millis() as i64;
+    let blocked = input_or_default(
+        "blocked",
+        crate::config::parse_duration(&cfg.return_notice_after).map(|d| Some(d.as_millis() as i64)),
+    );
+    let down = input_or_default(
+        "first-down",
+        crate::config::parse_duration(&cfg.first_down_notice_after)
+            .map(|d| Some(d.as_millis() as i64)),
+    );
     for o in &a.observations {
         let name = &o.report.node;
         if !a.nodes.iter().any(|n| &n.name == name) || !node_ok(name) {
             continue;
         }
         if let (Some(id), Some(since)) = (&o.report.operator.return_id, o.return_since_wall) {
-            if now.saturating_sub(since) >= blocked {
-                out.push(Pending {
-                    key: format!("swarm:blocked:{name}:{id}"),
-                    node: name.clone(),
-                    kind: "blocked",
-                    text: render(&cfg.texts.blocked, name, "", link)?,
-                });
+            if blocked.is_some_and(|hold| now.saturating_sub(since) >= hold) {
+                add_pending(
+                    &mut out,
+                    format!("swarm:blocked:{name}:{id}"),
+                    name,
+                    "blocked",
+                    render(&cfg.texts.blocked, name, "", link),
+                );
             }
         }
         for p in &o.problems {
-            out.push(Pending {
-                key: format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
-                node: name.clone(),
-                kind: "action",
-                text: render(&cfg.texts.action, name, p.kind.text(), link)?,
-            });
+            add_pending(
+                &mut out,
+                format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
+                name,
+                "action",
+                render(&cfg.texts.action, name, p.kind.text(), link),
+            );
         }
-        if a.nodes.first().is_some_and(|n| &n.name == name) {
-            if let Some(since) = o.down_since_wall.filter(|s| now.saturating_sub(*s) >= down) {
-                out.push(Pending {
-                    key: format!("swarm:first-down:{name}:{since}"),
-                    node: name.clone(),
-                    kind: "first-down",
-                    text: render(&cfg.texts.first_down, name, "", link)?,
-                });
+        let explained = o.problems.iter().any(|p| {
+            let reason = match p.kind {
+                AlertKind::LinkDevice => wire::Reason::NoWhatsAppDevice,
+                AlertKind::Disk => wire::Reason::DiskLow,
+                AlertKind::Jobs => wire::Reason::JobsNotRunning,
+                AlertKind::Ticks => wire::Reason::TicksNotRunning,
+                AlertKind::WhatsApp => wire::Reason::WhatsAppDown,
+                _ => return false,
+            };
+            o.report.state.why.contains(&reason)
+        });
+        if !explained && a.nodes.first().is_some_and(|n| &n.name == name) {
+            if let Some(since) = o
+                .down_since_wall
+                .filter(|s| down.is_some_and(|hold| now.saturating_sub(*s) >= hold))
+            {
+                add_pending(
+                    &mut out,
+                    format!("swarm:first-down:{name}:{since}"),
+                    name,
+                    "first-down",
+                    render(&cfg.texts.first_down, name, "", link),
+                );
             }
         }
     }
@@ -424,12 +553,13 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let outage = super::outage::load(ws);
     if outage.active {
         if let Some(n) = outage.notice {
-            due.push(Pending {
-                key: n.key,
-                node: local.node.clone(),
-                kind: "decider-outage",
-                text: render(&local.cfg.texts.decider_outage, &local.node, "", &link)?,
-            });
+            add_pending(
+                &mut due,
+                n.key,
+                &local.node,
+                "decider-outage",
+                render(&local.cfg.texts.decider_outage, &local.node, "", &link),
+            );
         }
     }
     let _permit = match gate::permit_with(
@@ -483,6 +613,8 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
             &p.key,
         )
         .await?;
+        sqlx::query("UPDATE outbound_queue SET status='pending',last_error=NULL WHERE id=? AND source='swarm' AND dedup_key=? AND status='failed' AND last_error='swarm-problem-ended' AND attempts=0 AND sent_at IS NULL AND msg_id IS NULL AND in_flight_at IS NULL")
+            .bind(id).bind(&p.key).execute(&queue).await?;
         queue.close().await;
         let db = super::store::open(ws).await?;
         sqlx::query("INSERT OR IGNORE INTO operator_notices(problem_key,node,kind,body,queued_at,outbound_id) VALUES (?,?,?,?,?,?)")
@@ -555,7 +687,7 @@ mod tests {
         keys::SigningKey,
         wire::*,
     };
-    fn setup() -> (tempfile::TempDir, SigningKey, Local, FakeClock, Answer) {
+    pub(super) fn setup() -> (tempfile::TempDir, SigningKey, Local, FakeClock, Answer) {
         let ws = tempfile::tempdir().unwrap();
         let key = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
         std::fs::write(ws.path().join("nucleus.toml"),format!("[swarm]\nenabled=true\ndecider_key=\"{}\"\n[nodes]\nname=\"node-a\"\n[instance]\ntest=true\n",key.public_key_b64())).unwrap();
@@ -584,9 +716,9 @@ mod tests {
                 whatsapp: Check::Ok,
             },
             state: NodeState {
-                working: true,
+                working: false,
                 may_be_primary: true,
-                why: vec![],
+                why: vec![Reason::NoWhatsAppDevice],
             },
             term_seen: 1,
             list_version: None,
@@ -624,7 +756,7 @@ mod tests {
         };
         (ws, key, local, clock, a)
     }
-    fn store(ws: &Path, k: &SigningKey, c: &FakeClock, a: &Answer) {
+    pub(super) fn store(ws: &Path, k: &SigningKey, c: &FakeClock, a: &Answer) {
         role::store(
             ws,
             &role::StoredAnswer {
@@ -643,7 +775,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_real_decider_reports_three_faults_to_the_primary_once() {
+    async fn the_real_decider_groups_an_action_and_its_nodes_later_down_notice() {
         tokio::time::timeout(Duration::from_secs(20),async {
             let (ws,decider_key,mut local,clock,fixture)=setup();
             local.cfg.return_notice_after="1s".into();local.cfg.first_down_notice_after="1s".into();
@@ -653,9 +785,9 @@ mod tests {
             nucleus_decider::state::init(&cfg.state_file,&cfg.list,0,clock.wall_ms()).unwrap();
             let decider=nucleus_decider::server::Decider::new(cfg,decider_key,std::sync::Arc::new(clock.clone()));
             clock.advance(Duration::from_secs(302));
-            let mut a=fixture.observations[0].report.clone();a.operator=Default::default();a.seq=1;a.sent_at_wall=clock.wall_ms();
+            let mut a=fixture.observations[0].report.clone();a.state.working=true;a.state.why.clear();a.operator=Default::default();a.seq=1;a.sent_at_wall=clock.wall_ms();
             decider.report(&seal(&a_key,&a)).unwrap();
-            let mut b=a.clone();b.node="node-b".into();b.state.working=false;b.state.may_be_primary=false;b.operator.alerts=vec![AlertKind::LinkDevice];b.operator.return_id=Some("return-1".into());b.operator.return_started_wall=Some(clock.wall_ms());b.reconciling=Some(ReconcileCounts {waiting:1,..Default::default()});
+            let mut b=a.clone();b.node="node-b".into();b.state.working=false;b.state.why=vec![Reason::NoWhatsAppDevice];b.state.may_be_primary=false;b.operator.alerts=vec![AlertKind::LinkDevice];b.operator.return_id=Some("return-1".into());b.operator.return_started_wall=Some(clock.wall_ms());b.reconciling=Some(ReconcileCounts {waiting:1,..Default::default()});
             decider.report(&seal(&b_key,&b)).unwrap();
             clock.advance(Duration::from_secs(2));a.seq+=1;a.sent_at_wall=clock.wall_ms();
             let signed=decider.report(&seal(&a_key,&a)).unwrap();
@@ -664,9 +796,9 @@ mod tests {
             role::store(ws.path(),&role::StoredAnswer {format:role::ANSWER_FORMAT,answer:signed,sent_at_boot_ms:clock.now().as_millis() as u64,boot_id:clock.boot_id().unwrap(),sent_at_wall:clock.wall_ms(),received_at_wall:clock.wall_ms(),highest_term:answer.term,named_since_boot_ms:None,named_term:Some(answer.term)}).unwrap();
             step(ws.path(),&local,&clock).await.unwrap();step(ws.path(),&local,&clock).await.unwrap();
             let queue=crate::whatsapp_queue::open(ws.path()).await.unwrap();
-            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue WHERE source='swarm'").fetch_one(&queue).await.unwrap(),3);
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue WHERE source='swarm'").fetch_one(&queue).await.unwrap(),2);
             sqlx::query("UPDATE outbound_queue SET status='sent' WHERE source='swarm'").execute(&queue).await.unwrap();queue.close().await;
-            assert_eq!(sent_notices(ws.path()).await.unwrap().len(),3);
+            assert_eq!(sent_notices(ws.path()).await.unwrap().len(),2);
         }).await.unwrap();
     }
 
@@ -674,13 +806,13 @@ mod tests {
     async fn the_configured_tailnet_program_is_used_and_absence_is_not_guessed() {
         use std::os::unix::fs::PermissionsExt;
         tokio::time::timeout(Duration::from_secs(5),async {
-            let d=tempfile::tempdir().unwrap();let program=d.path().join("tailnet");
+            let d=tempfile::tempdir().unwrap();let program=d.path().join("tailnet");let workspace=d.path().join("ws");std::fs::create_dir(&workspace).unwrap();
             std::fs::write(&program,"#!/bin/sh\n[ \"$1\" = status ] && [ \"$2\" = --json ] || exit 4\nprintf '%s' '{\"Self\":{\"KeyExpiry\":\"1970-01-02T00:00:00Z\"}}'\n").unwrap();
             std::fs::set_permissions(&program,std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::write(d.path().join("nucleus.toml"),format!("[nodes]\ntailscale_bin='{}'\n",program.display())).unwrap();
-            assert_eq!(key_expiry(d.path(),Duration::from_secs(1)).await,Some(86_400_000));
-            std::fs::write(d.path().join("nucleus.toml"),"[nodes]\ntailscale_bin='missing/program'\n").unwrap();
-            assert_eq!(key_expiry(d.path(),Duration::from_secs(1)).await,None);
+            std::fs::write(workspace.join("nucleus.toml"),format!("[nodes]\ntailscale_bin='{}'\n",program.display())).unwrap();
+            assert_eq!(key_expiry(&workspace,Duration::from_secs(1)).await,Some(86_400_000));
+            std::fs::write(workspace.join("nucleus.toml"),"[nodes]\ntailscale_bin='missing/program'\n").unwrap();
+            assert_eq!(key_expiry(&workspace,Duration::from_secs(1)).await,None);
         }).await.unwrap();
     }
     #[test]
@@ -724,6 +856,12 @@ mod tests {
         previous.report.node = "node-b".into();
         previous.report.operator.pending_approvals = 5;
         a.observations.push(previous);
+        a.observations[0].report.operator.approval_review = Some(ApprovalReview {
+            term: 1,
+            primary: "node-a".into(),
+            previous: "node-b".into(),
+            pending: Some(5),
+        });
         store(ws.path(), &key, &clock, &a);
         assert!(approval_loss_pending(ws.path(), &local, &a).unwrap());
         assert!(acknowledge_approvals(ws.path(), 0).is_err());
@@ -754,6 +892,13 @@ mod tests {
             change: Change::Takeover,
         });
         a.term = 4;
+        a.observations[0]
+            .report
+            .operator
+            .approval_review
+            .as_mut()
+            .unwrap()
+            .term = 4;
         store(ws.path(), &key, &clock, &a);
         assert_eq!(
             approval_review_term(ws.path(), &local, &a).unwrap(),
@@ -766,14 +911,14 @@ mod tests {
             let (ws,key,local,clock,mut a)=setup();store(ws.path(),&key,&clock,&a);
             for _ in 0..3 {step(ws.path(),&Local::load(ws.path()).unwrap(),&clock).await.unwrap()}
             let db=crate::whatsapp_queue::open(ws.path()).await.unwrap();
-            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),3);
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),2);
             let rows:Vec<String>=sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_all(&db).await.unwrap();
             assert!(rows.iter().all(|t|t.contains("https://dash.example.test/swarm")&&!t.contains("problem-1")));
             a.observations[0].problems.clear();store(ws.path(),&key,&clock,&a);
             assert_eq!(problems(&local,&a,clock.wall_ms(),"/swarm").unwrap().len(),2);
             a.observations[0].problems.push(Problem {kind:AlertKind::LinkDevice,key:"problem-2".into(),since_wall:clock.wall_ms()});store(ws.path(),&key,&clock,&a);
             step(ws.path(),&local,&clock).await.unwrap();
-            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),4);
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),3);
             super::super::outage::save(ws.path(),&super::super::outage::OutageState {
                 active:true,notice:Some(super::super::outage::OutageNotice {key:"swarm:decider-out:fixture".into(),text:"raw outside text must not be used".into(),due_at_wall:clock.wall_ms()}),..Default::default()
             }).unwrap();
@@ -783,7 +928,7 @@ mod tests {
             a.primary=None;store(ws.path(),&key,&clock,&a);
             a.observations[0].problems[0].key="problem-3".into();store(ws.path(),&key,&clock,&a);
             step(ws.path(),&local,&clock).await.unwrap();
-            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),5,"a node without a permit cannot announce no primary or any other event");
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),4,"a node without a permit cannot announce no primary or any other event");
             db.close().await;
         }).await.unwrap();
     }
@@ -794,7 +939,7 @@ mod tests {
             problems(&local, &a, clock.wall_ms(), "/swarm")
                 .unwrap()
                 .len(),
-            3
+            2
         );
         a.observations[0].return_since_wall = Some(clock.wall_ms() - 3_599_999);
         a.observations[0].down_since_wall = Some(clock.wall_ms() - 3_599_999);
@@ -833,5 +978,336 @@ mod tests {
         assert!(protected
             .read_hit(&super::super::push::secret_dir(&secret))
             .is_some());
+    }
+}
+
+#[cfg(test)]
+mod fix_regressions {
+    use super::tests::{setup, store};
+    use super::*;
+    use swarm_proto::wire::*;
+    #[test]
+    fn f2_later_approvals_cannot_invent_a_takeover_loss() {
+        let (ws, _, local, _, mut a) = setup();
+        a.history = vec![
+            HistoryEntry {
+                term: 0,
+                primary: Some("node-b".into()),
+                at_wall: 0,
+                change: Change::First,
+            },
+            HistoryEntry {
+                term: 1,
+                primary: Some("node-a".into()),
+                at_wall: 1,
+                change: Change::Takeover,
+            },
+        ];
+        let mut prior = a.observations[0].clone();
+        prior.report.node = "node-b".into();
+        prior.report.operator.pending_approvals = 0;
+        a.observations.push(prior);
+        assert_eq!(approval_review_term(ws.path(), &local, &a).unwrap(), None);
+        a.observations[1].report.operator.pending_approvals = 5;
+        assert_eq!(
+            approval_review_term(ws.path(), &local, &a).unwrap(),
+            None,
+            "current count is not takeover evidence"
+        );
+    }
+    #[test]
+    fn f5_an_action_suppresses_the_same_nodes_later_first_down_notice() {
+        let (_, _, local, clock, a) = setup();
+        let due = problems(&local, &a, clock.wall_ms(), "/swarm").unwrap();
+        assert!(
+            !due.iter().any(|p| p.kind == "first-down"),
+            "an already open action accounts for this node's outage"
+        );
+    }
+    #[tokio::test]
+    async fn f20_all_notice_keys_are_stable_as_the_senders_clock_advances() {
+        let (ws, key, local, clock, mut a) = setup();
+        for mode in 0..3 {
+            if mode == 1 {
+                a.observations[0].problems.clear();
+            }
+            if mode == 2 {
+                a.observations[0].report.operator.return_id = None;
+            }
+            store(ws.path(), &key, &clock, &a);
+            step(ws.path(), &local, &clock).await.unwrap();
+            let db = crate::whatsapp_queue::open(ws.path()).await.unwrap();
+            let before: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            clock.advance(Duration::from_secs(1));
+            a.as_of_wall = clock.wall_ms();
+            store(ws.path(), &key, &clock, &a);
+            step(ws.path(), &local, &clock).await.unwrap();
+            let after: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(
+                after, before,
+                "a sender time is never part of a problem key"
+            );
+            db.close().await;
+        }
+    }
+    #[tokio::test]
+    async fn f7_notice_inputs_fail_independently_and_keep_state_alerts() {
+        let (ws, _, local, _, a) = setup();
+        std::fs::create_dir_all(ws.path().join("memory/swarm")).unwrap();
+        std::fs::write(ws.path().join("memory/swarm/answer.json"), "broken").unwrap();
+        std::fs::write(ws.path().join(LOCAL_ALERTS), "broken").unwrap();
+        let mut state = a.observations[0].report.state.clone();
+        state.why = vec![Reason::DiskLow];
+        let before = input_error_count("local-alerts");
+        let status = local_status(ws.path(), &local, &state).await.unwrap();
+        assert!(status.alerts.contains(&AlertKind::Disk));
+        assert!(status.unknown_alerts.contains(&AlertKind::Backup));
+        assert!(input_error_count("local-alerts") > before);
+        assert!(input_error_count("answer") > 0);
+    }
+    #[test]
+    fn f9_old_export_secrets_stay_denied_until_the_folder_is_gone() {
+        let (ws, _, _, _, _) = setup();
+        let path = ws.path().join("memory/moved-out/transfer-key");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for p in [
+            crate::approvals::seal::Protected::for_workspace(ws.path(), &Default::default()),
+            crate::approvals::seal::Protected::while_disabled(ws.path()),
+        ] {
+            assert!(p.read_hit(&path).is_some());
+            assert!(p.write_hit(&path).is_some());
+        }
+    }
+    #[test]
+    fn f10_newer_state_refusal_includes_the_explicit_rollback_procedure() {
+        let text = Note::StateNewer.text();
+        for step in ["stop", "aside", "init --term-floor", "term", "problem"] {
+            assert!(text.contains(step), "missing rollback step {step}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod low_fix_tests {
+    use super::tests::setup;
+    use super::*;
+    #[test]
+    fn f11_a_stale_answer_cannot_age_into_a_new_return_or_first_down_notice() {
+        let (_, _, local, clock, mut a) = setup();
+        a.observations[0].problems.clear();
+        a.observations[0].down_since_wall = Some(clock.wall_ms() - 1_800_000);
+        a.observations[0].return_since_wall = Some(clock.wall_ms() - 1_800_000);
+        clock.advance(Duration::from_secs(3600));
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+            .unwrap()
+            .is_empty());
+        a.as_of_wall = clock.wall_ms();
+        assert_eq!(
+            problems(&local, &a, clock.wall_ms(), "/swarm")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    #[tokio::test]
+    async fn f16_local_tailnet_status_is_cached_and_workspace_programs_are_never_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let program = d.path().join("tailnet");
+        let calls = d.path().join("calls");
+        std::fs::write(&program,format!("#!/bin/sh\necho call >> '{}'\nprintf '%s' '{{\"Self\":{{\"KeyExpiry\":\"1970-01-02T00:00:00Z\"}}}}'\n",calls.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            ws.join("nucleus.toml"),
+            format!("[nodes]\ntailscale_bin='{}'\n", program.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            key_expiry(&ws, Duration::from_secs(1)).await,
+            Some(86_400_000)
+        );
+        assert_eq!(
+            key_expiry(&ws, Duration::from_secs(1)).await,
+            Some(86_400_000)
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        std::fs::copy(&program, ws.join("tailnet")).unwrap();
+        std::fs::write(
+            ws.join("nucleus.toml"),
+            "[nodes]\ntailscale_bin='./tailnet'\n",
+        )
+        .unwrap();
+        assert_eq!(key_expiry(&ws, Duration::from_secs(1)).await, None);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+    #[test]
+    fn f5_a_different_cause_on_the_same_node_still_needs_its_own_notice() {
+        let (_, _, local, clock, mut a) = super::tests::setup();
+        a.observations[0].report.state.why = vec![wire::Reason::NoInternet];
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+            .unwrap()
+            .iter()
+            .any(|p| p.kind == "first-down"));
+    }
+}
+
+#[cfg(test)]
+mod unknown_approval_tests {
+    use super::*;
+    #[test]
+    fn f2_an_unknown_promotion_count_requires_review_instead_of_guessing_zero() {
+        let (ws, _, local, _, mut a) = super::tests::setup();
+        a.observations[0].report.operator.approval_review = Some(wire::ApprovalReview {
+            term: 7,
+            primary: local.node.clone(),
+            previous: "node-b".into(),
+            pending: None,
+        });
+        assert_eq!(
+            approval_review_term(ws.path(), &local, &a).unwrap(),
+            Some(7)
+        );
+        a.observations[0]
+            .report
+            .operator
+            .approval_review
+            .as_mut()
+            .unwrap()
+            .pending = Some(0);
+        assert_eq!(approval_review_term(ws.path(), &local, &a).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod held_queue_tests {
+    use super::*;
+    #[tokio::test]
+    async fn f1_a_brief_clear_can_resume_only_a_proven_unattempted_notice() {
+        let (ws, key, local, clock, mut a) = super::tests::setup();
+        a.observations[0].report.operator.return_id = None;
+        a.observations[0].down_since_wall = None;
+        let problem = a.observations[0].problems[0].clone();
+        super::tests::store(ws.path(), &key, &clock, &a);
+        step(ws.path(), &local, &clock).await.unwrap();
+        let queue = crate::whatsapp_queue::open(ws.path()).await.unwrap();
+        a.observations[0].problems.clear();
+        a.observations[0].report.operator.alerts.clear();
+        a.observations[0].report.state.working = true;
+        a.observations[0].report.state.why.clear();
+        super::tests::store(ws.path(), &key, &clock, &a);
+        step(ws.path(), &local, &clock).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM outbound_queue")
+                .fetch_one(&queue)
+                .await
+                .unwrap(),
+            "failed"
+        );
+        a.observations[0].problems.push(problem);
+        a.observations[0]
+            .report
+            .operator
+            .alerts
+            .push(AlertKind::LinkDevice);
+        a.observations[0].report.state.working = false;
+        a.observations[0]
+            .report
+            .state
+            .why
+            .push(wire::Reason::NoWhatsAppDevice);
+        super::tests::store(ws.path(), &key, &clock, &a);
+        step(ws.path(), &local, &clock).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM outbound_queue")
+                .fetch_one(&queue)
+                .await
+                .unwrap(),
+            "pending",
+            "a brief clear must not silently lose an unattempted notice"
+        );
+        sqlx::query("UPDATE outbound_queue SET status='failed',last_error='swarm-problem-ended',msg_id='unknown-attempt',in_flight_at='claimed'").execute(&queue).await.unwrap();
+        step(ws.path(), &local, &clock).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM outbound_queue")
+                .fetch_one(&queue)
+                .await
+                .unwrap(),
+            "failed",
+            "never retry an unknown attempt"
+        );
+        sqlx::query("UPDATE outbound_queue SET status='sent',sent_at='confirmed'")
+            .execute(&queue)
+            .await
+            .unwrap();
+        step(ws.path(), &local, &clock).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM outbound_queue")
+                .fetch_one(&queue)
+                .await
+                .unwrap(),
+            "sent"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbound_queue")
+                .fetch_one(&queue)
+                .await
+                .unwrap(),
+            1
+        );
+        queue.close().await;
+    }
+}
+
+#[cfg(test)]
+mod kind_isolation_tests {
+    use super::*;
+    #[test]
+    fn f7_one_bad_notice_kind_does_not_hide_the_other_kinds() {
+        let (_, _, mut local, clock, a) = super::tests::setup();
+        local.cfg.texts.blocked = "invalid\n{link}".into();
+        let before = input_error_count("blocked");
+        let due = problems(&local, &a, clock.wall_ms(), "/swarm").unwrap();
+        assert!(due.iter().any(|p| p.kind == "action"));
+        assert!(!due.iter().any(|p| p.kind == "blocked"));
+        assert!(input_error_count("blocked") > before);
+        local.cfg.return_notice_after = "invalid duration".into();
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+            .unwrap()
+            .iter()
+            .any(|p| p.kind == "action"));
+    }
+}
+
+#[cfg(test)]
+mod malformed_input_tests {
+    use super::*;
+    #[tokio::test]
+    async fn f7_a_malformed_episode_is_not_forwarded_as_a_report_rejection() {
+        let (ws, _, local, _, a) = super::tests::setup();
+        std::fs::create_dir_all(ws.path().join("memory/swarm")).unwrap();
+        std::fs::write(
+            ws.path().join(LOCAL_ALERTS),
+            r#"[{"kind":"backup","key":"invalid:episode"}]"#,
+        )
+        .unwrap();
+        let status = local_status(ws.path(), &local, &a.observations[0].report.state)
+            .await
+            .unwrap();
+        assert!(status.episodes.is_empty());
+        assert!(status.unknown_alerts.contains(&AlertKind::Backup));
+        assert!(status.alerts.contains(&AlertKind::LinkDevice));
     }
 }

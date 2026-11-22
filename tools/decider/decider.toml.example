@@ -56,7 +56,7 @@ max_body_bytes = 8192
 # S13: bounded Web Push poll, transport and notification lifetime.
 push_every = "5s"
 push_timeout = "5s"
-push_ttl = "10m"
+push_ttl = "24h"
 
 [[node]]
 name = "node-one"
@@ -65,3 +65,9 @@ public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 [[node]]
 name = "node-two"
 public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+
+# A problem ends after sustained fresh clear evidence. Every omitted kind is 1h.
+# Kinds: link-device, renew-tailnet-key, backup, offsite-backup, generations,
+# disk, jobs, ticks, whatsapp, approvals, blocked, first-down, no-primary.
+# [problem_clear_hold]
+# disk = "1h"

@@ -94,6 +94,14 @@ pub struct OutageNotice {
 /// The path's state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutageState {
+    #[serde(default)]
+    pub notice_started_wall: Option<i64>,
+    #[serde(default)]
+    pub clear_since_wall: Option<i64>,
+    #[serde(default)]
+    pub clear_last_wall: Option<i64>,
+    #[serde(default)]
+    pub notice_clear_complete: bool,
     pub format: u32,
     pub active: bool,
     /// The answer this path continues: its term and report number.
@@ -162,8 +170,20 @@ fn answer(ws: &Path, local: &Local, clock: &dyn Clock) -> Option<(Answer, Durati
 
 /// A report reached the decider: the path ends; a message that was not due
 /// yet is not needed.
-pub fn on_report_ok(ws: &Path) {
+pub fn on_report_ok(ws: &Path) {on_report_ok_with(ws,&swarm_proto::clock::SystemClock)}
+pub fn on_report_ok_with(ws: &Path, clock: &dyn Clock) {
     let mut s = load(ws);
+    if s.started_wall!=0 && !s.notice_clear_complete {
+        let local=Local::load(ws).ok();
+        let hold=local.as_ref().and_then(|l|crate::config::parse_duration(&l.cfg.decider_outage_clear_hold).ok()).unwrap_or(Duration::from_secs(3600));
+        let gap=local.as_ref().and_then(|l|l.cfg.timing().ok()).map(|t|3*(t.report_every+t.request_timeout)).unwrap_or(Duration::from_secs(30));
+        if s.clear_last_wall.is_none_or(|last|clock.wall_ms().saturating_sub(last)>gap.as_millis() as i64) {
+            s.clear_since_wall=Some(clock.wall_ms());
+        }
+        s.clear_last_wall=Some(clock.wall_ms());
+        s.notice_clear_complete=s.clear_since_wall.is_some_and(|start|clock.wall_ms().saturating_sub(start)>=hold.as_millis() as i64);
+        let _=save(ws,&s);
+    }
     if s.active || s.notice.is_some() {
         s.active = false;
         s.notice = None;
@@ -189,7 +209,10 @@ pub fn on_report_failed(ws: &Path, local: &Local, clock: &dyn Clock) -> bool {
     }
     let Some(boot) = clock.boot_id() else { return false };
     let peers = a.nodes.iter().filter(|n| n.name != local.node).map(|n| PeerPromise { node: n.name.clone(), ..Default::default() }).collect();
+    let same=s.started_wall!=0 && !s.notice_clear_complete;
+    let notice_started_wall=Some(if same {s.notice_started_wall.unwrap_or(s.started_wall)} else {clock.wall_ms()});
     let state = OutageState {
+        notice_started_wall,clear_since_wall:None,clear_last_wall:None,notice_clear_complete:false,
         format: OUTAGE_FORMAT,
         active: true,
         term: a.term,
@@ -334,7 +357,7 @@ pub async fn round(ws: &Path, local: &Local, clock: &dyn Clock, key: &SigningKey
     }
     if s.notice.is_none() && now.saturating_sub(Duration::from_millis(s.entered_at_boot_ms)) >= t.outage_notice_after {
         s.notice = Some(OutageNotice {
-            key: format!("swarm:decider-out:{}", s.started_wall),
+            key: format!("swarm:decider-out:{}", s.notice_started_wall.unwrap_or(s.started_wall)),
             text: OUTAGE_NOTICE.replace("{primary}", &local.node),
             due_at_wall: clock.wall_ms(),
         });

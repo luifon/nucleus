@@ -172,15 +172,18 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
     };
     use swarm_proto::clock::{Clock, SystemClock};
     let local = Local::load(&s.ws).map_err(error)?;
-    let stored = role::load(&s.ws)
-        .map_err(anyhow::Error::msg)
-        .map_err(error)?;
-    let a = stored
-        .as_ref()
-        .map(|s| role::verified(&local, s))
-        .transpose()
-        .map_err(anyhow::Error::msg)
-        .map_err(error)?;
+    let stored = nucleus_core::swarm::notices::input_or_default(
+        "dashboard-answer",
+        role::load(&s.ws).map_err(anyhow::Error::msg),
+    );
+    let a = stored.as_ref().and_then(|stored| {
+        nucleus_core::swarm::notices::input_or_default(
+            "dashboard-answer",
+            role::verified(&local, stored)
+                .map(Some)
+                .map_err(anyhow::Error::msg),
+        )
+    });
     let mut result = SwarmSnapshot {
         approval_review_term: None,
         enabled: local.cfg.enabled,
@@ -211,12 +214,14 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
         } else {
             "The decider answer has expired. This dashboard shows the last known state; check every node. WhatsApp waits without a permit.".into()
         };
-        result.approval_review_term =
-            nucleus_core::swarm::notices::approval_review_term(&s.ws, &local, &a).map_err(error)?;
+        result.approval_review_term = nucleus_core::swarm::notices::input_or_default(
+            "dashboard-approvals-review",
+            nucleus_core::swarm::notices::approval_review_term(&s.ws, &local, &a),
+        );
         for receipt in &a.push_receipts {
             result.messages.push(SwarmNotice {
                 node: "decider".into(),
-                body: "Nucleus has no primary. Open the dashboard to check the nodes.".into(),
+                body: "The decider reported no current working report; check the nodes and WhatsApp.".into(),
                 state: receipt.state.clone(),
                 at_wall: receipt.at_wall,
             });
@@ -390,5 +395,25 @@ mod s13_tests {
             let Json(snapshot)=status(State(Arc::new(SwarmState {ws:ws.to_path_buf(),totp:ws.join("secret/totp").display().to_string()}))).await.unwrap();
             assert_eq!(snapshot.messages.len(),1);assert_eq!(snapshot.messages[0].state,"sent");
         }).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod fix_round_tests {
+    use super::*;
+    #[tokio::test]
+    async fn f7_a_damaged_answer_keeps_the_dashboard_snapshot_available() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled=true\n[instance]\ntest=true\n").unwrap();
+        std::fs::create_dir_all(d.path().join("memory/swarm")).unwrap();
+        std::fs::write(d.path().join("memory/swarm/answer.json"), "broken").unwrap();
+        let Json(snapshot) = status(State(Arc::new(SwarmState {
+            ws: d.path().to_path_buf(),
+            totp: String::new(),
+        })))
+        .await
+        .unwrap();
+        assert!(snapshot.enabled);
+        assert!(snapshot.state.contains("No primary permit is confirmed"));
     }
 }
