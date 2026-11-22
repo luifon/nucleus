@@ -35,6 +35,41 @@
     "source": "string table 2.1.327; existing rule"
   },
   {
+    "name": "folder trust screen of 2.1.327 as captured (unnumbered rows, No highlighted)",
+    "screen": "\n────────────────────────────────────────────────────────────────────────────────\n Accessing workspace:\n\n /srv/work-clones/acme__widget/item-6\n\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel",
+    "expect": "folder-trust",
+    "notice": false,
+    "source": "captured from a real session: tmux capture-pane of Claude Code 2.1.327 on Linux, 80x24 pane, 2026-11-22 (test instance first real run)"
+  },
+  {
+    "name": "folder trust screen of 2.1.327 as captured after Down (Yes highlighted)",
+    "screen": "\n────────────────────────────────────────────────────────────────────────────────\n Accessing workspace:\n\n /srv/work-clones/acme__widget/item-6\n\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n   No, exit\n ❯ Yes, I trust this folder\n\n Enter to confirm · Esc to cancel",
+    "expect": "folder-trust",
+    "notice": false,
+    "source": "captured from a real session: tmux capture-pane of Claude Code 2.1.327 on Linux, 80x24 pane, 2026-11-22 (test instance first real run), after one Down key"
+  },
+  {
+    "name": "unnumbered rows without the select footer are not the trust screen",
+    "screen": " Some text\n\n ❯ No, exit\n   Yes, I trust this folder\n",
+    "expect": "unknown",
+    "notice": false,
+    "source": "negative case for the unnumbered select rule (first real run)"
+  },
+  {
+    "name": "unnumbered rows in different columns are not the trust screen",
+    "screen": " Some text\n\n ❯ No, exit\n Yes, I trust this folder\n\n Enter to confirm · Esc to cancel",
+    "expect": "unknown",
+    "notice": false,
+    "source": "negative case for the unnumbered select rule (first real run)"
+  },
+  {
+    "name": "an echoed prompt quoting the trust rows above a ready prompt is ready",
+    "screen": "\n❯ No, exit\n  Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n\n● Answer.\n\n❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)",
+    "expect": "ready",
+    "notice": false,
+    "source": "negative case for the unnumbered select rule (first real run)"
+  },
+  {
     "name": "resume from summary picker",
     "screen": "❯ Resume from summary?\n  1. Resume from summary\n  2. Start fresh\n",
     "expect": "resume-from-summary",

@@ -81,7 +81,8 @@ pub enum Rule {
     /// row, so a quoted line of a resumed conversation cannot match.
     FooterStatus(&'static [&'static str]),
     /// A dialog at the bottom of the screen: at least two consecutive option
-    /// rows (`[❯] <n>. <text>`), each [`Row`] matching one of them, one row
+    /// rows (`[❯] <n>. <text>`, or the unnumbered select of
+    /// [`Layout::select_block`]), each [`Row`] matching one of them, one row
     /// highlighted with `❯` when `highlight`, and below the rows no input row
     /// and no conversation line. With a `heading`, the rows directly follow
     /// (blank lines between are allowed) a line that starts with the heading
@@ -229,8 +230,7 @@ impl<'a> Layout<'a> {
             Rule::FooterStatus(texts) => {
                 self.complete_box && self.footer().iter().any(|l| texts.iter().all(|t| l.contains(t)))
             }
-            Rule::Dialog { heading, rows, highlight } => self.dialog_blocks(heading).any(|(start, end)| {
-                let block: Vec<(bool, &str)> = self.lines[start..end].iter().filter_map(|l| option_row(l)).collect();
+            Rule::Dialog { heading, rows, highlight } => self.dialog_blocks(heading).into_iter().any(|(end, block)| {
                 block.len() >= 2
                     && rows.iter().all(|r| {
                         block.iter().any(|(_, text)| match *r {
@@ -257,36 +257,104 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// The candidate blocks of option rows `(start, end)` of a dialog: with
-    /// a heading, the run of option rows after each heading line; without,
-    /// every run of consecutive option rows.
-    fn dialog_blocks(&self, heading: Option<&'static str>) -> impl Iterator<Item = (usize, usize)> + '_ {
+    /// The candidate blocks of option rows of a dialog, each as the index
+    /// after its last row and its rows `(highlighted, text)`: with a
+    /// heading, the block after each heading line; without, every block.
+    /// A block is either a run of numbered option rows or an unnumbered
+    /// select ([`Layout::select_block`]).
+    fn dialog_blocks(&self, heading: Option<&'static str>) -> Vec<(usize, Vec<(bool, &'a str)>)> {
         let n = self.lines.len();
-        let run_from = move |start: usize| {
+        let block_at = |start: usize| -> Option<(usize, Vec<(bool, &'a str)>)> {
             let mut end = start;
             while end < n && option_row(self.lines[end]).is_some() {
                 end += 1;
             }
-            (start, end)
+            if end > start {
+                return Some((end, self.lines[start..end].iter().filter_map(|l| option_row(l)).collect()));
+            }
+            self.select_block(start)
         };
-        (0..n).filter_map(move |j| match heading {
-            Some(h) => {
-                if !self.lines[j].trim_start().starts_with(h) {
-                    return None;
+        (0..n)
+            .filter_map(|j| match heading {
+                Some(h) => {
+                    if !self.lines[j].trim_start().starts_with(h) {
+                        return None;
+                    }
+                    let mut k = j + 1;
+                    while k < n && is_blank(self.lines[k]) {
+                        k += 1;
+                    }
+                    block_at(k)
                 }
-                let mut k = j + 1;
-                while k < n && is_blank(self.lines[k]) {
-                    k += 1;
+                None => {
+                    let starts_block = !is_blank(self.lines[j])
+                        && (j == 0 || is_blank(self.lines[j - 1]) || (option_row(self.lines[j]).is_some() && option_row(self.lines[j - 1]).is_none()));
+                    if starts_block { block_at(j) } else { None }
                 }
-                Some(run_from(k))
+            })
+            .collect()
+    }
+
+    /// An unnumbered select starting at `start`, as Claude Code 2.1.327
+    /// draws its folder trust screen (captured from a real session on the
+    /// test instance, 2026-11-22):
+    ///
+    /// ```text
+    ///  ❯ No, exit
+    ///    Yes, I trust this folder
+    ///
+    ///  Enter to confirm · Esc to cancel
+    /// ```
+    ///
+    /// A block of at least two consecutive non-blank lines, exactly one of
+    /// them highlighted with `❯`, every row's text starting in the same
+    /// column, and after the block (blank lines between allowed) the
+    /// select's footer line that starts with `Enter to confirm`. The footer
+    /// is the screen's own text; without it a block is not a select, so an
+    /// echoed prompt with continuation lines is never one.
+    fn select_block(&self, start: usize) -> Option<(usize, Vec<(bool, &'a str)>)> {
+        let n = self.lines.len();
+        let mut end = start;
+        while end < n && !is_blank(self.lines[end]) {
+            end += 1;
+        }
+        if end - start < 2 {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut column = None;
+        for l in &self.lines[start..end] {
+            let lead = l.chars().take_while(|c| *c == ' ').count();
+            let rest = &l[lead..];
+            let (highlighted, col, text) = match rest.strip_prefix('❯') {
+                Some(r) => {
+                    let spaces = r.chars().take_while(|c| *c == ' ').count();
+                    if spaces == 0 {
+                        return None;
+                    }
+                    (true, lead + 1 + spaces, r[spaces..].trim_end())
+                }
+                None => (false, lead, rest.trim_end()),
+            };
+            if text.is_empty() || option_row(text).is_some() || *column.get_or_insert(col) != col {
+                return None;
             }
-            None => {
-                let starts_run = option_row(self.lines[j]).is_some() && (j == 0 || option_row(self.lines[j - 1]).is_none());
-                starts_run.then(|| run_from(j))
-            }
-        })
+            rows.push((highlighted, text));
+        }
+        if rows.iter().filter(|(h, _)| *h).count() != 1 {
+            return None;
+        }
+        let mut k = end;
+        while k < n && is_blank(self.lines[k]) {
+            k += 1;
+        }
+        (k < n && self.lines[k].trim_start().starts_with(SELECT_FOOTER)).then_some((end, rows))
     }
 }
+
+/// The first words of the footer line under an unnumbered select (Claude
+/// Code 2.1.327, captured from a real session).
+const SELECT_FOOTER: &str = "Enter to confirm";
 
 /// What a start does with one captured screen.
 #[derive(Debug, Clone, Copy)]

@@ -41,7 +41,8 @@ export type Row = { starts: string } | { contains: string };
 /** Where on the screen a rule matches. Mirror of core's `Rule`:
  *  - footerStatus: a status line below a complete input box that contains
  *    every text;
- *  - dialog: at least two consecutive option rows (`[❯] <n>. <text>`), each
+ *  - dialog: at least two consecutive option rows (`[❯] <n>. <text>`, or an
+ *    unnumbered select, see `selectBlock`), each
  *    row rule matching one, one highlighted when `highlight`, below them no
  *    input row and no conversation line; with a heading, the rows directly
  *    follow (blank lines allowed) a line that starts with it after spaces;
@@ -181,8 +182,7 @@ class Layout {
         .includes(rule.aboveInput);
     }
     const { heading, rows, highlight } = rule.dialog;
-    return this.dialogBlocks(heading).some(([start, end]) => {
-      const block = this.lines.slice(start, end).map(optionRow).filter((r): r is { highlighted: boolean; text: string } => r !== null);
+    return this.dialogBlocks(heading).some(([end, block]) => {
       return (
         block.length >= 2 &&
         rows.every((r) => block.some((b) => ("starts" in r ? b.text.startsWith(r.starts) : b.text.includes(r.contains)))) &&
@@ -192,27 +192,80 @@ class Layout {
     });
   }
 
-  private dialogBlocks(heading: string | null): [number, number][] {
+  /** The candidate blocks of a dialog, each as the index after its last row
+   *  and its rows: a run of numbered option rows or an unnumbered select.
+   *  Mirror of core's `dialog_blocks`. */
+  private dialogBlocks(heading: string | null): [number, OptionRow[]][] {
     const n = this.lines.length;
-    const runFrom = (start: number): [number, number] => {
+    const blockAt = (start: number): [number, OptionRow[]] | null => {
       let end = start;
       while (end < n && optionRow(this.lines[end]) !== null) end++;
-      return [start, end];
+      if (end > start) return [end, this.lines.slice(start, end).map(optionRow).filter((r): r is OptionRow => r !== null)];
+      return this.selectBlock(start);
     };
-    const out: [number, number][] = [];
+    const out: [number, OptionRow[]][] = [];
     for (let j = 0; j < n; j++) {
+      let b: [number, OptionRow[]] | null = null;
       if (heading !== null) {
         if (!this.lines[j].trimStart().startsWith(heading)) continue;
         let k = j + 1;
         while (k < n && isBlank(this.lines[k])) k++;
-        out.push(runFrom(k));
-      } else if (optionRow(this.lines[j]) !== null && (j === 0 || optionRow(this.lines[j - 1]) === null)) {
-        out.push(runFrom(j));
+        b = blockAt(k);
+      } else {
+        const startsBlock =
+          !isBlank(this.lines[j]) &&
+          (j === 0 || isBlank(this.lines[j - 1]) || (optionRow(this.lines[j]) !== null && optionRow(this.lines[j - 1]) === null));
+        if (startsBlock) b = blockAt(j);
       }
+      if (b) out.push(b);
     }
     return out;
   }
+
+  /** An unnumbered select starting at `start`, as Claude Code 2.1.327 draws
+   *  its folder trust screen (captured from a real session, 2026-11-22): at
+   *  least two consecutive non-blank lines, exactly one highlighted with
+   *  `❯`, every row's text in the same column, and after the block (blank
+   *  lines allowed) the footer line that starts with "Enter to confirm".
+   *  Mirror of core's `select_block`. */
+  private selectBlock(start: number): [number, OptionRow[]] | null {
+    const n = this.lines.length;
+    let end = start;
+    while (end < n && !isBlank(this.lines[end])) end++;
+    if (end - start < 2) return null;
+    const rows: OptionRow[] = [];
+    let column: number | null = null;
+    for (const l of this.lines.slice(start, end)) {
+      const lead = l.length - l.replace(/^ +/u, "").length;
+      const rest = l.slice(lead);
+      let highlighted = false;
+      let col = lead;
+      let text = rest.trimEnd();
+      if (rest.startsWith("❯")) {
+        const r = rest.slice("❯".length);
+        const spaces = r.length - r.replace(/^ +/u, "").length;
+        if (spaces === 0) return null;
+        highlighted = true;
+        col = lead + 1 + spaces;
+        text = r.slice(spaces).trimEnd();
+      }
+      if (text === "" || optionRow(text) !== null) return null;
+      if (column === null) column = col;
+      if (column !== col) return null;
+      rows.push({ highlighted, text });
+    }
+    if (rows.filter((r) => r.highlighted).length !== 1) return null;
+    let k = end;
+    while (k < n && isBlank(this.lines[k])) k++;
+    return k < n && this.lines[k].trimStart().startsWith(SELECT_FOOTER) ? [end, rows] : null;
+  }
 }
+
+/** The first words of the footer line under an unnumbered select (Claude
+ *  Code 2.1.327, captured from a real session). */
+const SELECT_FOOTER = "Enter to confirm";
+
+type OptionRow = { highlighted: boolean; text: string };
 
 /** What a start does with one captured screen. */
 export type Assessment = { kind: "ready" } | { kind: "screen"; screen: StartScreen } | { kind: "unknown" };
