@@ -8,7 +8,7 @@ import type {WAMessage} from "@whiskeysockets/baileys";
 import {ChatSessionStore} from "./db.js";
 import {TurnStore,InboundGate} from "./turn_store.js";
 import {SentMessageStore} from "./sent_store.js";
-import {backlogAdmitted,IncomingBatches} from "./backlog.js";
+import {backlogAdmitted,IncomingBatches,recordIncoming} from "./backlog.js";
 
 const message=(id:string,seconds:number|undefined):WAMessage=>({key:{id,remoteJid:"fixture-chat",fromMe:false},messageTimestamp:seconds,message:{conversation:id}} as WAMessage);
 function stores(){
@@ -64,4 +64,31 @@ test("a later batch joins the sorted queue before the next handler and closing d
   incoming.opened();const a=incoming.push("append",[message("third",3),message("first",1)]);await Promise.resolve();
   const b=incoming.push("append",[message("second",2)]);release();await Promise.all([a,b]);assert.deepEqual(seen,["first","second","third"]);
   incoming.closed();const pending=incoming.push("append",[message("not-handled",4)]);incoming.closed();await pending;assert.equal(seen.includes("not-handled"),false);
+});
+
+test("a new connection recovers three durable messages left waiting on close", {timeout:5000}, async () => {
+  const store = stores();
+  try {
+    const first = new IncomingBatches(async () => assert.fail("the closed socket started a handler"), error => assert.fail(String(error)), store.turns);
+    const messages = [message("one",1), message("two",2), message("three",3)];
+    for (const msg of messages) recordIncoming(msg, store.turns);
+    const waiting = first.push("append", messages);
+    first.closed();
+    await waiting;
+
+    const read = new TurnStore(store.file);
+    try {
+      const seen:string[] = [];
+      let finished!: () => void;
+      const all = new Promise<void>(done => { finished = done; });
+      const second = new IncomingBatches(async msg => {
+        seen.push(msg.key.id!);
+        if (seen.length === 3) setImmediate(finished);
+      }, error => assert.fail(String(error)), read);
+      second.opened();
+      await all;
+      assert.deepEqual(seen,["one","two","three"]);
+      assert.deepEqual(read.pendingInbound(),[]);
+    } finally { read.close(); }
+  } finally { store.close(); }
 });

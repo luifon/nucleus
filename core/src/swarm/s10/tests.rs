@@ -470,7 +470,7 @@ async fn a_return_closes_every_record_once_and_ends() {
         assert_eq!(scalar(&q, "SELECT COUNT(*) FROM tasks WHERE id = 'cccccccccccccccccccccccccccccccc'").await, 1);
         // The end: files aside, returning cleared, waiting for the clone.
         assert!(state::returning(p).unwrap().is_none() && state::wrote(p).unwrap().terms.is_empty());
-        assert!(!p.join("memory/tasks.db").exists());
+        assert!(p.join("memory/tasks.db").exists(), "the first verified clone replaces the serving file");
         assert_eq!(std::fs::read_dir(p.join(changes::RETURNED_DIR)).unwrap().count(), 1);
         let (may, _) = changes::report_state(p).await;
         assert!(!may, "not before the next clone");
@@ -537,9 +537,16 @@ async fn the_primary_changes_during_the_return() {
                 ended = true;
                 break;
             }
-            // A different promotion invalidates the old comparison's
-            // certainty. Its operator explicitly keeps rows already cloned
-            // by R and inserts the other two, rather than auto-readding.
+            // R has a merged file P never held, so its hash cannot select
+            // a kept base. The in-process transport supplies the comparison
+            // copy that a real node would receive from R's cloner.
+            if changes::wants_copy(p, "tasks.db") {
+                let copies = p.join(changes::COMPARE_DIR);
+                std::fs::create_dir_all(&copies).unwrap();
+                std::fs::copy(r.path().join(super::clone::BASE_DIR).join("tasks.db"), copies.join("tasks.db")).unwrap();
+            }
+            // The local copy lacks a hash-proven base. The operator
+            // inserts just the two rows still absent on R.
             for record in super::agent::open_records(r.path()).await.unwrap() {
                 let action=if record.primary_now.is_none(){super::agent::Action::InsertAsNew}else{super::agent::Action::KeepPrimary};
                 super::agent::decide(r.path(),&record.id,action).await.unwrap();
@@ -920,7 +927,7 @@ async fn m4_the_last_step_is_completed_from_its_journal() {
         assert_eq!(changes::step(p, &local, &direct(&pair), 10).await.unwrap(), Stepped::Ended);
         assert!(state::returning(p).unwrap().is_none());
         assert!(!p.join(changes::END_JOURNAL).exists());
-        assert!(!p.join("memory/whatsapp.db").exists() && dir.join("whatsapp.db").exists());
+        assert!(p.join("memory/whatsapp.db").exists() && dir.join("whatsapp.db").exists());
         changes::clone_installed(p, "tasks.db");
         assert!(!changes::report_state(p).await.0, "whatsapp.db's clone is still awaited");
         changes::clone_installed(p, "whatsapp.db");
@@ -928,6 +935,22 @@ async fn m4_the_last_step_is_completed_from_its_journal() {
     })
     .await
     .expect("time limit");
+}
+
+#[tokio::test]
+async fn promotion_after_return_before_clone_keeps_its_serving_rows() {
+    let pair = Pair::new(1000).await;
+    let p = pair.p.path();
+    let local = pair.p_local();
+    assert_eq!(changes::step(p, &local, &direct(&pair), 100).await.unwrap(), Stepped::Ended);
+    assert!(!p.join(changes::END_JOURNAL).exists());
+    assert!(!changes::report_state(p).await.0, "the next clone has not arrived");
+    let promoted = answer_now(p, &pair.kd, "node-p", Some("node-p"), 7, &pair.nodes());
+    state::store_answer(p, &local, &promoted).unwrap();
+    assert_eq!(scalar(&p.join("memory/tasks.db"), "SELECT COUNT(*) FROM tasks").await, 2);
+    let manifest: changes::TakeOverManifest =
+        serde_json::from_slice(&std::fs::read(p.join(changes::TAKE_OVER_FILE)).unwrap()).unwrap();
+    assert!(matches!(manifest.databases.get("tasks.db"), Some(wire::TakeOverDatabase::Hash { .. })));
 }
 
 // ── the property (fix round of S10) ──────────────────────────────────────

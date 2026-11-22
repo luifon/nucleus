@@ -13,7 +13,11 @@ export async function connectsOnThisNode(ws: string, clock: ClockSource, maxMs=0
   if(!decision.granted)return false;
   decision.release();return true;
 }
-export interface DeviceRun { alive(): boolean; end(): Promise<void> }
+export interface DeviceRun {
+  alive(): boolean;
+  end(): Promise<void>;
+  authenticated?: Promise<boolean>;
+}
 export interface RoleScheduler {
   now():number;
   after(ms:number,run:()=>void):()=>void;
@@ -41,7 +45,7 @@ export class RoleResident {
   private busy=false;
   private stopped=false;
   private generation=0;
-  private lastWeekly:number|null=null;
+  private nextWeekly:number|null=null;
   private readonly scheduleFile:string;
   readonly settings:SwarmSettings;
   constructor(private readonly ws:string,private readonly devices:RoleDevices,
@@ -49,8 +53,8 @@ export class RoleResident {
     private readonly timers:RoleScheduler=realScheduler,private readonly wallNow:()=>number=Date.now) {
     const settings=readSettings(ws);if(!settings)throw Error("the [swarm] settings cannot be read");this.settings=settings;
     this.scheduleFile=path.join(deviceDirectory(ws),"keepalive.json");
-    try{const value=JSON.parse(fs.readFileSync(this.scheduleFile,"utf8"));if(typeof value.at_wall!=="number"||!Number.isFinite(value.at_wall))throw Error("bad schedule");this.lastWeekly=value.at_wall;}
-    catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT"){this.lastWeekly=null;this.devices.log?.("weekly device schedule is unreadable; no recent attempt is known, so a verified worker will try a bounded silent connection");}}
+    try{const value=JSON.parse(fs.readFileSync(this.scheduleFile,"utf8"));if(typeof value.at_wall!=="number"||!Number.isFinite(value.at_wall))throw Error("bad schedule");this.nextWeekly=typeof value.next_at_wall==="number"&&Number.isFinite(value.next_at_wall)?value.next_at_wall:value.at_wall+settings.whatsappKeepaliveEveryMs;}
+    catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT"){this.nextWeekly=null;this.devices.log?.("weekly device schedule is unreadable; no recent attempt is known, so a verified worker will try a bounded silent connection");}}
   }
   get mode():"primary"|"receive-only"|"disconnected" {return this.primary?.alive()?"primary":this.weekly?.alive()?"receive-only":"disconnected";}
   start():void {
@@ -68,11 +72,21 @@ export class RoleResident {
     this.generation++;this.cancelWeekly?.();this.cancelWeekly=null;const running=this.weekly;this.weekly=null;
     if(running)await running.end();
   }
-  private rememberWeekly():void {
-    const at=this.wallNow();fs.mkdirSync(path.dirname(this.scheduleFile),{recursive:true,mode:0o700});
-    const tmp=`${this.scheduleFile}.tmp`;const fd=fs.openSync(tmp,"w",0o600);
-    try{fs.writeSync(fd,JSON.stringify({at_wall:at}));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
-    fs.renameSync(tmp,this.scheduleFile);this.lastWeekly=at;
+  private rememberWeekly(authenticated: boolean): void {
+    const at = this.wallNow();
+    const next = at + (authenticated ? this.settings.whatsappKeepaliveEveryMs
+      : Math.min(86_400_000, this.settings.whatsappKeepaliveEveryMs / 2));
+    fs.mkdirSync(path.dirname(this.scheduleFile), { recursive: true, mode: 0o700 });
+    const tmp = `${this.scheduleFile}.tmp`;
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeSync(fd, JSON.stringify({ at_wall: at, next_at_wall: next }));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, this.scheduleFile);
+    this.nextWeekly = next;
   }
   async tick():Promise<void> {
     if(this.busy||this.stopped)return;this.busy=true;
@@ -100,12 +114,30 @@ export class RoleResident {
       if(this.weekly&&!this.weekly.alive())await this.stopWeekly();
       if(this.weekly)return;
       const now=this.wallNow();
-      if(this.lastWeekly!==null&&now>=this.lastWeekly&&now-this.lastWeekly<this.settings.whatsappKeepaliveEveryMs)return;
-      this.rememberWeekly();
-      const generation=this.generation;const running=await this.devices.receiveOnly();
-      if(generation!==this.generation||this.stopped){await running?.end();return;}
-      this.weekly=running;
-      if(running)this.cancelWeekly=this.timers.after(this.settings.whatsappKeepaliveForMs,()=>{void this.stopWeekly().catch(error=>this.devices.log?.(String(error)));});
+      if (this.nextWeekly !== null && now < this.nextWeekly) return;
+      const generation = this.generation;
+      let running: DeviceRun | null;
+      try {
+        running = await this.devices.receiveOnly();
+      } catch (error) {
+        if (generation === this.generation && !this.stopped) this.rememberWeekly(false);
+        throw error;
+      }
+      if (generation !== this.generation || this.stopped) {
+        await running?.end();
+        return;
+      }
+      this.weekly = running;
+      if (!running) {
+        this.rememberWeekly(false);
+        return;
+      }
+      this.cancelWeekly = this.timers.after(this.settings.whatsappKeepaliveForMs, () => {
+        void this.stopWeekly().catch(error => this.devices.log?.(String(error)));
+      });
+      void (running.authenticated ?? Promise.resolve(true)).then(authenticated => {
+        if (this.weekly === running || generation === this.generation) this.rememberWeekly(authenticated);
+      }).catch(error => this.devices.log?.(String(error)));
     } finally{this.busy=false;}
   }
   async stop():Promise<void> {

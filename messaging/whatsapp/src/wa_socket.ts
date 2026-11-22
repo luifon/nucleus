@@ -190,8 +190,11 @@ export async function receiveOnlyDevice(ws:string,clock:ClockSource,
   if(gateClosed(ws)!==null||!settings?.enabled||!linkedDevice(ws)||await connectionRole(ws,clock)!=="worker")return null;
   const owner=tryDeviceGuard(ws,"device");if(!owner)return null;
   const started=runtime.timing.now();let ended=false;let sock:BaseSocket|null=null;let closing:Promise<void>|null=null;
+  let completeLogin: (success: boolean) => void = () => {};
+  const authenticated = new Promise<boolean>(resolve => { completeLogin = resolve; });
   const stop=():Promise<void>=>{
     if(closing)return closing;ended=true;
+    completeLogin(false);
     closing=(async()=>{try{await disconnectSocket(sock);}finally{owner.release();}})();return closing;
   };
   let expireSetup:()=>void=()=>{};
@@ -207,6 +210,9 @@ export async function receiveOnlyDevice(ws:string,clock:ClockSource,
       connectTimeoutMs:Math.min(settings.whatsappConnectTimeoutMs,settings.whatsappKeepaliveForMs)};
     sock=runtime.createReceiveOnly?runtime.createReceiveOnly(config):makeSocket(config);
     silenceReceiveOnly(sock);
-    return {alive:()=>!ended&&!sock!.ws.isClosed,end:async()=>{cancelTimer();await stop();}};
+    // Observe authentication without the removed application callbacks.
+    sock.ws.once("CB:success", () => completeLogin(true));
+    sock.ws.once("close", () => completeLogin(false));
+    return { authenticated, alive:()=>!ended&&!sock!.ws.isClosed,end:async()=>{cancelTimer();await stop();} };
   }catch(error){cancelTimer();await stop();throw error;}
 }

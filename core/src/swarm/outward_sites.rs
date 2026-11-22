@@ -70,7 +70,7 @@ pub const SITES: &[Site] = &[
     s("core/src/swarm/notices.rs", "Command::new(&program)", 1, Local("bounded status read from this machine's tailnet program; no network act")),
     s("core/src/swarm/push.rs", "reqwest::Client::builder(", 1, Gated { gate: "super::gate::act(", limit: "timeout(permit.max())" }),
     s("decider/src/push.rs", "reqwest::Client::builder(", 1, DeciderAuthority),
-    s("core/src/swarm/base_schema.rs", "Command::new(\"node\")", 1, Local("the fixed local schema-only WhatsApp module runs owning database constructors on private snapshots; no transport, session or outward act")),
+    s("core/src/swarm/base_schema.rs", "Command::new(node)", 1, Local("the fixed local schema-only WhatsApp module runs owning database constructors on private snapshots; no transport, session or outward act")),
     s("core/src/swarm/whatsapp.rs", "Command::new(\"node\")", 1, Local("the fixed local pairing module; its device locks and socket factory require the primary send gate, or swarm off")),
     // S3 fix round, S3-08: sites the earlier scan did not reach.
     s("chores/reminders/src/lib.rs", "Command::new(\"sh\")", 1, Gated { gate: "command_permit(", limit: "output_with_containment(" }),

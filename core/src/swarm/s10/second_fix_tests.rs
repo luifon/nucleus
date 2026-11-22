@@ -363,6 +363,13 @@ regression!(f5_a_failed_second_promotion_never_serves_old_hashes, {
         &answer_now(q, &pair.kd, "node-q", Some("node-q"), 6, &pair.nodes()),
     )
     .unwrap();
+    // Leave a signed-answer source from the wrong term in place, as can
+    // happen if the new manifest could not be written at all.
+    let mut old = changes::promotion_manifest(q, 5, &[]);
+    let hash = "a".repeat(64);
+    old.hashes.insert("tasks.db".into(), hash.clone());
+    old.databases.insert("tasks.db".into(), wire::TakeOverDatabase::Hash { sha256: hash });
+    changes::save_promotion(q, &old).unwrap();
     let signed = changes::take_over_answer(q, "node-p").unwrap();
     let snapshot: wire::TakeOver =
         wire::open(&pair.kq.public_key_b64(), local.instance, &signed).unwrap();
@@ -370,6 +377,42 @@ regression!(f5_a_failed_second_promotion_never_serves_old_hashes, {
         snapshot.term, 6,
         "a failed snapshot must say unknown for the serving term, never the old promotion"
     );
+    assert!(snapshot.hashes.is_empty());
+    assert_eq!(snapshot.databases.get("tasks.db"), Some(&wire::TakeOverDatabase::Unknown));
+});
+
+regression!(a_stale_takeover_response_never_freezes_a_kept_file, {
+    struct OldAnswer<'a> {
+        direct: Direct,
+        key: &'a SigningKey,
+    }
+
+    #[async_trait::async_trait]
+    impl Sender for OldAnswer<'_> {
+        async fn send(&self, primary: &str, record: &ChangeRecord) -> anyhow::Result<wire::Signed> {
+            self.direct.send(primary, record).await
+        }
+
+        async fn complete(&self, primary: &str, completion: &changes::Completion) -> anyhow::Result<wire::Signed> {
+            self.direct.complete(primary, completion).await
+        }
+
+        async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
+            let signed = self.direct.take_over(primary).await?;
+            let mut snapshot: wire::TakeOver = wire::open(&self.key.public_key_b64(), InstanceKind::Live, &signed)
+                .map_err(anyhow::Error::msg)?;
+            assert!(snapshot.hashes.contains_key("tasks.db"));
+            snapshot.term -= 1;
+            Ok(wire::seal(self.key, &snapshot))
+        }
+    }
+
+    let pair = Pair::new(1000).await;
+    let p = pair.p.path();
+    changes::step(p, &pair.p_local(), &OldAnswer { direct: direct(&pair), key: &pair.kq }, 0)
+        .await.unwrap();
+    assert!(!p.join(changes::RETURN_BASE_DIR).join("tasks.db").exists());
+    assert!(changes::wants_copy(p, "tasks.db"));
 });
 
 regression!(f6_a_return_journal_never_moves_a_new_primarys_files, {
@@ -990,6 +1033,7 @@ async fn settle_three(
     primary: usize,
     max: usize,
     crash: Option<(usize, changes::EndStep)>,
+    unavailable: Option<usize>,
 ) -> bool {
     use super::super::agent::{self, Action};
     if state::returning(&paths[primary]).unwrap().is_some() {
@@ -1011,7 +1055,7 @@ async fn settle_three(
         .unwrap();
     }
     for i in 0..3 {
-        if i == primary {
+        if i == primary || unavailable == Some(i) {
             continue;
         }
         let ws = &paths[i];
@@ -1162,6 +1206,21 @@ async fn three_node_history(seed: u64) {
         }
         if phase == 0 {
             verified_clone(&paths, &names, 0, 2, seed % 3 == 0).await;
+            if seed % 2 == 0 {
+                let base_only = format!("older-third-node-base-{seed}");
+                sql(&paths[0].join("memory/whatsapp.db"), &[&format!(
+                    "INSERT INTO outbound_queue(target,body,source,enqueued_at,status) VALUES('t','{base_only}','s','now','sent')"
+                )]).await;
+                fold(&paths[0].join("memory/whatsapp.db")).await;
+                verified_clone(&paths, &names, 0, 1, false).await;
+                let late = format!("after-the-middle-base-{seed}");
+                sql(&paths[0].join("memory/whatsapp.db"), &[&format!(
+                    "INSERT INTO outbound_queue(target,body,source,enqueued_at,status) VALUES('t','{late}','s','now','pending')"
+                )]).await;
+                tokens.push(base_only.clone());
+                tokens.push(late);
+                sent_tokens.push(base_only);
+            }
             // A shared database created only on the isolated writer: the
             // other two primaries explicitly advertise it absent.
             let plain = tempfile::tempdir().unwrap();
@@ -1242,6 +1301,7 @@ async fn three_node_history(seed: u64) {
             2,
             1 + rng.next(5) as usize,
             Some((0, boundary)),
+            (seed % 2 == 0).then_some(1),
         )
         .await
         {
@@ -1253,6 +1313,11 @@ async fn three_node_history(seed: u64) {
         crashed,
         "seed {seed}: the real return end reached its crash boundary"
     );
+    if seed % 2 == 0 {
+        assert_eq!(scalar(&paths[2].join("memory/whatsapp.db"), &format!(
+            "SELECT COUNT(*) FROM outbound_queue WHERE body='older-third-node-base-{seed}' AND status='sent'"
+        )).await, 1, "a row present in the first base reaches the older third node before the return ends");
+    }
     // Promotion between the journalled step and its resume: A's current
     // files must survive; C's newer rows return in the other direction.
     promote(0, 4);
@@ -1264,7 +1329,7 @@ async fn three_node_history(seed: u64) {
     sql(&paths[0].join("memory/whatsapp.db"),&[&format!("INSERT INTO outbound_queue(target,body,source,enqueued_at,status) VALUES('t','{fresh}','s','now','pending')")]).await;
     tokens.push(fresh);
     for _ in 0..30 {
-        settle_three(&paths, &names, 0, 1 + rng.next(5) as usize, None).await;
+        settle_three(&paths, &names, 0, 1 + rng.next(5) as usize, None, None).await;
     }
     let final_primary = 0;
     for (i, ws) in paths.iter().enumerate() {
@@ -1378,7 +1443,7 @@ async fn three_node_property_over_promotions_clones_and_partial_returns() {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(25);
     for seed in 1..=cases {
-        tokio::time::timeout(Duration::from_secs(90), three_node_history(seed))
+        tokio::time::timeout(Duration::from_secs(180), three_node_history(seed))
             .await
             .unwrap_or_else(|_| panic!("three-node scenario did not finish for seed {seed}"));
     }
@@ -1732,4 +1797,43 @@ regression!(a_normalized_primary_copy_keeps_colliding_references_uncertain, {
     }
     let id=scalar(&pair.q.path().join("memory/tasks.db"),"SELECT delivery_ref FROM tasks WHERE id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'").await;
     assert_eq!(scalar(&pair.q.path().join("memory/whatsapp.db"),&format!("SELECT COUNT(*) FROM outbound_queue WHERE id={id} AND body='returning-parent'")).await,1);
+});
+
+regression!(a_group_inverse_refuses_a_parent_referenced_by_a_later_row, {
+    let pair = Pair::new(1000).await;
+    shared_schema(&pair, "whatsapp.db").await;
+    let ws = pair.q.path();
+    sql(&ws.join("memory/whatsapp.db"), &[
+        "INSERT INTO outbound_queue(id,target,body,source,enqueued_at,status) VALUES(7,'t','parent','s','now','pending')",
+    ]).await;
+    sql(&ws.join("memory/tasks.db"), &[
+        "UPDATE tasks SET delivery_ref=7 WHERE id='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+    ]).await;
+    let mut parent = rec("whatsapp.db", "outbound_queue", json!({"id":7}), json!({"id":7}));
+    parent.op = Op::Delete;
+    let mut child = rec("tasks.db", "tasks", json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}), json!({}));
+    child.op = Op::Delete;
+    child.dependencies = vec![parent];
+    let error = changes::check_group_inverse(ws, &child).await.unwrap_err();
+    assert!(error.to_string().contains("still refers to whatsapp.db:outbound_queue"));
+    assert_eq!(scalar(&ws.join("memory/whatsapp.db"),"SELECT COUNT(*) FROM outbound_queue WHERE id=7").await,1);
+});
+
+regression!(a_delayed_reply_with_a_proven_matching_quote_is_marked_in_its_receipt, {
+    let pair = Pair::new(1000).await;
+    shared_schema(&pair, "whatsapp.db").await;
+    let ws = pair.q.path();
+    let quote = json!({"key":{"remoteJid":"fixture-chat","id":"same-message"}}).to_string();
+    let pool = crate::whatsapp_queue::open(ws).await.unwrap();
+    sqlx::query("INSERT INTO outbound_queue (target,body,source,enqueued_at,status,quoted_json)
+        VALUES ('fixture-chat','new answer','chat-reply','now','sent',?1)")
+        .bind(&quote).execute(&pool).await.unwrap();
+    pool.close().await;
+    let record = rec("whatsapp.db", "outbound_queue", json!({"id":7}), json!({
+        "id":7,"target":"fixture-chat","body":"old answer","source":"chat-reply",
+        "enqueued_at":"now","status":"pending","quoted_json":quote
+    }));
+    let signed = changes::serve(ws, "node-p", record).await.unwrap();
+    let decoded: wire::ChangeAnswer = wire::open(&pair.kq.public_key_b64(), InstanceKind::Live, &signed).unwrap();
+    assert_eq!(decoded.reason.as_deref(), Some("possible-delayed-reply-duplicate"));
 });

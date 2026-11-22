@@ -614,6 +614,7 @@ pub async fn undo(ws: &Path, id: &str) -> Result<()> {
         if let Some(why)=cannot_undo {bail!("cannot be undone: {why}");}
         if let Some(inv) = inverse {
             let inv: ChangeRecord = serde_json::from_str(&inv)?;
+            changes::check_group_inverse(ws, &inv).await?;
             changes::apply_record_group(ws, &inv, true).await.map_err(anyhow::Error::msg)?;
         }
         forget_decision(ws, &db, id).await?;

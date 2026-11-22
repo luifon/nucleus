@@ -227,6 +227,12 @@ export class ChatSessionStore {
       );
 
       -- S9: admitted offline messages which start no turn (D-S9.2).
+      CREATE TABLE IF NOT EXISTS whatsapp_pending_inbound (
+        chat_id TEXT NOT NULL,
+        wa_msg_id TEXT NOT NULL,
+        envelope BLOB NOT NULL,
+        PRIMARY KEY (chat_id, wa_msg_id)
+      );
       CREATE TABLE IF NOT EXISTS whatsapp_backlog (
         chat_id TEXT NOT NULL,
         wa_msg_id TEXT NOT NULL,

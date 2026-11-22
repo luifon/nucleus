@@ -105,3 +105,28 @@ test("an unreadable weekly schedule never invents a recent connection or bypasse
     assert.equal(JSON.parse(fs.readFileSync(schedule,"utf8")).at_wall,w.wall(),"only a real new attempt supplies the persisted time");
   }finally{await resident.stop();w.close();}
 });
+
+test("a failed weekly login retries sooner than an authenticated login", {timeout:5000}, async () => {
+  const w = roleWorld();
+  w.name("node-b");
+  let attempts = 0;
+  const resident = new RoleResident(w.ws, {
+    primary: async () => w.start("primary"),
+    receiveOnly: async () => ++attempts === 1 ? null : w.start("receive-only"),
+    linked: () => true,
+  }, w.clock, w.timers, w.wall);
+  try {
+    await resident.tick();
+    assert.equal(attempts, 1);
+    await w.advance(1000);
+    await resident.tick();
+    assert.equal(attempts, 1);
+    await w.advance(1000);
+    await resident.tick();
+    assert.equal(attempts, 2);
+    assert.equal(resident.mode, "receive-only");
+  } finally {
+    await resident.stop();
+    w.close();
+  }
+});

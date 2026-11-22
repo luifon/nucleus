@@ -80,14 +80,14 @@ pub(super) fn completion_digests(rows: impl IntoIterator<Item = (String, String)
     }).collect()
 }
 
-async fn receipt(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<()> {
+async fn receipt(ws: &Path, from: &str, rec: &ChangeRecord, primary_term: u64) -> Result<()> {
     let Some(term) = rec.return_term else { return Ok(()) };
     let pool = crate::db::open(&ws.join("memory").join(&rec.db)).await?;
     sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {RECEIPTS} (
          node TEXT NOT NULL, term INTEGER NOT NULL, record TEXT NOT NULL,
          PRIMARY KEY (node, term, record))")).execute(&pool).await?;
     sqlx::query(&format!("INSERT OR IGNORE INTO {RECEIPTS} VALUES (?1, ?2, ?3)"))
-        .bind(from).bind(i64::try_from(term)?).bind(&rec.id).execute(&pool).await?;
+        .bind(from).bind(i64::try_from(term)?).bind(format!("{primary_term}:{}", rec.id)).execute(&pool).await?;
     Ok(())
 }
 
@@ -135,8 +135,11 @@ async fn verify_and_finish_completion(
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
             .bind(RECEIPTS).fetch_one(&pool).await.map_err(|e| internal(e.into()))?;
         if exists {
-            let ids: Vec<String> = sqlx::query_scalar(&format!("SELECT record FROM {RECEIPTS} WHERE node = ?1 AND term = ?2"))
-                .bind(from).bind(term).fetch_all(&pool).await.map_err(|e| internal(e.into()))?;
+            let prefix = format!("{primary_term}:");
+            let ids: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT substr(record, length(?3) + 1) FROM {RECEIPTS}
+                 WHERE node = ?1 AND term = ?2 AND substr(record, 1, length(?3)) = ?3"
+            )).bind(from).bind(term).bind(&prefix).fetch_all(&pool).await.map_err(|e| internal(e.into()))?;
             records.extend(ids.into_iter().map(|id| (db.to_string(), id)));
         }
     }
@@ -571,6 +574,19 @@ pub fn base_by_hash(ws: &Path, db: &str, take_over: Option<&str>) -> Result<Base
     Ok(if copy.exists() { Base::PrimaryCopy(copy) } else { Base::None })
 }
 
+fn reference_ids(form: rules::RefForm, raw: &Value) -> Vec<Value> {
+    match form {
+        rules::RefForm::Id => vec![raw.clone()],
+        rules::RefForm::IdList => raw.as_str().and_then(|text| serde_json::from_str::<Vec<Value>>(text).ok())
+            .or_else(|| raw.as_array().cloned()).unwrap_or_default(),
+        rules::RefForm::Prefixed(prefix) => raw.as_str().and_then(|text| text.strip_prefix(prefix))
+            .map(|key| vec![key.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(key))])
+            .unwrap_or_default(),
+        rules::RefForm::NumericText => raw.as_str().and_then(|text| text.parse::<i64>().ok())
+            .or_else(|| raw.as_i64()).map(|key| vec![Value::from(key)]).unwrap_or_default(),
+    }
+}
+
 /// The identities a record carries (fix round of S10, H1, H5, H6), read
 /// from this node's files: the row origins in the current file and the rows
 /// of the frozen base.
@@ -680,18 +696,7 @@ impl Idents<'_> {
                 }
             }
             let Some(raw) = after.get(r.column).filter(|v| !v.is_null()) else { continue };
-            let ids: Vec<Value> = match r.form {
-                rules::RefForm::Id => vec![raw.clone()],
-                rules::RefForm::IdList => raw.as_str().and_then(|t| serde_json::from_str::<Vec<Value>>(t).ok()).or_else(|| raw.as_array().cloned()).unwrap_or_default(),
-                rules::RefForm::Prefixed(p) => match raw.as_str().and_then(|t| t.strip_prefix(p)) {
-                    Some(rest) => vec![rest.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(rest))],
-                    None => continue,
-                },
-                rules::RefForm::NumericText => match raw.as_str().and_then(|t| t.parse::<i64>().ok()).or_else(|| raw.as_i64()) {
-                    Some(n) => vec![Value::from(n)],
-                    None => continue,
-                },
-            };
+            let ids = reference_ids(r.form, raw);
             let mut idents = Vec::new();
             for v in ids {
                 let ident=self.ident(r.target_db,r.target_table,v.clone()).await;
@@ -1067,6 +1072,14 @@ pub async fn step(ws: &Path, local: &Local, sender: &dyn Sender, max: usize) -> 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(crate) enum EndStep { Journal, ArchivedDb, Cleared }
 
+#[derive(Serialize, Deserialize)]
+struct ReturnEndJournal {
+    stamp: String,
+    dbs: Vec<String>,
+    #[serde(default)]
+    primary: Option<(String, u64)>,
+}
+
 pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn Sender, max: usize, stop:&(dyn Fn(EndStep)->Result<()>+Send+Sync)) -> Result<Stepped> {
     let Ok(Some(returning)) = super::state::returning(ws) else {
         // The journal of a last step that ended after its locked step.
@@ -1080,32 +1093,33 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         let closed = supersede(ws, local).await?;
         return Ok(Stepped::Superseded { closed });
     }
-    if ws.join(END_JOURNAL).exists() {
-        return Ok(if finish(ws,local,stop,None).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
-    }
     let Some(primary) = a.primary.clone() else { return Ok(Stepped::Holding) };
-    // A closed answer belongs to its recipient. When a third node takes
-    // over during this return it may never have received those rows. Send
-    // them again by durable origin, and require operator judgment because
-    // the frozen comparison was made against another promotion.
-    let context=ws.join("memory/swarm/return-context.json");
-    let wanted=(primary.clone(),a.term);
-    let previous=std::fs::read(&context).ok().and_then(|b|serde_json::from_slice::<(String,u64)>(&b).ok());
-    if previous.as_ref().is_some_and(|p|p!=&wanted) || (previous.is_none() && returning.primary.as_deref()!=Some(primary.as_str())) {
-        super::role::write_private(&ws.join(UNCERTAIN_FILE),b"true")?;
-        let pool=super::store::open(ws).await?;
-        let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,record FROM change_records WHERE rule!='primary-wins' AND (state!='closed' OR answer IS NOT NULL)").fetch_all(&pool).await?;
-        for (id,text) in rows {
-            let mut record:ChangeRecord=serde_json::from_str(&text)?;
-            let is_request=record.table==super::forward::REQUEST_TABLE;
-            if !is_request {record.for_agent=true;record.operator_only=true;}
-            sqlx::query("UPDATE change_records SET record=?2,rule=CASE WHEN ?3 THEN rule ELSE 'agent' END,state='open',attempted_at=NULL,answer=NULL,reason='the primary changed during this return' WHERE id=?1")
-                .bind(id).bind(serde_json::to_string(&record)?).bind(is_request).execute(&pool).await?;
+    if ws.join(END_JOURNAL).exists() {
+        let outdated = {
+            let _lock = super::state::role_lock(ws)?;
+            let journal: ReturnEndJournal = serde_json::from_slice(&std::fs::read(ws.join(END_JOURNAL))?)?;
+            let outdated = journal.primary.as_ref().is_some_and(|(node, term)| node != &primary || *term != a.term);
+            if outdated { abandon_end_for_promotion_locked(ws)?; }
+            outdated
+        };
+        if !outdated {
+            return Ok(if finish(ws,local,stop,None).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
         }
-        pool.close().await;
     }
-    super::role::write_private(&context,&serde_json::to_vec(&wanted)?)?;
-    // Once per return (M3): the bases by the primary's take-over hashes (H4).
+    let context = ws.join("memory/swarm/return-context-v2.json");
+    let wanted = (primary.clone(), a.term);
+    let previous = std::fs::read(&context).ok().and_then(|b| serde_json::from_slice::<(String, u64)>(&b).ok());
+    if previous.as_ref() != Some(&wanted) {
+        // Existing legacy comparisons have no bound receipt epoch. Rebase
+        // them once, and rebase again on every subsequent primary change.
+        let legacy = ws.join("memory/swarm/return-context.json");
+        let changed = previous.is_some() || legacy.exists() || returning.primary.as_deref() != Some(primary.as_str());
+        if !reset_comparison(ws, local, &wanted, &context, changed).await? {
+            return Ok(Stepped::Holding);
+        }
+    }
+    // Compare against this election's snapshot. Replayed records are
+    // recognized through the receiving stores' durable origin mappings.
     if needs_compute(ws).await? {
         let signed = sender.take_over(&primary).await.context("the primary's take-over hashes")?;
         let key = a.nodes.iter().find(|n| n.name == primary).map(|n| n.public_key.clone()).with_context(|| format!("{primary} is not in the decider's list"))?;
@@ -1180,9 +1194,10 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
                 if let Some((old, new)) = &ans.new_id {
                     rewrite_references(ws, &pool, &rec, old, new).await?;
                 }
-                sqlx::query("UPDATE change_records SET state = 'closed', answer = ?2, reason = NULL WHERE id = ?1")
+                sqlx::query("UPDATE change_records SET state = 'closed', answer = ?2, reason = ?3 WHERE id = ?1")
                     .bind(&rec.id)
                     .bind(serde_json::to_string(&signed)?)
+                    .bind(ans.reason.as_deref())
                     .execute(&pool)
                     .await?;
             }
@@ -1232,6 +1247,38 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
     Ok(Stepped::Sent { sent, left })
 }
 
+async fn reset_comparison(ws: &Path, local: &Local, wanted: &(String, u64), context: &Path, changed: bool) -> Result<bool> {
+    // Migrations can await. The role lock is acquired only for the local
+    // transition that resets both the cached files and the work ledger.
+    super::store::open(ws).await?.close().await;
+    let _lock = super::state::role_lock(ws)?;
+    let current = super::role::load(ws).ok().flatten().and_then(|stored| super::role::verified(local, &stored).ok());
+    if !current.is_some_and(|answer| answer.term == wanted.1 && answer.primary.as_deref() == Some(wanted.0.as_str())) {
+        return Ok(false);
+    }
+    if changed {
+        for folder in [RETURN_BASE_DIR, COMPARE_DIR, NEED_COPY_DIR] {
+            match std::fs::remove_dir_all(ws.join(folder)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match std::fs::remove_file(ws.join(UNCERTAIN_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut connection = super::switch::synchronous_store(ws)?;
+        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute("DELETE FROM change_records", [])?;
+        transaction.execute("DELETE FROM return_dbs", [])?;
+        transaction.commit()?;
+    }
+    super::role::write_private(context, &serde_json::to_vec(wanted)?)?;
+    Ok(true)
+}
+
 /// Whether a shared database still has no comparison in this return.
 async fn needs_compute(ws: &Path) -> Result<bool> {
     let pool = super::store::open(ws).await?;
@@ -1270,6 +1317,7 @@ async fn supersede(ws: &Path, local: &Local) -> Result<u64> {
     super::state::end_return_locked(ws, local)?;
     let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
+    let _=std::fs::remove_file(ws.join("memory/swarm/return-context-v2.json"));
     tracing::info!(closed = n, "swarm return: named while returning; open records superseded, the return ended");
     Ok(n as u64)
 }
@@ -1331,7 +1379,7 @@ fn value_text(v: &Value) -> String {
     }
 }
 
-/// The end of the return, under the role lock: the old files moved aside,
+/// The end of the return, under the role lock: old files snapshotted,
 /// the returning state and the marks cleared, the moved databases listed as
 /// waiting for their next clone.
 async fn finish(ws: &Path, local: &Local, stop: &(dyn Fn(EndStep) -> Result<()> + Send + Sync), acknowledged: Option<(&str,u64)>) -> Result<bool> {
@@ -1347,19 +1395,21 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
     // overwritten). A crash anywhere after it is completed by the next run
     // from the journal; "may be primary" waits for every listed database's
     // verified clone.
-    #[derive(Serialize, Deserialize)]
-    struct Journal {
-        stamp: String,
-        dbs: Vec<String>,
-    }
     let _lock = super::state::role_lock(ws)?;
     if super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str())) {
         abandon_end_for_promotion_locked(ws)?;
         return Ok(false);
     }
     let jpath = ws.join(END_JOURNAL);
-    let j: Journal = match std::fs::read(&jpath).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
-        Some(j) => j,
+    let j: ReturnEndJournal = match std::fs::read(&jpath).ok().and_then(|b| serde_json::from_slice::<ReturnEndJournal>(&b).ok()) {
+        Some(j) => {
+            if let Some((primary, term)) = &j.primary {
+                let stored = super::role::load(ws).map_err(anyhow::Error::msg)?.context("missing current role answer")?;
+                let answer = super::role::verified(local, &stored).map_err(|e| anyhow::anyhow!(e.why))?;
+                anyhow::ensure!(answer.term == *term && answer.primary.as_deref() == Some(primary.as_str()), "the return journal's primary changed");
+            }
+            j
+        }
         None => {
             let (primary, term) = acknowledged.context("missing return acknowledgement")?;
             let stored = super::role::load(ws).map_err(anyhow::Error::msg)?.context("missing current role answer")?;
@@ -1367,9 +1417,10 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
             if answer.term != term || answer.primary.as_deref() != Some(primary) {
                 anyhow::bail!("the primary changed before the return could finish");
             }
-            let j = Journal {
+            let j = ReturnEndJournal {
                 stamp: format!("{}-{}",chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),uuid::Uuid::new_v4().simple()),
                 dbs: super::shared::shared_names().filter(|db| ws.join("memory").join(db).exists()).map(String::from).collect(),
+                primary: Some((primary.to_owned(), term)),
             };
             super::role::write_private(&jpath, &serde_json::to_vec(&j)?)?;
             j
@@ -1401,17 +1452,33 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
     }
     for db in &j.dbs {
         let file = ws.join("memory").join(db);
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let p = PathBuf::from(format!("{}{suffix}", file.display()));
-            if p.exists() {
-                std::fs::rename(&p, dir.join(format!("{db}{suffix}")))?;
+        let archived = dir.join(db);
+        if !file.exists() && archived.exists() {
+            // A legacy unfinished journal may already have moved this
+            // file. Restore a consistent serving snapshot before resuming.
+            let restore = ws.join("memory").join(format!(".{db}.return-restore"));
+            if restore.exists() { std::fs::remove_file(&restore)?; }
+            let reader = rusqlite::Connection::open_with_flags(&archived, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            reader.execute("VACUUM INTO ?1", [restore.to_str().context("non-UTF-8 return restore path")?])?;
+            std::fs::rename(restore, &file)?;
+        }
+        if file.exists() {
+            // Keep the serving file until a verified clone atomically
+            // replaces it. Stamp its existing identities before this
+            // machine advances to the next identity generation.
+            stamp_origins_sync(&file, &archived_identity)?;
+            if !archived.exists() {
+                let snapshot = dir.join(format!(".{db}.snapshot"));
+                match std::fs::remove_file(&snapshot) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let reader = rusqlite::Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                reader.execute("VACUUM INTO ?1", [snapshot.to_str().context("non-UTF-8 return snapshot path")?])?;
+                std::fs::rename(snapshot, archived)?;
             }
         }
-        // These files are snapshots now, not serving databases. Complete
-        // their old-generation identities before a possible later promotion
-        // restores them; incrementing first could relabel native rows.
-        let archived=dir.join(db);
-        if archived.exists() { stamp_origins_sync(&archived, &archived_identity)?; }
         stop(EndStep::ArchivedDb)?;
     }
     bump_generation(ws,&j.stamp)?;
@@ -1429,6 +1496,7 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
     prune_returned(ws, local);
     let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
+    let _=std::fs::remove_file(ws.join("memory/swarm/return-context-v2.json"));
     Ok(true)
 }
 
@@ -1619,6 +1687,32 @@ fn route_allows(from: &str, per_minute: u32) -> bool {
     }
 }
 
+async fn possible_delayed_reply_duplicate(ws: &Path, record: &ChangeRecord) -> bool {
+    if record.db != "whatsapp.db" || record.table != "outbound_queue" || record.op != Op::Insert {
+        return false;
+    }
+    let Some(row) = record.after.as_ref() else { return false };
+    let text = |field: &str| row.get(field).and_then(Value::as_str);
+    if text("source") != Some("chat-reply") || text("status") != Some("pending") { return false; }
+    let Some(quote) = text("quoted_json").and_then(|value| serde_json::from_str::<Value>(value).ok()) else { return false };
+    let (Some(chat), Some(message), Some(body)) = (
+        quote.pointer("/key/remoteJid").and_then(Value::as_str),
+        quote.pointer("/key/id").and_then(Value::as_str),
+        text("body"),
+    ) else { return false };
+    let path = ws.join("memory/whatsapp.db");
+    if !path.exists() { return false; }
+    let Ok(pool) = crate::db::open_read_only(&path).await else { return false };
+    let found = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM outbound_queue
+         WHERE source='chat-reply' AND status='sent' AND body<>?3
+         AND json_extract(CASE WHEN json_valid(quoted_json) THEN quoted_json END, '$.key.remoteJid')=?1
+         AND json_extract(CASE WHEN json_valid(quoted_json) THEN quoted_json END, '$.key.id')=?2)"
+    ).bind(chat).bind(message).bind(body).fetch_one(&pool).await.unwrap_or(false);
+    pool.close().await;
+    found
+}
+
 /// The primary's answer to one record, or the route's refusal (status and
 /// text). Accepted only while this node holds a permit, from a node of the
 /// decider's list, for a table whose rule sends and a database this node's
@@ -1680,8 +1774,13 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     };
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(|e| (500, format!("the reporter key: {e}")))?;
     if matches!(outcome, "applied" | "already") {
-        receipt(ws, from, &rec).await.map_err(|e| (500, format!("could not record the return receipt: {e:#}")))?;
+        receipt(ws, from, &rec, a.term).await.map_err(|e| (500, format!("could not record the return receipt: {e:#}")))?;
     }
+    let reason = if matches!(outcome, "applied" | "already") && possible_delayed_reply_duplicate(ws, &rec).await {
+        Some("possible-delayed-reply-duplicate".to_owned())
+    } else {
+        reason
+    };
     let ans = swarm_proto::wire::ChangeAnswer {
         node: local.node.clone(),
         to: from.to_string(),
@@ -2349,18 +2448,20 @@ pub fn check_state(row: &Map<String, Value>, column: &str, states: &[&str]) -> s
     }
 }
 
-/// Complete native row identities on a clone's local candidate before its
-/// hash is recorded. Existing canonical identities and aliases survive the
-/// clone unchanged; an unstamped native row belongs to the sending generation.
-pub async fn stamp_native_origins(path: &Path, node: &str) -> Result<()> {
-    let path = path.to_path_buf();
-    let node = node.to_string();
-    tokio::task::spawn_blocking(move || stamp_origins_sync(&path, &node)).await?
+/// Stamp new native rows in the serving file before making candidates.
+pub async fn stamp_serving_origins(ws: &Path, db: &'static str) -> Result<()> {
+    let ws = ws.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let local = super::role::Local::load(&ws)?;
+        let _role = super::state::role_lock(&ws)?;
+        let _permit = super::gate::permit(&ws, &super::gate::Action::read())
+            .map_err(|why| anyhow::anyhow!("{}", why.text()))?;
+        stamp_origins_sync(&ws.join("memory").join(db), &identity(&ws, &local.node))
+    }).await?
 }
 
 fn stamp_origins_sync(path: &Path, node: &str) -> Result<()> {
-    use rusqlite::types::ValueRef;
-    anyhow::ensure!(path.is_file() && !super::shared::is_shared(path), "the origin snapshot must be a private file");
+    anyhow::ensure!(path.is_file(), "the origin snapshot is missing");
     crate::restore_gate::admit_db(path)?;
     let mut conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -2372,39 +2473,33 @@ fn stamp_origins_sync(path: &Path, node: &str) -> Result<()> {
         let mut tables = tx.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND (sql IS NULL OR sql NOT LIKE 'CREATE VIRTUAL%') ORDER BY name",
         )?;
-        let mut put = tx.prepare(&insert_origin_sql())?;
         for name in tables.query_map([], |row| row.get::<_, String>(0))? {
             let name = name?;
             if super::rules::ignored(&name)
-                || [rules::ORIGINS_TABLE, rules::ALIASES_TABLE].contains(&name.as_str())
+                || super::rules::rule_of(path.file_name().and_then(|s| s.to_str()).unwrap_or(""), &name).is_some_and(|t| !t.rule.sends())
                 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 continue;
             }
-            let mut key_columns = tx.prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?;
+            let mut key_columns = tx.prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY name")?;
             let keys = key_columns.query_map([&name], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if keys.is_empty() {
                 continue;
             }
-            let select = keys.iter().map(|key| format!("\"{}\"", key.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
-            let mut records = tx.prepare(&format!("SELECT {select} FROM \"{name}\""))?;
-            let mut rows = records.query([])?;
-            while let Some(row) = rows.next()? {
-                let mut key = Map::new();
-                for (i, name) in keys.iter().enumerate() {
-                    let value = match row.get_ref(i)? {
-                        ValueRef::Null => Value::Null,
-                        ValueRef::Integer(n) => Value::from(n),
-                        ValueRef::Real(n) => Value::from(n),
-                        ValueRef::Text(text) => std::str::from_utf8(text).map(Value::from).unwrap_or(Value::Null),
-                        ValueRef::Blob(bytes) => serde_json::json!({"$blob": data_encoding::HEXLOWER.encode(bytes)}),
-                    };
-                    key.insert(name.clone(), value);
-                }
-                let key = serde_json::to_string(&key)?;
-                put.execute(rusqlite::params![name, key, node, key, "native", chrono::Utc::now().timestamp_millis()])?;
-            }
+            let arguments = keys.iter().map(|key| {
+                let literal = key.replace('\'', "''");
+                let col = format!("\"{}\"", key.replace('"', "\"\""));
+                format!("'{literal}', CASE WHEN typeof({col})='blob' THEN json_object('$blob',lower(hex({col}))) ELSE {col} END")
+            }).collect::<Vec<_>>().join(", ");
+            let origins = rules::ORIGINS_TABLE;
+            tx.execute(&format!(
+                "INSERT INTO {origins}(tbl,key,origin_node,origin_key,record,at_wall)
+                 SELECT ?1, key, ?2, key, 'native', 0
+                 FROM (SELECT json_object({arguments}) AS key FROM \"{name}\") AS native
+                 WHERE NOT EXISTS (SELECT 1 FROM {origins} o WHERE o.tbl=?1 AND o.key=native.key)
+                 ON CONFLICT(tbl,key) DO NOTHING"
+            ), rusqlite::params![name, node])?;
         }
     }
     tx.commit()?;
@@ -2418,7 +2513,23 @@ fn stamp_origins_sync(path: &Path, node: &str) -> Result<()> {
 /// Caller holds the role lock; no network or child process is involved.
 pub fn abandon_end_for_promotion_locked(ws:&Path)->Result<()> {
     let path=ws.join(END_JOURNAL);
-    let Some(bytes)=std::fs::read(&path).ok() else {return Ok(())};
+    let Some(bytes) = std::fs::read(&path).ok() else {
+        // Upgrade an instance that finished a legacy move-before-clone.
+        // The generation records the exact last archive.
+        let waiting = awaiting(ws);
+        if waiting.is_empty() { return Ok(()) }
+        let archive = ws.join(RETURNED_DIR).join(generation_of(ws).stamp);
+        for db in &waiting {
+            anyhow::ensure!(super::shared::shared_name(db).is_some(), "unknown database awaiting a clone");
+            let serving = ws.join("memory").join(db);
+            if !serving.exists() {
+                std::fs::rename(archive.join(db), &serving)
+                    .with_context(|| format!("restoring the prior serving database {db} from the recorded return"))?;
+            }
+        }
+        super::role::write_private(&ws.join(AWAITING_FILE), b"[]")?;
+        return Ok(());
+    };
     #[derive(Deserialize)] struct End {stamp:String,dbs:Vec<String>}
     let end:End=serde_json::from_slice(&bytes)?;
     anyhow::ensure!(!end.stamp.is_empty() && end.stamp.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'),"invalid return journal folder");
@@ -2451,6 +2562,50 @@ pub async fn resolve_origin_key(ws:&Path,rec:&ChangeRecord)->Result<Option<Map<S
     let key=mapped(&mut c,&rec.table,origin).await?;
     use sqlx::Connection;c.close().await?;
     Ok(key)
+}
+
+/// An inverse must leave no later dependent row dangling. Include references
+/// in other databases and references whose keys are encoded in text.
+pub async fn check_group_inverse(ws: &Path, root: &ChangeRecord) -> Result<()> {
+    use sqlx::Connection;
+    if root.dependencies.is_empty() {
+        return Ok(());
+    }
+    fn members<'a>(record: &'a ChangeRecord, list: &mut Vec<&'a ChangeRecord>) {
+        list.push(record);
+        for dependency in &record.dependencies {
+            members(dependency, list);
+        }
+    }
+    let mut group = Vec::new();
+    members(root, &mut group);
+    for removed in group.iter().filter(|r| r.op == Op::Delete) {
+        let Some(target) = removed.key.values().next().filter(|_| removed.key.len() == 1) else { continue };
+        for reference in rules::REFS.iter().filter(|r| r.target_db == removed.db && r.target_table == removed.table) {
+            let path = ws.join("memory").join(reference.db);
+            if !path.exists() { continue; }
+            let mut conn = compare::open_ro(&path).await?;
+            let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?1)")
+                .bind(reference.table).fetch_all(&mut conn).await?;
+            if !cols.iter().any(|column| column == reference.column) { continue; }
+            let key: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
+                .bind(reference.table).fetch_all(&mut conn).await?;
+            let key = if key.is_empty() { vec!["rowid".to_owned()] } else { key };
+            let rows = compare::rows(&mut conn, reference.table, &key, key == ["rowid"]).await?;
+            conn.close().await?;
+            for (_, (key, mut row)) in rows {
+                if let Some(inverse) = group.iter().find(|r| r.db == reference.db && r.table == reference.table && r.key == key) {
+                    if inverse.op == Op::Delete { continue; }
+                    if let Some(after) = &inverse.after { row.extend(after.clone()); }
+                }
+                if reference.when.is_some_and(|(column, value)| row.get(column).and_then(Value::as_str) != Some(value)) { continue; }
+                let Some(raw) = row.get(reference.column).filter(|value| !value.is_null()) else { continue };
+                let hit = reference_ids(reference.form, raw).contains(target);
+                anyhow::ensure!(!hit, "{}:{} still refers to {}:{}", reference.db, reference.table, removed.db, removed.table);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A dependency group's plan is stored by the operator journal before its

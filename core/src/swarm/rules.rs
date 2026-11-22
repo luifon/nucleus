@@ -449,6 +449,7 @@ pub const RULES: &[TableRule] = &[
     // whatsapp.db (the Rust side owns the queue tables, core/src/whatsapp_queue.rs)
     r("whatsapp.db", "outbound_queue", Rule::LaterState(Order::Status { column: "status", states: OUTBOUND_STATES }), "a sent message stays sent; a row whose send is unknown is added as not sent (ADR §2.4 accepts a rare duplicate)"),
     r("whatsapp.db", "seen_messages", Rule::LaterState(Order::Settled { column: "status", open: &["received"] }), "the union, with a completed or ignored hand-off never replaced by received-only state (S9)"),
+    r("whatsapp.db", "whatsapp_pending_inbound", Rule::BothKept, "durable received envelopes; the shared seen-message outcome prevents replay after hand-off"),
     r("whatsapp.db", "whatsapp_backlog", Rule::BothKept, "messages too old to start a turn: recorded and listed without a reply (S9)"),
     r("whatsapp.db", "sent_messages", Rule::BothKept, "the union of sent message ids"),
     r("whatsapp.db", "session_inbox", Rule::PrimaryWins, "messages typed into the old primary's sessions, which ended"),

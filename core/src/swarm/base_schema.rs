@@ -104,6 +104,31 @@ async fn snapshot(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the same Node installation as the bot. An explicit instance
+/// binding works even in the reporter's small service PATH.
+pub fn whatsapp_node(ws: &Path, config: &crate::config::SwarmConfig) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |path: &Path| {
+        path.is_absolute() && path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(path) = &config.whatsapp_node_bin {
+        let path = crate::config::expand_home(path);
+        anyhow::ensure!(runnable(&path), "the configured [swarm] whatsapp_node_bin is not an executable absolute path");
+        return path.canonicalize().context("resolving the configured bot Node.js");
+    }
+    // The bot records its executable once it has initialized. This covers
+    // a version manager even though the reporter is not a login job.
+    if let Ok(text) = std::fs::read_to_string(ws.join("memory/swarm/whatsapp-node-path")) {
+        let path = PathBuf::from(text.trim());
+        if runnable(&path) {
+            return path.canonicalize().context("resolving the bot Node.js");
+        }
+    }
+    let system = ["/usr/bin/node", "/usr/local/bin/node", "/opt/homebrew/bin/node"];
+    system.into_iter().map(PathBuf::from).find(|path| runnable(path))
+        .context("Node.js for the WhatsApp schema is missing; set [swarm] whatsapp_node_bin to the bot executable")
+}
+
 pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usize> {
     if let Some(schema) = schema(db) {
         let pool = crate::db::open(path).await?;
@@ -129,7 +154,9 @@ pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usi
         script.is_file(),
         "the WhatsApp schema-only migration module is unavailable; build the local bot package"
     );
-    let mut command = tokio::process::Command::new("node");
+    let config = super::role::Local::load(ws).map(|local| local.cfg).unwrap_or_default();
+    let node = whatsapp_node(ws, &config)?;
+    let mut command = tokio::process::Command::new(node);
     command
         .arg(script)
         .arg(db)
@@ -262,5 +289,27 @@ pub async fn prepare(
                 evolved: true,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_instance_node_binding_does_not_need_reporter_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let executable = workspace.path().join("version-manager/bin/node");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = crate::config::SwarmConfig {
+            whatsapp_node_bin: Some(executable.display().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(whatsapp_node(workspace.path(), &config).unwrap(), executable.canonicalize().unwrap());
+        std::fs::remove_file(&executable).unwrap();
+        assert!(whatsapp_node(workspace.path(), &config).is_err());
     }
 }

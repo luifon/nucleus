@@ -1,7 +1,7 @@
 import { connectsOnThisNode } from "./swarm_role.js";
 import { waitForPrimary } from "./resident_runtime.js";
 import { markDeviceUnlinked, tryDeviceGuard } from "./device_guard.js";
-import { IncomingBatches, backlogAdmitted } from "./backlog.js";
+import { IncomingBatches, backlogAdmitted, recordIncoming } from "./backlog.js";
 import * as wa from "./wa_socket.js";
 import {
   useMultiFileAuthState,
@@ -423,6 +423,14 @@ async function main() {
   // control plane moved to another machine.
   exitWhileGateClosed(workspaceRoot, "bot");
   const config = loadConfig(workspaceRoot, discover);
+  if (readSettings(config.workspaceRoot)?.enabled) {
+    const directory = path.join(config.workspaceRoot, "memory", "swarm");
+    fs.mkdirSync(directory, { recursive: true });
+    const target = path.join(directory, "whatsapp-node-path");
+    const temporary = `${target}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, process.execPath, { mode: 0o600 });
+    fs.renameSync(temporary, target);
+  }
   // ADR-049 §6 step 2: a test instance starts only when `nucleus instance
   // check` passes (every outward action off, its paths inside the root).
   requireInstanceCheck(config.testInstance, config.nucleusBin, workspaceRoot);
@@ -934,10 +942,12 @@ async function connect(bot: Bot): Promise<void> {
   wa.onEvent(sock,"creds.update", saveCreds);
   liveSock = sock;
   const incoming=readSettings(config.workspaceRoot)?.enabled?new IncomingBatches(async message=>{
-    if(roleStopping||liveSock!==sock||!await connectsOnThisNode(config.workspaceRoot,roleClock))return;
-    if(roleStopping||liveSock!==sock)return;
+    if (roleStopping || liveSock !== sock || !await connectsOnThisNode(config.workspaceRoot, roleClock)
+      || roleStopping || liveSock !== sock) {
+      throw new Error("the message is waiting for a serving connection");
+    }
     await handleMessage(sock,message,bot);
-  },error=>log.error({err:String(error)},"whatsapp: backlog handler failed")):null;
+  },error=>log.error({err:String(error)},"whatsapp: backlog handler failed"),bot.turnStore):null;
 
   wa.onEvent(sock,"connection.update", (update) => {
     if(roleStopping)return;
@@ -1091,8 +1101,20 @@ async function connect(bot: Bot): Promise<void> {
 
   wa.onEvent(sock,"messages.upsert", async ({ messages, type }) => {
     if(incoming){
-      for(const [message,arrival] of stampBatch(messages,x=>x.messageTimestamp))arrivals.set(message,arrival);
-      await incoming.push(type,messages);return;
+      const accepted = [];
+      for (const message of messages) {
+        const jid = message.key.remoteJid;
+        const body = extractText(message);
+        if (!jid || !message.key.id || !acceptsInboundTarget(config, jid, body)) continue;
+        if (message.key.fromMe && !isTestGroupSelfMessage(config, jid, true, body)) continue;
+        if (chatType(jid) === "group" && !isTestGroupSelfMessage(config, jid, message.key.fromMe, body)
+          && !await isSenderAllowed(sock, message.key.participant ?? "", config.allowedSenders)) continue;
+        recordIncoming(message, bot.turnStore);
+        accepted.push(message);
+      }
+      for (const [message, arrival] of stampBatch(accepted, x => x.messageTimestamp)) arrivals.set(message, arrival);
+      await incoming.push(type, accepted);
+      return;
     }
     if (type !== "notify") return;
     const accepted = messages.filter((m) => acceptsInboundTarget(config, m.key.remoteJid, extractText(m)));
@@ -1374,6 +1396,7 @@ async function handleMessage(sock: WASocket, msg: WAMessage, bot: Bot): Promise<
       memberIds = metadata.participants.map((p: any) => p.id);
     } catch (e) {
       log.warn({ err: (e as Error).message }, "whatsapp: groupMetadata failed — refusing to respond");
+      if (readSettings(config.workspaceRoot)?.enabled) throw e;
       return;
     }
     const { disabled, reason } = store.observeMembers(chatId, memberIds);

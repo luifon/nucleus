@@ -10038,6 +10038,7 @@ message and fires no reminder.
 | whatsapp.db | `seen_messages` | settled state wins (open: received) | status-aware union: a completed or ignored hand-off stays completed (S9) |
 | whatsapp.db | `sent_messages` | both kept | the union of sent message ids |
 | whatsapp.db | `whatsapp_backlog` | both kept | expired admitted messages are listed without a turn or reply (S9) |
+| whatsapp.db | `whatsapp_pending_inbound` | both kept | durable inbound envelopes await hand-off, with the shared seen ledger suppressing replay after completion (S9) |
 | whatsapp.db | `session_inbox` | primary wins | messages typed into the old primary's sessions, which ended |
 | whatsapp.db | `chat_turns` | settled state wins (open: running) | turns of the old primary's chat sessions, history of both nodes; a running turn arrives ended (its session ended) |
 | whatsapp.db | `chat_state` | primary wins | this node's own view, rebuilt from the primary's clone |
@@ -13092,3 +13093,59 @@ hook and runner sandboxes protect the push subscription credentials and
 any credential files left by the retired export. S8 removes the old move
 commands, standby routing and the readers that implemented them. The
 signed session, clone, task and return routes retain their existing uses.
+
+## Packages S10 and S9, review fix round
+
+A return records the verified primary and its term beside its local
+comparison. A change of either one invalidates the frozen bases, normalized
+copies, pending clone requests and record outcomes. It asks again for
+takeover evidence. The hash rule selects a new base and the recipient
+resolves previously transferred rows through the shared origin tables.
+Return receipts bind the term that accepted them, and an interrupted end
+journal also binds the primary and term that acknowledged it. A stale
+signed manifest contributes no usable hash.
+
+A completed return archives evidence and a consistent database snapshot
+while keeping the serving file. A verified clone atomically replaces that
+file. If the node is named first, its own files constitute the promotion
+base. An older interrupted journal can restore the exact archive named
+by the journal or its recorded generation.
+
+The bot records an accepted inbound envelope in the shared WhatsApp
+database before adding it to the serial queue. A close drops the volatile
+queue and leaves pending envelopes for the next serving connection. The
+shared seen and sent records still decide duplicates and the 24-hour
+admission rule still applies. A receipt that reached another node through
+the shared database can be resumed there. When a receipt has reached only
+an unavailable node, it remains recoverable on that node's return.
+The return history marks a possible delayed duplicate when a pending
+reply and a sent reply have the same quoted message and different text.
+
+The schema-only process uses the instance's configured Node.js binary or
+the executable recorded by the bot. On failure, the report startup and
+the instance check identify the missing schema runtime by name. The
+version-manager binding can be set before starting the first bot.
+
+Native identities are filled in the serving store before clone candidates
+are copied. The transaction stamps only missing rows and gives native
+metadata a stable timestamp. The clone fixture measured a local candidate
+copy, origin stamping and hashing on one synthetic WhatsApp store.
+The 156.6 MiB fixture held 80,000 native rows. Local preparation took 1.876 seconds before the change and 0.499 seconds after it, with one new origin row on the repeat cycle. The measurement used the two SQLite stamp algorithms and local copies and excluded network time.
+
+An inverse dependency group checks surviving incoming references before
+applying its first undo, including cross-database and text references.
+The local check uses the shared reference table. Every owning write still
+applies its own terminal-state rule.
+
+The weekly device uses the full cadence after authentication. A failed
+attempt retries after at most a day and at most half the regular interval.
+The real lower-level socket is exercised against a closed loopback peer.
+Whether this passive connection resets WhatsApp's inactivity period needs
+observation with an actual linked device. Diagnostic device ownership
+continues to follow D-S9.3, including in a standalone instance. Unreadable
+settings still fail closed. The typed socket-call inventory from the
+earlier S3 fix already covers receiver aliases.
+
+The three-node property now includes an older third node, and each
+generated history has a separate three-minute ceiling. Swarm remains
+disabled by default with the live interlock off.

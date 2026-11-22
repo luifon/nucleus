@@ -216,6 +216,21 @@ export class TurnStore {
   /** End this owner connection when its runtime is stopped. */
   close():void {this.db.close();}
 
+  savePendingInbound(chat: string, id: string, data: Uint8Array): void {
+    this.db.prepare("INSERT OR IGNORE INTO whatsapp_pending_inbound VALUES (?, ?, ?)")
+      .run(chat, id, data);
+  }
+
+  pendingInbound(): Uint8Array[] {
+    const rows = this.db.prepare("SELECT envelope FROM whatsapp_pending_inbound ORDER BY rowid").all() as { envelope: Uint8Array }[];
+    return rows.map(({ envelope }) => envelope);
+  }
+
+  forgetPendingInbound(chat: string, id: string): void {
+    this.db.prepare("DELETE FROM whatsapp_pending_inbound WHERE chat_id=? AND wa_msg_id=?")
+      .run(chat, id);
+  }
+
   // ── inbound dedup ──
 
   /** Record that the bot starts handling WhatsApp message `waMsgId` of

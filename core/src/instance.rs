@@ -615,7 +615,7 @@ impl Report {
     /// False when the process mixes kinds of roots, or in a test instance
     /// with an action ON or a path refused.
     pub fn passes(&self) -> bool {
-        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE).all(|p| p.ok)
+        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js").all(|p| p.ok)
             && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
@@ -1214,7 +1214,18 @@ pub fn check() -> Result<Report> {
     let settings = crate::config::Settings::load()?;
     let mut inputs = inputs_from(&settings);
     inputs.kind_conflict = kind_conflict(&roots);
-    let report = report(&inputs);
+    let mut report = report(&inputs);
+    if settings.swarm.enabled {
+        let node = crate::swarm::whatsapp_node(&inputs.workspace_root, &settings.swarm);
+        report.paths.push(PathRule {
+            name: "Swarm WhatsApp schema Node.js",
+            ok: node.is_ok(),
+            detail: match node {
+                Ok(path) => path.display().to_string(),
+                Err(error) => format!("{error:#}"),
+            },
+        });
+    }
     prepare_after_check(&report, &inputs.workspace_root)?;
     Ok(report)
 }

@@ -807,6 +807,8 @@ max_runtime_hours = 12
 # node whose stored answer names it, still valid, is primary.
 [swarm]
 enabled = false
+# On version-manager installations, set the full path if the reporter starts first.
+# whatsapp_node_bin = "/absolute/path/to/node"
 tailnet_status_timeout = "3s"
 return_notice_after = "1h"
 first_down_notice_after = "1h"

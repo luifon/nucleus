@@ -3037,6 +3037,9 @@ pub fn load_install(workspace_root: &Path) -> Result<InstallConfig> {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SwarmConfig {
+    /// Absolute path to the Node.js executable used by this instance's bot.
+    #[serde(default)]
+    pub whatsapp_node_bin: Option<String>,
     #[serde(default = "d_swarm_notice_after")]
     pub return_notice_after: String,
     #[serde(default = "d_swarm_notice_after")]

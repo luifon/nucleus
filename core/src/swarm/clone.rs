@@ -264,6 +264,15 @@ impl<'a> Sender<'a> {
         let mut out = Vec::new();
         for db in super::shared::shared_names() {
             let path = self.ws.join("memory").join(db);
+            let Some(before) = fingerprint(&path) else { continue };
+            if peers.iter().any(|peer| valid_peer(peer) && self.last.get(&(peer.clone(), db)) != Some(&before)) {
+                if let Err(error) = super::changes::stamp_serving_origins(&self.ws, db).await {
+                    for peer in peers {
+                        out.push(Outcome::Failed { peer: peer.clone(), db, why: format!("{error:#}") });
+                    }
+                    continue;
+                }
+            }
             let Some(fp) = fingerprint(&path) else { continue };
             for peer in peers {
                 if !valid_peer(peer) {
@@ -283,11 +292,6 @@ impl<'a> Sender<'a> {
                     super::receive::secure_dir(&self.ws, &["memory", "swarm", "sent", peer, CANDIDATE_DIR])?;
                     remove_db_files(&candidate);
                     self.transfer.copy_local(&path, &candidate, self.limit).await?;
-                    fold_log(&candidate).await?;
-                    // Native row identities are shared data too (F9). Stamp
-                    // the completed local snapshot before hashing or sending.
-                    let local = super::role::Local::load(&self.ws)?;
-                    super::changes::stamp_native_origins(&candidate, &super::changes::identity(&self.ws, &local.node)).await?;
                     fold_log(&candidate).await?;
                     let sha = super::receive::content_sha256(&candidate)?;
                     super::store::record_candidate(&self.ws, peer, db, &sha).await?;
@@ -484,6 +488,31 @@ mod tests {
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let remote = d.path().join("remote");
         (d, Files { remote, sends: Mutex::new(vec![]), fail: Mutex::new(false), refuse: Mutex::new(None) })
+    }
+
+    #[tokio::test]
+    async fn successive_clones_reuse_the_origins_written_to_the_primary() {
+        let (d, files) = setup();
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let queue = crate::whatsapp_queue::open(&ws).await.unwrap();
+        let permits = Counted { left: Mutex::new(100), asked: Mutex::new(vec![]) };
+        let mut sender = Sender {
+            ws: ws.clone(), transfer: &files, permit: &permits,
+            limit: Duration::from_secs(30), last: HashMap::new(),
+        };
+        for expected in 1..=2_i64 {
+            sqlx::query("INSERT INTO outbound_queue(target, body, source, enqueued_at, status)
+                        VALUES('fixture','message','fixture','now','pending')")
+                .execute(&queue).await.unwrap();
+            let sent = sender.cycle(&["node-b".into()]).await;
+            assert!(sent.iter().any(|outcome| matches!(outcome, Outcome::Sent { db: "whatsapp.db", .. })), "{sent:?}");
+            let actual: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT key,at_wall FROM swarm_row_origins WHERE tbl='outbound_queue' ORDER BY key",
+            ).fetch_all(&queue).await.unwrap();
+            assert_eq!(actual.len(), expected as usize);
+            assert!(actual.iter().all(|(_, at)| *at == 0));
+        }
     }
 
     /// Changed databases are sent with the permit's term and the kept file

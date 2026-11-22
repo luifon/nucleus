@@ -1,4 +1,6 @@
 import {test} from "node:test";
+import net from "node:net";
+import { BufferJSON, initAuthCreds } from "@whiskeysockets/baileys";
 import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
 import fs from "node:fs";
@@ -99,6 +101,7 @@ test("the actual receive-only wrapper disables protocol callbacks and all app ha
     const run=await receiveOnlyDevice(f.root,f.clock,options,async()=>[2,0,0],{timing:clock,createReceiveOnly:config=>{created++;state=config;return socket.sock as never;}});
     assert.ok(run);assert.equal(created,1);assert.equal("send" in run,false);assert.equal("sock" in run,false);
     socket.ws.emit("CB:message");socket.ws.emit("CB:receipt");socket.ws.emit("CB:success");socket.events.emit("creds.update",{});assert.equal(calls,0);
+    assert.equal(await run.authenticated, true);
     assert.equal(fs.existsSync(path.join(f.root,"memory/swarm/long-acts")),false);
     await state!.auth!.keys.set({"fixture":{test:Buffer.from("not stored")}} as never);
     assert.equal(fs.existsSync(path.join(deviceDirectory(f.root),"fixture-test.json")),false);
@@ -122,4 +125,31 @@ test("a never-answering version lookup releases the worker role watcher at the s
     await ready;clock.advance(1000);assert.equal(await pending,null);
     const owner=tryDeviceGuard(f.root,"device");assert.ok(owner);owner.release();
   }finally{f.close();}
+});
+
+test("the actual lower-level worker socket connects only to its local test endpoint", {timeout:5000}, async () => {
+  const f = worker();
+  const credentials = { ...initAuthCreds(), registered: true, me: { id: ["1", "s.whatsapp.net"].join("@") } };
+  fs.writeFileSync(path.join(deviceDirectory(f.root), "creds.json"), JSON.stringify(credentials, BufferJSON.replacer));
+  let contacted!: () => void;
+  const connection = new Promise<void>(resolve => { contacted = resolve; });
+  const server = net.createServer(socket => {
+    socket.destroy();
+    contacted();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const run = await receiveOnlyDevice(f.root, f.clock, {
+      ...options, waWebSocketUrl: `ws://127.0.0.1:${address.port}/`,
+    }, async () => [2, 0, 0]);
+    assert.ok(run);
+    await connection;
+    await run.end();
+    assert.equal(await run.authenticated, false);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    f.close();
+  }
 });

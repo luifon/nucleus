@@ -1,5 +1,5 @@
 // S9 adds admission before the unchanged Rule 13 turn engine.
-import type { WAMessage } from "@whiskeysockets/baileys";
+import { proto, type WAMessage } from "@whiskeysockets/baileys";
 import type { TurnStore } from "./turn_store.js";
 import type { SentMessageStore } from "./sent_store.js";
 
@@ -20,6 +20,14 @@ export function backlogAdmitted(message:WAMessage,turns:Pick<TurnStore,"alreadyH
   return true;
 }
 
+type InboundJournal = Pick<TurnStore, "savePendingInbound" | "pendingInbound" | "forgetPendingInbound">;
+
+export function recordIncoming(message: WAMessage, journal: InboundJournal): void {
+  const chat = message.key.remoteJid;
+  const id = message.key.id;
+  if (chat && id) journal.savePendingInbound(chat, id, proto.WebMessageInfo.encode(message).finish());
+}
+
 /** Serial delivery of the oldest currently delivered message first. All
  * batches received before the link/allowlist opens share one sorted queue;
  * batches arriving during a handler join it before the next turn starts. */
@@ -27,8 +35,28 @@ export class IncomingBatches {
   private ready=false;
   private busy=false;
   private pending:Array<{message:WAMessage,resolve:()=>void}>=[];
-  constructor(private readonly handle:(message:WAMessage)=>Promise<void>,private readonly failed:(error:unknown)=>void=()=>{}){}
-  opened():void {this.ready=true;queueMicrotask(()=>{void this.flush();});}
+  constructor(
+    private readonly handle: (message: WAMessage) => Promise<void>,
+    private readonly failed: (error: unknown) => void = () => {},
+    private readonly journal?: InboundJournal,
+  ) {}
+
+  opened(): void {
+    if (this.journal) {
+      for (const envelope of this.journal.pendingInbound()) {
+        try {
+          const message = proto.WebMessageInfo.decode(envelope) as WAMessage;
+          if (!this.pending.some((item) =>
+            item.message.key.id === message.key.id && item.message.key.remoteJid === message.key.remoteJid,
+          )) this.pending.push({ message, resolve: () => {} });
+        } catch (error) {
+          this.failed(error);
+        }
+      }
+    }
+    this.ready = true;
+    queueMicrotask(() => { void this.flush(); });
+  }
   closed():void {this.ready=false;for(const item of this.pending)item.resolve();this.pending=[];}
   push(_type:string,messages:WAMessage[]):Promise<void> {
     const pending=messages.map(message=>new Promise<void>(resolve=>{this.pending.push({message,resolve});}));
@@ -41,7 +69,15 @@ export class IncomingBatches {
       while(this.ready&&this.pending.length) {
         this.pending.sort((a,b)=>(messageSeconds(a.message)??-Infinity)-(messageSeconds(b.message)??-Infinity));
         const item=this.pending.shift()!;
-        try{await this.handle(item.message);}catch(error){this.failed(error);}finally{item.resolve();}
+        try {
+          await this.handle(item.message);
+          const { id, remoteJid } = item.message.key;
+          if (id && remoteJid) this.journal?.forgetPendingInbound(remoteJid, id);
+        } catch (error) {
+          this.failed(error);
+        } finally {
+          item.resolve();
+        }
       }
     }finally{this.busy=false;}
   }

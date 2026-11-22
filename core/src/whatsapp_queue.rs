@@ -130,6 +130,9 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     )
     .execute(&pool)
     .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS whatsapp_pending_inbound (
+        chat_id TEXT NOT NULL, wa_msg_id TEXT NOT NULL, envelope BLOB NOT NULL,
+        PRIMARY KEY (chat_id, wa_msg_id))").execute(&pool).await?;
     for ddl in [
         "CREATE INDEX IF NOT EXISTS idx_outbound_status_enqueued ON outbound_queue(status, enqueued_at)",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_dedup ON outbound_queue(dedup_key) WHERE dedup_key IS NOT NULL",
