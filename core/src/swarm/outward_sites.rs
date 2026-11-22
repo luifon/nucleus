@@ -196,8 +196,8 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     // primary (a forwarded command, a change record) and the sender.
     ("core/src/cmd/swarm.rs", "gate::permit(&ws, &Action { kind: ActionKind::CloneTransfer, max: limit })"),
     ("core/src/swarm/clone.rs", "gate::permit(&self.0, &Action { kind: ActionKind::CloneTransfer, max })"),
-    ("core/src/swarm/forward.rs", "super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &action)"),
-    ("core/src/swarm/changes.rs", "super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })"),
+    ("core/src/swarm/forward.rs", "super::gate::permit_for(&action)"),
+    ("core/src/swarm/changes.rs", "super::gate::permit_for(&super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })"),
     // Local transcript-only reviews use the closed exception below.
     ("core/src/claude_session.rs", "opts.local_review.is_some()"),
     // S11's task and the learner's forwarded filing use the same gate.
@@ -207,8 +207,12 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("news/fetcher/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;"),
     // S3 fix round, S3-01: the approvals hook takes a permit before every
     // outward tool call of a session Nucleus started (one site).
-    ("core/src/approvals/outward.rs", "act(ws, &Action { kind: ActionKind::SessionToolCall, max })"),
-    ("core/src/approvals/hook.rs", "super::outward::authorize(ws, tool, tool_input)"),
+    ("core/src/approvals/outward.rs", "act_at_max(ws, ActionKind::SessionToolCall)"),
+    ("core/src/approvals/hook.rs", "super::outward::authorize(ws)"),
+    ("core/src/cmd/approvals.rs", "approvals::outward::authorize(&ws)"),
+    ("core/src/cmd/tasks.rs", "task_command_permit(&ws)"),
+    ("core/src/agent_msg.rs", "act(&opts.workspace_root, &Action { kind: ActionKind::SessionPrompt, max: SEND_MAX })"),
+    ("chores/reminders/src/lib.rs", "schedule_permit(workspace_root)"),
     // S3 fix round, S3-06: the approved reminder commands (a condition, a
     // fallback) are acts with their own limit as maximum, in a process group.
     ("chores/reminders/src/lib.rs", "command_permit(workspace_root, Duration::from_secs(timeout_secs)"),
@@ -230,6 +234,7 @@ pub const NODE_ROUTES: &[(&str, Class)] = &[
     ("/v1/sessions/{id}/ask", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/transcript", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/result", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
+    ("/v1/sessions/{id}/delivery", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/owned-result", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/approvals", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),

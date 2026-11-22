@@ -562,15 +562,19 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
             );
         }
     }
-    let _permit = match gate::permit_with(
-        ws,
-        local,
-        clock,
-        &Action {
+    let _permit = match {
+        #[cfg(test)]
+        let permit = gate::permit_with(ws, local, clock, &Action {
             kind: ActionKind::WhatsAppSend,
             max: Duration::from_secs(20),
-        },
-    ) {
+        });
+        #[cfg(not(test))]
+        let permit = gate::permit_for(&Action {
+            kind: ActionKind::WhatsAppSend,
+            max: Duration::from_secs(20),
+        });
+        permit
+    } {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -592,15 +596,19 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
         return Ok(());
     }
     for p in due {
-        let _permit = match gate::permit_with(
-            ws,
-            local,
-            clock,
-            &Action {
+        let _permit = match {
+        #[cfg(test)]
+        let permit = gate::permit_with(ws, local, clock, &Action {
                 kind: ActionKind::WhatsAppSend,
                 max: Duration::from_secs(20),
-            },
-        ) {
+            });
+        #[cfg(not(test))]
+        let permit = gate::permit_for(&Action {
+                kind: ActionKind::WhatsAppSend,
+                max: Duration::from_secs(20),
+            });
+        permit
+    } {
             Ok(p) => p,
             Err(_) => return Ok(()),
         };

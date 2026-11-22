@@ -165,10 +165,9 @@ async fn clear_stale_claim(ctx: &Ctx, item: &store::Item, claim: &str) -> Result
 /// primary enters here. Git fetch first tests whether the original commit
 /// can be restored as recorded, before constructing a replacement.
 pub(super) async fn recover_after_takeover(ctx: &Ctx, run: &Run, state: RS) -> Result<bool> {
-    use crate::swarm::switch::NodeRole;
-    if !matches!(crate::swarm::switch::role_now(&ctx.ws), NodeRole::Primary { .. }) {
-        return Ok(false);
-    }
+    use crate::swarm::switch::{self, Kind, NodeRole};
+    let NodeRole::Primary { term, .. } = switch::role_now(&ctx.ws) else { return Ok(false); };
+    let promotion = switch::journal(&ctx.ws)?.filter(|journal| journal.term == term && journal.kind == Kind::Promote);
     let items = store::items(&ctx.db, run.id).await?;
     let integration = store::integration(&ctx.db, run.id).await?;
     if items.is_empty() && integration.integration_sha.is_none() {
@@ -210,6 +209,9 @@ pub(super) async fn recover_after_takeover(ctx: &Ctx, run: &Run, state: RS) -> R
         }
     }
     for item in &items {
+        if promotion.as_ref().and_then(|journal| journal.active_work.get(&item.id)) != Some(&item.updated_at) {
+            continue;
+        }
         let from = match ItemState::parse(&item.state) {
             Some(ItemState::Building) => {
                 if item.host.is_some() || item.clone_path.as_deref().is_none_or(|path| Path::new(path).is_dir()) {

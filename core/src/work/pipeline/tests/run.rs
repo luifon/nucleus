@@ -2961,6 +2961,8 @@ async fn a_takeover_requeues_an_item_that_lost_its_local_clone_without_an_attemp
     tasks::finish_for_tests(&f.ctx.tasks_db, id, TaskStatus::Interrupted, None, Some("previous primary stopped")).await.unwrap();
     std::fs::remove_dir_all(before.clone_path.as_deref().unwrap()).unwrap();
     set_gate(&f.ctx.ws, PRIMARY, "");
+    let local = crate::swarm::role::Local::load(&f.ctx.ws).unwrap();
+    crate::swarm::switch::run(&f.ctx.ws, &local, &crate::swarm::switch::Live).await.unwrap().unwrap();
     let run = run1(&f).await;
     super::super::run::recover_after_takeover(&f.ctx, &run, RS::Building).await.unwrap();
     let after = items(&f).await.remove(0);
@@ -2990,6 +2992,43 @@ async fn takeover_rebuilds_a_missing_join_if_the_item_commits_survived() {
     let commit = store::integration(&f.ctx.db, 1).await.unwrap().integration_sha.unwrap();
     assert_eq!(git_out(&mirror, &["--git-dir=.", "show", &format!("{commit}:a.txt")]), "a");
     assert_eq!(git_out(&mirror, &["--git-dir=.", "rev-parse", &reference]), commit);
+}
+
+#[tokio::test]
+async fn takeover_leaves_the_recorded_push_intent_for_the_operator() {
+    use crate::swarm::test_support::{set_gate, PRIMARY};
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let missing = "f".repeat(40);
+    sqlx::query("UPDATE runs SET integration_sha = ?1, push_intent = ?1, stage = 'publishing' WHERE id = 1")
+        .bind(&missing).execute(&f.ctx.db).await.unwrap();
+    set_gate(&f.ctx.ws, PRIMARY, "");
+    let run = run1(&f).await;
+    assert!(super::super::run::recover_after_takeover(&f.ctx, &run, RS::Publishing).await.unwrap());
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Blocked));
+    assert_eq!(store::integration(&f.ctx.db, 1).await.unwrap().integration_sha.as_deref(), Some(missing.as_str()));
+}
+
+#[tokio::test]
+async fn a_clone_lost_after_promotion_does_not_get_a_free_attempt() {
+    use crate::swarm::test_support::{set_gate, PRIMARY};
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    set_gate(&f.ctx.ws, PRIMARY, "");
+    let local = crate::swarm::role::Local::load(&f.ctx.ws).unwrap();
+    crate::swarm::switch::run(&f.ctx.ws, &local, &crate::swarm::switch::Live).await.unwrap().unwrap();
+    tick(&f).await;
+    let before = items(&f).await.remove(0);
+    assert_eq!(before.state, "building");
+    tasks::finish_for_tests(&f.ctx.tasks_db, before.current_task_id.as_deref().unwrap(),
+        TaskStatus::Interrupted, None, Some("builder lost its own clone")).await.unwrap();
+    std::fs::remove_dir_all(before.clone_path.as_deref().unwrap()).unwrap();
+    let run = run1(&f).await;
+    assert!(!super::super::run::recover_after_takeover(&f.ctx, &run, RS::Building).await.unwrap());
+    assert_eq!(items(&f).await.remove(0).state, "building");
 }
 
 #[tokio::test]

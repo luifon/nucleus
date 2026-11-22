@@ -2084,3 +2084,45 @@ fn f1_decider_outage_recurrences_keep_the_key_until_the_clear_hold() {
     assert!(super::outage::on_report_failed(f.ws.path(),&f.local,&f.clock));
     assert_ne!(super::outage::load(f.ws.path()).notice_started_wall,first);
 }
+
+
+#[test]
+fn a_real_child_binds_the_gate_to_its_executable_at_startup() {
+    const MODE: &str = "NUCLEUS_TEST_GATE_INSTALLED_CHILD";
+    const TEST: &str = "swarm::tests::a_real_child_binds_the_gate_to_its_executable_at_startup";
+    if let Ok(mode) = std::env::var(MODE) {
+        gate::bind_process();
+        let other = std::env::current_dir().unwrap();
+        match mode.as_str() {
+            "on" => assert!(matches!(gate::permit(&other, &act(1)),
+                Err(Refusal::NamesOther { .. })), "the executable lives on the worker"),
+            "off" => {
+                let exe = std::env::current_exe().unwrap();
+                std::fs::remove_file(exe).unwrap();
+                assert_eq!(gate::permit(&other, &act(1)).unwrap().deadline(), None);
+            }
+            _ => panic!("unexpected test mode"),
+        }
+        return;
+    }
+    use super::test_support::{ws, Gate};
+    let off = ws(Gate::Off);
+    std::fs::remove_file(off.path().join("nucleus.toml")).unwrap();
+    let on = ws(Gate::NotPrimary);
+    let executable = std::env::current_exe().unwrap();
+    for (mode, installed, unrelated) in [("on", on.path(), off.path()), ("off", off.path(), on.path())] {
+        let exe = installed.join("target/debug/nucleus");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        if std::fs::hard_link(&executable, &exe).is_err() {
+            std::fs::copy(&executable, &exe).unwrap();
+        }
+        let output = std::process::Command::new(exe)
+            .args(["--exact", TEST, "--test-threads=1"])
+            .env(MODE, mode)
+            .env("NUCLEUS_WORKSPACE_ROOT", unrelated)
+            .current_dir(unrelated)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("test result: ok. 1 passed"), "{mode}: {stdout}");
+    }
+}

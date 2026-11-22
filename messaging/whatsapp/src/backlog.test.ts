@@ -8,7 +8,7 @@ import type {WAMessage} from "@whiskeysockets/baileys";
 import {ChatSessionStore} from "./db.js";
 import {TurnStore,InboundGate} from "./turn_store.js";
 import {SentMessageStore} from "./sent_store.js";
-import {backlogAdmitted,IncomingBatches,recordIncoming} from "./backlog.js";
+import {acceptIncomingBatch,backlogAdmitted,IncomingBatches,recordIncoming} from "./backlog.js";
 
 const message=(id:string,seconds:number|undefined):WAMessage=>({key:{id,remoteJid:"fixture-chat",fromMe:false},messageTimestamp:seconds,message:{conversation:id}} as WAMessage);
 function stores(){
@@ -90,5 +90,51 @@ test("a new connection recovers three durable messages left waiting on close", {
       assert.deepEqual(seen,["one","two","three"]);
       assert.deepEqual(read.pendingInbound(),[]);
     } finally { read.close(); }
+  } finally { store.close(); }
+});
+
+test("the socket admission journals each eligible message before it is scheduled", {timeout:5000}, async () => {
+  const store = stores();
+  const failed: unknown[] = [];
+  try {
+    const journal = {
+      savePendingInbound(...args: Parameters<TurnStore["savePendingInbound"]>) {
+        if (args[1] === "write-refused") throw new Error("fixture journal refused");
+        return store.turns.savePendingInbound(...args);
+      },
+      pendingInbound: () => store.turns.pendingInbound(),
+      forgetPendingInbound: (...args: Parameters<TurnStore["forgetPendingInbound"]>) => store.turns.forgetPendingInbound(...args),
+    };
+    const accepted = await acceptIncomingBatch([
+      message("foreign", 1), message("write-refused", 2), message("admitted", 3),
+    ], journal, item => item.key.id !== "foreign", error => failed.push(error));
+    assert.deepEqual(accepted.map(item => item.key.id), ["admitted"]);
+    assert.equal(store.turns.pendingInbound().length, 1);
+    assert.equal(failed.length, 1);
+  } finally { store.close(); }
+});
+
+test("a failed handler leaves its durable input for a successful second connection", {timeout:5000}, async () => {
+  const store = stores();
+  try {
+    const first = new IncomingBatches(async () => { throw new Error("fixture handler failure"); },
+      () => {}, store.turns);
+    const incoming = [message("retry-me", 1)];
+    const accepted = await acceptIncomingBatch(incoming, store.turns,
+      () => true, error => assert.fail(String(error)));
+    const handled = first.push("notify", accepted);
+    first.opened();
+    await handled;
+    first.closed();
+    assert.equal(store.turns.pendingInbound().length, 1);
+    let done!: () => void;
+    const finished = new Promise<void>(resolve => { done = resolve; });
+    const again = new IncomingBatches(async item => {
+      assert.equal(item.key.id, "retry-me");
+      setImmediate(done);
+    }, error => assert.fail(String(error)), store.turns);
+    again.opened();
+    await finished;
+    assert.equal(store.turns.pendingInbound().length, 0);
   } finally { store.close(); }
 });

@@ -451,7 +451,11 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
                 a.extend(["--ro-bind".into(), s(src), s(dst)]);
             }
             for denied in &rs.deny_read {
-                a.extend(["--tmpfs".into(), s(denied)]);
+                if denied.is_dir() {
+                    a.extend(["--tmpfs".into(), s(denied)]);
+                } else {
+                    a.extend(["--ro-bind".into(), "/dev/null".into(), s(denied)]);
+                }
             }
             a.extend(["--remount-ro".into(), "/".into()]);
             a.extend(["--chdir".into(), s(&rs.checkout), "--".into(), s(program)]);
@@ -565,6 +569,29 @@ pub async fn probe(m: &Mechanism, checkout: &Path, private: &Path, policy: &Comm
     let _ = std::fs::remove_file(&beside);
     let _ = std::fs::remove_dir_all(&unbound_dir);
     result
+}
+
+const CREDENTIAL_PATHS: &[&str] = &[
+    ".claude", ".claude.json", ".config/claude", ".codex",
+    ".config/opencode", ".local/share/opencode",
+    ".ssh", ".git-credentials", ".gitconfig", ".config/git", ".config/gh", ".config/nucleus",
+    ".config/commit-guard", ".gnupg", ".netrc", ".aws", ".azure", ".config/gcloud", ".docker", ".kube",
+    ".config/containers/auth.json", ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml",
+    ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".mozilla",
+    "Library/Keychains", "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium", "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge", "Library/Application Support/Firefox", "Library/Safari",
+];
+
+pub(crate) fn runner_credentials(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let overrides = [
+        "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_CONFIG_DIR", "GIT_CONFIG_GLOBAL",
+        "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG", "AZURE_CONFIG_DIR", "REGISTRY_AUTH_FILE", "KUBECONFIG", "DOCKER_CONFIG",
+        "NETRC", "NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+    ].into_iter().filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .filter(|path| path.is_absolute());
+    CREDENTIAL_PATHS.iter().map(|path| home.join(path)).chain(overrides)
 }
 
 /// Paths a sandboxed command must never read or write, whatever the
@@ -1882,4 +1909,21 @@ mod tests {
             assert_eq!(read_path_refusal(Path::new(ok), &f, home), None, "{ok}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windowless_builds_cannot_allow_any_standard_operator_credential_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let workspace = directory.path().join("workspace");
+    let clones = directory.path().join("clones");
+    let mut paths = forbidden_paths(&workspace, &clones, &home);
+    paths.extend(runner_credentials(&home));
+    for path in CREDENTIAL_PATHS {
+        let candidate = home.join(path);
+        assert!(read_path_refusal(&candidate, &paths, &home).is_some(), "{path}");
+        assert!(read_path_refusal(candidate.parent().unwrap(), &paths, &home).is_some(), "{path}: parent");
+    }
+    assert!(read_path_refusal(&workspace, &paths, &home).is_some());
 }

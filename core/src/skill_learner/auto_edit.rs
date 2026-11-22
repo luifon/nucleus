@@ -70,6 +70,7 @@ pub struct CodexReviewer {
     workspace_root: PathBuf,
     /// `[agents] codex_env` values (review C3-08).
     extra_env: Vec<(String, String)>,
+    use_login_file: bool,
 }
 
 impl CodexReviewer {
@@ -77,8 +78,11 @@ impl CodexReviewer {
     pub async fn trusted(pool: &SqlitePool, workspace_root: &Path, agents: &crate::config::AgentsConfig, timeout: Duration) -> Result<CodexReviewer> {
         let path = crate::agents::trust::check_reviewer(pool, &agents.codex_bin).await?;
         let sha256 = crate::agents::trust::hash_file(&path)?;
-        let extra_env = crate::runner::codex::extra_env(&agents.codex_env, |k| std::env::var(k).ok())?;
-        Ok(CodexReviewer { path, sha256, timeout, workspace_root: workspace_root.to_path_buf(), extra_env })
+        let (swarm, _, _) = crate::config::load_swarm(workspace_root)?;
+        let extra_env = crate::runner::codex::windowless_env(&agents.codex_env, swarm.enabled)?;
+        let use_login_file = !swarm.enabled || extra_env.is_empty();
+        let timeout = timeout.min(Duration::from_secs(u64::from(crate::tasks::WINDOWLESS_MAX_HOURS) * 3600));
+        Ok(CodexReviewer { path, sha256, timeout, workspace_root: workspace_root.to_path_buf(), extra_env, use_login_file })
     }
 }
 
@@ -108,7 +112,7 @@ impl Reviewer for CodexReviewer {
         };
         // Inside Nucleus's command sandbox (ADR-049 C3 fix round, review
         // C3-03): the empty folder and a private folder writable.
-        let (rs, _private) = match crate::tasks::runner_sandbox(&self.workspace_root, dir.path(), &self.path, None, true) {
+        let (rs, _private) = match crate::tasks::runner_sandbox(&self.workspace_root, dir.path(), &self.path, None, true, self.use_login_file) {
             Ok(x) => x,
             Err(e) => return ReviewerResult::Failed(format!("the runner sandbox: {e:#}")),
         };
@@ -133,7 +137,7 @@ impl Reviewer for CodexReviewer {
             resume_session_id: None,
             agent_label: None,
             env: self.extra_env.clone(),
-            state_root: None,
+            state_root: Some(self.workspace_root.clone()),
             no_tools: true,
             sandbox: None,
         };

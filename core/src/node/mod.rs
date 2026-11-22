@@ -130,6 +130,22 @@ pub struct SessionOverview {
     pub task: Option<AdoptionTask>,
 }
 
+/// An authenticated primary has durably recorded delivery of this task.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionResultRecorded {
+    pub task_id: String,
+    pub status: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionDelivery {
+    pub session_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub recorded_at: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SessionInventory {
     pub sessions: Vec<SessionOverview>,

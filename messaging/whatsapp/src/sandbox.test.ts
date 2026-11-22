@@ -119,3 +119,22 @@ test("the session keys come with a complete sandbox only, in the Rust builder's 
   }
   assert.equal(isNucleusSessionKeys(KEYS), true);
 });
+
+
+test("a possibly enabled swarm never falls back to an unsandboxed session without the binary", () => {
+  assert.throws(() => sandboxSettings("/ws", "agentic", deps("[swarm]\nenabled = true", null, ON)), /not built/);
+});
+
+test("accepts the closed registry allowlist emitted by the Rust sandbox", () => {
+  const toml = `[swarm]\nenabled = true\n[sandbox]\nenabled = true\nswarm_build_domains = ["registry.example.org"]`;
+  const settings = {
+    ...JSON.parse(ON), ...KEYS,
+    hooks: { ...KEYS.hooks, PreToolUse: [{ matcher: "*", hooks: [{
+      type: "command", command: "cd '/ws' && '/ws/target/release/nucleus' approvals connector-gate || exit 2", timeout: 30, onFailure: "block",
+    }] }] },
+  };
+  settings.sandbox.network = { allowedDomains: ["registry.example.org"], strictAllowlist: true };
+  assert.equal(sandboxSettings("/ws", "agentic", deps(toml, "/b", JSON.stringify(settings))), JSON.stringify(settings));
+  settings.sandbox.network.strictAllowlist = false;
+  assert.throws(() => sandboxSettings("/ws", "agentic", deps(toml, "/b", JSON.stringify(settings))), /did not enforce the configured swarm network/);
+});

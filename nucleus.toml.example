@@ -1028,6 +1028,9 @@ git_bin = "git"
 # trailing `/**` wildcard is allowed.
 [sandbox]
 enabled = false
+# With swarm enabled, set enabled = true. Package network access for its
+# sessions is limited to exact DNS names in this list. Empty denies all.
+swarm_build_domains = []
 # Must stay true: false (commands run unsandboxed when the sandbox cannot
 # start) is refused.
 fail_if_unavailable = true

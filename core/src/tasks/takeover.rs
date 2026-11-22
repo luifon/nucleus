@@ -101,16 +101,97 @@ pub async fn sweep_for_settings(
             Vec::new()
         }
     };
-    let mut protected = refresh(ws, pool, &settings.nodes.name, &clients).await?;
+    let mut discovery = refresh(ws, pool, &settings.nodes.name, &clients).await?;
     for peer in settings
         .nodes
         .peers
         .iter()
         .filter(|peer| !clients.iter().any(|client| client.node() == peer.name))
     {
-        protected.extend(remote_claims(pool, &peer.name).await?);
+        discovery.protected.extend(remote_claims(pool, &peer.name).await?);
+        discovery.delivery_unconfirmed.extend(remote_delivery_claims(pool, &peer.name).await?.into_iter().map(|(id, _)| id));
     }
-    sweep_except(ws, pool, &settings.tasks, &protected).await
+    sweep_except(ws, pool, &settings.tasks, &discovery.protected, &discovery.delivery_unconfirmed).await
+}
+
+/// Snapshot validity is checked by the caller; this check binds the
+/// receipt to a committed terminal result, its session and its host.
+pub(crate) async fn session_delivery_recorded(
+    conn: &mut sqlx::SqliteConnection,
+    task: &str,
+    node: &str,
+    session: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT status FROM tasks WHERE id=?1 AND host=?2 AND session_id=?3
+          AND status IN ('done','failed','cancelled','interrupted')
+          AND (delivered_at IS NOT NULL OR EXISTS(
+            SELECT 1 FROM task_outbox WHERE task_id=tasks.id AND channel='discord-home' AND status='sent'
+              AND key='task:' || tasks.id || ':' || tasks.status || ':discord'
+          ))",
+    )
+    .bind(task).bind(node).bind(session).fetch_optional(conn).await?)
+}
+
+async fn apply_session_delivery(
+    pool: &SqlitePool,
+    node: &str,
+    task: &str,
+    session: &str,
+    receipt: crate::node::SessionDelivery,
+) -> Result<()> {
+    anyhow::ensure!(receipt.task_id == task && receipt.session_id == session
+        && TaskStatus::parse(&receipt.status).is_some_and(|status| status.is_terminal())
+        && chrono::DateTime::parse_from_rfc3339(&receipt.recorded_at).is_ok(),
+        "the session delivery receipt differs from its task, session or terminal status");
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
+    if transfer_hides(&mut tx, pool.connect_options().get_filename(), task).await? {
+        return Ok(());
+    }
+    let changed = sqlx::query(
+        "UPDATE tasks SET status=?4, delivered_at=?5, finished_at=COALESCE(finished_at,?5),
+          runner_pid=NULL, run_token_sha256=NULL, delivery_claimed_at=NULL
+          WHERE id=?1 AND host=?2 AND session_id=?3 AND delivered_at IS NULL",
+    )
+    .bind(task).bind(node).bind(session).bind(&receipt.status).bind(&receipt.recorded_at)
+    .execute(&mut *tx).await?.rows_affected();
+    if changed != 0 {
+        add_event_on(&mut tx, task, "delivered", "the remote node retained the previous primary's delivery receipt").await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn notify_session_delivery(settings: &crate::config::Settings, pool: &SqlitePool, task: &Task) -> Result<()> {
+    if !settings.swarm.enabled {
+        return Ok(());
+    }
+    let (Some(node), Some(session)) = (&task.host, &task.session_id) else { return Ok(()) };
+    let mut conn = pool.acquire().await?;
+    let recorded = session_delivery_recorded(&mut conn, &task.id, node, session).await?;
+    drop(conn);
+    if let Some(status) = recorded {
+        if let Some(client) = crate::node::client::clients(settings)?.into_iter().find(|client| client.node() == node) {
+            client.for_task(&task.id).record_session_delivery(session, &task.id, &status).await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Discovery {
+    protected: HashSet<String>,
+    delivery_unconfirmed: HashSet<String>,
+}
+
+async fn remote_delivery_claims(pool: &SqlitePool, node: &str) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, session_id FROM tasks
+         WHERE host=?1 AND session_id IS NOT NULL AND delivered_at IS NULL
+           AND origin IN ('whatsapp-dm','discord-home')
+           AND (status IN ('queued','running') OR finished_at >= ?2)",
+    ).bind(node).bind(ago(Duration::from_secs(7 * 24 * 3600))).fetch_all(pool).await?)
 }
 
 pub(crate) async fn refresh(
@@ -118,12 +199,12 @@ pub(crate) async fn refresh(
     pool: &SqlitePool,
     local: &str,
     clients: &[crate::node::client::NodeClient],
-) -> Result<HashSet<String>> {
-    let mut protected = HashSet::new();
+) -> Result<Discovery> {
+    let mut discovery = Discovery::default();
     for record in owned_results(ws)? {
-        let recorded = import_owned(pool, local, &record).await?;
+        let recorded = import_owned(pool, local, &record, true).await?;
         if !record.task.status().is_terminal() {
-            protected.insert(record.task.id);
+            discovery.protected.insert(record.task.id);
         } else if recorded {
             record.remove(ws)?;
         }
@@ -133,13 +214,14 @@ pub(crate) async fn refresh(
             Ok(list) => list,
             Err(e) => {
                 tracing::warn!(node = client.node(), err = %format!("{e:#}"), "tasks: takeover inventory unavailable");
-                protected.extend(remote_claims(pool, client.node()).await?);
+                discovery.protected.extend(remote_claims(pool, client.node()).await?);
+                discovery.delivery_unconfirmed.extend(remote_delivery_claims(pool, client.node()).await?.into_iter().map(|(id, _)| id));
                 continue;
             }
         };
         for summary in inventory.owned {
             if !summary.terminal {
-                protected.insert(summary.id);
+                discovery.protected.insert(summary.id);
                 continue;
             }
             let result = async {
@@ -148,7 +230,7 @@ pub(crate) async fn refresh(
                     record.task.id == summary.id && record.task.status().is_terminal(),
                     "owned result differs from the inventory"
                 );
-                if import_owned(pool, client.node(), &record).await? {
+                if import_owned(pool, client.node(), &record, false).await? {
                     client
                         .receipt_owned_result(&summary.id, result_hash(&record)?)
                         .await?;
@@ -158,11 +240,40 @@ pub(crate) async fn refresh(
             .await;
             if let Err(e) = result {
                 tracing::warn!(node = client.node(), task = summary.id, error = %format!("{e:#}"), "tasks: owning worker result waits for reconciliation");
-                protected.insert(summary.id);
+                discovery.protected.insert(summary.id);
+            }
+        }
+        let listed: HashSet<String> = inventory.sessions.iter().map(|entry| entry.session_id.clone()).collect();
+        for (id, sid) in remote_delivery_claims(pool, client.node()).await? {
+            if listed.contains(&sid) || hidden(pool, &id).await? {
+                continue;
+            }
+            match client.for_task(&id).session_delivery(&sid).await {
+                Ok(Some(receipt)) => apply_session_delivery(pool, client.node(), &id, &sid, receipt).await?,
+                Ok(None) => {}
+                Err(e) => {
+                    discovery.protected.insert(id.clone());
+                    discovery.delivery_unconfirmed.insert(id.clone());
+                    tracing::warn!(task = id, node = client.node(), error = %format!("{e:#}"), "tasks: could not check a closed session's delivery");
+                }
             }
         }
         for session in inventory.sessions {
             let id = session.task_id.clone();
+            let recorded = {
+                let mut conn = pool.acquire().await?;
+                if transfer_hides(&mut conn, pool.connect_options().get_filename(), &id).await? {
+                    None
+                } else {
+                    session_delivery_recorded(&mut conn, &id, client.node(), &session.session_id).await?
+                }
+            };
+            if let Some(status) = recorded {
+                if let Err(e) = client.for_task(&id).record_session_delivery(&session.session_id, &id, &status).await {
+                    tracing::warn!(task = id, node = client.node(), error = %format!("{e:#}"), "tasks: session delivery receipt awaits retry");
+                }
+                continue;
+            }
             if let Err(e) = offer_session(pool, client.node(), session, |id, token| {
                 spawn_worker_process(ws, id, token, true).map(|_| ())
             })
@@ -170,10 +281,10 @@ pub(crate) async fn refresh(
             {
                 tracing::warn!(task = %id, node = client.node(), err = %format!("{e:#}"), "tasks: unable to adopt a listed session");
             }
-            protected.insert(id);
+            discovery.protected.insert(id);
         }
     }
-    Ok(protected)
+    Ok(discovery)
 }
 
 // A remote placement records the host prefix in the window field even
@@ -196,11 +307,21 @@ async fn hidden(pool: &SqlitePool, task: &str) -> Result<bool> {
     transfer_hides(&mut conn, pool.connect_options().get_filename(), task).await
 }
 
-async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask) -> Result<bool> {
+async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask, local: bool) -> Result<bool> {
     let source = &record.task;
     anyhow::ensure!(
         crate::node::is_task_id(&source.id),
         "owned task id is invalid"
+    );
+    if source.host.as_deref() != Some(node) && !(local && source.host.is_none()) {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        ORIGINS.contains(&source.origin.as_str()) && REQUESTERS.contains(&source.requested_by.as_str())
+            && WorkerProfile::parse(&source.profile).is_some()
+            && !source.title.is_empty() && source.title.chars().count() <= MAX_TITLE_CHARS
+            && source.brief.chars().count() <= MAX_BRIEF_CHARS,
+        "owned task metadata is invalid"
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
@@ -214,7 +335,7 @@ async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask) -> Resu
     )
     .bind(&source.id).bind(&source.kind).bind(&source.title).bind(&source.brief)
     .bind(&source.origin).bind(&source.origin_ref).bind(&source.requested_by)
-    .bind(&source.created_at).bind(&source.started_at).bind(node).bind(&source.profile)
+    .bind(&source.created_at).bind(&source.started_at).bind(source.host.as_deref()).bind(&source.profile)
     .execute(&mut *tx).await?.rows_affected();
     if added != 0 {
         add_event_on(
@@ -232,11 +353,11 @@ async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask) -> Resu
     if status.is_terminal() {
         let updated = sqlx::query(
             "UPDATE tasks SET status = ?2, result = ?3, error = ?4, finished_at = ?5, result_notes = ?6, host = ?8
-             WHERE id = ?1 AND created_at = ?7 AND (host IS NULL OR host = ?8)
+             WHERE id = ?1 AND created_at = ?7 AND host IS ?8
              AND status IN ('queued','running')",
         )
         .bind(&source.id).bind(status.as_str()).bind(&source.result).bind(&source.error)
-        .bind(&source.finished_at).bind(&record.result_notes).bind(&source.created_at).bind(node)
+        .bind(&source.finished_at).bind(&record.result_notes).bind(&source.created_at).bind(source.host.as_deref())
         .execute(&mut *tx).await?.rows_affected();
         if updated != 0 {
             add_event_on(
@@ -250,10 +371,10 @@ async fn import_owned(pool: &SqlitePool, node: &str, record: &OwnedTask) -> Resu
         } else {
             settled = sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status=?2 AND result IS ?3 AND error IS ?4 AND finished_at IS ?5
-                 AND result_notes IS ?6 AND created_at=?7 AND host=?8)"
+                 AND result_notes IS ?6 AND created_at=?7 AND host IS ?8)"
             )
             .bind(&source.id).bind(status.as_str()).bind(&source.result).bind(&source.error)
-            .bind(&source.finished_at).bind(&record.result_notes).bind(&source.created_at).bind(node)
+            .bind(&source.finished_at).bind(&record.result_notes).bind(&source.created_at).bind(source.host.as_deref())
             .fetch_one(&mut *tx).await?;
             if !settled {
                 tracing::warn!(task = %source.id, node, "tasks: a conflicting terminal result remains on its owning node");
@@ -316,7 +437,7 @@ async fn offer_session(
     .bind(id).fetch_one(&mut *tx).await?;
     let (status, pid, host, existing, token, heartbeat) = row;
     if !matches!(status.as_str(), "running" | "queued")
-        || host.as_deref().is_some_and(|h| h != node)
+        || host.as_deref() != Some(node)
         || existing.as_ref().is_some_and(|s| s != &session.session_id)
         || worker_alive(pid, id)
         || token.is_some()
@@ -340,7 +461,7 @@ async fn offer_session(
         add_event_on(&mut tx, id, "adopted", ADOPTED).await?;
     }
     tx.commit().await?;
-    if session.submitted_offset.is_none() {
+    if session.submitted_offset.is_none() && !session.alive {
         finish(pool, id, TaskStatus::Interrupted, None, Some(CLOSED)).await?;
     } else {
         launch(id, &token)?;
@@ -359,6 +480,19 @@ async fn claim_driver(pool: &SqlitePool, id: &str, token: &str, pid: u32) -> Res
     .execute(pool).await?.rows_affected();
     anyhow::ensure!(armed == 1, "this adopted driver has no live claim");
     get(pool, id, &Scope::Operator).await
+}
+
+async fn stop_with_unconfirmed_submit(
+    pool: &SqlitePool,
+    id: &str,
+    alive: bool,
+    close: impl AsyncFnOnce() -> Result<()>,
+) -> Result<()> {
+    if alive {
+        close().await?;
+    }
+    finish(pool, id, TaskStatus::Interrupted, None, Some(CLOSED)).await?;
+    Ok(())
 }
 
 pub(crate) async fn run_adopted(
@@ -397,8 +531,7 @@ pub(crate) async fn run_adopted(
         return Ok(());
     };
     let Some(offset) = entry.submitted_offset else {
-        finish(&pool, id, TaskStatus::Interrupted, None, Some(CLOSED)).await?;
-        return Ok(());
+        return stop_with_unconfirmed_submit(&pool, id, entry.alive, async || client.for_task(id).close(sid).await).await;
     };
     let client = client.for_task(id);
     client.attach_session(sid).await?;
@@ -423,6 +556,7 @@ pub(crate) async fn run_adopted(
     let _ = tokio::fs::remove_file(&copy).await;
     tokio::fs::create_dir_all(copy.parent().context("the transcript has no directory")?).await?;
     let outcome = if entry.tmux_target.is_empty() {
+        sup.cap_windowless();
         follow_remote_windowless(&pool, &mut sup, &client, sid).await
     } else {
         follow_remote(
@@ -561,6 +695,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_node_cannot_claim_a_local_task_from_either_inventory() {
+        let ws = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
+        let pool = open(ws.path()).await.unwrap();
+        let id = "a".repeat(32);
+        sqlx::query("INSERT INTO tasks (id,kind,title,brief,origin,requested_by,status,created_at)
+                     VALUES (?1,'general','local task','brief','cli','operator','queued',?2)")
+            .bind(&id).bind(crate::timestamp::now()).execute(&pool).await.unwrap();
+        let mut task = get(&pool, &id, &Scope::Operator).await.unwrap();
+        task.status = "done".into();
+        task.result = Some("reported by another node".into());
+        task.host = Some("worker".into());
+        let record = OwnedTask { task, result_notes: None };
+        assert!(!import_owned(&pool, "worker", &record, false).await.unwrap());
+        let mut local_record = OwnedTask { task: record.task.clone(), result_notes: None };
+        local_record.task.host = None;
+        assert!(!import_owned(&pool, "worker", &local_record, false).await.unwrap());
+        let session = SessionOverview {
+            session_id: uuid::Uuid::new_v4().to_string(), task_id: id.clone(), tmux_target: "@2".into(),
+            alive: true, submitted_offset: Some(8), task: None,
+        };
+        offer_session(&pool, "worker", session, |_, _| panic!("claimed a local task")).await.unwrap();
+        let row = get(&pool, &id, &Scope::Operator).await.unwrap();
+        assert_eq!(row.status(), TaskStatus::Queued);
+        assert!(row.host.is_none() && row.session_id.is_none());
+        assert!(import_owned(&pool, "local", &local_record, true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_session_receipt_requires_confirmed_delivery_and_repairs_only_its_own_task() {
+        let ws = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
+        let pool = open(ws.path()).await.unwrap();
+        let id = "c".repeat(32);
+        let sid = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO tasks (id,kind,title,brief,origin,requested_by,status,created_at,host,session_id)
+                     VALUES (?1,'general','remote task','brief','whatsapp-dm','operator','running',?2,'worker',?3)")
+            .bind(&id).bind(crate::timestamp::now()).bind(&sid).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET status='done', delivery_queued_at=?2 WHERE id=?1")
+            .bind(&id).bind(crate::timestamp::now()).execute(&pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(session_delivery_recorded(&mut conn, &id, "worker", &sid).await.unwrap().is_none());
+        drop(conn);
+        let recorded_at = crate::timestamp::now();
+        let receipt = crate::node::SessionDelivery {
+            session_id: sid.clone(), task_id: id.clone(), status: "done".into(), recorded_at: recorded_at.clone(),
+        };
+        apply_session_delivery(&pool, "another", &id, &sid, receipt.clone()).await.unwrap();
+        assert!(get(&pool, &id, &Scope::Operator).await.unwrap().delivered_at.is_none());
+        apply_session_delivery(&pool, "worker", &id, &sid, receipt.clone()).await.unwrap();
+        apply_session_delivery(&pool, "worker", &id, &sid, receipt).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(session_delivery_recorded(&mut conn, &id, "worker", &sid).await.unwrap().as_deref(), Some("done"));
+        assert!(session_delivery_recorded(&mut conn, &id, "another", &sid).await.unwrap().is_none());
+        assert_eq!(events(&pool, &id).await.unwrap().iter().filter(|e| e.kind == "delivered").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_session_without_submit_is_closed_before_the_task_is_interrupted() {
+        let ws = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
+        let pool = open(ws.path()).await.unwrap();
+        let id = "a".repeat(32);
+        let session = SessionOverview {
+            session_id: uuid::Uuid::new_v4().to_string(), task_id: id.clone(), tmux_target: "@2".into(),
+            alive: true, submitted_offset: None, task: None,
+        };
+        let claimed = std::cell::RefCell::new(None);
+        offer_session(&pool, "worker", session, |_, token| {
+            claimed.replace(Some(token.to_string()));
+            Ok(())
+        }).await.unwrap();
+        claim_driver(&pool, &id, &claimed.into_inner().unwrap(), 713).await.unwrap();
+        let closed = std::cell::Cell::new(false);
+        stop_with_unconfirmed_submit(&pool, &id, true, async || {
+            assert_eq!(get(&pool, &id, &Scope::Operator).await.unwrap().status(), TaskStatus::Running);
+            closed.set(true);
+            Ok(())
+        }).await.unwrap();
+        assert!(closed.get());
+        assert_eq!(get(&pool, &id, &Scope::Operator).await.unwrap().status(), TaskStatus::Interrupted);
+    }
+
+    #[tokio::test]
     async fn a_demoted_workers_result_is_kept_until_the_new_primary_records_it() {
         use crate::swarm::test_support::{self, Gate, PRIMARY};
         let old = test_support::ws(PRIMARY);
@@ -599,8 +814,8 @@ mod tests {
         let new = test_support::ws(PRIMARY);
         let pool = open(new.path()).await.unwrap();
         let read = owned_result(old.path(), &record.task.id).unwrap().unwrap();
-        assert!(import_owned(&pool, "node-a", &read).await.unwrap());
-        assert!(import_owned(&pool, "node-a", &read).await.unwrap());
+        assert!(import_owned(&pool, "node-a", &read, true).await.unwrap());
+        assert!(import_owned(&pool, "node-a", &read, true).await.unwrap());
         assert!(!ack_owned_result(old.path(), &record.task.id, "wrong").unwrap());
         assert!(
             ack_owned_result(old.path(), &record.task.id, &result_hash(&read).unwrap()).unwrap()

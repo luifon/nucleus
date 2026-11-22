@@ -395,14 +395,17 @@ impl SessionHost for LiveHost {
             let runner = p.spawn_options().runner;
             let mut p = p.program(crate::tasks::windowless_program(&self.settings, &self.workspace_root, runner).await?);
             let model = Some(p.spawn_options().model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into()));
-            for (k, v) in if runner == crate::runner::RunnerId::Codex {crate::runner::codex::extra_env(&self.settings.agents.codex_env, |k| std::env::var(k).ok())?} else {Vec::new()} {
+            for (k, v) in if runner == crate::runner::RunnerId::Codex {crate::runner::codex::windowless_env(&self.settings.agents.codex_env, self.settings.swarm.enabled)?} else {Vec::new()} {
                 p = p.env(k, v);
             }
             // Inside Nucleus's command sandbox (review C3-03), as on the
             // control plane.
             let program = p.spawn_options().program.as_ref().map(|x| x.path.clone()).unwrap_or_default();
             let read_only = !crate::runner::codex::writes_checkout(p.spawn_options());
-            let (rs, private) = if runner == crate::runner::RunnerId::OpenCode {crate::runner::opencode::sandbox(p.spawn_options())?} else {crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref(), read_only)?};
+            let (rs, private) = if runner == crate::runner::RunnerId::OpenCode {crate::runner::opencode::sandbox(p.spawn_options())?} else {
+                let use_login = !self.settings.swarm.enabled || !p.spawn_options().env.iter().any(|(key, _)| crate::runner::codex::provider_key(key));
+                crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref(), read_only, use_login)?
+            };
             let p = p.runner_sandbox(rs);
             let (session, _) = p.spawn().await?;
             if let Some(g) = session.run_group() {
@@ -412,7 +415,7 @@ impl SessionHost for LiveHost {
                 }
                 g.write(&record.with_extension(""))?;
             }
-            let max_wait = Duration::from_secs(self.settings.tasks.max_runtime_hours.max(1) as u64 * 3600);
+            let max_wait = Duration::from_secs(u64::from(self.settings.tasks.max_runtime_hours.clamp(1, crate::tasks::WINDOWLESS_MAX_HOURS)) * 3600);
             return Ok(Box::new(WindowlessSession {
                 private: Some(private),
                 model,
@@ -535,6 +538,32 @@ struct ClosedSession {
     result: Option<super::RunResult>,
     #[serde(default)]
     workdir: Option<PathBuf>,
+    #[serde(default)]
+    delivery: Option<super::SessionDelivery>,
+}
+
+const CLOSED_SESSION_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Default)]
+struct ArchiveIndex {
+    active: std::collections::BTreeMap<String, super::SessionOverview>,
+    expiry: std::collections::BTreeSet<(std::time::SystemTime, String)>,
+    dates: HashMap<String, std::time::SystemTime>,
+}
+
+impl ArchiveIndex {
+    fn insert(&mut self, archive: &ClosedSession, written: std::time::SystemTime) {
+        let id = &archive.overview.session_id;
+        if let Some(old) = self.dates.insert(id.clone(), written) {
+            self.expiry.remove(&(old, id.clone()));
+        }
+        self.expiry.insert((written, id.clone()));
+        if archive.delivery.is_some() {
+            self.active.remove(id);
+        } else {
+            self.active.insert(id.clone(), archive.overview.clone());
+        }
+    }
 }
 
 pub struct NodeState {
@@ -560,6 +589,7 @@ pub struct NodeState {
     require_tailnet_peer: bool,
     /// Where `sessions.json` and `reconcile.jsonl` go.
     state_dir: PathBuf,
+    archives: std::sync::Mutex<Option<ArchiveIndex>>,
     /// Approval asks of worker sessions, by ask id, while their hook waits
     /// (memory only).
     asks: std::sync::Mutex<HashMap<String, AskSlot>>,
@@ -703,6 +733,7 @@ impl NodeState {
             in_flight: Arc::new(tokio::sync::Semaphore::new(max_conn)),
             require_tailnet_peer: true,
             state_dir,
+            archives: std::sync::Mutex::new(None),
             asks: std::sync::Mutex::new(HashMap::new()),
             askers: Arc::new(ProcTreeAskers::live(node)),
             approvals: crate::config::ApprovalsConfig::default(),
@@ -873,25 +904,70 @@ impl NodeState {
         }
     }
 
-    fn archived_sessions(&self) -> Result<Vec<ClosedSession>> {
-        let mut sessions = Vec::new();
-        let dir = self.state_dir.join("closed-sessions");
-        let entries = match std::fs::read_dir(dir) {
+    fn load_archive_index(&self) -> Result<ArchiveIndex> {
+        let mut index = ArchiveIndex::default();
+        let entries = match std::fs::read_dir(self.state_dir.join("closed-sessions")) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(index),
             Err(e) => return Err(e.into()),
         };
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else { continue };
-            match self.archived_session(id) {
-                Ok(Some(session)) => sessions.push(session),
-                Ok(None) => {}
+            let Some(path) = self.archive_path(id) else { continue };
+            let record = (|| -> Result<(ClosedSession, std::time::SystemTime)> {
+                let written = std::fs::metadata(&path)?.modified()?;
+                let archive = self.archived_session(id)?.context("closed session disappeared")?;
+                anyhow::ensure!(archive.overview.session_id == id, "closed session has a different ID");
+                Ok((archive, written))
+            })();
+            match record {
+                Ok((archive, written)) => index.insert(&archive, written),
                 Err(e) => tracing::warn!(session = id, error = %format!("{e:#}"), "node: unreadable closed session record retained"),
             }
         }
-        Ok(sessions)
+        Ok(index)
+    }
+
+    fn save_archive(&self, id: &str, archive: &ClosedSession) -> Result<()> {
+        let path = self.archive_path(id).context("invalid closed session ID")?;
+        let mut index = self.archives.lock().unwrap();
+        write_private_json(&path, archive)?;
+        std::fs::File::open(path.parent().context("the archive has no directory")?)?.sync_all()?;
+        if let Some(index) = index.as_mut() {
+            index.insert(archive, std::time::SystemTime::now());
+        }
+        Ok(())
+    }
+
+    fn archived_sessions(&self, after: Option<&str>, limit: usize) -> Result<Vec<super::SessionOverview>> {
+        let mut index = self.archives.lock().unwrap();
+        if index.is_none() {
+            *index = Some(self.load_archive_index()?);
+        }
+        let index = index.as_mut().unwrap();
+        let now = std::time::SystemTime::now();
+        let expired: Vec<_> = index.expiry.iter()
+            .take_while(|(written, _)| now.duration_since(*written).is_ok_and(|age| age >= CLOSED_SESSION_RETENTION))
+            .cloned().collect();
+        for (written, id) in expired {
+            let result = std::fs::remove_file(self.archive_path(&id).expect("indexed session ID"));
+            if let Err(error) = result {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(session = id, %error, "node: could not expire closed session");
+                    continue;
+                }
+            }
+            index.expiry.remove(&(written, id.clone()));
+            index.dates.remove(&id);
+            if let Some(record) = index.active.remove(&id) {
+                tracing::warn!(session = id, task = record.task_id, "node: unconfirmed closed session expired after seven days");
+            }
+        }
+        let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        Ok(index.active.range::<str, _>((lower, std::ops::Bound::Unbounded))
+            .take(limit).map(|(_, record)| record.clone()).collect())
     }
 
     fn records_path(&self) -> PathBuf {
@@ -1642,8 +1718,9 @@ async fn list_sessions(
             task: entry.adoption.clone(),
         });
     }
-    match state.archived_sessions() {
-        Ok(archives) => sessions.extend(archives.into_iter().map(|closed| closed.overview)),
+    const PAGE: usize = 64;
+    match state.archived_sessions(page.after.as_deref(), PAGE + 1) {
+        Ok(archives) => sessions.extend(archives),
         Err(e) => return internal(e),
     }
     sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -1653,7 +1730,6 @@ async fn list_sessions(
     }
     match crate::tasks::owned_results(&state.workspace_root) {
         Ok(records) => {
-            const PAGE: usize = 64;
             let mut owned: Vec<_> = records.into_iter().map(|record| super::OwnedTaskSummary {
                 terminal: record.task.status().is_terminal(), id: record.task.id,
             }).collect();
@@ -1674,6 +1750,21 @@ async fn list_sessions(
             Json(super::SessionInventory { sessions, owned, after }).into_response()
         }
         Err(e) => internal(e),
+    }
+}
+
+async fn session_delivery(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !adoption_caller(&state, &caller) {
+        return err(StatusCode::FORBIDDEN, "no session delivery receipt for this caller");
+    }
+    match state.archived_session(&id) {
+        Ok(Some(archive)) if archive.delivery.is_some() => Json(archive.delivery.unwrap()).into_response(),
+        Ok(_) => err(StatusCode::NOT_FOUND, "no recorded delivery"),
+        Err(error) => internal(error),
     }
 }
 
@@ -1896,44 +1987,89 @@ async fn close(
     State(state): State<Arc<NodeState>>,
     Extension(CallerName(caller)): Extension<CallerName>,
     AxPath(id): AxPath<String>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let receipt = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<super::SessionResultRecorded>(&body) {
+            Ok(receipt) if super::is_task_id(&receipt.task_id) && adoption_caller(&state, &caller)
+                && crate::tasks::TaskStatus::parse(&receipt.status).is_some_and(|status| status.is_terminal()) => Some(super::SessionDelivery {
+                    session_id: id.clone(), task_id: receipt.task_id, status: receipt.status, recorded_at: crate::timestamp::now(),
+                }),
+            _ => return err(StatusCode::FORBIDDEN, "a session delivery receipt requires the serving primary and a task ID"),
+        }
+    };
     {
         let mut ended = state.ended.lock().unwrap();
-        if ended.get(&id).is_some_and(|o| *o == caller) {
+        if receipt.is_none() && ended.get(&id).is_some_and(|o| *o == caller) {
             ended.remove(&id);
             return StatusCode::NO_CONTENT.into_response();
         }
     }
     let entry = match entry_for(&state, &caller, &id, true).await {
         Ok(entry) => entry,
-        Err(_) if adoption_caller(&state, &caller) && state.archived_session(&id).is_ok_and(|s| s.is_some()) => {
-            return StatusCode::NO_CONTENT.into_response();
+        Err(error) if adoption_caller(&state, &caller) => {
+            return match state.archived_session(&id) {
+                Ok(Some(mut archive)) => {
+                    if let Some(receipt) = &receipt {
+                        if receipt.task_id != archive.overview.task_id {
+                            return err(StatusCode::CONFLICT, "the receipt names another archived task");
+                        }
+                        if archive.delivery.is_none() {
+                            archive.delivery = Some(receipt.clone());
+                            if let Err(error) = state.save_archive(&id, &archive) {
+                                return internal(error);
+                            }
+                        }
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                Ok(None) => error,
+                Err(e) => internal(e),
+            };
         }
         Err(error) => return error,
     };
+    if receipt.as_ref().is_some_and(|receipt| receipt.task_id != entry.task_id) {
+        return err(StatusCode::CONFLICT, "the receipt names another task");
+    }
     let mut current = entry.session.lock().await;
+    if receipt.is_some() && !adoption_caller(&state, &caller) {
+        return err(StatusCode::CONFLICT, "the primary changed while recording delivery");
+    }
+    if current.is_none() && receipt.is_some() {
+        match state.archived_session(&id) {
+            Ok(Some(mut archive)) if archive.delivery.is_none() => {
+                archive.delivery = receipt.clone();
+                if let Err(error) = state.save_archive(&id, &archive) {
+                    return internal(error);
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return err(StatusCode::NOT_FOUND, "the closed session record is absent"),
+            Err(error) => return internal(error),
+        }
+    }
     if let Some(session) = current.as_mut() {
-        if let Some(path) = state.archive_path(&id).filter(|_| {
-            crate::swarm::role::Local::load(&state.workspace_root).is_ok_and(|l| l.cfg.enabled)
-        }) {
+        if crate::swarm::role::Local::load(&state.workspace_root).is_ok_and(|l| l.cfg.enabled) {
             let submitted_offset = *entry.submitted_offset.lock().unwrap();
             let ino = *entry.ino.lock().unwrap();
             let result = session.result().await.map(|result| {
                 if result.state != "running" { return result; }
                 super::RunResult { state: "failed".into(), text: Some("the node closed the session before it returned a result".into()) }
             });
+            if receipt.is_some() && !adoption_caller(&state, &caller) {
+                return err(StatusCode::CONFLICT, "the primary changed while recording delivery");
+            }
             let archive = ClosedSession {
                 overview: super::SessionOverview {
                     session_id: id.clone(), task_id: entry.task_id.clone(), tmux_target: entry.tmux_target.clone(),
                     alive: false, submitted_offset, task: entry.adoption.clone(),
                 },
-                transcript: entry.transcript.clone(), ino, result, workdir: entry.workdir.clone(),
+                transcript: entry.transcript.clone(), ino, result, workdir: entry.workdir.clone(), delivery: receipt,
             };
-            let durable = write_private_json(&path, &archive).and_then(|()| {
-                std::fs::File::open(path.parent().context("the archive has no directory")?)?.sync_all()?;
-                Ok(())
-            });
-            if let Err(error) = durable {
+            if let Err(error) = state.save_archive(&id, &archive) {
                 return internal(error);
             }
         }
@@ -2191,6 +2327,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/sessions/{id}/ask", post(ask))
         .route("/v1/sessions/{id}/transcript", get(transcript))
         .route("/v1/sessions/{id}/result", get(run_result))
+        .route("/v1/sessions/{id}/delivery", get(session_delivery))
         .route("/v1/sessions/{id}/owned-result", get(owned_result).post(receipt_owned_result))
         .route("/v1/sessions/{id}", axum::routing::delete(close))
         .route("/v1/sessions/{id}/approvals", get(list_asks))
@@ -2689,8 +2826,51 @@ pub(crate) mod tests {
         assert!(!inventory.sessions[0].alive, "a closed session retains its result");
         let archived = next.for_task(&id).run_result(&session.session_id).await.unwrap();
         assert_eq!(archived.text.as_deref(), Some("ran: builder result"));
+        // With no receipt, a successor whose clone predates this task can
+        // recover it. Once delivery was recorded, the same archive is
+        // remembered locally but cannot be offered to any later primary.
+        assert!(old.for_task(&id).record_session_delivery(&session.session_id, &id, "done").await.is_err());
+        assert!(next.for_task(&id).record_session_delivery(&session.session_id, &"b".repeat(32), "done").await.is_err());
+        next.for_task(&id).record_session_delivery(&session.session_id, &id, "done").await.unwrap();
+        next.for_task(&id).record_session_delivery(&session.session_id, &id, "done").await.unwrap();
+        assert!(next.session_inventory().await.unwrap().sessions.is_empty());
+        test_support::set_gate(daemon.path(), Gate::Names("node-a"), "");
+        assert!(old.session_inventory().await.unwrap().sessions.is_empty());
+        let receipt = old.for_task(&id).session_delivery(&session.session_id).await.unwrap().unwrap();
+        assert_eq!((receipt.task_id.as_str(), receipt.status.as_str()), (id.as_str(), "done"));
         assert_eq!(host.spawned.load(Ordering::SeqCst), 1);
         assert_eq!(host.typed.lock().unwrap().as_slice(), &["builder result"]);
+    }
+
+    #[test]
+    fn the_closed_session_index_paginates_and_expires_old_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let (state, _) = test_node(dir.path(), &signer, 2);
+        let ids: Vec<_> = (0..5).map(|n| uuid::Uuid::from_u128(n + 1).to_string()).collect();
+        for (n, id) in ids.iter().enumerate() {
+            state.save_archive(id, &ClosedSession {
+                overview: super::super::SessionOverview {
+                    session_id: id.clone(), task_id: "a".repeat(32), tmux_target: String::new(),
+                    alive: false, submitted_offset: Some(0), task: None,
+                },
+                transcript: dir.path().join("fixture.jsonl"), ino: 0, result: None,
+                workdir: None, delivery: (n == 2).then(|| super::super::SessionDelivery {
+                    session_id: id.clone(), task_id: "a".repeat(32), status: "done".into(),
+                    recorded_at: crate::timestamp::now(),
+                }),
+            }).unwrap();
+        }
+        let expired = state.archive_path(&ids[0]).unwrap();
+        let file = std::fs::File::open(&expired).unwrap();
+        file.set_times(std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - CLOSED_SESSION_RETENTION - Duration::from_secs(60))).unwrap();
+        let listed = |after: Option<&str>| state.archived_sessions(after, 2).unwrap().into_iter()
+            .map(|item| item.session_id).collect::<Vec<_>>();
+        assert_eq!(listed(None), [ids[1].clone(), ids[3].clone()]);
+        assert!(!expired.exists());
+        assert_eq!(listed(Some(&ids[3])), [ids[4].clone()]);
+        assert!(state.archive_path(&ids[2]).unwrap().exists(), "the receipt survives to the cutoff");
     }
 
     #[tokio::test]

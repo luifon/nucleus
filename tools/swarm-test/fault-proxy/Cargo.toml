@@ -20,7 +20,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 # The scenarios run the real decider, reporters, gate and clone receiver.
-nucleus-core = { workspace = true }
+nucleus-core = { workspace = true, features = ["test-soft"] }
 nucleus-decider = { path = "../../../decider" }
 swarm-proto = { path = "../../../swarm/proto" }
 axum = { workspace = true }

@@ -65,7 +65,7 @@ impl Refusal {
 
 /// The receiver's checks for a clone of `db` from `sender` in `term`; the
 /// database's name from this node's own shared list.
-pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str, term: u64) -> Result<&'static str, Refusal> {
+pub fn check(ws: &Path, local: &Local, _clock: &dyn Clock, db: &str, sender: &str, term: u64) -> Result<&'static str, Refusal> {
     if !local.cfg.enabled {
         return Err(Refusal::SwarmOff);
     }
@@ -73,7 +73,13 @@ pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str
     if super::switch::receiver_stopped(ws) {
         return Err(Refusal::Stopped);
     }
-    if let Ok(p) = gate::permit_with(ws, local, clock, &Action { kind: ActionKind::StatusProbe, max: Duration::ZERO }) {
+    if let Ok(p) = {
+        #[cfg(test)]
+        let permit = gate::permit_with(ws, local, _clock, &Action { kind: ActionKind::StatusProbe, max: Duration::ZERO });
+        #[cfg(not(test))]
+        let permit = gate::permit_for(&Action { kind: ActionKind::StatusProbe, max: Duration::ZERO });
+        permit
+    } {
         return Err(Refusal::HoldsPermit { term: p.term() });
     }
     // A returning node refuses every clone, except the primary's copy of a

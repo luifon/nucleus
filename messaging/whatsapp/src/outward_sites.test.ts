@@ -45,7 +45,6 @@ const FORMS = [
   "fork(",
 ];
 
-const SCRIPT_GATE = { gated: ["await enterScriptGate("] };
 const OWN_BINARY = { local: "this Nucleus binary as a subprocess; its own outward acts are gated at their own sites" };
 
 const SITES: Record<string, { count: number; class: Class }> = {
@@ -70,7 +69,7 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "claude_session.ts|promisified exec call": { count: 2, class: { local: "tmux has-session/new-session on this machine" } },
   "transcribe.ts|promisified exec call": { count: 2, class: { local: "local speech-to-text and audio conversion programs" } },
   "wa_socket.ts|.sendMessage(": { count: 1, class: { local: "the one socket call of a message; its callers hold the permit (index.ts drain, send.ts)" } },
-  "send.ts|.sendMessage(": { count: 1, class: SCRIPT_GATE },
+  "send.ts|.sendMessage(": { count: 1, class: { gated: ["await enterScriptGate(", "await requirePermit(workspaceRoot, 20_000)", "permit.maxMs"] } },
   "swarm_gate.ts|execFile(": { count: 1, class: { local: "`nucleus swarm clock`: this machine's clock" } },
   "transcribe.ts|promisify(exec)": { count: 1, class: { local: "local speech-to-text and audio conversion programs" } },
   "scripts/redact-signal-logs.mjs|spawnSync(": { count: 1, class: { local: "lsof: reads this machine's open files" } },

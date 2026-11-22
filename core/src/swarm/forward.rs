@@ -966,7 +966,13 @@ pub async fn serve(ws: &Path, from: &str, r: Request, runner: std::sync::Arc<dyn
         return Served::NotPrimary { primary: None, why: format!("the worker has seen term {}, newer than this node's {highest}", r.term) };
     }
     let action = super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max: timing.act_max };
-    if let Err(refusal) = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &action) {
+    if let Err(refusal) = {
+        #[cfg(test)]
+        let permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &action);
+        #[cfg(not(test))]
+        let permit = super::gate::permit_for(&action);
+        permit
+    } {
         return Served::NotPrimary { primary: None, why: format!("this node has no permit: {}", refusal.text()) };
     }
     let key = (ws.to_path_buf(), r.id.clone());

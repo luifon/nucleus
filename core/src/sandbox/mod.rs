@@ -199,6 +199,8 @@ pub struct SandboxConfig {
     /// command the sandbox blocks cannot be retried outside it, and the
     /// sandbox is admin-required (repository settings cannot loosen it).
     pub allow_unsandboxed_commands: bool,
+    /// Exact package registry hosts allowed to Nucleus sessions in swarm mode.
+    pub swarm_build_domains: Vec<String>,
     /// The same for the operator's interactive sessions. True during the
     /// trial week: a blocked command can still be retried after the
     /// permission flow, and the violation is recorded either way.
@@ -240,6 +242,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            swarm_build_domains: Vec::new(),
             fail_if_unavailable: true,
             allow_unsandboxed_commands: false,
             interactive_allow_unsandboxed_commands: true,
@@ -356,12 +359,56 @@ pub struct WriteLists {
     pub deny_write: Vec<String>,
 }
 
+pub(crate) fn require_swarm_sandbox(config: &SandboxConfig) -> Result<()> {
+    anyhow::ensure!(config.enabled, "swarm-session-sandbox-required: set [sandbox] enabled = true");
+    for domain in &config.swarm_build_domains {
+        let exact_dns_name = domain.len() <= 253 && domain.rsplit_once('.').is_some_and(|(_, tld)| tld.bytes().any(|b| b.is_ascii_alphabetic())) &&
+            domain.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        anyhow::ensure!(exact_dns_name && domain.parse::<std::net::IpAddr>().is_err(),
+            "swarm-session-registry-domain: expected an exact DNS host, got {domain:?}");
+    }
+    Ok(())
+}
+
+fn check_swarm_policy_value(value: &serde_json::Value, registry_domains: &[String]) -> Result<()> {
+    use serde_json::Value;
+    anyhow::ensure!(value.is_object(), "Claude settings must be an object");
+    let enabled = |path: &str| value.pointer(path).is_some_and(|v| v != &Value::Bool(false));
+    let populated = |path: &str| value.pointer(path).is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty));
+    anyhow::ensure!(!enabled("/disableAllHooks") && !enabled("/allowManagedHooksOnly"),
+        "Claude settings disable the installed approval and connector hook");
+    anyhow::ensure!(!populated("/sandbox/excludedCommands") && !enabled("/sandbox/allowUnsandboxedCommands")
+        && value.pointer("/sandbox/enabled") != Some(&Value::Bool(false))
+        && value.pointer("/sandbox/failIfUnavailable") != Some(&Value::Bool(false)),
+        "Claude settings permit tool execution outside the required sandbox");
+    anyhow::ensure!(!enabled("/sandbox/network/allowAllUnixSockets")
+        && !populated("/sandbox/network/allowUnixSockets") && !populated("/sandbox/network/allowMachLookup")
+        && !enabled("/sandbox/network/allowLocalBinding")
+        && value.pointer("/sandbox/network/strictAllowlist") != Some(&Value::Bool(false))
+        && value.pointer("/sandbox/network/httpProxyPort").is_none() && value.pointer("/sandbox/network/socksProxyPort").is_none(),
+        "Claude settings open an additional network or IPC path");
+    if let Some(domains) = value.pointer("/sandbox/network/allowedDomains") {
+        anyhow::ensure!(domains.as_array().is_some_and(|domains| domains.iter().all(|d|
+            d.as_str().is_some_and(|d| registry_domains.iter().any(|registry| registry.eq_ignore_ascii_case(d))))),
+            "Claude settings add a host outside the configured package registries");
+    }
+    if let Some(rules) = value.pointer("/permissions/allow").and_then(Value::as_array) {
+        anyhow::ensure!(!rules.iter().filter_map(Value::as_str).any(|r| r.starts_with("WebFetch(")),
+            "Claude settings include a WebFetch domain rule that can widen the sandbox");
+    }
+    Ok(())
+}
+
 /// The configuration and the paths: everything a session's settings come
 /// from. `Default` is the state without a configuration: off, no lists.
 #[derive(Debug, Clone, Default)]
 pub struct Sandbox {
     pub config: SandboxConfig,
     pub paths: Option<Paths>,
+    swarm_network: bool,
 }
 
 /// `{"sandbox":{"enabled":false}}`, the settings of every Nucleus session
@@ -370,9 +417,59 @@ pub struct Sandbox {
 pub const OFF_SETTINGS: &str = r#"{"sandbox":{"enabled":false}}"#;
 
 impl Sandbox {
+    pub(crate) fn with_swarm_network(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            require_swarm_sandbox(&self.config)?;
+            anyhow::ensure!(self.paths.is_some(), "swarm-session-sandbox-unavailable");
+        }
+        self.swarm_network = enabled;
+        Ok(self)
+    }
+
+    /// User and administrator settings may merge network lists into CLI
+    /// settings. Refuse known wider policy before invoking Claude Code.
+    pub(crate) fn check_swarm_claude_policy(&self, claude_dir: &Path) -> Result<()> {
+        if !self.swarm_network {
+            return Ok(());
+        }
+        let managed = Path::new(if cfg!(target_os = "macos") {
+            "/Library/Application Support/ClaudeCode"
+        } else {
+            "/etc/claude-code"
+        });
+        let mut paths = vec![claude_dir.join("settings.json"), managed.join("managed-settings.json")];
+        let dropins = managed.join("managed-settings.d");
+        match std::fs::read_dir(&dropins) {
+            Ok(entries) => for entry in entries {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    paths.push(path);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("swarm-session-policy: reading managed settings"),
+        }
+        for path in paths {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("swarm-session-policy: reading {}", path.display())),
+            };
+            let value = serde_json::from_str::<serde_json::Value>(&raw)
+                .with_context(|| format!("swarm-session-policy: parsing {}", path.display()))?;
+            check_swarm_policy_value(&value, &self.config.swarm_build_domains)
+                .with_context(|| format!("swarm-session-policy: {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_swarm_network(&self) -> bool {
+        self.swarm_network
+    }
+
     /// Checks every configured entry against `paths`.
     pub fn new(config: SandboxConfig, paths: Paths) -> Result<Sandbox> {
-        let s = Sandbox { config, paths: Some(paths) };
+        let s = Sandbox { config, paths: Some(paths), swarm_network: false };
         s.validate()?;
         Ok(s)
     }
@@ -409,7 +506,7 @@ impl Sandbox {
             Ok(s) => Ok(s),
             Err(e) if !enabled => {
                 tracing::warn!(err = %format!("{e:#}"), "[sandbox] is invalid; Nucleus sessions keep the sandbox off");
-                Ok(Sandbox { config, paths: None })
+                Ok(Sandbox { config, paths: None, swarm_network: false })
             }
             Err(e) => Err(e),
         }
@@ -421,8 +518,9 @@ impl Sandbox {
     /// (`crate::config::load_approvals`), and `NUCLEUS_TIER2_DIR` from the
     /// environment. A missing file gives the defaults.
     pub fn load_for_workspace(workspace_root: &Path) -> Result<Sandbox> {
-        let (config, vault, tier2, approvals) = Self::read_workspace(workspace_root)?;
-        Sandbox::new(config, Paths::from_env(workspace_root, vault, tier2)?.with_approvals(workspace_root, &approvals))
+        let (config, vault, tier2, approvals, swarm) = Self::read_workspace(workspace_root)?;
+        Sandbox::new(config, Paths::from_env(workspace_root, vault, tier2)?.with_approvals(workspace_root, &approvals))?
+            .with_swarm_network(swarm)
     }
 
     /// The sandbox a session spawned by another program gets (`nucleus
@@ -431,18 +529,24 @@ impl Sandbox {
     /// valid TOML, or an invalid `[sandbox]` with the switch on, is an
     /// error; an invalid table with the switch off gives the off settings.
     pub fn load_for_spawn(workspace_root: &Path) -> Result<Sandbox> {
-        let (config, vault, tier2, approvals) = Self::read_workspace(workspace_root)?;
-        Self::lenient(config, workspace_root, vault, tier2, &approvals)
+        let (config, vault, tier2, approvals, swarm) = Self::read_workspace(workspace_root)?;
+        Self::lenient(config, workspace_root, vault, tier2, &approvals)?
+            .with_swarm_network(swarm)
     }
 
     #[allow(clippy::type_complexity)]
     fn read_workspace(
         workspace_root: &Path,
-    ) -> Result<(SandboxConfig, Option<PathBuf>, Option<PathBuf>, crate::config::ApprovalsConfig)> {
+    ) -> Result<(SandboxConfig, Option<PathBuf>, Option<PathBuf>, crate::config::ApprovalsConfig, bool)> {
         #[derive(Deserialize, Default)]
         struct Obsidian {
             #[serde(default)]
             vault_path: Option<String>,
+        }
+        #[derive(Deserialize, Default)]
+        struct Swarm {
+            #[serde(default)]
+            enabled: bool,
         }
         #[derive(Deserialize, Default)]
         struct Partial {
@@ -450,6 +554,8 @@ impl Sandbox {
             sandbox: SandboxConfig,
             #[serde(default)]
             obsidian: Obsidian,
+            #[serde(default)]
+            swarm: Swarm,
         }
         let path = workspace_root.join("nucleus.toml");
         let partial: Partial = match std::fs::read_to_string(&path) {
@@ -460,7 +566,7 @@ impl Sandbox {
         let vault = partial.obsidian.vault_path.as_deref().map(crate::config::expand_home);
         let tier2 = std::env::var_os("NUCLEUS_TIER2_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
         let approvals = crate::config::load_approvals(workspace_root);
-        Ok((partial.sandbox, vault, tier2, approvals))
+        Ok((partial.sandbox, vault, tier2, approvals, partial.swarm.enabled))
     }
 
     fn validate(&self) -> Result<()> {
@@ -795,6 +901,12 @@ impl Sandbox {
         });
         if protect_secrets {
             value["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(dedup(secret_dirs));
+        }
+        if self.swarm_network && profile.is_bot() {
+            value["sandbox"]["network"] = serde_json::json!({
+                "allowedDomains": self.config.swarm_build_domains,
+                "strictAllowlist": true,
+            });
         }
         value
     }

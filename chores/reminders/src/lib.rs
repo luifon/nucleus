@@ -247,6 +247,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
 }
 
+fn schedule_permit(workspace_root: &Path) -> Result<nucleus_core::swarm::gate::Permit> {
+    use nucleus_core::swarm::gate::{act, Action, ActionKind};
+    act(workspace_root, &Action { kind: ActionKind::ReminderSchedule, max: Duration::from_secs(10) })
+}
+
 async fn open_pool(workspace_root: &Path) -> Result<sqlx::SqlitePool> {
     let pool = store::open(&workspace_root.join(DB_PATH)).await?;
     store::seed_default_reminders(&pool).await?;
@@ -390,6 +395,7 @@ async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Res
         }
     };
 
+    let _permit = schedule_permit(workspace_root)?;
     let id = store::insert_with_channels(
         &pool,
         title.filter(|t| !t.trim().is_empty()),
@@ -476,6 +482,7 @@ async fn authorize(settings: &Settings, workspace_root: &Path, id: i64) -> Resul
             println!("reminder #{id}: the {} command is already recorded", kind.as_str());
             continue;
         }
+        let _permit = schedule_permit(workspace_root)?;
         let s = commands::set(workspace_root, &env, &setter, id, kind, c).await?;
         println!("{}", commands::report(id, kind, c, &s));
     }
@@ -507,6 +514,7 @@ async fn authorize_all_existing(workspace_root: &Path) -> Result<()> {
         println!("nothing recorded");
         return Ok(());
     }
+    let _permit = schedule_permit(workspace_root)?;
     for line in commands::all_existing(&pool, &cmds, &items).await? {
         println!("{line}");
     }
@@ -536,6 +544,7 @@ async fn set_command(settings: &Settings, workspace_root: &Path, id: i64, kind: 
         bail!("reminder #{id} is cancelled");
     }
     let cmd = Some(command).filter(|c| !c.trim().is_empty());
+    let _permit = schedule_permit(workspace_root)?;
     let updated = match kind {
         commands::Kind::Condition => store::set_condition_cmd(&pool, id, cmd).await?,
         commands::Kind::Fallback => store::set_fallback_cmd(&pool, id, cmd).await?,
@@ -697,6 +706,7 @@ async fn show(workspace_root: &Path, id: i64) -> Result<()> {
 async fn set_title(workspace_root: &Path, id: i64, title: &str) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
     let stored = if title.trim().is_empty() { None } else { Some(title) };
+    let _permit = schedule_permit(workspace_root)?;
     let rows = store::set_title(&pool, id, stored).await?;
     if rows == 0 {
         bail!("#{} not found", id);
@@ -712,6 +722,7 @@ async fn cancel(workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
     // A cancelled reminder keeps no recorded command: a later change of its
     // row back to `active` runs nothing (review round 2 N9).
+    let _permit = schedule_permit(workspace_root)?;
     let cancelled = commands::cancel_with_commands(workspace_root, &pool, id).await?;
     if cancelled {
         tracing::info!(id = id, "cancelled reminder");
@@ -728,6 +739,7 @@ async fn pause(workspace_root: &Path, id: i64, until: Option<&str>) -> Result<()
         Some(u) => Some(store::parse_at(u)?.with_timezone(&Utc)),
         None => None,
     };
+    let _permit = schedule_permit(workspace_root)?;
     let ok = store::pause(&pool, id, until_utc).await?;
     if !ok {
         bail!("#{} not found (or not active/pending)", id);
@@ -745,6 +757,7 @@ async fn pause(workspace_root: &Path, id: i64, until: Option<&str>) -> Result<()
 
 async fn resume(workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
+    let _permit = schedule_permit(workspace_root)?;
     let ok = store::resume(&pool, id).await?;
     if !ok {
         bail!("#{} not found or not paused", id);

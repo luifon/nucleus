@@ -1232,3 +1232,49 @@ fn every_session_denies_reading_the_secret_folders() {
         }
     }
 }
+
+
+#[test]
+fn a_swarm_session_requires_a_closed_registry_sandbox() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path().canonicalize().unwrap();
+    let write = |extra: &str| std::fs::write(ws.join("nucleus.toml"),
+        format!("[instance]\ntest = true\n[swarm]\nenabled = true\n{extra}")).unwrap();
+    write("");
+    assert!(format!("{:#}", Sandbox::load_for_spawn(&ws).unwrap_err()).contains("swarm-session-sandbox-required"));
+    write("[sandbox]\nenabled = true");
+    let sandbox = Sandbox::load_for_spawn(&ws).unwrap();
+    let settings = sandbox.settings_value(WriteProfile::Agentic);
+    assert_eq!(settings.pointer("/sandbox/network/allowedDomains"), Some(&serde_json::json!([])));
+    assert_eq!(settings.pointer("/sandbox/network/strictAllowlist"), Some(&serde_json::json!(true)));
+    assert_eq!(settings.pointer("/sandbox/failIfUnavailable"), Some(&serde_json::json!(true)));
+    assert_eq!(settings.pointer("/sandbox/allowUnsandboxedCommands"), Some(&serde_json::json!(false)));
+    write("[sandbox]\nenabled = true\nswarm_build_domains = [\"registry.example.org\"]");
+    let settings = Sandbox::load_for_spawn(&ws).unwrap().settings_value(WriteProfile::Code);
+    assert_eq!(settings.pointer("/sandbox/network/allowedDomains"), Some(&serde_json::json!(["registry.example.org"])));
+    for domain in ["*.example.org", "https://registry.example.org", "registry.example.org:443", "127.0.0.1", "localhost"] {
+        write(&format!("[sandbox]\nenabled = true\nswarm_build_domains = [{domain:?}]"));
+        assert!(format!("{:#}", Sandbox::load_for_spawn(&ws).unwrap_err()).contains("swarm-session-registry-domain"), "{domain}");
+    }
+}
+
+
+#[test]
+fn trusted_claude_settings_cannot_add_a_sandbox_exception() {
+    use serde_json::json;
+    let registries = ["registry.example.org".to_owned()];
+    assert!(check_swarm_policy_value(&json!({ "sandbox": { "network": { "allowedDomains": registries } } }), &registries).is_ok());
+    for settings in [
+        json!({"sandbox":{"excludedCommands":["fixture"]}}),
+        json!({"sandbox":{"allowUnsandboxedCommands":true}}),
+        json!({"sandbox":{"enabled":false}}),
+        json!({"sandbox":{"network":{"allowedDomains":["other.example.org"]}}}),
+        json!({"sandbox":{"network":{"allowAllUnixSockets":true}}}),
+        json!({"sandbox":{"network":{"strictAllowlist":false}}}),
+        json!({"sandbox":{"network":{"httpProxyPort":3128}}}),
+        json!({"permissions":{"allow":["WebFetch(domain:other.example.org)"]}}),
+        json!({"disableAllHooks":true}),
+    ] {
+        assert!(check_swarm_policy_value(&settings, &registries).is_err(), "{settings}");
+    }
+}

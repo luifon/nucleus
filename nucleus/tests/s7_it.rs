@@ -34,6 +34,7 @@ fn workspace(name: &str, kd: &SigningKey) -> tempfile::TempDir {
     let example = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../nucleus.toml.example")).unwrap();
     let toml = example
         .replacen("[swarm]\nenabled = false", "[swarm]\nenabled = true", 1)
+        .replacen("[sandbox]\nenabled = false", "[sandbox]\nenabled = true", 1)
         .replacen("decider_key = \"\"", &format!("decider_key = \"{}\"", kd.public_key_b64()), 1)
         .replacen("key_file = \"~/.config/nucleus/swarm/report.key\"", &format!("key_file = \"{}\"", ws.join("report.key").display()), 1)
         .replacen("report_every = \"5s\"", "report_every = \"2s\"", 1)

@@ -8517,6 +8517,12 @@ its sandbox's and its profile's matter.
 Every site in the code as it is now. The Rust list is
 `swarm::outward_sites::SITES` and `GATED_CALLS`, the TypeScript list
 `outward_sites.test.ts`; both tests fail for a site that is not listed.
+Nucleus's own code takes a permit before each outward act. The session
+hook takes the permit for connector tools. The Claude Code session sandbox
+blocks outward shell traffic, with an empty registry allowlist by default.
+A windowless runner can reach the network with only its provider key or
+one provider login file.
+
 Reasons not gated: (a) the reporter's and the promise protocol's own
 messages; (b) a session Nucleus starts on a worker for the primary; (c)
 per-machine actions ruled not gated (backup); (d) reads of local tailnet
@@ -8539,6 +8545,11 @@ peers for health.
 | `claude_session::launch_window` (every Rust session: fires, the calendar channel, the mail sweep, interpreters, reviews, tasks, the usage probe, the bots' pools) | the model provider, from the session's process | yes | 10 s (the window's creation) |
 | `runner::codex::CodexRun::start` | the provider | yes | 10 s |
 | a prompt typed into a session (Claude Code, Codex) | — | yes, maximum 0 | — |
+| `session-send` | a registered session or the WhatsApp inbox | yes | 30 s for tmux, 10 s for the inbox |
+| `tasks start`, `tasks cancel` | shared task state and worker start | yes | 10 s |
+| reminder schedule mutations and intake | shared work and future sends | yes | 10 s for reminders, `control_tick_max` for intake |
+| `ack.ts` and `enqueue-media.ts` | WhatsApp outbound queue | yes | 10 s |
+| Claude Code connector calls outside the four named reads | connector provider | yes | `act_max` |
 | `cmd::broker` login request | the login broker, which logs into a site | yes | `act_max` |
 | `cmd::broker` continued login (the operator's held step) | the broker | yes, maximum 0 | held step not counted |
 | `models::check::fetch` | a provider's public page | read | 20 s (own) |
@@ -13518,3 +13529,114 @@ and refusal of a differing source list. The real-program operator step
 still needs to confirm that planted project configuration is absent from
 the program's effective sources. A source inventory protects the reserved
 provider credential namespace.
+
+
+### The send gate, third fix round, and S12's fix round
+
+This round gives local tools their usual behavior on both workers and the
+primary. The installed approval hook still checks protected files and
+ADR-040 operations. Nucleus also wires the connector send gate into the
+session settings with a blocking failure mode. It exempts the Gmail thread
+search, Calendar event list, Drive file search and browser snapshot by exact
+tool name. Every other MCP operation, WebFetch and WebSearch checks
+`act_max` immediately before the tool starts. The hook gives permission to
+start the connector call. Claude Code does not expose an execution timeout
+for these connectors.
+
+An enabled swarm requires `[sandbox] enabled = true`. Nucleus renders
+`enabled: true`, `failIfUnavailable: true`, and
+`allowUnsandboxedCommands: false` for Claude Code sessions, with a strict
+network allowlist populated only by `[sandbox] swarm_build_domains`. Each
+entry is an exact DNS name for a package registry. The empty list is the
+default. Nucleus refuses local user or file-based managed settings that
+open more domains, proxies or IPC paths, allow unsandboxed commands or
+suppress its hook.
+
+The repository's earlier vendor-document assessment cites Claude Code's
+[Sandboxing](https://code.claude.com/docs/en/sandboxing),
+[Settings](https://code.claude.com/docs/en/settings), and
+[Settings reference](https://code.claude.com/docs/en/settings-reference).
+The locally installed Claude Code describes strict allowlists this way:
+“the configured sandbox allowlist is the whole allowlist here.” The same
+binary identifies managed settings and a `--settings` file as sources of
+`allowUnsandboxedCommands: false`. The published pages were unavailable
+on this offline machine. The effective sandbox of a live Claude session,
+the treatment of remote or MDM-delivered policy and traffic to real
+registries remain unverified by a run.
+
+Windowless runs end within 12 hours. A swarm Codex run gets either one
+configured provider key or its single read-only login file. OpenCode
+gets its selected provider's dedicated key. The runners use controlled
+configuration and a private writable folder. The known protected paths
+cover the workspace `.env`, `nucleus.toml`, `.nucleus` and
+`claude-config`, the Claude, Codex and OpenCode configuration and login
+trees, SSH, GPG, Git and GitHub CLI credentials, cloud and container
+configurations, package-manager credentials and browser profiles and
+keychains. The inventory is in `sandbox::command::CREDENTIAL_PATHS`.
+The provider credential is a residual capability of the process that
+receives it. The command sandbox lets that process reach its provider.
+Linux still shares the host's network namespace, including abstract Unix
+socket addresses. macOS retains the earlier opt-in for windowless runners
+because the bootstrap port can reach the service manager. This Linux run
+does not verify macOS or a live provider.
+
+The Rust gate binds the running executable to its installation at
+startup. With swarm off its decision is immediate for the life of that
+process, including when a rebuild replaces the executable. Restart
+processes after enabling swarm. The installed approvals copy obtains its
+workspace from its adjacent installer-owned `instance-root` file. Run
+the hook installer again after updating that copy. Callers in the
+takeover, return and forwarding paths use the bound production entry.
+
+A known task can be reconciled only to the node already recorded as its
+host. A NULL host identifies a local task and can be settled from this
+machine's own journal. An adopted live session without a confirmed
+submit offset is closed before its task is interrupted. For WhatsApp,
+the ledger commits the delivery intent with the exact staged payload in
+the task outbox before inserting idempotent inbox or outbound queue records. The WhatsApp queue is an
+independently cloned database. A terminal task with confirmed delivery
+can authorize a signed close receipt for its exact task, session, host
+and status. The daemon persists it and removes the archive from the
+adoption inventory. The serving node can check that receipt by session
+ID for an older copy of an already-known task. A send can still repeat
+when delivery succeeds before its durable marker reaches a successor.
+
+Closed sessions use an in-memory index built from the durable archive
+once per daemon. Inventory reads bounded pages. An archive and its
+receipt expire seven days after the last archive write. An expired
+unconfirmed result is logged with its task and session IDs and the
+daemon's retention rule. An unreadable archive remains on disk and
+is logged for the operator. The cutoff governs adoption eligibility.
+
+Promotion snapshots the exact versions of builder items active on the
+replica. Only those inherited versions can be requeued without an
+attempt when their local artifact is missing. The normal failure path
+handles a loss after promotion. A recorded publish intent holds an
+unrecoverable integration commit for the operator. A demotion stops
+waiting as soon as its role is superseded, and promotion checks the role
+again after writing the epoch intent and before the epoch bump.
+
+The WhatsApp listener writes admitted inbound messages to its durable
+journal before putting them in the live queue. A refused journal write
+is logged and the listener proceeds with the rest of its batch. A
+failed handler leaves the durable envelope for the next connection.
+
+
+Linux verification ran the complete Rust workspace with six jobs and six
+test threads, including both return properties at their normal counts.
+The workspace run recorded 2,786 passes, 28 ignores and nine failures.
+The failures exposed fixture settings and executable paths that predated
+the sandbox and startup binding, the ordering of the live-instance
+interlock, and a shared queue opened before its permit in `session-send`.
+The affected integration binaries, the learner's local worker review
+and the targeted core cases passed after those corrections. The dashboard
+API covered 220 tests across its unit and integration binaries. The web
+suite passed 313 tests and the WhatsApp suite passed 399 with six skips.
+Both builds and the API binding check passed. The approval-hook installer
+fixture passed nine tests.
+
+Five Rust mutations failed their exact tests for the connector read list,
+the installed executable's binding, the epoch intent recheck, task host
+ownership and the push intent. Two WhatsApp mutations failed their exact
+tests when a handler discarded a failed envelope and when admission
+skipped journaling. The mutations were restored.

@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use nucleus_core::caller::{ForwardedCaller, StatedRole};
@@ -66,8 +66,8 @@ fn primary() -> tempfile::TempDir {
     d
 }
 
-fn runner() -> std::sync::Arc<dyn forward::Runner> {
-    std::sync::Arc::new(ProcessRunner { exe: PathBuf::from(env!("CARGO_BIN_EXE_nucleus")) })
+fn runner(ws: &Path) -> std::sync::Arc<dyn forward::Runner> {
+    std::sync::Arc::new(ProcessRunner { exe: common::installed_program(ws) })
 }
 
 fn caller(role: StatedRole, in_session: bool) -> ForwardedCaller {
@@ -91,7 +91,12 @@ async fn run(ws: &Path, n: u8, command: Command, args: &[&str], stdin: Option<&s
         caller: who,
         term: 3,
     };
-    match forward::serve(ws, "mac", r, runner()).await {
+    #[cfg(debug_assertions)]
+    let previous = nucleus_core::swarm::gate::INSTANCE_FOR_TESTS.with(|slot| slot.replace(Some(ws.to_path_buf())));
+    let served = forward::serve(ws, "mac", r, runner(ws)).await;
+    #[cfg(debug_assertions)]
+    nucleus_core::swarm::gate::INSTANCE_FOR_TESTS.with(|slot| slot.replace(previous));
+    match served {
         Served::Ok(a) => (a.outcome, a.repeated),
         other => panic!("{other:?}"),
     }
@@ -112,6 +117,8 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
     tokio::time::timeout(Duration::from_secs(240), async {
         let d = primary();
         let ws = d.path().canonicalize().unwrap();
+        #[cfg(debug_assertions)]
+        nucleus_core::swarm::gate::INSTANCE_FOR_TESTS.with(|slot| slot.replace(Some(ws.clone())));
         // The daemon's environment, which the runner passes on (the only
         // test in this binary, so no other test reads it).
         std::env::set_var("NUCLEUS_USER_NAME", "Test Operator");
@@ -158,7 +165,7 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         // 13, review F7); an operator session's cancel of an unknown task
         // runs there and gets the tasks CLI's own answer.
         let r = Request { id: id(4), command: Command::TasksStart, args: ["--title", "t", "--brief", "b", "--origin", "discord-home"].iter().map(|s| s.to_string()).collect(), stdin: None, caller: caller(StatedRole::Worker { task_id: Some("t1".into()) }, true), term: 3 };
-        match forward::serve(&ws, "mac", r, runner()).await {
+        match forward::serve(&ws, "mac", r, runner(&ws)).await {
             Served::Refused(why) => assert!(why.contains("Rule 13"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -168,7 +175,7 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         // work: another Nucleus session's statement is refused before it
         // runs (review F7); the operator's terminal reaches the work CLI.
         let r = Request { id: id(5), command: Command::WorkCancel, args: vec!["999".into()], stdin: None, caller: caller(StatedRole::Session { kind: "agent".into() }, true), term: 3 };
-        match forward::serve(&ws, "mac", r, runner()).await {
+        match forward::serve(&ws, "mac", r, runner(&ws)).await {
             Served::Refused(why) => assert!(why.contains("Rule 13"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -202,7 +209,7 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         assert_eq!(count(&ledger, &format!("SELECT COUNT(*) FROM reviewed_sessions WHERE session_id = '{worker_session}' AND outcome = 'own'")).await, 1);
         assert_eq!(count(&ledger, "SELECT COUNT(*) FROM reviewed_sessions WHERE session_id = 'sess-w'").await, 0);
         let r = Request { id: id(13), command: Command::LearnerFile, args: vec!["--filing".into(), "-".into()], stdin: Some(filing.into()), caller: terminal(), term: 3 };
-        match forward::serve(&ws, "mac", r, runner()).await {
+        match forward::serve(&ws, "mac", r, runner(&ws)).await {
             Served::Ok(a) => assert_ne!(a.outcome.code, 0, "{a:?}"),
             Served::Refused(why) => assert!(why.contains("learner job"), "{why}"),
             other => panic!("{other:?}"),

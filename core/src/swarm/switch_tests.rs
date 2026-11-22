@@ -305,3 +305,48 @@ fn the_role_guard_is_not_send() {
     impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
     let _ = <super::super::state::RoleLock as AmbiguousIfSend<_>>::check;
 }
+
+#[tokio::test]
+async fn a_role_change_after_epoch_intent_prevents_the_bump() {
+    struct Change { root: std::path::PathBuf }
+    impl Hooks for Change {
+        fn after(&self, step: &str) -> Result<()> {
+            if step == "epoch-recorded" {
+                std::fs::remove_file(self.root.join(crate::swarm::ANSWER_FILE))?;
+            }
+            Ok(())
+        }
+    }
+    let ws = test_support::ws(PRIMARY);
+    let l = local(ws.path());
+    let epoch = crate::authz_epoch::current(ws.path()).unwrap();
+    let hook = Change { root: ws.path().to_path_buf() };
+    assert!(run(ws.path(), &l, &hook).await.is_err());
+    assert_eq!(crate::authz_epoch::current(ws.path()).unwrap(), epoch);
+}
+
+#[tokio::test]
+async fn a_superseded_demotion_checks_the_role_before_waiting_again() {
+    struct LoseAuthority(std::sync::atomic::AtomicUsize);
+    impl Hooks for LoseAuthority {
+        fn running(&self, ws: &Path) -> Vec<String> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                std::fs::remove_file(ws.join(crate::swarm::ANSWER_FILE)).unwrap();
+            }
+            vec!["fixture work".into()]
+        }
+        fn pause(&self) -> Duration {
+            panic!("a superseded demotion must not sleep again")
+        }
+        fn wait_limit(&self, _: Duration) -> Duration {
+            Duration::from_millis(100)
+        }
+    }
+    let ws = test_support::ws(PRIMARY);
+    run(ws.path(), &local(ws.path()), &Test::none()).await.unwrap().unwrap();
+    test_support::set_gate(ws.path(), Gate::NotPrimary, "");
+    let local = local(ws.path());
+    let hook = LoseAuthority(std::sync::atomic::AtomicUsize::new(0));
+    assert!(run(ws.path(), &local, &hook).await.is_err());
+    assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

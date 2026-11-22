@@ -1,7 +1,7 @@
 import { connectsOnThisNode } from "./swarm_role.js";
 import { waitForPrimary } from "./resident_runtime.js";
 import { markDeviceUnlinked, tryDeviceGuard } from "./device_guard.js";
-import { IncomingBatches, backlogAdmitted, recordIncoming } from "./backlog.js";
+import { IncomingBatches, acceptIncomingBatch, backlogAdmitted } from "./backlog.js";
 import * as wa from "./wa_socket.js";
 import {
   useMultiFileAuthState,
@@ -1096,17 +1096,14 @@ async function connect(bot: Bot): Promise<void> {
 
   wa.onEvent(sock,"messages.upsert", async ({ messages, type }) => {
     if(incoming){
-      const accepted = [];
-      for (const message of messages) {
+      const accepted = await acceptIncomingBatch(messages, bot.turnStore, async (message) => {
         const jid = message.key.remoteJid;
         const body = extractText(message, config.testWhatsApp.mode === "group");
-        if (!jid || !message.key.id || !acceptsInboundTarget(config, jid, body)) continue;
-        if (message.key.fromMe && !isTestGroupSelfMessage(config, jid, true, body)) continue;
-        if (chatType(jid) === "group" && !isTestGroupSelfMessage(config, jid, message.key.fromMe, body)
-          && !await isSenderAllowed(sock, message.key.participant ?? "", config.allowedSenders)) continue;
-        recordIncoming(message, bot.turnStore);
-        accepted.push(message);
-      }
+        if (!jid || !message.key.id || !acceptsInboundTarget(config, jid, body)) return false;
+        if (message.key.fromMe && !isTestGroupSelfMessage(config, jid, true, body)) return false;
+        return chatType(jid) !== "group" || isTestGroupSelfMessage(config, jid, message.key.fromMe, body)
+          || await isSenderAllowed(sock, message.key.participant ?? "", config.allowedSenders);
+      }, (error) => log.warn({ err: error }, "whatsapp: inbound journal write refused before scheduling"));
       for (const [message, arrival] of stampBatch(accepted, x => x.messageTimestamp)) arrivals.set(message, arrival);
       await incoming.push(type, accepted);
       return;

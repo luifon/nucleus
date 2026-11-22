@@ -220,7 +220,23 @@ pub(crate) fn gate_binding() -> Option<(PathBuf, PathBuf)> {
     let dir = exe.parent()?;
     if dir.ends_with("target/release") || dir.ends_with("target/debug") {
         let root = dir.parent()?.parent()?.to_path_buf();
-        return root.join("nucleus.toml").is_file().then(|| (root.clone(), root));
+        return Some((root.clone(), root));
+    }
+
+    if exe.file_name()? == "nucleus-approvals" {
+        use std::os::unix::fs::MetadataExt;
+        let owner_file = dir.join("instance-root");
+        let owner = std::fs::symlink_metadata(&owner_file).ok()?;
+        let owner_mode = owner.mode();
+        if !owner.is_file() || owner.uid() != std::fs::metadata(&exe).ok()?.uid() || owner_mode & 0o022 != 0 {
+            return None;
+        }
+        let root = PathBuf::from(std::fs::read_to_string(owner_file).ok()?.trim_end_matches('\n'));
+        if !root.is_absolute() {
+            return None;
+        }
+        let root = root.canonicalize().ok()?;
+        return Some((root.clone(), root));
     }
 
     if exe.file_name()? == "nucleus" && dir.file_name().and_then(|n| n.to_str()).is_some_and(|name| {

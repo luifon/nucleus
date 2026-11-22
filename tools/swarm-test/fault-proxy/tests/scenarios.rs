@@ -116,7 +116,7 @@ impl Node {
     }
 
     fn permit(&self) -> Result<gate::Permit, Refusal> {
-        gate::permit_with(self.ws.path(), &self.local, &SystemClock, &act())
+        gate::permit(self.ws.path(), &act())
     }
 
     fn set(&self, m: Mode) {

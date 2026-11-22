@@ -466,7 +466,7 @@ fn no_role_answer_without_a_deadline_exists() {
     assert_eq!(gate.matches("deadline: None").count(), 1, "one permit without a deadline");
     let i = gate.find("deadline: None").unwrap();
     let before = &gate[..i];
-    assert!(before.rfind("if !local.cfg.enabled {").unwrap() > before.rfind("pub fn permit(").unwrap(), "only in permit's [swarm]-off branch");
+    assert!(before.rfind("let Some((ws, settings)) = permit_root(ws)? else {").unwrap() > before.rfind("pub fn permit(").unwrap(), "only in permit's [swarm]-off branch");
 }
 
 

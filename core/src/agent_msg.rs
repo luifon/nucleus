@@ -28,6 +28,9 @@
 use crate::agents::Registry;
 use crate::caller::{self, Role};
 use crate::claude_session::type_and_submit_verified;
+use crate::swarm::gate::{act, Action, ActionKind};
+
+const SEND_MAX: Duration = Duration::from_secs(30);
 use anyhow::{Context, Result, bail};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -348,7 +351,14 @@ pub(crate) async fn send_as(opts: SendOpts, caller: &caller::Caller) -> Result<S
 
     // Typed like every Nucleus input (ADR-033); the envelope carries the
     // attribution.
-    if let Err(e) = type_and_submit_verified(&opts.to, &payload, None).await {
+    let permit = act(&opts.workspace_root, &Action { kind: ActionKind::SessionPrompt, max: SEND_MAX })?;
+    let sent = if permit.deadline().is_none() {
+        type_and_submit_verified(&opts.to, &payload, None).await
+    } else {
+        tokio::time::timeout(permit.max(), type_and_submit_verified(&opts.to, &payload, None))
+            .await.context("session-send reached its permit deadline")?
+    };
+    if let Err(e) = sent {
         record(
             &pool,
             &at,
@@ -394,8 +404,11 @@ async fn send_via_whatsapp_inbox(
              an injected message is not delivered anywhere"
         );
     }
+    let action = Action { kind: ActionKind::SessionPrompt, max: Duration::from_secs(10) };
+    let _permit = act(&opts.workspace_root, &action)?;
     let log = log_db(&opts.workspace_root).await?;
     let wa = crate::whatsapp_queue::open(&opts.workspace_root).await?;
+    let _permit = act(&opts.workspace_root, &action)?;
     match crate::whatsapp_queue::enqueue_inbox(
         &wa,
         crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
@@ -634,6 +647,17 @@ tmux_session = "nucleus-whatsapp"
             let c = session(role, None);
             assert!(send_as(opts(ws.path(), TO_WHATSAPP_DM, "main", 0), &c).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_cannot_queue_agent_mail_without_its_send_permit() {
+        use crate::swarm::{gate::waits, test_support::{set_gate, Gate}};
+        let ws = workspace();
+        set_gate(ws.path(), Gate::NotPrimary, "");
+        let distiller = session(Role::Session { kind: "agent".into() }, Some("distiller"));
+        let error = send_as(opts(ws.path(), TO_WHATSAPP_DM, "", 0), &distiller).await.unwrap_err();
+        assert!(waits(&error).is_some(), "{error:#}");
+        assert!(!ws.path().join(crate::whatsapp_queue::WHATSAPP_DB_PATH).exists(), "the worker did not open the shared queue");
     }
 
     #[tokio::test]

@@ -1278,7 +1278,7 @@ fn is_window_id(s: &str) -> bool {
 
 #[path = "tasks/takeover.rs"]
 mod takeover;
-pub(crate) use takeover::{ack_owned_result, owned_result, owned_results, refresh as refresh_after_takeover, run_adopted};
+pub(crate) use takeover::{session_delivery_recorded, ack_owned_result, owned_result, owned_results, refresh as refresh_after_takeover, run_adopted};
 pub use takeover::sweep_for_settings;
 
 /// Mark tasks whose worker process is gone as interrupted, stop their
@@ -1289,7 +1289,8 @@ pub use takeover::sweep_for_settings;
 /// was only asleep (a closed laptop) and wrote a heartbeat meanwhile is left
 /// alone. Returns the tasks it marked.
 pub async fn sweep(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) -> Result<Vec<Task>> {
-    sweep_except(workspace_root, pool, cfg, &std::collections::HashSet::new()).await
+    let unprotected = std::collections::HashSet::new();
+    sweep_except(workspace_root, pool, cfg, &unprotected, &unprotected).await
 }
 
 async fn sweep_except(
@@ -1297,6 +1298,7 @@ async fn sweep_except(
     pool: &SqlitePool,
     cfg: &TasksConfig,
     protected: &std::collections::HashSet<String>,
+    delivery_unconfirmed: &std::collections::HashSet<String>,
 ) -> Result<Vec<Task>> {
     let candidates: Vec<Task> =
         sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status IN ('queued','running')"))
@@ -1336,7 +1338,7 @@ async fn sweep_except(
     if let Err(e) = confirm_whatsapp(workspace_root, pool).await {
         tracing::warn!(err = %format!("{e:#}"), "tasks: reading whatsapp delivery status failed");
     }
-    retry_deliveries(workspace_root, pool, cfg).await?;
+    retry_deliveries(workspace_root, pool, cfg, delivery_unconfirmed).await?;
     if let Err(e) = note_given_up_deliveries(workspace_root, pool, cfg).await {
         tracing::warn!(err = %format!("{e:#}"), "tasks: noting given-up deliveries failed");
     }
@@ -1345,7 +1347,12 @@ async fn sweep_except(
 
 /// Deliver finished tasks whose delivery never completed (the deliverer died,
 /// or the destination was unavailable).
-async fn retry_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) -> Result<()> {
+async fn retry_deliveries(
+    workspace_root: &Path,
+    pool: &SqlitePool,
+    cfg: &TasksConfig,
+    delivery_unconfirmed: &std::collections::HashSet<String>,
+) -> Result<()> {
     let pending: Vec<Task> = sqlx::query_as(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks t
           WHERE status IN ('done','failed','cancelled','interrupted') AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = t.id AND j.completed_at IS NULL)
@@ -1360,7 +1367,9 @@ async fn retry_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksC
     .fetch_all(pool)
     .await?;
     for t in pending {
-        deliver(workspace_root, pool, cfg, &t).await;
+        if !delivery_unconfirmed.contains(&t.id) {
+            deliver(workspace_root, pool, cfg, &t).await;
+        }
     }
     Ok(())
 }
@@ -1782,6 +1791,9 @@ async fn settle_worker_outcome(
         // A task that waited at the send gate delivers nothing (no alert).
         if error.as_deref() != Some(INTERRUPTED_BY_SEND_GATE) {
             deliver(workspace_root, &pool, &settings.tasks, &t).await;
+            if let Err(e) = takeover::notify_session_delivery(settings, &pool, &t).await {
+                tracing::warn!(task = t.id, error = %format!("{e:#}"), "tasks: session delivery receipt awaits retry");
+            }
         }
     }
     Ok(())
@@ -1813,7 +1825,14 @@ struct Supervisor {
     owned: Option<(PathBuf, OwnedTask)>,
 }
 
+pub(crate) const WINDOWLESS_MAX_HOURS: u32 = 12;
+
 impl Supervisor {
+    fn cap_windowless(&mut self) {
+        self.limit_hours = self.limit_hours.min(WINDOWLESS_MAX_HOURS);
+        self.limit = self.limit.min(Duration::from_secs(u64::from(WINDOWLESS_MAX_HOURS) * 3600));
+    }
+
     fn new(cfg: &TasksConfig, task_id: &str, pid: u32) -> Self {
         Self {
             task_id: task_id.to_string(),
@@ -2118,7 +2137,7 @@ async fn drive_session(
     if !profile.spawn_options().runner.supports(crate::runner::Operation::Window) {
         let runner = profile.spawn_options().runner;
         let mut profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
-        for (k, v) in if runner == crate::runner::RunnerId::Codex { crate::runner::codex::extra_env(&settings.agents.codex_env, |k| std::env::var(k).ok())? } else {Vec::new()} {
+        for (k, v) in if runner == crate::runner::RunnerId::Codex { crate::runner::codex::windowless_env(&settings.agents.codex_env, settings.swarm.enabled)? } else {Vec::new()} {
             profile = profile.env(k, v);
         }
         return drive_windowless(workspace_root, pool, task, sup, profile, &brief).await;
@@ -2267,6 +2286,7 @@ pub fn runner_sandbox(
     program: &Path,
     model: Option<&str>,
     checkout_read_only: bool,
+    use_login_file: bool,
 ) -> Result<(crate::sandbox::command::RunnerSandbox, RunnerPrivate)> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     // Review C3F-01 (a): on macOS only with the operator's setting.
@@ -2303,7 +2323,7 @@ pub fn runner_sandbox(
     std::fs::write(home.join("config.toml"), config)?;
     std::fs::set_permissions(home.join("config.toml"), std::fs::Permissions::from_mode(0o600))?;
     let mut ro_files = Vec::new();
-    if let Some(login) = codex_login_file() {
+    if let Some(login) = use_login_file.then(codex_login_file).flatten() {
         let dst = home.join("auth.json");
         if cfg!(target_os = "macos") {
             std::os::unix::fs::symlink(&login, &dst)?;
@@ -2333,10 +2353,15 @@ pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Resu
     };
     crate::approvals::seal::overlay(&mut approvals);
     let protected = crate::approvals::seal::Protected::for_workspace(workspace_root, &approvals);
-    let mut denied: Vec<_> = protected.secret_dirs.iter().filter_map(|path| {
-        let path = path.canonicalize().ok()?;
-        (path.starts_with(checkout) && path.is_dir()).then_some(path)
-    }).collect();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let workspace_secrets = [".env", "nucleus.toml", ".nucleus", "claude-config"].map(|path| workspace_root.join(path));
+    let mut denied: Vec<_> = protected.secret_dirs.iter().cloned()
+        .chain(workspace_secrets)
+        .chain(crate::sandbox::command::runner_credentials(&home))
+        .filter_map(|path| {
+            let path = path.canonicalize().ok()?;
+            path.starts_with(checkout).then_some(path)
+        }).collect();
     denied.sort();
     denied.dedup();
     let mut masks = Vec::<PathBuf>::new();
@@ -2363,13 +2388,10 @@ pub fn program_dir_refusal(workspace_root: &Path, dir: &Path) -> Option<String> 
     if ws.starts_with(&dir) {
         return Some(format!("{} contains the workspace", dir.display()));
     }
-    let clones = PathBuf::new();
-    for f in crate::sandbox::command::forbidden_paths(&ws, &clones, &home_c) {
-        if f.as_os_str().is_empty() || f == home_c {
-            continue;
-        }
-        if canon(&f).starts_with(&dir) {
-            return Some(format!("{} contains {}", dir.display(), f.display()));
+    for f in crate::sandbox::command::runner_credentials(&home_c) {
+        let protected = canon(&f);
+        if protected.starts_with(&dir) || dir.starts_with(&protected) {
+            return Some(format!("{} overlaps the protected path {}", dir.display(), f.display()));
         }
     }
     None
@@ -2437,6 +2459,7 @@ async fn drive_windowless(
     profile: SessionProfile,
     brief: &str,
 ) -> Result<Outcome> {
+    sup.cap_windowless();
     let (runner_name, model, _) = start_record(&profile);
     // Inside Nucleus's own command sandbox (review C3-03).
     let program = profile.spawn_options().program.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| PathBuf::from(crate::runner::codex::DEFAULT_BIN));
@@ -2451,7 +2474,11 @@ async fn drive_windowless(
     };
     let (rs, private) = match if profile.spawn_options().runner == crate::runner::RunnerId::OpenCode {
         crate::runner::opencode::sandbox(profile.spawn_options())
-    } else {runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only)} {
+    } else {
+        let (swarm, _, _) = crate::config::load_swarm(workspace_root)?;
+        let use_login = !swarm.enabled || !profile.spawn_options().env.iter().any(|(key, _)| crate::runner::codex::provider_key(key));
+        runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only, use_login)
+    } {
         Ok(x) => x,
         Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
     };
@@ -3472,7 +3499,6 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
     if !matches!(t.origin.as_str(), "whatsapp-dm" | "discord-home") || !t.status().is_terminal() {
         return;
     }
-    // Claim: one deliverer per task; a claim older than the TTL is abandoned.
     let claimed = sqlx::query(
         "UPDATE tasks SET delivery_claimed_at = ?2
           WHERE id = ?1 AND delivered_at IS NULL AND delivery_queued_at IS NULL
@@ -3483,11 +3509,14 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
     .bind(crate::timestamp::now())
     .bind(ago(DELIVERY_CLAIM_TTL))
     .execute(pool)
-    .await
-    .map(|r| r.rows_affected() == 1)
-    .unwrap_or(false);
-    if !claimed {
-        return;
+    .await;
+    match claimed {
+        Ok(rows) if rows.rows_affected() == 1 => {}
+        Ok(_) => return,
+        Err(e) => {
+            tracing::warn!(task = t.short_id(), error = %format!("{e:#}"), "tasks: delivery claim could not be stored");
+            return;
+        }
     }
     let res = deliver_inner(workspace_root, pool, cfg, t).await;
     let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
@@ -4001,6 +4030,40 @@ async fn whatsapp_chat(workspace_root: &Path, t: &Task) -> Result<String> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct WhatsappResultPlan {
+    chat: String,
+    body: String,
+    sender: String,
+    notes: String,
+    since: String,
+}
+
+async fn stage_whatsapp_result(
+    pool: &SqlitePool,
+    task: &str,
+    key: &str,
+    plan: &WhatsappResultPlan,
+) -> Result<WhatsappResultPlan> {
+    // Stage the result in the task's own durable outbox with its intent.
+    // The WhatsApp transport queue is a separate, independently cloned DB.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let changed = sqlx::query(
+        "INSERT OR IGNORE INTO task_outbox (key, task_id, channel, body, status, created_at)
+         VALUES (?1, ?2, 'whatsapp-dm', ?3, 'pending', ?4)",
+    )
+    .bind(key).bind(task).bind(serde_json::to_string(plan)?).bind(crate::timestamp::now())
+    .execute(&mut *tx).await?.rows_affected();
+    if changed != 0 {
+        add_event_on(&mut tx, task, "delivery_intent", "the WhatsApp result is staged for the bot's queue").await?;
+    }
+    let stored: String = sqlx::query_scalar("SELECT body FROM task_outbox WHERE key=?1 AND task_id=?2 AND channel='whatsapp-dm'")
+        .bind(key).bind(task).fetch_one(&mut *tx).await?;
+    let plan = serde_json::from_str(&stored).context("reading the staged WhatsApp result")?;
+    tx.commit().await?;
+    Ok(plan)
+}
+
 async fn deliver_inner(
     workspace_root: &Path,
     pool: &SqlitePool,
@@ -4019,32 +4082,39 @@ async fn deliver_inner(
                 .bind(&t.id)
                 .fetch_one(pool)
                 .await?;
+            let public_url = crate::config::public_url_of(workspace_root);
+            let body = if redrives > 0 {
+                crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, public_url.as_deref()), &notes)
+            } else {
+                digest_request_body(t, public_url.as_deref(), &notes)
+            };
+            let staged = stage_whatsapp_result(pool, &t.id, &format!("{key}:whatsapp:r{redrives}"), &WhatsappResultPlan {
+                chat, body, sender, notes: notes.join("\n"),
+                // The digest's statements are checked from the task's start.
+                since: t.started_at.as_ref().unwrap_or(&t.created_at).clone(),
+            }).await?;
             let wa = crate::whatsapp_queue::open(workspace_root).await?;
+            let _permit = crate::swarm::gate::act(workspace_root, &crate::swarm::gate::Action {
+                kind: crate::swarm::gate::ActionKind::WhatsAppSend,
+                max: Duration::from_secs(10),
+            })?;
             let res = if redrives > 0 {
-                // The earlier message (the digest or a notice) failed without
-                // leaving the machine: the code-owned notice goes under a new
-                // key. The session is not asked again; it already has the
-                // result.
+                // The earlier message failed without leaving the machine.
+                // Its notice has a new code-owned key.
                 let key = format!("{key}:message:r{redrives}");
-                let body = crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref()), &notes);
-                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key)
+                crate::whatsapp_queue::enqueue_text_once(&wa, &staged.chat, &staged.body, &staged.sender, &key)
                     .await
                     .map(|q| Delivered::Queued { outbound_id: q, note: format!("whatsapp outbound #{q} (notice)") })
             } else {
                 crate::whatsapp_queue::enqueue_reply_request(
                     &wa,
-                    &chat,
-                    &sender,
-                    &digest_request_body(t, crate::config::public_url_of(workspace_root).as_deref(), &notes),
-                    &sender,
+                    &staged.chat,
+                    &staged.sender,
+                    &staged.body,
+                    &staged.sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
-                    crate::whatsapp_queue::ReplyCheck {
-                        notes: Some(notes.join("\n").as_str()),
-                        // The digest's own statements are checked from the
-                        // task's start (ADR-044, M1 of the review).
-                        since: Some(t.started_at.as_deref().unwrap_or(&t.created_at)),
-                    },
+                    crate::whatsapp_queue::ReplyCheck { notes: Some(&staged.notes), since: Some(&staged.since) },
                 )
                 .await
                 .map(|i| Delivered::Requested { inbox_id: i, note: format!("chat-session inbox #{i}: digest requested") })
@@ -4522,7 +4592,7 @@ mod tests {
         let prog_dir = tempfile::tempdir().unwrap();
         let prog = prog_dir.path().join("codex");
         std::fs::write(&prog, "").unwrap();
-        let r = runner_sandbox(ws.path(), work.path(), &prog, None, false);
+        let r = runner_sandbox(ws.path(), work.path(), &prog, None, false, true);
         if cfg!(target_os = "macos") {
             let e = r.err().expect("refused on macOS");
             assert!(format!("{e:#}").starts_with("task-runner-platform:"), "{e:#}");
@@ -4530,7 +4600,7 @@ mod tests {
         } else {
             assert!(r.is_ok());
         }
-        assert!(runner_sandbox(ws.path(), work.path(), &prog, None, false).is_ok());
+        assert!(runner_sandbox(ws.path(), work.path(), &prog, None, false, true).is_ok());
     }
 
     /// Reviews C3F-03, C3F-04: the program folder is refused when it is the
@@ -4554,15 +4624,15 @@ mod tests {
         std::fs::create_dir_all(work.path().join(".git/AGENTS.md")).unwrap();
         let prog = other.path().join("codex");
         std::fs::write(&prog, "").unwrap();
-        let (rs, private) = runner_sandbox(ws.path(), work.path(), &prog, Some("m-x"), true).unwrap();
+        let (rs, private) = runner_sandbox(ws.path(), work.path(), &prog, Some("m-x"), true, true).unwrap();
         let c = work.path().canonicalize().unwrap();
         assert!(rs.checkout_read_only);
         let config = std::fs::read_to_string(private.0.join(crate::runner::codex::CODEX_HOME_DIR).join("config.toml")).unwrap();
         assert!(config.contains(&format!("[projects.\"{}\"]\ntrust_level = \"untrusted\"", c.display())), "{config}");
-        let (rs, _p) = runner_sandbox(ws.path(), work.path(), &prog, None, false).unwrap();
+        let (rs, _p) = runner_sandbox(ws.path(), work.path(), &prog, None, false, true).unwrap();
         assert!(!rs.checkout_read_only, "a builder writes its clone");
         // A program in the home folder itself is refused.
-        assert!(runner_sandbox(ws.path(), work.path(), &home.join("codex"), None, false).is_err());
+        assert!(runner_sandbox(ws.path(), work.path(), &home.join("codex"), None, false, true).is_err());
     }
 
     /// Review C3-10 (mutation a): the sweep ends a windowless run's process
@@ -5760,6 +5830,22 @@ mod tests {
         assert_eq!(deliver_done(&d, &pool, &t).await, other_chat);
         // An unknown LID is refused.
         assert!(create(&pool, dm_task("unknown", &format!("{}@lid", "111112222233333")), &Scope::Operator).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_task_outbox_retries_the_original_whatsapp_result_payload() {
+        let (_d, pool) = temp_pool().await;
+        let t = create(&pool, new_task("result"), &Scope::Operator).await.unwrap();
+        let mut payload = WhatsappResultPlan {
+            chat: "fixture-chat".into(), body: "original reply".into(), sender: "fixture-task".into(),
+            notes: String::new(), since: t.created_at.clone(),
+        };
+        stage_whatsapp_result(&pool, &t.id, "fixture-result", &payload).await.unwrap();
+        payload.body = "changed after restart".into();
+        let again = stage_whatsapp_result(&pool, &t.id, "fixture-result", &payload).await.unwrap();
+        assert_eq!(again.body, "original reply");
+        let history = events(&pool, &t.id).await.unwrap();
+        assert_eq!(history.iter().filter(|event| event.kind == "delivery_intent").count(), 1);
     }
 
     #[tokio::test]

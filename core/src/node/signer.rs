@@ -174,6 +174,7 @@ pub enum Route {
     /// The state of the session's windowless run (ADR-049 C3, review
     /// C3-04): decided as the transcript route.
     Result(String),
+    Delivery(String),
     Close(String),
     /// The approval asks of the session (ADR-040 on ADR-047).
     Approvals(String),
@@ -316,6 +317,9 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         }
         "DELETE" => sid(rest).map(Route::Close),
         "GET" => {
+            if let Some(id) = rest.strip_suffix("/delivery").and_then(sid) {
+                return Some(Route::Delivery(id));
+            }
             if let Some(id) = rest.strip_suffix("/owned-result").filter(|id| super::is_task_id(id)) {
                 return Some(Route::OwnedResult(id.into()));
             }
@@ -355,6 +359,10 @@ pub trait TaskLedger: Send + Sync {
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>>;
     /// The receiver has committed the exact owned-worker result.
     async fn owned_receipt(&self, _task: &str, _peer: &str, _sha256: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// The primary has durably recorded delivery of that exact session.
+    async fn session_delivery(&self, _task: &str, _peer: &str, _session: &str, _status: &str) -> Result<bool> {
         Ok(false)
     }
     /// ADR-049 S5 fix round M2: whether `sha256` is the recorded clone
@@ -402,6 +410,16 @@ impl TaskLedger for SqliteLedger {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='takeover_receipt' AND message=?2)"
         ).bind(task).bind(format!("{peer}:{sha256}")).fetch_one(&mut conn).await?)
+    }
+
+    async fn session_delivery(&self, task: &str, peer: &str, session: &str, status: &str) -> Result<bool> {
+        use sqlx::ConnectOptions;
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
+        let mut conn = opts.connect().await?;
+        if crate::tasks::transfer_hides(&mut conn, &self.path, task).await? {
+            return Ok(false);
+        }
+        Ok(crate::tasks::session_delivery_recorded(&mut conn, task, peer, session).await?.as_deref() == Some(status))
     }
 
     async fn clone_candidate(&self, peer: &str, db: &str, sha256: &str) -> Result<bool> {
@@ -517,6 +535,11 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
     if f.host.as_deref() != Some(req.target.as_str()) {
         bail!("task {task_id} is not placed on {}", req.target);
     }
+    if let Route::Delivery(session) = route {
+        anyhow::ensure!(req.body.is_empty() && f.session_id.as_deref() == Some(session),
+            "the delivery lookup must name that task's session and carry no body");
+        return Ok(());
+    }
     let own_worker = f.status == "running" && f.runner_pid == Some(peer_pid as i64);
     match route {
         Route::Spawn => {
@@ -537,6 +560,11 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
                 bail!("session {sid} is not task {task_id}'s session");
             }
             let closing_finished = matches!(route, Route::Close(_)) && is_finished(&f.status);
+            if matches!(route, Route::Close(_)) && !req.body.is_empty() {
+                let receipt: super::SessionResultRecorded = serde_json::from_str(&req.body)?;
+                anyhow::ensure!(closing_finished && receipt.task_id == task_id && receipt.status == f.status,
+                    "the session delivery receipt requires a terminal row for this task");
+            }
             if !own_worker && !closing_finished {
                 bail!("only task {task_id}'s own running worker may use its session");
             }
@@ -705,7 +733,7 @@ impl BrokerPolicy {
                 bail!("this node is not the primary now: {} {} is signed only on the primary", req.method, req.path);
             }
         }
-        if matches!(r, Route::SessionList | Route::OwnedResult(_) | Route::OwnedResultReceipt(_) | Route::Attach(_)) {
+        if matches!(r, Route::SessionList | Route::OwnedResult(_) | Route::OwnedResultReceipt(_) | Route::Attach(_) | Route::Delivery(_)) {
             use crate::swarm::switch::NodeRole;
             anyhow::ensure!(self.role.as_ref().is_some_and(|watch| matches!(watch.role(), NodeRole::Primary { .. })),
                 "the session inventory is signed only on an enabled swarm primary");
@@ -724,6 +752,15 @@ impl BrokerPolicy {
             let receipt: super::ResultReceipt = serde_json::from_str(&req.body)?;
             anyhow::ensure!(self.ledger.owned_receipt(id, &req.target, &receipt.sha256).await?,
                 "the receiving primary has no committed receipt for this result");
+        }
+        if let Route::Close(session) = &r {
+            if !req.body.is_empty() {
+                let receipt: super::SessionResultRecorded = serde_json::from_str(&req.body)?;
+                anyhow::ensure!(
+                    self.ledger.session_delivery(&receipt.task_id, &req.target, session, &receipt.status).await?,
+                    "the primary has no committed delivery for this session"
+                );
+            }
         }
         // ADR-049 S4b fix round, review L1: a forward request states the
         // caller its process's tree shows.

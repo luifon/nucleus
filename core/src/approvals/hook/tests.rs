@@ -663,7 +663,6 @@ async fn an_outward_tool_call_of_a_nucleus_session_takes_a_permit() {
     let nucleus = || CallerContext { operator: false, agent: "whatsapp".into(), ..chat_ctx() };
     let send = ("mcp__claude_ai_Google_Drive__share_file", json!({"fileId": "x"}));
     let read = ("mcp__claude_ai_Google_Drive__search_files", json!({"query": "x"}));
-    let push = ("Bash", json!({"command": "git push origin main"}));
     let call = |tool: &'static str, input: serde_json::Value, ctx: CallerContext| {
         let d = d.path().to_path_buf();
         async move { entry(&entry_input(&d, tool, input), Ok((d.clone(), hs_in(&d))), async move { Ok(ctx) }).await }
@@ -671,28 +670,20 @@ async fn an_outward_tool_call_of_a_nucleus_session_takes_a_permit() {
     set_gate(d.path(), Gate::Off, "");
     assert_eq!(call(send.0, send.1.clone(), nucleus()).await, Reply::Pass);
     set_gate(d.path(), PRIMARY, "");
-    assert!(matches!(call(send.0, send.1.clone(), nucleus()).await, Reply::Deny(t) if t.contains("execution deadline")));
+    assert_eq!(call(send.0, send.1.clone(), nucleus()).await, Reply::Pass);
     assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass);
-    for (asked, expected) in [(120_000, 40_000), (5_000, 5_000)] {
-        let reply = call("Bash", json!({"command": "fixture-tool", "timeout": asked}), nucleus()).await;
-        let output: serde_json::Value = serde_json::from_str(&reply.to_json("PreToolUse").unwrap()).unwrap();
-        let hook = &output["hookSpecificOutput"];
-        assert_eq!(hook["updatedInput"]["timeout"], expected);
-        assert!(hook.get("permissionDecision").is_none(), "the executor still checks its own policy");
-    }
-    let mut disabled = hs_in(d.path());
-    disabled.cfg.enabled = false;
-    let input = entry_input(d.path(), "Bash", json!({"command": "fixture-tool", "run_in_background": true}));
-    let reply = entry(&input, Ok((d.path().to_path_buf(), disabled)), async { Ok(nucleus()) }).await;
-    assert!(matches!(reply, Reply::Update(ref value) if value["timeout"] == 40_000 && value["run_in_background"] == false));
     set_gate(d.path(), Gate::NotPrimary, "");
     match call(send.0, send.1.clone(), nucleus()).await {
         Reply::Deny(t) => assert!(t.starts_with("not the primary now: this action waits"), "{t}"),
         other => panic!("{other:?}"),
     }
-    match call(push.0, push.1.clone(), nucleus()).await {
-        Reply::Deny(t) => assert!(t.starts_with("not the primary now: this action waits (git push"), "{t}"),
-        other => panic!("{other:?}"),
+    for (tool, input) in [
+        ("Bash", json!({"command": "printf fixture", "timeout": 120_000})),
+        ("Read", json!({"file_path": "fixture.txt"})),
+        ("Write", json!({"file_path": "fixture.txt", "content": "fixture"})),
+        ("Edit", json!({"file_path": "fixture.txt", "old_string": "a", "new_string": "b"})),
+    ] {
+        assert_eq!(call(tool, input, nucleus()).await, Reply::Pass, "{tool}");
     }
     assert_eq!(call(read.0, read.1.clone(), nucleus()).await, Reply::Pass, "a read is not gated");
     let local_review = CallerContext { operator: false, agent: "skill-gap-learner".into(), ..chat_ctx() };

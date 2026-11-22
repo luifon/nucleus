@@ -88,6 +88,7 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    nucleus_core::swarm::gate::bind_process();
     // Keep the forwarded id before the runtime starts a thread.
     nucleus_core::swarm::forward::take_forward_env();
     let result = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_main());

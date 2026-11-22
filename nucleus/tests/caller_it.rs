@@ -50,7 +50,7 @@ fn under_fake(node: &Path, ws: &Path, argv0: &str, env: &[(&str, &str)], args: &
     let out = dir.join("out");
     let rc = dir.join("rc");
     let mut argv: Vec<String> = STRIP.iter().flat_map(|k| ["-u".to_string(), k.to_string()]).collect();
-    argv.push(env!("CARGO_BIN_EXE_nucleus").to_string());
+    argv.push(common::installed_program(ws).display().to_string());
     argv.extend(args.iter().map(|a| a.to_string()));
     let fake = dir.join("fake.cjs");
     std::fs::write(

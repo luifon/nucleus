@@ -92,6 +92,12 @@ pub fn skill_hook_command(program: &Path, root: &Path) -> String {
     )
 }
 
+/// Fail closed if the installed executable cannot run the connector gate.
+fn connector_hook_command(program: &Path, root: &Path) -> String {
+    format!("cd {} && {} approvals connector-gate || exit 2",
+        quote(&root.to_string_lossy()), quote(&program.to_string_lossy()))
+}
+
 /// The file-tool deny rules for the program's folder and the generations
 /// folder (`//` = an absolute path in Claude Code's permission rules).
 pub fn deny_rules(program: &Path, root: &Path) -> Vec<String> {
@@ -190,11 +196,18 @@ pub fn build(s: Session<'_>) -> Built {
             line.extend(operator_status_line_extras(d));
         }
         obj.insert("statusLine".into(), Value::Object(line));
-        obj.insert(
-            "hooks".into(),
-            json!({ "PostToolUse": [{ "matcher": "Skill", "hooks": [{ "type": "command", "command": skill_hook_command(program, s.root) }] }] }),
-        );
-        obj.insert("permissions".into(), json!({ "deny": deny_rules(program, s.root) }));
+        let mut hooks = json!({ "PostToolUse": [{ "matcher": "Skill", "hooks": [{ "type": "command", "command": skill_hook_command(program, s.root) }] }] });
+        if obj.get("sandbox").and_then(|sb| sb.pointer("/network/strictAllowlist")).and_then(Value::as_bool) == Some(true) && !s.no_tools {
+            hooks["PreToolUse"] = json!([{ "matcher": "*", "hooks": [{
+                "type": "command", "command": connector_hook_command(program, s.root), "timeout": 30, "onFailure": "block"
+            }]}]);
+        }
+        obj.insert("hooks".into(), hooks);
+        let mut deny = deny_rules(program, s.root);
+        if let Some(added) = obj.get("permissions").and_then(|permissions| permissions["deny"].as_array()) {
+            deny.extend(added.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        obj.insert("permissions".into(), json!({ "deny": deny }));
     }
     Built { settings: Some(Value::Object(obj).to_string()), added: add }
 }

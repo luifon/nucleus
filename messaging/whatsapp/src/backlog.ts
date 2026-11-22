@@ -28,6 +28,27 @@ export function recordIncoming(message: WAMessage, journal: InboundJournal): voi
   if (chat && id) journal.savePendingInbound(chat, id, proto.WebMessageInfo.encode(message).finish());
 }
 
+/** Journal each admitted message before scheduling it. A refused journal
+ * write leaves that message out of the live queue. */
+export async function acceptIncomingBatch(
+  messages: readonly WAMessage[],
+  journal: InboundJournal,
+  admits: (message: WAMessage) => boolean | Promise<boolean>,
+  failed: (error: unknown) => void,
+): Promise<WAMessage[]> {
+  const accepted: WAMessage[] = [];
+  for (const message of messages) {
+    if (!await admits(message)) continue;
+    try {
+      recordIncoming(message, journal);
+      accepted.push(message);
+    } catch (error) {
+      failed(error);
+    }
+  }
+  return accepted;
+}
+
 /** Serial delivery of the oldest currently delivered message first. All
  * batches received before the link/allowlist opens share one sorted queue;
  * batches arriving during a handler join it before the next turn starts. */

@@ -129,7 +129,13 @@ pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> 
         return Err((403, "unknown returning node".into()));
     }
     let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
-    let permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max })
+    let permit = {
+        #[cfg(test)]
+        let permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max });
+        #[cfg(not(test))]
+        let permit = super::gate::permit_for(&super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max });
+        permit
+    }
         .map_err(|r| (409, format!("not-primary: {}", r.text())))?;
     if permit.term() != a.term {
         return Err((409, "the primary term changed while authorizing completion".into()));
@@ -276,7 +282,11 @@ pub(super) async fn resume_completions(ws: &Path, local: &Local, journal: &sqlx:
     let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
     let action = super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max };
     for (node, term) in returns {
-        let Ok(permit) = super::gate::permit_with(ws, local, &swarm_proto::clock::SystemClock, &action) else {
+        #[cfg(test)]
+        let permit = super::gate::permit_with(ws, local, &swarm_proto::clock::SystemClock, &action);
+        #[cfg(not(test))]
+        let permit = super::gate::permit_for(&action);
+        let Ok(permit) = permit else {
             break;
         };
         match tokio::time::timeout(permit.max(), finish_completion(ws, journal, &node, term)).await {
@@ -1837,7 +1847,13 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
         return Err((403, format!("{from} is not a node of the decider's list")));
     }
     let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
-    if let Err(r) = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max }) {
+    if let Err(r) = {
+        #[cfg(test)]
+        let permit = super::gate::permit_with(ws, &local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max });
+        #[cfg(not(test))]
+        let permit = super::gate::permit_for(&super::gate::Action { kind: super::gate::ActionKind::ForwardedCommand, max });
+        permit
+    } {
         return Err((409, format!("not-primary: this node has no permit: {}", r.text())));
     }
     if rec.transfer.is_some() || !super::forward::valid_id(&rec.id) || super::shared::shared_name(&rec.db).is_none() {

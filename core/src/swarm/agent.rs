@@ -981,9 +981,15 @@ impl Stepped {
     }
 }
 
-fn permit(ws: &Path, local: &super::role::Local) -> std::result::Result<(), String> {
+fn permit(_ws: &Path, local: &super::role::Local) -> std::result::Result<(), String> {
     let max = local.cfg.timing().map(|t| t.act_max).unwrap_or(std::time::Duration::from_secs(40));
-    super::gate::permit_with(ws, local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max })
+    {
+        #[cfg(test)]
+        let permit = super::gate::permit_with(_ws, local, &swarm_proto::clock::SystemClock, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max });
+        #[cfg(not(test))]
+        let permit = super::gate::permit_for(&super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max });
+        permit
+    }
         .map(|_| ())
         .map_err(|r| r.text())
 }

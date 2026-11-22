@@ -57,7 +57,9 @@ function stage(stagingDir: string, srcPath: string, ext: string): string {
   return staged;
 }
 
-function main(): void {
+import { requirePermit } from "./swarm_gate.js";
+
+async function main(): Promise<void> {
   // ADR-049: the root this script uses, refused when it differs in kind
   // from the roots it was started in (instance.ts).
   const instance = enterInstance("enqueue-media", path.resolve(import.meta.dirname, "..", "..", ".."));
@@ -78,96 +80,104 @@ function main(): void {
   // only (ADR-033).
   refuseUnlessAllowed("enqueue-media", flags.has("doc") ? "document" : "send", config.dbPath);
 
-  // Schema owner first (ack.ts convention), then the queue writer.
-  new ChatSessionStore(config.dbPath);
-  const queue = new OutboundQueueStore(config.dbPath);
+  const permit = await requirePermit(workspaceRoot, 10_000);
+  try {
+    // Schema owner first (ack.ts convention), then the queue writer.
+    new ChatSessionStore(config.dbPath);
+    const queue = new OutboundQueueStore(config.dbPath);
 
-  let target: string;
-  let srcPath: string;
-  let kind: OutboundKind;
-  let mimetype: string | undefined;
-  let filename: string | undefined;
-  const caption = flags.get("caption") ?? "";
+    let target: string;
+    let srcPath: string;
+    let kind: OutboundKind;
+    let mimetype: string | undefined;
+    let filename: string | undefined;
+    const caption = flags.get("caption") ?? "";
 
-  if (flags.has("doc")) {
-    // ── Document-library mode: DM-locked by construction ──
-    if (flags.has("target")) {
-      fail(
-        "--doc mode takes no --target: identity documents go only to the " +
-          "operator's own DM (derived from WHATSAPP_ALLOWED_DM_JIDS)",
+    if (flags.has("doc")) {
+      // ── Document-library mode: DM-locked by construction ──
+      if (flags.has("target")) {
+        fail(
+          "--doc mode takes no --target: identity documents go only to the " +
+            "operator's own DM (derived from WHATSAPP_ALLOWED_DM_JIDS)",
+        );
+      }
+      if (flags.has("path") || flags.has("kind")) {
+        fail("--doc mode infers path/kind from the library; drop --path/--kind");
+      }
+      const dmDigits = [...config.allowedDmSenders][0];
+      if (!dmDigits) fail("WHATSAPP_ALLOWED_DM_JIDS is empty — no operator DM to deliver to");
+      target = dmDigits;
+
+      const docStore = new DocStore({
+        dbPath: config.documentsDbPath,
+        documentsDir: config.documentsDir,
+        onManifestChange: makeVaultManifestHook(config),
+      });
+      const doc = docStore.get(flags.get("doc")!);
+      if (!doc) fail(`no active document matching ${flags.get("doc")}`);
+      srcPath = docStore.pathFor(doc);
+      if (!fs.existsSync(srcPath)) {
+        fail(`library integrity problem: "${doc.logicalName}" indexed but file missing at ${srcPath}`);
+      }
+      kind = doc.mimetype.startsWith("image/") ? "image" : "document";
+      mimetype = doc.mimetype;
+      filename = doc.filename;
+      docStore.recordRetrieval(doc.id, "whatsapp-dm");
+    } else if (flags.has("path")) {
+      // ── Generic producer mode ──
+      srcPath = flags.get("path")!;
+      const rawKind = flags.get("kind");
+      if (!rawKind || (rawKind !== "image" && rawKind !== "document")) {
+        fail("--path mode needs --kind image|document");
+      }
+      if (!rawTarget) fail("--path mode needs --target (digits, JID, or group name)");
+      if (!fs.existsSync(srcPath)) fail(`file not found: ${srcPath}`);
+      kind = rawKind;
+      target = rawTarget;
+      mimetype = flags.get("mimetype");
+      filename = flags.get("filename") ?? path.basename(srcPath);
+    } else {
+      fail("usage: enqueue-media --doc <id> [--caption …] | --path <file> --kind image|document --target <t> [--caption …]");
+    }
+
+    const size = fs.statSync(srcPath).size;
+    if (size > config.mediaMaxBytes) {
+      fail(`file too large: ${size} bytes > ${config.mediaMaxBytes} cap (WHATSAPP_MEDIA_MAX_BYTES)`);
+    }
+
+    const ext = path.extname(srcPath).replace(".", "").toLowerCase() || "bin";
+    const staged = stage(config.outboundStagingDir, srcPath, ext);
+    const id = queue.enqueue({
+      target,
+      body: caption,
+      source: "enqueue-media",
+      kind,
+      mediaPath: staged,
+      mimetype,
+      filename,
+    });
+
+    // Stale-queue heads-up: the bot drains every 1s, so pending rows older
+    // than 60s mean it's down — the session relaying this can tell the
+    // operator the file will arrive late.
+    const stale = queue
+      .pending(50)
+      .filter((r) => r.id !== id && Date.now() - Date.parse(r.enqueuedAt) > 60_000);
+    if (stale.length > 0) {
+      console.error(
+        JSON.stringify({
+          warning: `outbound queue has ${stale.length} undrained row(s) older than 60s — the WhatsApp bot looks down; delivery will happen when it restarts`,
+        }),
       );
     }
-    if (flags.has("path") || flags.has("kind")) {
-      fail("--doc mode infers path/kind from the library; drop --path/--kind");
-    }
-    const dmDigits = [...config.allowedDmSenders][0];
-    if (!dmDigits) fail("WHATSAPP_ALLOWED_DM_JIDS is empty — no operator DM to deliver to");
-    target = dmDigits;
 
-    const docStore = new DocStore({
-      dbPath: config.documentsDbPath,
-      documentsDir: config.documentsDir,
-      onManifestChange: makeVaultManifestHook(config),
-    });
-    const doc = docStore.get(flags.get("doc")!);
-    if (!doc) fail(`no active document matching ${flags.get("doc")}`);
-    srcPath = docStore.pathFor(doc);
-    if (!fs.existsSync(srcPath)) {
-      fail(`library integrity problem: "${doc.logicalName}" indexed but file missing at ${srcPath}`);
-    }
-    kind = doc.mimetype.startsWith("image/") ? "image" : "document";
-    mimetype = doc.mimetype;
-    filename = doc.filename;
-    docStore.recordRetrieval(doc.id, "whatsapp-dm");
-  } else if (flags.has("path")) {
-    // ── Generic producer mode ──
-    srcPath = flags.get("path")!;
-    const rawKind = flags.get("kind");
-    if (!rawKind || (rawKind !== "image" && rawKind !== "document")) {
-      fail("--path mode needs --kind image|document");
-    }
-    if (!rawTarget) fail("--path mode needs --target (digits, JID, or group name)");
-    if (!fs.existsSync(srcPath)) fail(`file not found: ${srcPath}`);
-    kind = rawKind;
-    target = rawTarget;
-    mimetype = flags.get("mimetype");
-    filename = flags.get("filename") ?? path.basename(srcPath);
-  } else {
-    fail("usage: enqueue-media --doc <id> [--caption …] | --path <file> --kind image|document --target <t> [--caption …]");
+    console.log(JSON.stringify({ queued: id, target, kind, staged }));
+  } finally {
+    permit.release();
   }
-
-  const size = fs.statSync(srcPath).size;
-  if (size > config.mediaMaxBytes) {
-    fail(`file too large: ${size} bytes > ${config.mediaMaxBytes} cap (WHATSAPP_MEDIA_MAX_BYTES)`);
-  }
-
-  const ext = path.extname(srcPath).replace(".", "").toLowerCase() || "bin";
-  const staged = stage(config.outboundStagingDir, srcPath, ext);
-  const id = queue.enqueue({
-    target,
-    body: caption,
-    source: "enqueue-media",
-    kind,
-    mediaPath: staged,
-    mimetype,
-    filename,
-  });
-
-  // Stale-queue heads-up: the bot drains every 1s, so pending rows older
-  // than 60s mean it's down — the session relaying this can tell the
-  // operator the file will arrive late.
-  const stale = queue
-    .pending(50)
-    .filter((r) => r.id !== id && Date.now() - Date.parse(r.enqueuedAt) > 60_000);
-  if (stale.length > 0) {
-    console.error(
-      JSON.stringify({
-        warning: `outbound queue has ${stale.length} undrained row(s) older than 60s — the WhatsApp bot looks down; delivery will happen when it restarts`,
-      }),
-    );
-  }
-
-  console.log(JSON.stringify({ queued: id, target, kind, staged }));
 }
 
-main();
+void main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 4;
+});

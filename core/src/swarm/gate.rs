@@ -202,6 +202,8 @@ pub enum ActionKind {
     SessionPrompt,
     /// A request to the login broker (from the workspace-side client).
     BrokerRequest,
+    TaskCommand,
+    ReminderSchedule,
     /// S3 fix round, S3-01: an outward tool call of a session Nucleus
     /// started (the approvals hook takes it).
     SessionToolCall,
@@ -527,35 +529,82 @@ pub fn role_for_display(ws: &Path, local: &Local, clock: &dyn Clock) -> Role {
 /// path to a permit without a deadline, and it is not reachable with
 /// `[swarm]` on.
 pub fn permit(ws: &Path, action: &Action) -> Result<Permit, Refusal> {
-    permit_keyed(ws, action, None)
+    permit_keyed(ws, action.kind, Some(action.max), None)
 }
 
 /// The permit for a long act (maximum above `[swarm] act_max`), keyed by the
 /// call site's stable name of the act ([`super::long_act`]). With `[swarm]`
 /// off: allowed, as [`permit`].
 pub fn permit_long(ws: &Path, action: &Action, key: &str) -> Result<Permit, Refusal> {
-    permit_keyed(ws, action, Some(key))
+    permit_keyed(ws, action.kind, Some(action.max), Some(key))
 }
 
-fn permit_keyed(ws: &Path, action: &Action, key: Option<&str>) -> Result<Permit, Refusal> {
-    let binding = permit_root(ws).ok_or(Refusal::Settings)?;
-    let ws = binding.0.as_path();
-    let local = load_binding(&binding.1).map_err(|_| Refusal::Settings)?;
+enum ProcessBinding {
+    Off,
+    Bound(std::path::PathBuf, std::path::PathBuf),
+    Unavailable,
+}
+
+static PROCESS: std::sync::OnceLock<ProcessBinding> = std::sync::OnceLock::new();
+
+/// Snapshot the executable's installation before a long-lived process can
+/// have its executable replaced. A swarm-on installation still reloads its
+/// settings at every act.
+pub fn bind_process() {
+    process_binding();
+}
+
+fn process_binding() -> &'static ProcessBinding {
+    PROCESS.get_or_init(|| {
+        let Some((ws, settings)) = crate::instance::gate_binding() else {
+            return ProcessBinding::Unavailable;
+        };
+        if initial_swarm_is_off(&ws, &settings) {
+            ProcessBinding::Off
+        } else {
+            ProcessBinding::Bound(ws, settings)
+        }
+    })
+}
+
+fn initial_swarm_is_off(ws: &Path, settings: &Path) -> bool {
+    crate::config::load_swarm_at(settings, ws != settings).is_ok_and(|(cfg, _, _)| !cfg.enabled)
+}
+
+/// Authorize an act against the running executable's own installation.
+pub fn permit_for(action: &Action) -> Result<Permit, Refusal> {
+    permit_keyed(Path::new(""), action.kind, Some(action.max), None)
+}
+
+/// Use the bound installation's maximum for an ordinary act.
+pub fn act_at_max(ws: &Path, kind: ActionKind) -> anyhow::Result<Permit> {
+    permit_keyed(ws, kind, None, None).map_err(|refusal| anyhow::Error::new(Waits { kind, refusal }))
+}
+
+fn permit_keyed(ws: &Path, kind: ActionKind, max: Option<Duration>, key: Option<&str>) -> Result<Permit, Refusal> {
+    let Some((ws, settings)) = permit_root(ws)? else {
+        return Ok(Permit { kind, term: 0, deadline: None, max: max.unwrap_or_default(), long: None });
+    };
+    let local = load_binding(&settings).map_err(|_| Refusal::Settings)?;
     if !local.cfg.enabled {
-        return Ok(Permit { kind: action.kind, term: 0, deadline: None, max: action.max, long: None });
-    }
-    // L-1: settings the loader's checks refuse give no permit (the same
-    // check the TypeScript gate gets from `nucleus swarm clock`).
-    if local.cfg.validate_timing().is_err() {
         return Err(Refusal::Settings);
     }
-    decide(ws, &local, &swarm_proto::clock::SystemClock, action, key)
+    local.cfg.validate_timing().map_err(|_| Refusal::Settings)?;
+    let max = match max {
+        Some(max) => max,
+        None => local.cfg.timing().map_err(|_| Refusal::Settings)?.act_max,
+    };
+    decide(&ws, &local, &swarm_proto::clock::SystemClock, &Action { kind, max }, key)
 }
 
 /// Whether the swarm settings of the instance of `ws` give permits at all:
 /// off, or on and accepted by the loader's checks (L-1).
 pub fn settings_ok(ws: &Path) -> bool {
-    permit_root(ws).is_some_and(|(_, settings)| load_binding(&settings).is_ok_and(|l| !l.cfg.enabled || l.cfg.validate_timing().is_ok()))
+    match permit_root(ws) {
+        Ok(None) => true,
+        Ok(Some((_, settings))) => load_binding(&settings).is_ok_and(|l| l.cfg.enabled && l.cfg.validate_timing().is_ok()),
+        Err(_) => false,
+    }
 }
 
 #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
@@ -564,18 +613,41 @@ thread_local! {
     pub static INSTANCE_FOR_TESTS: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Bind authorization to the checkout of the running executable. A
-/// missing binding cannot grant an unbounded swarm-off permit.
-fn permit_root(fixture: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+type Binding = (std::path::PathBuf, std::path::PathBuf);
+
+fn permit_root(fixture: &Path) -> Result<Option<Binding>, Refusal> {
     #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
     if let Some(root) = INSTANCE_FOR_TESTS.with(|c| c.borrow().clone()) {
-        return Some((root.clone(), root));
+        return Ok(fixture_binding(&root));
     }
-    let binding = crate::instance::gate_binding();
-    #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
-    let binding = binding.or_else(|| Some((fixture.to_path_buf(), fixture.to_path_buf())));
-    let _ = fixture;
-    binding
+    match process_binding() {
+        ProcessBinding::Off => Ok(None),
+        ProcessBinding::Bound(ws, settings) => Ok(Some((ws.clone(), settings.clone()))),
+        ProcessBinding::Unavailable => {
+            #[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
+            {
+                if fixture.as_os_str().is_empty() {
+                    Err(Refusal::Settings)
+                } else {
+                    Ok(fixture_binding(fixture))
+                }
+            }
+            #[cfg(not(any(test, all(feature = "test-soft", debug_assertions))))]
+            {
+                let _ = fixture;
+                Err(Refusal::Settings)
+            }
+        }
+    }
+}
+
+#[cfg(any(test, all(feature = "test-soft", debug_assertions)))]
+fn fixture_binding(root: &Path) -> Option<Binding> {
+    if initial_swarm_is_off(root, root) {
+        None
+    } else {
+        Some((root.to_path_buf(), root.to_path_buf()))
+    }
 }
 
 fn load_binding(settings: &Path) -> anyhow::Result<Local> {
@@ -587,11 +659,13 @@ fn load_binding(settings: &Path) -> anyhow::Result<Local> {
 /// [`permit`] with given settings and clock (`[swarm]` on). An act above
 /// `act_max` is refused here ([`Refusal::ActTooLong`]): it must use
 /// [`permit_long_with`].
+#[cfg(test)]
 pub fn permit_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action) -> Result<Permit, Refusal> {
     decide(ws, local, clock, action, None)
 }
 
 /// [`permit_long`] with given settings and clock (`[swarm]` on).
+#[cfg(test)]
 pub fn permit_long_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, key: &str) -> Result<Permit, Refusal> {
     decide(ws, local, clock, action, Some(key))
 }

@@ -82,7 +82,7 @@ fn answer_now(ws: &Path, kd: &SigningKey, to: &str, primary: Option<&str>, term:
 
 /// `nucleus <words>` in `ws`: exit status and standard error.
 fn run(ws: &Path, words: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+    let out = Command::new(common::installed_program(ws))
         .args(words)
         .current_dir(ws)
         .env("NUCLEUS_WORKSPACE_ROOT", ws)

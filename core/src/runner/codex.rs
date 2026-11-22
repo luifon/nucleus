@@ -19,7 +19,7 @@
 use super::{AgentRun, Operation, RunnerError, RunnerId, StartError, TurnMark, TurnWait};
 use crate::claude_session::SpawnOptions;
 use crate::sandbox::WriteProfile;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -140,6 +140,20 @@ pub fn extra_env(names: &[String], get: impl Fn(&str) -> Option<String>) -> Resu
         }
     }
     Ok(out)
+}
+
+pub(crate) fn provider_key(name: &str) -> bool {
+    matches!(name, "OPENAI_API_KEY" | "CODEX_API_KEY")
+}
+
+pub(crate) fn windowless_env(names: &[String], swarm: bool) -> Result<Vec<(String, String)>> {
+    let values = extra_env(names, |key| std::env::var(key).ok())?;
+    if !swarm {
+        return Ok(values);
+    }
+    let keys: Vec<_> = values.into_iter().filter(|(key, value)| provider_key(key) && !value.is_empty()).collect();
+    anyhow::ensure!(keys.len() <= 1, "task-runner-login: configure one Codex provider key");
+    Ok(keys)
 }
 
 /// The variables of the starting process a Codex run gets (ADR-049 C3):
@@ -282,6 +296,20 @@ impl CodexRun {
         // Package S3: the start is an outward act (the program reaches its
         // provider); the spawn itself returns at once.
         let _permit = crate::claude_session::session_permit(opts, crate::swarm::gate::ActionKind::SessionStart, crate::claude_session::SESSION_START_MAX)?;
+        let mut env = super::session_env(opts, runner_vars, account);
+        let root = crate::session_settings::instance_root(opts.state_root.as_deref().unwrap_or(&opts.workspace_root));
+        let (swarm, _, _) = crate::config::load_swarm(&root)?;
+        if swarm.enabled {
+            let rs = opts.runner_sandbox.as_ref().context("task-runner-sandbox: Codex requires the windowless sandbox in a swarm")?;
+            env.retain(|(name, _)| provider_key(name) || [
+                "TMPDIR", "CODEX_HOME", "USER", "LOGNAME", crate::proc_tree::ENV_SESSION,
+                crate::agent_msg::ENV_AGENT, crate::work::git::COMMAND_MARKER,
+            ].contains(&name.as_str()));
+            let keys = env.iter().filter(|(key, _)| provider_key(key)).count();
+            anyhow::ensure!(keys <= 1 && (keys == 0 || rs.ro_files.is_empty()),
+                "task-runner-login: use one Codex provider key or the login file");
+            env.push(("HOME".into(), rs.private.to_string_lossy().into_owned()));
+        }
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(args)
             // Only the reduced environment (ADR-049 C3), then the one
@@ -289,7 +317,7 @@ impl CodexRun {
             // run's marker.
             .env_clear()
             .envs(passed_env(|k| std::env::var(k).ok()))
-            .envs(super::session_env(opts, runner_vars, account))
+            .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

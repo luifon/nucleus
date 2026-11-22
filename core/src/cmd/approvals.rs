@@ -44,6 +44,9 @@ struct Cli {
 enum Cmd {
     /// The Claude Code hook: reads the hook input on stdin.
     Hook,
+    /// The session-bound connector send gate, independent of ADR-040 approvals.
+    #[command(hide = true)]
+    ConnectorGate,
     /// Decide an action another hook escalates (`--kind delete`): reads a
     /// JSON request on stdin, prints {"outcome","request","message"}.
     Request {
@@ -242,8 +245,8 @@ fn read_code_from_tty(what: &str) -> Result<String> {
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
-    if let Cmd::Hook = cli.cmd {
-        return run_hook().await;
+    if matches!(cli.cmd, Cmd::Hook | Cmd::ConnectorGate) {
+        return run_hook(matches!(cli.cmd, Cmd::ConnectorGate)).await;
     }
     if let Cmd::PrePush { remote, url } = &cli.cmd {
         return run_pre_push(remote, url).await;
@@ -263,7 +266,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cfg = &settings.approvals;
     let public_url = settings.public_urls.nucleus.as_deref();
     match cli.cmd {
-        Cmd::Hook | Cmd::PrePush { .. } => unreachable!(),
+        Cmd::Hook | Cmd::ConnectorGate | Cmd::PrePush { .. } => unreachable!(),
         Cmd::Seal => {
             require_terminal("approvals seal").await?;
             let path = approvals::seal::seal_path()?;
@@ -539,15 +542,33 @@ async fn decide_terminal(ws: &Path, cfg: &crate::config::ApprovalsConfig, n: i64
 
 /// The hook: never fails the tool call by an error exit; every outcome is a
 /// JSON reply (or nothing).
-async fn run_hook() -> Result<()> {
+async fn run_hook(connector_only: bool) -> Result<()> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
     let input: hook::HookInput = match serde_json::from_str(&text) {
         Ok(i) => i,
+        Err(error) if connector_only => return Err(error).context("invalid connector hook input"),
         Err(_) => return Ok(()), // not hook input: nothing to decide
     };
     let event = input.hook_event_name.clone().unwrap_or_default();
     let reply = match event.as_str() {
+        "PreToolUse" if connector_only => {
+            if !approvals::outward::needs_permit(input.tool_name.as_deref().unwrap_or("")) {
+                hook::Reply::Pass
+            } else {
+                let ws = std::env::current_dir()?;
+                if let Some(session) = &input.session_id {
+                    if crate::tasks::session_hidden_by_transfer(&ws, session).await? {
+                        println!("{}", hook::Reply::Deny("The task's return transfer is still in progress.".into()).to_json(&event).expect("a denial has JSON"));
+                        return Ok(());
+                    }
+                }
+                match approvals::outward::authorize(&ws) {
+                    Ok(()) => hook::Reply::Pass,
+                    Err(why) => hook::Reply::Deny(why),
+                }
+            }
+        }
         "PreToolUse" => pre_tool_use(&input).await,
         "UserPromptSubmit" => match prompt_submit(&input).await {
             Ok(r) => r,
@@ -567,7 +588,7 @@ async fn run_hook() -> Result<()> {
 async fn pre_tool_use(input: &hook::HookInput) -> hook::Reply {
     let tool = input.tool_name.as_deref().unwrap_or("");
     let null = serde_json::Value::Null;
-    if !approvals::resolve::candidate(tool, input.tool_input.as_ref().unwrap_or(&null)) {
+    if !approvals::outward::needs_permit(tool) && !approvals::resolve::candidate(tool, input.tool_input.as_ref().unwrap_or(&null)) {
         return hook::Reply::Pass;
     }
     let loaded = Settings::load().and_then(|s| Ok((s.workspace_root()?, hook::HookSettings::from_settings(&s))));

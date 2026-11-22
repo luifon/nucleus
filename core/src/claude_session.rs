@@ -471,7 +471,34 @@ impl Session {
     /// it can take its first prompt. A start that fails returns a named
     /// [`crate::runner::StartError`] in the error chain and leaves nothing
     /// running.
-    pub async fn spawn(opts: SpawnOptions) -> Result<Self> {
+    pub async fn spawn(mut opts: SpawnOptions) -> Result<Self> {
+        if opts.runner == RunnerId::ClaudeCode {
+            let root = crate::session_settings::instance_root(opts.state_root.as_deref().unwrap_or(&opts.workspace_root));
+            let (swarm, _, _) = crate::config::load_swarm(&root)?;
+            if swarm.enabled {
+                // A refused role opens no window. The final start still
+                // takes its own permit immediately before the actual spawn.
+                session_permit(&opts, crate::swarm::gate::ActionKind::SessionStart, SESSION_START_MAX)?;
+            }
+            anyhow::ensure!(
+                !swarm.enabled || opts.sandbox.as_ref().is_some_and(|spec| spec.profile.is_bot() && spec.sandbox.has_swarm_network()),
+                "swarm-session-sandbox-required: this Claude session has no enforced network sandbox"
+            );
+            if swarm.enabled {
+                let dir = session_config_dir(&opts)?.or_else(|| {
+                    opts.env.iter().find(|(key, _)| key == "CLAUDE_CONFIG_DIR").map(|(_, dir)| PathBuf::from(dir))
+                }).or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from))
+                    .unwrap_or_else(|| crate::instance::claude_home(&root));
+                anyhow::ensure!(dir.is_absolute(), "swarm-session-policy: CLAUDE_CONFIG_DIR must be absolute");
+                opts.sandbox.as_ref().expect("enforced above").sandbox.check_swarm_claude_policy(&dir)?;
+                opts.env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
+                opts.env.push(("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()));
+                let effective = c4_settings(&opts).and_then(|settings| serde_json::from_str::<serde_json::Value>(&settings).ok());
+                anyhow::ensure!(opts.no_tools || effective.as_ref().is_some_and(|settings| settings.pointer("/hooks/PreToolUse/0/hooks/0").is_some()),
+                    "swarm-session-hook-required: this Claude session can change the connector gate executable");
+
+            }
+        }
         let run = match opts.runner {
             RunnerId::ClaudeCode => Run::ClaudeCode(ClaudeCodeRun::start(&opts).await?),
             RunnerId::Codex => Run::Codex(crate::runner::codex::CodexRun::start(&opts).await?),
@@ -4442,7 +4469,7 @@ mod tests {
             o.local_review = Some(kind);
             assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
             assert!(session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap().is_none());
-            assert!(crate::approvals::outward::authorize(w.path(), "Bash", &serde_json::json!({"command":"git push origin main"})).is_err());
+            assert!(crate::approvals::outward::authorize(w.path()).is_err());
         }
         o.local_review = None;
         assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "other jobs still wait");

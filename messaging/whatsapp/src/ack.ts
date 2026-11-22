@@ -23,7 +23,9 @@ import { formatReply } from "./format.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enqueueRefusal } from "./target_policy.js";
 
-function main(): void {
+import { requirePermit } from "./swarm_gate.js";
+
+async function main(): Promise<void> {
   const body = process.argv.slice(2).join(" ").trim();
   if (!body) {
     console.error("usage: ack <message body>");
@@ -60,17 +62,24 @@ function main(): void {
     process.exit(3);
   }
 
-  // ChatSessionStore creates the schema (outbound_queue + pending_plans);
-  // ensure it runs once before opening the queue writer.
-  new ChatSessionStore(config.dbPath);
-  const queue = new OutboundQueueStore(config.dbPath);
-  const id = queue.enqueue({
-    target,
-    body: formatReply(body, personaName),
-    source: "braindump-ack",
-  });
+  const permit = await requirePermit(workspaceRoot, 10_000);
+  try {
+    // ChatSessionStore creates the schema before the queue writer opens.
+    new ChatSessionStore(config.dbPath);
+    const queue = new OutboundQueueStore(config.dbPath);
+    const id = queue.enqueue({
+      target,
+      body: formatReply(body, personaName),
+      source: "braindump-ack",
+    });
 
-  console.log(`ack queued (id=${id}, target=${target})`);
+    console.log(`ack queued (id=${id}, target=${target})`);
+  } finally {
+    permit.release();
+  }
 }
 
-main();
+void main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 4;
+});

@@ -17,7 +17,7 @@ import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
-import { SESSION_START_MAX_MS, requirePermit } from "./swarm_gate.js";
+import { readSettings, SESSION_START_MAX_MS, requirePermit } from "./swarm_gate.js";
 
 const execAsync = promisify(exec);
 
@@ -843,7 +843,12 @@ function launchEnvBase(opts: SpawnOptions): Record<string, string> {
  *  (the folder created, mode 0700); `{}` for a live one. */
 export function sessionConfigEnv(workspaceRoot: string): Record<string, string> {
   const dir = claudeConfigDir(workspaceRoot);
-  if (dir === null) return {};
+  if (dir === null) {
+    if (!readSettings(workspaceRoot)?.enabled) return {};
+    // Pin the same path the Rust settings command checked, independently
+    // of a previously started tmux server's environment.
+    return { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude") };
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return { CLAUDE_CONFIG_DIR: dir };
 }

@@ -536,6 +536,22 @@ impl NodeClient {
         Ok(())
     }
 
+    pub(crate) async fn session_delivery(&self, session: &str) -> Result<Option<super::SessionDelivery>> {
+        match self.call_some(reqwest::Method::GET, &format!("/v1/sessions/{session}/delivery"), None, POLL_TIMEOUT).await {
+            Ok(record) => Ok(Some(record)),
+            Err(e) if e.downcast_ref::<NodeAnswered>().is_some_and(|response| response.status == 404) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) async fn record_session_delivery(&self, session: &str, task: &str, status: &str) -> Result<()> {
+        let body = serde_json::to_value(super::SessionResultRecorded { task_id: task.to_owned(), status: status.to_owned() })?;
+        let _: Option<serde_json::Value> = self
+            .call(reqwest::Method::DELETE, &format!("/v1/sessions/{session}"), Some(body), POLL_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
     // ── clones (ADR-049 §3.2, package P4) ──────────────────────────────
 
     fn clone_path(id: &str, rest: &str) -> Result<String> {

@@ -247,6 +247,11 @@ pub(crate) fn profile_scope_allowed(scope: &Scope, operator_phone: Option<&str>,
     }
 }
 
+fn task_command_permit(ws: &std::path::Path) -> Result<crate::swarm::gate::Permit> {
+    use crate::swarm::gate::{act, Action, ActionKind};
+    act(ws, &Action { kind: ActionKind::TaskCommand, max: std::time::Duration::from_secs(10) })
+}
+
 /// Entry point for `nucleus tasks`. `args` includes argv[0].
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
@@ -316,6 +321,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                         .with_context(|| format!("--link {l:?} must look like rel=target"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let _permit = task_command_permit(&ws)?;
             let task = tasks::create(
                 &pool,
                 NewTask {
@@ -338,6 +344,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 &scope,
             )
             .await?;
+            let _permit = task_command_permit(&ws)?;
             tasks::launch_worker(&ws, &pool, &task.id).await?;
             println!(
                 "started task {} — {:?}. Result goes to {} when it finishes. \
@@ -438,6 +445,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
         }
         Cmd::Cancel { id } => {
+            let _permit = task_command_permit(&ws)?;
             let t = tasks::request_cancel(&ws, &pool, &settings.tasks, &id, &scope).await?;
             println!("task {} cancelled", t.short_id());
         }

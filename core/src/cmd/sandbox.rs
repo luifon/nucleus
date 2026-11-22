@@ -157,14 +157,22 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if session {
                 let root = crate::session_settings::instance_root(&ws);
                 let program = crate::session_settings::program();
+                let claude_dir = crate::instance::claude_config_dir(&ws, Some(&root))
+                    .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from))
+                    .unwrap_or_else(|| crate::instance::claude_home(&root));
+                anyhow::ensure!(!sb.has_swarm_network() || claude_dir.is_absolute(),
+                    "swarm-session-policy: CLAUDE_CONFIG_DIR must be absolute");
+                sb.check_swarm_claude_policy(&claude_dir)?;
                 let built = crate::session_settings::build(crate::session_settings::Session {
                     sandbox: Some(sb.settings_value(p)),
                     program: program.as_deref(),
                     root: &root,
                     cwd: &ws,
                     no_tools: false,
-                    claude_dir: Some(&crate::instance::claude_home(&root)),
+                    claude_dir: Some(&claude_dir),
                 });
+                anyhow::ensure!(!sb.has_swarm_network() || built.added,
+                    "swarm-session-hook-required: this Claude session can change the connector gate executable");
                 println!("{}", built.settings.unwrap_or_else(|| sb.settings_json(p)));
                 return Ok(());
             }

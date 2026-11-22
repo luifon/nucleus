@@ -3756,6 +3756,7 @@ impl Settings {
         generations.validate(&identity.workspace_root)?;
         if toml.swarm.enabled {
             swarm_interlock(true, toml.instance.test)?;
+            crate::sandbox::require_swarm_sandbox(&toml.sandbox)?;
             toml.swarm.validate().context("[swarm]")?;
         }
 
@@ -3767,7 +3768,7 @@ impl Settings {
             toml.obsidian.vault_dir(),
             identity.tier2_dir.clone(),
             &approvals,
-        )?);
+        )?.with_swarm_network(toml.swarm.enabled)?);
 
         Ok(Settings {
             identity,

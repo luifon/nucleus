@@ -27,7 +27,8 @@ import path from "node:path";
 import { findNucleusBin, loadConfig } from "./config.js";
 import { refuseUnlessAllowed } from "./caller_guard.js";
 import { enqueueRefusal, GroupAllowlist, isOperatorDm, resolveTarget, sendToAllowedTarget, testGroupSocketOptions } from "./target_policy.js";
-import { enterScriptGate } from "./swarm_gate.js";
+import { enterScriptGate, requirePermit } from "./swarm_gate.js";
+import { withTimeout } from "./outbound_drain.js";
 
 const log = pino({ level: process.env.NUCLEUS_LOG ?? "info" });
 const baileysLogger = pino({ level: "silent" });
@@ -109,7 +110,14 @@ async function main() {
           }
 
           log.info({ jid, len: message.length }, "send: dispatching message");
-          const sent = await sendToAllowedTarget(target, { text: message }, config, groups, (to, content) => wa.sendMessage(sock, to, content, undefined, "script-gate"));
+          const sent = await sendToAllowedTarget(target, { text: message }, config, groups, async (to, content) => {
+            const permit = await requirePermit(workspaceRoot, 20_000);
+            try {
+              return await withTimeout(wa.sendMessage(sock, to, content, undefined, permit), permit.maxMs);
+            } finally {
+              permit.release();
+            }
+          });
           log.info({ id: sent?.key.id, jid }, "send: ok");
           // The bot answers later retry requests for this message from the
           // stored content (sent_store.ts); best-effort.
@@ -126,6 +134,7 @@ async function main() {
           wa.endSocket(sock, undefined);
           resolve();
         } catch (e) {
+          wa.endSocket(sock, undefined);
           reject(e);
         }
       }

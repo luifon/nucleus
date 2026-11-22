@@ -26,6 +26,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { findNucleusBin } from "./config.js";
 
 /** Identical to `nucleus_core::sandbox::OFF_SETTINGS`. */
@@ -55,10 +56,10 @@ export const realSandboxDeps: SandboxDeps = {
 };
 
 /** True when the text of nucleus.toml could set the sandbox: it names
- *  `sandbox` in any letter case, or holds a `\u` / `\U` escape (a quoted
+ *  `sandbox` or `swarm` in any letter case, or holds a `\u` / `\U` escape (a quoted
  *  TOML key can spell `sandbox` with escapes). Used only without the binary. */
 export function mayNameSandbox(toml: string): boolean {
-  return /sandbox/i.test(toml) || /\\[uU]/.test(toml);
+  return /sandbox|swarm/i.test(toml) || /\\[uU]/.test(toml);
 }
 
 const BOT_KEYS = ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"];
@@ -80,12 +81,20 @@ export function isNucleusSessionKeys(v: any): boolean {
   const extra = Object.keys(v.statusLine).filter((k) => !["type", "command", "padding", "refreshInterval"].includes(k));
   if (extra.length) return false;
   const post = v.hooks?.PostToolUse;
-  if (Object.keys(v.hooks ?? {}).join(",") !== "PostToolUse" || !Array.isArray(post) || post.length !== 1) return false;
+  const hookKeys = Object.keys(v.hooks ?? {}).sort().join(",");
+  if (!["PostToolUse", "PostToolUse,PreToolUse"].includes(hookKeys) || !Array.isArray(post) || post.length !== 1) return false;
+  if (v.hooks.PreToolUse !== undefined) {
+    const pre = v.hooks.PreToolUse;
+    if (!Array.isArray(pre) || pre.length !== 1 || pre[0].matcher !== "*" || !Array.isArray(pre[0].hooks) || pre[0].hooks.length !== 1) return false;
+    const gate = pre[0].hooks[0];
+    if (gate.type !== "command" || typeof gate.command !== "string" || !gate.command.startsWith("cd '")
+      || !gate.command.endsWith(" approvals connector-gate || exit 2") || gate.onFailure !== "block" || gate.timeout !== 30) return false;
+  }
   if (post[0].matcher !== "Skill" || !Array.isArray(post[0].hooks) || post[0].hooks.length !== 1) return false;
   if (post[0].hooks[0].type !== "command" || !cmd(post[0].hooks[0].command, "skills record-use")) return false;
   const deny = v.permissions?.deny;
   if (Object.keys(v.permissions ?? {}).join(",") !== "deny" || !isStringArray(deny) || deny.length === 0) return false;
-  return deny.every((r) => /^(Edit|Write|MultiEdit|NotebookEdit)\(\/\/.+\/\*\*\)$/.test(r));
+  return deny.every((r) => /^(Edit|Write|MultiEdit|NotebookEdit|Read)\(\/\/.+\/\*\*\)$/.test(r));
 }
 
 /** True when `v` is exactly a bot profile's sandbox object as
@@ -95,10 +104,20 @@ export function isCompleteBotSandbox(v: any): boolean {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   if (Object.keys(v).join(",") !== "sandbox") return false;
   const sb = v.sandbox;
-  if (!sb || typeof sb !== "object" || Object.keys(sb).sort().join(",") !== BOT_KEYS.join(",")) return false;
+  if (!sb || typeof sb !== "object") return false;
+  const keys = Object.keys(sb).filter((key) => key !== "network").sort();
+  if (keys.join(",") !== BOT_KEYS.join(",")) return false;
   if (sb.enabled !== true || sb.failIfUnavailable !== true || sb.allowUnsandboxedCommands !== false) return false;
+  if (sb.network !== undefined) {
+    const network = sb.network;
+    if (!network || Object.keys(network).sort().join(",") !== "allowedDomains,strictAllowlist"
+      || network.strictAllowlist !== true || !isStringArray(network.allowedDomains)) return false;
+  }
   const fs = sb.filesystem;
-  if (!fs || typeof fs !== "object" || Object.keys(fs).sort().join(",") !== "allowWrite,denyWrite") return false;
+  if (!fs || typeof fs !== "object") return false;
+  const keysFs = Object.keys(fs).sort().join(",");
+  if (!["allowWrite,denyWrite", "allowWrite,denyRead,denyWrite"].includes(keysFs)
+    || (fs.denyRead !== undefined && !isStringArray(fs.denyRead))) return false;
   return isStringArray(fs.allowWrite) && isStringArray(fs.denyWrite) && fs.denyWrite.length > 0;
 }
 
@@ -130,17 +149,29 @@ export function sandboxSettings(
   } catch {
     throw new Error("`nucleus sandbox settings` printed no JSON; the session is not started");
   }
+  const toml = deps.readToml(workspaceRoot);
+  if (toml && /swarm|\\[uU]/i.test(toml)) {
+    const config = parseToml(toml) as { swarm?: { enabled?: boolean }; sandbox?: { swarm_build_domains?: unknown } };
+    if (config.swarm?.enabled === true) {
+      const domains = config.sandbox?.swarm_build_domains ?? [];
+      if (parsed?.sandbox?.network?.strictAllowlist !== true || !isStringArray(domains)
+        || JSON.stringify(parsed.sandbox.network.allowedDomains) !== JSON.stringify(domains) || !parsed.hooks?.PreToolUse) {
+        throw new Error("nucleus sandbox settings did not enforce the configured swarm network and connector gate");
+      }
+    }
+  }
   if (JSON.stringify(parsed) === SANDBOX_OFF) return SANDBOX_OFF;
   // ADR-049 C4: the keys come only with a complete sandbox, and only in the
   // shape the Rust builder gives.
   if (parsed && typeof parsed === "object" && C4_KEYS.some((k) => k in parsed)) {
     const { statusLine, hooks, permissions, ...rest } = parsed;
-    if (!isNucleusSessionKeys({ statusLine, hooks, permissions }) || !isCompleteBotSandbox(rest)) {
+    if (!isNucleusSessionKeys({ statusLine, hooks, permissions }) || !isCompleteBotSandbox(rest)
+      || (rest.sandbox.network !== undefined && !hooks.PreToolUse)) {
       throw new Error("`nucleus sandbox settings` printed settings that are neither off nor a complete sandbox with Nucleus's session keys; the session is not started");
     }
     return JSON.stringify(parsed);
   }
-  if (!isCompleteBotSandbox(parsed)) {
+  if (!isCompleteBotSandbox(parsed) || parsed.sandbox.network !== undefined) {
     throw new Error("`nucleus sandbox settings` printed settings that are neither off nor a complete sandbox; the session is not started");
   }
   return JSON.stringify(parsed);

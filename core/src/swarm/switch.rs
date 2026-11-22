@@ -169,6 +169,9 @@ pub struct Journal {
     pub clone_age_ms: Option<u64>,
     /// The demotion's wait: what was still running at its end, if anything.
     pub wait: Option<String>,
+    /// The exact versions of active work items inherited at promotion.
+    #[serde(default)]
+    pub(crate) active_work: std::collections::BTreeMap<i64, String>,
     pub started_wall: i64,
     pub finished: bool,
 }
@@ -272,6 +275,17 @@ pub async fn run(ws: &Path, local: &Local, hooks: &dyn Hooks) -> Result<Option<J
                 epoch_before: None,
                 clone_age_ms: None,
                 wait: None,
+                active_work: if kind == Kind::Promote {
+                    match active_work_at_promotion(ws) {
+                        Ok(items) => items,
+                        Err(error) => {
+                            tracing::warn!(%error, "swarm: could not snapshot active work items at promotion");
+                            Default::default()
+                        }
+                    }
+                } else {
+                    Default::default()
+                },
                 started_wall: chrono::Utc::now().timestamp_millis(),
                 finished: false,
             };
@@ -344,7 +358,7 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         (Kind::Demote, "outward-stopped") => Ok(()),
         (Kind::Demote, "waited") => {
             let limit = hooks.wait_limit(local.cfg.timing().map(|t| t.demote_wait).unwrap_or(Duration::from_secs(120)));
-            let left = wait_for_work(ws, limit, hooks).await;
+            let left = wait_for_work(ws, local, j, limit, hooks).await?;
             {let _lock=require_sequence(ws,local,j)?;}
             j.wait = Some(if left.is_empty() { "nothing left running".into() } else { format!("still running at the limit: {}", left.join(", ")) });
             Ok(())
@@ -374,6 +388,18 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         }
         (_, other) => anyhow::bail!("unknown switch step {other}"),
     }
+}
+
+fn active_work_at_promotion(ws: &Path) -> Result<std::collections::BTreeMap<i64, String>> {
+    let path = ws.join(crate::work::WORK_DB_PATH);
+    if !path.is_file() {
+        return Ok(Default::default());
+    }
+    let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::ZERO)?;
+    let mut stmt = conn.prepare("SELECT id, updated_at FROM items WHERE state IN ('building','collected','built')")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The age of the newest clone this node received (None: none yet).
@@ -407,14 +433,20 @@ pub(super) fn synchronous_store(ws: &Path) -> Result<rusqlite::Connection> {
 
 /// Wait until no control tick or task worker of this workspace runs, at
 /// most `limit`; returns what still runs at the end.
-async fn wait_for_work(ws: &Path, limit: Duration, hooks: &dyn Hooks) -> Vec<String> {
+async fn wait_for_work(ws: &Path, local: &Local, journal: &Journal, limit: Duration, hooks: &dyn Hooks) -> Result<Vec<String>> {
     let end = tokio::time::Instant::now() + limit;
     loop {
+        {
+            let _current = require_sequence(ws, local, journal)?;
+        }
         let left = hooks.running(ws);
         if left.is_empty() || tokio::time::Instant::now() >= end {
-            return left;
+            return Ok(left);
         }
-        tokio::time::sleep(hooks.pause()).await;
+        {
+            let _current = require_sequence(ws, local, journal)?;
+        }
+        tokio::time::sleep(hooks.pause().min(end.saturating_duration_since(tokio::time::Instant::now()))).await;
     }
 }
 

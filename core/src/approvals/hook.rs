@@ -287,14 +287,14 @@ where
     // ADR-049 S3 fix round, S3-01: an outward tool call of a session Nucleus
     // started takes a permit of the send gate for its maximum; without one
     // it is refused (the operator's own sessions and terminal: D-S3.1).
-    let outward = super::outward::classify(tool, tool_input).is_some();
+    let outward = super::outward::needs_permit(tool);
     if !outward && !resolve::candidate(tool, tool_input) {
         return Reply::Pass;
     }
     let cwd = PathBuf::from(input.cwd.clone().unwrap_or_else(|| ".".into()));
     let mut detect = Some(detect);
     let mut ctx_cache: Option<CallerContext> = None;
-    let mut timeout = None;
+    let mut take_again = false;
     if outward {
         let ctx = match detect.take().expect("detect once").await {
             Ok(ctx) => ctx,
@@ -311,13 +311,13 @@ where
                     Err(error) => return Reply::Deny(format!("The task transfer state could not be checked ({error:#}).")),
                 }
             }
-            match super::outward::authorize(ws, tool, tool_input) {
-                Ok(max) => timeout = max,
-                Err(why) => return Reply::Deny(why),
+            if let Err(why) = super::outward::authorize(ws) {
+                return Reply::Deny(why);
             }
+            take_again = true;
         }
         ctx_cache = Some(ctx);
-        if timeout.is_none() && !resolve::candidate(tool, tool_input) {
+        if !resolve::candidate(tool, tool_input) {
             return Reply::Pass;
         }
     }
@@ -348,7 +348,7 @@ where
             Some(why) => Reply::Deny(why),
             None => Reply::Pass,
         };
-        return bound_reply(&ws, tool, tool_input, timeout, reply);
+        return reply;
     }
     if let Some(why) = protected_refusal(tool, tool_input, &Protected::for_workspace(&ws, &hs.cfg), &cwd) {
         return Reply::Deny(why);
@@ -365,37 +365,46 @@ where
         },
     };
     let reply = pre_tool_use(&ws, &hs, input, &ctx).await;
-    bound_reply(&ws, tool, tool_input, timeout, reply)
+    // The approval may have waited for the operator. Confirm the
+    // connector's act permit again before handing off the approved call.
+    if take_again && matches!(reply, Reply::Pass | Reply::Allow { .. }) {
+        if let Err(why) = super::outward::authorize(&ws) {
+            return Reply::Deny(why);
+        }
+    }
+    reply
 }
 
-fn bound_reply(
-    ws: &Path,
-    tool: &str,
-    tool_input: &serde_json::Value,
-    timeout: Option<u64>,
-    reply: Reply,
-) -> Reply {
-    let Some(original_max) = timeout else { return reply };
-    if !matches!(reply, Reply::Pass | Reply::Allow { .. }) {
-        return reply;
-    }
-    // The approval may have waited for an operator. Check the permit again
-    // at handoff to the shell executor.
-    let max_ms = match super::outward::authorize(ws, tool, tool_input) {
-        Ok(Some(max)) => max.min(original_max),
-        Ok(None) => return Reply::Deny("The send gate changed while this action waited. Retry it.".into()),
-        Err(why) => return Reply::Deny(why),
-    };
-    let cap = |mut value: serde_json::Value| {
-        value["timeout"] = serde_json::json!(max_ms);
-        value["run_in_background"] = serde_json::Value::Bool(false);
-        value["dangerouslyDisableSandbox"] = serde_json::Value::Bool(false);
-        value
-    };
-    match reply {
-        Reply::Pass => Reply::Update(cap(tool_input.clone())),
-        Reply::Allow { updated_input, reason } => Reply::Allow { updated_input: cap(updated_input), reason },
-        other => other,
+const FILE_READS: &[&str] = &[
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "stat", "wc", "file",
+    "diff", "cmp", "md5sum", "sha256sum", "sha1sum", "shasum", "du", "test", "[", "realpath",
+    "readlink", "basename", "dirname", "echo", "printf", "true",
+];
+
+const GIT_READS: &[&str] = &["diff", "log", "show", "status", "blame"];
+const NUCLEUS_READS: &[(&str, &str)] = &[
+    ("tasks", "list"), ("tasks", "status"), ("tasks", "output"),
+    ("work", "list"), ("work", "show"), ("swarm", "status"),
+];
+const GH_READS: &[(&str, &str)] = &[
+    ("pr", "view"), ("pr", "list"), ("repo", "view"), ("issue", "view"),
+];
+
+/// Recognize a read when protecting local approval files.
+fn protected_shell_read(program: &str, args: &[&str]) -> bool {
+    let has_option = |blocked: &[&str]| args.iter().any(|arg| {
+        blocked.iter().any(|option| *arg == *option || arg.strip_prefix(*option).is_some_and(|rest| rest.starts_with('=')))
+    });
+    let pair = || args.first().copied().zip(args.get(1).copied());
+    match program {
+        "git" => args.first().is_some_and(|verb| GIT_READS.contains(verb))
+            && !has_option(&["--ext-diff", "--textconv", "--output", "--paginate"]),
+        "gh" => pair().is_some_and(|verbs| GH_READS.contains(&verbs)),
+        "nucleus" => matches!(args, ["--version"] | ["--help"])
+            || pair().is_some_and(|verbs| NUCLEUS_READS.contains(&verbs)),
+        "rg" => !has_option(&["--pre", "--pre-glob", "--hostname-bin"]),
+        "less" => !args.iter().any(|arg| arg.starts_with('-') && *arg != "--"),
+        other => FILE_READS.contains(&other),
     }
 }
 
@@ -561,7 +570,7 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
                 return refuse(why);
             }
         }
-        let read_only = super::outward::shell_read_form(&prog, words.get(1..).unwrap_or_default());
+        let read_only = protected_shell_read(&prog, words.get(1..).unwrap_or_default());
         let no_open = !argv.is_empty() && argv[0].lit().is_some() && NO_OPEN.contains(&prog.as_str());
         let check = |w: &expand::Word, write: bool| -> Option<String> {
             match expand::reach(w, &c.cwds, cwd, p, write) {
@@ -618,7 +627,7 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
     let only_reads = a.commands.iter().all(|c| {
         let argv = shell::unwrap_command(&c.argv);
         let words: Vec<_> = argv.iter().filter_map(Arg::lit).collect();
-        words.split_first().is_some_and(|(program, args)| super::outward::shell_read_form(&shell::program_name(program), args))
+        words.split_first().is_some_and(|(program, args)| protected_shell_read(&shell::program_name(program), args))
     });
     if !only_reads || READ_BY_NAME.iter().any(|n| lower.contains(n)) {
         if let Some(n) = p.names.iter().find(|n| lower.contains(*n)) {
