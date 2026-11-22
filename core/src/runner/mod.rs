@@ -214,6 +214,11 @@ pub enum StartError {
     /// ([`trust::TrustableFolder`]): Nucleus never confirms it.
     #[error("session start failed (folder-trust-not-allowed): {}", self.operator_text())]
     FolderTrustNotAllowed,
+    /// The folder trust screen names another folder than the one Nucleus
+    /// checked (compared canonically), or names none it can read (review
+    /// M2): no key is sent.
+    #[error("session start failed (trust-folder-mismatch): {}", self.operator_text())]
+    TrustFolderMismatch,
     /// The resume-from-summary picker came back after the allowed answers.
     #[error("TUI blocked at interactive prompt: ResumeFromSummary (auto-dismiss failed after {attempts} attempts)")]
     ResumePickerStuck { attempts: u8 },
@@ -239,6 +244,7 @@ impl StartError {
             Self::LoginPicker => "login-picker",
             Self::AddedFolderConfirmation => "added-folder-confirmation",
             Self::FolderTrustNotAllowed => "folder-trust-not-allowed",
+            Self::TrustFolderMismatch => "trust-folder-mismatch",
             Self::ResumePickerStuck { .. } => "resume-from-summary-stuck",
             Self::NotReady { .. } => "not-ready",
             Self::ProgramNotStarted { .. } => "program-not-started",
@@ -262,6 +268,9 @@ impl StartError {
             Self::FolderTrustNotAllowed => "Claude Code asks whether to trust this session's working folder; Nucleus \
                                             confirms that only for folders it created for its sessions, so answer it \
                                             once by hand in this session's configuration folder"
+                .into(),
+            Self::TrustFolderMismatch => "Claude Code's folder trust screen named another folder than the one Nucleus \
+                                          checked for this session, so it was not confirmed"
                 .into(),
             Self::ResumePickerStuck { attempts } => {
                 format!("the resume-from-summary screen came back after {attempts} answers")

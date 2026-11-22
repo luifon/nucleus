@@ -14104,3 +14104,39 @@ transition followed directly by the retry out of `blocked`, read from
 `run_transitions`, no schema change) or cancels; a later commit is checked
 again. No new stage: blocked already waits for the operator, and the
 hidden-content hold is bound to issue text, not to a commit.
+
+### The trust screen's folder and row (M2)
+
+Before any key on the folder trust screen the start now checks
+(`claude_session::trust_key`, both start loops): the session's working
+directory is still the checked `TrustableFolder` (`is()`, again before
+every key, Enter included); the folder the screen names
+(`start_screens::trust_screen_folder`: the lines after "Accessing
+workspace:" up to a blank line or "Quick safety check", wrapped lines
+joined, `~` expanded), canonicalised, is exactly the checked folder;
+otherwise the start fails with the new named error
+`trust-folder-mismatch` and no key is sent. The key comes from the matched
+block's own highlighted row (`start_screens::highlighted_row`): Down while
+it is "No, exit", Enter only while it is exactly "Yes, I trust this
+folder", nothing for anything else, never from the first `❯` line of the
+screen. The 2.1.330 variant for a folder that configures hooks ("⚠ This
+folder configures hooks …", captured) is a fixture and still matches the
+rule. TypeScript: the bot never confirms the screen, so only the shared
+fixtures and `highlightedRow` mirror this.
+
+### "New MCP server found in this project" (L1)
+
+Captured from 2.1.330 in a scratch folder with an `.mcp.json`: three rows
+("Use this MCP server", "Use this and all future MCP servers in this
+project", "Continue without using this MCP server") in an unnumbered
+select, and the default highlight is the last, "Continue without". The
+table has a rule for it in both languages (`project-mcp-server`, the
+captured screen as fixture) with the code-owned answer: Enter only while
+that row is the matched block's highlighted row, Down while a "Use this"
+row is (the answer is the last row), at most four keys; no path presses
+Enter on a row that enables a server. After the H2 fix a session outside
+the workspace cannot meet it (`--strict-mcp-config`; checked: no screen).
+A session in the workspace root still can, when the workspace's own
+`.mcp.json` names a server the configuration folder has not answered yet
+(as the operator's one-time trust session did in the first run); there the
+rule continues without that server instead of waiting for the timeout.

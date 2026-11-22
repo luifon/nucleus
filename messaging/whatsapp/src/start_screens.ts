@@ -24,7 +24,12 @@
 import { redact as redactIdentifiers } from "./diary.js";
 import { redactCredentials } from "./secret_filter.js";
 
-export type ScreenAction = "answer-trust" | "answer-resume-from-summary" | "wait-out" | "fail";
+export type ScreenAction =
+  | "answer-trust"
+  | "answer-mcp-continue-without"
+  | "answer-resume-from-summary"
+  | "wait-out"
+  | "fail";
 
 export type ScreenId =
   | "not-logged-in"
@@ -32,7 +37,8 @@ export type ScreenId =
   | "added-folder-confirmation"
   | "folder-trust"
   | "resume-from-summary"
-  | "auto-mode-notice";
+  | "auto-mode-notice"
+  | "project-mcp-server";
 
 /** How an option row of a dialog is matched (its text after the highlight
  *  `❯` and the number). */
@@ -83,6 +89,19 @@ export const START_SCREENS: readonly StartScreen[] = [
     id: "folder-trust",
     rule: { dialog: { heading: null, rows: [{ contains: "trust this folder" }, { starts: "No, exit" }], highlight: true } },
     action: "answer-trust",
+  },
+  {
+    // Captured from Claude Code 2.1.330 (2026-11-22); the answer is the
+    // continue-without row, its default highlight. Mirror of core's rule.
+    id: "project-mcp-server",
+    rule: {
+      dialog: {
+        heading: "New MCP server found in this project",
+        rows: [{ starts: "Use this MCP server" }, { starts: "Continue without using this MCP server" }],
+        highlight: true,
+      },
+    },
+    action: "answer-mcp-continue-without",
   },
   {
     id: "resume-from-summary",
@@ -181,15 +200,25 @@ class Layout {
         .join(" ")
         .includes(rule.aboveInput);
     }
+    return this.dialogBlock(rule) !== null;
+  }
+
+  /** The rows of the block a dialog rule matches, or null. Mirror of core's
+   *  `dialog_block`. */
+  dialogBlock(rule: Rule): OptionRow[] | null {
+    if (!("dialog" in rule)) return null;
     const { heading, rows, highlight } = rule.dialog;
-    return this.dialogBlocks(heading).some(([end, block]) => {
-      return (
+    for (const [end, block] of this.dialogBlocks(heading)) {
+      if (
         block.length >= 2 &&
         rows.every((r) => block.some((b) => ("starts" in r ? b.text.startsWith(r.starts) : b.text.includes(r.contains)))) &&
         (!highlight || block.some((b) => b.highlighted)) &&
         this.lines.slice(end).every((l) => isBlank(l) || !(isInputRow(l) || isConversationLine(l)))
-      );
-    });
+      ) {
+        return block;
+      }
+    }
+    return null;
   }
 
   /** The candidate blocks of a dialog, each as the index after its last row
@@ -287,6 +316,31 @@ class Layout {
 const SELECT_FOOTER = "Enter to confirm";
 
 type OptionRow = { highlighted: boolean; text: string };
+
+/** The most keys a start sends to the project MCP server screen. */
+export const MCP_SCREEN_KEYS = 4;
+
+/** The highlighted row's text of the block the rule of screen `id` matches,
+ *  or null (a ready screen, no match). Mirror of core's `highlighted_row`. */
+export function highlightedRow(screen: string, id: ScreenId): string | null {
+  const layout = new Layout(screen);
+  if (layout.completeBox) return null;
+  const s = START_SCREENS.find((x) => x.id === id);
+  const block = s ? layout.dialogBlock(s.rule) : null;
+  const lit = block ? block.filter((b) => b.highlighted) : [];
+  return lit.length === 1 ? lit[0].text.trim() : null;
+}
+
+/** The key for the project MCP server screen: Enter while the highlighted
+ *  row is exactly the continue-without row, Down while it is a row that
+ *  would use a server (the answer is the last row), else none. Mirror of
+ *  core's `mcp_screen_key`. */
+export function mcpScreenKey(screen: string): "Enter" | "Down" | null {
+  const row = highlightedRow(screen, "project-mcp-server");
+  if (row === "Continue without using this MCP server") return "Enter";
+  if (row !== null && row.startsWith("Use this")) return "Down";
+  return null;
+}
 
 /** What a start does with one captured screen. */
 export type Assessment = { kind: "ready" } | { kind: "screen"; screen: StartScreen } | { kind: "unknown" };

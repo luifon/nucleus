@@ -16,7 +16,16 @@ import { randomUUID } from "node:crypto";
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
-import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
+import {
+  MCP_SCREEN_KEYS,
+  StartError,
+  assess,
+  autoModeNoticePossible,
+  mcpScreenKey,
+  screenForLog,
+  showsAutoModeNotice,
+  startErrorOf,
+} from "./start_screens.js";
 import { readSettings, SESSION_START_MAX_MS, requirePermit } from "./swarm_gate.js";
 
 const execAsync = promisify(exec);
@@ -1676,6 +1685,7 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
   const start = Date.now();
   let resumeDismissAttempts = 0;
   const MAX_RESUME_DISMISSALS = 2;
+  let mcpKeys = 0;
   let lastPane = "";
   while (Date.now() - start < timeoutMs) {
     const { stdout } = await tmux(["capture-pane", "-t", target, "-p"]).catch(() => ({
@@ -1700,6 +1710,17 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
     // dismissTrustPrompt).
     if (action === "answer-trust") {
       throw new StartError("folder-trust-not-allowed");
+    }
+    // "New MCP server found in this project": continue without it, never a
+    // row that enables a server (start_screens.ts mcpScreenKey).
+    if (action === "answer-mcp-continue-without") {
+      const key = mcpKeys < MCP_SCREEN_KEYS ? mcpScreenKey(stdout) : null;
+      if (key) {
+        mcpKeys += 1;
+        await tmux(["send-keys", "-t", target, key]).catch(() => {});
+      }
+      await sleep(300);
+      continue;
     }
     if (action === "answer-resume-from-summary") {
       if (resumeDismissAttempts >= MAX_RESUME_DISMISSALS) {

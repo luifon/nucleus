@@ -201,5 +201,19 @@
     "expect": "unknown",
     "notice": false,
     "source": "constructed (review R1): a resumed conversation drawn before its input box"
+  },
+  {
+    "name": "project MCP server screen of 2.1.330 as captured",
+    "screen": "\n────────────────────────────────────────────────────────────────────────────────────────────────────\n  New MCP server found in this project: example\n\n  MCP servers may execute code or access system resources. All tool calls require approval. Learn\n  more in the MCP documentation.\n\n    Use this MCP server\n    Use this and all future MCP servers in this project\n  ❯ Continue without using this MCP server\n\n  Enter to confirm · Esc to cancel",
+    "expect": "project-mcp-server",
+    "notice": false,
+    "source": "captured 2026-11-22, Claude Code 2.1.330, a scratch folder with an .mcp.json (server name replaced); the default highlight is the continue-without row"
+  },
+  {
+    "name": "folder trust screen of 2.1.330 for a folder that configures hooks, as captured",
+    "screen": "\n────────────────────────────────────────────────────────────────────────────────────────────────────\n Accessing workspace:\n\n /w/acme__widget/item-6\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a\n well-known open source project, or work from your team). If not, take a moment to review what's in\n this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n ⚠ This folder configures hooks that can run commands without asking, declared in\n .claude/settings.json\n\n Trusting this folder loads .claude/settings.json (runs commands) and .mcp.json here or above (MCP\n servers).\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel",
+    "expect": "folder-trust",
+    "notice": false,
+    "source": "captured 2026-11-22, Claude Code 2.1.330, a scratch folder with .claude/settings.json hooks (path replaced)"
   }
 ]

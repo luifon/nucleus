@@ -2967,7 +2967,7 @@ pub(crate) async fn type_and_submit_verified(
 /// found or not — the absence is the common case after first run.
 /// `Ok(true)`: the screen showed a ready input prompt
 /// ([`start_screens::assess`]), so the readiness wait is not needed.
-async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration, may_trust: bool) -> Result<bool> {
+async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration, may_trust: Option<TrustCheck<'_>>) -> Result<bool> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         let out = Command::new("tmux")
@@ -2989,9 +2989,6 @@ async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration, may_tr
             _ => {}
         }
         if matches!(assessed, Assessment::Screen(s) if s.action == ScreenAction::AnswerTrust) {
-            if !may_trust {
-                return Err(StartError::FolderTrustNotAllowed.into());
-            }
             // Move the highlight onto the "Yes" row before confirming. The
             // default changed between CLI versions: 2.1.263 opens with
             // "❯ No, exit" highlighted, and a blind Enter there exits claude
@@ -3000,21 +2997,17 @@ async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration, may_tr
             // Press Enter only once the screen SHOWS the highlight on "Yes":
             // a Down sent while the picker is still starting is dropped, and
             // the Enter after it then exits (seen 2026-09-24 with 2.1.282).
-            let row = pane.lines().find(|l| l.trim_start().starts_with('❯')).unwrap_or("");
-            if row.contains("No, exit") {
-                let _ = Command::new("tmux")
-                    .args(["send-keys", "-t", target, "Down"])
-                    .output()
-                    .await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                continue;
-            }
-            if row.contains("Yes") {
-                let _ = Command::new("tmux")
-                    .args(["send-keys", "-t", target, "Enter"])
-                    .output()
-                    .await;
-                return Ok(false);
+            match trust_key(&pane, may_trust)? {
+                Some(TrustKey::Down) => {
+                    let _ = Command::new("tmux").args(["send-keys", "-t", target, "Down"]).output().await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+                Some(TrustKey::Enter) => {
+                    let _ = Command::new("tmux").args(["send-keys", "-t", target, "Enter"]).output().await;
+                    return Ok(false);
+                }
+                None => {}
             }
         }
         // If the transcript-creation phase has started, the prompt didn't fire.
@@ -3076,23 +3069,64 @@ async fn wait_for_input_settled(
 /// and bounded ([`start_screens::screen_for_log`]), never into the error.
 #[cfg(test)]
 async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
-    wait_for_tui_ready_trusting(target, timeout, false).await
+    wait_for_tui_ready_trusting(target, timeout, None).await
+}
+
+/// The folder a start may confirm the trust screen for and the session's
+/// working directory, both checked again before every key.
+#[derive(Clone, Copy)]
+struct TrustCheck<'a> {
+    folder: &'a crate::runner::trust::TrustableFolder,
+    cwd: &'a Path,
 }
 
 /// Whether this start may confirm Claude Code's folder trust screen: only
 /// when the session's working directory, as it is now, is the folder
 /// Nucleus created for it ([`crate::runner::trust::TrustableFolder`]).
-fn may_answer_trust(opts: &SpawnOptions) -> bool {
-    opts.trust_folder.as_ref().is_some_and(|t| t.is(&opts.workspace_root))
+fn may_answer_trust(opts: &SpawnOptions) -> Option<TrustCheck<'_>> {
+    let folder = opts.trust_folder.as_ref()?;
+    folder.is(&opts.workspace_root).then_some(TrustCheck { folder, cwd: &opts.workspace_root })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustKey {
+    Down,
+    Enter,
+}
+
+/// The key for a folder trust screen (review M2), or the refusal:
+/// - no folder Nucleus may confirm, or the working directory is no longer
+///   that folder: [`StartError::FolderTrustNotAllowed`];
+/// - the folder the screen names, canonicalised, is not the checked folder
+///   (or the screen names none): [`StartError::TrustFolderMismatch`];
+/// - otherwise Down while the matched block's highlighted row is "No,
+///   exit", Enter only while it is exactly "Yes, I trust this folder", and
+///   no key for anything else.
+fn trust_key(pane: &str, trust: Option<TrustCheck<'_>>) -> std::result::Result<Option<TrustKey>, StartError> {
+    let Some(t) = trust else { return Err(StartError::FolderTrustNotAllowed) };
+    if !t.folder.is(t.cwd) {
+        return Err(StartError::FolderTrustNotAllowed);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let shown = start_screens::trust_screen_folder(pane, home.as_deref()).and_then(|p| std::fs::canonicalize(p).ok());
+    if shown.as_deref() != Some(t.folder.path()) {
+        return Err(StartError::TrustFolderMismatch);
+    }
+    Ok(match start_screens::highlighted_row(pane, start_screens::ScreenId::FolderTrust).as_deref() {
+        Some("No, exit") => Some(TrustKey::Down),
+        Some(start_screens::TRUST_YES_ROW) => Some(TrustKey::Enter),
+        _ => None,
+    })
 }
 
 /// [`wait_for_tui_ready`] with the trust decision of [`may_answer_trust`]:
 /// without it the folder trust screen fails the start at once with
 /// [`StartError::FolderTrustNotAllowed`] and no key is sent.
-async fn wait_for_tui_ready_trusting(target: &str, timeout: Duration, may_trust: bool) -> Result<()> {
+async fn wait_for_tui_ready_trusting(target: &str, timeout: Duration, may_trust: Option<TrustCheck<'_>>) -> Result<()> {
     let start = Instant::now();
     let mut resume_dismiss_attempts: u8 = 0;
     const MAX_RESUME_DISMISSALS: u8 = 2;
+    let mut mcp_keys: u8 = 0;
     let mut last_pane = String::new();
     while start.elapsed() < timeout {
         let out = Command::new("tmux")
@@ -3128,20 +3162,27 @@ async fn wait_for_tui_ready_trusting(target: &str, timeout: Duration, may_trust:
             // A cold claude can take longer than the trust-prompt dismisser's
             // window to show the trust picker; answer it here too (Down onto
             // "Yes", then Enter once the highlight is visibly there).
-            Some(ScreenAction::AnswerTrust) if !may_trust => {
-                return Err(StartError::FolderTrustNotAllowed.into());
-            }
             Some(ScreenAction::AnswerTrust) => {
-                let row = pane.lines().find(|l| l.trim_start().starts_with('❯')).unwrap_or("");
-                let key = if row.contains("No, exit") {
-                    Some("Down")
-                } else if row.contains("Yes") {
-                    Some("Enter")
-                } else {
-                    None
-                };
+                let key = trust_key(&pane, may_trust)?.map(|k| match k {
+                    TrustKey::Down => "Down",
+                    TrustKey::Enter => "Enter",
+                });
                 if let Some(key) = key {
                     let _ = Command::new("tmux").args(["send-keys", "-t", target, key]).output().await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                last_pane = pane;
+                continue;
+            }
+            // "New MCP server found in this project": continue without it
+            // (crate::runner::start_screens::mcp_screen_key); never a row
+            // that enables a server.
+            Some(ScreenAction::AnswerMcpContinueWithout) => {
+                if mcp_keys < start_screens::MCP_SCREEN_KEYS {
+                    if let Some(key) = start_screens::mcp_screen_key(&pane) {
+                        mcp_keys += 1;
+                        let _ = Command::new("tmux").args(["send-keys", "-t", target, key]).output().await;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 last_pane = pane;
@@ -4817,7 +4858,8 @@ mod tests {
         }
         let ws = tempfile::tempdir().unwrap();
         let session = format!("nucleus-test-runner-trust-yes-{}", std::process::id());
-        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), TRUST_SCREEN, 0, ""));
+        let screen = TRUST_SCREEN.replace("/w/acme__widget/item-6", &ws.path().canonicalize().unwrap().to_string_lossy());
+        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), &screen, 0, ""));
         o.ready_timeout = Duration::from_secs(2);
         o.trust_folder = Some(crate::runner::trust::TrustableFolder::for_test(ws.path()));
         let e = Session::spawn(o).await.err().expect("the fake never becomes ready");
@@ -4826,6 +4868,44 @@ mod tests {
         assert!(keys.contains("\u{1b}[B") || keys.contains("\u{1b}OB"), "Down was sent: {keys:?}");
         assert!(!keys.contains('\r') && !keys.contains('\n'), "no Enter while No is highlighted: {keys:?}");
         tmux_kill(&session).await;
+    }
+
+    /// Review M2: the trust screen is confirmed only for the folder it
+    /// names when that is, canonically, the checked folder, and the key
+    /// comes from the matched block's own highlighted row.
+    #[test]
+    fn the_trust_key_needs_the_named_folder_and_the_blocks_own_highlight() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("clones/acme__widget/item-6");
+        let other = t.path().join("clones/acme__widget/item-7");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let folder = crate::runner::trust::TrustableFolder::for_test(&dir);
+        let check = Some(TrustCheck { folder: &folder, cwd: &dir });
+        let real = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let screen = |path: &str, yes: bool| {
+            let rows = if yes { "   No, exit\n ❯ Yes, I trust this folder" } else { " ❯ No, exit\n   Yes, I trust this folder" };
+            format!(" Accessing workspace:\n\n {path}\n\n Quick safety check: Is this a project you created or one you trust?\n\n Security guide\n\n{rows}\n\n Enter to confirm · Esc to cancel")
+        };
+        assert_eq!(trust_key(&screen(&real, false), check), Ok(Some(TrustKey::Down)));
+        assert_eq!(trust_key(&screen(&real, true), check), Ok(Some(TrustKey::Enter)));
+        // Another folder, a parent, a missing one, no folder line at all.
+        let parent = dir.parent().unwrap().canonicalize().unwrap();
+        for named in [other.canonicalize().unwrap().to_string_lossy().into_owned(), parent.to_string_lossy().into_owned(), "/nonexistent/x".into()] {
+            assert_eq!(trust_key(&screen(&named, true), check), Err(StartError::TrustFolderMismatch), "{named}");
+        }
+        assert_eq!(trust_key(&screen(&real, true).replace("Accessing workspace:", "Elsewhere:"), check), Err(StartError::TrustFolderMismatch));
+        // A long path wrapped by the pane is joined again.
+        let (a, b) = real.split_at(real.len() / 2);
+        assert_eq!(trust_key(&screen(&format!("{a}\n {b}"), true), check), Ok(Some(TrustKey::Enter)));
+        // A `❯ Yes …` line above the dialog (an echoed message) is not the
+        // highlight: the block's own row is "No, exit".
+        let quoted = format!("❯ Yes, do it\n{}", screen(&real, false));
+        assert_eq!(trust_key(&quoted, check), Ok(Some(TrustKey::Down)));
+        // No checked folder, or the working directory changed.
+        assert_eq!(trust_key(&screen(&real, true), None), Err(StartError::FolderTrustNotAllowed));
+        let moved = Some(TrustCheck { folder: &folder, cwd: &other });
+        assert_eq!(trust_key(&screen(&real, true), moved), Err(StartError::FolderTrustNotAllowed));
     }
 
     /// Package "runner": the one-time auto-mode notice takes no key. A start

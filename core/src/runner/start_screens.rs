@@ -37,6 +37,12 @@ pub enum ScreenAction {
     /// A one-time notice that takes no key: wait, bounded, until it has
     /// rendered and the screen is still, then type.
     WaitOut,
+    /// "New MCP server found in this project": the code-owned answer is
+    /// "Continue without using this MCP server". Enter only while that row
+    /// is the highlighted row of the matched block (its default, captured
+    /// from 2.1.330); otherwise Down (it is the last row), at most
+    /// [`MCP_SCREEN_KEYS`] keys. Never a row that enables a server.
+    AnswerMcpContinueWithout,
     /// Fail the start at once with the screen's named error.
     Fail,
 }
@@ -49,6 +55,7 @@ pub enum ScreenId {
     FolderTrust,
     ResumeFromSummary,
     AutoModeNotice,
+    ProjectMcpServer,
 }
 
 impl ScreenId {
@@ -61,6 +68,7 @@ impl ScreenId {
             Self::FolderTrust => "folder-trust",
             Self::ResumeFromSummary => "resume-from-summary",
             Self::AutoModeNotice => "auto-mode-notice",
+            Self::ProjectMcpServer => "project-mcp-server",
         }
     }
 }
@@ -138,6 +146,17 @@ pub const START_SCREENS: &[StartScreen] = &[
         rule: Rule::Dialog { heading: None, rows: &[Row::Contains("trust this folder"), Row::Starts("No, exit")], highlight: true },
         action: ScreenAction::AnswerTrust,
         source: "existing rule and tests; string table 2.1.327 (\"Yes, I trust this folder\" / \"No, exit\")",
+    },
+    StartScreen {
+        id: ScreenId::ProjectMcpServer,
+        rule: Rule::Dialog {
+            heading: Some("New MCP server found in this project"),
+            rows: &[Row::Starts("Use this MCP server"), Row::Starts(MCP_CONTINUE_WITHOUT_ROW)],
+            highlight: true,
+        },
+        action: ScreenAction::AnswerMcpContinueWithout,
+        source: "Claude Code 2.1.330, captured 2026-11-22 from a real session in a folder with an .mcp.json (the \
+                 default highlight is \"Continue without using this MCP server\")",
     },
     StartScreen {
         id: ScreenId::ResumeFromSummary,
@@ -231,17 +250,7 @@ impl<'a> Layout<'a> {
             Rule::FooterStatus(texts) => {
                 self.complete_box && self.footer().iter().any(|l| texts.iter().all(|t| l.contains(t)))
             }
-            Rule::Dialog { heading, rows, highlight } => self.dialog_blocks(heading).into_iter().any(|(end, block)| {
-                block.len() >= 2
-                    && rows.iter().all(|r| {
-                        block.iter().any(|(_, text)| match *r {
-                            Row::Starts(t) => text.starts_with(t),
-                            Row::Contains(t) => text.contains(t),
-                        })
-                    })
-                    && (!highlight || block.iter().any(|(h, _)| *h))
-                    && self.lines[end..].iter().all(|l| is_blank(l) || !(is_input_row(l) || is_conversation_line(l)))
-            }),
+            Rule::Dialog { .. } => self.dialog_block(rule).is_some(),
             Rule::AboveInput(text) => {
                 let Some(i) = self.input_row else { return false };
                 let mut k = i;
@@ -256,6 +265,24 @@ impl<'a> Layout<'a> {
                 message.contains(text)
             }
         }
+    }
+
+    /// The option rows `(highlighted, text)` of the block a dialog rule
+    /// matches; `None` for another rule or no match.
+    fn dialog_block(&self, rule: &Rule) -> Option<Vec<(bool, &'a str)>> {
+        let Rule::Dialog { heading, rows, highlight } = *rule else { return None };
+        self.dialog_blocks(heading).into_iter().find_map(|(end, block)| {
+            (block.len() >= 2
+                && rows.iter().all(|r| {
+                    block.iter().any(|(_, text)| match *r {
+                        Row::Starts(t) => text.starts_with(t),
+                        Row::Contains(t) => text.contains(t),
+                    })
+                })
+                && (!highlight || block.iter().any(|(h, _)| *h))
+                && self.lines[end..].iter().all(|l| is_blank(l) || !(is_input_row(l) || is_conversation_line(l))))
+            .then_some(block)
+        })
     }
 
     /// The candidate blocks of option rows of a dialog, each as the index
@@ -406,13 +433,88 @@ pub fn assess(screen: &str) -> Assessment {
     }
 }
 
+/// The only row of the project MCP server screen a start may confirm.
+pub const MCP_CONTINUE_WITHOUT_ROW: &str = "Continue without using this MCP server";
+
+/// The most keys a start sends to the project MCP server screen.
+pub const MCP_SCREEN_KEYS: u8 = 4;
+
+/// The key for the project MCP server screen: Enter while the matched
+/// block's highlighted row is exactly [`MCP_CONTINUE_WITHOUT_ROW`], Down
+/// while it is another row (the answer is the last row), none otherwise.
+pub fn mcp_screen_key(screen: &str) -> Option<&'static str> {
+    match highlighted_row(screen, ScreenId::ProjectMcpServer)? {
+        r if r == MCP_CONTINUE_WITHOUT_ROW => Some("Enter"),
+        r if r.starts_with("Use this") => Some("Down"),
+        _ => None,
+    }
+}
+
+/// The row text that confirms the folder trust screen. Enter is sent only
+/// while exactly this row is the highlighted row of the matched block.
+pub const TRUST_YES_ROW: &str = "Yes, I trust this folder";
+
+/// The highlighted row's text of the block the rule of screen `id` matches
+/// on `screen` (review M2: the key is chosen from that block's own
+/// highlighted row, never from the first `❯` line of the screen). `None`
+/// when the screen is ready, or the rule matches no block.
+pub fn highlighted_row(screen: &str, id: ScreenId) -> Option<String> {
+    let layout = Layout::of(screen);
+    if layout.complete_box {
+        return None;
+    }
+    let s = START_SCREENS.iter().find(|s| s.id == id)?;
+    let block = layout.dialog_block(&s.rule)?;
+    let mut lit = block.iter().filter(|(h, _)| *h);
+    let (_, text) = lit.next()?;
+    lit.next().is_none().then(|| text.trim().to_string())
+}
+
+/// The heading line of the folder trust screen above the folder it names
+/// (2.1.327 and 2.1.330, captured).
+const TRUST_FOLDER_HEADING: &str = "Accessing workspace:";
+
+/// The folder the folder trust screen names (review M2): the text after
+/// [`TRUST_FOLDER_HEADING`] up to the next blank line or the "Quick safety
+/// check" paragraph, wrapped lines joined without a separator (the pane
+/// breaks a long path at its width), and a leading `~` expanded with
+/// `home`. `None` when the screen names no folder.
+pub fn trust_screen_folder(screen: &str, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let at = lines.iter().position(|l| l.trim_start().starts_with(TRUST_FOLDER_HEADING))?;
+    let mut parts: Vec<&str> = Vec::new();
+    let same_line = lines[at].trim_start()[TRUST_FOLDER_HEADING.len()..].trim();
+    if !same_line.is_empty() {
+        parts.push(same_line);
+    }
+    let mut k = at + 1;
+    if parts.is_empty() {
+        while k < lines.len() && is_blank(lines[k]) {
+            k += 1;
+        }
+    }
+    while k < lines.len() && !is_blank(lines[k]) && !lines[k].trim_start().starts_with("Quick safety check") {
+        parts.push(lines[k].trim());
+        k += 1;
+    }
+    let joined: String = parts.concat();
+    if joined.is_empty() {
+        return None;
+    }
+    match (joined.strip_prefix('~'), home) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => Some(h.join(rest.trim_start_matches('/'))),
+        (Some(_), _) => None,
+        (None, _) => Some(std::path::PathBuf::from(joined)),
+    }
+}
+
 /// The named error of a failing screen.
 pub fn start_error_of(s: &StartScreen) -> Option<StartError> {
     match s.id {
         ScreenId::NotLoggedIn => Some(StartError::NotLoggedIn),
         ScreenId::LoginPicker => Some(StartError::LoginPicker),
         ScreenId::AddedFolderConfirmation => Some(StartError::AddedFolderConfirmation),
-        ScreenId::FolderTrust | ScreenId::ResumeFromSummary | ScreenId::AutoModeNotice => None,
+        ScreenId::FolderTrust | ScreenId::ResumeFromSummary | ScreenId::AutoModeNotice | ScreenId::ProjectMcpServer => None,
     }
 }
 
@@ -527,6 +629,41 @@ mod tests {
             assert_eq!(assess(&screen).name(), "ready", "{line}");
             assert_eq!(failing(&screen), None, "{line}");
         }
+    }
+
+    /// Review L1 and the coordinator's ruling: the project MCP server
+    /// screen (captured) is answered only with "Continue without using this
+    /// MCP server"; a highlight on a row that would use a server gets Down,
+    /// never Enter.
+    #[test]
+    fn the_project_mcp_screen_is_answered_only_with_continue_without() {
+        let captured = fixtures().into_iter().find(|f| f.expect == "project-mcp-server").unwrap().screen;
+        assert_eq!(highlighted_row(&captured, ScreenId::ProjectMcpServer).as_deref(), Some(MCP_CONTINUE_WITHOUT_ROW));
+        assert_eq!(mcp_screen_key(&captured), Some("Enter"));
+        let on_use = captured
+            .replace("    Use this MCP server", "  ❯ Use this MCP server")
+            .replace("  ❯ Continue without", "    Continue without");
+        assert_eq!(assess(&on_use).name(), "project-mcp-server");
+        assert_eq!(mcp_screen_key(&on_use), Some("Down"));
+        let on_all = captured
+            .replace("    Use this and all future", "  ❯ Use this and all future")
+            .replace("  ❯ Continue without", "    Continue without");
+        assert_eq!(mcp_screen_key(&on_all), Some("Down"));
+        assert_eq!(mcp_screen_key("❯ \n⏵⏵ auto mode on (shift+tab to cycle)"), None, "a ready screen");
+    }
+
+    /// Review M2: the folder the trust screen names, wrapped lines joined,
+    /// `~` expanded.
+    #[test]
+    fn the_trust_screen_names_its_folder() {
+        let captured = fixtures().into_iter().find(|f| f.name.starts_with("folder trust screen of 2.1.330")).unwrap().screen;
+        assert_eq!(trust_screen_folder(&captured, None), Some(std::path::PathBuf::from("/w/acme__widget/item-6")));
+        let wrapped = " Accessing workspace:\n\n /home/someone/nucleus-work/acme__widget/run-12-item-3/a-very-long-na\n me\n\n Quick safety check: x";
+        assert_eq!(trust_screen_folder(wrapped, None), Some(std::path::PathBuf::from("/home/someone/nucleus-work/acme__widget/run-12-item-3/a-very-long-name")));
+        let tilde = " Accessing workspace:\n\n ~/w/acme__widget/item-6\n Quick safety check: x";
+        assert_eq!(trust_screen_folder(tilde, Some(std::path::Path::new("/h"))), Some(std::path::PathBuf::from("/h/w/acme__widget/item-6")));
+        assert_eq!(trust_screen_folder(tilde, None), None);
+        assert_eq!(trust_screen_folder(" Security guide\n ❯ No, exit", None), None);
     }
 
     #[test]

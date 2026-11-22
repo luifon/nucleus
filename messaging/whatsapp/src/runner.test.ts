@@ -36,6 +36,7 @@ import {
   autoModeNoticePossible,
   failingScreen,
   firstLines,
+  mcpScreenKey,
   screenForLog,
   showsAutoModeNotice,
 } from "./start_screens.js";
@@ -72,6 +73,19 @@ test("runner: every shared fixture screen is decided as recorded (the same file 
     assert.equal(assessmentName(assess(f.screen)), f.expect, f.name);
     assert.equal(showsAutoModeNotice(f.screen), f.notice, `${f.name} (notice)`);
   }
+});
+
+// The project MCP server screen (captured from 2.1.330) is answered only
+// with "Continue without using this MCP server"; a highlight on a row that
+// would use a server gets Down, never Enter. Mirror of core's test.
+test("runner: the project MCP screen is answered only with continue-without", () => {
+  const fixtures = JSON.parse(fs.readFileSync(FIXTURES, "utf8")) as { screen: string; expect: string }[];
+  const captured = fixtures.find((f) => f.expect === "project-mcp-server")!.screen;
+  assert.equal(mcpScreenKey(captured), "Enter");
+  const onUse = captured.replace("    Use this MCP server", "  ❯ Use this MCP server").replace("  ❯ Continue without", "    Continue without");
+  assert.equal(assessmentName(assess(onUse)), "project-mcp-server");
+  assert.equal(mcpScreenKey(onUse), "Down");
+  assert.equal(mcpScreenKey("❯ \n⏵⏵ auto mode on (shift+tab to cycle)"), null);
 });
 
 // Review R1: each marker text inside conversation content of a resumed
