@@ -482,7 +482,8 @@ impl Protected {
             ws.join(super::epoch::EPOCH_PATH),
             ws.join(crate::authz_epoch::LOCK_PATH),
         ];
-        let mut no_read = Vec::new();
+        let legacy_exports = ws.join("memory/moved-out");
+        let mut no_read = vec![legacy_exports.clone()];
         if let Ok(h) = home() {
             no_read.push(h.join(KEY_FILE));
             no_write.push(h.join(HOOK_DIR));
@@ -498,7 +499,10 @@ impl Protected {
             }
             out
         };
-        let secret_dirs: Vec<PathBuf> = home().ok().and_then(|h| h.join(KEY_FILE).parent().map(Path::to_path_buf)).into_iter().collect();
+        let mut secret_dirs: Vec<PathBuf> = home().ok().and_then(|h| h.join(KEY_FILE).parent().map(Path::to_path_buf)).into_iter().collect();
+        if legacy_exports.exists() {
+            secret_dirs.push(legacy_exports);
+        }
         Protected {
             no_write: both(no_write),
             no_read: both(no_read),
