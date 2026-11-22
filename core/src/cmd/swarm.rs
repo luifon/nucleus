@@ -118,6 +118,8 @@ pub enum ReturnCmd {
     /// Mark the versions return <id> kept from the primary as read (your
     /// terminal only); its needs-you line then counts only waiting records.
     Seen { id: i64 },
+    /// Give the returning node another bounded round of completion attempts.
+    RetryCompletion,
 }
 
 /// Fix round of S11, L3: a row printed by the list is cut to this many
@@ -137,6 +139,14 @@ fn cut(text: String) -> String {
 async fn return_list(ws: &Path) -> Result<()> {
     let open = crate::swarm::agent::open_records(ws).await?;
     let kept = crate::swarm::agent::kept_versions(ws).await?;
+    for (id, node, _, _, _, problems) in crate::swarm::agent::waiting_returns(ws).await? {
+        for problem in problems {
+            println!("return {id}  from {node}  {problem}");
+        }
+    }
+    for issue in crate::swarm::agent::transfer_issues(ws).await? {
+        println!("  from {} term {} object {:?}: {}", issue.node, issue.term, issue.object_id, issue.reason);
+    }
     for k in &kept {
         println!("return {}  from {}  {}:{} kept the primary's version (record {})", k.return_id, k.node, k.db, k.table, k.record);
         println!("  facts: {}", cut(serde_json::to_string(&k.facts).unwrap_or_default()));
@@ -153,7 +163,14 @@ async fn return_list(ws: &Path) -> Result<()> {
         println!("  the returning node's row: {}", cut(serde_json::to_string(&r.returning_after).unwrap_or_default()));
         println!("  this node's row now:      {}", cut(serde_json::to_string(&r.primary_now).unwrap_or_default()));
         for a in r.options {
-            println!("  - {}: {}", a.word(), a.meaning());
+            let meaning = if a == crate::swarm::agent::Action::InsertAsNew
+                && crate::swarm::agent::object_of(&r.db, &r.table) == Some(None)
+            {
+                "add the returning node's object whole in a stopped state"
+            } else {
+                a.meaning()
+            };
+            println!("  - {}: {}", a.word(), meaning);
         }
     }
     Ok(())
@@ -202,6 +219,14 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             }
             crate::swarm::agent::mark_seen(ws, id).await?;
             println!("return {id}: its kept versions are marked read");
+            Ok(())
+        }
+        Cmd::Return { cmd: ReturnCmd::RetryCompletion } => {
+            let caller = crate::caller::detect(ws).await?;
+            anyhow::ensure!(caller.role == crate::caller::Role::Operator && caller.is_human_terminal(),
+                "swarm return retry-completion runs only in the operator's own terminal");
+            crate::swarm::changes::retry_completion(ws)?;
+            println!("the returning node will compare again at its next step");
             Ok(())
         }
         Cmd::Status => {

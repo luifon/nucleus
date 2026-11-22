@@ -57,6 +57,31 @@ pub const TAKE_OVER_ROUTE: &str = "/v1/swarm/take-over";
 
 pub const COMPLETE_ROUTE: &str = "/v1/swarm/return-complete";
 
+const COMPLETION_MISMATCH: &str = "return-completion-mismatch";
+const COMPLETION_REBASE_LIMIT: u32 = 3;
+const COMPLETION_RETRY_FILE: &str = "memory/swarm/return-completion-retry.json";
+
+#[derive(Default, Serialize, Deserialize)]
+struct CompletionRetry {
+    return_term: u64,
+    primary_term: u64,
+    rounds: u32,
+    reported: bool,
+}
+
+pub fn retry_completion(ws: &Path) -> Result<()> {
+    let _lock = super::state::role_lock(ws)?;
+    anyhow::ensure!(super::state::returning(ws)?.is_some(), "this node is not returning");
+    std::fs::remove_file(ws.join(COMPLETION_RETRY_FILE)).context("there is no recorded completion problem")?;
+    Ok(())
+}
+
+fn completion_mismatch(error: &anyhow::Error) -> bool {
+    crate::node::client::node_answer(error).is_some_and(|answer| {
+        answer.status == 409 && answer.message.starts_with(COMPLETION_MISMATCH)
+    })
+}
+
 /// The sending node and its return term identify the return. Each database
 /// contributes the digest of its sorted closed record IDs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +89,8 @@ pub const COMPLETE_ROUTE: &str = "/v1/swarm/return-complete";
 pub struct Completion {
     pub return_term: u64,
     pub databases: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retries_exhausted: bool,
 }
 
 pub(super) const RECEIPTS: &str = "swarm_return_receipts";
@@ -144,11 +171,13 @@ async fn verify_and_finish_completion(
         }
     }
     if completion_digests(records) != completion.databases {
-        return Err((409, "return-completion-mismatch: this primary does not hold the same applied records".into()));
+        if completion.retries_exhausted {
+            super::agent::record_completion_problem(ws, from, term).await.map_err(internal)?;
+        }
+        return Err((409, format!("{COMPLETION_MISMATCH}: this primary does not hold the same applied records")));
     }
     let journal = super::store::open(ws).await.map_err(internal)?;
-    sqlx::query("INSERT OR IGNORE INTO return_completions (node, term) VALUES (?1, ?2)")
-        .bind(from).bind(term).execute(&journal).await.map_err(|e| internal(e.into()))?;
+    super::agent::refresh_returns(ws, &journal).await.map_err(internal)?;
     finish_completion(ws, &journal, from, term).await.map_err(internal)?;
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file))
         .map_err(|e| (500, format!("the reporter key: {e}")))?;
@@ -230,10 +259,12 @@ pub struct Transfer {
 
 async fn finish_completion(ws: &Path, journal: &sqlx::SqlitePool, node: &str, term: i64) -> Result<()> {
     let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM held_records h
-        JOIN returns r ON r.id = h.return_id WHERE r.node = ?1 AND r.term = ?2 AND h.state <> 'applied')")
+        JOIN returns r ON r.id = h.return_id WHERE r.node = ?1 AND r.term = ?2 AND r.active_here = 1 AND h.state <> 'applied')")
         .bind(node).bind(term).fetch_one(journal).await?;
     anyhow::ensure!(!pending, "return-still-held: records are waiting for a decision");
-    finalize_transfers(ws, node, term).await?;
+    sqlx::query("INSERT OR IGNORE INTO return_completions (node, term) VALUES (?1, ?2)")
+        .bind(node).bind(term).execute(journal).await?;
+    finalize_transfers_inner(ws, node, term, false).await?;
     super::agent::complete_return(ws, node, term).await?;
     sqlx::query("DELETE FROM return_completions WHERE node = ?1 AND term = ?2")
         .bind(node).bind(term).execute(journal).await?;
@@ -257,7 +288,14 @@ pub(super) async fn resume_completions(ws: &Path, local: &Local, journal: &sqlx:
     Ok(())
 }
 
+pub(super) const TRANSFER_ISSUES: &str = "swarm_return_transfer_issues";
+
+#[cfg(test)]
 pub(super) async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Result<()> {
+    finalize_transfers_inner(ws, node, term, true).await
+}
+
+async fn finalize_transfers_inner(ws: &Path, node: &str, term: i64, strict: bool) -> Result<()> {
     use sqlx::Connection;
     for (db, table, reason) in [
         ("tasks.db", "tasks", ""),
@@ -276,8 +314,9 @@ pub(super) async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Resu
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
             .bind(TRANSFERS).fetch_one(&mut *tx).await?;
         if exists {
+            let mut issues = Vec::new();
             if table == "documents" {
-                finish_document_transfers(&mut tx, node, term).await?;
+                issues = finish_document_transfers(&mut tx, node, term).await?;
             } else if table == "auto_edits" {
                 sqlx::query(&format!("UPDATE auto_edits AS edit SET review_id = (
                     SELECT CASE WHEN COUNT(*) = 1 THEN MIN(review.id) END FROM auto_reviews AS review
@@ -285,21 +324,50 @@ pub(super) async fn finalize_transfers(ws: &Path, node: &str, term: i64) -> Resu
                       AND review.target_kind = edit.target_kind AND review.reviewer = edit.reviewer AND review.outcome = 'accepted'
                 ) WHERE id IN (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
                     .bind(node).bind(term).execute(&mut *tx).await?;
-                let incomplete: bool = sqlx::query_scalar(&format!("SELECT EXISTS(
-                    SELECT 1 FROM {TRANSFERS} t JOIN auto_edits e ON e.id = t.head
-                    WHERE t.node = ?1 AND t.term = ?2 AND t.completed_at IS NULL AND e.review_id IS NULL)"))
-                    .bind(node).bind(term).fetch_one(&mut *tx).await?;
-                anyhow::ensure!(!incomplete, "automatic edit transfer is missing its approving review");
+                let incomplete: Vec<i64> = sqlx::query_scalar(&format!(
+                    "SELECT e.id FROM {TRANSFERS} t JOIN auto_edits e ON e.id = t.head
+                      WHERE t.node = ?1 AND t.term = ?2 AND t.completed_at IS NULL AND e.review_id IS NULL"
+                )).bind(node).bind(term).fetch_all(&mut *tx).await?;
+                issues.extend(incomplete.into_iter().map(|id| (id.to_string(), "automatic edit is missing its approving review")));
             } else if !reason.is_empty() {
                 if table == "runs" {
                     keep_returned_task_links(ws, &mut tx, node, term).await?;
                 }
-                sqlx::query(&format!("UPDATE {table} SET {reason} = ?3 WHERE id IN
+                if table == "runs" {
+                    let terminal = crate::work::run_state::RunState::terminal_sql();
+                    sqlx::query(&format!("UPDATE runs SET stage = failed_stage, failed_stage = NULL, error = NULL
+                      WHERE failed_stage IN {terminal} AND id IN
+                        (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
+                        .bind(node).bind(term).execute(&mut *tx).await?;
+                }
+                sqlx::query(&format!("UPDATE {table} SET {reason} = ?3 WHERE {reason} = ?4 AND id IN
                     (SELECT head FROM {TRANSFERS} WHERE node = ?1 AND term = ?2 AND completed_at IS NULL)"))
-                    .bind(node).bind(term).bind(super::agent::RETURNED_REASON).execute(&mut *tx).await?;
+                    .bind(node).bind(term).bind(super::agent::RETURNED_REASON).bind(TRANSFER_PENDING)
+                    .execute(&mut *tx).await?;
             }
-            sqlx::query(&format!("UPDATE {TRANSFERS} SET completed_at = ?3 WHERE node = ?1 AND term = ?2 AND completed_at IS NULL"))
-                .bind(node).bind(term).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await?;
+            if strict {
+                if let Some((_, why)) = issues.first() {
+                    anyhow::bail!("{why}");
+                }
+            }
+            if matches!(table, "documents" | "auto_edits") {
+                sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {TRANSFER_ISSUES} (
+                    node TEXT NOT NULL, term INTEGER NOT NULL, object_id TEXT NOT NULL, reason TEXT NOT NULL, seen_at INTEGER,
+                    PRIMARY KEY (node, term, object_id)
+                )")).execute(&mut *tx).await?;
+                for (object, why) in issues {
+                    sqlx::query(&format!("INSERT OR IGNORE INTO {TRANSFER_ISSUES} (node, term, object_id, reason)
+                        VALUES (?1, ?2, ?3, ?4)"))
+                        .bind(node).bind(term).bind(object).bind(why).execute(&mut *tx).await?;
+                }
+                sqlx::query(&format!("UPDATE {TRANSFERS} SET completed_at = ?3 WHERE node = ?1 AND term = ?2
+                    AND completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM {TRANSFER_ISSUES} i
+                      WHERE i.node = ?1 AND i.term = ?2 AND i.object_id = CAST({TRANSFERS}.head AS TEXT))"))
+                    .bind(node).bind(term).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await?;
+            } else {
+                sqlx::query(&format!("UPDATE {TRANSFERS} SET completed_at = ?3 WHERE node = ?1 AND term = ?2 AND completed_at IS NULL"))
+                    .bind(node).bind(term).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
     }
@@ -329,30 +397,40 @@ async fn keep_returned_task_links(ws: &Path, conn: &mut sqlx::SqliteConnection, 
     Ok(())
 }
 
-async fn finish_document_transfers(conn: &mut sqlx::SqliteConnection, node: &str, term: i64) -> Result<()> {
+async fn finish_document_transfers(conn: &mut sqlx::SqliteConnection, node: &str, term: i64) -> Result<Vec<(String, &'static str)>> {
     use futures::TryStreamExt;
     let documents: Vec<(String, i64, String)> = sqlx::query_as(&format!(
         "SELECT d.id, d.bytes, d.sha256 FROM documents d JOIN {TRANSFERS} t ON t.head = d.id
           WHERE t.node = ?1 AND t.term = ?2 AND t.completed_at IS NULL AND d.status = ?3"
     )).bind(node).bind(term).bind(TRANSFER_PENDING).fetch_all(&mut *conn).await?;
+    let has_parts: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'document_parts')")
+        .fetch_one(&mut *conn).await?;
+    let mut issues = Vec::new();
     for (id, size, sha) in documents {
         let mut digest = Sha256::new();
         let mut bytes = 0i64;
-        if size > 0 {
+        let mut invalid_part = false;
+        if size > 0 && has_parts {
             let mut rows = sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT part, data FROM document_parts WHERE doc_id = ?1 ORDER BY part")
                 .bind(&id).fetch(&mut *conn);
             let mut position = 0;
             while let Some((part, data)) = rows.try_next().await? {
-                anyhow::ensure!(part == position && !data.is_empty() && data.len() <= crate::whatsapp_queue::DOCUMENT_PART_BYTES, "document payload parts are incomplete");
+                if part != position || data.is_empty() || data.len() > crate::whatsapp_queue::DOCUMENT_PART_BYTES {
+                    invalid_part = true;
+                    break;
+                }
                 digest.update(&data);
                 bytes += data.len() as i64;
                 position += 1;
             }
         }
-        anyhow::ensure!(bytes == size && format!("{:x}", digest.finalize()) == sha, "document payload is incomplete");
+        if invalid_part || bytes != size || format!("{:x}", digest.finalize()) != sha {
+            issues.push((id, "document is missing one or more valid payload parts"));
+            continue;
+        }
         sqlx::query("UPDATE documents SET status = 'active' WHERE id = ?1").bind(id).execute(&mut *conn).await?;
     }
-    Ok(())
+    Ok(issues)
 }
 
 /// One change of the returning node, as it travels to the primary.
@@ -1118,6 +1196,18 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
             return Ok(Stepped::Holding);
         }
     }
+    let retry_path = ws.join(COMPLETION_RETRY_FILE);
+    let mut retry = match std::fs::read(&retry_path) {
+        Ok(data) => serde_json::from_slice::<CompletionRetry>(&data)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CompletionRetry::default(),
+        Err(error) => return Err(error.into()),
+    };
+    if retry.primary_term != a.term || retry.return_term != returning.since_term {
+        retry = CompletionRetry { return_term: returning.since_term, primary_term: a.term, ..Default::default() };
+    }
+    if retry.reported {
+        return Ok(Stepped::Holding);
+    }
     // Compare against this election's snapshot. Replayed records are
     // recognized through the receiving stores' durable origin mappings.
     if needs_compute(ws).await? {
@@ -1233,8 +1323,27 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
             "SELECT db, id FROM change_records WHERE state = 'closed' AND answer IS NOT NULL"
         ).fetch_all(&pool).await?;
         pool.close().await;
-        let completion = Completion { return_term: returning.since_term, databases: completion_digests(records) };
-        let signed = sender.complete(&primary, &completion).await.context("the return completion was not acknowledged")?;
+        let completion = Completion {
+            return_term: returning.since_term,
+            databases: completion_digests(records),
+            retries_exhausted: retry.rounds >= COMPLETION_REBASE_LIMIT,
+        };
+        let signed = match sender.complete(&primary, &completion).await {
+            Ok(signed) => signed,
+            Err(error) if completion_mismatch(&error) => {
+                if completion.retries_exhausted {
+                    retry.reported = true;
+                } else {
+                    if !reset_comparison(ws, local, &wanted, &context, true).await? {
+                        return Ok(Stepped::Holding);
+                    }
+                    retry.rounds += 1;
+                }
+                super::role::write_private(&retry_path, &serde_json::to_vec(&retry)?)?;
+                return Ok(Stepped::Holding);
+            }
+            Err(error) => return Err(error.context("the return completion was not acknowledged")),
+        };
         let key = a.nodes.iter().find(|n| n.name == primary).map(|n| n.public_key.clone()).unwrap_or_default();
         let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&key, local.instance, &signed)
             .map_err(|e| anyhow::anyhow!("the return acknowledgement does not verify: {e}"))?;

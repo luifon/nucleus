@@ -134,33 +134,147 @@ pub fn transcript_machine(path: &Path, session_id: &str) -> Option<String> {
     })
 }
 
-/// The explicit transcript owner takes precedence over machine-local run
-/// logs. A shared workspace path provides no evidence of ownership.
-pub fn local_transcript(path: &Path, session: &str, machine: Option<&str>, starts: &std::collections::HashSet<String>) -> Option<bool> {
-    transcript_machine(path, session)
-        .map(|owner| machine == Some(owner.as_str()))
-        .or_else(|| starts.contains(session).then_some(true))
+/// Ownership is a condition of reviewing a shared transcript folder.
+/// In standalone and private-folder configurations the local filesystem
+/// establishes which machine found the transcript.
+pub struct TranscriptOwnership {
+    shared: bool,
+    projects: PathBuf,
+    machine: String,
+    starts: std::collections::HashSet<String>,
 }
 
-/// Count transcripts for which this machine has neither an index row nor
-/// a recorded start. Needs-you presents the count as one daily item.
-pub async fn unowned_transcripts(workspace_root: &Path) -> Result<i64> {
-    let Ok(entries) = std::fs::read_dir(transcripts_dir(workspace_root)) else { return Ok(0) };
-    let pool = open_read_only(workspace_root).await?;
-    let machine = machine(workspace_root, pool.as_ref()).await?;
-    let known: std::collections::HashSet<String> = match pool {
-        Some(pool) => sqlx::query_scalar("SELECT session_id FROM indexed_sessions").fetch_all(&pool).await?.into_iter().collect(),
-        None => Default::default(),
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum OwnershipDecision {
+    Assigned(String),
+    Dismissed,
+}
+
+impl TranscriptOwnership {
+    pub fn load(workspace: &Path) -> Result<Self> {
+        let (swarm, machine, _) = crate::config::load_swarm(workspace)?;
+        let shared = swarm.enabled && swarm.transcripts_shared;
+        Ok(Self {
+            shared,
+            projects: crate::instance::claude_projects_dir(workspace),
+            machine,
+            starts: if shared { load_session_starts(workspace) } else { Default::default() },
+        })
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    pub fn local(&self, path: &Path, session: &str, indexed_owner: Option<&str>) -> Option<bool> {
+        if !self.shared {
+            return Some(true);
+        }
+        let read = self.marker(session).and_then(|marker| {
+            match std::fs::read(marker) {
+                Ok(bytes) => Ok(Some(serde_json::from_slice::<OwnershipDecision>(&bytes)?)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        });
+        match read {
+            Ok(Some(OwnershipDecision::Assigned(owner))) => Some(owner == self.machine),
+            Ok(Some(OwnershipDecision::Dismissed)) => Some(false),
+            Ok(None) => transcript_machine(path, session)
+                .or_else(|| indexed_owner.map(String::from))
+                .map(|owner| owner == self.machine)
+                .or_else(|| self.starts.contains(session).then_some(true)),
+            Err(error) => {
+                tracing::warn!(%session, %error, "could not read transcript ownership");
+                None
+            }
+        }
+    }
+
+    fn marker(&self, session: &str) -> Result<PathBuf> {
+        anyhow::ensure!(
+            !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid session ID"
+        );
+        Ok(self.projects.join(".nucleus-transcript-owners").join(session))
+    }
+}
+
+pub(crate) async fn indexed_owners(pool: &SqlitePool) -> Result<HashMap<String, (PathBuf, Option<String>)>> {
+    let has_machine: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('indexed_sessions') WHERE name = 'machine')")
+        .fetch_one(pool).await?;
+    let column = if has_machine { "machine" } else { "NULL" };
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT session_id, path, {column} FROM indexed_sessions"
+    )).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(id, path, owner)| (id, (path.into(), owner))).collect())
+}
+
+pub async fn unowned_sessions(workspace: &Path) -> Result<Vec<String>> {
+    let ownership = TranscriptOwnership::load(workspace)?;
+    if !ownership.shared {
+        return Ok(Vec::new());
+    }
+    let mut sessions = match open_read_only(workspace).await? {
+        Some(pool) => indexed_owners(&pool).await?,
+        None => HashMap::new(),
     };
-    let starts = load_session_starts(workspace_root);
-    let count = entries.flatten().filter(|entry| {
-        let path = entry.path();
-        path.extension().is_some_and(|ext| ext == "jsonl")
-            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|id| {
-                !known.contains(id) && local_transcript(&path, id, machine.as_deref(), &starts).is_none()
-            })
-    }).count();
-    Ok(i64::try_from(count)?)
+    match std::fs::read_dir(&ownership.projects) {
+        Ok(dirs) => {
+            for dir in dirs {
+                let dir = dir?;
+                if !dir.file_type()?.is_dir() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(dir.path())? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+                        continue;
+                    }
+                    if let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) {
+                        let indexed = sessions.entry(id.to_owned()).or_insert_with(|| (path.clone(), None));
+                        if !indexed.0.exists() {
+                            indexed.0 = path;
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut unknown: Vec<_> = sessions.into_iter().filter_map(|(id, (path, owner))| {
+        ownership.local(&path, &id, owner.as_deref()).is_none().then_some(id)
+    }).collect();
+    unknown.sort_unstable();
+    Ok(unknown)
+}
+
+pub async fn resolve_ownership(workspace: &Path, session: &str, decision: OwnershipDecision) -> Result<()> {
+    use std::io::Write;
+    let ownership = TranscriptOwnership::load(workspace)?;
+    anyhow::ensure!(ownership.shared, "transcript ownership is assigned only with shared swarm transcripts");
+    let marker = ownership.marker(session)?;
+    if let OwnershipDecision::Assigned(machine) = &decision {
+        anyhow::ensure!(
+            !machine.is_empty() && machine.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid machine name"
+        );
+    }
+    anyhow::ensure!(unowned_sessions(workspace).await?.iter().any(|id| id == session), "this session does not await ownership");
+    let parent = marker.parent().context("ownership folder missing")?;
+    std::fs::create_dir_all(parent)?;
+    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    staging.write_all(&serde_json::to_vec(&decision)?)?;
+    staging.as_file().sync_all()?;
+    staging.persist_noclobber(marker)?;
+    Ok(())
+}
+
+/// Count transcripts for which ownership is still unresolved.
+pub async fn unowned_transcripts(workspace_root: &Path) -> Result<i64> {
+    Ok(i64::try_from(unowned_sessions(workspace_root).await?.len())?)
 }
 
 /// This database and its migrations (ADR-043).
@@ -324,7 +438,7 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
     let mut stats = UpdateStats::default();
     let dir = transcripts_dir(workspace_root);
     let agent_map = load_agent_map(workspace_root);
-    let starts = load_session_starts(workspace_root);
+    let ownership = TranscriptOwnership::load(workspace_root)?;
     let owner = match machine(workspace_root, Some(pool)).await? {
         Some(id) => id,
         None => {
@@ -338,6 +452,24 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
             machine(workspace_root, Some(pool)).await?.context("session index machine ID missing")?
         }
     };
+
+    // Rows from before migration 3 keep their text, including when the
+    // transcript has since expired. A shared directory requires evidence
+    // or an explicit assignment before its legacy rows acquire an owner.
+    if ownership.shared {
+        let legacy: Vec<(String, String)> = sqlx::query_as(
+            "SELECT session_id, path FROM indexed_sessions WHERE machine IS NULL",
+        ).fetch_all(pool).await?;
+        for (id, path) in legacy {
+            if ownership.local(Path::new(&path), &id, None) == Some(true) {
+                sqlx::query("UPDATE indexed_sessions SET machine = ?1 WHERE session_id = ?2 AND machine IS NULL")
+                    .bind(&owner).bind(id).execute(pool).await?;
+            }
+        }
+    } else {
+        sqlx::query("UPDATE indexed_sessions SET machine = ?1 WHERE machine IS NULL")
+            .bind(&owner).execute(pool).await?;
+    }
 
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
@@ -367,10 +499,11 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
         .bind(&session_id)
         .fetch_optional(pool)
         .await?;
-        if existing.as_ref().is_some_and(|(old_mtime, old_size, machine)| {
-            machine.as_deref().is_some_and(|id| id != owner)
-                || (*old_mtime, *old_size) == (mtime, size)
-        }) {
+        let indexed_owner = existing.as_ref().and_then(|(_, _, machine)| machine.as_deref());
+        if ownership.local(&path, &session_id, indexed_owner) != Some(true) {
+            continue;
+        }
+        if existing.as_ref().is_some_and(|(old_mtime, old_size, _)| (*old_mtime, *old_size) == (mtime, size)) {
             stats.skipped_unchanged += 1;
             continue;
         }
@@ -393,9 +526,6 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
             }
         };
         let cwd = start_cwd(&path);
-        if existing.is_none() && local_transcript(&path, &session_id, Some(&owner), &starts) != Some(true) {
-            continue;
-        }
         let agent = agent_map.get(&session_id).cloned();
         let eligible = is_substantive(&turns, agent.as_deref());
         let session_ts = chrono::DateTime::from_timestamp(mtime, 0)
@@ -434,7 +564,8 @@ pub async fn update_index(pool: &SqlitePool, workspace_root: &Path) -> Result<Up
                 path=excluded.path, agent=excluded.agent, mtime=excluded.mtime,
                 size=excluded.size, eligible=excluded.eligible,
                 turn_count=excluded.turn_count, indexed_at=excluded.indexed_at,
-                start_cwd=COALESCE(excluded.start_cwd, indexed_sessions.start_cwd)",
+                start_cwd=COALESCE(excluded.start_cwd, indexed_sessions.start_cwd),
+                machine=excluded.machine",
         )
         .bind(&session_id)
         .bind(path.to_string_lossy().as_ref())
@@ -602,10 +733,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("ws");
         std::fs::create_dir_all(workspace.join("memory")).unwrap();
-        // Redirect HOME so transcripts_dir lands inside the tempdir.
-        // (Safe: tests in this module run in-process; the var is only read
-        // by transcripts_dir at call time.)
-        unsafe { std::env::set_var("HOME", tmp.path()) };
+        std::fs::write(workspace.join("nucleus.toml"), "[instance]
+test = true
+").unwrap();
         let dir = transcripts_dir(&workspace);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -618,7 +748,6 @@ mod tests {
         let logs = workspace.join("memory/logs/test");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join("runs.jsonl"), concat!(
-            "{\"session_id\":\"aaaa-real\",\"agent\":\"terminal\",\"started_session\":true}\n",
             "{\"session_id\":\"bbbb-junk\",\"agent\":\"terminal\",\"started_session\":true}\n",
         )).unwrap();
 
@@ -677,7 +806,33 @@ mod tests {
         std::fs::write(dir.join("unowned-two.jsonl"), substantive).unwrap();
         let source = crate::needs_you::sources::UnownedTranscripts { workspace_root: workspace.clone() };
         let pending = crate::needs_you::Source::pending(&source).await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(unowned_transcripts(&workspace).await.unwrap(), 2);
+        assert!(pending.is_empty());
+        assert_eq!(unowned_transcripts(&workspace).await.unwrap(), 0);
     }
+    #[tokio::test]
+    async fn a_legacy_row_without_evidence_needs_an_owner_in_a_shared_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path();
+        std::fs::create_dir(workspace.join("memory")).unwrap();
+        std::fs::write(workspace.join("nucleus.toml"), "[instance]\ntest = true\n[swarm]\nenabled = true\ntranscripts_shared = true\n").unwrap();
+        let dir = transcripts_dir(workspace);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let pool = open(workspace).await.unwrap();
+        sqlx::query("INSERT INTO indexed_sessions (session_id, path, mtime, size, eligible, turn_count, indexed_at)
+            VALUES ('legacy', ?1, 0, 0, 1, 0, '')")
+            .bind(path.to_string_lossy().as_ref()).execute(&pool).await.unwrap();
+        assert_eq!(unowned_sessions(workspace).await.unwrap(), ["legacy"]);
+        std::fs::write(dir.join("dismissed.jsonl"), "").unwrap();
+        resolve_ownership(workspace, "dismissed", OwnershipDecision::Dismissed).await.unwrap();
+        let (_, node, _) = crate::config::load_swarm(workspace).unwrap();
+        resolve_ownership(workspace, "legacy", OwnershipDecision::Assigned(node.clone())).await.unwrap();
+        assert!(unowned_sessions(workspace).await.unwrap().is_empty());
+        update_index(&pool, workspace).await.unwrap();
+        let owner: String = sqlx::query_scalar("SELECT machine FROM indexed_sessions WHERE session_id='legacy'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(owner, node);
+    }
+
 }

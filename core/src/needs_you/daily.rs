@@ -379,7 +379,7 @@ mod tests {
         let swarm = || {
             vec![
                 Entry::new(Pending::Swarm { state: "SWARM NOTICE".into() }),
-                Entry::new(Pending::SwarmReturn { id: 9, records: 2, kept: 1 }),
+                Entry::new(Pending::SwarmReturn { id: 9, records: 2, kept: 1, problems: Vec::new() }),
             ]
         };
         let only: Vec<Box<dyn Source>> = vec![Box::new(Fixed(swarm()))];

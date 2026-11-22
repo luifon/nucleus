@@ -1027,6 +1027,42 @@ async fn verified_clone(
     audit_return_state(&paths[to]).await;
 }
 
+struct ThreeNodeSender<'a> {
+    direct: Sim,
+    missing_receipt: Option<&'a Mutex<bool>>,
+}
+
+#[async_trait::async_trait]
+impl Sender for ThreeNodeSender<'_> {
+    async fn send(&self, primary: &str, record: &ChangeRecord) -> anyhow::Result<wire::Signed> {
+        self.direct.send(primary, record).await
+    }
+
+    async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
+        self.direct.take_over(primary).await
+    }
+
+    async fn complete(&self, primary: &str, completion: &changes::Completion) -> anyhow::Result<wire::Signed> {
+        let ws = &self.direct.nodes.iter().find(|(node, _)| node == primary).unwrap().1;
+        if let Some(loss) = self.missing_receipt {
+            if let Some(db) = completion.databases.keys().next() {
+                let already_lost = std::mem::replace(&mut *loss.lock().unwrap(), true);
+                if !already_lost {
+                    let pool = crate::db::open(&ws.join("memory").join(db)).await?;
+                    let deleted = sqlx::query("DELETE FROM swarm_return_receipts WHERE rowid IN
+                        (SELECT rowid FROM swarm_return_receipts WHERE node = ?1 AND term = ?2 LIMIT 1)")
+                        .bind(&self.direct.from).bind(completion.return_term as i64).execute(&pool).await?;
+                    assert_eq!(deleted.rows_affected(), 1, "the promoted node has lost a confirmed receipt");
+                    pool.close().await;
+                }
+            }
+        }
+        changes::serve_completion(ws, &self.direct.from, completion.clone()).await.map_err(|(status, message)| {
+            anyhow::Error::new(crate::node::client::NodeAnswered { node: primary.into(), status, message })
+        })
+    }
+}
+
 async fn settle_three(
     paths: &[PathBuf; 3],
     names: &[&str; 3],
@@ -1034,6 +1070,7 @@ async fn settle_three(
     max: usize,
     crash: Option<(usize, changes::EndStep)>,
     unavailable: Option<usize>,
+    missing_receipt: Option<&Mutex<bool>>,
 ) -> bool {
     use super::super::agent::{self, Action};
     if state::returning(&paths[primary]).unwrap().is_some() {
@@ -1060,13 +1097,12 @@ async fn settle_three(
         }
         let ws = &paths[i];
         if state::returning(ws).unwrap().is_some() {
-            let sender = Sim {
-                nodes: names
-                    .iter()
-                    .zip(paths)
-                    .map(|(n, p)| (n.to_string(), p.clone()))
-                    .collect(),
-                from: names[i].into(),
+            let sender = ThreeNodeSender {
+                direct: Sim {
+                    nodes: names.iter().zip(paths).map(|(n, p)| (n.to_string(), p.clone())).collect(),
+                    from: names[i].into(),
+                },
+                missing_receipt: missing_receipt.filter(|_| i == 0),
             };
             let pool = super::super::store::open(ws).await.unwrap();
             sqlx::query("UPDATE change_records SET attempted_at=NULL WHERE state!='closed'")
@@ -1294,6 +1330,7 @@ async fn three_node_history(seed: u64) {
         changes::EndStep::Cleared,
     ][(seed % 3) as usize];
     let mut crashed = false;
+    let missing_receipt = Mutex::new(false);
     for _ in 0..20 {
         if settle_three(
             &paths,
@@ -1302,6 +1339,7 @@ async fn three_node_history(seed: u64) {
             1 + rng.next(5) as usize,
             Some((0, boundary)),
             (seed % 2 == 0).then_some(1),
+            (seed == 1).then_some(&missing_receipt),
         )
         .await
         {
@@ -1313,6 +1351,9 @@ async fn three_node_history(seed: u64) {
         crashed,
         "seed {seed}: the real return end reached its crash boundary"
     );
+    if seed == 1 {
+        assert!(*missing_receipt.lock().unwrap());
+    }
     if seed % 2 == 0 {
         assert_eq!(scalar(&paths[2].join("memory/whatsapp.db"), &format!(
             "SELECT COUNT(*) FROM outbound_queue WHERE body='older-third-node-base-{seed}' AND status='sent'"
@@ -1329,7 +1370,7 @@ async fn three_node_history(seed: u64) {
     sql(&paths[0].join("memory/whatsapp.db"),&[&format!("INSERT INTO outbound_queue(target,body,source,enqueued_at,status) VALUES('t','{fresh}','s','now','pending')")]).await;
     tokens.push(fresh);
     for _ in 0..30 {
-        settle_three(&paths, &names, 0, 1 + rng.next(5) as usize, None, None).await;
+        settle_three(&paths, &names, 0, 1 + rng.next(5) as usize, None, None, None).await;
     }
     let final_primary = 0;
     for (i, ws) in paths.iter().enumerate() {

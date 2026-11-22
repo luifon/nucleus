@@ -249,6 +249,17 @@ crate::migrate::Migration {
         body TEXT NOT NULL, queued_at INTEGER NOT NULL, outbound_id INTEGER NOT NULL
     ); CREATE TABLE operator_events (event_key TEXT PRIMARY KEY, body TEXT NOT NULL, at_wall INTEGER NOT NULL)"),
 },
+crate::migrate::Migration {
+    version: 14,
+    name: "adr049-s11-return-projection",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE returns ADD COLUMN active_here INTEGER NOT NULL DEFAULT 1;
+         ALTER TABLE returns ADD COLUMN acknowledged INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE returns ADD COLUMN completion_problem TEXT;
+         UPDATE returns SET acknowledged = 1 WHERE term IS NOT NULL AND closed_at IS NOT NULL;
+         CREATE TABLE return_projection (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), term INTEGER NOT NULL)",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

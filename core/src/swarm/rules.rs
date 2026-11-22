@@ -408,6 +408,9 @@ pub const EVERY_DB: &[TableRule] = &[
     r("*", ALIASES_TABLE, Rule::PrimaryWins, "all origins that name a shared row, cloned with it"),
     r("*", super::changes::RECEIPTS, Rule::PrimaryWins, "completion receipts travel with the primary's shared database"),
     r("*", super::changes::TRANSFERS, Rule::PrimaryWins, "transfer journals travel with their head rows"),
+    r("*", "swarm_return_holds", Rule::PrimaryWins, "waiting records travel with the owning databases"),
+    r("*", "swarm_return_ends", Rule::PrimaryWins, "a completed return stays closed when its data is cloned"),
+    r("*", super::changes::TRANSFER_ISSUES, Rule::PrimaryWins, "incomplete object transfers stay attached to their return"),
     r("*", ORIGINS_TABLE, Rule::PrimaryWins, "each node's own record of where the rows it applied came from; a record carries its row's origin"),
     r("*", super::agent::DECISIONS_TABLE, Rule::PrimaryWins, "the primary's decisions of held records, cloned with the rows they changed; never sent back"),
 ];

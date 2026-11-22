@@ -1006,9 +1006,9 @@ impl Source for SwarmReturns {
 
     async fn pending(&self) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
-        for (id, node, opened_at, records, kept) in crate::swarm::agent::waiting_returns(&self.workspace_root).await? {
+        for (id, node, opened_at, records, kept, problems) in crate::swarm::agent::waiting_returns(&self.workspace_root).await? {
             let since = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(opened_at).map(|t| t.to_rfc3339()).unwrap_or_default();
-            out.push(Entry::new(Pending::SwarmReturn { id, records, kept }).with_source_text(node).since(since));
+            out.push(Entry::new(Pending::SwarmReturn { id, records, kept, problems }).with_source_text(node).since(since));
         }
         Ok(out)
     }
@@ -1066,8 +1066,46 @@ pub struct SwarmProblems { pub workspace_root: PathBuf }
 impl Source for SwarmProblems {
     fn name(&self)->&'static str { "swarm" }
     async fn pending(&self)->Result<Vec<Entry>> {
-        Ok(crate::swarm::notices::pending(&self.workspace_root)?.into_iter().map(|p|
-            Entry::new(Pending::Swarm { state: p.text }).with_source_text(p.node)
-        ).collect())
+        let notices = crate::swarm::notices::pending(&self.workspace_root)?;
+        let detailed_returns = if notices.iter().any(|notice| notice.kind == "blocked") {
+            crate::swarm::agent::waiting_returns(&self.workspace_root).await?
+                .into_iter().map(|item| item.0).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        Ok(notices.into_iter().filter(|notice| !return_already_listed(notice, &detailed_returns))
+            .map(|notice| Entry::new(Pending::Swarm { state: notice.text }).with_source_text(notice.node))
+            .collect())
     }
+}
+
+fn return_already_listed(
+    notice: &crate::swarm::notices::Pending,
+    detailed: &std::collections::HashSet<i64>,
+) -> bool {
+    if notice.kind != "blocked" {
+        return false;
+    }
+    notice.key.strip_prefix(&format!("swarm:blocked:{}:", notice.node))
+        .and_then(|key| key.split_once('-'))
+        .and_then(|(term, _)| term.parse().ok())
+        .is_some_and(|term| detailed.contains(&crate::swarm::agent::stable_return_id(&notice.node, term)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_detailed_return_replaces_only_the_notice_for_the_same_return() {
+    let detailed = [crate::swarm::agent::stable_return_id("node-a", 5)].into_iter().collect();
+    let mut notice = crate::swarm::notices::Pending {
+        key: "swarm:blocked:node-a:5-100".into(),
+        kind: "blocked",
+        node: "node-a".into(),
+        text: "return is blocked".into(),
+    };
+    assert!(return_already_listed(&notice, &detailed));
+    notice.key = "swarm:blocked:node-a:6-101".into();
+    assert!(!return_already_listed(&notice, &detailed));
+    notice.key = "swarm:blocked:node-a:5-100".into();
+    notice.kind = "action";
+    assert!(!return_already_listed(&notice, &detailed));
 }

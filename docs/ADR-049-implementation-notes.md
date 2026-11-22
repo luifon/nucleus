@@ -13416,3 +13416,71 @@ All builds used the separate worktree target, three Cargo jobs, incremental
 compilation off and offline dependencies; tests used at most three threads.
 There was one build or test run at a time, after the disk-space check.
 No live instance, launchd job, outside service or phone was changed or contacted.
+
+## Package S11, second fix round
+
+[ADR-049 §2.4](ADR-049-the-swarm.md) says, “The vault, the private skills
+tree and the Claude memory folder are files with several writers. They sync
+with the existing file-sync tool (ADR-047 §5).” Set
+`[swarm] transcripts_shared = true` only when the Claude projects directory
+itself is shared. The default is false. With swarm off, session search and
+review use the machine's own transcripts as before. With swarm on and
+private transcript folders, the index stamps its configured node name,
+including for operator-started sessions. Upgrading assigns legacy unstamped
+index rows to the machine that holds that private index on the next index
+refresh. A standalone index uses its existing persistent local identifier.
+
+In a shared folder, a legacy row acquires an owner only from session-start
+evidence or an explicit operator assignment. An ambiguous row remains
+unassigned and its indexed text is retained. Its age, path and presence in
+one or more old indexes cannot establish ownership. The daily needs-you
+line points to the terminal commands
+`nucleus session-search --unowned`, `--assign SESSION MACHINE` and
+`--dismiss SESSION`. The assigned or dismissed status travels through the
+same shared projects folder. The operator supplies the configured node name
+when assigning a session.
+
+The returning node reuses its serving-node comparison when the receipt
+digest is refused. It takes fresh signed takeover hashes and sends its
+comparison again, using existing origin and mapping data to recognize
+records the new primary already has. It does this at most three times for
+the same serving term. The primary records a completion problem on that
+return when the bound is reached. The operator can investigate with
+`nucleus swarm return list` and resume on the returning node with
+`nucleus swarm return retry-completion`.
+
+Held records travel with the objects' shared databases, and the serving
+node projects the holds and completion markers before asking for decisions.
+The node and return term give new returns the same item ID on every
+primary. An old local record remains in the local journal when the
+serving term changes and the new shared copy supplies no evidence for it.
+If a node serves from an older clone, authenticated resends can restore
+holds whose shared update had not reached that node.
+
+A child without a parent reference waits with that reason. A run or other
+object that can be added whole without a certain base offers an object
+decision on its head. Its members follow that decision. Kept changes list
+the child rows as well as the head. A missing document part or approving
+review leaves that object hidden. The return's item names what is
+missing. The returning node's archived original remains available under
+the return retention setting. A final run keeps its terminal stage after
+the return has made it visible. A resumed decision writes its shared
+inverse before applying the action. After an undo and a replacement
+decision, an already acknowledged return closes without requiring a
+second signal. Panicking or cancelled agent steps release their claim.
+
+| Store | Table | Rule | Reason |
+|---|---|---|---|
+| * | `swarm_return_holds` | primary wins | Held records are part of the serving data and move with their owning databases. |
+| * | `swarm_return_ends` | primary wins | Markers prevent a later primary from projecting stale holds of an ended return. |
+| * | `swarm_return_transfer_issues` | primary wins | Details of incomplete transfers remain attached to the original return. |
+
+The Linux workspace suite passed 2,779 tests with 28 intentional ignores,
+including both normal-count return properties and the integration suites.
+Before the fixes, the targeted runs reproduced failures in ownership,
+completion after receipt loss, transferred holds, incomplete documents,
+parentless rows, no-base choices and decision recovery. Six mutations
+failed their tests, including a correctly signed acknowledgement for the
+wrong serving term and publication while a record was still held. The
+host-preserving test fixture restricted TCP to loopback so tests of
+root-owned pinned tools could run against their local fakes.

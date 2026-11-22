@@ -710,15 +710,22 @@ pub async fn run_session_reviews(
     model: &dyn KnowledgeModel,
 ) -> Vec<String> {
     let own = crate::session_index::transcripts_dir(ws);
-    let index = match crate::session_index::open_read_only(ws).await {
-        Ok(index) => index,
-        Err(err) => return vec![format!("session reviews: cannot read the local session index: {err:#}")],
-    };
-    let machine = match crate::session_index::machine(ws, index.as_ref()).await {
-        Ok(machine) => machine,
+    let ownership = match crate::session_index::TranscriptOwnership::load(ws) {
+        Ok(ownership) => ownership,
         Err(err) => return vec![format!("session reviews: cannot identify this machine: {err:#}")],
     };
-    let local_starts = crate::session_index::load_session_starts(ws);
+    let owners = if ownership.is_shared() {
+        match crate::session_index::open_read_only(ws).await {
+            Ok(Some(pool)) => match crate::session_index::indexed_owners(&pool).await {
+                Ok(owners) => owners,
+                Err(err) => return vec![format!("session reviews: cannot read transcript owners: {err:#}")],
+            },
+            Ok(None) => std::collections::HashMap::new(),
+            Err(err) => return vec![format!("session reviews: cannot read the local session index: {err:#}")],
+        }
+    } else {
+        std::collections::HashMap::new()
+    };
     let found = super::repo_sessions::discover(projects_root, Some(&own), profiles).await;
     // Folders Nucleus's own workers run in, and the ones the operator
     // listed, by path (review M3): their sessions are never his.
@@ -728,7 +735,7 @@ pub async fn run_session_reviews(
         .filter(|t| {
             let c = t.cwd.canonicalize().unwrap_or_else(|_| t.cwd.clone());
             !excluded.iter().any(|d| c.starts_with(d))
-                && crate::session_index::local_transcript(&t.path, &t.session_id, machine.as_deref(), &local_starts) == Some(true)
+                && ownership.local(&t.path, &t.session_id, owners.get(&t.session_id).and_then(|(_, owner)| owner.as_deref())) == Some(true)
         })
         .collect();
     let quiet_before = chrono::Utc::now().timestamp() - i64::from(cfg.session_review_idle_mins) * 60;
@@ -1108,9 +1115,6 @@ mod tests {
         area.workdir = Some(folder.to_string_lossy().into_owned());
         let root = d.path().join("projects");
         std::fs::create_dir_all(root.join("g")).unwrap();
-        let runner = d.path().join("memory/logs/test");
-        std::fs::create_dir_all(&runner).unwrap();
-        std::fs::write(runner.join("runs.jsonl"), rec(serde_json::json!({"session_id": "55555555-eeee", "started_session": true}))).unwrap();
         std::fs::write(
             root.join("g/55555555-eeee.jsonl"),
             rec(serde_json::json!({"type":"user","cwd": folder, "message":{"content":"Keep the weekly list short please."}})),

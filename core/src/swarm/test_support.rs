@@ -30,15 +30,20 @@ pub const PRIMARY: Gate = Gate::Primary { remaining: Duration::from_secs(55) };
 /// stored answer for `gate`. `extra` is appended as is (other tables of a
 /// test's settings).
 pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
+    set_named_gate(ws, gate, "node-a", "", extra);
+}
+
+/// A control-permit fixture with the caller's node name and swarm settings.
+pub fn set_named_gate(ws: &Path, gate: Gate, node: &str, swarm_extra: &str, extra: &str) {
     let der = SigningKey::generate().unwrap();
     let k = SigningKey::from_pkcs8(&der).unwrap();
     let enabled = gate != Gate::Off;
     let toml = format!(
-        "[swarm]\nenabled = {enabled}\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n{extra}",
+        "[swarm]\nenabled = {enabled}\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n{swarm_extra}\n[nodes]\nname = {node:?}\n[instance]\ntest = true\n{extra}",
         k.public_key_b64()
     );
     std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
-    store_answer_signed(ws, gate, &k);
+    store_answer_signed(ws, gate, &k, node);
 }
 
 /// Store only the answer for `gate` (node `node-a`, test kind), signed by a
@@ -47,29 +52,29 @@ pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
 pub fn store_answer(ws: &Path, gate: Gate) -> String {
     let der = SigningKey::generate().unwrap();
     let k = SigningKey::from_pkcs8(&der).unwrap();
-    store_answer_signed(ws, gate, &k);
+    store_answer_signed(ws, gate, &k, "node-a");
     k.public_key_b64()
 }
 
-fn store_answer_signed(ws: &Path, gate: Gate, k: &SigningKey) {
+fn store_answer_signed(ws: &Path, gate: Gate, k: &SigningKey, node: &str) {
     let _ = std::fs::remove_file(ws.join(super::ANSWER_FILE));
     let (primary, validity) = match gate {
         Gate::Off => return,
-        Gate::Primary { remaining } => (Some("node-a"), remaining),
+        Gate::Primary { remaining } => (Some(node), remaining),
         Gate::NotPrimary => (Some("node-b"), Duration::from_secs(60)),
         Gate::Names(n) => (Some(n), Duration::from_secs(60)),
     };
     let c = SystemClock;
     let a = Answer {
         observations: Vec::new(), history: Vec::new(), push_receipts: Vec::new(),
-            to: "node-a".into(),
+            to: node.into(),
         seq: 1,
         instance_kind: InstanceKind::Test,
         primary: primary.map(String::from),
         term: 1,
         validity_ms: validity.as_millis() as u64,
         list_version: "v".into(),
-        nodes: vec![NodeKey { name: "node-a".into(), public_key: "a".into() }, NodeKey { name: "node-b".into(), public_key: "b".into() }],
+        nodes: vec![NodeKey { name: node.into(), public_key: "a".into() }, NodeKey { name: "node-b".into(), public_key: "b".into() }],
         as_of_wall: 0,
         note: None,
     };

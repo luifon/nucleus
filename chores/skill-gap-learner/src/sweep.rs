@@ -400,25 +400,20 @@ async fn run_pass_into(
         nucleus_core::skill_learner::filing::overlay_ledger(env.ws, &mut ledger_rows).await?;
     }
     let labels = source::labels(env.ws).await;
-    let local_runs = session_index::load_session_starts(env.ws);
     let index_sessions = match env.index {
         Some(p) => session_index::eligible_sessions(p).await?,
         None => Vec::new(),
     };
     let live_start = live_start(env.ws, env.now, !opts.dry_run).await?;
     let mut inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &index_sessions, live_start);
-    let machine = session_index::machine(env.ws, env.index).await?;
+    let ownership = session_index::TranscriptOwnership::load(env.ws)?;
     let owners: std::collections::HashMap<_, _> = index_sessions
         .iter()
         .map(|session| (session.session_id.as_str(), session.machine.as_deref()))
         .collect();
     let mut here = |c: &source::Candidate| {
-        let local = match owners.get(c.session_id.as_str()) {
-            Some(Some(owner)) => Some(machine.as_deref() == Some(*owner)),
-            // Legacy rows are already in this machine's private index.
-            Some(None) => Some(true),
-            None => session_index::local_transcript(&c.path, &c.session_id, machine.as_deref(), &local_runs),
-        };
+        let owner = owners.get(c.session_id.as_str()).copied().flatten();
+        let local = ownership.local(&c.path, &c.session_id, owner);
         match local {
             Some(true) => true,
             Some(false) => {
@@ -661,21 +656,18 @@ pub struct Waiting {
 pub async fn waiting(env: &Env<'_>) -> Result<Vec<Waiting>> {
     let ledger_rows = ledger::all(env.pool).await?;
     let labels = source::labels(env.ws).await;
-    let local_runs = session_index::load_session_starts(env.ws);
     let live_start = live_start(env.ws, env.now, false).await?;
     let inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &[], live_start);
     let mut out = Vec::new();
-    let machine = session_index::machine(env.ws, env.index).await?;
+    let ownership = session_index::TranscriptOwnership::load(env.ws)?;
     let owners = match env.index {
         Some(index) => session_index::eligible_sessions(index).await?,
         None => Vec::new(),
     };
     for c in inv.live.into_iter().filter(|c| c.source == Source::Transcript) {
-        let here = match owners.iter().find(|s| s.session_id == c.session_id) {
-            Some(s) => s.machine.as_deref().is_none_or(|owner| machine.as_deref() == Some(owner)),
-            None => session_index::local_transcript(&c.path, &c.session_id, machine.as_deref(), &local_runs) == Some(true),
-        };
-        if !here {
+        let owner = owners.iter().find(|s| s.session_id == c.session_id)
+            .and_then(|s| s.machine.as_deref());
+        if ownership.local(&c.path, &c.session_id, owner) != Some(true) {
             continue;
         }
         let path = c.path.clone();
@@ -892,8 +884,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_standalone_sweep_reviews_operator_sessions_without_a_runner_log() {
+        let w = world().await;
+        transcript(&w, "s-unowned", &[
+            user("release the build"), asst("Pushed it."),
+            user("no, run the tests first"), asst("Running them now."),
+        ], 10 * 86_400);
+        let fake = Fake::with(&[&reply(vec![])]);
+        let report = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
+        assert_eq!((report.unknown_machine, report.sessions, fake.prompts().len()), (0, 1, 1));
+        assert!(ledger::all(&w.pool).await.unwrap().contains_key("s-unowned"));
+    }
+
+    #[tokio::test]
     async fn the_sweep_skips_a_transcript_from_another_machine() {
         let w = world().await;
+        use nucleus_core::swarm::test_support::{PRIMARY, set_named_gate};
+        set_named_gate(&w.ws, PRIMARY, "node-a", "transcripts_shared = true", "");
         let first = |cwd: &std::path::Path| json!({"type": "user", "cwd": cwd, "message": {"role": "user", "content": "release the build"}}).to_string();
         let lines = |cwd: &std::path::Path| [first(cwd), asst("Pushed it."), user("no, you forgot to run the tests first"), asst("Running them now.")];
         transcript(&w, "s-foreign", &lines(&w.ws.with_file_name("other-node")), 10 * 86_400);
@@ -914,8 +921,11 @@ mod tests {
 
         // Both machines see the same file paths, but each keeps its own
         // index identity and review ledger.
-        b.ws = a.ws.clone();
         b.dir = a.dir.clone();
+        use nucleus_core::swarm::test_support::{PRIMARY, set_named_gate};
+        for (ws, node) in [(&a.ws, "machine-a"), (&b.ws, "machine-b")] {
+            set_named_gate(ws, PRIMARY, node, "transcripts_shared = true", "");
+        }
         let first = json!({"type": "user", "cwd": a.ws, "message": {"role": "user", "content": "release the build"}}).to_string();
         let lines = [first, asst("Pushed it."), user("no, run the tests first"), asst("Running them now.")];
         transcript(&a, "s-a", &lines, 10 * 86_400);

@@ -1223,3 +1223,42 @@ async fn the_property_over_random_cut_offs_and_returns() {
 
 #[path = "second_fix_tests.rs"]
 mod second_fix_tests;
+
+struct WrongCompletionTerm<'a> {
+    inner: Direct,
+    signer: &'a SigningKey,
+    public_key: String,
+}
+
+#[async_trait::async_trait]
+impl Sender for WrongCompletionTerm<'_> {
+    async fn send(&self, primary: &str, rec: &ChangeRecord) -> anyhow::Result<wire::Signed> {
+        self.inner.send(primary, rec).await
+    }
+
+    async fn take_over(&self, primary: &str) -> anyhow::Result<wire::Signed> {
+        self.inner.take_over(primary).await
+    }
+
+    async fn complete(&self, primary: &str, completion: &changes::Completion) -> anyhow::Result<wire::Signed> {
+        let signed = self.inner.complete(primary, completion).await?;
+        let mut ack: wire::ReturnAck = wire::open(&self.public_key, InstanceKind::Live, &signed).map_err(|error| anyhow::anyhow!("{error}"))?;
+        ack.primary_term += 1;
+        Ok(wire::seal(self.signer, &ack))
+    }
+}
+
+#[tokio::test]
+async fn a_signed_acknowledgement_for_another_term_cannot_end_a_return() {
+    let pair = Pair::new(50).await;
+    let ws = pair.p.path();
+    sql(&ws.join("memory/tasks.db"), &[&task_row("cccccccccccccccccccccccccccccccc", "done")]).await;
+    let sender = WrongCompletionTerm {
+        inner: direct(&pair),
+        signer: &pair.kq,
+        public_key: pair.kq.public_key_b64(),
+    };
+    let error = changes::step(ws, &pair.p_local(), &sender, 100).await.unwrap_err();
+    assert!(error.to_string().contains("acknowledgement names a different return"), "{error:#}");
+    assert!(state::returning(ws).unwrap().is_some());
+}

@@ -716,13 +716,13 @@ async fn h1_a_run_changed_on_both_sides_leaves_the_primarys_run_unchanged() {
         assert!(fake.briefs.lock().unwrap().is_empty());
         assert_eq!(family_dump(&db).await, before, "the primary's run, byte-identical");
         let kept = agent::kept_versions(ws).await.unwrap();
-        assert_eq!(kept.len(), 1, "the run's root row");
-        let f = &kept[0].facts;
+        assert_eq!(kept.len(), 4, "the run and every kept child change");
+        let f = &kept.iter().find(|entry| entry.table == "runs").unwrap().facts;
         assert_eq!((f["returning_state"].as_str(), f["primary_state"].as_str()), (Some("publishing"), Some("building")));
         assert_eq!((f["pushed_unrecorded"].as_bool(), f["pr_unrecorded"].as_bool(), f["clone"].as_str()), (Some(true), Some(true), Some("/clones/7")));
         let items = agent::waiting_returns(ws).await.unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!((items[0].3, items[0].4), (0, 1), "no record waits; one kept version");
+        assert_eq!((items[0].3, items[0].4), (0, 4), "no record waits; every kept change has evidence");
         agent::mark_seen(ws, items[0].0).await.unwrap();
         assert!(agent::waiting_returns(ws).await.unwrap().is_empty());
         // The returning node is answered: each record is closed.
@@ -773,8 +773,8 @@ async fn h1_a_run_only_on_the_returning_node_is_added_whole_and_blocked() {
                 swarm.close().await;
             }
         }
-        let completion = changes::Completion { return_term: 9, databases: changes::completion_digests(records) };
-        let incorrect = changes::Completion { return_term: 9, databases: Default::default() };
+        let completion = changes::Completion { return_term: 9, retries_exhausted: false, databases: changes::completion_digests(records) };
+        let incorrect = changes::Completion { return_term: 9, retries_exhausted: false, databases: Default::default() };
         assert!(changes::serve_completion(ws, "mac", incorrect).await.unwrap_err().1.contains("return-completion-mismatch"));
         let work = crate::work::store::open(ws).await.unwrap();
         assert!(crate::work::store::run(&work, 8).await.is_err());
@@ -1155,6 +1155,7 @@ async fn resume_transfer(ws: &Path, local: &Local, records: &[ChangeRecord]) {
     agent::step(ws, local, &Fake::default()).await.unwrap();
     let completion = changes::Completion {
         return_term: 9,
+        retries_exhausted: false,
         databases: changes::completion_digests(records.iter().map(|r| (r.db.clone(), r.id.clone()))),
     };
     changes::serve_completion(ws, "mac", completion).await.unwrap();
@@ -1280,4 +1281,240 @@ async fn returning_document_stays_hidden_until_its_parts_resume() {
         assert_eq!(rows(&path, "SELECT bytes, id FROM documents WHERE status = 'active'").await, vec![(4, document.into())]);
         assert_eq!(rows(&path, "SELECT part, hex(data) FROM document_parts ORDER BY part").await, vec![(0, "6162".into()), (1, "6364".into())]);
     }).await.expect("time limit");
+}
+
+#[tokio::test]
+async fn a_child_without_a_parent_reference_waits_for_the_operator() {
+    let (h, kd, kh) = work_primary().await;
+    let ws = h.path();
+    let local = permit_return(ws, &kd, &kh);
+    let rec = returning_record(
+        "work.db", "inbound_commands", json!({"msg_ref": "m1"}),
+        json!({"msg_ref": "m1", "item_key": "chat", "wa_row_id": 1, "state": "done",
+            "error": "taken by intake", "received_at": "now", "updated_at": "now"}), vec![],
+    );
+    agent::hold(ws, "mac", &rec).await.unwrap();
+    let stepped = step_q(ws, &local, &Fake::default()).await;
+    assert_eq!(stepped.to_operator, 1, "{stepped:?}");
+    let pool = crate::work::store::open(ws).await.unwrap();
+    let inserted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbound_commands WHERE msg_ref = 'm1'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(inserted, 0);
+}
+
+#[tokio::test]
+async fn matching_completion_is_refused_while_a_record_is_held() {
+    let (h, kd, kh) = work_primary().await;
+    let ws = h.path();
+    let local = permit_return(ws, &kd, &kh);
+    let pool = crate::db::open(&ws.join("memory/documents.db")).await.unwrap();
+    sqlx::query("CREATE TABLE documents (id TEXT PRIMARY KEY, status TEXT, ext TEXT, bytes INTEGER, sha256 TEXT)")
+        .execute(&pool).await.unwrap();
+    let document = "acac0f33-02b7-4533-ae50-c873c0f9a4de";
+    let empty_sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest([]));
+    let head = returning_record("documents.db", "documents", json!({"id": document}), json!({
+        "id": document, "status": "active", "ext": "pdf", "bytes": 0, "sha256": empty_sha
+    }), vec![]);
+    transfer_row(ws, &local, &head).await;
+    let mut rec = returning_record(
+        "work.db", "inbound_commands", json!({"msg_ref": "held"}),
+        json!({"msg_ref": "held", "item_key": "chat"}), vec![],
+    );
+    rec.operator_only = true;
+    assert_eq!(agent::hold(ws, "mac", &rec).await.unwrap(), agent::Held::Waiting);
+    let completion = changes::Completion {
+        return_term: 9,
+        retries_exhausted: false,
+        databases: changes::completion_digests([(head.db, head.id)]),
+    };
+    let (_, reason) = changes::serve_completion(ws, "mac", completion).await.unwrap_err();
+    assert!(reason.contains("return-still-held"), "{reason}");
+    let status: String = sqlx::query_scalar("SELECT status FROM documents WHERE id = ?1")
+        .bind(document).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, changes::TRANSFER_PENDING, "a refused completion cannot publish a transfer");
+}
+
+#[tokio::test]
+async fn a_missing_document_part_has_a_return_item() {
+    let (h, kd, kh) = primary(2);
+    let ws = h.path();
+    let local = permit_return(ws, &kd, &kh);
+    let documents = crate::db::open(&ws.join("memory/documents.db")).await.unwrap();
+    sqlx::query("CREATE TABLE documents (id TEXT PRIMARY KEY, status TEXT, ext TEXT, bytes INTEGER, sha256 TEXT)")
+        .execute(&documents).await.unwrap();
+    let document = "aaac0f33-02b7-4533-ae50-c873c0f9a4df";
+    let rec = returning_record("documents.db", "documents", json!({"id": document}), json!({
+        "id": document, "status": "active", "ext": "pdf", "bytes": 4, "sha256": "missing"
+    }), vec![]);
+    transfer_row(ws, &local, &rec).await;
+    let completion = changes::Completion {
+        return_term: 9,
+        retries_exhausted: false,
+        databases: changes::completion_digests([(rec.db.clone(), rec.id.clone())]),
+    };
+    changes::serve_completion(ws, "mac", completion).await.unwrap();
+    let waiting = agent::waiting_returns(ws).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].5, ["document is missing one or more valid payload parts"]);
+    let status: String = sqlx::query_scalar("SELECT status FROM documents WHERE id = ?1")
+        .bind(document).fetch_one(&documents).await.unwrap();
+    assert_ne!(status, "active");
+}
+
+#[tokio::test]
+async fn no_base_run_offers_one_decision_for_the_whole_object() {
+    let (h, kd, kh) = work_primary().await;
+    let ws = h.path();
+    let local = permit_return(ws, &kd, &kh);
+    let event = changes::RefVal {
+        column: "event_id".into(), target_db: "work.db".into(), target_table: "events".into(),
+        idents: vec![changes::Ident::Base { key: json!(2) }],
+    };
+    let mut head = returning_record("work.db", "runs", json!({"id": 8}), json!({
+        "id": 8, "event_id": 2, "stage": "reviewing", "repo": "acme/widget",
+        "title": "Returned run", "created_at": "now", "updated_at": "now"
+    }), vec![event]);
+    head.no_base = true;
+    let mut child = returning_record("work.db", "items", json!({"id": 12}), json!({
+        "id": 12, "run_id": 8, "seq": 1, "key": "build", "kind": "plan", "title": "Build",
+        "goal": "Build", "level": "hard", "state": "queued", "created_at": "now", "updated_at": "now"
+    }), vec![returning_ref("run_id", "work.db", "runs", json!(8))]);
+    child.no_base = true;
+    for rec in [&head, &child] {
+        agent::hold(ws, "mac", rec).await.unwrap();
+    }
+    step_q(ws, &local, &Fake::default()).await;
+    let offered = agent::open_records(ws).await.unwrap();
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(offered[0].id, head.id);
+    assert!(offered[0].options.contains(&Action::InsertAsNew));
+    agent::decide(ws, &head.id, Action::InsertAsNew).await.unwrap();
+    step_q(ws, &local, &Fake::default()).await;
+    let work = crate::work::store::open(ws).await.unwrap();
+    let member: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE id = 12 AND run_id = 8")
+        .fetch_one(&work).await.unwrap();
+    assert_eq!(member, 1);
+}
+
+async fn flush_and_copy_store(from: &Path, to: &Path) {
+    let pool = crate::db::open(from).await.unwrap();
+    let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(busy, 0, "the source snapshot still has outstanding writes");
+    pool.close().await;
+    std::fs::copy(from, to).unwrap();
+}
+
+#[tokio::test]
+async fn a_promoted_node_reads_shared_holds_and_their_end() {
+    let (old, kd, key_old) = work_primary().await;
+    let mac = key();
+    let (new, key_new) = node_ws("node-new", &kd, 0);
+    let nodes = [("homelab", &key_old), ("node-new", &key_new), ("mac", &mac)];
+    let switch = |ws: &Path, receiver, primary, term| {
+        role::store(ws, &stored(&kd, receiver, primary, term, &nodes)).unwrap();
+    };
+    switch(old.path(), "homelab", "homelab", 10);
+    let mut record = returning_record("work.db", "inbound_commands", json!({"msg_ref": "pending"}),
+        json!({"msg_ref": "pending", "item_key": "chat"}), vec![]);
+    record.operator_only = true;
+    assert_eq!(agent::hold(old.path(), "mac", &record).await.unwrap(), agent::Held::Waiting);
+    let old_db = old.path().join("memory/work.db");
+    let new_db = new.path().join("memory/work.db");
+    flush_and_copy_store(&old_db, &new_db).await;
+
+    switch(new.path(), "node-new", "node-new", 11);
+    let local = Local::load(new.path()).unwrap();
+    step_q(new.path(), &local, &Fake::default()).await;
+    let listed = agent::open_records(new.path()).await.unwrap();
+    assert_eq!(listed.iter().map(|item| &item.id).collect::<Vec<_>>(), [&record.id]);
+    let old_item = agent::waiting_returns(old.path()).await.unwrap();
+    let new_item = agent::waiting_returns(new.path()).await.unwrap();
+    assert_eq!(old_item[0].0, new_item[0].0, "the same return on the next primary");
+    agent::decide(new.path(), &record.id, Action::KeepPrimary).await.unwrap();
+    changes::serve(new.path(), "mac", record.clone()).await.unwrap();
+    let completion = changes::Completion {
+        return_term: 9,
+        retries_exhausted: false,
+        databases: changes::completion_digests([(record.db.clone(), record.id.clone())]),
+    };
+    changes::serve_completion(new.path(), "mac", completion).await.unwrap();
+    flush_and_copy_store(&new_db, &old_db).await;
+
+    switch(old.path(), "homelab", "homelab", 12);
+    let local = Local::load(old.path()).unwrap();
+    step_q(old.path(), &local, &Fake::default()).await;
+    assert!(agent::open_records(old.path()).await.unwrap().is_empty());
+    assert!(agent::waiting_returns(old.path()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stopped_decision_is_shared_before_its_forward_runs() {
+    let (dir, _, _) = primary(0);
+    let ws = dir.path();
+    learner_db_into(&[ws]).await;
+    let id = "a2".repeat(16);
+    let record = rec(&id, Op::Update, 1, Some(review(1, "theirs")));
+    agent::hold(ws, "mac", &record).await.unwrap();
+    let plan = agent::options(ws, &record, false).await.unwrap().into_iter()
+        .find(|plan| plan.action == Action::ApplyUpdate).unwrap();
+    let db = super::store::open(ws).await.unwrap();
+    sqlx::query("UPDATE held_records SET state='decided', action='apply-update',
+        decided_by='operator', forward=?2, inverse=?3 WHERE id=?1")
+        .bind(&id).bind(serde_json::to_string(&plan.forward).unwrap())
+        .bind(serde_json::to_string(&plan.inverse).unwrap()).execute(&db).await.unwrap();
+    db.close().await;
+    let local = Local::load(ws).unwrap();
+    step_q(ws, &local, &Fake::default()).await;
+    let pool = crate::skill_learner::open(ws).await.unwrap();
+    let recorded: Option<String> = sqlx::query_scalar("SELECT inverse FROM swarm_decisions WHERE record=?1")
+        .bind(&id).fetch_one(&pool).await.unwrap();
+    assert!(recorded.is_some());
+}
+
+#[tokio::test]
+async fn redeciding_an_acknowledged_return_after_undo_closes_it_again() {
+    let (dir, kd, kh) = primary(0);
+    let ws = dir.path();
+    learner_db_into(&[ws]).await;
+    let local = permit_return(ws, &kd, &kh);
+    let id = "e3".repeat(16);
+    let mut record = rec(&id, Op::Update, 1, Some(review(1, "theirs")));
+    record.return_term = Some(9);
+    record.operator_only = true;
+    agent::hold(ws, "mac", &record).await.unwrap();
+    agent::decide(ws, &id, Action::ApplyUpdate).await.unwrap();
+    changes::serve(ws, "mac", record.clone()).await.unwrap();
+    changes::serve_completion(ws, "mac", changes::Completion {
+        return_term: 9,
+        retries_exhausted: false,
+        databases: changes::completion_digests([(record.db, id.clone())]),
+    }).await.unwrap();
+    agent::undo(ws, &id).await.unwrap();
+    assert_eq!(agent::waiting_returns(ws).await.unwrap().len(), 1);
+    agent::decide(ws, &id, Action::KeepPrimary).await.unwrap();
+    assert_eq!(step_q(ws, &local, &Fake::default()).await.closed_returns, 1);
+    assert!(agent::waiting_returns(ws).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_returned_terminal_run_stays_terminal_after_completion() {
+    let (dir, kd, kh) = work_primary().await;
+    let ws = dir.path();
+    let local = permit_return(ws, &kd, &kh);
+    let event = changes::RefVal {
+        column: "event_id".into(), target_db: "work.db".into(), target_table: "events".into(),
+        idents: vec![changes::Ident::Base { key: json!(2) }],
+    };
+    let rec = returning_record("work.db", "runs", json!({"id": 8}), json!({
+        "id": 8, "event_id": 2, "stage": "merged", "repo": "acme/widget",
+        "title": "Returned run", "created_at": "now", "updated_at": "now"
+    }), vec![event]);
+    transfer_row(ws, &local, &rec).await;
+    let work = crate::work::store::open(ws).await.unwrap();
+    assert!(crate::work::store::run(&work, 8).await.is_err());
+    resume_transfer(ws, &local, &[rec]).await;
+    let run = crate::work::store::run(&work, 8).await.unwrap();
+    assert_eq!(run.stage, "merged");
+    assert!(run.failed_stage.is_none());
 }

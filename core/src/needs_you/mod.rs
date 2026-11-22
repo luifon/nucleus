@@ -238,7 +238,7 @@ pub enum Pending {
     /// primary are not marked seen (one line per return for its whole life,
     /// not per record or per agent run). The node's name is the entry's
     /// source text.
-    SwarmReturn { id: i64, records: i64, kept: i64 },
+    SwarmReturn { id: i64, records: i64, kept: i64, problems: Vec<String> },
     /// ADR-049 fix round of S11, M7: `windows` learner windows of other
     /// nodes were skipped in the last 7 days (refused by this node).
     LearnerSkipped { windows: i64 },
@@ -509,20 +509,27 @@ impl Pending {
             Pending::Swarm { ref state } => Written {
                 numbered: false, ..w(0, state.clone(), "open the swarm page on the primary and review this node".into(), "/swarm".into())
             },
-            Pending::SwarmReturn { id, records, kept } => Written {
+            Pending::SwarmReturn { id, records, kept, ref problems } => Written {
                 numbered: false,
                 ..w(
                     id,
                     if records > 0 {
                         format!(
-                            "{} of a node's return wait for your decision; the node stays returning until they are decided{}",
+                            "{} of a node's return wait for your decision; the node stays returning until they are decided{}{}",
                             plural(records, "record", "records"),
-                            if kept > 0 { format!("; {} of the returning node kept from the primary", plural(kept, "version", "versions")) } else { String::new() }
+                            if kept > 0 { format!("; {} of the returning node kept from the primary", plural(kept, "version", "versions")) } else { String::new() },
+                            if problems.is_empty() { String::new() } else { format!("; {}", problems.join(", ")) }
                         )
+                    } else if !problems.is_empty() {
+                        format!("a node's return needs review: {}", problems.join(", "))
                     } else {
                         format!("a node's return kept {} of the primary over the returning node's; read the facts", plural(kept, "version", "versions"))
                     },
-                    format!("nucleus swarm return list on the primary; decide a record with nucleus swarm return decide <record> <action>; after reading the kept versions, nucleus swarm return seen {id}"),
+                    if problems.is_empty() {
+                        format!("nucleus swarm return list on the primary; decide a record with nucleus swarm return decide <record> <action>; after reading the kept versions, nucleus swarm return seen {id}")
+                    } else {
+                        format!("run nucleus swarm return list on the primary for details; acknowledge reviewed transfer issues with nucleus swarm return seen {id}")
+                    },
                     "/swarm/returns".into(),
                 )
             },
@@ -540,7 +547,7 @@ impl Pending {
                 ..w(
                     0,
                     format!("{} await ownership evidence", plural(count, "transcript", "transcripts")),
-                    "check which machine started the sessions".into(),
+                    "run nucleus session-search --unowned, then use --assign SESSION MACHINE or --dismiss SESSION".into(),
                     "/needs-you".into(),
                 )
             },
