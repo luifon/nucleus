@@ -350,7 +350,10 @@ impl<'a> Layout<'a> {
     fn select_blocks(&self) -> Vec<(usize, usize, Vec<(bool, &'a str)>)> {
         let mut out = Vec::new();
         for (f, footer) in self.lines.iter().enumerate() {
-            if !footer.trim_start().starts_with(SELECT_FOOTER) {
+            // The footer is the screen's last non-blank line (review L2): an
+            // echoed message quoting the rows and the footer has more
+            // conversation below it.
+            if !footer.trim_start().starts_with(SELECT_FOOTER) || self.lines[f + 1..].iter().any(|l| !is_blank(l)) {
                 continue;
             }
             let mut end = f;

@@ -533,6 +533,19 @@ pub fn check_clones_dir(clones_dir: &Path, workspace_root: &Path) -> Result<()> 
     if wd.starts_with(&ws) {
         bail!("[work] clones_dir {} is inside the Nucleus checkout; choose a directory outside it", wd.display());
     }
+    // Review of the first real run, L6: never the file-system root, the
+    // home folder, a folder that holds the workspace, or a folder others
+    // can write (another user could plant a clone-shaped folder there).
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| canonical_lenient(Path::new(&h)));
+    if wd == Path::new("/") || home.as_deref() == Some(wd.as_path()) || ws.starts_with(&wd) {
+        bail!("[work] clones_dir {} is the file-system root, the home folder or a folder above the workspace; choose a folder of its own", wd.display());
+    }
+    if let Ok(m) = std::fs::metadata(&wd) {
+        use std::os::unix::fs::PermissionsExt;
+        if m.permissions().mode() & 0o002 != 0 {
+            bail!("[work] clones_dir {} can be written by other users; choose a folder only this user can write", wd.display());
+        }
+    }
     Ok(())
 }
 
@@ -3423,6 +3436,16 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         assert!(check_clones_dir(other.path(), ws.path()).is_ok());
         assert!(check_clones_dir(Path::new("relative"), ws.path()).is_err());
+        // Review L6: never `/`, the home folder, a folder above the
+        // workspace, or a world-writable folder.
+        assert!(check_clones_dir(Path::new("/"), ws.path()).is_err());
+        assert!(check_clones_dir(ws.path().parent().unwrap(), ws.path()).is_err());
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            assert!(check_clones_dir(Path::new(&h), ws.path()).is_err());
+        }
+        let open = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(open.path(), std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+        assert!(check_clones_dir(open.path(), ws.path()).is_err());
         assert_eq!(repo_dir(Path::new("/w"), "acme/widget"), PathBuf::from("/w/acme__widget"));
     }
 

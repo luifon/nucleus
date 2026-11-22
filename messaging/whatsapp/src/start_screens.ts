@@ -282,7 +282,8 @@ class Layout {
       return text !== "" && optionRow(text) === null ? { highlighted, col, text } : null;
     };
     this.lines.forEach((footer, f) => {
-      if (!footer.trimStart().startsWith(SELECT_FOOTER)) return;
+      // The footer is the screen's last non-blank line (review L2).
+      if (!footer.trimStart().startsWith(SELECT_FOOTER) || this.lines.slice(f + 1).some((l) => !isBlank(l))) return;
       let end = f;
       while (end > 0 && isBlank(this.lines[end - 1])) end--;
       let col: number | null = null;

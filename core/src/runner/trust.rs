@@ -76,7 +76,13 @@ impl TrustableFolder {
                 && r.canonicalize().is_ok_and(|c| c == root)
                 && crate::work::git::check_clones_dir(r, workspace_root).is_ok()
         });
-        (is_root && repo_folder(repo) && session_folder(name)).then(|| Self(real))
+        // Review L6: the clone, its repository folder and the root are this
+        // user's and writable by no one else.
+        let private = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(p).is_ok_and(|m| m.uid() == unsafe { libc::getuid() } && m.mode() & 0o022 == 0)
+        };
+        (is_root && repo_folder(repo) && session_folder(name) && private(&real) && private(parent) && private(root)).then(|| Self(real))
     }
 
     /// A folder for the session-start tests, without the rules.
@@ -272,6 +278,23 @@ mod tests {
         std::fs::set_permissions(&q, std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(!trusts(&f, &q), "writable by the group");
         assert!(question_folder_problem(&q).is_some());
+    }
+
+    /// Review L6: a clone, repository folder or clone root that another
+    /// user could write is never trusted.
+    #[test]
+    fn a_clone_others_can_write_is_never_trustable() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let d = f.clones.join("acme__widget/item-6");
+        assert!(trusts(&f, &d));
+        for p in [d.clone(), f.clones.join("acme__widget"), f.clones.clone()] {
+            let before = std::fs::metadata(&p).unwrap().permissions();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(!trusts(&f, &d), "{} writable by its group", p.display());
+            std::fs::set_permissions(&p, before).unwrap();
+        }
+        assert!(trusts(&f, &d));
     }
 
     #[test]

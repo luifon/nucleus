@@ -237,6 +237,8 @@ pub trait Machine {
     fn account_exists(&self, name: &str) -> bool;
     /// The uid of a user account.
     fn user_uid(&self, name: &str) -> Option<u32>;
+    /// The gid of a group account.
+    fn group_gid(&self, name: &str) -> Option<u32>;
     /// `path` under the root, for file-system reads.
     fn path(&self, path: &str) -> PathBuf;
 }
@@ -260,6 +262,15 @@ impl Machine for RealMachine {
         unsafe {
             let pw = libc::getpwnam(c.as_ptr());
             (!pw.is_null()).then(|| (*pw).pw_uid)
+        }
+    }
+    fn group_gid(&self, name: &str) -> Option<u32> {
+        let c = std::ffi::CString::new(name).ok()?;
+        // SAFETY: getgrnam reads the account database; the pointer is
+        // checked for null before its gid field is read, at once.
+        unsafe {
+            let gr = libc::getgrnam(c.as_ptr());
+            (!gr.is_null()).then(|| (*gr).gr_gid)
         }
     }
     fn path(&self, path: &str) -> PathBuf {
@@ -301,7 +312,8 @@ fn dir_marker_is(dir: &Path, prefix: &str) -> bool {
 
 /// A signer folder whose marker this user cannot read counts as this
 /// prefix's only when all of these hold: it is owned by root or by the
-/// signer account, nobody but its owner (and group) can write it, and the
+/// signer account, nobody but its owner can write it (its group only when
+/// that is root's group or the signer's own, review L4), and the
 /// signer's program folder, which the same run of
 /// `tools/deploy/setup-signer-user.sh` creates readable for everyone, carries
 /// this prefix's marker. The derived names of a valid test prefix are its
@@ -311,7 +323,8 @@ fn unreadable_signer_folder_is_ours(path: &Path, names: &Names, machine: &dyn Ma
     use std::os::unix::fs::MetadataExt;
     let Ok(md) = std::fs::symlink_metadata(path) else { return false };
     let owner_ok = md.uid() == 0 || machine.user_uid(&names.signer_user) == Some(md.uid());
-    owner_ok && md.mode() & 0o002 == 0 && dir_marker_is(&machine.path(&names.signer_lib), &names.prefix)
+    let group_ok = md.mode() & 0o020 == 0 || md.gid() == 0 || machine.group_gid(&names.signer_user) == Some(md.gid());
+    owner_ok && group_ok && md.mode() & 0o002 == 0 && dir_marker_is(&machine.path(&names.signer_lib), &names.prefix)
 }
 
 fn file_marker_is(file: &Path, prefix: &str) -> bool {
@@ -435,6 +448,8 @@ mod tests {
     struct Fake {
         root: PathBuf,
         accounts: Vec<String>,
+        /// The signer's group is another group than the test user's.
+        other_group: bool,
     }
     impl Machine for Fake {
         fn account_exists(&self, n: &str) -> bool {
@@ -444,6 +459,10 @@ mod tests {
             // The fake signer account is this test's own user, so the
             // scratch folders it creates count as the signer's.
             self.account_exists(n).then(|| unsafe { libc::getuid() })
+        }
+        fn group_gid(&self, n: &str) -> Option<u32> {
+            let mine = unsafe { libc::getgid() };
+            self.account_exists(n).then_some(if self.other_group { mine.wrapping_add(1) } else { mine })
         }
         fn path(&self, p: &str) -> PathBuf {
             self.root.join(p.trim_start_matches('/'))
@@ -455,7 +474,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("home");
         let names = names_for(Some("test.copy"), Os::Linux);
-        let mut f = Fake { root: d.path().join("sys"), accounts: vec![] };
+        let mut f = Fake { root: d.path().join("sys"), accounts: vec![], other_group: false };
         assert!(machine_collisions(&names, &f, &home).is_empty(), "a clean machine");
         // A folder created by someone else, a link, an account of another install.
         let etc = f.path(&names.node_etc);
@@ -499,7 +518,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("home");
         let names = names_for(Some("test.copy"), Os::Linux);
-        let f = Fake { root: d.path().join("sys"), accounts: vec!["test-copy-signer".into()] };
+        let mut f = Fake { root: d.path().join("sys"), accounts: vec!["test-copy-signer".into()], other_group: false };
         let lib = f.path(&names.signer_lib);
         let etc = f.path(&names.signer_etc);
         let state = f.path(&names.signer_state);
@@ -526,6 +545,16 @@ mod tests {
         let out = machine_collisions(&names, &f, &home);
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].contains("cannot read"), "{out:?}");
+        // Review L4: a folder its group can write is adopted only when that
+        // group is root's or the signer's (here the test user's group).
+        lock(&etc, 0o070);
+        assert!(machine_collisions(&names, &f, &home).is_empty(), "group-writable by the signer's own group");
+        if unsafe { libc::getgid() } != 0 {
+            f.other_group = true;
+            let out = machine_collisions(&names, &f, &home);
+            assert_eq!(out.len(), 1, "group-writable by another group: {out:?}");
+            f.other_group = false;
+        }
         // A node folder (not the signer's) never counts without its marker.
         lock(&etc, 0o750);
         let node_etc = f.path(&names.node_etc);

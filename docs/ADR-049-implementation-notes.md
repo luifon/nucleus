@@ -14244,3 +14244,22 @@ Operator steps for the live move (runbook):
    Recommended: set it, and update by hand: `claude update`, then repeat
    step 1 once in `.nucleus`, then check one reminder fire and the needs-you
    list (a `session_start` line clears with the next passing start).
+
+### The low findings (L2, L3, L4, L6; L1 and L5 above)
+
+- L2: an unnumbered select's footer ("Enter to confirm …") must be the
+  screen's last non-blank line, in both languages; a quoted message with
+  the rows and the footer and more conversation below is `unknown` (new
+  shared fixture).
+- L3: left as is, as the review allows: the added-folder heading may be
+  anywhere above its select, but the rule only fails the start (it never
+  sends a key) and is checked before the trust rule, so a wrong match fails
+  closed.
+- L4: an unreadable signer folder whose group can write it is adopted
+  only when that group is root's or the signer's own
+  (`instance_names::Machine::group_gid`).
+- L6: `TrustableFolder` trusts a clone only when the clone, its repository
+  folder and the clone root are this user's and writable by no one else;
+  `work::git::check_clones_dir` (used by the pipeline, the node, engineer
+  pull requests and the trust rule) refuses `/`, the home folder, a folder
+  above the workspace and a folder others can write.
