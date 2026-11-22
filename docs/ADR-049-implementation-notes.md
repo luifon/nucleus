@@ -13791,3 +13791,101 @@ receipts the result after recording it. A queued row with no claim stays
 eligible for the successor. Delivery receipts carry the result text so
 a successor can recover it from a running row. Standalone WhatsApp
 delivery bypasses swarm result staging.
+
+## The complete tree on macOS
+
+The complete checkout after the Linux work was checked on macOS, starting
+from `e4476ca5`. The first complete run found one Rust test that aborted
+its binary and 32 failing deployment-fixture cases. The final complete run
+has zero failures. Counts in the classification table are failed cases,
+with the abort counted once; the fixture causes are described below.
+
+| Class | Count | Examples and resolution |
+| --- | ---: | --- |
+| A. macOS product defect | 0 | No product defect was established on a macOS node. |
+| B. Test broken on macOS | 1 | The combined learned-change regression exhausted the default test thread stack; one scenario per helper future preserves its checks. |
+| C. Linux-only test needing a new platform gate | 0 | Existing Linux-only Rust gates remain; netwatch's Linux installer checks retain their explicit Darwin skip. |
+| D. Missing machine prerequisite | 0 | The required local tools and offline dependencies were available. |
+| E. Fixture | 32 | All deployment failures shared an undiscovered existing debug CLI; the fixture now discovers the private Cargo target. |
+
+**The Rust abort.**
+`work::pipeline::tests::run::only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_model_refusal`
+combined install interruption, model refusal, every runner refusal, a usage
+hold and a failed item in one async block. Native arm64 disassembly showed
+about 940 KiB reserved by that block's unoptimized poll frame. Its stack
+overflow aborted the core test binary, leaving 129 cases unexecuted. The
+regression now iterates the same scenarios through a helper with one
+fixture per scenario. The outer poll frame reserves about 48 KiB and the
+helper about 398 KiB. Every original state, attempt and revert assertion
+is retained, as is the 240-second safety limit. The focused regression
+and the final workspace run pass with the default stack; `RUST_MIN_STACK`
+was not set.
+
+**The fixtures.** The built CLI already existed in the private target,
+but the first shell command did not provide `NUCLEUS_TEST_REAL_BIN`.
+`test-deploy-scripts.sh` ignored `CARGO_TARGET_DIR`, so its real-start
+checks and the fake CLI's real `instance names` operation could not run.
+It now discovers the debug binary through the same target convention as
+the sandbox installer suite, retains the explicit override, and fails
+once with a clear prerequisite message if the binary is absent.
+`test-skill-use-hook.sh` uses the same discovery, enabling its previously
+skipped real-recorder case. Both focused suites pass, including all 52
+deployment cases and all ten recorder cases.
+
+A separate preflight fixture correction made
+`test-install-delete-guard.sh` honor `TMPDIR`; its hard-coded `/tmp` root
+would have violated the requested scratch boundary. That correction was
+made before the first complete run so the suite could run within the
+boundary. It changes no guard assertion.
+
+| Suite | First complete run | Final complete run |
+| --- | --- | --- |
+| Rust workspace, all binaries and doctests | 2,665 passed; one abort; 129 unexecuted; 28 ignored | 2,795 passed; zero failed; 28 ignored; 62 harnesses |
+| Dashboard API, separate run | 220 passed | 220 passed |
+| Dashboard web | 313 passed in 32 files | 313 passed in 32 files |
+| WhatsApp bot | 399 passed; six skipped | 399 passed; six skipped |
+| All 11 shell suites | 156 passed; 32 failed; one optional recorder case skipped | 189 passed; zero failed; recorder case included |
+
+Both `cargo check --workspace --tests` invocations passed. Both complete
+runs passed the web and bot builds, `npm run check:api` with no generated
+API drift, and `tools/check-secrets.sh` against `08d3eb33`. The named
+load-independent regressions required no retries. The swarm properties
+used their normal case counts and seeds; no count override was set.
+
+All twelve Rust tests compiled only for macOS ran in both complete runs:
+
+| Test | First | Final |
+| --- | --- | --- |
+| `deps::macos::tests::only_resident_jobs_of_the_installed_binary_restart` | passed | passed |
+| `deps::macos::tests::launchctl_print_fields_are_read` | passed | passed |
+| `deps::macos::tests::the_designated_requirement_must_pin_identifier_and_certificate` | passed | passed |
+| `deps::macos::tests::a_build_with_another_identifier_fails_the_pinned_requirement` | passed | passed |
+| `deps::macos::tests::the_prefix_is_the_instances_and_a_foreign_label_is_refused` | passed | passed |
+| `broker::peer::tests::macos_peer_of_another_process_on_a_scratch_socket` | passed | passed |
+| `runner::opencode::tests::macos_is_refused_even_with_the_windowless_opt_in` | passed | passed |
+| `sandbox::command::tests::macos_other_processes_are_not_listed` | passed | passed |
+| `sandbox::command::tests::macos_the_service_manager_query_fails_inside` | passed | passed |
+| `sandbox::command::tests::macos_homebrew_logs_and_outside_metadata_are_hidden` | passed | passed |
+| `sandbox::command::tests::macos_the_developer_tools_compile_and_link` | passed | passed |
+| `tasks::tests::the_task_program_selector_refuses_the_third_runner_with_either_macos_setting` | passed | passed |
+
+`sandbox::tests::doctor_on_macos_probes_seatbelt` also passed. The launchd
+shell coverage passed as `tools/tests/test-launchd-check.sh` (21 cases),
+`tools/tests/test-deploy-scripts.sh` (52 cases), and
+`tools/tests/test-deploy-logins-dashboard.sh` (14 cases). Those suites use
+fake service-manager tools; the native Seatbelt service-manager regression
+performs its read-only query inside the sandbox.
+
+Commands ran under nice 19, with at most three Cargo jobs and three test
+harness threads, incremental compilation disabled, sccache and the private
+worktree target. Cargo was offline, including the API generation script's
+Cargo wrapper. Web workers and bot file concurrency were capped at three.
+The first load gate waited six minutes; the final run started below 12
+immediately. Both starts passed the 60 GB disk check and the target was
+below 25 GB.
+
+Execution constraint exception: the first npm test command made one
+automatic public-registry request for npm version metadata, breaching the
+requested ban on outside services. Subsequent commands explicitly used
+`npm_config_offline=true` and `npm_config_update_notifier=false`; npm's
+logs record only that initial request. No package installation was needed.

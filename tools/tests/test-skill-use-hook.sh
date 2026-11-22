@@ -3,14 +3,16 @@
 # records a skill use through `nucleus skills record-use` (ADR-049 §4.4).
 # Every run uses scratch workspaces and a fake `nucleus` binary that logs its
 # arguments, working folder and stdin; the real workspace, the real binary and
-# the real settings are never used. With NUCLEUS_TEST_REAL_BIN set to a built
-# nucleus, one more case runs the real recorder in a scratch workspace.
+# the real settings are never used. A built debug nucleus in CARGO_TARGET_DIR
+# (or target), overridden by NUCLEUS_TEST_REAL_BIN, enables one more case
+# running the real recorder in a scratch workspace.
 # Usage: ./tools/tests/test-skill-use-hook.sh
 
 set -uo pipefail
 
 REAL_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 HOOK="$REAL_REPO/tools/stamp-skill-last-used.py"
+NUCLEUS_TEST_REAL_BIN="${NUCLEUS_TEST_REAL_BIN:-${CARGO_TARGET_DIR:-$REAL_REPO/target}/debug/nucleus}"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/skill-use-hook-test.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 trap 'rm -rf "$SCRATCH"' EXIT

@@ -15,6 +15,14 @@
 # shellcheck source=tools/tests/lib.sh
 . "$(dirname "$0")/lib.sh"
 
+# Match the other suites that need the real CLI, including private Cargo
+# targets. Refuse a missing fixture once, before creating any test boxes.
+NUCLEUS_TEST_REAL_BIN="${NUCLEUS_TEST_REAL_BIN:-${CARGO_TARGET_DIR:-$REAL_REPO/target}/debug/nucleus}"
+[ -x "$NUCLEUS_TEST_REAL_BIN" ] || {
+  echo "no built nucleus binary at $NUCLEUS_TEST_REAL_BIN (cargo build -p nucleus, or set NUCLEUS_TEST_REAL_BIN)" >&2
+  exit 1
+}
+
 new_box() {
   [ -n "${BOX:-}" ] && rm -rf "$BOX"
   BOX="$(mktemp -d "${TMPDIR:-/tmp}/nucleus-deploy-test.XXXXXX")"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for tools/hooks/install-delete-guard.sh and tools/hooks/delete-guard.sh.
-# Every run uses a scratch folder under /tmp as HOME and passes --settings,
+# Every run uses a scratch folder as HOME and passes --settings,
 # --config, --dest and --binary inside it; the real user settings are never
 # read or written, and nothing is installed. The "binary" is a small script
 # that stands in for the guard.
@@ -10,7 +10,7 @@ set -uo pipefail
 
 REAL_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 INSTALL="$REAL_REPO/tools/hooks/install-delete-guard.sh"
-SCRATCH="$(mktemp -d /tmp/dg-install-test.XXXXXX)"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/dg-install-test.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 trap 'rm -rf "$SCRATCH"' EXIT
 FAILED=0
