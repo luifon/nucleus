@@ -14195,3 +14195,52 @@ below); a test instance's Codex runs use the OS user's Codex login
 `~/.npm`, `~/.cache/sccache`) are shared and written by test builders; the
 ADR-040/041 hooks under `~/.local/share/nucleus/hooks` and the approvals
 key are the OS user's.
+
+### Standing start problems: no retry, one notice, one needs-you line (M5, L5)
+
+As the review recommends, nothing reads Claude Code's `.claude.json` to
+predict a screen. A start that fails with `not-logged-in`, `login-picker`,
+`added-folder-confirmation`, `folder-trust-not-allowed` or
+`trust-folder-mismatch` is a standing problem
+(`runner::start_problems::standing`): only the operator can clear it.
+- Every Claude Code start goes through `start_problems::observe` (in
+  `Session::spawn`): such a failure is recorded once in
+  `memory/start-problems.json`, keyed by (configuration folder, cause,
+  folder: the working folder, or the added folder for the added-folder
+  screen, none for a login cause); later failures only count. A start in
+  that configuration folder that passes the screens for the same folder
+  (any folder for a login cause) clears it. Starts keep spawning: they fail
+  within seconds.
+- The reminders fire does not retry it (the channels' budget is used up at
+  once, `store::exhaust_attempts`) and alerts only on the fire that
+  recorded the problem (`sends_on_failure`; fallback content still ships):
+  one notice per problem, never one per fire, whatever the cooldown.
+- The needs-you list has one line per record (new kind `session_start`,
+  "sessions do not start (<cause>; <n> failed starts)") with the cause's
+  operator text; the dashboard's kind list and the generated
+  `NeedsYouKind` are updated.
+- L5: the operator text of `added-folder-confirmation` (Rust and
+  TypeScript) now says to answer "Continue without using this MCP server"
+  if the one-time trust session asks about a new MCP server, then `/exit`.
+- Self-update: every Nucleus-started Claude Code session (Rust
+  `session_env_with`, TypeScript `launchEnvBase`) gets
+  `DISABLE_AUTOUPDATER=1`. Source: Claude Code's settings documentation
+  lists `DISABLE_AUTOUPDATER` as the variable that disables automatic
+  updates, and the 2.1.330 program's own text says it "turns off
+  BACKGROUND auto-updates only" (manual `claude update` still works). The
+  live session-environment tests record this as the one intended change.
+  The TypeScript bot does not write start-problem records (its failures go
+  to its own log and reply path); left as is.
+
+Operator steps for the live move (runbook):
+1. Before the live instance's Claude Code reaches 2.1.330 (it does no harm
+   under 2.1.327): start Claude Code once in `<workspace>/.nucleus` with the
+   live configuration folder, answer the trust screen "Yes, I trust this
+   folder", answer "Continue without using this MCP server" if it asks, then
+   `/exit`.
+2. Auto-update decision: Nucleus sessions no longer update the program;
+   the operator's own interactive sessions still do unless he also sets
+   `DISABLE_AUTOUPDATER=1` (the `env` block of `~/.claude/settings.json`).
+   Recommended: set it, and update by hand: `claude update`, then repeat
+   step 1 once in `.nucleus`, then check one reminder fire and the needs-you
+   list (a `session_start` line clears with the next passing start).

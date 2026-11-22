@@ -16,6 +16,7 @@
 pub mod account;
 pub mod codex;
 pub mod opencode;
+pub mod start_problems;
 pub mod start_screens;
 pub mod trust;
 
@@ -263,7 +264,9 @@ impl StartError {
                 .into(),
             Self::AddedFolderConfirmation => "Claude Code asks to confirm a directory added with --add-dir, and an \
                                               answer there holds for one session only; start Claude Code once in that \
-                                              directory with this session's configuration folder and trust it there"
+                                              directory with this session's configuration folder and trust it there, \
+                                              answer \"Continue without using this MCP server\" if it asks about a new \
+                                              MCP server, then /exit"
                 .into(),
             Self::FolderTrustNotAllowed => "Claude Code asks whether to trust this session's working folder; Nucleus \
                                             confirms that only for folders it created for its sessions, so answer it \

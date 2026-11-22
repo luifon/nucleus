@@ -1111,6 +1111,20 @@ pub async fn record_channel_fire(
     Ok(())
 }
 
+/// Use up the retry budget of `channel` before a failure is recorded, so
+/// [`record_channel_fire`] marks it failed: for a session start that only
+/// the operator can fix (review of the first real run, M5), a retry fails
+/// the same way.
+pub async fn exhaust_attempts(pool: &SqlitePool, reminder_id: i64, channel: &str) -> Result<()> {
+    sqlx::query("UPDATE reminder_channels SET attempts = MAX(attempts, ?1) WHERE reminder_id = ?2 AND channel = ?3")
+        .bind(MAX_ATTEMPTS - 1)
+        .bind(reminder_id)
+        .bind(channel)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Stamp the alert-cooldown clock after delivering an outer-error ⚠.
 pub async fn record_alerted(pool: &SqlitePool, reminder_id: i64) -> Result<()> {
     sqlx::query("UPDATE reminders SET last_alerted_at = ?1 WHERE id = ?2")

@@ -44,6 +44,9 @@ pub enum Kind {
     ApprovalRequest,
     /// ADR-045 login steps and a locked broker with a waiting consumer.
     LoginStep,
+    /// A session start that fails on a screen only the operator can clear
+    /// (review of the first real run, M5; `runner::start_problems`).
+    SessionStart,
     /// ADR-036 work items waiting for a decision.
     WorkItem,
     /// A session's open question to the operator.
@@ -90,6 +93,7 @@ impl Kind {
         match self {
             Kind::ApprovalRequest => "approval",
             Kind::LoginStep => "login",
+            Kind::SessionStart => "session start",
             Kind::WorkItem => "work",
             Kind::SessionQuestion => "question",
             Kind::SkillSuggestion => "skill suggestion",
@@ -243,6 +247,9 @@ pub enum Pending {
     /// nodes were skipped in the last 7 days (refused by this node).
     LearnerSkipped { windows: i64 },
     UnownedTranscripts { count: i64 },
+    /// A standing session start problem: its cause and how many starts
+    /// failed on it (`runner::start_problems`).
+    StartProblem { cause: crate::runner::StartError, count: u64 },
     Swarm { state: String },
 }
 
@@ -288,6 +295,7 @@ impl Pending {
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
             Pending::UnownedTranscripts { .. } => Kind::UnownedTranscripts,
+            Pending::StartProblem { .. } => Kind::SessionStart,
             Pending::ModelRecommendation { .. } => Kind::Model,
             Pending::UnlistedModel { .. } => Kind::Model,
             Pending::IntakeFailed { .. } => Kind::WorkItem,
@@ -551,6 +559,15 @@ impl Pending {
                     "/needs-you".into(),
                 )
             },
+            Pending::StartProblem { ref cause, count } => Written {
+                numbered: false,
+                ..w(
+                    0,
+                    format!("sessions do not start ({}; {})", cause.name(), plural(count as i64, "failed start", "failed starts")),
+                    cause.operator_text(),
+                    "/needs-you".into(),
+                )
+            },
             Pending::IntakeFailed { id } => w(
                 id,
                 "intake could not start this work".into(),
@@ -768,6 +785,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::SwarmReturns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::LearnerSkipped { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::UnownedTranscripts { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::StartProblems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -802,6 +820,7 @@ mod tests {
                 "node returns",
                 "skipped learner windows",
                 "unowned session transcripts",
+                "session start problems",
                 "job applications"
             ]
         );
@@ -909,6 +928,10 @@ mod tests {
             (
                 Pending::ModelRecommendation { id: 4 },
                 "model #4 · the monthly model comparison recommends a change → read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`",
+            ),
+            (
+                Pending::StartProblem { cause: crate::runner::StartError::AddedFolderConfirmation, count: 3 },
+                "session start · sessions do not start (added-folder-confirmation; 3 failed starts) → Claude Code asks to confirm a directory added with --add-dir, and an answer there holds for one session only; start Claude Code once in that directory with this session's configuration folder and trust it there, answer \"Continue without using this MCP server\" if it asks about a new MCP server, then /exit",
             ),
             (
                 Pending::WorkUsageWait { item: 17, cause: None },

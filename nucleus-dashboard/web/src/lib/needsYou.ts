@@ -8,6 +8,7 @@ import type { NeedsYouKind, NeedsYouLine, NeedsYouList } from "./api/needsYou";
 export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "approval_request", label: "approval requests" },
   { kind: "login_step", label: "login steps" },
+  { kind: "session_start", label: "sessions that do not start" },
   { kind: "work_item", label: "work items" },
   { kind: "session_question", label: "questions from sessions" },
   { kind: "skill_suggestion", label: "skill suggestions" },

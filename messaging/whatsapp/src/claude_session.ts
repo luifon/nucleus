@@ -845,6 +845,10 @@ function launchEnvBase(opts: SpawnOptions): Record<string, string> {
   // ADR-049 package 2: a test instance's own Claude folder, replacing a
   // caller's value; a live session's environment is not touched.
   Object.assign(env, sessionConfigEnv(opts.workspaceRoot));
+  // Review of the first real run: a Nucleus session never updates the shared
+  // program mid-run (Claude Code's documented switch; mirror of core's
+  // NO_AUTO_UPDATE).
+  env.DISABLE_AUTOUPDATER = "1";
   return env;
 }
 

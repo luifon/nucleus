@@ -508,7 +508,13 @@ impl Session {
             }
         }
         let run = match opts.runner {
-            RunnerId::ClaudeCode => Run::ClaudeCode(ClaudeCodeRun::start(&opts).await?),
+            // A start that fails on a screen only the operator can clear
+            // is recorded once and not retried; a start that passes clears
+            // what it proves fixed (review M5, runner::start_problems).
+            RunnerId::ClaudeCode => {
+                let (root, place) = start_place(&opts);
+                Run::ClaudeCode(crate::runner::start_problems::observe(&root, &place, ClaudeCodeRun::start(&opts).await)?)
+            }
             RunnerId::Codex => Run::Codex(crate::runner::codex::CodexRun::start(&opts).await?),
             RunnerId::OpenCode => Run::OpenCode(crate::runner::opencode::OpenCodeRun::start(&opts).await?),
         };
@@ -1957,6 +1963,21 @@ pub(crate) fn outside_workspace(opts: &SpawnOptions) -> bool {
     canon(state) != canon(&opts.workspace_root)
 }
 
+/// The instance root and the place of a start, for
+/// [`crate::runner::start_problems`].
+fn start_place(opts: &SpawnOptions) -> (PathBuf, crate::runner::start_problems::StartPlace) {
+    let root = crate::session_settings::instance_root(opts.state_root.as_deref().unwrap_or(&opts.workspace_root));
+    let config_dir = opts
+        .env
+        .iter()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .map(|(_, v)| PathBuf::from(v))
+        .unwrap_or_else(|| crate::instance::claude_home(&root));
+    let mut added = opts.add_dirs.clone();
+    added.extend(private_add_dir(opts));
+    (root, crate::runner::start_problems::StartPlace { config_dir, cwd: opts.workspace_root.clone(), added })
+}
+
 fn private_add_dir(opts: &SpawnOptions) -> Option<PathBuf> {
     if outside_workspace(opts) {
         return None;
@@ -1988,6 +2009,10 @@ pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> Pa
     crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
 }
 
+/// The variable that keeps Claude Code from updating itself during a
+/// Nucleus session.
+pub const NO_AUTO_UPDATE: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
+
 /// The start environment of a session's `claude` process: the one
 /// environment of every runner ([`crate::runner::session_env`]) with this
 /// runner's own variable, `CLAUDE_CONFIG_DIR` of a test instance.
@@ -2002,10 +2027,18 @@ pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String
     // Code configuration folder inside the workspace root (settings, hooks,
     // login, transcripts, skills, CLAUDE.md, .claude.json), whatever the
     // caller passed. A live session's environment is not touched (P2-07).
-    let runner_vars = match session_config_dir(opts)? {
+    let mut runner_vars = match session_config_dir(opts)? {
         Some(dir) => vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned())],
         None => vec![],
     };
+    // Review of the first real run, M4/M5: a Nucleus session never updates
+    // the shared program mid-run (2.1.327 updated itself to 2.1.330 during
+    // the first run and every workspace-root start failed afterwards).
+    // Claude Code documents `DISABLE_AUTOUPDATER` as the switch that turns
+    // off its background auto-updates (its settings documentation; the
+    // 2.1.330 program's own text: it "turns off BACKGROUND auto-updates
+    // only"). The operator updates by hand (implementation notes, runbook).
+    runner_vars.push((NO_AUTO_UPDATE.0.to_string(), NO_AUTO_UPDATE.1.to_string()));
     Ok(crate::runner::session_env(opts, runner_vars, account))
 }
 
@@ -4115,6 +4148,10 @@ mod tests {
         if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
             env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
         }
+        // The one intended change since (review of the first real run): no
+        // Nucleus session lets the program update itself.
+        env.retain(|(k, _)| k != NO_AUTO_UPDATE.0);
+        env.push((NO_AUTO_UPDATE.0.to_string(), NO_AUTO_UPDATE.1.to_string()));
         env
     }
 

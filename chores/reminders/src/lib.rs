@@ -1194,6 +1194,12 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                     // in code-owned English (ADR-049 package "runner"), not
                     // by the first 200 characters of the error chain.
                     let alert_reason = fire_failure_reason(&e);
+                    // A start that only the operator can fix (review M5):
+                    // no retry, and one notice per problem: the fire that
+                    // recorded it alerts, later fires do not (the
+                    // needs-you list keeps the problem until a start passes).
+                    let standing = nucleus_core::runner::start_problems::is_standing(&e);
+                    let first_of_problem = nucleus_core::runner::start_problems::observed(&e).is_none_or(|o| o.first);
                     // Outer-error alert (ADR-008 failure handling layer 2),
                     // gated by `alert_on_this_attempt`: alert only the
                     // channels this failure exhausts; record every failure
@@ -1216,7 +1222,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                     // message (2026-08-28: a day of scheduled reports was lost while
                     // the data script kept working).
                     'give_up: {
-                    let giving_up = channels.iter().any(|c| alert_on_this_attempt(c.attempts));
+                    let giving_up = standing || channels.iter().any(|c| alert_on_this_attempt(c.attempts));
                     let fallback = if giving_up {
                         // S3 fix round, L-2: a fallback that waits at the send
                         // gate is no bare alert: every channel stays pending
@@ -1262,14 +1268,23 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         //
                         // The bare ⚠️ alert stays deduped, since a repeated
                         // "it failed again" carries nothing new.
-                        let send = alert_on_this_attempt(ch.attempts)
-                            && (fallback.is_some() || !cooled || escalating);
+                        let send = sends_on_failure(
+                            Failure { standing, first_of_problem, prior_attempts: ch.attempts },
+                            fallback.is_some(),
+                            cooled,
+                            escalating,
+                        );
                         if send {
                             let body = match &fallback {
                                 Some(content) => format!(
                                     "⚠️ Reminder #{} — the session failed; raw content below \
                                      (no formatting or analysis):\n\n{content}",
                                     reminder.id
+                                ),
+                                None if standing => format!(
+                                    "⚠️ Reminder #{} fire failed: {} No retry; later fires that fail the same \
+                                     way send no alert until a session starts again (the needs-you list keeps it).",
+                                    reminder.id, alert_reason
                                 ),
                                 None => format!(
                                     "⚠️ Reminder #{} fire failed (attempt {}/{}, giving up; \
@@ -1297,6 +1312,9 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                                 continue;
                             }
                             alerted = true;
+                        }
+                        if standing {
+                            store::exhaust_attempts(&pool, reminder.id, &ch.channel).await?;
                         }
                         store::record_channel_fire(
                             &pool,
@@ -2274,6 +2292,28 @@ fn is_silent_reply(reply: &str) -> bool {
 /// fire, and a ⚠ followed minutes later by the successful retry's
 /// deliverable is pure noise (observed with #47, 2026-07-18). Takes the
 /// channel's attempt count BEFORE this failure is recorded.
+/// What a failed fire was, for [`sends_on_failure`].
+#[derive(Debug, Clone, Copy)]
+struct Failure {
+    /// A session start only the operator can fix (review M5): no retry.
+    standing: bool,
+    /// This fire recorded that problem (`start_problems::Observed`).
+    first_of_problem: bool,
+    prior_attempts: i64,
+}
+
+/// Whether a channel gets a message for a failed fire: fallback content
+/// ships on every give-up; a standing start problem alerts once, on the
+/// fire that recorded it, never once per fire; any other failure alerts on
+/// the attempt that exhausts the budget, outside the cooldown or on the
+/// streak ladder.
+fn sends_on_failure(f: Failure, fallback: bool, cooled: bool, escalating: bool) -> bool {
+    if f.standing {
+        return fallback || f.first_of_problem;
+    }
+    alert_on_this_attempt(f.prior_attempts) && (fallback || !cooled || escalating)
+}
+
 fn alert_on_this_attempt(prior_attempts: i64) -> bool {
     prior_attempts + 1 >= store::MAX_ATTEMPTS
 }
@@ -2735,6 +2775,24 @@ mod silent_reply_tests {
 #[cfg(test)]
 mod alert_gating_tests {
     use super::alert_on_this_attempt;
+
+    /// Review M5: a standing start problem alerts once, on its first fire,
+    /// on the first attempt (no retry), whatever the cooldown; later fires
+    /// of the same problem stay silent unless they carry fallback content.
+    #[test]
+    fn a_standing_start_problem_alerts_once_per_problem() {
+        use super::{sends_on_failure, Failure};
+        let first = Failure { standing: true, first_of_problem: true, prior_attempts: 0 };
+        let later = Failure { standing: true, first_of_problem: false, prior_attempts: 0 };
+        assert!(sends_on_failure(first, false, true, false), "the first fire alerts at once, cooldown or not");
+        for (cooled, escalating) in [(false, false), (false, true), (true, true)] {
+            assert!(!sends_on_failure(later, false, cooled, escalating), "never one alert per fire");
+        }
+        assert!(sends_on_failure(later, true, true, false), "fallback content still ships");
+        // Any other failure keeps the budget: silent before the last attempt.
+        let other = Failure { standing: false, first_of_problem: true, prior_attempts: 0 };
+        assert!(!sends_on_failure(other, false, false, false));
+    }
     use super::store::MAX_ATTEMPTS;
 
     /// Attempts 1..MAX-1 stay silent (retry will re-spawn); the attempt

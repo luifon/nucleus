@@ -1060,6 +1060,29 @@ impl Source for UnownedTranscripts {
     }
 }
 
+/// Review of the first real run, M5: one line per standing session start
+/// problem (`runner::start_problems`), until a start passes.
+pub struct StartProblems {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for StartProblems {
+    fn name(&self) -> &'static str {
+        "session start problems"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        Ok(crate::runner::start_problems::list(&self.workspace_root)?
+            .into_iter()
+            .filter_map(|p| {
+                let cause = crate::runner::start_problems::cause_of(&p.cause)?;
+                Some(Entry::new(Pending::StartProblem { cause, count: p.count }).since(p.first_at))
+            })
+            .collect())
+    }
+}
+
 /// S13: one line per problem, including one private-network key expiry item.
 pub struct SwarmProblems { pub workspace_root: PathBuf }
 #[async_trait::async_trait]

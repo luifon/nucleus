@@ -341,6 +341,9 @@ function previousEnv(opts: SpawnOptions): Record<string, string> {
   if (opts.agentLabel && env.NUCLEUS_AGENT === undefined) env.NUCLEUS_AGENT = opts.agentLabel;
   if (env.NUCLEUS_SESSION === undefined) env.NUCLEUS_SESSION = opts.sessionKind ?? "agent";
   Object.assign(env, sessionConfigEnv(opts.workspaceRoot));
+  // The one intended change since (review of the first real run): no Nucleus
+  // session lets the program update itself.
+  env.DISABLE_AUTOUPDATER = "1";
   return env;
 }
 

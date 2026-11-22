@@ -386,7 +386,8 @@ export function startErrorText(name: StartErrorName, detail?: string): string {
     case "added-folder-confirmation":
       return (
         "Claude Code asks to confirm a directory added with --add-dir, and an answer there holds for one session only; " +
-        "start Claude Code once in that directory with this session's configuration folder and trust it there"
+        "start Claude Code once in that directory with this session's configuration folder and trust it there, " +
+        'answer "Continue without using this MCP server" if it asks about a new MCP server, then /exit'
       );
     case "folder-trust-not-allowed":
       return (
