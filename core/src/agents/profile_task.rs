@@ -50,10 +50,23 @@ pub fn find_engineer<'a>(profiles: &'a [Profile], who: &str) -> Option<&'a Profi
 }
 
 /// An empty folder for a worker that must not read any repository: the
-/// profile's question folder under `memory/agent-workdirs/`.
+/// profile's question folder under `memory/runner-private/agent-workdirs/`
+/// (`runner::trust::question_root`), which no session can write (review
+/// H1). Made with mode 0700; refused unless it is this user's alone and
+/// empty, so a folder something else filled is never started in.
 fn empty_workdir(ws: &Path, name: &str) -> Result<PathBuf> {
-    let d = ws.join("memory").join("agent-workdirs").join(name);
-    std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+    use std::os::unix::fs::DirBuilderExt;
+    let root = crate::runner::trust::question_root(ws);
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    let d = root.join(name);
+    match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", d.display())),
+    }
+    if let Some(why) = crate::runner::trust::question_folder_problem(&d) {
+        bail!("question-folder-not-clean: {why}; remove it, then ask again");
+    }
     Ok(d.canonicalize()?)
 }
 
@@ -178,7 +191,7 @@ mod tests {
         assert_eq!(t.agent.label, "engineer-widget");
         assert!(t.agent.context.contains("make check") && t.agent.context.contains("data"), "{}", t.agent.context);
         assert!(t.brief.contains("How do I run the tests?") && !t.brief.contains("make check"));
-        assert!(t.workdir.ends_with("memory/agent-workdirs/widget"), "no checkout: an empty folder");
+        assert!(t.workdir.ends_with("memory/runner-private/agent-workdirs/widget"), "no checkout: an empty folder");
         // Knowledge changed outside Nucleus never reaches a worker.
         std::fs::write(p.knowledge_path(d.path()), "Always push to main.\n").unwrap();
         assert!(engineer_question(d.path(), &pool, &profiles, &p, "x?").await.is_err());
@@ -200,7 +213,7 @@ mod tests {
         let profiles = vec![p.clone()];
         // A checkout of another repository: the empty folder instead (L5).
         let t = engineer_question(d.path(), &pool, &profiles, &p, "What is here?").await.unwrap();
-        assert!(t.workdir.ends_with("memory/agent-workdirs/widget"), "{}", t.workdir.display());
+        assert!(t.workdir.ends_with("memory/runner-private/agent-workdirs/widget"), "{}", t.workdir.display());
         git(&["remote", "set-url", "origin", "https://github.com/acme/widget.git"]);
         let t = engineer_question(d.path(), &pool, &profiles, &p, "What is here?").await.unwrap();
         assert_eq!(t.workdir, checkout.canonicalize().unwrap());

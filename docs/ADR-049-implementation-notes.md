@@ -14043,3 +14043,47 @@ nice 19, six jobs, incremental off): 2818 passed, 0 failed, 28 ignored. Bot
 `tools/tests` passed (the two that need a built binary given the debug build
 through `NUCLEUS_TEST_REAL_BIN` / `NUCLEUS_TEST_BIN`). `tools/check-secrets.sh`
 on the diff against `5b0b4c2` is clean.
+
+## The first real run, fix round
+
+2026-11-22, after the independent review of the first real run (2 high,
+5 medium, 6 low). Each fix below has a test that fails without it.
+
+### Folders Nucleus trusts load nothing of their own (H1, H2 session part, M1)
+
+The trust rule was "a folder Nucleus created", but what decides the risk
+is who wrote the folder's content: a clone holds the repository and the
+builders' changes, and the old question folder `memory/agent-workdirs/`
+was writable by every agentic session. Both designs the ruling allows are
+in place:
+
+- **No folder settings.** Every session whose working folder is not its
+  Nucleus workspace (a folder `TrustableFolder` allows, or a state root
+  that is another folder: every run clone, question folder, checkout or
+  area folder a worker runs in) starts with `--setting-sources user
+  --strict-mcp-config` (`claude_session::outside_workspace`), and never
+  gets an `--add-dir` of its folder's `.nucleus` (M1: `.nucleus` is added
+  only to sessions in the workspace). Checked against the installed
+  program: `claude --help` of 2.1.330 lists `--setting-sources <sources>`
+  ("Comma-separated list of setting sources to load (user, project,
+  local)") and `--strict-mcp-config` ("Only use MCP servers from
+  --mcp-config, ignoring all other MCP configurations"). Proven with real
+  sessions of the test instance's configuration folder in a scratch folder
+  holding `.claude/settings.json` (a `SessionStart` hook and a
+  `statusLine`, each touching a file), `.claude/settings.local.json`
+  (another hook and `enableAllProjectMcpServers: true`), a project skill
+  and `.mcp.json` (a server that touches a file). Control session without
+  the flags: the hook and the status line ran, the skill was listed, the
+  MCP screen appeared. Session with the flags: no hook, no status line, no
+  skill, no MCP screen and no server process; the `--settings` value's own
+  status line ran, so Nucleus's sandbox, status line and skill hook still
+  apply. The `/mcp` panel still listed a plugin server of the configuration
+  folder (user scope, which no session can write in a test instance).
+- **The question folder is out of every session's reach.** It is now
+  `memory/runner-private/agent-workdirs/<profile>` (`runner::trust::question_root`),
+  inside the runner-private folder every profile's write sandbox denies,
+  made with mode 0700. `TrustableFolder` accepts it only while it is owned
+  by this user, writable by no one else and empty, and the worker start
+  refuses it otherwise (`question-folder-not-clean`), checked at task
+  creation and again before each start. The old folder is no longer
+  trusted.

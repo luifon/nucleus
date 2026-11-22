@@ -786,7 +786,7 @@ pub async fn run_session_reviews(
 /// (`memory/agent-workdirs/`) and `[agents] session_review_exclude_dirs`
 /// (folders other automation drives sessions in).
 pub fn excluded_session_dirs(ws: &Path, clones_dir: &str, cfg: &AgentsConfig) -> Vec<std::path::PathBuf> {
-    let mut out = vec![crate::config::expand_home(clones_dir), ws.join("memory").join("agent-workdirs")];
+    let mut out = vec![crate::config::expand_home(clones_dir), ws.join("memory").join("agent-workdirs"), crate::runner::trust::question_root(ws)];
     out.extend(cfg.session_review_exclude_dirs.iter().map(|d| crate::config::expand_home(d)));
     out
 }

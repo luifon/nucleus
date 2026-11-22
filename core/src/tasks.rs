@@ -2141,6 +2141,14 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
+    // An engineer's question folder must be as Nucleus made it (empty,
+    // this user's alone) at every start, not only when the task was
+    // created (review H1).
+    if workdir.parent().is_some_and(|p| p == crate::runner::trust::question_root(workspace_root)) {
+        if let Some(why) = crate::runner::trust::question_folder_problem(&workdir) {
+            bail!("question-folder-not-clean: {why}");
+        }
+    }
     let agent_context: Option<String> =
         sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
     let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });

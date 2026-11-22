@@ -1876,15 +1876,29 @@ pub(crate) fn build_claude_args(
         }
         return args;
     }
+    // A session whose working folder is not the Nucleus workspace (a run's
+    // clone, a profile's question folder, any other folder a worker runs
+    // in) loads no settings, hooks, skills or MCP servers of that folder:
+    // only the user's (the instance's configuration folder) and the
+    // `--settings` value above. Its content comes from a repository or a
+    // builder, not from the operator (review of the first real run, H1/H2).
+    // Checked with Claude Code 2.1.330: a SessionStart hook and a status
+    // line in `<folder>/.claude/settings*.json`, a project skill and a
+    // server in `<folder>/.mcp.json` (with `enableAllProjectMcpServers`)
+    // were all left out.
+    if outside_workspace(opts) {
+        args.extend(["--setting-sources".into(), "user".into(), "--strict-mcp-config".into()]);
+    }
     for dir in &opts.add_dirs {
         args.push("--add-dir".into());
         args.push(dir.to_string_lossy().into_owned());
     }
     // Operator-private skills live in `<workspace>/.nucleus/.claude/skills`;
     // Claude Code loads `.claude/skills/` from every `--add-dir` directory, so
-    // every Nucleus session (fresh and `--resume` alike) gets `.nucleus`
-    // added. Skipped when the directory is absent (fresh clone) or already
-    // listed explicitly.
+    // every Nucleus session in the workspace (fresh and `--resume` alike)
+    // gets `.nucleus` added. Skipped when the directory is absent, already
+    // listed explicitly, or the session runs outside the workspace (never
+    // `<clone>/.nucleus`, review M1).
     if let Some(private) = private_add_dir(opts) {
         args.push("--add-dir".into());
         args.push(private.to_string_lossy().into_owned());
@@ -1931,7 +1945,22 @@ pub(crate) fn c4_settings(opts: &SpawnOptions) -> Option<String> {
     .settings
 }
 
+/// True when the session's working folder is not its Nucleus workspace:
+/// a folder Nucleus trusts by code ([`crate::runner::trust`]), or a state
+/// root (the workspace) that is another folder than the working one.
+pub(crate) fn outside_workspace(opts: &SpawnOptions) -> bool {
+    if opts.trust_folder.is_some() {
+        return true;
+    }
+    let Some(state) = opts.state_root.as_deref() else { return false };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(state) != canon(&opts.workspace_root)
+}
+
 fn private_add_dir(opts: &SpawnOptions) -> Option<PathBuf> {
+    if outside_workspace(opts) {
+        return None;
+    }
     let private = crate::skills::private_dir(&opts.workspace_root);
     if !private.is_dir() {
         return None;
@@ -3865,6 +3894,41 @@ mod tests {
                 "resuming={resuming}"
             );
         }
+    }
+
+    /// Review H2 and M1: a session in a clone (its Nucleus state root is
+    /// another folder) loads no settings or MCP servers of the clone and
+    /// never gets the clone's `.nucleus` as an added folder, whatever the
+    /// repository or a builder put there; a workspace session keeps both.
+    #[test]
+    fn a_session_outside_the_workspace_loads_nothing_of_its_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("ws");
+        let clone = t.path().join("clones/acme__widget/run-7-review");
+        std::fs::create_dir_all(crate::skills::private_dir(&ws)).unwrap();
+        std::fs::create_dir_all(clone.join(".nucleus/.claude/skills/x")).unwrap();
+        std::fs::create_dir_all(clone.join(".claude")).unwrap();
+        let mut opts = args_test_opts(&clone, vec![]);
+        opts.state_root = Some(ws.clone());
+        for resuming in [false, true] {
+            let args = build_claude_args("sid", resuming, &opts, None);
+            let at = args.iter().position(|a| a == "--setting-sources").expect("--setting-sources");
+            assert_eq!(args[at + 1], "user", "{args:?}");
+            assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+            assert!(add_dir_values(&args).is_empty(), "no added folder: {args:?}");
+        }
+        // A folder Nucleus trusts by code counts as outside even without a
+        // state root.
+        let mut trusted = args_test_opts(&clone, vec![]);
+        trusted.trust_folder = Some(crate::runner::trust::TrustableFolder::for_test(&clone));
+        let args = build_claude_args("sid", false, &trusted, None);
+        assert!(args.iter().any(|a| a == "--setting-sources") && add_dir_values(&args).is_empty(), "{args:?}");
+        // The workspace itself: its own settings, and its private tree.
+        let mut home = args_test_opts(&ws, vec![]);
+        home.state_root = Some(ws.clone());
+        let args = build_claude_args("sid", false, &home, None);
+        assert!(!args.iter().any(|a| a == "--setting-sources" || a == "--strict-mcp-config"), "{args:?}");
+        assert_eq!(add_dir_values(&args), vec![crate::skills::private_dir(&ws).to_string_lossy().into_owned()]);
     }
 
     #[test]
