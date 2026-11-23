@@ -144,6 +144,9 @@ struct SwarmNode {
     tailnet_key_expiry_wall: Option<i64>,
     problems: Vec<String>,
     last_messages: Vec<String>,
+    /// Rule A (operator decision of 2026-11-23): the node's confirmed copy
+    /// ("confirmed", "none: …", or "not reported" for an older build).
+    copy: String,
 }
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
@@ -165,6 +168,17 @@ struct SwarmSnapshot {
     messages: Vec<SwarmNotice>,
     history: Vec<String>,
 }
+/// Rule A: a node's confirmed copy for the node list.
+fn copy_word(c: Option<swarm_proto::wire::CopyState>) -> String {
+    match c {
+        Some(swarm_proto::wire::CopyState::Confirmed) => "confirmed".into(),
+        Some(swarm_proto::wire::CopyState::Missing) => {
+            "none: may not be named primary until it receives a confirmed copy from the primary's clones".into()
+        }
+        None => "not reported (an older build)".into(),
+    }
+}
+
 async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>, Error> {
     use nucleus_core::swarm::{
         role::{self, Local},
@@ -240,6 +254,11 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
         {
             result.state="The decider answer expired. This node continues under a permit on its peers' promises; the dashboard retains the last known reports.".into();
         }
+        // Rule A: nothing may serve because the reporting nodes never
+        // received a confirmed copy.
+        if let Some(line) = nucleus_core::swarm::copy::nobody_line(&a, &local.node, &nucleus_core::swarm::copy::state(&s.ws, &local.node)) {
+            result.state = line;
+        }
         let waits = nucleus_core::swarm::notices::input_or_default(
             "blocked",
             nucleus_core::swarm::notices::return_waits(&s.ws).await,
@@ -289,6 +308,11 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
                     .filter(|p| p.node == n.name)
                     .map(|p| p.text.clone())
                     .collect(),
+                copy: if n.name == local.node {
+                    copy_word(Some(nucleus_core::swarm::copy::state(&s.ws, &local.node).wire()))
+                } else {
+                    copy_word(report.and_then(|r| r.state.copy))
+                },
             });
         }
     }

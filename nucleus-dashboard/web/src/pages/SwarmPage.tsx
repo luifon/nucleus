@@ -18,6 +18,7 @@ export function SwarmView({snapshot:s}:{snapshot:SwarmSnapshot|null|undefined}) 
       <h2 className="text-[var(--color-nucleus-accent)]">{n.name}</h2>
       <p>{n.role} · term {n.term}</p><p>Answer remaining validity: {age(n.remaining_ms)} · clone age: {age(n.clone_age_ms)}</p>
       <p>{n.returning?"returning":"not returning"} · {n.open} open · {n.waiting} waiting · {n.closed} closed</p>
+      <p>Confirmed copy: {n.copy}</p>
       <p>Private network key expiry: {n.tailnet_key_expiry_wall===null?"not determined":new Date(n.tailnet_key_expiry_wall).toLocaleString()}</p>
       <div><h3>Last messages sent</h3>{n.last_messages.length===0?<p>none reported</p>:n.last_messages.map((m,i)=><p key={i}>{m}</p>)}</div>
       {n.problems.map((p,i)=><p key={i} className="whitespace-pre-wrap text-[var(--color-status-warn)]">{p}</p>)}
