@@ -16082,3 +16082,262 @@ machine-local database); the generations-supervisor job's command
 (`tools/jobs.toml`, templates regenerated). New optional wire fields:
 `SupervisorProblem.install_refused_wall` and `OperatorStatus.superseded`.
 New setting: `[swarm] supervisor_notice_after` (default 168h).
+
+## The rare cases (operator decision of 2026-11-23)
+
+Two rules, decided instead of the five-package rework of the uncertain-base
+design. The binding operator rules stay: the service never stops for
+reconciliation (R1); Nucleus messages the operator only about what needs
+him, once per problem (R2).
+
+- **Rule A.** A node that has never received a confirmed copy of the
+  primary's data is never named primary. The first node of an installation
+  gets its starting state from one explicit operator command at install
+  time.
+- **Rule B.** When a returning node has no common base at all with the
+  primary, the primary's copy wins, the returning node's differing rows are
+  kept in a dated file, and the operator gets one notice. Nothing is asked.
+
+### A1. The record "this node has a confirmed copy"
+
+`memory/swarm/copy.json`, written with `role::write_private` (temporary
+file, fsync, rename, mode 0600). Its content:
+`{format: 1, node, kind: clone|genesis|migration, from, term, at_wall, dbs,
+evidence}` (`deny_unknown_fields`). It is valid only when it is a regular
+file (no link), has mode exactly 0600, is owned by the process's user,
+parses, has `format = 1` and names this node (`[nodes] name`). Any other
+file is "unreadable": the node is not eligible, and the status names the
+cause.
+
+Only three writers exist (`swarm::copy`):
+- **the copy check** of the reporter, after each stored answer while the
+  node has no record and the answer names another node P as primary:
+  - every shared database has a `received` row from P in `swarm.db
+    clones` (the row is written only after the verified install,
+    `cmd/swarm.rs` `Receive`); or
+  - every shared database that P's signed take-over manifest (the existing
+    `/v1/swarm/take-over` route, verified with P's key, P's current term)
+    does not name `absent` has such a row. The manifest is fetched only
+    when the first form fails, at most once a minute.
+  A database the primary does not have is never sent, so without the
+  manifest such a node would never be complete. The rows of earlier terms
+  of the same primary count: an unchanged database is not sent again.
+- **`nucleus swarm genesis`** (A2);
+- **the one-time migration** of an upgrade (A3).
+
+No code removes the record. `memory/swarm/` is in the sandbox's deny list
+for every session kind, so no session can write it. What happens to it:
+- **an upgrade, a generation install or a rollback**: kept. They touch
+  binaries and database files, never `memory/swarm/`;
+- **a restore from backup into the same workspace**: the backup holds
+  `memory/`, so a restored record comes back with it. It is valid only for
+  the same node name; a backup restored on another node is unreadable
+  there;
+- **a reinstall** (a new workspace): no record. The node is not eligible
+  until its first complete clone, which comes by itself because the
+  primary clones to every node of its list.
+
+The record says that the node once had a confirmed copy. It does not say
+how old the copy is: copy age (design v2's D6) is not part of this
+package.
+
+### A2. `nucleus swarm genesis`
+
+It runs only in the operator's own terminal: the caller must be the
+operator at a human terminal, as for `return decide`. It is refused for
+sessions, workers and jobs. It is refused when:
+- **this node already has a record**, or an unreadable `copy.json` exists
+  (the operator removes that file himself first);
+- **no shared database exists here**: there is no data to start from;
+- **the decider's last answer makes another node of the list known to have
+  a copy.** That node's observation says `copy: confirmed`, or it reports
+  without the field (an older build; the decider treats it as eligible).
+  An observation that says `missing`, no observation at all, and the
+  decider's placeholder for a first node that never reported (`seq 0`) do
+  not make it known;
+- **`[swarm] enabled` is on and there is no usable stored answer** (the
+  decider has never answered this node or cannot be reached). Genesis
+  needs the decider's view of the list. With `[swarm]` off no answer is
+  needed: that is the first node of an installation.
+
+It writes the record (`kind: genesis`, the shared databases present).
+
+The machine that holds the real data runs it once. In the live move that
+is the Mac (still the only primary), after installing this build and
+before `[swarm] enabled = true`.
+
+When the only node with a copy is lost for good: remove it from the
+decider's list, and genesis is then allowed on the node whose data should
+be the origin.
+
+### A3. The exclusion, the wire, the upgrade
+
+**The node's report.** `NodeState` gets
+`copy: Option<CopyState>` (`confirmed` | `missing`), with
+`serde(default, skip_serializing_if = "Option::is_none")`. Without a valid
+record the node reports `working = false` and `copy = missing`. No new
+`Reason` is added: an older decider would refuse the unknown value, and
+the whole report with it.
+
+**No decider rule change.** The decider names only working nodes
+(`rule.rs`: `working` → `allowed`/`desired`, also for `Takeover` and
+`First`). So a node without a copy is never named:
+- whatever the list order, the hold, or a restart of the decider;
+- also by a decider of the previous build.
+
+The node still gets answers and clones, because clone targets come from
+the answer's list (`clone::workers`).
+
+**Two builds during an upgrade:**
+- an older decider with a new node: the field is ignored, the node is not
+  working and is not named, and its observation is echoed without the
+  field;
+- a new decider with an older node: no field, so the node is treated as
+  today.
+
+**The decider's one change** is the text of its existing no-primary push
+(A4).
+
+**On the node:**
+- a report with `copy = missing` explains the first node's "down" state,
+  so no `first-down` notice is sent for it. The node gets its copy by
+  itself; when its clones fail, the existing `clone-failing` notice
+  covers it;
+- the generation install's list of eligible nodes leaves out nodes that
+  report `missing`.
+
+**Upgrade migration**, once, at the first start of the reporter of this
+build. It writes `memory/swarm/copy-migration.json` with its result. When
+there is no record, the role history counts as evidence:
+- the stored answer names this node as primary, or has a `named_term`;
+- `take-over.json` exists (a promotion);
+- a `promote` row in `swarm.db switch_history`;
+- terms in `wrote.json`.
+
+Any of these writes the record with `kind: migration`. Clone receipts
+need no one-time step: the copy check reads the `clones` rows the older
+build wrote. A node with no evidence stays not eligible. Its start line
+and its status give the fix: wait for the primary's clone, or, on the
+first node of an installation, run genesis. The record is never true by
+default.
+
+**Upgrade order.** Both test instances have role history: A is primary,
+and B was primary in terms 14, 16 and 18. Both get the record at their
+first start, so any order keeps an eligible node. The usual order stays:
+the decider first (for the push text, not for safety), then the worker,
+then the primary.
+
+**The guard.** The generation install refuses the dangerous order: on a
+node with `[swarm] enabled`, it refuses when after the install no node of
+the list would be eligible. That is when:
+- this node has no valid record and no migration evidence; and
+- no other node in the last answer is known eligible (`copy: confirmed`,
+  or an older build that is working).
+The refusal names genesis as the fix.
+
+**The live move.** The Mac's install runs with `[swarm]` off, so the guard
+cannot see it. The runbook step is: install, then `nucleus swarm
+genesis`, then enable. If enabling comes first, `nucleus instance check`
+fails on the row "Swarm confirmed copy", `swarm status` names the fix,
+and running genesis restores service at the next report.
+
+### A4. What the operator sees
+
+- **`nucleus swarm status`**:
+  - `copy: confirmed (<kind> from <node>, term <t>, <time>)`, or `copy:
+    none — this node may not be named primary: it has never received a
+    confirmed copy of the primary's data. It gets one from the primary's
+    clones; on the first node of an installation run 'nucleus swarm
+    genesis' on the machine whose data is the origin`;
+  - when the answer names nobody and no node of it is known eligible: `no
+    node may serve: …` with the same fix.
+- **`nucleus instance check`** (swarm on): the row "Swarm confirmed copy".
+  It fails when this node is not eligible and no other node is known
+  eligible (the service would stop). A node without a copy while another
+  serves gets a warning with the fix.
+- **The dashboard**: a `copy` value per node (a DTO change; the types are
+  regenerated).
+- **When the only eligible node is down and the other never had a copy**,
+  nothing serves, and the decider's existing no-primary push sends one
+  notice per outage (its key is unchanged). The text is new: when a recent
+  report says `copy: missing`, it reads `NO_COPY_NOTICE` and names the
+  cause and the fix. No WhatsApp notice is possible then, since no node
+  has a permit.
+
+### B. A return with no base at all
+
+**The definition.** A return has no base at all when, at its first
+comparison (no record of it sent yet), both hold:
+- every shared database compared has **no hash base**: there is no frozen
+  `return-base/<db>`, which `base_by_hash` writes on any match;
+- **`swarm.db clones` has no row with the current primary**, in either
+  direction. `sent` rows are written only after the signed receipt;
+  `received` rows only after the verified install.
+
+The decision waits until every database has the primary's copy
+(`return_dbs.base = primary-copy`), so the differences are the real ones.
+
+**What replaces today's behaviour** (where every record was
+operator-only), in the returning node's step:
+1. The dated file `memory/swarm/stale-returns/no-base-<UTC>-<node>.json`
+   is written: mode 0600, the same layout as the files of closed returns
+   (`closed_at`, `reason`, `kept`, `who_wrote`, `returns[{return, node,
+   term, own_return: false, primary, records[{id, state, record}]}]`).
+   It holds every record that is not closed by a table rule: the rows that
+   differ and would have been sent.
+2. In one `swarm.db` transaction:
+   - those records are closed with the reason;
+   - the owed-notice row `swarm:superseded:<node>:no-base-<since
+     term>-<return start>` is inserted into `superseded_notices` (the
+     table and outbox of closed returns).
+3. The completion goes out with no applied records. The primary
+   acknowledges it as for an empty return, and `finish` archives the files
+   and lists them as awaiting a clone. The node then takes clones.
+
+The notice:
+- a worker cannot send, so the row travels in its report
+  (`OperatorStatus.superseded`) and the primary sends it, as for a closed
+  return;
+- its text has the count and the file's name (`superseded::text`, which
+  branches on the key);
+- the worker drops the row once its clone of the queue shows the message
+  sent;
+- with zero differing records there is no file and no notice;
+- an older primary renders it with the closed-return text: the count and
+  the file are right, the wording is not.
+
+Nothing is asked, and the return never waits for the operator.
+
+**Everything else keeps today's handling:**
+- a hash base for any database, or any clone row with that primary
+  (partial evidence): uncertain, operator-only, as today;
+- a return already in progress, with records sent or held;
+- the ordinary certain return.
+
+**The relation to F8.** F8 ("missing evidence anywhere makes the whole
+return uncertain") stays. This rule replaces only what happens after
+"uncertain", and only when no evidence exists at all.
+- F8's test keeps its meaning: one database matches, so the return is
+  not without a base.
+- Older tests of a return with no match and no clone row get a clone row
+  in their fixture, so they still test the partial case.
+- New tests cover the case with no base at all.
+
+### Tests (written first)
+
+- **Rule A:**
+  - a node made from a seed that never cloned is never named, even as the
+    only working node (decider rule plus report);
+  - the copy check with and without the manifest;
+  - the unreadable record;
+  - genesis refused twice and refused on a second node, refused for
+    sessions, refused with swarm on and no answer;
+  - the migration with evidence (each kind) and without;
+  - the install guard;
+  - status and instance check lines;
+  - the decider's push text.
+- **Rule B:**
+  - a no-base return gives zero questions, one file (0600), one owed
+    notice, then accepts clones;
+  - partial evidence keeps today's handling;
+  - zero records give no file and no notice.
