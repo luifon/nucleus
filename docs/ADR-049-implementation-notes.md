@@ -15405,3 +15405,21 @@ Tests: `swarm::clone_health::tests::f2_the_classes_are_read_from_the_error_text`
 (not before the bound; after it one line and, over three steps, one queued
 notice with the peer, the class and the repair; cleared by a confirmed
 clone). With the sender's record made a no-op the notice test fails.
+
+### The install's refusal names this node's old supervisor unit (finding 3)
+
+On the test primary the first install of ed95c13 was refused with "…
+Upgrade the worker first, or pass --move-role". The cause was the primary's
+own generations-supervisor unit, still of an older build (it ran the window
+supervisor in its own process); the worker was already upgraded.
+`install::primary_decision` now takes what the installed job is
+(`SupervisorUnit`: background, own process, unread). When the job was read
+and runs the supervisor in its own process, the refusal says so: "this
+node's generations-supervisor unit is from an older build … Reinstall this
+node's units with './tools/systemd/install.sh generations-supervisor'
+(`./tools/launchd/install.sh generations-supervisor` on macOS), then run the
+install again", with "--move-role" offered only when another node may take
+the role. The earlier text ("Upgrade the worker first …") stays for the case
+where the unit cannot be read. Behaviour is unchanged: the same cases are
+refused or go on. Test: `flow_it::f3_the_refusal_names_this_nodes_old_supervisor_unit`
+(fails with the earlier text).

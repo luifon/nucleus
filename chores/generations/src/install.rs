@@ -270,9 +270,14 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         // supervisor job starts the supervisor in the background (each
         // minute's run then finds it and writes the beat, whatever binary
         // supervises), or when the target's supervisor renews it itself.
-        let detached = deps.services.supervisor_job_text().is_some_and(|t| job_is_detached(&t));
+        let unit = match deps.services.supervisor_job_text() {
+            Some(t) if job_is_detached(&t) => SupervisorUnit::Background,
+            Some(_) => SupervisorUnit::OwnProcess,
+            None => SupervisorUnit::Unread,
+        };
+        let detached = unit == SupervisorUnit::Background;
         let renews = if args.without_window { None } else { target.map(|t| detached || target_renews_beat(l, t)) };
-        if let Some(note) = primary_decision(term, renews, &eligible, args.move_role)? {
+        if let Some(note) = primary_decision(term, renews, &eligible, args.move_role, unit)? {
             println!("{note}");
         }
     }
@@ -795,6 +800,26 @@ pub fn job_is_detached(text: &str) -> bool {
     text.contains(": supervisor-detached;")
 }
 
+/// What the installed generations-supervisor job of this node is (read
+/// from its unit or plist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisorUnit {
+    /// It starts the window supervisor in the background (this build's).
+    Background,
+    /// It runs the supervisor in its own process (an older build's unit).
+    OwnProcess,
+    /// It could not be read.
+    Unread,
+}
+
+/// The command that reinstalls this node's generations-supervisor job from
+/// this checkout's generated templates.
+pub const UNITS_REINSTALL: &str = if cfg!(target_os = "macos") {
+    "./tools/launchd/install.sh generations-supervisor"
+} else {
+    "./tools/systemd/install.sh generations-supervisor"
+};
+
 /// F-L: what an install on the swarm's primary (term `term`) does to the
 /// role. `renews`: whether the jobs beat stays fresh through the window
 /// (the installed job starts the supervisor in the background, or the
@@ -804,7 +829,28 @@ pub fn job_is_detached(text: &str) -> bool {
 /// - otherwise the node reads "jobs not running" for the window and the
 ///   role moves: refused without another eligible node (the service would
 ///   stop), and without the operator's `--move-role` otherwise.
-pub fn primary_decision(term: u64, renews: Option<bool>, eligible: &[String], move_role: bool) -> Result<Option<String>> {
+pub fn primary_decision(
+    term: u64,
+    renews: Option<bool>,
+    eligible: &[String],
+    move_role: bool,
+    unit: SupervisorUnit,
+) -> Result<Option<String>> {
+    // Finding 3 after the acceptance on the final build: when this node's
+    // own installed supervisor job runs the supervisor in its own process,
+    // that is the cause, and reinstalling this node's units removes it; the
+    // worker's build has nothing to do with it.
+    if renews == Some(false) && unit == SupervisorUnit::OwnProcess && !(move_role && !eligible.is_empty()) {
+        bail!(
+            "this node is the swarm's primary (term {term}) and this node's generations-supervisor unit is from an older build: it runs the \
+             window supervisor in its own process, so nothing renews the jobs beat during the check window and the node would read \
+             \"jobs not running\" for the whole window{}. Nothing was installed. Reinstall this node's units with '{}', then run the \
+             install again{}",
+            if eligible.is_empty() { " and no other node can take over: the service would stop" } else { " and the role would move to another node" },
+            UNITS_REINSTALL,
+            if eligible.is_empty() { "" } else { " (or pass --move-role to let the role move for the window)" }
+        );
+    }
     match renews {
         None | Some(true) => Ok(Some(format!(
             "this node is the swarm's primary (term {term}): it keeps the role through this install{} (the writer jobs stop only while the install runs)",

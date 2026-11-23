@@ -509,15 +509,35 @@ fn f_l_an_install_on_the_primary_says_what_happens_to_the_role() {
     std::fs::write(&bin, patched).unwrap();
     assert!(install::target_renews_beat(&l, 1));
 
-    let keeps = install::primary_decision(11, Some(true), &[], false).unwrap().unwrap();
+    use install::SupervisorUnit::{Background, OwnProcess, Unread};
+    let keeps = install::primary_decision(11, Some(true), &[], false, Background).unwrap().unwrap();
     assert!(keeps.contains("keeps the role through this install and its check window"), "{keeps}");
-    assert!(install::primary_decision(11, None, &[], false).unwrap().unwrap().contains("keeps the role"));
-    let e = install::primary_decision(11, Some(false), &["node-b".into()], false).unwrap_err();
+    assert!(install::primary_decision(11, None, &[], false, OwnProcess).unwrap().unwrap().contains("keeps the role"));
+    let e = install::primary_decision(11, Some(false), &["node-b".into()], false, Unread).unwrap_err();
     assert!(format!("{e:#}").contains("the role will move to another node (node-b)") && format!("{e:#}").contains("--move-role"), "{e:#}");
-    let moves = install::primary_decision(11, Some(false), &["node-b".into()], true).unwrap().unwrap();
+    let moves = install::primary_decision(11, Some(false), &["node-b".into()], true, Unread).unwrap().unwrap();
     assert!(moves.contains("the role moves to another node (node-b)"), "{moves}");
-    let e = install::primary_decision(11, Some(false), &[], true).unwrap_err();
+    let e = install::primary_decision(11, Some(false), &[], true, Unread).unwrap_err();
     assert!(format!("{e:#}").contains("no other node can take over: the service would stop"), "{e:#}");
+}
+
+/// Finding 3 after the acceptance on the final build: the refusal on a
+/// primary whose own supervisor unit is old said "Upgrade the worker
+/// first"; it names this node's unit and the command that reinstalls it.
+#[test]
+fn f3_the_refusal_names_this_nodes_old_supervisor_unit() {
+    use install::SupervisorUnit::{OwnProcess, Unread};
+    let e = format!("{:#}", install::primary_decision(17, Some(false), &["node-b".into()], false, OwnProcess).unwrap_err());
+    assert!(e.contains("this node's generations-supervisor unit is from an older build"), "{e}");
+    assert!(e.contains(install::UNITS_REINSTALL) && e.contains("install.sh generations-supervisor"), "{e}");
+    assert!(!e.contains("Upgrade the worker"), "{e}");
+    let e = format!("{:#}", install::primary_decision(17, Some(false), &[], false, OwnProcess).unwrap_err());
+    assert!(e.contains("the service would stop") && e.contains(install::UNITS_REINSTALL) && !e.contains("--move-role"), "{e}");
+    // The operator may still let the role move with an old unit.
+    assert!(install::primary_decision(17, Some(false), &["node-b".into()], true, OwnProcess).unwrap().unwrap().contains("the role moves"));
+    // Where the unit cannot be read, the earlier text stays.
+    let e = format!("{:#}", install::primary_decision(17, Some(false), &["node-b".into()], false, Unread).unwrap_err());
+    assert!(e.contains("Upgrade the worker first"), "{e}");
 }
 
 #[test]
