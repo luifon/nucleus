@@ -1400,6 +1400,20 @@ fn engineer_draft_prs(root: &Path, settings: &crate::config::Settings) -> std::r
 /// The path rule for the kinds of a process's roots.
 pub const ROOT_KIND: &str = "Root kind";
 
+/// F-S: the warning of `nucleus instance check` when the installed window
+/// supervisor refuses the current `nucleus.toml` or is missing (its own
+/// settings check, bounded in time; `swarm::supervisor_check`).
+pub fn supervisor_warning(root: &Path, node: &str) -> Option<String> {
+    use crate::swarm::supervisor_check::{self as sc, Outcome};
+    match sc::run(root) {
+        Outcome::Cause(c) if c.found_by_check() => {
+            let node = if node.trim().is_empty() { "this node" } else { node };
+            Some(sc::line(node, &c))
+        }
+        _ => None,
+    }
+}
+
 /// Load the settings and build the report (`nucleus instance check`).
 pub fn check() -> Result<Report> {
     let roots = this_process_roots(&[])?;
@@ -1425,6 +1439,11 @@ pub fn check() -> Result<Report> {
                 Err(error) => format!("{error:#}"),
             },
         });
+    }
+    // F-S: the installed window supervisor (the rollback target's binary)
+    // checks the current settings with its own loader.
+    if let Some(w) = supervisor_warning(&inputs.workspace_root, &settings.nodes.name) {
+        report.warnings.push(w);
     }
     prepare_after_check(&report, &inputs.workspace_root)?;
     Ok(report)
@@ -1489,6 +1508,16 @@ pub fn exempt(command: &str, args: &[OsString]) -> bool {
         return true;
     }
     matches!(command, "instance" | "help" | "-h" | "--help" | "--version" | "-V" | "version" | "schema-versions")
+}
+
+/// F-S (after the third upgrade): the commands of a process that only
+/// supervises: every `generations` subcommand but `install` (the window
+/// supervisor, its status and answers, the probes an install asks of its
+/// rollback target). They run from `generations/supervisor/nucleus`, the
+/// rollback target's binary, while a newer build is installed, so they read
+/// the settings leniently: a key a newer build added does not stop them.
+pub fn only_supervises(command: &str, args: &[OsString]) -> bool {
+    command == "generations" && positionals(args).0.as_deref() != Some("install")
 }
 
 /// `node serve`: started in its configuration folder, whose `.env` names the
@@ -1625,7 +1654,18 @@ pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     let roots = this_process_roots(args)?;
-    let admitted = gate(command, args, &roots, &|| Ok(inputs_from(&crate::config::Settings::load()?)))?;
+    let admitted = gate(command, args, &roots, &|| {
+        if only_supervises(command, args) {
+            // F-S: a supervisor of this build reads a newer build's file.
+            let (settings, ignored) = crate::config::Settings::load_lenient()?;
+            if !ignored.is_empty() {
+                eprintln!("nucleus {command}: nucleus.toml keys this build does not know are ignored: {}", ignored.join(", "));
+            }
+            Ok(inputs_from(&settings))
+        } else {
+            Ok(inputs_from(&crate::config::Settings::load()?))
+        }
+    })?;
     // The signer and keygen run as their own OS user and start no tmux
     // session: the tmux folder belongs to the workspace user.
     if admitted.test && !runs_as_its_own_user(command, args) {
@@ -1664,6 +1704,19 @@ mod tests {
 
     fn root() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    /// F-S after the third upgrade: every `generations` subcommand but the
+    /// install reads the settings leniently (the supervisor's commands).
+    #[test]
+    fn fs_only_the_supervisors_commands_read_the_settings_leniently() {
+        let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        for sub in ["supervise", "status", "keep", "rollback-now", "beat-without-supervisor", "supervisor-from-current", "protocol", "accepts-state"] {
+            assert!(only_supervises("generations", &a(&[sub, "--root", "/r"])), "{sub}");
+        }
+        assert!(only_supervises("generations", &a(&["--root", "/r", "supervise", "--dir", "/d"])));
+        assert!(!only_supervises("generations", &a(&["install", "--binary", "/b"])));
+        assert!(!only_supervises("swarm", &a(&["report"])));
     }
 
     #[test]

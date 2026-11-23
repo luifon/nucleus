@@ -292,7 +292,52 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
             .as_ref()
             .map(|r| format!("{}-{}", r.since_term, r.at_wall)),
         return_started_wall: returning.map(|r| r.at_wall),
+        supervisor: supervisor_status(ws, local, state),
     })
+}
+
+/// F-S: the window supervisor's problem this report carries: the cause the
+/// node's own check found (settings refused, binary missing), or, while the
+/// self-check finds "jobs not running", the job's own failure line.
+fn supervisor_status(ws: &Path, local: &Local, state: &NodeState) -> Option<wire::SupervisorProblem> {
+    if let Some(p) = super::supervisor_check::current(ws) {
+        return Some(p);
+    }
+    if !state.why.contains(&wire::Reason::JobsNotRunning) {
+        return None;
+    }
+    let within = local.cfg.timing().map(|t| t.jobs_within).unwrap_or(Duration::from_secs(180)).max(Duration::from_secs(120));
+    super::supervisor_check::stale_cause(ws, within, chrono::Utc::now().timestamp_millis())
+}
+
+/// F-S: the one code-owned line of a node whose window supervisor refuses
+/// the settings or is missing.
+pub fn supervisor_text(node: &str, cause: &wire::SupervisorCause, link: &str) -> Result<String> {
+    if !node_ok(node) {
+        bail!("swarm-notice-invalid-node")
+    }
+    render_vars("Nucleus needs you: {line} {link}", node, &[("{line}", &super::supervisor_check::line(node, cause))], link)
+}
+
+/// F-S: one problem per node and episode (the time its cause was first
+/// seen), key `swarm:supervisor:<node>:<since>`.
+fn add_supervisor(out: &mut Vec<Pending>, node: &str, p: &wire::SupervisorProblem, link: &str) {
+    if !p.cause.found_by_check() {
+        return;
+    }
+    let key = format!("swarm:supervisor:{node}:{}", p.since_wall);
+    if out.iter().any(|q| q.key == key) {
+        return;
+    }
+    add_pending(out, key, node, "supervisor", supervisor_text(node, &p.cause, link));
+}
+
+/// F-S: this node's own supervisor problem, from its own check (so the
+/// line shows without waiting for the decider's next answer).
+pub fn own_supervisor_problems(ws: &Path, local: &Local, link: &str, out: &mut Vec<Pending>) {
+    if let Some(p) = super::supervisor_check::current(ws) {
+        add_supervisor(out, &local.node, &p, link);
+    }
 }
 
 /// Reports carry only closed message kinds and times, never a queue body.
@@ -337,7 +382,7 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
             // A node's own problem; the decider has no kind for it.
-            "clone-failing" => continue,
+            "clone-failing" | "supervisor" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -633,13 +678,24 @@ pub fn problems(
                 );
             }
         }
+        // F-S: a supervisor that refuses the settings or is missing is one
+        // problem with its own line; the "local jobs" notice of the same
+        // node is then not a second message about it.
+        let supervisor = o.report.operator.supervisor.as_ref();
+        if let Some(sp) = supervisor {
+            add_supervisor(&mut out, name, sp, link);
+        }
         for p in &o.problems {
+            if p.kind == AlertKind::Jobs && supervisor.is_some_and(|sp| sp.cause.found_by_check()) {
+                continue;
+            }
+            let action = p.kind.text().to_string();
             add_pending(
                 &mut out,
                 format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
                 name,
                 "action",
-                render(&cfg.texts.action, name, p.kind.text(), link),
+                render(&cfg.texts.action, name, &action, link),
             );
         }
         let explained = o.problems.iter().any(|p| {
@@ -718,6 +774,7 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut out = problems(&local, &a, now, "/swarm", &waits)?;
     out.extend(clone_problems(ws, &local, now, "/swarm"));
+    own_supervisor_problems(ws, &local, "/swarm", &mut out);
     Ok(out)
 }
 /// A crash between queue and ledger retries the same unique queue key.
@@ -737,6 +794,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
+    own_supervisor_problems(ws, local, &link, &mut due);
     let outage = super::outage::load(ws);
     if outage.active {
         if let Some(n) = outage.notice {
@@ -1671,6 +1729,92 @@ mod clone_failing_tests {
             super::super::clone_health::record_cycle(ws.path(), &[Outcome::Sent { peer: "node-b".into(), db: "reminders.db", term: 1 }], clock.wall_ms()).unwrap();
             assert!(clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm").is_empty());
             assert!(!pending_at(ws.path(), clock.wall_ms()).await.unwrap().iter().any(|p| p.kind == "clone-failing"));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod supervisor_tests {
+    //! F-S and finding 3 after the third upgrade.
+    use super::*;
+    use crate::swarm::supervisor_check::tests::{set_supervisor, REFUSING};
+    use swarm_proto::clock::Clock;
+    use wire::{NodeKey, SupervisorCause, SupervisorProblem};
+
+    fn with_worker(a: &mut wire::Answer, key: &swarm_proto::keys::SigningKey, supervisor: Option<SupervisorProblem>) {
+        a.observations[0].problems.clear();
+        a.observations[0].report.operator.return_id = None;
+        a.observations[0].down_since_wall = None;
+        a.nodes.push(NodeKey { name: "node-b".into(), public_key: key.public_key_b64() });
+        let mut o = a.observations[0].clone();
+        o.report.node = "node-b".into();
+        o.report.state.why = vec![wire::Reason::JobsNotRunning];
+        o.report.operator.supervisor = supervisor;
+        o.problems = vec![wire::Problem { kind: AlertKind::Jobs, key: "jobs-1".into(), since_wall: a.as_of_wall }];
+        a.observations.push(o);
+    }
+
+    #[tokio::test]
+    async fn fs_a_refusing_supervisor_is_one_line_and_one_notice_and_the_jobs_notice_is_not_a_second() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (ws, key, local, clock, mut a) = super::tests::setup();
+            let refused = SupervisorProblem { cause: SupervisorCause::SettingsRefused { key: "clone_failing_after".into() }, since_wall: 77 };
+            with_worker(&mut a, &key, Some(refused));
+            let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
+            assert_eq!(due.len(), 1, "{due:?}");
+            assert_eq!(due[0].key, "swarm:supervisor:node-b:77");
+            for part in ["node-b's window supervisor", "`clone_failing_after`", "until the next upgrade", "supervisor-from-current"] {
+                assert!(due[0].text.contains(part), "{part}: {}", due[0].text);
+            }
+            assert!(!due.iter().any(|p| p.key.starts_with("swarm:action:node-b:jobs")), "the same problem is not sent twice");
+            super::tests::store(ws.path(), &key, &clock, &a);
+            for _ in 0..3 {
+                step(ws.path(), &local, &clock).await.unwrap();
+            }
+            let q = crate::whatsapp_queue::open(ws.path()).await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue WHERE source='swarm'").fetch_one(&q).await.unwrap();
+            assert_eq!(n, 1, "one notice");
+            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE source='swarm'").execute(&q).await.unwrap();
+            q.close().await;
+            assert!(sent_notices(ws.path()).await.is_ok(), "a node's own notice kind does not break the report");
+            // Cleared when the worker's report no longer carries it.
+            a.observations[1].report.operator.supervisor = None;
+            a.observations[1].report.state.why.clear();
+            a.observations[1].problems.clear();
+            assert!(problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The node's own line comes from its own check, before any report.
+    #[tokio::test]
+    async fn fs_the_nodes_own_check_raises_its_line_before_the_beat_is_stale() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (ws, key, local, clock, mut a) = super::tests::setup();
+            a.observations[0].problems.clear();
+            a.observations[0].report.operator.return_id = None;
+            a.observations[0].down_since_wall = None;
+            super::tests::store(ws.path(), &key, &clock, &a);
+            let gens = ws.path().join("generations");
+            std::fs::create_dir_all(gens.join("supervisor")).unwrap();
+            std::fs::create_dir_all(ws.path().join("memory/swarm")).unwrap();
+            std::fs::write(ws.path().join("memory/generations-location"), gens.to_str().unwrap()).unwrap();
+            set_supervisor(ws.path(), REFUSING);
+            assert!(pending_at(ws.path(), clock.wall_ms()).await.unwrap().is_empty(), "no check yet");
+            let p = crate::swarm::supervisor_check::refresh(ws.path(), 4242).unwrap();
+            let lines = pending_at(ws.path(), clock.wall_ms()).await.unwrap();
+            assert_eq!(lines.iter().filter(|l| l.kind == "supervisor").count(), 1, "{lines:?}");
+            assert_eq!(lines[0].key, "swarm:supervisor:node-a:4242");
+            // The report carries it, so the primary names it for this node.
+            let status = local_status(ws.path(), &local, &NodeState { working: true, may_be_primary: true, why: vec![] }).await.unwrap();
+            assert_eq!(status.supervisor, Some(p));
+            // The key removed: the supervisor reads the file; the line clears.
+            set_supervisor(ws.path(), "#!/bin/sh\nexit 0\n");
+            assert_eq!(crate::swarm::supervisor_check::refresh(ws.path(), 5000), None);
+            assert!(!pending_at(ws.path(), clock.wall_ms()).await.unwrap().iter().any(|l| l.kind == "supervisor"));
         })
         .await
         .unwrap();

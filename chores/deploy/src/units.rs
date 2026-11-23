@@ -667,6 +667,50 @@ mod tests {
         assert!(run().status.success());
     }
 
+    /// F-S after the third upgrade: when the supervisor binary fails (here a
+    /// fake older binary that refuses nucleus.toml with "unknown field", as
+    /// a build before the fix does) or is missing, the job asks the
+    /// installed build (`target/release/nucleus generations
+    /// beat-without-supervisor`); its answer decides whether the beat goes
+    /// stale. The installed build is a fake that records its arguments.
+    #[test]
+    fn fs_the_supervisor_job_asks_the_installed_build_after_a_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Manifest::load(&repo()).unwrap();
+        let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (root, dir) = (t.path().join("root"), t.path().join("gens"));
+        std::fs::create_dir_all(root.join("target/release")).unwrap();
+        std::fs::create_dir_all(dir.join("supervisor")).unwrap();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        std::fs::write(root.join("memory/generations-location"), dir.to_str().unwrap()).unwrap();
+        let exe = |p: &std::path::Path, text: &str| {
+            std::fs::write(p, text).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let (sup, cur, args) = (dir.join("supervisor/nucleus"), root.join("target/release/nucleus"), t.path().join("args"));
+        let argv: Vec<String> = j.command.clone().unwrap().iter().map(|a| a.replace("{root}", root.to_str().unwrap())).collect();
+        let run = || std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).output().unwrap();
+        exe(&sup, "#!/bin/sh\necho 'Error: loading nucleus.toml: unknown field `clone_failing_after`, expected one of `enabled`' >&2\nexit 1\n");
+        // The installed build wrote the beat: the job keeps the supervisor's status, says nothing of a stale beat.
+        exe(&cur, &format!("#!/bin/sh\necho \"$@\" > {}\necho 'generations-supervisor: ... the installed build wrote the jobs beat' >&2\nexit 0\n", args.display()));
+        let o = run();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("ended at once with status 1") && !err.contains("jobs beat goes stale"), "{err}");
+        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), format!("generations beat-without-supervisor --root {} --dir {}", root.display(), dir.display()));
+        // It refused (inside a window, or another failure): the beat goes stale.
+        exe(&cur, "#!/bin/sh\nexit 1\n");
+        let err = String::from_utf8_lossy(&run().stderr).into_owned();
+        assert!(err.contains("jobs beat goes stale"), "{err}");
+        // A missing supervisor binary: the installed build is asked, the job exits 0.
+        std::fs::remove_file(&sup).unwrap();
+        std::fs::remove_file(&args).ok();
+        exe(&cur, &format!("#!/bin/sh\necho \"$@\" > {}\nexit 0\n", args.display()));
+        assert!(run().status.success());
+        assert!(std::fs::read_to_string(&args).unwrap().starts_with("generations beat-without-supervisor"));
+    }
+
     /// The committed templates are exactly what the manifest generates.
     #[test]
     fn committed_templates_match_the_manifest() {

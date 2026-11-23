@@ -15599,3 +15599,138 @@ skipped; `tsc --noEmit` clean. Dashboard web (`vitest run`): 314 passed;
 `tsc --noEmit` clean; `npm run check:api` clean. The shell suites of
 `tools/tests` pass with the built binary (the wrapper suite skips without
 zsh). `tools/check-secrets.sh` on the diff against `ed95c13` is clean.
+
+## After the third upgrade
+
+Findings of the third upgrade of the two test instances (to eef4f03), fixed
+one commit each.
+
+### A settings key of a newer build does not stop the window supervisor, and its refusal is named (F-S)
+
+**The defect.** During and after an install the generations-supervisor job
+runs `<generations dir>/supervisor/nucleus`, the previous generation's
+binary (the rollback target, ADR-043 §3). On a test instance its start gate
+loaded the whole settings file strictly, so a key that only the newer build
+knows (`[swarm] clone_failing_after`) made it refuse the file ("unknown
+field"). The job failed every minute, the jobs beat went stale, the decider
+withdrew the primary about 3 minutes later. The operator got one notice
+from the other node ("needs you to check its local jobs") that did not name
+the cause, and `nucleus instance check` passed, since it runs the current
+binary.
+
+**(a) From this build on, a supervisor reads only what it needs.** Every
+`generations` subcommand but `install` (`instance::only_supervises`) loads
+the settings in the start gate with `Settings::load_lenient`. It drops each
+key the build refuses as unknown, wherever it is nested
+(`config::extract_ignoring_unknown`, which removes the key that figment
+names and tries again), names the dropped keys on standard error, and
+keeps every other check. Its `[generations]` read
+(`config::load_generations_lenient`, used by `supervise`, `status`, `keep`,
+`rollback-now` and `supervisor-from-current`) ignores unknown keys of that
+table too. The install keeps the strict read, so an operator's typo is
+still refused. So any later build's file is read by a supervisor of this
+build.
+
+**(b) The installed older supervisor is asked.** The binary already
+installed cannot change, so the newer build runs its own check
+(`swarm::supervisor_check`): `<dir>/supervisor/nucleus generations status
+--root <root>`. That is the cheapest subcommand that loads the settings and
+exits. It exists in every build that has generations (since 2a93e2b, with
+`--root`), it is read-only, and it passes the same start gate and the same
+`[generations]` read as `generations supervise`. It runs in its own process
+group, ended after 10 s. The outcome is a closed list
+(`wire::SupervisorCause`):
+- settings refused: key X, read from the loaders' own words "unknown field
+  `X`", and named only when it has the form of a key path;
+- supervisor binary missing;
+- start failed, with the status. The status command cannot tell this one
+  before the job fails, so it is read from the job's own failure line
+  (finding 5) in `memory/generations-supervisor.log` when the beat is stale.
+
+The check runs in `nucleus instance check` (a warning), at the reporter's
+start (named in its log; the reporter still starts) and in the reporter's
+loop, in its own task, whenever the fingerprint of `nucleus.toml`, `.env`
+or the supervisor binary changed (so within one `report_every` of an edit;
+`memory/swarm/supervisor-check.json` keeps the result and the episode's
+first time). A cause of the first two kinds is one needs-you line on the
+node itself and one notice (key `swarm:supervisor:<node>:<since>`, a node's
+own kind, not reported to the decider). It is carried in the report
+(`OperatorStatus.supervisor`, optional, absent in older reports and ignored
+by older readers), so the primary names it for another node too. The line
+reads: "<node>'s window supervisor (the rollback target's binary) refuses
+nucleus.toml because of the key `X`, which its older build does not know.
+Remove the key from nucleus.toml until the next upgrade, or, outside a
+check window, run 'nucleus generations supervisor-from-current' on this
+node." It clears when the check passes again.
+
+**The second way out, and why it exists.** The supervisor is the rollback
+target because a candidate cannot be trusted to roll itself back: during a
+window no part of the rollback may run from the candidate's code. Outside a
+window and a transaction nothing is under check. There the supervisor copy
+serves only the job's beat and the next install, which replaces it with that
+install's target anyway. So `nucleus generations supervisor-from-current`
+is safe exactly then. It is refused while a window or a transaction is open
+(the window file is read without the protocol check; one it cannot read
+counts as open) and unless the installed generation is the known good one.
+It takes the generations lock, checks that the generation speaks this
+build's supervisor protocol, and copies it with the rollback's own
+`prepare_supervisor`. It is never automatic: it changes the node's rollback
+machinery, which the operator decides, as he decides keep and rollback-now.
+
+**(c) What the jobs beat means (the coordinator's ruling).** The beat is the
+evidence that this node's **scheduler** runs its jobs. When the scheduler
+started the job and the supervisor binary then refuses the settings file,
+or is missing, the scheduler evidently ran. So **outside a check window**
+the job then asks the installed build. After the supervisor ended at once
+with a non-zero status, or when its binary is missing, the job runs
+`target/release/nucleus generations beat-without-supervisor --root --dir`.
+That command writes the beat only when no window and no transaction is
+open and the bounded check finds one of those two causes. The node stays
+working, and the needs-you line and the one notice name the cause as
+above. **Inside a window nothing changes**: a supervisor that cannot run
+means the window is not supervised, the beat goes stale, and the cause is
+named. A start failure of any other kind keeps the beat stale in both
+cases: it says nothing about the scheduler having run a working supervisor.
+The job keeps the supervisor's exit status, so the service manager still
+records the failed run. The reporter no longer idles on a missing
+supervisor binary (F-A's idle stays for a node without any generation); the
+missing binary is named instead.
+
+**Once per problem.** When the report carries a cause the check found
+(settings refused, binary missing), the "<node> needs you to check its local
+jobs" notice of that node is not sent: the supervisor notice covers it.
+
+**The example.** `nucleus.toml.example` now ships this round's new keys
+(`return_stall_notice_after`, `clone_failing_after`, `[swarm.texts]
+clone_failing` and `stalled`) commented out, with a note: a supervisor of an
+older build refuses a whole file with a key it does not know.
+
+**Units change.** The generations-supervisor job's command changed
+(`tools/jobs.toml`, templates regenerated). It takes effect on a node when
+its units are reinstalled (`./tools/systemd/install.sh
+generations-supervisor`).
+
+Tests: `swarm::supervisor_check::tests::fs_the_older_supervisors_own_check_names_the_refused_key`
+(a fake supervisor binary, a shell script that prints the "unknown field"
+error of the settings loader and exits 1, standing in for a real older
+build; plus an answering one, another failure, one that hangs and is ended,
+missing, no generation), `fs_the_check_runs_again_only_when_the_settings_or_the_binary_change_and_keeps_its_episode`,
+`fs_the_jobs_own_failure_line_is_the_start_failed_cause`,
+`fs_the_line_names_the_cause_and_the_two_ways_out`;
+`config::lenient_tests::fs_the_full_settings_load_leniently_and_name_what_they_ignore`
+(the example plus keys of a newer build: the strict read refuses it, the
+lenient one names the two keys and reads the rest unchanged; a wrong type
+stays an error), `fs_the_supervisors_generations_table_ignores_keys_of_a_newer_build`;
+`instance::tests::fs_only_the_supervisors_commands_read_the_settings_leniently`;
+the four cases of the ruling, `generations::fs_tests::fs_outside_a_window_a_refused_settings_file_still_writes_the_beat`,
+`fs_outside_a_window_another_failure_keeps_the_beat_stale`,
+`fs_inside_a_window_a_refused_settings_file_keeps_the_beat_stale`,
+`fs_inside_a_window_another_failure_keeps_the_beat_stale`, and
+`fs_the_current_generation_becomes_the_supervisor_only_outside_a_window_and_when_known_good`;
+`deploy::units::tests::fs_the_supervisor_job_asks_the_installed_build_after_a_refusal`
+(the generated job command with the refusing fake and a fake installed
+build: asked with the exact arguments; its refusal makes the beat go
+stale; a missing supervisor asks it too);
+`swarm::notices::supervisor_tests::fs_a_refusing_supervisor_is_one_line_and_one_notice_and_the_jobs_notice_is_not_a_second`,
+`fs_the_nodes_own_check_raises_its_line_before_the_beat_is_stale`. The F-A test
+now expects the reporter to run with a missing supervisor binary.

@@ -101,7 +101,7 @@ pub fn jobs_beat_cause(ws: &Path) -> Option<String> {
     let runs = std::fs::metadata(&sup).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     (!runs).then(|| {
         format!(
-            "a generation is installed but its window supervisor {} is missing: the jobs beat is never written; run `nucleus generations install` again with the installed build (it prepares the supervisor)",
+            "a generation is installed but its window supervisor {} is missing: no check window can be supervised (outside a window the installed build writes the jobs beat, F-S); run `nucleus generations supervisor-from-current` outside a check window (it prepares the supervisor)",
             sup.display()
         )
     })

@@ -198,7 +198,14 @@ impl Reporter<'_> {
         {
             static JOBS: std::sync::Mutex<Option<StepLog>> = std::sync::Mutex::new(None);
             let mut log = JOBS.lock().unwrap_or_else(|p| p.into_inner());
-            let cause = (self_check.jobs == Check::Failed).then(|| beat::jobs_beat_cause(&self.ws)).flatten();
+            let cause = (self_check.jobs == Check::Failed)
+                .then(|| {
+                    beat::jobs_beat_cause(&self.ws).or_else(|| {
+                        super::supervisor_check::stale_cause(&self.ws, t.jobs_within.max(Duration::from_secs(120)), self.clock.wall_ms())
+                            .map(|p| super::supervisor_check::line(&self.local.node, &p.cause))
+                    })
+                })
+                .flatten();
             log.get_or_insert_with(StepLog::default).write("self-check: own jobs", cause.map_or(Ok(()), Err));
         }
         // Package S10: "may not be primary: reconciling", with counts only.
@@ -368,9 +375,11 @@ pub fn plan(ws: &Path, local: &Local) -> Plan {
     if let Err(e) = local.cfg.validate() {
         return Plan::Idle(format!("[swarm] settings: {e:#}"));
     }
-    // F-A: a node whose jobs beat can never be written is never "working";
-    // its reporter does not start, with the cause.
-    if let Some(cause) = beat::jobs_beat_cause(ws) {
+    // F-A: a node without a generation never writes its jobs beat, so it is
+    // never "working"; its reporter does not start, with the cause. F-S: a
+    // missing supervisor binary no longer stops it (outside a window the
+    // installed build writes the beat); the start check names it.
+    if let Some(cause) = beat::jobs_beat_cause(ws).filter(|c| c == beat::NO_GENERATION) {
         return Plan::Idle(cause);
     }
     match decider_url(ws, local.instance == wire::InstanceKind::Test) {
@@ -507,6 +516,15 @@ pub async fn run(ws: &Path) -> Result<()> {
     }
     let key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(ws.join(super::BEATS_DIR))?;
+    // F-S: the start check runs the installed supervisor binary's own
+    // settings check against the current file and names what it refuses.
+    {
+        let w = ws.to_path_buf();
+        let now = swarm_proto::clock::wall_ms();
+        if let Ok(Some(p)) = tokio::task::spawn_blocking(move || super::supervisor_check::check_now(&w, now)).await {
+            eprintln!("swarm report: warning: {}", super::supervisor_check::line(&local.node, &p.cause));
+        }
+    }
     let transport = Http::new(&url, t.request_timeout)?;
     let clock = swarm_proto::clock::SystemClock;
     // The peers for the outage path (S2b): without node clients no peer
@@ -524,9 +542,28 @@ pub async fn run(ws: &Path) -> Result<()> {
     // Package S7: a sequence a crash left unfinished is completed at start.
     super::switch::kick(ws, &local);
     let mut notice_step: Option<tokio::task::JoinHandle<()>> = None;
+    let mut supervisor_step: Option<tokio::task::JoinHandle<Option<super::supervisor_check::SupervisorProblem>>> = None;
+    let mut supervisor_seen: Option<super::supervisor_check::SupervisorProblem> = super::supervisor_check::current(ws);
     let mut log = StepLog::default();
     loop {
         let started = std::time::Instant::now();
+        // F-S: when nucleus.toml or the supervisor binary changed, the
+        // bounded check runs again in its own task (never in the report's
+        // way); a new cause is written to the log once.
+        if supervisor_step.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            if let Some(previous) = supervisor_step.take() {
+                let now = previous.await.ok().flatten();
+                if now != supervisor_seen {
+                    match &now {
+                        Some(p) => eprintln!("{} swarm report: {}", chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), super::supervisor_check::line(&local.node, &p.cause)),
+                        None => eprintln!("{} swarm report: the window supervisor reads nucleus.toml again", chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                    }
+                    supervisor_seen = now;
+                }
+            }
+            let w = ws.to_path_buf();
+            supervisor_step = Some(tokio::task::spawn_blocking(move || super::supervisor_check::refresh(&w, swarm_proto::clock::wall_ms())));
+        }
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
         match r.round(net).await {
             Ok(Round::Stored { .. }) => {

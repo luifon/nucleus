@@ -121,6 +121,29 @@ enum Cmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// F-S (after the third upgrade), run by the generations-supervisor job
+    /// with the installed build after the supervisor binary failed: outside
+    /// a check window, when the supervisor refuses the settings or is
+    /// missing (the bounded check of `swarm::supervisor_check`), write the
+    /// jobs beat: the scheduler ran the job. Exits non-zero, writing
+    /// nothing, inside a window or a transaction and for any other failure.
+    BeatWithoutSupervisor {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// F-S: make the installed generation the window supervisor
+    /// (`supervisor/nucleus`). Only outside a check window and a
+    /// transaction, and only when the installed generation is the known
+    /// good one; during a window the supervisor must stay the rollback
+    /// target.
+    SupervisorFromCurrent {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Print the window supervisor protocol of this build.
     Protocol,
     /// Print the capability words of this build's window supervisor.
@@ -155,6 +178,74 @@ fn layout(root: &Path, cfg: &GenerationsConfig) -> Layout {
     Layout::new(root, &cfg.dir_path(root))
 }
 
+/// F-S: whether a window or a transaction is open in `l`, read without the
+/// protocol check (the window may be of the rollback target's protocol). A
+/// window file that cannot be read counts as open.
+pub fn window_or_txn_open(l: &Layout) -> bool {
+    if l.txn_path().exists() {
+        return true;
+    }
+    match std::fs::read_to_string(l.window_path()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            // `window::Status` in snake case; no status word: open.
+            Ok(v) => v.get("status").and_then(|s| s.as_str()).is_none_or(|s| s == "open"),
+            Err(_) => true,
+        },
+    }
+}
+
+/// F-S, the meaning of the jobs beat outside a window: the scheduler ran
+/// this node's generations-supervisor job. When the supervisor binary then
+/// refuses the settings or is missing, it still ran; outside a window and a
+/// transaction (nothing to supervise) the installed build writes the beat.
+/// Inside one, or for any other failure, nothing is written: the window is
+/// not supervised, or the failure says nothing about the scheduler.
+pub fn beat_without_supervisor(l: &Layout, check: &dyn Fn() -> nucleus_core::swarm::supervisor_check::Outcome) -> Result<String> {
+    use nucleus_core::swarm::supervisor_check::Outcome;
+    if window_or_txn_open(l) {
+        bail!("generations-supervisor: a check window or a transaction is open, so the window is not supervised; the jobs beat goes stale");
+    }
+    match check() {
+        Outcome::Cause(c) if c.found_by_check() => {
+            nucleus_core::swarm::beat::record(&l.root, nucleus_core::swarm::beat::Beat::Generations);
+            Ok(format!(
+                "generations-supervisor: the window supervisor {}; no check window is open, so the installed build wrote the jobs beat",
+                c.text()
+            ))
+        }
+        Outcome::Cause(c) => bail!("generations-supervisor: the window supervisor {}; the jobs beat goes stale", c.text()),
+        Outcome::Ok => bail!("generations-supervisor: the supervisor's own settings check passes, so its failure is of another kind; the jobs beat goes stale"),
+        Outcome::NoGeneration => bail!("generations-supervisor: no generation is recorded; the jobs beat goes stale"),
+    }
+}
+
+/// F-S: `generations supervisor-from-current`. Returns the generation.
+pub fn supervisor_from_current(l: &Layout) -> Result<u64> {
+    let Some(_lock) = store::FileLock::try_acquire(&l.lock_path())? else {
+        bail!("an install, a rollback or a supervisor pass holds the generations lock; try again when it has ended");
+    };
+    if window_or_txn_open(l) {
+        bail!(
+            "a check window or a transaction is open: during a window the supervisor is the rollback target's binary,              which a candidate cannot be for itself; remove the refused key until the window ends instead"
+        );
+    }
+    let state = store::load_state(l)?;
+    let Some(n) = state.installed else { bail!("no generation is installed") };
+    if state.known_good != Some(n) {
+        bail!("the installed generation {n} is not the known good one ({:?}): only a generation that passed its window (or was kept) supervises", state.known_good);
+    }
+    if !install::speaks_protocol(l, n) {
+        bail!("generation {n} does not answer with this build's supervisor protocol {}", store::PROTOCOL);
+    }
+    if let Some(dir) = l.supervisor_bin().parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    rollback::prepare_supervisor(l, n)?;
+    Ok(n)
+}
+
 /// True when `dir` holds an open window or an unfinished transaction.
 fn active(root: &Path, dir: &Path) -> bool {
     let l = Layout::new(root, dir);
@@ -175,7 +266,9 @@ fn active(root: &Path, dir: &Path) -> bool {
 ///
 /// The directory must belong to this root, also with `--dir` (review H1).
 fn locate(root: &Path, dir: Option<PathBuf>) -> Result<(Layout, GenerationsConfig)> {
-    let loaded = nucleus_core::config::load_generations(root);
+    // F-S: a key of a newer build in [generations] does not stop a
+    // supervisor or a recovery command.
+    let loaded = nucleus_core::config::load_generations_lenient(root);
     let recorded = store::recorded_location(root)?.map(|r| nucleus_core::config::physical_path(&r));
     let dir = match dir {
         Some(d) => nucleus_core::config::physical_path(&d),
@@ -294,7 +387,7 @@ fn run_sync(cli: Cli) -> Result<()> {
             // started with.
             let cfg = txn::load(&l).ok().flatten().map(|t| t.settings).unwrap_or(cfg);
             let p = Production::new(&l, &cfg)?;
-            let loader = || nucleus_core::config::load_generations(&root);
+            let loader = || nucleus_core::config::load_generations_lenient(&root);
             let r = supervisor::supervise(&l, &loader, &p.deps());
             // ADR-049 S2: the self-check's evidence that this machine's own
             // jobs run. Review M2: written by an instance that found another
@@ -303,6 +396,20 @@ fn run_sync(cli: Cli) -> Result<()> {
                 nucleus_core::swarm::beat::record(&root, nucleus_core::swarm::beat::Beat::Generations);
             }
             r.map(|_| ())
+        }
+        Cmd::BeatWithoutSupervisor { root, dir } => {
+            let root = resolve_root(Some(root))?;
+            let l = Layout::new(&root, &nucleus_core::config::physical_path(&dir));
+            let line = beat_without_supervisor(&l, &|| nucleus_core::swarm::supervisor_check::run(&root))?;
+            eprintln!("{line}");
+            Ok(())
+        }
+        Cmd::SupervisorFromCurrent { root, dir } => {
+            let root = resolve_root(root)?;
+            let (l, _) = locate(&root, dir)?;
+            let n = supervisor_from_current(&l)?;
+            println!("generation {n} (the installed, known good build) is now the window supervisor ({})", l.supervisor_bin().display());
+            Ok(())
         }
         Cmd::Status { root, dir, json } => {
             let root = resolve_root(root)?;
@@ -595,4 +702,117 @@ pub async fn run_self_test(args: Vec<OsString>, schemas: &[&Schema]) -> Result<(
 pub fn print_schema_versions(schemas: &[&Schema]) -> Result<()> {
     println!("{}", serde_json::to_string(&schema::SchemaVersions::from_schemas(schemas)?)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod fs_tests {
+    //! F-S after the third upgrade, the coordinator's ruling on the jobs
+    //! beat: the four cases (outside or inside a window, a refused settings
+    //! file or another failure).
+    use super::*;
+    use nucleus_core::swarm::supervisor_check::{Outcome, SupervisorCause};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup() -> (tempfile::TempDir, Layout) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        std::fs::create_dir_all(root.join("memory/swarm/beats")).unwrap();
+        let dir = t.path().join("gens");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = Layout::new(&root, &dir);
+        (t, l)
+    }
+    fn beat(l: &Layout) -> bool {
+        l.root.join("memory/swarm/beats/generations").exists()
+    }
+    fn refused() -> Outcome {
+        Outcome::Cause(SupervisorCause::SettingsRefused { key: "clone_failing_after".into() })
+    }
+
+    #[test]
+    fn fs_outside_a_window_a_refused_settings_file_still_writes_the_beat() {
+        let (_t, l) = setup();
+        let line = beat_without_supervisor(&l, &refused).unwrap();
+        assert!(beat(&l), "the scheduler ran the job: the beat is written");
+        assert!(line.contains("`clone_failing_after`") && line.contains("installed build wrote the jobs beat"), "{line}");
+        // A window that ended (accepted) is not open.
+        std::fs::remove_file(l.root.join("memory/swarm/beats/generations")).unwrap();
+        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"accepted"}"#).unwrap();
+        beat_without_supervisor(&l, &|| Outcome::Cause(SupervisorCause::SupervisorMissing)).unwrap();
+        assert!(beat(&l), "a missing supervisor binary outside a window: the beat is written");
+    }
+
+    #[test]
+    fn fs_outside_a_window_another_failure_keeps_the_beat_stale() {
+        let (_t, l) = setup();
+        for other in [Outcome::Cause(SupervisorCause::StartFailed { status: Some(3) }), Outcome::Cause(SupervisorCause::StartFailed { status: None }), Outcome::Ok, Outcome::NoGeneration] {
+            let e = beat_without_supervisor(&l, &|| other.clone()).unwrap_err();
+            assert!(format!("{e:#}").contains("jobs beat goes stale"), "{e:#}");
+            assert!(!beat(&l), "{other:?}: no beat");
+        }
+    }
+
+    #[test]
+    fn fs_inside_a_window_a_refused_settings_file_keeps_the_beat_stale() {
+        let (_t, l) = setup();
+        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
+        let e = beat_without_supervisor(&l, &refused).unwrap_err();
+        assert!(format!("{e:#}").contains("window is not supervised"), "{e:#}");
+        assert!(!beat(&l));
+        // A window file this build cannot read counts as open; so does a
+        // transaction.
+        std::fs::write(l.window_path(), "not json").unwrap();
+        assert!(beat_without_supervisor(&l, &refused).is_err() && !beat(&l));
+        std::fs::remove_file(l.window_path()).unwrap();
+        std::fs::write(l.txn_path(), "{}").unwrap();
+        assert!(beat_without_supervisor(&l, &refused).is_err() && !beat(&l));
+    }
+
+    #[test]
+    fn fs_inside_a_window_another_failure_keeps_the_beat_stale() {
+        let (_t, l) = setup();
+        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
+        assert!(beat_without_supervisor(&l, &|| Outcome::Cause(SupervisorCause::StartFailed { status: Some(126) })).is_err());
+        assert!(!beat(&l));
+    }
+
+    #[test]
+    fn fs_the_current_generation_becomes_the_supervisor_only_outside_a_window_and_when_known_good() {
+        let (_t, l) = setup();
+        let gen_bin = l.gen_bin(7);
+        std::fs::create_dir_all(gen_bin.parent().unwrap()).unwrap();
+        std::fs::write(&gen_bin, format!("#!/bin/sh\n[ \"$1 $2\" = \"generations protocol\" ] && echo {}\n", store::PROTOCOL)).unwrap();
+        std::fs::set_permissions(&gen_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rec = store::GenerationRecord {
+            format: store::FORMAT,
+            number: 7,
+            version: "nucleus 0.1.0".into(),
+            built_at: None,
+            source_rev: None,
+            created_at: "now".into(),
+            sha256: store::sha256_file(&gen_bin).unwrap(),
+            migrations: None,
+            adopted: false,
+            installed_over: Some(6),
+            snapshots: None,
+            rolled_back_at: None,
+            absent_before: vec![],
+        };
+        store::write_json(&l.gen_record(7), &rec).unwrap();
+        let state = |installed, known_good| {
+            store::write_json(&l.state_path(), &store::State { format: store::FORMAT, last_number: 7, installed: Some(installed), known_good: Some(known_good) }).unwrap()
+        };
+        // The installed generation is still under check (not known good).
+        state(7, 6);
+        assert!(format!("{:#}", supervisor_from_current(&l).unwrap_err()).contains("not the known good one"));
+        // A window is open: the supervisor stays the rollback target.
+        state(7, 7);
+        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
+        assert!(format!("{:#}", supervisor_from_current(&l).unwrap_err()).contains("rollback target"));
+        assert!(!l.supervisor_bin().exists());
+        // Outside a window, known good: done.
+        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"accepted"}"#).unwrap();
+        assert_eq!(supervisor_from_current(&l).unwrap(), 7);
+        assert_eq!(store::sha256_file(&l.supervisor_bin()).unwrap(), rec.sha256);
+    }
 }

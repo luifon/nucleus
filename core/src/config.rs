@@ -852,6 +852,88 @@ pub fn load_approvals_strict(workspace_root: &Path) -> Result<ApprovalsConfig> {
     Ok(cfg)
 }
 
+/// F-S (after the third upgrade): `T` from the TOML `text` (or from its
+/// table `inner`), with every key `T` refuses as unknown removed first, so a
+/// file that a newer build wrote keys into still loads in an older one. The
+/// removed keys are returned as dotted paths. Any other error (a wrong type,
+/// a missing key, invalid TOML) is still an error.
+pub fn extract_ignoring_unknown<T: serde::de::DeserializeOwned>(text: &str, inner: Option<&str>) -> Result<(T, Vec<String>)> {
+    use figment::providers::Format;
+    let mut table: toml::Table = text.parse().context("parsing the TOML")?;
+    let mut ignored: Vec<String> = Vec::new();
+    loop {
+        let serialized = toml::to_string(&table).context("re-serializing the TOML")?;
+        let fig = figment::Figment::new().merge(figment::providers::Toml::string(&serialized));
+        let result = match inner {
+            Some(key) => fig.extract_inner::<T>(key),
+            None => fig.extract::<T>(),
+        };
+        let err = match result {
+            Ok(t) => return Ok((t, ignored)),
+            Err(e) => e,
+        };
+        let unknown = err.clone().into_iter().find_map(|e| match &e.kind {
+            figment::error::Kind::UnknownField(field, _) => Some((e.path.clone(), field.clone())),
+            _ => None,
+        });
+        let Some((path, field)) = unknown else { return Err(err.into()) };
+        // figment's path may carry the profile, the field itself and (for an
+        // inner table) the table's key in another place: keep the tables.
+        let mut full: Vec<String> = path.into_iter().filter(|c| c != "default" && *c != field && Some(c.as_str()) != inner).collect();
+        if let Some(key) = inner {
+            full.insert(0, key.to_string());
+        }
+        full.push(field);
+        if ignored.len() >= 256 || !remove_toml_key(&mut table, &full) {
+            return Err(err.into());
+        }
+        ignored.push(full.join("."));
+    }
+}
+
+/// Remove `path` from `table`; false when it is not there.
+fn remove_toml_key(table: &mut toml::Table, path: &[String]) -> bool {
+    match path {
+        [] => false,
+        [last] => table.remove(last).is_some(),
+        [first, rest @ ..] => match table.get_mut(first) {
+            Some(toml::Value::Table(t)) => remove_toml_key(t, rest),
+            Some(toml::Value::Array(items)) => {
+                // An array of tables (`[[x]]`): the key is removed from every
+                // element that has it.
+                let mut any = false;
+                for item in items.iter_mut() {
+                    if let toml::Value::Table(t) = item {
+                        any |= remove_toml_key(t, rest);
+                    }
+                }
+                any
+            }
+            _ => false,
+        },
+    }
+}
+
+/// [`load_generations`] for the window supervisor and the other recovery
+/// commands (F-S): keys of `[generations]` this build does not know are
+/// ignored, so a supervisor of an older build reads a newer file.
+pub fn load_generations_lenient(workspace_root: &Path) -> Result<GenerationsConfig> {
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let table: toml::Table = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    let cfg = if table.contains_key("generations") {
+        extract_ignoring_unknown::<GenerationsConfig>(&text, Some("generations")).with_context(|| format!("parsing {}", path.display()))?.0
+    } else {
+        GenerationsConfig::default()
+    };
+    cfg.validate(workspace_root)?;
+    Ok(cfg)
+}
+
 /// `[generations]` from `<workspace_root>/nucleus.toml`, read on its own:
 /// the install, the window supervisor and `nucleus rollback` need it
 /// without the rest of the settings (a window supervisor must work while
@@ -3720,17 +3802,38 @@ struct TomlDiscord {
 
 impl Settings {
     pub fn load() -> Result<Self> {
+        Self::load_with(false).map(|(s, _)| s)
+    }
+
+    /// F-S (after the third upgrade): [`Settings::load`] for a process that
+    /// only supervises (the `generations` subcommands, which run from the
+    /// rollback target's binary while a newer build is installed). A key
+    /// this build does not know is dropped instead of refusing the whole
+    /// file; the dropped keys are returned (dotted). Every other check of
+    /// the strict load still applies.
+    pub fn load_lenient() -> Result<(Self, Vec<String>)> {
+        Self::load_with(true)
+    }
+
+    fn load_with(lenient: bool) -> Result<(Self, Vec<String>)> {
         use figment::providers::Format;
         let _ = dotenvy::dotenv();
         crate::restore_gate::refuse_legacy_machine_role(None)?;
-        if let Ok(text) = std::fs::read_to_string("nucleus.toml") {
-            reject_pre_rename_work_config(&text)?;
+        let text = std::fs::read_to_string("nucleus.toml").ok();
+        if let Some(text) = &text {
+            reject_pre_rename_work_config(text)?;
         }
 
-        let toml: TomlConfig = figment::Figment::new()
-            .merge(figment::providers::Toml::file("nucleus.toml"))
-            .extract()
-            .context("loading nucleus.toml")?;
+        let (toml, ignored): (TomlConfig, Vec<String>) = match (&text, lenient) {
+            (Some(text), true) => extract_ignoring_unknown(text, None).context("loading nucleus.toml")?,
+            _ => (
+                figment::Figment::new()
+                    .merge(figment::providers::Toml::file("nucleus.toml"))
+                    .extract()
+                    .context("loading nucleus.toml")?,
+                Vec::new(),
+            ),
+        };
 
         let identity = Identity {
             user_name: env_required("NUCLEUS_USER_NAME")?,
@@ -3808,7 +3911,7 @@ impl Settings {
             &approvals,
         )?.with_swarm_network(toml.swarm.enabled)?);
 
-        Ok(Settings {
+        Ok((Settings {
             identity,
             public_urls,
             claude,
@@ -3840,7 +3943,7 @@ impl Settings {
             instance: toml.instance,
             models: toml.models,
             swarm: SwarmConfig { key_file: swarm_key_file, ..toml.swarm },
-        })
+        }, ignored))
     }
 
     /// The workspace root that every entry point resolves its paths against:
@@ -4746,5 +4849,55 @@ mod f_d_tests {
         assert_eq!(key(toml("key_file = \"/srv/k\"", true)), "/srv/k", "an explicit path");
         assert_eq!(key_file_for_prefix("~/.config/nucleus/swarm/report.key", Some("test.fd")), "~/.config/test.fd/swarm/report.key");
         assert_eq!(key_file_for_prefix("~/.config/nucleus/swarm/report.key", Some("nucleus")), "~/.config/nucleus/swarm/report.key", "no valid prefix: unchanged (the check refuses it)");
+    }
+}
+
+#[cfg(test)]
+mod lenient_tests {
+    //! F-S after the third upgrade: a process that only supervises reads a
+    //! newer build's settings file.
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../nucleus.toml.example");
+
+    fn with_new_keys() -> String {
+        // Keys a newer build might add, in a nested table and at the top.
+        EXAMPLE.replacen("[swarm]\n", "[swarm]\nkey_of_a_newer_build = \"2m\"\n", 1)
+            + "\n[generations]\nnewer_window_key = 3\n[table_of_a_newer_build]\nx = 1\n"
+    }
+
+    #[test]
+    fn fs_the_full_settings_load_leniently_and_name_what_they_ignore() {
+        let text = with_new_keys();
+        // The strict reader refuses the file, as an older supervisor did.
+        let strict: Result<TomlConfig, _> = figment::Figment::new().merge(<figment::providers::Toml as figment::providers::Format>::string(&text)).extract();
+        assert!(format!("{}", strict.unwrap_err()).contains("unknown field"));
+        let (cfg, ignored) = extract_ignoring_unknown::<TomlConfig>(&text, None).unwrap();
+        assert!(ignored.contains(&"swarm.key_of_a_newer_build".to_string()), "{ignored:?}");
+        assert!(ignored.contains(&"generations.newer_window_key".to_string()), "{ignored:?}");
+        // A new top-level table was always tolerated (TomlConfig keeps no
+        // list of its tables), so it is not among the dropped keys.
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
+        let (plain, none) = extract_ignoring_unknown::<TomlConfig>(EXAMPLE, None).unwrap();
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(cfg.swarm, plain.swarm, "the known keys are read as before");
+        // Another error is still an error.
+        let wrong = EXAMPLE.replacen("report_every = \"5s\"", "report_every = 5", 1);
+        assert_ne!(wrong, EXAMPLE);
+        assert!(extract_ignoring_unknown::<TomlConfig>(&wrong, None).is_err());
+        assert!(extract_ignoring_unknown::<TomlConfig>("not = [toml", None).is_err());
+    }
+
+    #[test]
+    fn fs_the_supervisors_generations_table_ignores_keys_of_a_newer_build() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("nucleus.toml"), "[generations]\ncheck_window = \"20m\"\nnewer_window_key = 3\n[swarm]\nclone_failing_after = \"2m\"\n").unwrap();
+        assert!(load_generations(d.path()).is_err(), "the install's strict read still refuses a typo");
+        let g = load_generations_lenient(d.path()).unwrap();
+        assert_eq!(g.check_window, "20m");
+        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nx = 1\n").unwrap();
+        assert_eq!(load_generations_lenient(d.path()).unwrap(), GenerationsConfig::default());
+        std::fs::write(d.path().join("nucleus.toml"), "[generations]\ncheck_window = 5\n").unwrap();
+        assert!(load_generations_lenient(d.path()).is_err(), "a wrong type is still refused");
     }
 }

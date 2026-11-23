@@ -819,7 +819,10 @@ decider_outage_clear_hold = "1h"     # a brief recovery retains the outage notic
 # the code's retries or for the other node notifies once, after
 # return_stall_notice_after.
 return_notice_after = "1h"
-return_stall_notice_after = "6h"
+# (F-S) A key new in this build is commented out: a window supervisor of an
+# older build refuses a whole file with a key it does not know. Set it once
+# every node's supervisor is of this build (`nucleus instance check` says so).
+# return_stall_notice_after = "6h"
 first_down_notice_after = "1h"
 # Durations: <n>s, <n>m or <n>h.
 report_every = "5s"
@@ -878,7 +881,7 @@ clone_timeout = "30s"
 # A clone to a peer that has failed continuously this long is one needs-you
 # line and one notice naming the peer, the cause and its repair; the next
 # confirmed clone clears it.
-clone_failing_after = "10m"
+# clone_failing_after = "10m"   (new in this build: see the F-S note above)
 receive_timeout = "25s"
 # Commands on a worker (package S4b) are forwarded to the primary and run
 # there within act_max (above: one setting for every ordinary act); the
@@ -1080,8 +1083,9 @@ code = []
 # ADR-049 S13: short operator-owned templates; only code-owned placeholders.
 [swarm.texts]
 blocked = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}"
-clone_failing = "Nucleus needs you: every clone from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}"
-stalled = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}"
+# (new in this build: see the F-S note under [swarm])
+# clone_failing = "Nucleus needs you: every clone from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}"
+# stalled = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}"
 action = "Nucleus needs you: {node} needs you to {action}. {link}"
 first_down = "Nucleus needs you: the first node, {node}, is still down. {link}"
 decider_outage = "The decider cannot be reached from any node; Nucleus continues on {node}. {link}"

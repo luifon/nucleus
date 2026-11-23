@@ -787,6 +787,51 @@ pub struct OperatorStatus {
     pub return_id: Option<String>,
     #[serde(default)]
     pub return_started_wall: Option<i64>,
+    /// F-S (after the third upgrade): why this node's window supervisor
+    /// (the rollback target's binary) cannot run, from a closed list, and
+    /// since when. Absent when it runs, and in reports of older builds (an
+    /// older reader ignores it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<SupervisorProblem>,
+}
+/// F-S: a window supervisor that cannot run, and since when (the episode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorProblem {
+    pub cause: SupervisorCause,
+    pub since_wall: i64,
+}
+/// F-S: the closed list of why the window supervisor cannot run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SupervisorCause {
+    /// The supervisor binary refuses `nucleus.toml` because of a key it
+    /// does not know (a key of a newer build).
+    SettingsRefused { key: String },
+    /// `<generations dir>/supervisor/nucleus` is missing or not executable.
+    SupervisorMissing,
+    /// It did not start, or ended at once with this status, for another
+    /// reason (from the job's own line, finding 5).
+    StartFailed { status: Option<i32> },
+}
+impl SupervisorCause {
+    /// Whether the key has the form of a TOML key path this code names.
+    pub fn key_ok(key: &str) -> bool {
+        !key.is_empty() && key.len() <= 64 && key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    }
+    /// One code-owned phrase.
+    pub fn text(&self) -> String {
+        match self {
+            Self::SettingsRefused { key } if Self::key_ok(key) => format!("refuses nucleus.toml because of the key `{key}`, which its older build does not know"),
+            Self::SettingsRefused { .. } => "refuses nucleus.toml because of a key its older build does not know".into(),
+            Self::SupervisorMissing => "is missing (the generations folder has no supervisor/nucleus)".into(),
+            Self::StartFailed { status: Some(n) } => format!("did not start or ended at once with status {n}"),
+            Self::StartFailed { status: None } => "did not start".into(),
+        }
+    }
+    /// The two causes the node's own check finds before the job fails.
+    pub fn found_by_check(&self) -> bool {
+        matches!(self, Self::SettingsRefused { .. } | Self::SupervisorMissing)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem { pub kind: AlertKind, pub key: String, pub since_wall: i64 }

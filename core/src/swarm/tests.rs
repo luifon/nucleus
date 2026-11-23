@@ -273,8 +273,10 @@ fn f_a_a_node_without_a_generation_names_why_it_is_never_working() {
     std::fs::create_dir_all(gens.join("supervisor")).unwrap();
     std::fs::write(ws.path().join("memory/generations-location"), gens.display().to_string()).unwrap();
     let cause = super::beat::jobs_beat_cause(ws.path()).unwrap();
-    assert!(cause.starts_with("a generation is installed but its window supervisor") && cause.contains("the jobs beat is never written"), "{cause}");
-    assert!(matches!(report::plan(ws.path(), &local), report::Plan::Idle(w) if w == cause));
+    assert!(cause.starts_with("a generation is installed but its window supervisor") && cause.contains("supervisor-from-current"), "{cause}");
+    // F-S after the third upgrade: outside a window the installed build
+    // writes the beat, so a missing supervisor no longer stops the reporter.
+    assert!(matches!(report::plan(ws.path(), &local), report::Plan::Run { .. }));
     assert!(crate::cmd::swarm::status_text(ws.path(), &clock).contains(&cause));
     // With the supervisor: no cause, the reporter runs.
     let sup = gens.join("supervisor/nucleus");

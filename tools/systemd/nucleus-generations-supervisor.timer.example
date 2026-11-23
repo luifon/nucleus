@@ -23,7 +23,13 @@
 # final build: the job waits one second for the background supervisor; one
 # that did not start or ended at once with a non-zero status makes the job
 # exit with that status and the cause (one that ended with 0 or still runs:
-# exit 0).
+# exit 0). F-S after the third upgrade: the jobs beat means that the scheduler
+# ran this job. When the supervisor binary is missing, or ended non-zero, the
+# job runs the installed build's `generations beat-without-supervisor`, which
+# writes the beat only outside a check window and a transaction and only when
+# the bounded check finds "settings refused by the supervisor" or "supervisor
+# binary missing"; inside a window, or for any other failure, the beat goes
+# stale.
 #
 # Starts nucleus-generations-supervisor.service; enable the timer, not the service.
 

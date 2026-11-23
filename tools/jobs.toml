@@ -278,8 +278,14 @@ as one the install started does. Finding 5 after the acceptance on the
 final build: the job waits one second for the background supervisor; one
 that did not start or ended at once with a non-zero status makes the job
 exit with that status and the cause (one that ended with 0 or still runs:
-exit 0)."""
-command = ["/bin/sh", "-c", ": supervisor-detached; root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; \"$sup\" generations supervise --root \"$root\" --dir \"$dir\" & pid=$!; sleep 1; kill -0 \"$pid\" 2>/dev/null && exit 0; wait \"$pid\"; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; echo \"generations-supervisor: the window supervisor $sup did not start or ended at once with status $rc; no supervisor runs, so no progress mark is written and the jobs beat goes stale\" >&2; exit \"$rc\""]
+exit 0). F-S after the third upgrade: the jobs beat means that the scheduler
+ran this job. When the supervisor binary is missing, or ended non-zero, the
+job runs the installed build's `generations beat-without-supervisor`, which
+writes the beat only outside a check window and a transaction and only when
+the bounded check finds "settings refused by the supervisor" or "supervisor
+binary missing"; inside a window, or for any other failure, the beat goes
+stale."""
+command = ["/bin/sh", "-c", ": supervisor-detached; root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; cur=\"$root/target/release/nucleus\"; if [ ! -x \"$sup\" ]; then [ -x \"$cur\" ] && \"$cur\" generations beat-without-supervisor --root \"$root\" --dir \"$dir\"; exit 0; fi; \"$sup\" generations supervise --root \"$root\" --dir \"$dir\" & pid=$!; sleep 1; kill -0 \"$pid\" 2>/dev/null && exit 0; wait \"$pid\"; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; echo \"generations-supervisor: the window supervisor $sup did not start or ended at once with status $rc\" >&2; [ -x \"$cur\" ] && \"$cur\" generations beat-without-supervisor --root \"$root\" --dir \"$dir\" && exit \"$rc\"; echo \"generations-supervisor: no supervisor runs, so no progress mark is written and the jobs beat goes stale\" >&2; exit \"$rc\""]
 interval = 60
 run_at_load = true
 claude = true

@@ -898,7 +898,7 @@ pub fn ensure_supervisor(l: &Layout) -> Result<()> {
     crate::rollback::prepare_supervisor(l, g)
 }
 
-fn speaks_protocol(l: &Layout, target: u64) -> bool {
+pub(crate) fn speaks_protocol(l: &Layout, target: u64) -> bool {
     run_with_timeout(&l.gen_bin(target), &["generations".into(), "protocol".into()], &l.root, Duration::from_secs(10))
         .is_ok_and(|o| o.ok && o.stdout.trim() == store::PROTOCOL.to_string())
 }
