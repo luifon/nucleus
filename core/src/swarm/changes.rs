@@ -1243,6 +1243,14 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         }
         compute(ws, &local.node, &evidence.hashes).await?;
     }
+    // The rare cases, rule B (operator decision of 2026-11-23): a return
+    // with no base at all is closed by code before anything is sent: the
+    // primary's rows stay, this node's differing rows are kept in one dated
+    // file, and one notice is owed. Every other return goes on as before.
+    if !needs_compute(ws).await? && no_base_at_all(ws, &primary).await? {
+        let closed = super::agent::superseded::close_no_base(ws, &local.node, &primary, &returning).await?;
+        tracing::info!(kept = closed.kept, file = ?closed.file, "swarm return: no base at all; the primary's copy stays, this node's differing rows are kept");
+    }
     let rate = local.cfg.reconcile_rate.max(1);
     let pool = super::store::open(ws).await?;
     let retry_before = chrono::Utc::now().timestamp_millis() - 600_000;
@@ -1396,6 +1404,44 @@ async fn reset_comparison(ws: &Path, local: &Local, wanted: &(String, u64), cont
     }
     super::role::write_private(context, &serde_json::to_vec(wanted)?)?;
     Ok(true)
+}
+
+/// Rule B (operator decision of 2026-11-23): whether this return has no
+/// base at all with `primary`, decided at its first comparison only (no
+/// record of it sent, held or refused yet):
+/// - no compared database has a hash base (no frozen `return-base/<db>`,
+///   which `base_by_hash` writes on any match; every one was compared with
+///   the primary's copy);
+/// - `swarm.db clones` has no row with `primary` in either direction (a
+///   `sent` row is written only after the signed receipt, a `received` row
+///   only after the verified install).
+/// Partial evidence (one database with a hash base, or any clone record)
+/// keeps today's handling (F8: uncertain, every record for the operator).
+pub async fn no_base_at_all(ws: &Path, primary: &str) -> Result<bool> {
+    let pool = super::store::open(ws).await?;
+    let r = async {
+        let bases: Vec<String> = sqlx::query_scalar("SELECT base FROM return_dbs").fetch_all(&pool).await?;
+        if bases.is_empty() || bases.iter().any(|b| b != "primary-copy") {
+            return anyhow::Ok(false);
+        }
+        let started: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM change_records WHERE answer IS NOT NULL OR attempted_at IS NOT NULL OR refusals > 0 OR state = 'waiting'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if started > 0 {
+            return Ok(false);
+        }
+        let clones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clones WHERE peer = ?1").bind(primary).fetch_one(&pool).await?;
+        Ok(clones == 0)
+    }
+    .await;
+    pool.close().await;
+    if !r? {
+        return Ok(false);
+    }
+    let frozen = super::shared::shared_names().any(|db| ws.join(RETURN_BASE_DIR).join(db).is_file());
+    Ok(!frozen)
 }
 
 /// Whether a shared database still has no comparison in this return.

@@ -187,6 +187,78 @@ pub(super) async fn close_inactive(txn: &mut SqliteConnection, ws: &Path, local_
     Ok(out)
 }
 
+/// Rule B (operator decision of 2026-11-23): the key part of a return
+/// closed because it had no base at all with the primary.
+pub const NO_BASE: &str = "no-base-";
+
+/// The reason recorded on the records of such a return.
+pub const NO_BASE_REASON: &str =
+    "no base at all: this node never shared a confirmed copy with the primary and no file matches its take-over; the primary's copy stays, this node's differing rows are kept";
+
+/// Rule B, on the returning node: close a return with no base at all by
+/// code. Every record not closed by a table rule (the rows that differ and
+/// would have been sent) is kept in one dated file of the closed-return
+/// format (0600, [`STALE_DIR`]); in one transaction they are closed and the
+/// one owed notice is written (`superseded_notices`, the outbox of closed
+/// returns: a worker's row travels in its report and the primary sends
+/// it). The completion then carries no applied record, and the node takes
+/// clones. Nothing is asked. Zero records: no file, no notice.
+pub async fn close_no_base(ws: &Path, local_node: &str, primary: &str, returning: &crate::swarm::state::Returning) -> Result<Closed> {
+    let pool = crate::swarm::store::open(ws).await?;
+    let r = async {
+        use sqlx::Connection as _;
+        let mut conn = pool.acquire().await?;
+        let mut txn = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let records: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, state, record FROM change_records WHERE state <> 'closed' ORDER BY ord, at_wall, id").fetch_all(&mut *txn).await?;
+        let mut out = Closed::default();
+        if records.is_empty() {
+            return anyhow::Ok(out);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let when = chrono::DateTime::from_timestamp_millis(now).unwrap_or_else(chrono::Utc::now);
+        let return_id = format!("{}-{}", returning.since_term, returning.at_wall);
+        let doc = serde_json::json!({
+            "closed_at": when.to_rfc3339(),
+            "reason": NO_BASE_REASON,
+            "kept": "the rows of this node that differ from the primary's copy, from a return with no base at all; the primary's rows stayed as they were",
+            "who_wrote": "not recorded: every differing row is kept",
+            "returns": [{
+                "return": return_id,
+                "node": local_node,
+                "term": returning.since_term,
+                "own_return": false,
+                "primary": primary,
+                "records": records.iter().map(|(rid, state, text)| record_doc(rid, state, text, None)).collect::<Vec<_>>(),
+            }],
+        });
+        let dir = ws.join(STALE_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(format!("{NO_BASE}{}-{local_node}.json", when.format("%Y%m%dT%H%M%S%.3fZ")));
+        role::write_private(&file, &serde_json::to_vec_pretty(&doc)?)?;
+        sqlx::query("UPDATE change_records SET state = 'closed', reason = ?1 WHERE state <> 'closed'").bind(NO_BASE_REASON).execute(&mut *txn).await?;
+        sqlx::query(
+            "INSERT INTO superseded_notices (key, return_id, node, returns, kept, file, decided_ids, decided_file, at_wall)
+             VALUES (?1, 0, ?2, 1, ?3, ?4, '[]', NULL, ?5)
+             ON CONFLICT(key) DO UPDATE SET kept = excluded.kept, file = excluded.file, at_wall = excluded.at_wall",
+        )
+        .bind(format!("swarm:superseded:{local_node}:{NO_BASE}{}-{}", returning.since_term, returning.at_wall))
+        .bind(local_node)
+        .bind(records.len() as i64)
+        .bind(rel(ws, &file))
+        .bind(now)
+        .execute(&mut *txn)
+        .await?;
+        txn.commit().await?;
+        out.kept = records.len() as u64;
+        out.file = Some(file);
+        Ok(out)
+    }
+    .await;
+    pool.close().await;
+    r
+}
+
 /// M6: a closed return that is reopened (a record of it sent again, or its
 /// rows held again by the shared holds table) no longer owes the notice of
 /// its closing; the return's own notice covers it. Inside the caller's
@@ -409,6 +481,14 @@ pub fn text(o: &SupersededOwed) -> Option<String> {
     }
     let file = o.file.as_deref().filter(|f| path_ok(f)).unwrap_or(STALE_DIR);
     let decided_file = o.decided_file.as_deref().filter(|f| path_ok(f)).unwrap_or(STALE_DIR);
+    // Rule B: a return closed because it had no base at all.
+    if o.key.contains(&format!(":{NO_BASE}")) {
+        let who = if o.return_node.is_empty() { "{node}".to_string() } else { o.return_node.clone() };
+        return Some(format!(
+            "Nucleus needs you to look: {who}'s return had no common base with the primary's data, so the primary's copy stays; {} record(s) of {who} that differ from it are kept in {file} on {who}. Nothing was asked. {{link}}",
+            o.kept
+        ));
+    }
     let whose = if o.return_node.is_empty() { format!("{} return(s)", o.returns.max(1)) } else { format!("{}'s return", o.return_node) };
     let mut t = if o.kept > 0 {
         format!("Nucleus needs you to look: {} record(s) of {whose}, interrupted by a later serving term, were not applied on {{node}}; they are kept in {file}.", o.kept)
