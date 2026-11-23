@@ -217,8 +217,8 @@
     "source": "captured 2026-11-22, Claude Code 2.1.330, a scratch folder with .claude/settings.json hooks (path replaced)"
   },
   {
-    "name": "a quoted message with the trust rows and footer, more conversation below, before the input box",
-    "screen": "● Earlier answer.\n❯ No, exit\n  Yes, I trust this folder\n  Enter to confirm\n● Then it worked.",
+    "name": "a quoted message with the trust rows and footer and more of its text below, before the input box",
+    "screen": "● Earlier answer.\n❯ No, exit\n  Yes, I trust this folder\n  Enter to confirm\n  and the rest of that message",
     "expect": "unknown",
     "notice": false,
     "source": "constructed (review L2): the footer of a select is the screen's last non-blank line"
