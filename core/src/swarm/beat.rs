@@ -80,3 +80,29 @@ mod tests {
         assert_eq!(age(d.path(), Beat::WhatsApp, now), None);
     }
 }
+
+/// F-A (takeover acceptance preparation): why the "own jobs" beat is never
+/// written on this node, in one code-owned line. The beat is written only
+/// by the generations supervisor, which the job `generations-supervisor`
+/// starts from `<generations dir>/supervisor/nucleus` and only when
+/// `memory/generations-location` names that folder; without either the job
+/// exits 0 and the node never reports "working".
+pub const NO_GENERATION: &str =
+    "no generation is installed: the jobs beat is never written; install one with `nucleus generations install`";
+
+/// The cause, or None when the supervisor can run (its beat then decides).
+pub fn jobs_beat_cause(ws: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = match std::fs::read_to_string(ws.join("memory/generations-location")) {
+        Ok(t) if !t.trim().is_empty() => PathBuf::from(t.trim()),
+        _ => return Some(NO_GENERATION.to_string()),
+    };
+    let sup = dir.join("supervisor/nucleus");
+    let runs = std::fs::metadata(&sup).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    (!runs).then(|| {
+        format!(
+            "a generation is installed but its window supervisor {} is missing: the jobs beat is never written; run `nucleus generations install` again with the installed build (it prepares the supervisor)",
+            sup.display()
+        )
+    })
+}

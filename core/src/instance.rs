@@ -633,6 +633,9 @@ pub struct Report {
     pub test: bool,
     pub actions: Vec<Action>,
     pub paths: Vec<PathRule>,
+    /// Code-owned lines that do not stop a start but name why something
+    /// will not work (F-A: no jobs beat with the swarm on).
+    pub warnings: Vec<String>,
 }
 
 impl Report {
@@ -659,6 +662,12 @@ impl Report {
         let w = self.paths.iter().map(|p| p.name.len()).max().unwrap_or(0);
         for p in &self.paths {
             s.push_str(&format!("  {:<w$}  {:<7}  {}\n", p.name, if p.ok { "ok" } else { "REFUSED" }, p.detail, w = w));
+        }
+        if !self.warnings.is_empty() {
+            s.push_str("\nWarnings:\n");
+            for w in &self.warnings {
+                s.push_str(&format!("  {w}\n"));
+            }
         }
         if self.test {
             s.push_str(if self.passes() {
@@ -732,6 +741,8 @@ pub struct Inputs {
     pub watch: Result<(usize, usize), String>,
     /// `[swarm] enabled` (ADR-049 S2).
     pub swarm_enabled: bool,
+    /// The swarm's warnings ([`swarm_warnings`]), shown, never refusing.
+    pub swarm_warnings: Vec<String>,
     /// The decider URL this instance's reporter would use, or why none
     /// (`swarm::report::decider_url`: a test instance only from its own
     /// `.env`).
@@ -784,6 +795,7 @@ impl Default for Inputs {
             signer_command: false,
             watch: Ok((0, 0)),
             swarm_enabled: false,
+            swarm_warnings: Vec::new(),
             decider_url: Err(String::new()),
             model_list_urls: Vec::new(),
             low_cost_endpoints: Vec::new(),
@@ -1003,9 +1015,19 @@ pub fn report(i: &Inputs) -> Report {
         detail: format!("{}; a test instance never uses the live broker's socket", i.broker_socket.display()),
     });
     if i.signer_command {
-        return broker_side(Report { test: i.test, actions, paths });
+        return broker_side(Report { test: i.test, actions, paths, warnings: Vec::new() });
     }
-    Report { test: i.test, actions, paths }
+    Report { test: i.test, actions, paths, warnings: i.swarm_warnings.clone() }
+}
+
+/// What will not work with `[swarm]` on, in code-owned lines (none with it
+/// off). F-A: the "own jobs" item can never pass without an installed
+/// generation and its supervisor (`swarm::beat::jobs_beat_cause`).
+pub fn swarm_warnings(root: &Path, swarm_enabled: bool) -> Vec<String> {
+    if !swarm_enabled {
+        return Vec::new();
+    }
+    crate::swarm::beat::jobs_beat_cause(root).into_iter().collect()
 }
 
 /// The rows the broker-side commands' check evaluates (F-F): the root
@@ -1269,6 +1291,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         work_repos: settings.work.repos.len(),
         watch: crate::services::count_targets(&root).map_err(|e| format!("{e:#}")),
         swarm_enabled: settings.swarm.enabled,
+        swarm_warnings: swarm_warnings(&root, settings.swarm.enabled),
         decider_url: crate::swarm::report::decider_url(&root, settings.instance.test).map_err(|e| format!("{e:#}")),
         work_remotes: settings.work.repos.iter().map(|r| settings.work.github.remote_url.replace("{repo}", &r.repo)).collect(),
         engineer_draft_prs: engineer_draft_prs(&root, settings),
@@ -2168,6 +2191,25 @@ mod tests {
             i.node_key_file = live.signer_key.clone();
         }), base.path()).unwrap_err();
         assert!(format!("{e:#}").contains("Node signer"), "{e:#}");
+    }
+
+    /// F-A: with `[swarm]` on, the instance check names why the node can
+    /// never report "working" (no generation, or no supervisor binary), as
+    /// a warning: the start is not refused for it (`generations install`
+    /// itself must run), the reporter refuses to report.
+    #[test]
+    fn f_a_the_check_names_a_missing_generation() {
+        let t = root();
+        marked(t.path(), true);
+        assert!(swarm_warnings(t.path(), false).is_empty(), "swarm off: nothing");
+        let w = swarm_warnings(t.path(), true);
+        assert_eq!(w, vec![crate::swarm::beat::NO_GENERATION.to_string()]);
+        let mut i = passing(t.path());
+        i.swarm_warnings = w;
+        let r = report(&i);
+        assert!(r.passes());
+        let text = r.render();
+        assert!(text.contains("Warnings:") && text.contains(crate::swarm::beat::NO_GENERATION), "{text}");
     }
 
     /// Change 5: the sessions' configuration folder is inside the root.

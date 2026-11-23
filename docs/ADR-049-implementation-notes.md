@@ -14633,3 +14633,32 @@ never replaced there (during a window it is the rollback target's).
 Test: `flow_it::f_a2_the_first_install_leaves_a_working_supervisor` (first
 install, a removed file put back by an identical install, an adopted
 identical binary).
+
+### A node without a generation says why it is never working (F-A)
+
+**The defect.** The self-check item "own jobs" reads only the beat the
+generations supervisor writes, and the job that starts the supervisor
+exits 0 silently when `memory/generations-location` or
+`<dir>/supervisor/nucleus` is missing. A node without an installed
+generation therefore reported "not working: jobs not running" forever, and
+nothing said why.
+
+**The rule stays** (the design means it: "own jobs" is the evidence that
+this machine's jobs run, and the supervisor is the job every node runs),
+and is made visible. One code-owned line, `swarm::beat::jobs_beat_cause`:
+"no generation is installed: the jobs beat is never written; install one
+with `nucleus generations install`", or, with a generation but no
+supervisor binary, "a generation is installed but its window supervisor
+<path> is missing: the jobs beat is never written; run `nucleus
+generations install` again with the installed build (it prepares the
+supervisor)". It is shown by `nucleus swarm status` ("self-check: own
+jobs: …"), logged by the reporter when its self-check fails the item, and
+listed under "Warnings:" by `nucleus instance check` with `[swarm]` on.
+The swarm's start check refuses: the reporter (`swarm::report::plan`) does
+not start with `[swarm] enabled = true` while the cause holds, and prints
+the same line. The instance check only warns: it runs at every command's
+start in a test instance, and `generations install` itself must run.
+The live move's runbook lists the install as a precondition (step 3 above).
+
+Tests: `swarm::tests::f_a_a_node_without_a_generation_names_why_it_is_never_working`,
+`instance::tests::f_a_the_check_names_a_missing_generation`.

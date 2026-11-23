@@ -247,6 +247,43 @@ fn a_stored_promise_refuses_every_permit() {
     assert!(matches!(f.permit(0), Err(Refusal::PromiseRunning { .. })));
 }
 
+/// F-A (takeover acceptance preparation): the "own jobs" item reads the
+/// beat only the generations supervisor writes, so a node without an
+/// installed generation (or without its supervisor binary) is never
+/// "working". The rule stays; the cause is named in one code-owned line by
+/// `swarm status` and the reporter, whose start refuses to report with it.
+#[test]
+fn f_a_a_node_without_a_generation_names_why_it_is_never_working() {
+    use std::os::unix::fs::PermissionsExt;
+    let (k, _) = key();
+    let ws = workspace(true, true, &k.public_key_b64());
+    std::fs::write(ws.path().join(".env"), "NUCLEUS_DECIDER_URL=http://127.0.0.1:9\n").unwrap();
+    let local = Local::load(ws.path()).unwrap();
+    let clock = FakeClock::new(1000 * S, 0);
+    assert_eq!(super::beat::jobs_beat_cause(ws.path()).as_deref(), Some(super::beat::NO_GENERATION));
+    match report::plan(ws.path(), &local) {
+        report::Plan::Idle(why) => assert!(why.contains(super::beat::NO_GENERATION), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(crate::cmd::swarm::status_text(ws.path(), &clock).contains(super::beat::NO_GENERATION));
+    // A generation without its supervisor binary.
+    let gens = ws.path().join("gens");
+    std::fs::create_dir_all(ws.path().join("memory")).unwrap();
+    std::fs::create_dir_all(gens.join("supervisor")).unwrap();
+    std::fs::write(ws.path().join("memory/generations-location"), gens.display().to_string()).unwrap();
+    let cause = super::beat::jobs_beat_cause(ws.path()).unwrap();
+    assert!(cause.starts_with("a generation is installed but its window supervisor") && cause.contains("the jobs beat is never written"), "{cause}");
+    assert!(matches!(report::plan(ws.path(), &local), report::Plan::Idle(w) if w == cause));
+    assert!(crate::cmd::swarm::status_text(ws.path(), &clock).contains(&cause));
+    // With the supervisor: no cause, the reporter runs.
+    let sup = gens.join("supervisor/nucleus");
+    std::fs::write(&sup, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(super::beat::jobs_beat_cause(ws.path()), None);
+    assert!(matches!(report::plan(ws.path(), &local), report::Plan::Run { .. }));
+    assert!(!crate::cmd::swarm::status_text(ws.path(), &clock).contains("jobs beat"));
+}
+
 /// With [swarm] off nothing is read or refused: the permit is given, every
 /// node is primary, the reporter idles, intake runs.
 #[test]

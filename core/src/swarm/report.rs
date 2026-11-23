@@ -193,6 +193,12 @@ impl Reporter<'_> {
         let mut o = self.observe();
         o.internet = internet;
         let (self_check, mut state) = self_check(&o, &t, self.local.cfg.disk_min_free_gb);
+        // F-A: the self-check names why "own jobs" can never pass.
+        if self_check.jobs == Check::Failed {
+            if let Some(cause) = beat::jobs_beat_cause(&self.ws) {
+                eprintln!("swarm report: self-check: own jobs: {cause}");
+            }
+        }
         // Package S10: "may not be primary: reconciling", with counts only.
         let (may, reconciling) = super::changes::report_state(&self.ws).await;
         if !may {
@@ -346,6 +352,11 @@ pub fn plan(ws: &Path, local: &Local) -> Plan {
     }
     if let Err(e) = local.cfg.validate() {
         return Plan::Idle(format!("[swarm] settings: {e:#}"));
+    }
+    // F-A: a node whose jobs beat can never be written is never "working";
+    // its reporter does not start, with the cause.
+    if let Some(cause) = beat::jobs_beat_cause(ws) {
+        return Plan::Idle(cause);
     }
     match decider_url(ws, local.instance == wire::InstanceKind::Test) {
         Ok(url) => Plan::Run { url },

@@ -372,6 +372,10 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
             }
         }
     }
+    // F-A: the self-check's "own jobs" item can never pass.
+    if let Some(cause) = crate::swarm::beat::jobs_beat_cause(ws) {
+        out.push_str(&format!("self-check: own jobs: {cause}\n"));
+    }
     if let Some(line) = crate::swarm::state::returning_line(ws) {
         out.push_str(&line);
         out.push('\n');
