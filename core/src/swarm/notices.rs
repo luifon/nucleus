@@ -689,7 +689,12 @@ pub fn problems(
             if p.kind == AlertKind::Jobs && supervisor.is_some_and(|sp| sp.cause.found_by_check()) {
                 continue;
             }
-            let action = p.kind.text().to_string();
+            // Finding 3 after the third upgrade: the local-jobs notice names
+            // the cause the report carries, in one code-owned clause.
+            let action = match (p.kind, supervisor) {
+                (AlertKind::Jobs, Some(sp)) => format!("{} (its window supervisor {})", p.kind.text(), sp.cause.text()),
+                _ => p.kind.text().to_string(),
+            };
             add_pending(
                 &mut out,
                 format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
@@ -1787,6 +1792,25 @@ mod supervisor_tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Finding 3: the local-jobs notice names the cause the report carries.
+    #[test]
+    fn f3_the_local_jobs_notice_names_the_cause_the_report_carries() {
+        let (_ws, key, local, clock, mut a) = super::tests::setup();
+        with_worker(&mut a, &key, Some(SupervisorProblem { cause: SupervisorCause::StartFailed { status: Some(126) }, since_wall: 5 }));
+        let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].key, "swarm:action:node-b:jobs:jobs-1");
+        assert!(
+            due[0].text.contains("node-b needs you to check its local jobs (its window supervisor did not start or ended at once with status 126)"),
+            "{}",
+            due[0].text
+        );
+        // Without a cause (an older node's report): the earlier text.
+        a.observations[1].report.operator.supervisor = None;
+        let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
+        assert!(due[0].text.contains("node-b needs you to check its local jobs. "), "{}", due[0].text);
     }
 
     /// The node's own line comes from its own check, before any report.

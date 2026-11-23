@@ -15734,3 +15734,20 @@ stale; a missing supervisor asks it too);
 `swarm::notices::supervisor_tests::fs_a_refusing_supervisor_is_one_line_and_one_notice_and_the_jobs_notice_is_not_a_second`,
 `fs_the_nodes_own_check_raises_its_line_before_the_beat_is_stale`. The F-A test
 now expects the reporter to run with a missing supervisor binary.
+
+### The other node's "check its local jobs" notice names the cause (finding 3)
+
+When a node's report carries a supervisor cause (`OperatorStatus.supervisor`,
+F-S), the primary's notice "<node> needs you to check its local jobs" names it
+in one code-owned clause from the same closed list: "… check its local jobs
+(its window supervisor did not start or ended at once with status N)". When
+the cause is one the node's own check found (settings refused: key X;
+supervisor binary missing), F-S already sends that problem's one notice, and
+this one is not sent. A report without a cause (an older node, or a beat that
+is stale for an unknown reason, such as a scheduler that did not run the job)
+keeps the earlier text. The notice key is unchanged
+(`swarm:action:<node>:jobs:<episode>`), so the notice still goes once per
+episode.
+
+Test: `swarm::notices::supervisor_tests::f3_the_local_jobs_notice_names_the_cause_the_report_carries`
+(the clause with status 126; without a cause, the earlier text).
