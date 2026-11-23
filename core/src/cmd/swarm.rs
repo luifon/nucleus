@@ -120,6 +120,10 @@ pub enum ReturnCmd {
     Seen { id: i64 },
     /// Give the returning node another bounded round of completion attempts.
     RetryCompletion,
+    /// Close a return this build cannot complete (your terminal only; `list`
+    /// names those): this node's rows stay, the returning node's records
+    /// are kept in a dated file under memory/swarm/stale-returns/.
+    CloseStale { id: i64 },
 }
 
 /// Fix round of S11, L3: a row printed by the list is cut to this many
@@ -234,6 +238,15 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             }
             crate::swarm::agent::mark_seen(ws, id).await?;
             println!("return {id}: its kept versions are marked read");
+            Ok(())
+        }
+        Cmd::Return { cmd: ReturnCmd::CloseStale { id } } => {
+            let caller = crate::caller::detect(ws).await?;
+            if !(caller.role == crate::caller::Role::Operator && caller.is_human_terminal()) {
+                anyhow::bail!("swarm return close-stale runs only in the operator's own terminal (caller: {:?})", caller.role);
+            }
+            let file = crate::swarm::agent::stale::close(ws, id).await?;
+            println!("return {id} is closed: this node's rows stay as they are; the returning node's records are kept in {}", file.display());
             Ok(())
         }
         Cmd::Return { cmd: ReturnCmd::RetryCompletion } => {

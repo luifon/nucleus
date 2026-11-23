@@ -51,6 +51,7 @@ use super::compare::Op;
 use super::rules::{self, Rule};
 
 mod return_state;
+pub mod stale;
 pub(super) use return_state::refresh as refresh_returns;
 
 /// The closed set of actions (D-S11.1).
@@ -1866,7 +1867,9 @@ pub async fn open_records(ws: &Path) -> Result<Vec<OpenRecord>> {
                      WHERE h.state = 'operator' AND r.active_here = 1 ORDER BY h.return_id, h.at_wall, h.id").fetch_all(&pool).await.unwrap_or_default();
     let mut out = Vec::new();
     for (id, node, text, why) in rows {
-        let rec: ChangeRecord = serde_json::from_str(&text)?;
+        // Finding 7: a record this build cannot read is listed with its
+        // return (stale::list), not an error of the whole list.
+        let Ok(rec) = serde_json::from_str::<ChangeRecord>(&text) else { continue };
         let (plans, insert_withheld) = if object_parent(&rec).is_some() {
             (operator_object_plans(ws, &pool, &rec).await?, None)
         } else {
@@ -1958,6 +1961,13 @@ pub async fn waiting_returns(ws: &Path) -> Result<Vec<(i64, String, i64, i64, i6
     let mut board = std::collections::BTreeMap::new();
     for (id, node, opened, waiting, kept, problem) in rows {
         board.insert(id, (id, node, opened, waiting, kept, problem.into_iter().collect::<Vec<_>>()));
+    }
+    // Finding 7: a return this build cannot complete says so, with the
+    // operator's command that closes it.
+    for s in stale::list(ws, &pool).await? {
+        if let Some(entry) = board.get_mut(&s.id) {
+            entry.5.push(s.line());
+        }
     }
     for issue in transfer_issues(ws).await? {
         let id = stable_return_id(&issue.node, issue.term);

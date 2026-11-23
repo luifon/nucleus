@@ -15505,3 +15505,55 @@ Tests: `swarm::agent::f6_the_list_says_why_insert_as_new_is_not_offered`
 key: no line; fails with the line suppressed), the dashboard's
 `SwarmReturnsPage.test.tsx` "the board says in one code-owned line why
 insert-as-new is not offered".
+
+### Returns this build cannot complete are listed with a command that closes them (finding 7)
+
+**The case.** The test instances hold returns opened by builds before the
+fixes, still open with records in operator state (B: terms 6 and 12; A:
+B's term 11). Nothing of this build can complete them.
+
+**Which of the two was done, and why.** The code has **no** automatic
+fallback for "no base" (the primary's copy stays, the returning node's
+differing rows set aside, one notice): a record without a certain base
+(`no_base`) goes to the agent or the operator, and design v2's Ruling 1 §1.4
+is not implemented. So the smaller correct choice is the second: list such a
+return with the operator's command that closes it that way, not an automatic
+close at start.
+
+**Which returns** (`swarm::agent::stale`, a closed list `Cause`), among the
+open returns of this node's board with a record not applied:
+- `Unreadable`: a held record this build cannot read (an older record
+  format; `ChangeRecord` refuses unknown fields);
+- `NoTerm`: opened by a build before returns were keyed by their term; this
+  build's completion is keyed by node and term;
+- `Superseded`: the returning node's report in the stored answer shows a
+  later term and no return of this term in progress (no return, or another
+  term): it finished or left this return, so the completion that closes it
+  never comes.
+
+**Where it is said.** `waiting_returns` adds one line to the return's
+problems, so `nucleus swarm return list` prints it ("return <id> from <node>
+cannot complete with this build: <cause>. Close it with 'nucleus swarm
+return close-stale <id>' …") and the return's one needs-you line carries it.
+`open_records` skips a record it cannot read instead of failing the whole
+list (and the dashboard's board).
+
+**The command** `nucleus swarm return close-stale <id>` (the operator's own
+terminal, as `decide`; refused for a return this build can complete):
+- this node's rows stay as they are: nothing of the return is applied;
+- every record still held is written whole to a dated file
+  `memory/swarm/stale-returns/return-<id>-<UTC time>.json` (mode 0600, never
+  pruned, unlike `memory/swarm/returned/`), with the node, term and cause;
+- the records are recorded as decided keep-primary by the operator, the
+  return is closed (and no longer on the board), and with a term its end is
+  published in the shared databases as a completed return's is, so the other
+  nodes close it at their next projection;
+- no notice: the operator ran it; the command prints the file.
+
+Tests: `swarm::agent::stale::tests::f7_a_return_this_build_cannot_complete_is_listed_and_closed_by_the_operators_command`
+(no term, unreadable, a current return not listed; close: refused for the
+current one, the file with the record whole, keep-primary, closed),
+`f7_a_return_its_node_has_left_is_listed` (still in it: not listed; no
+return or a later one: superseded; an unreadable record no longer fails the
+list, and the return's line names the command). With the list's old
+`serde_json::from_str(..)?` back the second test fails.
