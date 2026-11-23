@@ -85,6 +85,8 @@ fn node_ws(name: &str, kd: &SigningKey) -> tempfile::TempDir {
     .unwrap();
     std::fs::create_dir_all(d.path().join(nucleus_core::swarm::BEATS_DIR)).unwrap();
     nucleus_core::swarm::beat::record(d.path(), nucleus_core::swarm::beat::Beat::Generations);
+    // Rule A: the node holds a confirmed copy, so its reports say working.
+    nucleus_core::swarm::test_support::give_copy(d.path());
     d
 }
 

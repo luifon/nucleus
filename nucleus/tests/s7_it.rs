@@ -53,6 +53,8 @@ fn workspace(name: &str, kd: &SigningKey) -> tempfile::TempDir {
     std::fs::write(ws.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=dev.swarmit\nNUCLEUS_DECIDER_URL=http://127.0.0.1:9\n").unwrap();
     std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
     std::fs::write(ws.join("agents.toml"), "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"launchd-daemon\"\nlaunchd_label = \"x\"\ntmux_session = \"nucleus-whatsapp\"\n").unwrap();
+    // Rule A: the node holds a confirmed copy, so its reports say working.
+    nucleus_core::swarm::test_support::give_copy(&ws);
     d
 }
 

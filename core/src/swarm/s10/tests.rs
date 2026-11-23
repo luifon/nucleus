@@ -1000,9 +1000,24 @@ impl super::agent::Runner for NoRunner {
 /// of a shared base).
 async fn clone_rows(from: &Path, to: &Path, db: &str, term: u64, confirmed: bool) {
     let (from_name, to_name) = (Local::load(from).unwrap().node, Local::load(to).unwrap().node);
-    super::store::record(to, &from_name, db, "received", term, Some("x")).await.unwrap();
+    let mut rows = vec![(to, from_name, "received")];
     if confirmed {
-        super::store::record(from, &to_name, db, "sent", term, Some("x")).await.unwrap();
+        rows.push((from, to_name, "sent"));
+    }
+    for (ws, peer, direction) in rows {
+        // The store's own schema; the row written directly (the simulation
+        // writes many, and opening the migrated pool for each is slow).
+        if !ws.join(super::store::DB_PATH).exists() {
+            super::store::open(ws).await.unwrap().close().await;
+        }
+        let c = rusqlite::Connection::open(ws.join(super::store::DB_PATH)).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute(
+            "INSERT INTO clones (peer, db, direction, at_wall, term, fingerprint) VALUES (?1, ?2, ?3, ?4, ?5, 'x')
+             ON CONFLICT(peer, db, direction) DO UPDATE SET at_wall = excluded.at_wall, term = excluded.term",
+            rusqlite::params![peer, db, direction, chrono::Utc::now().timestamp_millis(), term as i64],
+        )
+        .unwrap();
     }
 }
 

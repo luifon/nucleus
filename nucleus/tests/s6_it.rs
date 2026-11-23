@@ -44,6 +44,8 @@ fn workspace(name: &str, kd: &SigningKey) -> tempfile::TempDir {
     assert!(toml.contains(&format!("name = \"{name}\"")) && toml.contains("control_tick_max = \"1s\""), "the example's keys moved");
     std::fs::write(ws.join("nucleus.toml"), common::test_instance(&ws, &toml)).unwrap();
     std::fs::write(ws.join("agents.toml"), "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"launchd-daemon\"\nlaunchd_label = \"x\"\ntmux_session = \"nucleus-whatsapp\"\n").unwrap();
+    // Rule A: the node holds a confirmed copy, so its reports say working.
+    nucleus_core::swarm::test_support::give_copy(&ws);
     d
 }
 

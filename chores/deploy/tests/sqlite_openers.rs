@@ -25,6 +25,7 @@ fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
         ("core/src/swarm/store.rs", "read_only(true)"), // ADR-049 S5 fix round M2: the signer broker reads the candidate record read-only
         ("core/src/swarm/state.rs", "leave_wal"), // ADR-049 S4b fix round F4: a worker puts its replicas in rollback-journal mode, under the role lock
         ("core/src/swarm/switch.rs", "to_wal"), // ADR-049 S7: the promotion puts the shared databases in write-ahead-log mode, under the role lock
+        ("core/src/swarm/copy.rs", "SQLITE_OPEN_READ_ONLY"), // rule A: the copy record reads swarm.db (clones, switch_history) read-only; it never writes it
         ("core/src/swarm/compare.rs", "read_only(true)"), // ADR-049 S10: the comparison reads the base and the current file read-only
         ("core/src/swarm/changes.rs", "crate::restore_gate::admit_db(path)?"), // ADR-049 S10: origin writes use the restore check; return finalization also holds the role lock
     ];

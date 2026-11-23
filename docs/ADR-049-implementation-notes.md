@@ -16463,6 +16463,14 @@ two places where rule B did not do what B above says:
   at all, so its rows go to the file. The property is about returns with
   a base, so its fixture records an earlier clone between every pair, as
   the design said for the older tests.
+- **The fixtures outside core.** The end-to-end fixtures of
+  `nucleus/tests/s6_it.rs`, `s7_it.rs` and the fault-proxy scenarios
+  gave their nodes no record, so no node was ever named there; they now
+  call `test_support::give_copy` like the core fixtures. The SQLite
+  opener check lists `copy.rs` (read-only reads of `swarm.db`).
+- **The two-node property's time limit** (210 s) ran out once under the
+  full suite's load; alone it takes about 130 s here, and 141 s at the
+  commit before this package, so the package did not slow it.
 - Smaller additions: genesis allowed when the other node reports
   `missing`; the manifest limit (`copy::may_fetch`); the dashboard's
   `copy_word`.

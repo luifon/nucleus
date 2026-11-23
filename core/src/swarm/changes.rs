@@ -1479,22 +1479,9 @@ pub enum NoBase {
 /// Rule B: whether this return has no base at all with `primary`, or may
 /// have once the primary's copies have arrived.
 pub async fn no_base(ws: &Path, primary: &str) -> Result<NoBase> {
-    let pool = super::store::open(ws).await?;
-    let r = async {
-        let bases: Vec<String> = sqlx::query_scalar("SELECT base FROM return_dbs").fetch_all(&pool).await?;
-        if bases.is_empty() || bases.iter().any(|b| b != "primary-copy" && b != "none") {
-            return anyhow::Ok(false);
-        }
-        let started: i64 = sqlx::query_scalar(STARTED_RECORDS).fetch_one(&pool).await?;
-        if started > 0 {
-            return Ok(false);
-        }
-        let clones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clones WHERE peer = ?1").bind(primary).fetch_one(&pool).await?;
-        Ok(clones == 0)
-    }
-    .await;
-    pool.close().await;
-    if !r? || super::shared::shared_names().any(|db| ws.join(RETURN_BASE_DIR).join(db).is_file()) {
+    // Cheap checks first: a frozen hash base or the in-progress mark decide
+    // without the store.
+    if super::shared::shared_names().any(|db| ws.join(RETURN_BASE_DIR).join(db).is_file()) {
         return Ok(NoBase::No);
     }
     // A return that sent records before a primary change is in progress.
@@ -1502,7 +1489,27 @@ pub async fn no_base(ws: &Path, primary: &str) -> Result<NoBase> {
     if sent_before.is_some() && sent_before == super::state::returning(ws)?.map(|r| (r.since_term, r.at_wall)) {
         return Ok(NoBase::No);
     }
-    Ok(if needs_compute(ws).await? { NoBase::Waiting } else { NoBase::Yes })
+    let pool = super::store::open(ws).await?;
+    let r = async {
+        let done: Vec<(String, String)> = sqlx::query_as("SELECT db, base FROM return_dbs").fetch_all(&pool).await?;
+        if done.is_empty() || done.iter().any(|(_, b)| b != "primary-copy" && b != "none") {
+            return anyhow::Ok(NoBase::No);
+        }
+        let started: i64 = sqlx::query_scalar(STARTED_RECORDS).fetch_one(&pool).await?;
+        if started > 0 {
+            return Ok(NoBase::No);
+        }
+        let clones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clones WHERE peer = ?1").bind(primary).fetch_one(&pool).await?;
+        if clones > 0 {
+            return Ok(NoBase::No);
+        }
+        // As `needs_compute`, from the rows already read.
+        let waiting = super::shared::shared_names().any(|db| ws.join("memory").join(db).exists() && !done.iter().any(|(d, b)| d == db && b != "none"));
+        Ok(if waiting { NoBase::Waiting } else { NoBase::Yes })
+    }
+    .await;
+    pool.close().await;
+    r
 }
 
 /// Whether a shared database still has no comparison in this return.
