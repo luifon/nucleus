@@ -875,6 +875,10 @@ rsync_bin = ""
 rsync_sha256 = ""
 clone_every = "10s"
 clone_timeout = "30s"
+# A clone to a peer that has failed continuously this long is one needs-you
+# line and one notice naming the peer, the cause and its repair; the next
+# confirmed clone clears it.
+clone_failing_after = "10m"
 receive_timeout = "25s"
 # Commands on a worker (package S4b) are forwarded to the primary and run
 # there within act_max (above: one setting for every ordinary act); the
@@ -1076,6 +1080,7 @@ code = []
 # ADR-049 S13: short operator-owned templates; only code-owned placeholders.
 [swarm.texts]
 blocked = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}"
+clone_failing = "Nucleus needs you: every clone from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}"
 stalled = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}"
 action = "Nucleus needs you: {node} needs you to {action}. {link}"
 first_down = "Nucleus needs you: the first node, {node}, is still down. {link}"

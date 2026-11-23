@@ -17,6 +17,9 @@ pub struct Texts {
     /// A return has waited longer than `[swarm] return_stall_notice_after`
     /// for the code or the other node (`{cause}`, `{bound}`).
     pub stalled: String,
+    /// Every clone to a peer has failed longer than `[swarm]
+    /// clone_failing_after` (`{peer}`, `{bound}`, `{cause}`, `{repair}`).
+    pub clone_failing: String,
     pub action: String,
     pub first_down: String,
     pub decider_outage: String,
@@ -26,6 +29,7 @@ impl Default for Texts {
         Self {
             blocked: BLOCKED_TEXT.into(),
             stalled: STALLED_TEXT.into(),
+            clone_failing: CLONE_FAILING_TEXT.into(),
             action: "Nucleus needs you: {node} needs you to {action}. {link}".into(),
             first_down: "Nucleus needs you: the first node, {node}, is still down. {link}".into(),
             decider_outage:
@@ -36,6 +40,7 @@ impl Default for Texts {
 }
 pub const BLOCKED_TEXT: &str = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}";
 pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}";
+pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
@@ -331,6 +336,8 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "action" => wire::NoticeKind::Action,
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
+            // A node's own problem; the decider has no kind for it.
+            "clone-failing" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -663,7 +670,43 @@ pub fn problems(
     }
     Ok(out)
 }
+/// Finding 2 after the acceptance on the final build: a peer whose clones
+/// have failed longer than `[swarm] clone_failing_after` (the sender's
+/// record, [`super::clone_health`]). One problem per peer and failure
+/// episode (its first failure's time), cleared by a confirmed clone.
+pub fn clone_problems(ws: &Path, local: &Local, now: i64, link: &str) -> Vec<Pending> {
+    let mut out = Vec::new();
+    let Some(bound) = input_or_default(
+        "clone-failing",
+        crate::config::parse_duration(&local.cfg.clone_failing_after).map(|d| Some(d.as_millis() as i64)),
+    ) else {
+        return out;
+    };
+    for (peer, h) in super::clone_health::failing_past(ws, bound, now) {
+        if !node_ok(&peer) {
+            continue;
+        }
+        let repair = h.class.repair().map(|r| format!(" Repair: {r}.")).unwrap_or_default();
+        add_pending(
+            &mut out,
+            format!("swarm:clone-failing:{peer}:{}", h.failing_since_wall),
+            &local.node,
+            "clone-failing",
+            render_vars(
+                &local.cfg.texts.clone_failing,
+                &local.node,
+                &[("{peer}", &peer), ("{bound}", local.cfg.clone_failing_after.trim()), ("{cause}", h.class.text()), ("{repair}", &repair)],
+                link,
+            ),
+        );
+    }
+    out
+}
+
 pub async fn pending(ws: &Path) -> Result<Vec<Pending>> {
+    pending_at(ws, chrono::Utc::now().timestamp_millis()).await
+}
+async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     let local = Local::load(ws)?;
     if !local.cfg.enabled {
         return Ok(vec![]);
@@ -673,7 +716,9 @@ pub async fn pending(ws: &Path) -> Result<Vec<Pending>> {
     };
     let a = role::verified(&local, &stored).map_err(anyhow::Error::msg)?;
     let waits = input_or_default("blocked", return_waits(ws).await);
-    problems(&local, &a, chrono::Utc::now().timestamp_millis(), "/swarm", &waits)
+    let mut out = problems(&local, &a, now, "/swarm", &waits)?;
+    out.extend(clone_problems(ws, &local, now, "/swarm"));
+    Ok(out)
 }
 /// A crash between queue and ledger retries the same unique queue key.
 /// Actual transport takes another permit in the bot drain/socket wrapper.
@@ -691,6 +736,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let link = dashboard_link(ws).unwrap_or_default();
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
+    due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
     let outage = super::outage::load(ws);
     if outage.active {
         if let Some(n) = outage.notice {
@@ -1570,5 +1616,56 @@ mod return_notice_tests {
         sqlx::query("UPDATE returns SET closed_at = 1").execute(&pool).await.unwrap();
         pool.close().await;
         assert!(return_waits(ws.path()).await.unwrap().is_empty(), "a closed return waits for nothing");
+    }
+}
+
+/// Finding 2 after the acceptance on the final build: every clone to the
+/// peer failed for a whole check window and nothing said so.
+#[cfg(test)]
+mod clone_failing_tests {
+    use super::*;
+    use swarm_proto::clock::Clock;
+    use super::super::clone::Outcome;
+    #[tokio::test]
+    async fn f2_a_clone_failing_past_the_bound_is_one_line_and_one_notice() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (ws, key, local, clock, mut a) = super::tests::setup();
+            a.observations[0].problems.clear();
+            a.observations[0].report.operator.return_id = None;
+            a.observations[0].down_since_wall = None;
+            super::tests::store(ws.path(), &key, &clock, &a);
+            let start = clock.wall_ms() - 9 * 60_000;
+            let why = "the clone transfer ended with exit status: 1: Error: signing a clone request to node node-b\n\nCaused by:\n    the signer broker refused: the answer to report 9 echoes no nonce of this broker";
+            let failed = || vec![Outcome::Failed { peer: "node-b".into(), db: "reminders.db", why: why.into() }];
+            super::super::clone_health::record_cycle(ws.path(), &failed(), start).unwrap();
+            assert!(clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm").is_empty(), "9 minutes: not yet");
+            clock.advance(Duration::from_secs(61));
+            a.as_of_wall = clock.wall_ms();
+            super::tests::store(ws.path(), &key, &clock, &a);
+            super::super::clone_health::record_cycle(ws.path(), &failed(), clock.wall_ms()).unwrap();
+            let due = clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm");
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].key, format!("swarm:clone-failing:node-b:{start}"));
+            for part in ["node-b", "more than 10m", "the signer broker issued no report nonce", "setup-signer-user.sh --apply"] {
+                assert!(due[0].text.contains(part), "{part}: {}", due[0].text);
+            }
+            // The needs-you list carries it (one line) and the step sends it once.
+            assert_eq!(pending_at(ws.path(), clock.wall_ms()).await.unwrap().iter().filter(|p| p.kind == "clone-failing").count(), 1);
+            for _ in 0..3 {
+                step(ws.path(), &local, &clock).await.unwrap();
+            }
+            let q = crate::whatsapp_queue::open(ws.path()).await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue WHERE source='swarm' AND dedup_key LIKE 'swarm:clone-failing:%'").fetch_one(&q).await.unwrap();
+            assert_eq!(n, 1);
+            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE source='swarm'").execute(&q).await.unwrap();
+            q.close().await;
+            assert!(sent_notices(ws.path()).await.is_ok(), "a node's own notice kind does not break the report");
+            // The next confirmed clone clears it.
+            super::super::clone_health::record_cycle(ws.path(), &[Outcome::Sent { peer: "node-b".into(), db: "reminders.db", term: 1 }], clock.wall_ms()).unwrap();
+            assert!(clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm").is_empty());
+            assert!(!pending_at(ws.path(), clock.wall_ms()).await.unwrap().iter().any(|p| p.kind == "clone-failing"));
+        })
+        .await
+        .unwrap();
     }
 }

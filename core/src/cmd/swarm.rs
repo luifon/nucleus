@@ -506,6 +506,7 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
         let local = Local::load(ws)?;
         let every = local.cfg.timing().map(|t| t.clone_every).unwrap_or(Duration::from_secs(10));
         if !local.cfg.enabled {
+            let _ = crate::swarm::clone_health::clear(ws);
             if !said_idle {
                 eprintln!("swarm clone: [swarm] enabled = false; idle");
                 said_idle = true;
@@ -527,18 +528,43 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
             }
         }
         let permit = LivePermit(ws.to_path_buf());
-        if let (Some(pin), Ok(_)) = (tool.clone(), permit.permit(limit)) {
-            let transfer = ToolTransfer { pin, ws: ws.to_path_buf(), clients: crate::node::client::clients(settings).unwrap_or_default() };
-            let mut sender = Sender { ws: ws.to_path_buf(), transfer: &transfer, permit: &permit, limit, last: std::mem::take(&mut last) };
-            let peers = clone::workers(ws, &local, &configured);
-            for o in sender.cycle(&peers).await {
-                match o {
-                    clone::Outcome::Failed { peer, db, why } => tracing::warn!(peer, db, why, "swarm clone: failed"),
-                    clone::Outcome::NoPermit { why } => tracing::info!(why, "swarm clone: the permit ended; the cycle stops"),
-                    _ => {}
+        let now_wall = || chrono::Utc::now().timestamp_millis();
+        match (tool.clone(), permit.permit(limit)) {
+            (Some(pin), Ok(_)) => {
+                let transfer = ToolTransfer { pin, ws: ws.to_path_buf(), clients: crate::node::client::clients(settings).unwrap_or_default() };
+                let mut sender = Sender { ws: ws.to_path_buf(), transfer: &transfer, permit: &permit, limit, last: std::mem::take(&mut last) };
+                let peers = clone::workers(ws, &local, &configured);
+                let outcomes = sender.cycle(&peers).await;
+                for o in &outcomes {
+                    match o {
+                        clone::Outcome::Failed { peer, db, why } => tracing::warn!(peer, db, why, "swarm clone: failed"),
+                        clone::Outcome::NoPermit { why } => tracing::info!(why, "swarm clone: the permit ended; the cycle stops"),
+                        _ => {}
+                    }
+                }
+                // Finding 2: a peer whose clones keep failing becomes one
+                // needs-you line and one notice after clone_failing_after.
+                if let Err(e) = crate::swarm::clone_health::record_cycle(ws, &outcomes, now_wall()) {
+                    tracing::warn!(err = %format!("{e:#}"), "swarm clone: the clone health was not recorded");
+                }
+                last = sender.last;
+            }
+            (None, Ok(_)) => {
+                // A primary whose tool cannot be used sends no clone at all.
+                let failed: Vec<_> = clone::workers(ws, &local, &configured)
+                    .into_iter()
+                    .map(|peer| clone::Outcome::Failed { peer, db: "", why: "the clone tool cannot be used (see the swarm-clone log)".into() })
+                    .collect();
+                let _ = crate::swarm::clone_health::record_cycle(ws, &failed, now_wall());
+            }
+            (_, Err(_)) => {
+                // A node that is no longer primary sends nothing: what it
+                // recorded is no longer a problem. A primary's brief
+                // refusal keeps the record (and its first time).
+                if !matches!(crate::swarm::switch::role_now(ws), crate::swarm::switch::NodeRole::Primary { .. }) {
+                    let _ = crate::swarm::clone_health::clear(ws);
                 }
             }
-            last = sender.last;
         }
         tokio::time::sleep(every).await;
     }

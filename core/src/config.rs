@@ -3105,6 +3105,10 @@ pub struct SwarmConfig {
     /// started).
     #[serde(default = "d_swarm_clone_timeout")]
     pub clone_timeout: String,
+    /// A clone to a peer that has failed continuously this long is one
+    /// needs-you line and one notice (cleared by a confirmed clone).
+    #[serde(default = "d_swarm_clone_failing_after")]
+    pub clone_failing_after: String,
     /// The receiver's time limit for one database, from its start to the
     /// rename. Fix round H3: at most `clone_timeout - send_margin`, so a
     /// receive ends before the sender's permit for the transfer does
@@ -3201,6 +3205,7 @@ pub struct SwarmConfig {
 fn d_swarm_tailnet_status_timeout()->String { "3s".into() }
 fn d_swarm_notice_after()->String { "1h".into() }
 fn d_swarm_return_stall_notice_after() -> String { "6h".into() }
+fn d_swarm_clone_failing_after() -> String { "10m".into() }
 
 fn d_swarm_validity() -> String {
     "60s".into()
@@ -3381,6 +3386,7 @@ impl SwarmConfig {
         parse_duration(&self.decider_outage_clear_hold)?;
         parse_duration(&self.return_notice_after)?;
         parse_duration(&self.return_stall_notice_after).context("return_stall_notice_after")?;
+        parse_duration(&self.clone_failing_after).context("clone_failing_after")?;
         parse_duration(&self.first_down_notice_after)?;
         parse_duration(&self.tailnet_status_timeout)?;
         Ok(SwarmTiming {

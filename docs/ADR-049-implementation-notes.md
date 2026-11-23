@@ -15358,3 +15358,50 @@ older: one notice with the count and the command), `a1_the_waits_are_read_from_t
 With the old condition (the return's age) put back the first test fails.
 The tests that sent a return notice through `step` now hold a record for
 the operator in the store first.
+
+### A clone that keeps failing is one line and one notice (finding 2)
+
+**The defect.** On the test primary every clone round to the worker
+failed for 36 minutes (192 rounds; its signer broker was of an older build
+and issued no report nonce, so it refused every primary-only request). The
+sender only logged each failure; the check window of the generation
+installed meanwhile accepted it, and nothing told the operator.
+
+**The fix** (`swarm::clone_health`). After every cycle the sender records
+per peer the first failure since that peer's last confirmed clone, the
+last error's class and the number of failing rounds
+(`memory/swarm/clone-health.json`); a confirmed clone (`Outcome::Sent`)
+to the peer clears it, a round with only unchanged databases keeps it. A
+primary whose clone tool cannot be used records a failure for every peer;
+a node that is no longer primary (or has `[swarm]` off) clears the file. The
+class is a closed list read from the error text (`FailClass`: signer
+issued no report nonce, signer unreachable, signer refused, peer refused,
+peer unreachable, timed out, not confirmed by a receipt, local), each with
+code-owned words; the repair command where the code knows it: for "the
+signer broker issued no report nonce" `./tools/deploy/setup-signer-user.sh
+--apply` (and restart the broker). After `[swarm] clone_failing_after`
+(new, default 10 minutes) `notices::clone_problems` makes it one problem
+per peer and episode, key `swarm:clone-failing:<peer>:<first failure>`:
+one needs-you line (through `notices::pending`) and one notice through
+the queue's unique key (`[swarm.texts] clone_failing`, naming the peer, the
+bound, the cause and the repair). The notice kind `clone-failing` is the
+node's own: it is not reported to the decider as a sent notice.
+
+**Clone health is not a check of a generation's window, also not on a
+primary.** The window decides whether to keep the build just installed on
+this node, and a failed check rolls it back (stopping and starting the
+writer jobs). A clone failure is mostly not this node's build: the peer
+down or of another build, its daemon, or the signer broker (a separate
+install step). Rolling the primary back would not repair any of these, and
+would interrupt the service for a cause it does not have (the operator's
+rule: the service never stops for this). A worker that is down during the
+primary's window would roll back a good build. A defect of the new build's
+own clone sender is caught by the same line: it fails continuously and is
+named within ten minutes, window or not.
+
+Tests: `swarm::clone_health::tests::f2_the_classes_are_read_from_the_error_text`,
+`f2_a_failure_keeps_its_first_time_until_a_confirmed_clone`,
+`swarm::notices::clone_failing_tests::f2_a_clone_failing_past_the_bound_is_one_line_and_one_notice`
+(not before the bound; after it one line and, over three steps, one queued
+notice with the peer, the class and the repair; cleared by a confirmed
+clone). With the sender's record made a no-op the notice test fails.
