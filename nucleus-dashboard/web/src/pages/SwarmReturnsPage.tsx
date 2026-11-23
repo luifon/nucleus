@@ -50,5 +50,6 @@ export function ReturnRecords({ data, busy, onDecide }: { data: ReturnBoard | nu
     {r.dependencies.length > 0 && <details open><summary>Dependency group · these parent rows are decided with this record</summary><pre className="whitespace-pre-wrap break-words">{JSON.stringify(r.dependencies, null, 2)}</pre></details>}
     <div className="my-3 grid gap-3 md:grid-cols-2">{[["Returning version", r.returning_after], ["Primary now", r.primary_now]].map(([label, row]) => <details key={String(label)} open><summary>{String(label)}</summary><pre className="whitespace-pre-wrap break-words">{JSON.stringify(row, null, 2)}</pre></details>)}</div>
     <div className="flex flex-wrap gap-2">{r.options.filter((a) => a !== "ask-operator").map((a) => <div key={a}><button className={button} disabled={busy} onClick={() => onDecide({ record: r.id, action: a })}>{labels[a]}</button>{r.cannot_undo[a] && <p className="mt-1 text-xs">Cannot be undone: {r.cannot_undo[a]}</p>}</div>)}</div>
+    {r.insert_withheld && <p className="mt-2 text-xs">{r.insert_withheld}</p>}
   </article>)}</div>;
 }

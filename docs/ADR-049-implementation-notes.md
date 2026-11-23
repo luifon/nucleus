@@ -15480,3 +15480,28 @@ Test: `deploy::units::tests::f5_the_supervisor_job_exits_non_zero_when_the_super
 (the generated command with a binary that cannot start, one that fails at
 once with status 3, and one that exits 0); with the earlier command it
 fails. The units take effect on a node when reinstalled.
+
+### The decision list says why "insert as new" is not offered (finding 6)
+
+Left by the review round (F-O, L7): for a row that would take a unique key
+this node's rows already hold, the list offered keep-primary (and
+apply-update where it fits) without saying why "insert as new" was missing.
+`agent::options_explained` returns the options and, when a unique key
+withholds "insert as new" (a free key that would take a held unique key, or
+a taken integer key whose renumbered row would), one code-owned line
+(`agent::insert_withheld_text`): "'insert as new' is not offered: this node
+already holds a row of <table> with the same <columns> (a unique key), so
+the insert would fail". Only the table's and the index's column names from
+the schema are named, never a value; the line is dropped when "insert as
+new" is offered after all. `agent::options` keeps its signature (the agent's
+paths). The wire gets `OpenRecord.insert_withheld` (`string | null`, the
+generated type regenerated with `npm run generate:api`); `nucleus swarm
+return list` prints it under the options, the dashboard's return board as
+one line under the buttons, as literal text. An object record (whole-object
+plans) has no such line.
+
+Tests: `swarm::agent::f6_the_list_says_why_insert_as_new_is_not_offered`
+(a free id with a taken dedup key, a taken id with a taken dedup key, a free
+key: no line; fails with the line suppressed), the dashboard's
+`SwarmReturnsPage.test.tsx` "the board says in one code-owned line why
+insert-as-new is not offered".

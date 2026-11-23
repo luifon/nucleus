@@ -8,4 +8,9 @@ export type OpenRecord = { id: string, node: string, db: string, table: string, 
 /**
  * Code-owned: why it waits for him.
  */
-why: string | null, options: Array<ReconcileAction>, cannot_undo: { [key in string]: string }, returning_after: Record<string, unknown> | null, primary_now: Record<string, unknown> | null, dependencies: Array<{db: string, table: string, row: Record<string, unknown> | null}>, };
+why: string | null, options: Array<ReconcileAction>, cannot_undo: { [key in string]: string }, returning_after: Record<string, unknown> | null, primary_now: Record<string, unknown> | null, dependencies: Array<{db: string, table: string, row: Record<string, unknown> | null}>,
+/**
+ * Code-owned: why "insert as new" is not offered (a unique key of
+ * this node's rows is taken), when that is the reason.
+ */
+insert_withheld: string | null, };

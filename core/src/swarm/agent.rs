@@ -388,15 +388,22 @@ async fn primary_row(ws: &Path, rec: &ChangeRecord) -> Result<(Option<Map<String
 /// conflict when any row matches (the safe side: the row is then not
 /// offered as new).
 async fn unique_taken(ws: &Path, db: &str, table: &str, row: &Map<String, Value>) -> Result<bool> {
-    unique_taken_except(ws, db, table, row, None).await
+    Ok(unique_taken_by(ws, db, table, row, None).await?.is_some())
 }
 
 /// [`unique_taken`], not counting the row `except` (review L7: an update of
 /// the primary's row may keep its own unique key).
 async fn unique_taken_except(ws: &Path, db: &str, table: &str, row: &Map<String, Value>, except: Option<&Map<String, Value>>) -> Result<bool> {
+    Ok(unique_taken_by(ws, db, table, row, except).await?.is_some())
+}
+
+/// Finding 6 after the acceptance on the final build: the columns of the
+/// first unique key the row would take (names from the table's schema, no
+/// value), or None.
+async fn unique_taken_by(ws: &Path, db: &str, table: &str, row: &Map<String, Value>, except: Option<&Map<String, Value>>) -> Result<Option<Vec<String>>> {
     let path = ws.join("memory").join(db);
     if !path.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let pool = crate::db::open_read_only(&path).await?;
     let r = async {
@@ -413,11 +420,11 @@ async fn unique_taken_except(ws: &Path, db: &str, table: &str, row: &Map<String,
                 continue;
             }
             match changes::select_row(&mut c, table, &by).await? {
-                Some(found) if Some(&found) != except => return anyhow::Ok(true),
+                Some(found) if Some(&found) != except => return anyhow::Ok(Some(by.into_iter().map(|(col, _)| col).collect())),
                 _ => {}
             }
         }
-        anyhow::Ok(false)
+        anyhow::Ok(None)
     }
     .await;
     pool.close().await;
@@ -434,6 +441,22 @@ async fn primary_for_record(ws:&Path,rec:&ChangeRecord)->Result<Option<Map<Strin
 /// action whose inverse can be computed. `agent`: whether "ask operator" is
 /// offered (to the agent, not to the operator).
 pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<Plan>> {
+    Ok(options_explained(ws, rec, agent).await?.0)
+}
+
+/// The code-owned line that says why "insert as new" is not offered for a
+/// row: the primary holds a row with the same unique key.
+pub fn insert_withheld_text(table: &str, columns: &[String]) -> String {
+    format!(
+        "'insert as new' is not offered: this node already holds a row of {table} with the same {} (a unique key), so the insert would fail",
+        columns.join(", ")
+    )
+}
+
+/// [`options`], and why "insert as new" is not among them when a unique key
+/// of the primary's rows withholds it (finding 6).
+pub async fn options_explained(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<(Vec<Plan>, Option<String>)> {
+    let mut withheld: Option<String> = None;
     let mut resolved=rec.clone();
     let identity=changes::resolve_origin_key(ws,rec).await?;
     if let Some(key)=&identity {
@@ -470,9 +493,12 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
             no_base: false,
             object_member: false,
         };
+        let free_taken = if row.is_none() { unique_taken_by(ws, &rec.db, &rec.table, &after, None).await? } else { None };
         match &row {
             // The key is free here: insert under it; undo by deleting it.
-            None if unique_taken(ws, &rec.db, &rec.table, &after).await? => {}
+            None if free_taken.is_some() => {
+                withheld = free_taken.as_deref().map(|cols| insert_withheld_text(&rec.table, cols));
+            }
             None => {
                 let fwd = at(rec.key.clone(), after.clone(), Op::Insert, "forward");
                 let mut inv = at(rec.key.clone(), Map::new(), Op::Delete, "inverse");
@@ -484,7 +510,11 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
                 let independent_key = int_pk.as_ref().filter(|k| {
                     !rules::refs_of(&rec.db, &rec.table).any(|reference| reference.column == k.as_str())
                 });
-                if let (Some(k), Op::Insert | Op::Update, None, false) = (independent_key, rec.op, &identity, unique_taken(ws, &rec.db, &rec.table, &after).await?) {
+                let taken = unique_taken_by(ws, &rec.db, &rec.table, &after, None).await?;
+                if let (Some(_), Op::Insert | Op::Update, None, Some(cols)) = (independent_key, rec.op, &identity, &taken) {
+                    withheld = Some(insert_withheld_text(&rec.table, cols));
+                }
+                if let (Some(k), Op::Insert | Op::Update, None, None) = (independent_key, rec.op, &identity, &taken) {
                     let new = max + 1;
                     let mut key = Map::new();
                     key.insert(k.clone(), Value::from(new));
@@ -562,7 +592,9 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
     if agent {
         out.push(Plan { action: Action::AskOperator, forward: None, inverse: None, cannot_undo: None, new_id: None });
     }
-    Ok(out)
+    // Said only while "insert as new" is indeed missing.
+    let withheld = withheld.filter(|_| !out.iter().any(|p| p.action == Action::InsertAsNew));
+    Ok((out, withheld))
 }
 
 /// Reserve distinct integer keys for an entire journalled group, before
@@ -1814,6 +1846,9 @@ pub struct OpenRecord {
     pub primary_now: Option<Map<String, Value>>,
     #[ts(type="Array<{db: string, table: string, row: Record<string, unknown> | null}>")]
     pub dependencies: Vec<DependencyView>,
+    /// Code-owned: why "insert as new" is not offered (a unique key of
+    /// this node's rows is taken), when that is the reason.
+    pub insert_withheld: Option<String>,
 }
 #[derive(Debug,Clone,PartialEq,Serialize)]
 pub struct DependencyView {pub db:String,pub table:String,pub row:Option<Map<String,Value>>}
@@ -1832,15 +1867,15 @@ pub async fn open_records(ws: &Path) -> Result<Vec<OpenRecord>> {
     let mut out = Vec::new();
     for (id, node, text, why) in rows {
         let rec: ChangeRecord = serde_json::from_str(&text)?;
-        let plans = if object_parent(&rec).is_some() {
-            operator_object_plans(ws, &pool, &rec).await?
+        let (plans, insert_withheld) = if object_parent(&rec).is_some() {
+            (operator_object_plans(ws, &pool, &rec).await?, None)
         } else {
-            options(ws, &rec, false).await?
+            options_explained(ws, &rec, false).await?
         };
         let cannot_undo=plans.iter().filter_map(|p|p.cannot_undo.as_ref().map(|why|(p.action.word().to_string(),why.clone()))).collect();
         let options = plans.into_iter().map(|p|p.action).collect();
         let primary=primary_for_record(ws,&rec).await?;
-        out.push(OpenRecord { id, node, db: rec.db.clone(), table: rec.table.clone(), op: rec.op.word().into(), why, options, cannot_undo, returning_after: rec.after.clone(), primary_now: primary, dependencies: dependency_views(&rec) });
+        out.push(OpenRecord { id, node, db: rec.db.clone(), table: rec.table.clone(), op: rec.op.word().into(), why, options, cannot_undo, returning_after: rec.after.clone(), primary_now: primary, dependencies: dependency_views(&rec), insert_withheld });
     }
     Ok(out)
 }
@@ -2071,4 +2106,40 @@ async fn f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken() {
     assert!(!updates(options(ws, &update("k1"), false).await.unwrap()), "onto row 1's dedup key");
     assert!(updates(options(ws, &update("k5"), false).await.unwrap()), "its own dedup key");
     assert!(updates(options(ws, &update("k9"), false).await.unwrap()), "a free dedup key");
+}
+
+/// Finding 6 after the acceptance on the final build: the list says why
+/// "insert as new" is not offered when a unique key is taken; otherwise it
+/// says nothing.
+#[tokio::test]
+async fn f6_the_list_says_why_insert_as_new_is_not_offered() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    let pool = crate::whatsapp_queue::open(ws).await.unwrap();
+    sqlx::query("INSERT INTO outbound_queue (id, target, body, source, enqueued_at, status, attempts, kind, dedup_key) VALUES (1, 't', 'b', 's', 'x', 'sent', 1, 'text', 'k1')")
+        .execute(&pool).await.unwrap();
+    pool.close().await;
+    let rec = |id: i64, dedup: &str| {
+        let mut key = Map::new();
+        key.insert("id".into(), Value::from(id));
+        let after: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "id": id, "target": "t", "body": "b2", "source": "s", "enqueued_at": "x", "status": "pending", "attempts": 0, "kind": "text", "dedup_key": dedup
+        })).unwrap();
+        ChangeRecord { transfer: None, id: "r1".into(), db: "whatsapp.db".into(), table: "outbound_queue".into(), op: Op::Insert, key, before: None,
+            after: Some(after), for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None,
+            return_term: None, no_base: false, object_member: false }
+    };
+    // A free id, a taken unique key.
+    let (plans, why) = options_explained(ws, &rec(5, "k1"), false).await.unwrap();
+    assert!(!plans.iter().any(|p| p.action == Action::InsertAsNew));
+    assert_eq!(why.as_deref(), Some(insert_withheld_text("outbound_queue", &["dedup_key".into()]).as_str()));
+    assert!(why.unwrap().contains("'insert as new' is not offered") );
+    // A taken id (renumbered as new) with a taken unique key.
+    let (plans, why) = options_explained(ws, &rec(1, "k1"), false).await.unwrap();
+    assert!(!plans.iter().any(|p| p.action == Action::InsertAsNew));
+    assert!(why.is_some_and(|w| w.contains("dedup_key")));
+    // Free: offered, nothing said.
+    let (plans, why) = options_explained(ws, &rec(5, "k2"), false).await.unwrap();
+    assert!(plans.iter().any(|p| p.action == Action::InsertAsNew) && why.is_none());
 }

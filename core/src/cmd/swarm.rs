@@ -172,6 +172,9 @@ async fn return_list(ws: &Path) -> Result<()> {
             };
             println!("  - {}: {}", a.word(), meaning);
         }
+        if let Some(line) = &r.insert_withheld {
+            println!("  ({line})");
+        }
     }
     Ok(())
 }
