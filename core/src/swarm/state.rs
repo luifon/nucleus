@@ -411,7 +411,10 @@ pub fn discard_local(ws: &Path, local: &Local) -> Result<()> {
         );
     }
     let _lock = role_lock(ws)?;
-    for f in [RETURNING_FILE, WROTE_FILE] {
+    // The uncertain mark (a comparison without a certain base) belongs to
+    // the return discarded here: left behind, it made the next return
+    // uncertain.
+    for f in [RETURNING_FILE, WROTE_FILE, super::changes::UNCERTAIN_FILE] {
         match std::fs::remove_file(ws.join(f)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

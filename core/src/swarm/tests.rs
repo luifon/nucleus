@@ -1863,9 +1863,12 @@ mod fix_round {
             let e = state::discard_local(ws, &live).unwrap_err();
             assert!(format!("{e:#}").contains("discard-refused"), "{e:#}");
             assert!(state::returning(ws).unwrap().is_some());
-            // A test instance may.
+            // A test instance may; the uncertain mark of the discarded return
+            // goes with it (it made the next return uncertain).
+            std::fs::write(ws.join(super::super::changes::UNCERTAIN_FILE), "true").unwrap();
             state::discard_local(ws, &f.local).unwrap();
             assert!(state::returning(ws).unwrap().is_none() && state::wrote(ws).unwrap().terms.is_empty());
+            assert!(!ws.join(super::super::changes::UNCERTAIN_FILE).exists(), "the uncertain mark is cleared");
             assert_eq!(check(ws, &f.local, &f.clock, "tasks.db", "node-b", 5), Ok("tasks.db"));
         })
         .await
