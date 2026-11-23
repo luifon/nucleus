@@ -274,8 +274,12 @@ and each run that finds the running supervisor writes the swarm's jobs
 beat only while that supervisor's progress mark (written by its loop) is
 fresh; the running supervisor renews it too. KillMode=process (systemd) and
 AbandonProcessGroup (launchd): the background supervisor outlives the job,
-as one the install started does."""
-command = ["/bin/sh", "-c", ": supervisor-detached; root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; \"$sup\" generations supervise --root \"$root\" --dir \"$dir\" & exit 0"]
+as one the install started does. Finding 5 after the acceptance on the
+final build: the job waits one second for the background supervisor; one
+that did not start or ended at once with a non-zero status makes the job
+exit with that status and the cause (one that ended with 0 or still runs:
+exit 0)."""
+command = ["/bin/sh", "-c", ": supervisor-detached; root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; \"$sup\" generations supervise --root \"$root\" --dir \"$dir\" & pid=$!; sleep 1; kill -0 \"$pid\" 2>/dev/null && exit 0; wait \"$pid\"; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; echo \"generations-supervisor: the window supervisor $sup did not start or ended at once with status $rc; no supervisor runs, so no progress mark is written and the jobs beat goes stale\" >&2; exit \"$rc\""]
 interval = 60
 run_at_load = true
 claude = true

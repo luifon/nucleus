@@ -22,7 +22,11 @@
   beat only while that supervisor's progress mark (written by its loop) is
   fresh; the running supervisor renews it too. KillMode=process (systemd) and
   AbandonProcessGroup (launchd): the background supervisor outlives the job,
-  as one the install started does.
+  as one the install started does. Finding 5 after the acceptance on the
+  final build: the job waits one second for the background supervisor; one
+  that did not start or ended at once with a non-zero status makes the job
+  exit with that status and the cause (one that ended with 0 or still runs:
+  exit 0).
 -->
 <plist version="1.0">
 <dict>
@@ -32,7 +36,7 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>: supervisor-detached; root="__WORKSPACE_ROOT__"; loc="$root/memory/generations-location"; [ -f "$loc" ] || exit 0; dir="$(cat "$loc")"; sup="$dir/supervisor/nucleus"; [ -x "$sup" ] || exit 0; "$sup" generations supervise --root "$root" --dir "$dir" &amp; exit 0</string>
+        <string>: supervisor-detached; root="__WORKSPACE_ROOT__"; loc="$root/memory/generations-location"; [ -f "$loc" ] || exit 0; dir="$(cat "$loc")"; sup="$dir/supervisor/nucleus"; [ -x "$sup" ] || exit 0; "$sup" generations supervise --root "$root" --dir "$dir" &amp; pid=$!; sleep 1; kill -0 "$pid" 2&gt;/dev/null &amp;&amp; exit 0; wait "$pid"; rc=$?; [ "$rc" -eq 0 ] &amp;&amp; exit 0; echo "generations-supervisor: the window supervisor $sup did not start or ended at once with status $rc; no supervisor runs, so no progress mark is written and the jobs beat goes stale" &gt;&amp;2; exit "$rc"</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__WORKSPACE_ROOT__</string>

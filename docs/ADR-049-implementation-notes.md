@@ -15454,3 +15454,29 @@ Tests: `decider::server::tests::f4_a_restarts_wait_for_the_stored_primary_is_rec
 and the state file; a later real withdrawal keeps its name; the field is
 absent when false), `swarm::tests::f4_the_status_names_a_restarts_wait_by_its_own_name`.
 With the mark forced off the decider test fails.
+
+### The supervisor job fails when the supervisor does not start (finding 5)
+
+Left in M2: the generations-supervisor job started the window supervisor in
+the background and exited 0 at once, also when that start failed. The job
+(`tools/jobs.toml`, the templates regenerated) now waits one second for the
+background process: still running, or ended with 0 (no window; another
+supervisor runs and its mark is fresh), the job exits 0 as before; ended with
+another status (a binary the system cannot start, 126/127, or the
+supervisor's own error at once), the job exits with that status and one line
+"generations-supervisor: the window supervisor <path> did not start or ended
+at once with status N; no supervisor runs, so no progress mark is written and
+the jobs beat goes stale". The service manager records the failed run.
+
+The beat goes stale, checked: with no supervisor running nobody holds the
+lock and nobody writes `memory/generations-supervisor.progress`; the job's
+own `supervise` run is the one that failed, so nothing writes
+`memory/swarm/beats/generations`, and the self-check reads "jobs not
+running" once the beat is older than `[swarm] jobs_within` (the M2 test
+covers a holder without a mark; this test checks that neither file is
+written after the failed start).
+
+Test: `deploy::units::tests::f5_the_supervisor_job_exits_non_zero_when_the_supervisor_fails_to_start`
+(the generated command with a binary that cannot start, one that fails at
+once with status 3, and one that exits 0); with the earlier command it
+fails. The units take effect on a node when reinstalled.

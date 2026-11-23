@@ -598,7 +598,7 @@ mod tests {
         let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
         let shell = j.command.as_ref().unwrap().join(" ");
         assert!(shell.contains(": supervisor-detached;"), "{shell}");
-        assert!(shell.contains("--dir \"$dir\" & exit 0") && !shell.contains("exec \"$sup\""), "{shell}");
+        assert!(shell.contains("--dir \"$dir\" & pid=$!") && !shell.contains("exec \"$sup\""), "{shell}");
         assert!(j.systemd_service.iter().any(|l| l == "KillMode=process"));
         assert!(j.launchd_abandon_process_group);
         assert!(plist(j).unwrap().contains("<key>AbandonProcessGroup</key>\n    <true/>"));
@@ -629,6 +629,42 @@ mod tests {
         let pid = std::fs::read_to_string(&started).unwrap().trim().to_string();
         assert!(std::process::Command::new("kill").arg("-0").arg(&pid).status().unwrap().success(), "the supervisor outlives the job");
         let _ = std::process::Command::new("kill").arg(&pid).status();
+    }
+
+    /// Finding 5 after the acceptance on the final build: the job exited 0
+    /// when the background supervisor failed to start. It exits with the
+    /// supervisor's status and the cause; nothing then writes a progress
+    /// mark or the jobs beat, so the beat goes stale. A supervisor that ends
+    /// at once with 0 (no window; another one runs) still exits 0.
+    #[test]
+    fn f5_the_supervisor_job_exits_non_zero_when_the_supervisor_fails_to_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Manifest::load(&repo()).unwrap();
+        let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (root, dir) = (t.path().join("root"), t.path().join("gens"));
+        std::fs::create_dir_all(root.join("memory/swarm/beats")).unwrap();
+        std::fs::create_dir_all(dir.join("supervisor")).unwrap();
+        std::fs::write(root.join("memory/generations-location"), dir.to_str().unwrap()).unwrap();
+        let sup = dir.join("supervisor/nucleus");
+        let argv: Vec<String> = j.command.clone().unwrap().iter().map(|a| a.replace("{root}", root.to_str().unwrap())).collect();
+        let run = || std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).output().unwrap();
+        // A binary the system cannot start (no interpreter line, not ELF).
+        std::fs::write(&sup, b"\x00\x01 not a program").unwrap();
+        std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = run();
+        assert!(!o.status.success(), "a supervisor that cannot start fails the job: {o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("did not start or ended at once with status") && err.contains("jobs beat goes stale"), "{err}");
+        // One that fails at once with its own error.
+        std::fs::write(&sup, "#!/bin/sh\necho 'supervise: the lock cannot be taken' >&2\nexit 3\n").unwrap();
+        let o = run();
+        assert_eq!(o.status.code(), Some(3), "{o:?}");
+        assert!(!root.join("memory/generations-supervisor.progress").exists() && !root.join("memory/swarm/beats/generations").exists(),
+            "no progress mark and no beat: the beat goes stale");
+        // No window (or another supervisor runs): it ends at once with 0.
+        std::fs::write(&sup, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(run().status.success());
     }
 
     /// The committed templates are exactly what the manifest generates.
