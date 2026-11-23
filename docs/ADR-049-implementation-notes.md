@@ -14979,8 +14979,8 @@ other than the primary key (`agent::unique_taken`, from SQLite's own index
 list): a row that would take a key the primary holds is not offered as new
 (a key with a NULL part never conflicts; a partial index counts as taken
 when any row matches, the safe side). The operator then has keep-primary
-(the same message). Not changed: such a record still goes to the list
-rather than being decided by code. Test:
+(the same message). Changed by the review round: a record whose
+de-duplication key the primary holds no longer reaches the list (below). Test:
 `swarm::agent::f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken`.
 The complete suite found one test whose expectation offered "insert as new"
 for an `agent_review_items` row with the primary's `UNIQUE (month,
@@ -15219,3 +15219,23 @@ kept, a new cause, cleared by a step),
 `m3_a_loader_failure_is_the_tools_not_the_migrations` (statuses 1 and 4
 are the tool's, 3 a failed migration), TypeScript
 `migrate_copy.test.ts` (`isToolFailure`).
+
+### Same de-duplication key, same row; "apply update" checks unique keys (F-O, L7)
+
+- A returning node's insert whose de-duplication key the primary already
+  holds (`changes::DEDUP_KEYS`, a closed list: `whatsapp.db`
+  `outbound_queue (dedup_key)`, `work.db` `events (source, external_id)`;
+  every part set) is the same row: `changes::serve` answers "already"
+  before any rule or the agent, the primary's row is kept, and nothing is
+  held for the agent or the operator. Test:
+  `swarm::s11_tests::f_o_a_row_whose_dedup_key_the_primary_holds_is_decided_by_code`.
+- L7: "apply update" is offered only when the updated row would not take a
+  unique key that another row of the primary holds (the row being updated
+  may keep its own; `agent::unique_taken_except`). Test: the F-O agent test
+  (onto another row's `dedup_key`: not offered; its own or a free one:
+  offered).
+- Left: for a unique key that is not a de-duplication key (a name, `(month,
+  profile)`), the list offers keep-primary (and apply-update where it
+  fits) without saying why "insert as new" is missing. Saying it needs a new
+  field in the record's options on the wire to the dashboard; the options
+  offered are correct, only the explanation is missing.

@@ -388,6 +388,12 @@ async fn primary_row(ws: &Path, rec: &ChangeRecord) -> Result<(Option<Map<String
 /// conflict when any row matches (the safe side: the row is then not
 /// offered as new).
 async fn unique_taken(ws: &Path, db: &str, table: &str, row: &Map<String, Value>) -> Result<bool> {
+    unique_taken_except(ws, db, table, row, None).await
+}
+
+/// [`unique_taken`], not counting the row `except` (review L7: an update of
+/// the primary's row may keep its own unique key).
+async fn unique_taken_except(ws: &Path, db: &str, table: &str, row: &Map<String, Value>, except: Option<&Map<String, Value>>) -> Result<bool> {
     let path = ws.join("memory").join(db);
     if !path.exists() {
         return Ok(false);
@@ -406,8 +412,9 @@ async fn unique_taken(ws: &Path, db: &str, table: &str, row: &Map<String, Value>
             if by.is_empty() || by.iter().any(|(_, v)| v.is_null()) {
                 continue;
             }
-            if changes::select_row(&mut c, table, &by).await?.is_some() {
-                return anyhow::Ok(true);
+            match changes::select_row(&mut c, table, &by).await? {
+                Some(found) if Some(&found) != except => return anyhow::Ok(true),
+                _ => {}
             }
         }
         anyhow::Ok(false)
@@ -493,7 +500,14 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
                     out.push(Plan { action: Action::InsertAsNew, forward: Some(fwd), inverse: Some(inv), cannot_undo: None, new_id: old.map(|o| (o, new.to_string())) });
                 }
                 // Replace the primary's row; undo by writing it back.
-                if rec.op != Op::Delete && primary != &after && !rules::reopens_final(&rec.db, &rec.table, primary, Some(&after)) {
+                // Review L7: not when the updated row would take a unique
+                // key another row of the primary holds (it would fail when
+                // applied).
+                if rec.op != Op::Delete
+                    && primary != &after
+                    && !rules::reopens_final(&rec.db, &rec.table, primary, Some(&after))
+                    && !unique_taken_except(ws, &rec.db, &rec.table, &after, Some(primary)).await?
+                {
                     let mut fwd = at(rec.key.clone(), after.clone(), Op::Update, "forward");
                     fwd.before = Some(primary.clone());
                     let inv = at(rec.key.clone(), primary.clone(), Op::Update, "inverse");
@@ -2044,4 +2058,17 @@ async fn f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken() {
     let offered = |plans: Vec<Plan>| plans.iter().any(|p| p.action == Action::InsertAsNew);
     assert!(!offered(options(ws, &rec("k1"), false).await.unwrap()), "the dedup key is taken on the primary");
     assert!(offered(options(ws, &rec("k2"), false).await.unwrap()), "a free dedup key");
+    // Review L7: "apply update" of the primary's row 5 onto the dedup key
+    // row 1 holds is not offered; keeping its own key, or a free one, is.
+    let pool = crate::whatsapp_queue::open(ws).await.unwrap();
+    sqlx::query("INSERT INTO outbound_queue (id, target, body, source, enqueued_at, status, attempts, kind, dedup_key) VALUES (5, 't', 'old', 's', 'x', 'pending', 0, 'text', 'k5')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let update = |dedup: &str| ChangeRecord { op: Op::Update, ..rec(dedup) };
+    let updates = |plans: Vec<Plan>| plans.iter().any(|p| p.action == Action::ApplyUpdate);
+    assert!(!updates(options(ws, &update("k1"), false).await.unwrap()), "onto row 1's dedup key");
+    assert!(updates(options(ws, &update("k5"), false).await.unwrap()), "its own dedup key");
+    assert!(updates(options(ws, &update("k9"), false).await.unwrap()), "a free dedup key");
 }

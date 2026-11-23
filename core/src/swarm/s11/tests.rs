@@ -1521,3 +1521,42 @@ async fn a_returned_terminal_run_stays_terminal_after_completion() {
     assert_eq!(run.stage, "merged");
     assert!(run.failed_stage.is_none());
 }
+
+/// Review of the takeover fixes (F-O): a returning node's row whose
+/// de-duplication key the primary already holds (here an event with the
+/// primary's source and external id, under another id) is the same row:
+/// decided by code, "already", the primary's row kept, nothing held for the
+/// agent or the operator. Before, it went to the list.
+#[tokio::test]
+async fn f_o_a_row_whose_dedup_key_the_primary_holds_is_decided_by_code() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (h, kd, kh) = work_primary().await;
+        let ws = h.path();
+        let mac = key();
+        role::store(ws, &stored(&kd, "homelab", "homelab", 10, &[("homelab", &kh), ("mac", &mac)])).unwrap();
+        let db = ws.join("memory/work.db");
+        let pool = crate::db::open(&db).await.unwrap();
+        let mut c = pool.acquire().await.unwrap();
+        let mut row = changes::select_row(&mut c, "events", &[("id".into(), json!(2))]).await.unwrap().expect("the primary's event");
+        drop(c);
+        pool.close().await;
+        row.insert("id".into(), json!(9));
+        let rec = returning_record("work.db", "events", json!({"id": 9}), Value::Object(row.clone()), vec![]);
+        let before = family_dump(&db).await;
+        let answer = changes::serve(ws, "mac", rec.clone()).await.unwrap();
+        let a: swarm_proto::wire::ChangeAnswer = serde_json::from_str(&answer.body).unwrap();
+        assert_eq!(a.outcome, "already", "{a:?}");
+        assert_eq!(family_dump(&db).await, before, "the primary's rows unchanged");
+        let swarm = super::store::open(ws).await.unwrap();
+        let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records").fetch_one(&swarm).await.unwrap();
+        swarm.close().await;
+        assert_eq!(held, 0, "nothing for the agent or the operator");
+        // Another external id is a new event, applied.
+        row.insert("external_id".into(), json!("another-event"));
+        let rec = returning_record("work.db", "events", json!({"id": 9}), Value::Object(row), vec![]);
+        let a: swarm_proto::wire::ChangeAnswer = serde_json::from_str(&changes::serve(ws, "mac", rec).await.unwrap().body).unwrap();
+        assert_ne!(a.outcome, "already", "{a:?}");
+    })
+    .await
+    .expect("time limit");
+}

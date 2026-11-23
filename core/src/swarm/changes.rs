@@ -1881,7 +1881,14 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     if rec.origin.is_none() {
         rec.origin = Some(Origin { node: format!("{from}@0"), key: rec.key.clone() });
     }
-    let (outcome, reason, new_id) = if rec.for_agent || rule == Rule::Agent {
+    // Review of the takeover fixes (F-O): a row whose de-duplication key the
+    // primary already holds is the same row (the same message, the same
+    // event): decided by code, the primary's row kept, no record for the
+    // agent or the operator.
+    let dedup = dedup_taken(ws, &rec).await.map_err(|e| (500, format!("reading the de-duplication key: {e:#}")))?;
+    let (outcome, reason, new_id) = if dedup {
+        ("already", None, None)
+    } else if rec.for_agent || rule == Rule::Agent {
         // Package S11: held until the agent or the operator decided it and
         // the decision was applied.
         match super::agent::hold(ws, from, &rec).await {
@@ -1917,6 +1924,37 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
         new_id,
     };
     Ok(swarm_proto::wire::seal(&key, &ans))
+}
+
+/// The de-duplication keys of the shared tables: a row with the same values
+/// is the same row, whatever its id (a closed list; the stores deduplicate
+/// by these keys).
+pub const DEDUP_KEYS: &[(&str, &str, &[&str])] = &[
+    ("whatsapp.db", "outbound_queue", &["dedup_key"]),
+    ("work.db", "events", &["source", "external_id"]),
+];
+
+/// Whether `rec` inserts a row whose de-duplication key ([`DEDUP_KEYS`],
+/// every part set) a row of this node's database already holds.
+pub async fn dedup_taken(ws: &Path, rec: &ChangeRecord) -> Result<bool> {
+    let Some(cols) = DEDUP_KEYS.iter().find(|(d, t, _)| *d == rec.db && *t == rec.table).map(|(_, _, c)| *c) else { return Ok(false) };
+    let (Op::Insert, Some(after)) = (rec.op, rec.after.as_ref()) else { return Ok(false) };
+    let by: Vec<(String, Value)> = cols.iter().map(|c| (c.to_string(), after.get(*c).cloned().unwrap_or(Value::Null))).collect();
+    if by.iter().any(|(_, v)| v.is_null()) {
+        return Ok(false);
+    }
+    let path = ws.join("memory").join(&rec.db);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let pool = crate::db::open_read_only(&path).await?;
+    let r = async {
+        let mut c = pool.acquire().await?;
+        anyhow::Ok(select_row(&mut c, &rec.table, &by).await?.is_some())
+    }
+    .await;
+    pool.close().await;
+    r
 }
 
 fn validate_group(rec:&ChangeRecord,depth:usize,count:&mut usize)->std::result::Result<(),String> {
