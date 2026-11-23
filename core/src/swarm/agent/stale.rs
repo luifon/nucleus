@@ -80,7 +80,14 @@ pub async fn list(ws: &Path, pool: &SqlitePool) -> Result<Vec<StaleReturn>> {
         let cause = if records.iter().any(|r| serde_json::from_str::<ChangeRecord>(r).is_err()) {
             Some(Cause::Unreadable)
         } else if term.is_none() {
-            Some(Cause::NoTerm)
+            // L7 (review after the acceptance): this build still completes a
+            // term-less return once all its records are applied, so it is
+            // one that cannot complete only when its node reports no return
+            // in progress (as for Superseded).
+            let left = answer.as_ref().is_some_and(|a| {
+                a.observations.iter().any(|o| o.report.node == node && !o.report.operator.return_unknown && o.report.operator.return_id.is_none())
+            });
+            left.then_some(Cause::NoTerm)
         } else {
             let t = term.unwrap_or_default();
             let superseded = answer.as_ref().is_some_and(|a| {
@@ -108,15 +115,37 @@ pub async fn list(ws: &Path, pool: &SqlitePool) -> Result<Vec<StaleReturn>> {
 /// return's is), so the other nodes close it at their next projection.
 /// Returns the file written.
 pub async fn close(ws: &Path, id: i64) -> Result<std::path::PathBuf> {
+    // L6 (review after the acceptance): only the node whose board is
+    // visible (the serving node) closes a return; a worker's shared
+    // databases are clones of the primary's and are not written here.
+    if !super::return_state::board_visible(ws) {
+        bail!("this node does not serve: its returns are closed on the serving node ('nucleus swarm return list' there)");
+    }
     let pool = crate::swarm::store::open(ws).await?;
     let r = async {
         let Some(stale) = list(ws, &pool).await?.into_iter().find(|s| s.id == id) else {
             bail!("return {id} is not one this build cannot complete ('nucleus swarm return list' names those); decide its records instead");
         };
+        // L6: the check and the update in one immediate transaction; a
+        // record being decided or applied is not closed under it.
+        use sqlx::Connection as _;
+        let mut conn = pool.acquire().await?;
+        let mut txn = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let open: Option<i64> = sqlx::query_scalar("SELECT closed_at FROM returns WHERE id = ?1").bind(id).fetch_optional(&mut *txn).await?.flatten();
+        if open.is_some() {
+            bail!("return {id} was closed meanwhile");
+        }
+        let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM held_records WHERE return_id = ?1 AND state IN ('decided', 'in_run')")
+            .bind(id)
+            .fetch_one(&mut *txn)
+            .await?;
+        if busy > 0 {
+            bail!("{busy} record(s) of return {id} are being decided or applied now; try again when the agent's step has settled them");
+        }
         let records: Vec<(String, String, String)> =
             sqlx::query_as("SELECT id, state, record FROM held_records WHERE return_id = ?1 AND state <> 'applied' ORDER BY at_wall, id")
                 .bind(id)
-                .fetch_all(&pool)
+                .fetch_all(&mut *txn)
                 .await?;
         let now = chrono::Utc::now();
         let doc = serde_json::json!({
@@ -137,7 +166,6 @@ pub async fn close(ws: &Path, id: i64) -> Result<std::path::PathBuf> {
         let file = dir.join(format!("return-{id}-{}.json", now.format("%Y%m%dT%H%M%SZ")));
         role::write_private(&file, &serde_json::to_vec_pretty(&doc)?)?;
         let at = now.timestamp_millis();
-        let mut txn = pool.begin().await?;
         sqlx::query("UPDATE held_records SET state = 'applied', action = 'keep-primary', decided_by = 'operator',
                         decided_at = ?2, applied_at = ?2, error = 'closed as stale; kept in the stale-returns file'
                       WHERE return_id = ?1 AND state <> 'applied'")
@@ -151,6 +179,7 @@ pub async fn close(ws: &Path, id: i64) -> Result<std::path::PathBuf> {
             .execute(&mut *txn)
             .await?;
         txn.commit().await?;
+        drop(conn);
         if let Some(term) = stale.term {
             super::return_state::publish_end(ws, &stale.node, term).await?;
         }
@@ -187,15 +216,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = d.path();
         std::fs::create_dir_all(ws.join("memory")).unwrap();
+        crate::swarm::test_support::set_gate(ws, crate::swarm::test_support::Gate::Off, "");
         let pool = crate::swarm::store::open(ws).await.unwrap();
         hold(&pool, 1, None, "a1", &record("a1")).await;
         hold(&pool, 2, Some(12), "b1", r#"{"id":"b1","an_older_field":true}"#).await;
         hold(&pool, 3, Some(17), "c1", &record("c1")).await;
         let stale = list(ws, &pool).await.unwrap();
-        assert_eq!(stale.iter().map(|s| (s.id, s.cause)).collect::<Vec<_>>(), [(1, Cause::NoTerm), (2, Cause::Unreadable)],
-            "a current return (term 17, readable, its node not past it) is not listed");
+        assert_eq!(stale.iter().map(|s| (s.id, s.cause)).collect::<Vec<_>>(), [(2, Cause::Unreadable)],
+            "a current return (term 17, readable, its node not past it) is not listed; L7: nor a term-less one whose node is not known to have left it");
         let line = stale[0].line();
-        assert!(line.contains("cannot complete with this build") && line.contains("'nucleus swarm return close-stale 1'") && line.contains(STALE_DIR), "{line}");
+        assert!(line.contains("cannot complete with this build") && line.contains("'nucleus swarm return close-stale 2'") && line.contains(STALE_DIR), "{line}");
         pool.close().await;
         assert!(close(ws, 3).await.is_err(), "a return this build can complete is not closed this way");
         let file = close(ws, 2).await.unwrap();
@@ -208,7 +238,41 @@ mod tests {
         assert!(closed.is_some() && active == 0);
         let (state, action): (String, String) = sqlx::query_as("SELECT state, action FROM held_records WHERE id = 'b1'").fetch_one(&pool).await.unwrap();
         assert_eq!((state.as_str(), action.as_str()), ("applied", "keep-primary"), "this node's rows stay: nothing was applied");
-        assert_eq!(list(ws, &pool).await.unwrap().len(), 1);
+        assert!(list(ws, &pool).await.unwrap().is_empty());
+        pool.close().await;
+    }
+
+    /// L6 (review after the acceptance): close-stale runs only where the
+    /// board is visible (the serving node), and never closes a record that
+    /// is being decided or applied.
+    #[tokio::test]
+    async fn l6_close_stale_refuses_on_a_worker_and_under_a_record_being_applied() {
+        use crate::swarm::test_support::{set_gate, Gate};
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        set_gate(ws, Gate::NotPrimary, "");
+        let pool = crate::swarm::store::open(ws).await.unwrap();
+        hold(&pool, 2, Some(12), "b1", r#"{"id":"b1","an_older_field":true}"#).await;
+        pool.close().await;
+        let e = close(ws, 2).await.unwrap_err();
+        assert!(format!("{e:#}").contains("does not serve"), "{e:#}");
+        let pool = crate::swarm::store::open(ws).await.unwrap();
+        let open: Option<i64> = sqlx::query_scalar("SELECT closed_at FROM returns WHERE id = 2").fetch_one(&pool).await.unwrap();
+        assert_eq!(open, None, "nothing changed on the worker");
+        pool.close().await;
+        // On a node whose board is visible, a record in state decided
+        // blocks the close.
+        set_gate(ws, Gate::Off, "");
+        let pool = crate::swarm::store::open(ws).await.unwrap();
+        sqlx::query("INSERT INTO held_records (id, return_id, node, db, tbl, op, record, state, at_wall) VALUES ('b2', 2, 'node-b', 'reminders.db', 'reminders', 'insert', ?1, 'decided', 1)")
+            .bind(record("b2")).execute(&pool).await.unwrap();
+        pool.close().await;
+        let e = close(ws, 2).await.unwrap_err();
+        assert!(format!("{e:#}").contains("being decided or applied"), "{e:#}");
+        let pool = crate::swarm::store::open(ws).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM held_records WHERE id = 'b2'").fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "decided");
         pool.close().await;
     }
 
@@ -252,6 +316,13 @@ mod tests {
         assert_eq!(list(ws, &pool).await.unwrap().iter().map(|s| s.cause).collect::<Vec<_>>(), [Cause::Superseded]);
         store(Some(format!("19-{}", c.wall_ms())));
         assert_eq!(list(ws, &pool).await.unwrap().len(), 1, "a later return of the node supersedes this one");
+        // L7: a term-less return is listed only once its node reports no
+        // return in progress (this build still completes one otherwise).
+        hold(&pool, 9, None, "n1", &record("n1")).await;
+        assert!(!list(ws, &pool).await.unwrap().iter().any(|s| s.id == 9), "its node is in a return: it may still complete");
+        store(None);
+        assert!(list(ws, &pool).await.unwrap().iter().any(|s| s.id == 9 && s.cause == Cause::NoTerm));
+        store(Some(format!("19-{}", c.wall_ms())));
         // A record of an older format no longer breaks the whole list.
         hold(&pool, 7, Some(7), "e1", r#"{"id":"e1","an_older_field":true}"#).await;
         pool.close().await;
