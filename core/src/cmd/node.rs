@@ -28,7 +28,7 @@ struct Cli {
     cmd: Cmd,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Cmd {
     /// Run the node daemon on `[nodes] bind` (a tailnet address).
     Serve,
@@ -62,7 +62,11 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
             "a Nucleus session ({}) cannot run `nucleus node`: the node daemon and its keys are the operator's",
             n.kind
         ),
-        (Origin::Terminal | Origin::Detached, Cmd::Serve | Cmd::Signer) => Ok(()),
+        // F-G: the broker-side commands (`signer`, `keygen`, `pubkey`) share
+        // one rule: the signer's OS user runs them from its configuration
+        // folder, from a terminal or without one (runuser from a script, the
+        // service manager).
+        (Origin::Terminal | Origin::Detached, Cmd::Serve | Cmd::Signer | Cmd::Keygen { .. } | Cmd::Pubkey) => Ok(()),
         (Origin::OperatorSession { .. }, Cmd::Signer) => {
             bail!("start the signer broker from a terminal or its service, as its own OS user")
         }
@@ -71,7 +75,7 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
              (its workers would inherit the session's variables)"
         ),
         (Origin::Terminal | Origin::OperatorSession { .. }, _) => Ok(()),
-        (Origin::Detached, _) => bail!("run this from a terminal"),
+        (Origin::Detached, _) => bail!("run this from a terminal (only `node serve`, `signer`, `keygen` and `pubkey` run without one)"),
     }
 }
 
@@ -290,10 +294,17 @@ mod tests {
         assert!(authorize(&Origin::Unknown("x".into()), &Cmd::Serve).is_err());
         assert!(authorize(&op_session, &Cmd::Keygen { force: false }).is_ok());
         assert!(authorize(&Origin::Terminal, &Cmd::Check { peer: "x".into() }).is_ok());
-        assert!(authorize(&Origin::Detached, &Cmd::Keygen { force: false }).is_err());
         assert!(authorize(&Origin::Detached, &Cmd::Signer).is_ok());
         assert!(authorize(&worker, &Cmd::Signer).is_err());
         assert!(authorize(&op_session, &Cmd::Signer).is_err());
+        // F-G: the three broker-side commands share one rule: the signer
+        // user runs them from its configuration folder, from a terminal or
+        // without one (runuser, a service); never from a Nucleus session.
+        for cmd in [Cmd::Signer, Cmd::Keygen { force: false }, Cmd::Pubkey] {
+            assert!(authorize(&Origin::Terminal, &cmd).is_ok(), "{cmd:?}");
+            assert!(authorize(&Origin::Detached, &cmd).is_ok(), "{cmd:?}");
+            assert!(authorize(&worker, &cmd).is_err(), "{cmd:?}");
+        }
     }
 
     /// Review L6: a writable binary or configuration stops the daemon, unless

@@ -594,6 +594,9 @@ pub enum State {
     TestPeersOnly,
     /// Explicitly allowed one-group exception, rendered ON, never a general live switch.
     TestGroup,
+    /// F-F: a row the signer broker's own check does not evaluate (only the
+    /// workspace user's processes act on it).
+    NotChecked,
     On,
 }
 
@@ -604,6 +607,7 @@ impl State {
             State::File => "file",
             State::Scratch => "scratch",
             State::TestPeersOnly => "test peers only",
+            State::NotChecked => "not checked",
             State::On | State::TestGroup => "ON",
         }
     }
@@ -998,7 +1002,38 @@ pub fn report(i: &Inputs) -> Report {
         ok: !i.test || i.broker_socket != Path::new(crate::broker::client::DEFAULT_SOCKET),
         detail: format!("{}; a test instance never uses the live broker's socket", i.broker_socket.display()),
     });
+    if i.signer_command {
+        return broker_side(Report { test: i.test, actions, paths });
+    }
     Report { test: i.test, actions, paths }
+}
+
+/// The rows the broker-side commands' check evaluates (F-F): the root
+/// kind, the workspace root, the instance prefix and the signer's own names.
+const BROKER_ROWS: &[&str] = &[ROOT_KIND, "Workspace root", "Instance prefix", "Node signer"];
+
+/// F-F: the check of `node signer`, `keygen` and `pubkey`, run as the
+/// signer's OS user. The broker sends nothing outward and acts on no file
+/// or setting of the workspace user's processes; it signs. So every
+/// outward action and every path rule outside [`BROKER_ROWS`] is shown as
+/// "not checked by the broker" (with what it found), never evaluated: the
+/// signer user cannot read the workspace user's files, so those rows would
+/// fail closed for a reason that is not the broker's. The workspace user's
+/// own processes keep the full check (`signer_command` is set only for
+/// these commands, started from the signer's root-owned folder).
+fn broker_side(mut r: Report) -> Report {
+    const NOTE: &str = "not checked by the broker (only the workspace user's processes act on it)";
+    for a in &mut r.actions {
+        a.state = State::NotChecked;
+        a.detail = format!("{NOTE}: {}", a.detail);
+    }
+    for p in &mut r.paths {
+        if !BROKER_ROWS.contains(&p.name) {
+            p.ok = true;
+            p.detail = format!("{NOTE}: {}", p.detail);
+        }
+    }
+    r
 }
 
 /// The folders under the OS user's home that the live instance or another
@@ -1409,12 +1444,14 @@ pub fn exempt(command: &str, args: &[OsString]) -> bool {
 /// is not the workspace root. The kind rule still applies to them, and in a
 /// test instance that folder must carry the instance prefix.
 pub fn runs_from_its_own_folder(command: &str, args: &[OsString]) -> bool {
-    command == "node" && matches!(positionals(args).0.as_deref(), Some("serve" | "signer" | "keygen"))
+    command == "node" && matches!(positionals(args).0.as_deref(), Some("serve" | "signer" | "keygen" | "pubkey"))
 }
 
-/// `node signer` and `node keygen`: run as the signer's own OS user.
+/// `node signer`, `node keygen` and `node pubkey` (F-G: one rule for the
+/// three broker-side commands): run as the signer's own OS user, from its
+/// configuration folder.
 pub fn runs_as_its_own_user(command: &str, args: &[OsString]) -> bool {
-    command == "node" && matches!(positionals(args).0.as_deref(), Some("signer" | "keygen"))
+    command == "node" && matches!(positionals(args).0.as_deref(), Some("signer" | "keygen" | "pubkey"))
 }
 
 /// Commands a test instance never runs, whatever the check says: the mail
@@ -2061,6 +2098,75 @@ mod tests {
             base.path(),
         )
         .unwrap_err();
+        assert!(format!("{e:#}").contains("Node signer"), "{e:#}");
+    }
+
+    /// F-F, F-F2, F-G (takeover acceptance preparation): the broker-side
+    /// commands (`node signer`, `keygen`, `pubkey`) run as the signer's OS
+    /// user from its configuration folder. Their check covers what the
+    /// broker itself does (its prefix, its signer names, the root kind);
+    /// rows about files and settings only the workspace user's processes use
+    /// are "not checked by the broker", whatever the signer user can read
+    /// (here: a work remote it cannot verify, with the pipeline on and off,
+    /// no decider in its copy of the `.env`, a report key it cannot
+    /// resolve). The workspace user's own commands keep the full check.
+    #[test]
+    fn f_f_the_broker_side_commands_check_only_what_the_broker_does() {
+        let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let base = root();
+        let n = crate::instance_names::names_for(Some(PREFIX), crate::instance_names::Os::this());
+        let c = base.path().join(n.signer_etc.trim_start_matches('/'));
+        std::fs::create_dir_all(&c).unwrap();
+        let l = root();
+        marked(&c, true);
+        marked(l.path(), true);
+        std::fs::write(c.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
+        let ws = l.path().to_path_buf();
+        let unreadable = move |work_enabled: bool| {
+            let ws = ws.clone();
+            move |i: &mut Inputs| {
+                i.current_dir = Some(PathBuf::from("/elsewhere"));
+                i.work_enabled = work_enabled;
+                i.work_repos = 1;
+                i.work_remotes = vec![ws.join("scratch-remote-the-signer-cannot-read").display().to_string()];
+                i.swarm_enabled = true;
+                i.decider_url = Err("NUCLEUS_DECIDER_URL is not set in this test instance's .env".into());
+                i.home = Some(ws.clone());
+                i.own_paths = vec![("[swarm] key_file", ws.join("no-such-dir/report.key"))];
+            }
+        };
+        for work in [false, true] {
+            for sub in ["signer", "keygen", "pubkey"] {
+                let args = a(&[sub]);
+                assert!(runs_from_its_own_folder("node", &args) && runs_as_its_own_user("node", &args), "{sub}");
+                let roots = roots_for(&args, &c, None, None);
+                let ok = gate_under("node", &args, &roots, &loaded(l.path(), unreadable(work)), base.path());
+                assert!(ok.is_ok(), "{sub}, work {work}: {ok:?}");
+            }
+            // The rows are named, not hidden.
+            let mut i = passing(l.path());
+            unreadable(work)(&mut i);
+            i.signer_command = true;
+            let r = report(&i).render();
+            assert!(r.contains("not checked by the broker"), "{r}");
+            // The workspace user's own command: refused (fail-closed).
+            let roots = roots_for(&[], l.path(), None, None);
+            let u = unreadable(work);
+            let e = gate("tasks", &a(&["list"]), &roots, &loaded(l.path(), move |i| {
+                let cur = i.workspace_root.clone();
+                u(i);
+                i.current_dir = Some(cur);
+            }))
+            .unwrap_err();
+            let e = format!("{e:#}");
+            assert!(e.contains("Work pipeline") && e.contains("Decider") && e.contains("Shared folders"), "work {work}: {e}");
+        }
+        // The broker's own rows still decide: the live signer's names.
+        let live = crate::instance_names::names_for(None, crate::instance_names::Os::this());
+        let roots = roots_for(&a(&["pubkey"]), &c, None, None);
+        let e = gate_under("node", &a(&["pubkey"]), &roots, &loaded(l.path(), move |i| {
+            i.node_key_file = live.signer_key.clone();
+        }), base.path()).unwrap_err();
         assert!(format!("{e:#}").contains("Node signer"), "{e:#}");
     }
 

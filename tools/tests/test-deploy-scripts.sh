@@ -806,6 +806,7 @@ printf '[nodes]\nsigner_client_uid = %s\n' "$(id -u)" > "$BOX/sys/etc/nucleus-si
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 2
 assert_contains "$OUT" "use a separate OS user"
+assert_contains "$OUT" "the live instance's signer is installed at"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
 assert_eq "$RC" 2
 printf '[nodes]\nsigner_client_uid = 99999\n' > "$BOX/sys/etc/nucleus-signer/nucleus.toml"
@@ -818,6 +819,14 @@ printf 'test.copy\n' > "$BOX/sys/etc/test.copy-signer/.nucleus-instance"
 printf '[nodes]\nsigner_client_uid = %s\n' "$(id -u)" > "$BOX/sys/etc/test.copy-signer/nucleus.toml"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 2
+assert_contains "$OUT" "the signer of the test instance test.copy is installed at"
+# A second test prefix is not "another kind": the text names the prefix
+# (F-F; the acceptance runs two test instances under two OS users).
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.other\n' "$R" > "$R/.env"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 2
+assert_contains "$OUT" "the signer of the test instance test.copy is installed at"
+assert_contains "$OUT" "one signer per workspace OS user"
 
 test_case "P2-10: the rendered default signer manifests are byte-identical to the recorded templates"
 new_box

@@ -14326,3 +14326,57 @@ fixture's key under `~/.config/nucleus`, both fixed in `5178200`). Bot 401
 passed and 6 skipped (407), web 313 passed, the eleven shell scripts of
 `tools/tests` passed (the wrapper suite skips without zsh).
 `tools/check-secrets.sh` on the diff against `5b0b4c2` is clean.
+
+## Takeover acceptance preparation: the product fixes
+
+The preparation of the takeover acceptance found product defects in the code
+at `2c3212a` (the runbook's findings, F-A onwards, and those of its first
+pass). Each is fixed with a failing test first, one commit per finding or
+finding group, in the order the acceptance needed them.
+
+### The broker-side commands check only what the broker does (F-F, F-F2, F-G)
+
+**The defects.** On a test instance the signer broker (its own OS user,
+started from its root-owned configuration folder) exited at start, in its
+own instance check:
+- F-F: "Work pipeline (GitHub) ON": the row is ON whenever a `[[work.repos]]`
+  entry exists whose remote cannot be verified as a scratch folder inside
+  the workspace, with `[work] enabled` true or false; the signer user cannot
+  read that folder (it has only search access on the root and `memory/`).
+- F-F2: with `[swarm] enabled = true`, "Decider ON: no test decider" (the
+  signer's `.env` copy holds only the variables it needs, not
+  `NUCLEUS_DECIDER_URL`) and "Shared folders REFUSED: [swarm] key_file …
+  cannot be resolved" (the workspace user's `~/.config/<prefix>/swarm`).
+- F-G: `nucleus node pubkey`, run as the signer user from its
+  configuration folder (as `setup-signer-user.sh` and the runbooks say), was
+  refused by the working-folder rule ("Workspace root REFUSED"), because only
+  `signer` and `keygen` were broker-side; `node keygen` without a terminal
+  (runuser from a script) answered "run this from a terminal".
+
+**The rule.** The broker sends nothing outward and acts on no file or
+setting that only the workspace user's processes use; it signs. Its check
+(`instance::report` with `signer_command`, set only for `node signer`,
+`keygen` and `pubkey` started from the signer's root-owned folder of the
+instance's prefix) evaluates its own rows: the root kind, the workspace
+root, the instance prefix and the signer's names (`instance::BROKER_ROWS`).
+Every outward action and every other path rule is printed "not checked by
+the broker (only the workspace user's processes act on it): <what it
+found>" (`State::NotChecked`, `instance::broker_side`), never evaluated.
+The workspace user's own processes keep the full fail-closed check: the
+same settings refuse `nucleus tasks list` with the work, decider and shared
+folder rows. The three broker-side commands share one rule for where and
+how they run (`runs_from_its_own_folder`, `runs_as_its_own_user`,
+`cmd::node::authorize`: a terminal or none, never a Nucleus session).
+The broker's own proof of the role (F-B below) needs only `[swarm]
+decider_key` from its `nucleus.toml` copy, no new `.env` variable.
+
+**P2-08 and two test instances on one machine.** One signer per workspace OS
+user stays the rule, so two test instances on one machine need two OS users
+(the acceptance uses a second user). The refusal now names exactly what it
+found ("the live instance's signer" or "the signer of the test instance
+<prefix>") instead of "the other kind", which a second test prefix is not.
+
+Tests: `instance::tests::f_f_the_broker_side_commands_check_only_what_the_broker_does`
+(work on and off, decider, shared folders; the live signer names still
+refused; `tasks list` still refused), `cmd::node::tests::who_may_run_node_commands`,
+shell "P2-08: …" (the exact texts).

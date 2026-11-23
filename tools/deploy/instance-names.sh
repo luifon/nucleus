@@ -153,7 +153,10 @@ check_other_kind_signer() {
       c="$(sed -n 's/^[[:space:]]*signer_client_uid[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$f" | tail -1)"
       [ -n "$c" ] && [ "$c" != "$uid" ] && continue
     fi
-    echo "refused: a signer of the other kind is installed at $d for this workspace user (or its configuration cannot be read). One OS user runs one kind of instance: use a separate OS user for the test instance, or remove the other instance's signer first." >&2
+    local what="the live instance's signer"
+    [ -n "$marker" ] && what="the signer of the test instance $marker"
+    [ -r "$f" ] || what="$what (its configuration cannot be read)"
+    echo "refused: one signer per workspace OS user (P2-08): $what is installed at $d for this workspace user. Each instance, live or test, needs its own OS user: use a separate OS user for this instance, or remove that signer first." >&2
     return 1
   done
   return 0
