@@ -169,20 +169,20 @@ pub fn place_at(from: &rustix::fd::OwnedFd, name: &str, memory_fd: &rustix::fd::
     use rustix::fs::{Mode, OFlags};
     let access = access(db).with_context(|| format!("{db} is not a database name"))?;
     let group = signer_group(memory);
-    let want = mode(access, group.is_some());
+    let want = Mode::from_raw_mode(mode(access, group.is_some()) as rustix::fs::RawMode);
     let src = rustix::fs::openat(from, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).context("opening the staging file")?;
     let (Access::SignerRead, Some(g)) = (access, group) else {
-        rustix::fs::fchmod(&src, Mode::from_raw_mode(want)).context("setting the staging file's mode")?;
+        rustix::fs::fchmod(&src, want).context("setting the staging file's mode")?;
         drop(src);
         rustix::fs::renameat(from, name, memory_fd, db).context("renaming the staging file over the database")?;
         return Ok(());
     };
     remove_leftovers(memory, db);
     let tmp = format!(".{db}.place-{}", crate::approvals::random_hex(8)?);
-    let out = rustix::fs::openat(memory_fd, &tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(want))
+    let out = rustix::fs::openat(memory_fd, &tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, want)
         .context("creating the database's new file in memory/")?;
     let r = (|| -> Result<()> {
-        rustix::fs::fchmod(&out, Mode::from_raw_mode(want))?;
+        rustix::fs::fchmod(&out, want)?;
         let st = rustix::fs::fstat(&out)?;
         if st.st_gid != g && rustix::fs::fchown(&out, None, Some(rustix::fs::Gid::from_raw(g))).is_err() {
             bail!(
