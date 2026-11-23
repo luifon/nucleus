@@ -14313,3 +14313,16 @@ Open points of the first run, settled here:
 - Test instance state touched by the flag proof: the scratch folder's
   trust answer and its MCP choice are recorded in the test instance's
   `claude-config/.claude.json` (the scratch folder itself is removed).
+
+### Tests of the fix round
+
+Every new test was run once more with its fix disabled in a scratch
+worktree (15 Rust tests, the reminders and deploy tests, the TypeScript
+MCP and fixture tests): each failed. Complete Rust suite (`cargo test
+--workspace --no-fail-fast -- --test-threads=6`, nice 19, six jobs,
+incremental off): 2830 passed, 0 failed, 28 ignored (the first complete
+run found two failures of this round, the outward-site list and a swarm
+fixture's key under `~/.config/nucleus`, both fixed in `5178200`). Bot 401
+passed and 6 skipped (407), web 313 passed, the eleven shell scripts of
+`tools/tests` passed (the wrapper suite skips without zsh).
+`tools/check-secrets.sh` on the diff against `5b0b4c2` is clean.
