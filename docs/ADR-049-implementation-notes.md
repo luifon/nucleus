@@ -15269,3 +15269,19 @@ under `broker_side`; every row the check makes is on one of the lists).
   file with the receive arguments. Putting `current_exe()` back in `start`
   fails it. Test:
   `swarm::receive::f_p_tests::f_p_the_daemons_receiver_starts_the_installed_file`.
+
+### The four tests that passed with their bug present
+
+Each now fails without its fix; checked by disabling the fix in a scratch
+worktree and running the test (results in "Tests of the review round").
+- 269442d (F-C): the H1 test installs a replica through `swarm receive`
+  and promotes the node, then reads the modes and group of `tasks.db`,
+  `-wal` and `-shm`. The script's own part (`chgrp`, `g+s`) runs only as
+  root; its test stays the plan lines, which fail without them.
+- dc1aa93 (F-L): the job's generated command is run with a supervisor
+  that runs 30 s (see M2 above).
+- adfbbb4 (F-Q): the store's rows (a pending one-shot reminder, a pending
+  channel row) go through `ChangeApplier::apply`, by the table's rule
+  (`apply_reminder`, `apply_with`) and as an exact decision.
+- 78dbdee (F-P): the daemon's `ProcessReceiver::start` with a replaced own
+  path (see L6 above).

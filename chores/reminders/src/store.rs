@@ -1655,6 +1655,44 @@ mod seed_tests {
             assert!(CHANNEL_STATUSES.contains(&st.as_str()), "{st:?} is not in CHANNEL_STATUSES ({channels:?})");
         }
         assert!(channels.len() >= 2, "{channels:?}");
+        // Review of the fixes: the applier's own call sites, with the rows
+        // the store made. A returning node's pending one-shot reminder and
+        // its pending channel row apply on the primary: by the table's rule
+        // (`apply_reminder`, `apply_with`) and as an exact decision. With a
+        // literal list of statuses back in either place, these fail.
+        use nucleus_core::swarm::changes::{Applier, ChangeRecord};
+        use nucleus_core::swarm::compare::Op;
+        use nucleus_core::swarm::rules::{rule_of, Rule};
+        let row = |table: &'static str, by: Vec<(String, serde_json::Value)>| {
+            let pool = pool.clone();
+            async move {
+                let mut c = pool.acquire().await.unwrap();
+                nucleus_core::swarm::changes::select_row(&mut c, table, &by).await.unwrap().expect("the store's row")
+            }
+        };
+        let once_id: i64 = sqlx::query_scalar("SELECT id FROM reminders WHERE status = 'pending' LIMIT 1").fetch_one(&pool).await.unwrap();
+        let once = row("reminders", vec![("id".into(), serde_json::json!(once_id))]).await;
+        assert_eq!(once["status"], "pending");
+        let (cr, cc): (i64, String) = sqlx::query_as("SELECT reminder_id, channel FROM reminder_channels WHERE status = 'pending' LIMIT 1").fetch_one(&pool).await.unwrap();
+        let channel = row("reminder_channels", vec![("reminder_id".into(), serde_json::json!(cr)), ("channel".into(), serde_json::json!(cc))]).await;
+        let record = |id: &str, table: &str, key: serde_json::Map<String, serde_json::Value>, after: serde_json::Map<String, serde_json::Value>| ChangeRecord {
+            transfer: None, id: id.into(), db: "reminders.db".into(), table: table.into(), op: Op::Insert, key, before: None, after: Some(after),
+            for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false, object_member: false,
+        };
+        for (n, exact) in [(1u32, false), (2, true)] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("memory")).unwrap();
+            open(&d.path().join("memory/reminders.db")).await.unwrap().close().await;
+            let mut r = once.clone();
+            r.insert("id".into(), serde_json::json!(500 + n));
+            let key = serde_json::json!({"id": 500 + n}).as_object().unwrap().clone();
+            let rule = |t: &str| if exact { Rule::Exact } else { rule_of("reminders.db", t).unwrap().rule };
+            ChangeApplier.apply(d.path(), &record(&format!("{:032x}", n), "reminders", key, r), rule("reminders")).await.unwrap_or_else(|e| panic!("a pending reminder (exact {exact}): {e}"));
+            let mut c = channel.clone();
+            c.insert("reminder_id".into(), serde_json::json!(500 + n));
+            let key = serde_json::json!({"reminder_id": 500 + n, "channel": c["channel"].clone()}).as_object().unwrap().clone();
+            ChangeApplier.apply(d.path(), &record(&format!("{:032x}", 100 + n), "reminder_channels", key, c), rule("reminder_channels")).await.unwrap_or_else(|e| panic!("a pending channel (exact {exact}): {e}"));
+        }
     }
 
     /// Seeding twice inserts one row; the row starts active with a
