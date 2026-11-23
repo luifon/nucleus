@@ -346,6 +346,10 @@ impl Services for SystemdServices {
         Ok(started)
     }
 
+    fn supervisor_job_text(&self) -> Option<String> {
+        std::fs::read_to_string(self.units_dir.join(format!("{}-generations-supervisor.service", self.unit_prefix))).ok()
+    }
+
     fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>> {
         let mut out = Vec::new();
         for job in self.jobs()? {

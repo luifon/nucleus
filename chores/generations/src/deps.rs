@@ -82,6 +82,12 @@ pub trait Services: Send + Sync {
 
     /// The state of every job that runs `installed_bin`.
     fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>>;
+    /// F-L: the installed generations-supervisor job's file (unit or plist),
+    /// if any: the install reads whether it starts the supervisor in the
+    /// background (`supervisor-detached`).
+    fn supervisor_job_text(&self) -> Option<String> {
+        None
+    }
 
     /// Identifies the current boot of the machine; the run counters start
     /// again at every boot (review M1).

@@ -264,6 +264,10 @@ pub fn parse_print(label: &str, resident: bool, text: &str) -> ServiceState {
 }
 
 impl Services for LaunchdServices {
+    fn supervisor_job_text(&self) -> Option<String> {
+        std::fs::read_to_string(self.agents_dir.join(format!("{}.generations-supervisor.plist", self.prefix))).ok()
+    }
+
     fn restart(&self, installed_bin: &Path) -> Result<Vec<String>> {
         let mut restarted = Vec::new();
         let mut errors = Vec::new();

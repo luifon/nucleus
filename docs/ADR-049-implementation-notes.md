@@ -14803,3 +14803,43 @@ runs). The rollback did tell the operator: one alert per problem, under
 the keys `failed` and `rolled-back` (`generations/alerts.log`, the
 alerter's channel). Test:
 `window::tests::c11_a_job_stopped_before_the_install_does_not_fail_the_window`.
+
+### One way the window supervisor runs (F-L, second part)
+
+Evidence from the test primary's upgrade: whether a window kept the beat
+depended on a race. When the install started the window supervisor (its
+own detached process), every minute's job run found it ("another window
+supervisor runs; exiting"), returned Ok and wrote the beat. When the
+minute job's own run became the supervisor, it held the systemd unit for
+the whole window, the timer could not fire again, and the beat (written
+only when `supervise` returned) went stale.
+
+**The one path now.** The window supervisor is always a background
+process: the one the install starts, or, after a crash or a reboot, the one
+the minute job starts in the background (`tools/jobs.toml`: the job runs
+`"$sup" generations supervise … &` and exits at once; marker
+`supervisor-detached`; `KillMode=process` on systemd and the new
+`launchd_abandon_process_group = true`, rendered as `AbandonProcessGroup`,
+on launchd, so the process outlives the job). The job's own process never
+supervises, so its timer keeps firing through a window; each run finds the
+running supervisor, returns Ok and writes the beat, whatever binary
+supervises (also an older rollback target). The running supervisor renews
+the beat itself as well (first part, for supervisors of this build or
+later). The install's note follows from this: the role is kept when the
+installed supervisor job is the background form (read from the installed
+unit or plist) or the target's supervisor renews the beat; otherwise the
+install says the role moves (`--move-role`) or refuses. The units on a
+node take effect only when reinstalled from the regenerated templates.
+
+Tests: `deploy::units::tests::f_l_the_supervisor_job_never_supervises_in_its_own_process`
+(the generated job), `flow_it::f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises`
+(the supervisor's own renewal), `flow_it::f_l_an_install_on_the_primary_says_what_happens_to_the_role`.
+
+**What the final release must show on the test primary** (installed over
+8fea972, with the regenerated generations-supervisor unit installed first):
+during the whole check window, `memory/swarm/beats/generations` younger
+than one minute at every look; `generations-supervisor.log` with "another
+window supervisor runs; exiting" once a minute; the systemd journal of the
+job with a "Finished" after every "Starting"; the self-check without
+`jobs_not_running`; the decider's history without a "Withdrawn" or a new
+term for the window; `swarm status` "role: primary" throughout.

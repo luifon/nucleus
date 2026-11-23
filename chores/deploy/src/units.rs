@@ -85,6 +85,11 @@ pub struct Job {
     pub systemd: bool,
     #[serde(default)]
     pub systemd_service: Vec<String>,
+    /// launchd: a process the job leaves running is not killed when the
+    /// job ends (`AbandonProcessGroup`; F-L, the window supervisor the
+    /// generations-supervisor job starts in the background).
+    #[serde(default)]
+    pub launchd_abandon_process_group: bool,
     /// systemd calendar timers only: run a missed slot after boot
     /// (`Persistent=`). False for a job that must never run at start
     /// (review L11: the bots' daily recycle).
@@ -361,6 +366,9 @@ pub fn plist(j: &Job) -> Result<String> {
     if let Some(t) = j.throttle {
         s.push_str(&format!("    <key>ThrottleInterval</key>\n    <integer>{t}</integer>\n"));
     }
+    if j.launchd_abandon_process_group {
+        s.push_str("    <key>AbandonProcessGroup</key>\n    <true/>\n");
+    }
     let log = xml(&j.log_path());
     s.push_str(&format!("    <key>StandardOutPath</key>\n    <string>{log}</string>\n"));
     s.push_str(&format!("    <key>StandardErrorPath</key>\n    <string>{log}</string>\n"));
@@ -575,6 +583,25 @@ mod tests {
 
     fn repo() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    }
+
+    /// F-L (takeover acceptance preparation): one path for the window
+    /// supervisor. The minute job never supervises in its own process: it
+    /// starts the supervisor in the background and ends at once (marker
+    /// `supervisor-detached`), so the timer keeps firing through a window
+    /// and each run that finds the running supervisor writes the jobs beat.
+    /// The background process outlives the job: `KillMode=process` on
+    /// systemd, `AbandonProcessGroup` on launchd.
+    #[test]
+    fn f_l_the_supervisor_job_never_supervises_in_its_own_process() {
+        let m = Manifest::load(&repo()).unwrap();
+        let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
+        let shell = j.command.as_ref().unwrap().join(" ");
+        assert!(shell.contains(": supervisor-detached;"), "{shell}");
+        assert!(shell.contains("--dir \"$dir\" & exit 0") && !shell.contains("exec \"$sup\""), "{shell}");
+        assert!(j.systemd_service.iter().any(|l| l == "KillMode=process"));
+        assert!(j.launchd_abandon_process_group);
+        assert!(plist(j).unwrap().contains("<key>AbandonProcessGroup</key>\n    <true/>"));
     }
 
     /// The committed templates are exactly what the manifest generates.

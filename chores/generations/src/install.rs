@@ -266,7 +266,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     // F-L: what this install does to the swarm's role, decided before
     // anything changes and said before it starts.
     if let Some((term, eligible)) = swarm_primary(&l.root) {
-        let renews = if args.without_window { None } else { target.map(|t| target_renews_beat(l, t)) };
+        // F-L: the jobs beat stays fresh through a window when the installed
+        // supervisor job starts the supervisor in the background (each
+        // minute's run then finds it and writes the beat, whatever binary
+        // supervises), or when the target's supervisor renews it itself.
+        let detached = deps.services.supervisor_job_text().is_some_and(|t| t.contains("supervisor-detached"));
+        let renews = if args.without_window { None } else { target.map(|t| detached || target_renews_beat(l, t)) };
         if let Some(note) = primary_decision(term, renews, &eligible, args.move_role)? {
             println!("{note}");
         }
@@ -783,8 +788,9 @@ pub fn swarm_primary(root: &Path) -> Option<(u64, Vec<String>)> {
 }
 
 /// F-L: what an install on the swarm's primary (term `term`) does to the
-/// role. `renews`: whether the window's supervisor (the rollback target)
-/// renews the jobs beat; None: no window. The note to print, or the refusal.
+/// role. `renews`: whether the jobs beat stays fresh through the window
+/// (the installed job starts the supervisor in the background, or the
+/// rollback target's supervisor renews the beat itself); None: no window. The note to print, or the refusal.
 /// - no window, or a supervisor that renews the beat: the node keeps the
 ///   role (the writer jobs stop only while the install runs);
 /// - otherwise the node reads "jobs not running" for the window and the
@@ -794,16 +800,16 @@ pub fn primary_decision(term: u64, renews: Option<bool>, eligible: &[String], mo
     match renews {
         None | Some(true) => Ok(Some(format!(
             "this node is the swarm's primary (term {term}): it keeps the role through this install{} (the writer jobs stop only while the install runs)",
-            if renews.is_some() { " and its check window (the window supervisor keeps its jobs beat fresh)" } else { "" }
+            if renews.is_some() { " and its check window (the jobs beat stays fresh while the window supervisor runs)" } else { "" }
         ))),
         Some(false) if eligible.is_empty() => bail!(
-            "this node is the swarm's primary (term {term}) and the window's supervisor (the rollback target) does not renew the jobs beat, \
-             so the node would read \"jobs not running\" for the whole check window and no other node can take over: the service would stop. \
+            "this node is the swarm's primary (term {term}) and nothing renews the jobs beat during the window (the installed supervisor job \
+             runs in its own process and the rollback target's supervisor does not renew it), so the node would read \"jobs not running\" for the whole check window and no other node can take over: the service would stop. \
              Nothing was installed. Upgrade a worker first, or install without a window (--without-window)"
         ),
         Some(false) if !move_role => bail!(
-            "this node is the swarm's primary (term {term}) and the window's supervisor (the rollback target) does not renew the jobs beat: \
-             the role will move to another node ({}) for the window. Nothing was installed. Upgrade the worker first, \
+            "this node is the swarm's primary (term {term}) and nothing renews the jobs beat during the window (reinstall this \
+             node's units from tools/jobs.toml, whose supervisor job starts it in the background): the role will move to another node ({}) for the window. Nothing was installed. Upgrade the worker first, \
              or pass --move-role to go on",
             eligible.join(", ")
         ),

@@ -267,13 +267,19 @@ path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
 binary, never target/release/nucleus (the build under check). A second
 supervisor exits at once (supervisor.lock); with no open window and no
 transaction the supervisor exits 0. Before the first install there is no
-location file and the job exits 0. KillMode=process: when the job ends,
-systemd does not kill a supervisor the install started."""
-command = ["/bin/sh", "-c", "root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; exec \"$sup\" generations supervise --root \"$root\" --dir \"$dir\""]
+location file and the job exits 0. F-L: the job never supervises in its
+own process: it starts the supervisor in the background and ends at once
+(marker `supervisor-detached`), so the timer keeps firing through a window
+and each run that finds the running supervisor writes the swarm's jobs
+beat; the running supervisor renews it too. KillMode=process (systemd) and
+AbandonProcessGroup (launchd): the background supervisor outlives the job,
+as one the install started does."""
+command = ["/bin/sh", "-c", ": supervisor-detached; root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; \"$sup\" generations supervise --root \"$root\" --dir \"$dir\" & exit 0"]
 interval = 60
 run_at_load = true
 claude = true
 systemd_service = ["KillMode=process"]
+launchd_abandon_process_group = true
 log = "generations-supervisor.log"
 
 [[job]]
