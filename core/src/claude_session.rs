@@ -4455,7 +4455,12 @@ mod tests {
     fn isolated_tmux(name: &str) -> bool {
         const CASE: &str = "NUCLEUS_ISOLATED_SESSION_TEST";
         if std::env::var(CASE).as_deref() == Ok(name) { return false; }
-        let dir = tempfile::tempdir().unwrap();
+        // The socket root is under /tmp, not $TMPDIR: on macOS $TMPDIR is a
+        // long /var/folders/… path, and the socket path tmux builds there
+        // (`<root>/tmux-<uid>/<name>`, /private prefix included) passes the
+        // 104-byte limit of a Unix socket address for the longer `-L` names
+        // ("File name too long").
+        let dir = tempfile::Builder::new().prefix("nt").tempdir_in("/tmp").unwrap();
         let configure = |cmd: &mut std::process::Command| {
             cmd.env_remove("TMUX").env("TMUX_TMPDIR", dir.path())
                 .env("LANG", "en_US.UTF-8").env("LC_ALL", "en_US.UTF-8");
