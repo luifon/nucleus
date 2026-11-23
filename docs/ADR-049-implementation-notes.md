@@ -15825,3 +15825,260 @@ rows as on the instances: closed at start, one file, one notice; a second
 start owes nothing new; only own records: no file, no notice),
 `f7b_an_owed_notice_is_dropped_once_sent`. With the closing disabled the
 first two fail.
+
+## After the review of the two small rounds
+
+The review of the fixes after the acceptance and after the third upgrade
+(`ed95c13..a93e075`) found 1 high, 6 medium and 9 low items. One fix
+round, by cause, under the operator's two rules: the service never stops
+for reconciliation, and Nucleus messages him only about what needs him,
+once per problem.
+
+### The supervisor problem and the jobs problem are two problems (H1, M1, L3)
+
+**H1.** While a node's report carried a supervisor cause the check found
+(settings refused, binary missing), every "<node> needs you to check its
+local jobs" notice of that node was dropped. Outside a window that cause
+does not stop the jobs beat (the job writes it through
+`beat-without-supervisor`), so a beat that goes stale then has another
+cause, such as a scheduler that stopped; the role moved and nothing said
+why. Now they are two problems with two keys: "the window supervisor
+cannot run (cause)" (`swarm:supervisor:<node>:<since>`) and "this node's
+jobs do not run" (`swarm:action:<node>:jobs:<episode>`). The jobs problem
+exists only while the beat is stale, and then its notice is sent whatever
+the supervisor's cause says (with finding 3's clause naming the cause).
+The supervisor line no longer advises leaving the key: it states the
+fact, the consequence and the choices: "<node>'s window supervisor (the
+rollback target's binary) refuses nucleus.toml because of the key `x`
+(and possibly others of this build), which its older build does not know.
+Outside a check window it changes nothing; an upgrade's check window on
+this node is not supervised until the supervisor is replaced, which the
+next install does with the installed generation (it refuses to start
+when that one cannot run either). Choices: run 'nucleus generations
+supervisor-from-current' on this node outside a check window, remove the
+key from nucleus.toml, or install the next build."
+
+**M1, decided by the operator's rule.** Outside a window a supervisor
+that cannot run supervises nothing and nothing needs supervising, and the
+next install replaces it. So it is a needs-you line (the list, the
+dashboard's problem list, `nucleus instance check`), not a pushed notice
+(`notices::Pending.line_only`; the step drops such lines before the
+queue). It becomes a notice when:
+- an install refuses because of it. The install now runs the same bounded
+  check against the binary it would make the supervisor (the target
+  generation's when it speaks this build's protocol, else the copy already
+  there) before it opens a window; when that binary refuses the settings
+  file, the install refuses ("... a check window would not be supervised,
+  so nothing was installed. Remove the key from nucleus.toml while
+  generation N supervises, then install again.") and records the refusal
+  in `memory/swarm/supervisor-check.json` (`install_refused_wall`, carried
+  in the report's `SupervisorProblem`); or
+- it has stood longer than `[swarm] supervisor_notice_after` (new,
+  default `168h`, i.e. 7 days; shipped commented out in the example for
+  F-S's reason).
+A missing binary does not stop an install (a first install onto an
+adopted older build has none yet); only a refusing one does.
+
+**L3.** The episode is the cause's kind (`SupervisorCause::same_kind`),
+not the key: an operator with two new keys removes the named one, the
+older loader then names the second, and it is the same problem and the
+same notice.
+
+Tests: `swarm::notices::supervisor_tests::h1_m1_a_refusing_supervisor_is_a_line_and_a_stale_beat_is_its_own_notice`
+(a line and no message outside a window; a stale beat later sends the
+jobs notice; an install refusal, or 168 h, makes the supervisor notice;
+167 h does not; the text has the consequence and the choices and no
+"until the next upgrade"), `generations` flow
+`m1_an_install_whose_supervisor_refuses_the_settings_refuses_and_records_it`,
+`swarm::supervisor_check::tests::l3_a_second_refused_key_is_the_same_episode`,
+and the updated `fs_the_line_names_the_cause_and_the_two_ways_out`.
+
+### The supervisor check: the refused key, a check that did not answer, the reader (L1, L2, L5)
+
+- **L1.** The older binary's words cannot be changed, so they are still
+  read, but anchored: the key is taken only from a line that says
+  "unknown field" and names `nucleus.toml` and no `.json` file. On such a
+  line with an unreadable key the cause is "settings refused" without a
+  key name. An "unknown field" about another file (a generation record or
+  the window file of a newer build) is a start failure, so the beat is not
+  written for it and no key is named.
+- **L2.** A check that did not answer (a timeout, a spawn error, another
+  failure of the status command) is no longer kept as "no problem" for the
+  fingerprint: the kept result stays and the check runs again one minute
+  later (`Kept.retry_wall`). A spawn that meets ETXTBSY (the binary just
+  replaced by rename) is tried again briefly before it counts.
+- **L5.** Standard error is read in chunks into a shared buffer; after the
+  binary ended the reader is waited for at most 2 s and what it read is
+  used, so a descendant that keeps the pipe open neither hangs the check
+  nor hides the refusal.
+
+Tests: `l1_an_unknown_field_of_another_file_is_not_a_settings_refusal`,
+`l2_a_check_that_did_not_answer_runs_again` (a binary that fails once,
+then refuses: not cached, named after the retry time),
+`l5_a_descendant_holding_the_pipe_does_not_hold_the_check` (a background
+`sleep 30` keeps standard error open: the refusal is named in under 8 s),
+and the anchored cases in `fs_the_older_supervisors_own_check_names_the_refused_key`.
+
+### beat-without-supervisor reads its directory itself and holds the install lock (M2, L4)
+
+**M2.** `nucleus generations beat-without-supervisor` takes no directory
+the caller can point elsewhere: it derives it from the workspace root as
+the job and the check do (`memory/generations-location`, owned by this
+root, `generations::beat_layout`). `--dir` is optional and accepted only
+when it names that same directory (the units of the previous round pass
+it); any other is refused. It takes the generations lock (the one an
+install, a rollback and a supervisor pass take) before the window check
+and holds it through the check and the beat, and checks the window again
+just before writing, so an install cannot open a window in between. When
+the lock is held, this run writes nothing.
+
+**L4.** The generations-supervisor job waits for the background
+supervisor up to five seconds (it stops waiting as soon as the supervisor
+ended) instead of one, so a refusal after a slow start is still handled.
+The job no longer passes `--dir` to the installed build.
+
+**Units change.** `tools/jobs.toml`, templates regenerated. It takes
+effect when a node's units are reinstalled (`./tools/systemd/install.sh
+generations-supervisor`); an installed unit of the previous round keeps
+working (its `--dir` names the recorded directory).
+
+Tests: `generations::fs_tests::m2_the_beat_reads_the_recorded_directory_and_holds_the_install_lock`
+(another `--dir` refused; the recorded one used given or not; the lock is
+held during the check; a held lock writes nothing),
+`deploy::units::tests::fs_the_supervisor_job_asks_the_installed_build_after_a_refusal`
+(the installed build is asked without `--dir`; a supervisor that refuses
+after two seconds is handled).
+
+### The notice of a closed interrupted return (M3, M4, M6, L9)
+
+**M3.** The notice a closing owes is no longer a JSON marker written after
+the commit with an ignored error. It is a row of a new table
+`superseded_notices` in `swarm.db` (migration 16), written by
+`close_inactive` in the transaction that closes the return. A committed
+closing always owes its notice, and a rolled-back one never does. The row
+is deleted only once the queue shows its message sent. The marker of the
+previous build is migrated into the table at the reporter's start, once.
+
+**One notice per closed return** (key `swarm:superseded:<closing
+node>:<return id>`; a migrated row keeps its old key). It says how many
+of the returning node's records were not applied and where they are kept,
+and counts the operator's decisions in it (see M6).
+
+**M4, the mechanism.** A notice that a non-primary node owes already
+travels in the node's **report**: the supervisor problem does
+(`OperatorStatus.supervisor`). So these do too:
+`OperatorStatus.superseded` (closed words and counts only, at most 8,
+absent in reports of older builds). The primary renders each one under
+the reporting node's key (a key of another node is not taken) and sends
+it. The worker drops its row once its clone of the primary's queue
+(`memory/whatsapp.db` is a shared database) shows the key sent. That
+check runs before the send permit, so it runs on a worker too. A worker
+that becomes primary sends its own rows. An older decider that drops the
+field from the observations delays the notice until the node serves; the
+release builds both binaries.
+
+**M6.** A record in state `decided` (the operator's decision, written to
+the target database, not yet applied) is no longer closed as
+keep-primary. The closing leaves it `decided`, and the serving node's
+agent step (`superseded::settle`) applies it with the normal apply
+(`settle_decided`: the same forward, the same checks). One that cannot be
+applied any more is kept in a dated file
+(`stale-returns/superseded-decisions-…json`, with the reason) and closed.
+The notice counts "N were applied, M could not be applied and are kept in
+<file>". On the serving node it waits until no decision of the return is
+pending. A row that then needs nothing of him (nothing kept, every
+decision applied) is dropped without a message. On a worker it says how
+many decisions are not applied yet. A closed return that is **reopened**,
+by a record sent again (`hold`) or by its holds projected again
+(`return_state::refresh`), drops its unsent row. The return's own notice
+then covers it: one notice per closed return in total.
+
+**L9.** The records of this node's own return that were not applied are
+kept in the file too (`own_return: true`), with no notice of their own.
+
+Tests: `swarm::agent::superseded::tests::m3_the_owed_notice_is_written_in_the_closing_transaction`
+(rolled back: nothing owed; committed and nothing run after: owed),
+`m4_a_workers_owed_notice_is_sent_by_the_primary` (carried in the report,
+rendered by the primary under the worker's key and name, a forged key
+refused, kept while the cloned queue shows it pending, dropped once it
+shows it sent),
+`m6_the_operators_decisions_in_a_closed_return_are_applied_or_kept` (a
+keep-primary decision applied as decided, an apply-update that cannot
+apply kept in a file with the reason, one notice with the counts), and
+the F-7b tests extended (own records in the file; the reopened return no
+longer owes).
+
+### Clone health per database (M5, L8)
+
+**M5.** The sender's record is kept per (peer, database). A confirmed
+clone of a database clears only that database (the "every database" entry
+of an unusable tool is cleared by any confirmed clone to the peer). The
+peer is clear only when every database that failed has had a confirmed
+clone since. The line and the notice name the databases (`{dbs}` in
+`[swarm.texts] clone_failing`; an operator's own text without it keeps
+working). The episode is the oldest failing database's first failure. An
+entry of the previous format (per peer) is dropped at load; the next
+failure starts it again.
+
+**L8.** Entries of peers no longer in `[nodes]` are dropped at each cycle.
+
+Tests: `swarm::clone_health::tests::m5_a_database_that_keeps_failing_is_named_while_another_clones`
+(`reminders.db` clones every cycle and `work.db` times out: one line
+naming `work.db` after the bound, cleared only by a clone of `work.db`),
+`l8_a_peer_removed_from_the_settings_is_dropped`, and the clone-failing
+notice test checking the named database.
+
+### close-stale and term-less returns (L6, L7)
+
+- **L6.** `nucleus swarm return close-stale` is refused on a node whose
+  board is not visible (a worker: its shared databases are clones). The
+  check and the update run in one immediate transaction, which refuses
+  while a record of the return is `decided` or `in_run`.
+- **L7.** A return without a term is listed as one this build cannot
+  complete only when its node reports no return in progress. This build
+  still completes a term-less return once its records are applied.
+
+Tests: `swarm::agent::stale::tests::l6_close_stale_refuses_on_a_worker_and_under_a_record_being_applied`,
+the L7 cases in `f7_a_return_its_node_has_left_is_listed`, and the first
+finding 7 test updated (a term-less return whose node is not known to
+have left it is not listed).
+
+### Low items and minor notes left
+
+- The orphan file of a crash between the file and the commit of a closing
+  (records written twice across files) stays: harmless, and the file must
+  exist before the commit.
+- c885cea's "replaced daemon" line uses `/proc` and `kill(pid, 0)`, so it
+  can be wrong on macOS or with a reused pid. Its advice ("restart the node
+  job") is still right whenever the daemon is not running, and a fix needs
+  a platform process-identity API; left.
+- A missing supervisor binary inside a window makes the job exit 0. The
+  cause is named by the check, and with M1 an install no longer opens a
+  window under a refusing supervisor; left.
+
+### Tests of this round
+
+The test of each finding was run in a scratch worktree with the fixes
+disabled and failed: H1/M1, L1, L2, L3, L5, M4, M6, the F-7b tests (L9
+and the reopen), M5, L8, L6, L7 (finding 7's two tests) and the M2, M1
+(install) and L4 tests, all with the fixes disabled at once. M3 was
+checked on its own, with only the row of the closing transaction
+disabled.
+
+The complete Rust suite (`cargo test --workspace --no-fail-fast --
+--test-threads=6`, nice 19, six jobs, incremental off): 2909 passed, 4
+failed, 29 ignored. One failure was the outward-site listing, which still
+named the check's spawn in its old form; it was fixed (`ed9b6cc`) and
+passes. The other three were `generations_it` tests that met "Disk quota
+exceeded" on `/tmp`; with `TMPDIR` under `$HOME` they pass. TypeScript
+(`messaging/whatsapp`, `npm test`): 408 tests, 402 passed, 0 failed, 6
+skipped; `tsc --noEmit` clean. Dashboard web (`vitest run`): 314 passed;
+`tsc --noEmit` clean. `npm run check:api` is clean (no DTO changed). The
+shell suites of `tools/tests` pass (the wrapper suite skips without zsh).
+`tools/check-secrets.sh` on the diff against `a93e075` is clean.
+
+**Schema and units.** `swarm.db` migration 16 (`superseded_notices`, the
+machine-local database); the generations-supervisor job's command
+(`tools/jobs.toml`, templates regenerated). New optional wire fields:
+`SupervisorProblem.install_refused_wall` and `OperatorStatus.superseded`.
+New setting: `[swarm] supervisor_notice_after` (default 168h).
