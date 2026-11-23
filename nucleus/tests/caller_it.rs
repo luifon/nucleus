@@ -233,6 +233,9 @@ fn on_a_worker_the_operators_session_forwards_and_a_nucleus_session_does_not() {
     let toml = std::fs::read_to_string(ws.join("nucleus.toml"))
         .unwrap()
         .replacen("[swarm]\nenabled = false", "[swarm]\nenabled = true", 1)
+        // A test instance keeps its own swarm key (the instance check refuses
+        // the live default under ~/.config/nucleus).
+        .replacen("key_file = \"~/.config/nucleus/swarm/report.key\"", &format!("key_file = \"{}\"", ws.join("report.key").display()), 1)
         .replacen("decider_key = \"\"", &format!("decider_key = \"{}\"", kd.public_key_b64()), 1)
         .replacen("[nodes]\nenabled = false", "[nodes]\nenabled = false\nname = \"node-w\"", 1);
     std::fs::write(ws.join("nucleus.toml"), common::test_instance(&ws, &toml)).unwrap();

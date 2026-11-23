@@ -323,5 +323,7 @@ test("package 2 fix round, P2-10: the launch environment carries the config fold
     CLAUDE_CONFIG_DIR: "/home/u/.claude-work",
     NUCLEUS_AGENT: "whatsapp",
     NUCLEUS_SESSION: "agent",
+    // Review of the first real run: no Nucleus session updates the program.
+    DISABLE_AUTOUPDATER: "1",
   });
 });
