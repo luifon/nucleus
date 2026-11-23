@@ -34,6 +34,7 @@ pub mod switch;
 pub mod store;
 pub mod clone;
 pub mod clone_health;
+pub mod copy;
 pub mod supervisor_check;
 pub mod receive;
 pub mod forward;

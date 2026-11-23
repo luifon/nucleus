@@ -772,6 +772,9 @@ async fn cut_off_both_serve_return() {
         let (kd, kd_der) = key();
         let (m, km) = node_ws("mac", &kd, 50);
         let (h, kh) = node_ws("homelab", &kd, 50);
+        // Rule A: both nodes hold a confirmed copy.
+        super::test_support::give_copy(m.path());
+        super::test_support::give_copy(h.path());
         let text = format!(
             "instance = \"live\"\nlisten = \"127.0.0.1:0\"\nstate_file = \"{}\"\nkey_file = \"{}\"\norder = [\"mac\", \"homelab\"]\nvalidity = \"4s\"\ngrace = \"1s\"\ntakeover_after = \"6s\"\n\
              [[node]]\nname = \"mac\"\npublic_key = \"{}\"\n[[node]]\nname = \"homelab\"\npublic_key = \"{}\"\n",
@@ -1224,6 +1227,9 @@ async fn the_property_over_random_cut_offs_and_returns() {
 
 #[path = "second_fix_tests.rs"]
 mod second_fix_tests;
+
+#[path = "no_base_tests.rs"]
+mod no_base_tests;
 
 struct WrongCompletionTerm<'a> {
     inner: Direct,

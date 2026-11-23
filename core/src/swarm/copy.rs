@@ -1,0 +1,464 @@
+//! The rare cases, rule A (operator decision of 2026-11-23): a node that has
+//! never received a confirmed copy of the primary's data is never named
+//! primary; the first node of an installation gets its starting state from
+//! one explicit operator command (`nucleus swarm genesis`).
+//!
+//! The record is `memory/swarm/copy.json` (mode 0600, this node's name). It
+//! is written only by:
+//! - the copy check ([`check`]), after a stored answer that names another
+//!   node P: every shared database that P holds was received from P (the
+//!   `received` rows of `swarm.db clones`, written after the verified
+//!   install). Which databases P holds comes from P's signed take-over
+//!   manifest (`absent` ones are not required), fetched only when not every
+//!   shared database has such a row;
+//! - [`genesis`], from the operator's terminal;
+//! - the one-time upgrade [`migrate`], from the node's role history.
+//!
+//! No code removes it. A node without a valid record reports
+//! `working = false` with `copy = missing` ([`apply`]); the decider names
+//! only working nodes. `memory/swarm/` is denied to every session kind.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use swarm_proto::wire::{self, Answer, CopyState, NodeState, TakeOverDatabase};
+
+use super::role::{self, Local};
+
+pub const COPY_FILE: &str = "memory/swarm/copy.json";
+/// The result of the one-time upgrade migration (written once).
+pub const MIGRATION_FILE: &str = "memory/swarm/copy-migration.json";
+const FORMAT: u32 = 1;
+
+/// How the record came to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Every shared database the primary holds was received from it.
+    Clone,
+    /// The operator declared this node's data the installation's origin.
+    Genesis,
+    /// The upgrade from a build before rule A, from the role history.
+    Migration,
+}
+
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Clone => "clone",
+            Kind::Genesis => "genesis",
+            Kind::Migration => "migration",
+        }
+    }
+}
+
+/// The record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRecord {
+    pub format: u32,
+    /// This node (`[nodes] name`); a record of another name is not valid.
+    pub node: String,
+    pub kind: Kind,
+    /// The primary the clone came from.
+    pub from: Option<String>,
+    /// That primary's term.
+    pub term: Option<u64>,
+    pub at_wall: i64,
+    /// The shared databases the record covers.
+    pub dbs: Vec<String>,
+    /// For a migration: the role history it was made from.
+    pub evidence: Option<String>,
+}
+
+/// This node's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Confirmed(CopyRecord),
+    Missing,
+    /// A file exists but is not a valid record (the cause).
+    Unreadable(String),
+}
+
+impl State {
+    pub fn eligible(&self) -> bool {
+        matches!(self, State::Confirmed(_))
+    }
+    pub fn wire(&self) -> CopyState {
+        if self.eligible() {
+            CopyState::Confirmed
+        } else {
+            CopyState::Missing
+        }
+    }
+}
+
+/// The fix, in one code-owned sentence.
+pub const FIX: &str = "it gets one from the primary's clones by itself; on the first node of an installation, run 'nucleus swarm genesis' on the machine whose data is the origin";
+
+/// This node's record, checked: a regular file (no link), mode 0600, owned
+/// by this process's user, well formed, of this node.
+pub fn state(ws: &Path, node: &str) -> State {
+    use std::os::unix::fs::MetadataExt;
+    let path = ws.join(COPY_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::Missing,
+        Err(e) => return State::Unreadable(format!("it cannot be read: {e}")),
+    };
+    if !meta.file_type().is_file() {
+        return State::Unreadable("it is not a regular file".into());
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        return State::Unreadable(format!("its mode is {:o}, not 600", meta.mode() & 0o7777));
+    }
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return State::Unreadable("it is owned by another user".into());
+    }
+    let rec: CopyRecord = match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+        Ok(r) => r,
+        Err(e) => return State::Unreadable(format!("it is not a record: {e}")),
+    };
+    if rec.format != FORMAT {
+        return State::Unreadable(format!("its format {} is not {FORMAT}", rec.format));
+    }
+    if rec.node != node {
+        return State::Unreadable(format!("it names node {}, not this node {node}", rec.node));
+    }
+    State::Confirmed(rec)
+}
+
+/// The report: a node without a valid record is not working (so never
+/// named) and says why in `copy`.
+pub fn apply(state: &mut NodeState, copy: &State) {
+    state.copy = Some(copy.wire());
+    if !copy.eligible() {
+        state.working = false;
+    }
+}
+
+/// Write the record under the role lock, only while there is none.
+fn write_new(ws: &Path, rec: &CopyRecord) -> Result<()> {
+    let _lock = super::state::role_lock(ws)?;
+    if std::fs::symlink_metadata(ws.join(COPY_FILE)).is_ok() {
+        bail!("{COPY_FILE} exists already");
+    }
+    role::write_private(&ws.join(COPY_FILE), &serde_json::to_vec_pretty(rec)?)
+}
+
+/// The shared databases this node holds.
+fn local_dbs(ws: &Path) -> Vec<String> {
+    super::shared::shared_names().filter(|db| ws.join("memory").join(db).exists()).map(String::from).collect()
+}
+
+/// The shared databases received from `primary` (any term; an unchanged
+/// database is not sent again).
+pub fn received_from(ws: &Path, primary: &str) -> Result<BTreeSet<String>> {
+    let path = ws.join(super::store::DB_PATH);
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let has: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'clones')", [], |r| r.get(0))?;
+    if !has {
+        return Ok(BTreeSet::new());
+    }
+    let mut q = conn.prepare("SELECT db FROM clones WHERE peer = ?1 AND direction = 'received'")?;
+    let rows = q.query_map([primary], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(rows.into_iter().filter(|db| super::shared::shared_name(db).is_some()).collect())
+}
+
+/// Whether `received` covers the primary's set: every shared database, or,
+/// with its manifest, every one it does not name `absent`.
+pub fn complete(received: &BTreeSet<String>, manifest: Option<&BTreeMap<String, TakeOverDatabase>>) -> bool {
+    if received.is_empty() {
+        return false;
+    }
+    super::shared::shared_names().all(|db| {
+        received.contains(db) || manifest.is_some_and(|m| matches!(m.get(db), Some(TakeOverDatabase::Absent)))
+    })
+}
+
+/// Where the primary's signed take-over manifest comes from (production:
+/// the node daemon route through [`super::changes::NodeSender`]).
+#[async_trait::async_trait]
+pub trait ManifestSource: Send + Sync {
+    async fn take_over(&self, primary: &str) -> Result<wire::Signed>;
+}
+
+#[async_trait::async_trait]
+impl ManifestSource for super::changes::NodeSender<'_> {
+    async fn take_over(&self, primary: &str) -> Result<wire::Signed> {
+        super::changes::Sender::take_over(self, primary).await
+    }
+}
+
+/// What one copy check did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// The node has a record (before or now).
+    Confirmed { written: bool },
+    /// Not yet: the primary and the databases still missing.
+    Incomplete { primary: String, missing: Vec<String> },
+    /// No other node is named primary.
+    NoPrimary,
+}
+
+/// The copy check after a stored answer. `fetch`: whether the manifest may
+/// be fetched now (the caller limits how often).
+pub async fn check(ws: &Path, local: &Local, source: &dyn ManifestSource, fetch: bool) -> Result<Checked> {
+    if state(ws, &local.node) != State::Missing {
+        return Ok(Checked::Confirmed { written: false });
+    }
+    let Some(stored) = role::load(ws).map_err(anyhow::Error::msg)? else { return Ok(Checked::NoPrimary) };
+    let a = role::verified(local, &stored).map_err(|e| anyhow::anyhow!(e.why))?;
+    let Some(primary) = a.primary.clone().filter(|p| *p != local.node) else { return Ok(Checked::NoPrimary) };
+    let received = received_from(ws, &primary)?;
+    let mut manifest = None;
+    if !complete(&received, None) && !received.is_empty() && fetch {
+        let signed = source.take_over(&primary).await.context("the primary's take-over manifest")?;
+        let key = a.nodes.iter().find(|n| n.name == primary).map(|n| n.public_key.clone()).with_context(|| format!("{primary} is not in the decider's list"))?;
+        let t: wire::TakeOver = wire::open(&key, local.instance, &signed).map_err(|e| anyhow::anyhow!("the take-over manifest: {e}"))?;
+        if t.node != primary || t.to != local.node || t.term != a.term {
+            bail!("the take-over manifest is not {primary}'s for this node in term {}", a.term);
+        }
+        manifest = Some(t.databases);
+    }
+    if !complete(&received, manifest.as_ref()) {
+        let missing = super::shared::shared_names()
+            .filter(|db| !received.contains(*db) && !manifest.as_ref().is_some_and(|m| matches!(m.get(*db), Some(TakeOverDatabase::Absent))))
+            .map(String::from)
+            .collect();
+        return Ok(Checked::Incomplete { primary, missing });
+    }
+    let rec = CopyRecord {
+        format: FORMAT,
+        node: local.node.clone(),
+        kind: Kind::Clone,
+        from: Some(primary),
+        term: Some(a.term),
+        at_wall: chrono::Utc::now().timestamp_millis(),
+        dbs: received.into_iter().collect(),
+        evidence: None,
+    };
+    write_new(ws, &rec)?;
+    Ok(Checked::Confirmed { written: true })
+}
+
+/// The role history that makes a node of an older build the holder of a
+/// copy: it was named primary, promoted, or wrote as primary. None: no
+/// evidence.
+pub fn role_evidence(ws: &Path, local: &Local) -> Option<String> {
+    if let Some(stored) = role::load(ws).ok().flatten() {
+        if let Ok(a) = role::verified(local, &stored) {
+            if a.primary.as_deref() == Some(local.node.as_str()) {
+                return Some(format!("named primary in term {} (the stored answer)", a.term));
+            }
+        }
+        if let Some(t) = stored.named_term {
+            return Some(format!("named primary in term {t} (the stored answer)"));
+        }
+    }
+    if let Some(m) = std::fs::read(ws.join(super::changes::TAKE_OVER_FILE)).ok().and_then(|b| serde_json::from_slice::<super::changes::TakeOverManifest>(&b).ok()) {
+        return Some(format!("promoted in term {} (take-over.json)", m.term));
+    }
+    let db = ws.join(super::store::DB_PATH);
+    if db.exists() {
+        let promoted = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok().and_then(|c| {
+            c.query_row("SELECT MAX(term) FROM switch_history WHERE kind = 'promote'", [], |r| r.get::<_, Option<i64>>(0)).ok().flatten()
+        });
+        if let Some(t) = promoted {
+            return Some(format!("promoted in term {t} (switch history)"));
+        }
+    }
+    match super::state::wrote(ws) {
+        Ok(w) if !w.terms.is_empty() => Some(format!("wrote as primary in term(s) {:?}", w.terms)),
+        _ => None,
+    }
+}
+
+/// The one-time migration of an upgrade from a build before rule A (the
+/// reporter's start). The line to log, if any.
+pub fn migrate(ws: &Path, local: &Local) -> Result<Option<String>> {
+    if ws.join(MIGRATION_FILE).exists() {
+        return Ok(None);
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let (result, line) = match state(ws, &local.node) {
+        State::Confirmed(_) => ("a record was present".to_string(), None),
+        State::Unreadable(why) => (format!("an unreadable record: {why}"), None),
+        State::Missing => match role_evidence(ws, local) {
+            Some(evidence) => {
+                let rec = CopyRecord {
+                    format: FORMAT,
+                    node: local.node.clone(),
+                    kind: Kind::Migration,
+                    from: None,
+                    term: None,
+                    at_wall: now,
+                    dbs: local_dbs(ws),
+                    evidence: Some(evidence.clone()),
+                };
+                write_new(ws, &rec)?;
+                (format!("record written: {evidence}"), Some(format!("this node's confirmed copy is recorded from its role history ({evidence})")))
+            }
+            None => (
+                "no role history: no record".to_string(),
+                Some(format!("this node has no confirmed copy and no role history to migrate from, so it may not be named primary until it has one: {FIX}")),
+            ),
+        },
+    };
+    role::write_private(&ws.join(MIGRATION_FILE), &serde_json::to_vec(&serde_json::json!({"at_wall": now, "result": result}))?)?;
+    Ok(line)
+}
+
+/// Whether the other nodes' reports in `a` make one of them known to have
+/// a copy: it reports `confirmed`, or it reports without the field (an
+/// older build, which the decider treats as eligible). The decider's
+/// placeholder for a node that never reported (`seq` 0) does not count.
+pub fn known_holders(a: &Answer, me: &str, working_only: bool) -> Vec<String> {
+    a.nodes
+        .iter()
+        .filter(|n| n.name != me)
+        .filter(|n| {
+            a.observations.iter().any(|o| {
+                o.report.node == n.name && o.report.seq > 0 && !o.report.state.copy_missing() && (!working_only || o.report.state.working)
+            })
+        })
+        .map(|n| n.name.clone())
+        .collect()
+}
+
+/// `nucleus swarm genesis`: declare this node's data the installation's
+/// origin (the caller checked that it is the operator's terminal).
+pub fn genesis(ws: &Path, local: &Local) -> Result<CopyRecord> {
+    match state(ws, &local.node) {
+        State::Confirmed(r) => bail!(
+            "this node already has a confirmed copy ({} from {}, recorded {}); genesis is refused",
+            r.kind.word(),
+            r.from.as_deref().unwrap_or("this node"),
+            chrono::DateTime::from_timestamp_millis(r.at_wall).map(|d| d.to_rfc3339()).unwrap_or_default()
+        ),
+        State::Unreadable(why) => bail!("{COPY_FILE} exists but is not a valid record ({why}); genesis is refused. Remove that file yourself first"),
+        State::Missing => {}
+    }
+    let dbs = local_dbs(ws);
+    if dbs.is_empty() {
+        bail!("this node holds no shared database under memory/: it has no data to be the origin; genesis is refused");
+    }
+    let answer = role::load(ws).ok().flatten().and_then(|s| role::verified(local, &s).ok());
+    match &answer {
+        Some(a) => {
+            let others = known_holders(a, &local.node, false);
+            if !others.is_empty() {
+                bail!(
+                    "the decider's last answer shows {} with a copy of the data; genesis is refused (bring that node back; only if its data is lost for good, remove it from the decider's list first)",
+                    others.join(", ")
+                );
+            }
+        }
+        None if local.cfg.enabled => bail!(
+            "[swarm] is on and this node has no usable answer from the decider, so it cannot see whether another node already has a copy; genesis is refused. Wait until 'nucleus swarm status' shows an answer, or run it with [swarm] off before enabling the swarm"
+        ),
+        None => {}
+    }
+    let rec = CopyRecord {
+        format: FORMAT,
+        node: local.node.clone(),
+        kind: Kind::Genesis,
+        from: None,
+        term: None,
+        at_wall: chrono::Utc::now().timestamp_millis(),
+        dbs,
+        evidence: None,
+    };
+    write_new(ws, &rec)?;
+    Ok(rec)
+}
+
+/// Whether, after an install of this build, a node would be eligible: this
+/// node (a valid record, migration evidence, or every shared database
+/// received from the current primary), or another node the last answer
+/// knows to have a copy and to work. None when the swarm is off. The
+/// refusal's text otherwise.
+pub fn install_guard(ws: &Path) -> Option<String> {
+    let local = Local::load(ws).ok()?;
+    if !local.cfg.enabled {
+        return None;
+    }
+    let me = match state(ws, &local.node) {
+        State::Confirmed(_) => true,
+        State::Unreadable(_) => false,
+        State::Missing => {
+            (!ws.join(MIGRATION_FILE).exists() && role_evidence(ws, &local).is_some())
+                || role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok()).and_then(|a| a.primary).filter(|p| *p != local.node).is_some_and(|p| received_from(ws, &p).is_ok_and(|r| complete(&r, None)))
+        }
+    };
+    if me {
+        return None;
+    }
+    let others = role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok()).map(|a| known_holders(&a, &local.node, true)).unwrap_or_default();
+    if !others.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "after this install no node of the swarm could be named primary: this node ({}) has no confirmed copy of the data and no role history to migrate from, and the decider's last answer shows no other working node with one. The service would stop. Nothing was installed. If this machine holds the installation's data, run 'nucleus swarm genesis' here first, then install again",
+        local.node
+    ))
+}
+
+/// The row "Swarm confirmed copy" of `nucleus instance check` (the swarm
+/// on): whether it passes, its detail, and a warning. It fails when this
+/// node may not be named and no other node is known to have a copy and
+/// work (the service would stop); a node without a copy while another
+/// serves passes with a warning that names the fix.
+pub fn instance_row(ws: &Path) -> (bool, String, Option<String>) {
+    let Ok(local) = Local::load(ws) else { return (true, "the swarm settings cannot be read".into(), None) };
+    let mine = state(ws, &local.node);
+    if mine.eligible() {
+        return (true, status_line(&mine), None);
+    }
+    let others = role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok()).map(|a| known_holders(&a, &local.node, true)).unwrap_or_default();
+    if others.is_empty() {
+        (false, format!("{}; no other node is known to have one and work, so no node may serve", status_line(&mine)), None)
+    } else {
+        (true, format!("{} (serving with a copy: {})", status_line(&mine), others.join(", ")), Some(status_line(&mine)))
+    }
+}
+
+/// The status line of this node's copy.
+pub fn status_line(s: &State) -> String {
+    match s {
+        State::Confirmed(r) => format!(
+            "copy: confirmed ({}{}{}, {})",
+            r.kind.word(),
+            r.from.as_ref().map(|f| format!(" from {f}")).unwrap_or_default(),
+            r.term.map(|t| format!(", term {t}")).unwrap_or_default(),
+            chrono::DateTime::from_timestamp_millis(r.at_wall).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default()
+        ),
+        State::Missing => format!("copy: none: this node may not be named primary, it has never received a confirmed copy of the primary's data; {FIX}"),
+        State::Unreadable(why) => format!("copy: {COPY_FILE} is not a valid record ({why}): this node may not be named primary; remove the file, then {FIX}"),
+    }
+}
+
+/// The line when nothing may serve: the answer names nobody, no node of it
+/// is known to have a copy and work, and a report says `missing`.
+pub fn nobody_line(a: &Answer, me: &str, mine: &State) -> Option<String> {
+    if a.primary.is_some() || mine.eligible() && a.observations.iter().any(|o| o.report.node == me && o.report.state.working) {
+        return None;
+    }
+    let any_missing = !mine.eligible() || a.observations.iter().any(|o| o.report.state.copy_missing());
+    if !any_missing || !known_holders(a, me, true).is_empty() {
+        return None;
+    }
+    Some(
+        "no node may serve: the nodes that report have never received a confirmed copy of the data, and the node that has one does not work. Bring that node back; only if its data is lost for good, remove it from the decider's list and run 'nucleus swarm genesis' on the node whose data should be the origin"
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests;

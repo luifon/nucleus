@@ -642,7 +642,7 @@ impl Report {
     /// False when the process mixes kinds of roots, or in a test instance
     /// with an action ON or a path refused.
     pub fn passes(&self) -> bool {
-        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js").all(|p| p.ok)
+        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js" || p.name == "Swarm confirmed copy").all(|p| p.ok)
             && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
@@ -1064,6 +1064,7 @@ const BROKER_UNCHECKED_ROWS: &[&str] = &[
     "Broker socket",
     "Swarm Linux socket isolation",
     "Swarm WhatsApp schema Node.js",
+    "Swarm confirmed copy",
 ];
 
 /// F-F: the check of `node signer`, `keygen` and `pubkey`, run as the
@@ -1430,6 +1431,11 @@ pub fn check() -> Result<Report> {
                 detail: sockets.unwrap_or_else(|error| format!("{error:#}")),
             });
         }
+        // Rule A (operator decision of 2026-11-23): this node's confirmed
+        // copy, and whether any node may serve.
+        let (ok, detail, warning) = crate::swarm::copy::instance_row(&inputs.workspace_root);
+        report.paths.push(PathRule { name: "Swarm confirmed copy", ok, detail });
+        report.warnings.extend(warning);
         let node = crate::swarm::whatsapp_node(&inputs.workspace_root, &settings.swarm);
         report.paths.push(PathRule {
             name: "Swarm WhatsApp schema Node.js",

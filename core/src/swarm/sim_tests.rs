@@ -266,6 +266,10 @@ impl Sim {
                 last_answer: Arc::new(Mutex::new(None)),
             })
             .collect();
+        // Rule A: every simulated node holds a confirmed copy.
+        for sn in &nodes {
+            super::test_support::give_copy(sn.n.ws.path());
+        }
         let decider_clock = FakeClock::new(Duration::from_secs(5000), wall0);
         let mut all = vec![(decider_clock.clone(), rates[0])];
         for (i, n) in nodes.iter().enumerate() {

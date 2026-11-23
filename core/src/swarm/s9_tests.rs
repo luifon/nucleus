@@ -53,6 +53,7 @@ async fn report(
             working: true,
             may_be_primary: true,
             why: vec![],
+            copy: None,
         },
         term_seen: role::load(ws)
             .ok()

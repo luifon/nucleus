@@ -225,7 +225,7 @@ async fn m4_a_workers_owed_notice_is_sent_by_the_primary() {
     close_at_start(ws).await.unwrap();
     // The worker's report carries it.
     let local = role::Local::load(ws).unwrap();
-    let state = crate::swarm::wire::NodeState { working: true, may_be_primary: true, why: vec![] };
+    let state = crate::swarm::wire::NodeState { working: true, may_be_primary: true, why: vec![], copy: None };
     let status = crate::swarm::notices::local_status(ws, &local, &state).await.unwrap();
     assert_eq!(status.superseded.len(), 1, "{status:?}");
     let carried: SupersededOwed = status.superseded[0].clone();
@@ -243,7 +243,7 @@ async fn m4_a_workers_owed_notice_is_sent_by_the_primary() {
             operator: OperatorStatus { superseded: vec![carried.clone()], ..Default::default() },
             node: "node-a".into(), instance_kind: InstanceKind::Test, seq: 1, sent_at_wall: 1,
             self_check: SelfCheck { internet: Check::Ok, disk: Check::Ok, jobs: Check::Ok, ticks: Check::Ok, whatsapp: Check::Ok },
-            state: NodeState { working: true, may_be_primary: true, why: vec![] },
+            state: NodeState { working: true, may_be_primary: true, why: vec![], copy: None },
             term_seen: 1, list_version: None, clone: Default::default(), want_validity_ms: None, reconciling: None, broker_nonce: None,
         };
         a.observations.push(Observation { report, received_wall: 1, problems: vec![], down_since_wall: None, return_since_wall: None });

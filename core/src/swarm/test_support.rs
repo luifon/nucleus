@@ -157,3 +157,12 @@ fn a_clone_with_settings_is_gated_by_its_instance() {
     INSTANCE_FOR_TESTS.with(|c| *c.borrow_mut() = None);
     assert_eq!(refused.unwrap_err().code(), "names-other", "the instance's answer decides");
 }
+
+/// Rule A: give a test workspace the record of a confirmed copy (as the
+/// operator's genesis would), so its reports say "working". The node is
+/// the one of the workspace's `[nodes] name`.
+pub fn give_copy(ws: &Path) {
+    let node = crate::swarm::role::Local::load(ws).map(|l| l.node).unwrap_or_default();
+    let rec = serde_json::json!({"format": 1, "node": node, "kind": "genesis", "from": null, "term": null, "at_wall": 0, "dbs": [], "evidence": null});
+    crate::swarm::role::write_private(&ws.join(crate::swarm::copy::COPY_FILE), rec.to_string().as_bytes()).unwrap();
+}

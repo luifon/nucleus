@@ -540,6 +540,37 @@ async fn the_report_is_about_this_node_only() {
     let _ = public;
 }
 
+/// Rule A (operator decision of 2026-11-23): a node made from a seed that
+/// never cloned reports "not working" with `copy: missing` although every
+/// self-check passes, so no decider names it, also as the only working
+/// node; with its record it reports working.
+#[tokio::test]
+async fn a_seed_node_that_never_cloned_reports_not_working() {
+    struct Capture(std::sync::Mutex<Vec<wire::Report>>, FakeDecider);
+    #[async_trait::async_trait]
+    impl Transport for Capture {
+        async fn send(&self, report: &Signed) -> Result<Signed, String> {
+            self.0.lock().unwrap().push(serde_json::from_str(&report.body).unwrap());
+            self.1.send(report).await
+        }
+    }
+    let f = fx();
+    std::fs::create_dir_all(f.ws.path().join(super::BEATS_DIR)).unwrap();
+    std::fs::write(f.ws.path().join(super::BEATS_DIR).join("generations"), (f.clock.wall_ms() - 10_000).to_string()).unwrap();
+    let _ = std::fs::remove_file(f.ws.path().join(super::copy::COPY_FILE));
+    let cap = Capture(Default::default(), FakeDecider { primary: None, ..fake(&f) });
+    let (rk, _) = key();
+    let mut r = Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: &cap };
+    r.round(true).await.unwrap();
+    let sent = cap.0.lock().unwrap().clone();
+    assert!(sent[0].self_check.internet == wire::Check::Ok && sent[0].self_check.jobs == wire::Check::Ok);
+    assert!(!sent[0].state.working && sent[0].state.copy == Some(wire::CopyState::Missing) && sent[0].state.why.is_empty());
+    super::test_support::give_copy(f.ws.path());
+    r.round(true).await.unwrap();
+    let sent = cap.0.lock().unwrap().clone();
+    assert!(sent[1].state.working && sent[1].state.copy == Some(wire::CopyState::Confirmed));
+}
+
 /// The test instance's decider URL comes only from its own .env.
 #[test]
 fn a_test_instance_reports_only_to_the_decider_its_env_names() {
@@ -653,6 +684,8 @@ async fn two_reporters_and_the_decider_agree() {
             // This node's own jobs ran (the self-check's evidence).
             std::fs::create_dir_all(d.path().join(super::BEATS_DIR)).unwrap();
             super::beat::record(d.path(), super::beat::Beat::Generations);
+            // Rule A: both nodes hold a confirmed copy.
+            super::test_support::give_copy(d.path());
             d
         };
         let (wa, wb) = (node_ws("node-a", true), node_ws("node-b", true));
@@ -2194,7 +2227,7 @@ async fn f7_an_approvals_read_error_is_unknown_and_does_not_stop_the_report() {
     crate::approvals::epoch::current(f.ws.path()).unwrap();
     std::fs::write(f.ws.path().join(crate::approvals::APPROVALS_DB_PATH),"broken sqlite").unwrap();
     assert!(matches!(reporter(&f,&d).round(true).await.unwrap(),Round::Stored{..}));
-    let status=super::notices::local_status(f.ws.path(),&f.local,&wire::NodeState{working:true,may_be_primary:true,why:vec![]}).await.unwrap();
+    let status=super::notices::local_status(f.ws.path(),&f.local,&wire::NodeState{working:true,may_be_primary:true,why:vec![],copy:None}).await.unwrap();
     assert!(status.approval_count_error);
     assert!(super::notices::input_error_count("approvals-count")>0);
 }

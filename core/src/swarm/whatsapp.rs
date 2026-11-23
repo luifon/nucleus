@@ -126,6 +126,7 @@ mod tests {
             working: true,
             may_be_primary: true,
             why: Vec::new(),
+            copy: None,
         };
         let mut live = state.clone();
         qualify(

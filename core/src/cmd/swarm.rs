@@ -91,6 +91,14 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: CloneCmd,
     },
+    /// Rule A (operator decision of 2026-11-23): declare this machine's
+    /// data the origin of the installation (your terminal only). Run once,
+    /// on the machine that holds the real data, before `[swarm] enabled =
+    /// true` on the installation's first node. Refused when this node
+    /// already has a confirmed copy, when it holds no shared database, when
+    /// the decider's last answer shows another node with a copy, and with
+    /// the swarm on but no answer from the decider.
+    Genesis,
     /// The records of nodes' returns held on this node (the primary) for
     /// the operator (package S11).
     Return {
@@ -255,6 +263,18 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
                 "swarm return retry-completion runs only in the operator's own terminal");
             crate::swarm::changes::retry_completion(ws)?;
             println!("the returning node will compare again at its next step");
+            Ok(())
+        }
+        Cmd::Genesis => {
+            let caller = crate::caller::detect(ws).await?;
+            anyhow::ensure!(genesis_caller_allowed(&caller), "swarm genesis runs only in the operator's own terminal (caller: {:?})", caller.role);
+            let local = Local::load(ws)?;
+            let rec = crate::swarm::copy::genesis(ws, &local)?;
+            println!(
+                "this node ({}) now holds the installation's origin copy ({} shared database(s)); it may be named primary. Run this on no other node.",
+                rec.node,
+                rec.dbs.len()
+            );
             Ok(())
         }
         Cmd::Status => {
@@ -429,6 +449,14 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    // Rule A: this node's confirmed copy, and when nothing may serve.
+    let copy = crate::swarm::copy::state(ws, &local.node);
+    out.push_str(&crate::swarm::copy::status_line(&copy));
+    out.push('\n');
+    if let Some(line) = stored.as_ref().and_then(|s| role::verified(&local, s).ok()).and_then(|a| crate::swarm::copy::nobody_line(&a, &local.node, &copy)) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     if let Some(s) = &stored {
         out.push_str(&format!("highest term seen: {}\nanswer: received {}\n", s.highest_term, ago(clock.wall_ms(), s.received_at_wall)));
     } else {
@@ -513,6 +541,12 @@ async fn transport(settings: &crate::config::Settings, words: &[String]) -> Resu
         crate::swarm::receive::carry_stdio(up, input, output).await.context("carrying the clone")
     };
     tokio::time::timeout(limit, carry).await.map_err(|_| anyhow::anyhow!("the clone transport took longer than clone_timeout"))?
+}
+
+/// Rule A: genesis is the operator's, at his own terminal (not a session,
+/// a worker, a job, or a turn that read an agent message).
+pub fn genesis_caller_allowed(c: &crate::caller::Caller) -> bool {
+    c.role == crate::caller::Role::Operator && c.is_human_terminal()
 }
 
 /// The callers the clone transport serves: a detached process (the
@@ -655,5 +689,17 @@ mod transport_tests {
         assert!(!super::transport_caller_allowed(&with(Role::Worker { task_id: None }, true, 0)));
         assert!(!super::transport_caller_allowed(&with(Role::Session { kind: "agent".into() }, true, 0)));
         assert!(!super::transport_caller_allowed(&with(Role::Unknown("x".into()), false, 0)));
+    }
+
+    /// Rule A: genesis only at the operator's own terminal.
+    #[test]
+    fn genesis_is_refused_for_sessions_workers_jobs_and_agent_turns() {
+        let with = |role: Role, in_session: bool, hop: u8| Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session, forwarded_from: None };
+        assert!(super::genesis_caller_allowed(&with(Role::Operator, false, 0)));
+        assert!(!super::genesis_caller_allowed(&with(Role::Operator, true, 0)), "a session the operator started");
+        assert!(!super::genesis_caller_allowed(&with(Role::Operator, false, 1)), "a turn that read an agent message");
+        assert!(!super::genesis_caller_allowed(&with(Role::Detached, false, 0)), "a job");
+        assert!(!super::genesis_caller_allowed(&with(Role::Worker { task_id: None }, true, 0)));
+        assert!(!super::genesis_caller_allowed(&with(Role::Session { kind: "agent".into() }, true, 0)));
     }
 }

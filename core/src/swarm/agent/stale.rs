@@ -291,7 +291,7 @@ mod tests {
             operator: OperatorStatus { return_id, ..Default::default() },
             node: "node-b".into(), instance_kind: InstanceKind::Test, seq: 1, sent_at_wall: c.wall_ms(),
             self_check: SelfCheck { internet: Check::Ok, disk: Check::Ok, jobs: Check::Ok, ticks: Check::Ok, whatsapp: Check::Ok },
-            state: NodeState { working: true, may_be_primary: true, why: vec![] },
+            state: NodeState { working: true, may_be_primary: true, why: vec![], copy: None },
             term_seen: 20, list_version: None, clone: Default::default(), want_validity_ms: None, reconciling: None, broker_nonce: None,
         };
         let store = |return_id: Option<String>| {

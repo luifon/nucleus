@@ -765,7 +765,10 @@ pub fn problems(
                 _ => return false,
             };
             o.report.state.why.contains(&reason)
-        });
+        }) || o.report.state.copy_missing();
+        // Rule A: a first node that has no confirmed copy yet is not down;
+        // it gets one from the primary's clones (a failing clone is its
+        // own notice, `clone-failing`).
         if !explained && a.nodes.first().is_some_and(|n| &n.name == name) {
             if let Some(since) = o
                 .down_since_wall
@@ -1066,6 +1069,7 @@ mod tests {
                 working: false,
                 may_be_primary: true,
                 why: vec![Reason::NoWhatsAppDevice],
+                copy: None,
             },
             term_seen: 1,
             list_version: None,
@@ -1568,6 +1572,25 @@ mod cause_tests {
             .iter()
             .any(|p| p.kind == "first-down"));
     }
+
+    /// Rule A: a first node that reports no confirmed copy yet is not
+    /// announced as down (it gets one from the clones).
+    #[test]
+    fn a_first_node_without_a_confirmed_copy_is_not_announced_as_down() {
+        let (_, _, local, clock, mut a) = super::tests::setup();
+        a.observations[0].report.state.why = vec![];
+        a.observations[0].report.state.working = false;
+        a.observations[0].report.state.copy = Some(wire::CopyState::Missing);
+        assert!(!problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
+            .unwrap()
+            .iter()
+            .any(|p| p.kind == "first-down"));
+        a.observations[0].report.state.copy = None;
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
+            .unwrap()
+            .iter()
+            .any(|p| p.kind == "first-down"), "the same report without the field is down");
+    }
 }
 
 #[cfg(test)]
@@ -1961,7 +1984,7 @@ mod supervisor_tests {
             assert_eq!(lines.iter().filter(|l| l.kind == "supervisor").count(), 1, "{lines:?}");
             assert_eq!(lines[0].key, "swarm:supervisor:node-a:4242");
             // The report carries it, so the primary names it for this node.
-            let status = local_status(ws.path(), &local, &NodeState { working: true, may_be_primary: true, why: vec![] }).await.unwrap();
+            let status = local_status(ws.path(), &local, &NodeState { working: true, may_be_primary: true, why: vec![], copy: None }).await.unwrap();
             assert_eq!(status.supervisor, Some(p));
             // The key removed: the supervisor reads the file; the line clears.
             set_supervisor(ws.path(), "#!/bin/sh\nexit 0\n");

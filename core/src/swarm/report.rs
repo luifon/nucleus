@@ -74,7 +74,7 @@ pub fn self_check(o: &Observed, t: &SwarmTiming, disk_min_free_gb: u64) -> (Self
         }
     }
     // Package S10 sets may_be_primary to false while the node reconciles.
-    (check, NodeState { working: why.is_empty(), may_be_primary: true, why })
+    (check, NodeState { working: why.is_empty(), may_be_primary: true, why, copy: None })
 }
 
 /// The reporter's own record (`memory/swarm/reporter.json`): the last
@@ -215,6 +215,9 @@ impl Reporter<'_> {
             state.why.push(wire::Reason::Reconciling);
         }
         super::whatsapp::qualify(&self.ws,self.local.instance,&mut state);
+        // Rule A (operator decision of 2026-11-23): without a confirmed
+        // copy this node is not working, so no decider names it.
+        super::copy::apply(&mut state, &super::copy::state(&self.ws, &self.local.node));
         let stored = role::load(&self.ws).ok().flatten();
         let mut rs = load_state(&self.ws);
         // The report number grows across restarts and a lost record.
@@ -488,6 +491,31 @@ async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::N
     }
 }
 
+/// Rule A: while this node has no confirmed copy, after each answer, check
+/// whether every shared database of the primary was received; the
+/// primary's manifest is asked at most once a minute.
+async fn copy_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient], log: &mut StepLog, last: &mut Option<std::time::Instant>) {
+    if super::copy::state(ws, &local.node) != super::copy::State::Missing {
+        return;
+    }
+    let fetch = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+    if fetch {
+        *last = Some(std::time::Instant::now());
+    }
+    let sender = super::changes::NodeSender { clients };
+    match super::copy::check(ws, local, &sender, fetch).await {
+        Ok(super::copy::Checked::Confirmed { written: true }) => {
+            log.write("the copy check", Ok(()));
+            eprintln!(
+                "{} swarm report: every shared database of the primary was received: this node's copy is confirmed and it may be named primary",
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            );
+        }
+        Ok(_) => log.write("the copy check", Ok(())),
+        Err(e) => log.write("the copy check", Err(format!("{e:#}"))),
+    }
+}
+
 /// The resident job (`nucleus swarm report`).
 pub async fn run(ws: &Path) -> Result<()> {
     let local = Local::load(ws)?;
@@ -527,6 +555,17 @@ pub async fn run(ws: &Path) -> Result<()> {
         Ok(_) => {}
         Err(e) => eprintln!("swarm report: warning: the inactive returns could not be closed: {e:#}"),
     }
+    // Rule A: the one-time migration of an upgrade from a build before it
+    // (the record from this node's role history), then the state.
+    match super::copy::migrate(ws, &local) {
+        Ok(Some(line)) => eprintln!("swarm report: {line}"),
+        Ok(None) => {}
+        Err(e) => eprintln!("swarm report: warning: the confirmed-copy migration failed: {e:#}"),
+    }
+    let copy = super::copy::state(ws, &local.node);
+    if !copy.eligible() {
+        eprintln!("swarm report: {}", super::copy::status_line(&copy));
+    }
     // F-S: the start check runs the installed supervisor binary's own
     // settings check against the current file and names what it refuses.
     {
@@ -556,6 +595,7 @@ pub async fn run(ws: &Path) -> Result<()> {
     let mut supervisor_step: Option<tokio::task::JoinHandle<Option<super::supervisor_check::SupervisorProblem>>> = None;
     let mut supervisor_seen: Option<super::supervisor_check::SupervisorProblem> = super::supervisor_check::current(ws);
     let mut log = StepLog::default();
+    let mut last_manifest: Option<std::time::Instant> = None;
     loop {
         let started = std::time::Instant::now();
         // F-S: when nucleus.toml or the supervisor binary changed, the
@@ -585,6 +625,8 @@ pub async fn run(ws: &Path) -> Result<()> {
                 super::switch::kick(ws, &local);
                 // Package S10: the return check after every answer.
                 return_step(ws, &local, &peers.clients, &mut log).await;
+                // Rule A: the record of the first complete copy.
+                copy_step(ws, &local, &peers.clients, &mut log, &mut last_manifest).await;
                 // Package S11 (fix round, M5): on the primary, the agent's
                 // runs and the decisions of the records held for it, as its
                 // own time-limited unit outside this loop.
