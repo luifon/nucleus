@@ -14662,3 +14662,16 @@ The live move's runbook lists the install as a precondition (step 3 above).
 
 Tests: `swarm::tests::f_a_a_node_without_a_generation_names_why_it_is_never_working`,
 `instance::tests::f_a_the_check_names_a_missing_generation`.
+
+### The report key's default in a test instance, and the clone tool's pin (F-D)
+
+`[swarm] key_file` defaults to `~/.config/nucleus/swarm/report.key` (also
+the example's literal), a folder the shared-folders rule refuses for a test
+instance. In a test instance with a valid prefix that value now means
+`~/.config/<prefix>/swarm/report.key` (`config::test_instance_key_file`,
+applied by `Settings::load` and `config::load_swarm`); a live instance and
+any other explicit path keep what they say. `sqlite3_rsync` needs no code
+change; with `[swarm]` on, `nucleus instance check` names a missing or
+unverifiable pin under "Warnings:" ("the data clone cannot run:
+rsync-not-pinned: …"). Tests: `config::f_d_tests::f_d_the_report_keys_default_is_the_test_instances_own`,
+`instance::tests::f_a_the_check_names_a_missing_generation` (the pin line).

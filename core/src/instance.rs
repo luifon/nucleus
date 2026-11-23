@@ -1023,11 +1023,19 @@ pub fn report(i: &Inputs) -> Report {
 /// What will not work with `[swarm]` on, in code-owned lines (none with it
 /// off). F-A: the "own jobs" item can never pass without an installed
 /// generation and its supervisor (`swarm::beat::jobs_beat_cause`).
-pub fn swarm_warnings(root: &Path, swarm_enabled: bool) -> Vec<String> {
-    if !swarm_enabled {
+/// F-D: the data clone's pinned `sqlite3_rsync` (`[swarm] rsync_bin`,
+/// `rsync_sha256`) is named when it is missing or does not verify.
+pub fn swarm_warnings(root: &Path, swarm: &crate::config::SwarmConfig) -> Vec<String> {
+    if !swarm.enabled {
         return Vec::new();
     }
-    crate::swarm::beat::jobs_beat_cause(root).into_iter().collect()
+    let mut out: Vec<String> = crate::swarm::beat::jobs_beat_cause(root).into_iter().collect();
+    if let Err(e) = crate::swarm::clone::tool(swarm) {
+        out.push(format!(
+            "the data clone cannot run: {e:#}; pin a root-owned sqlite3_rsync of SQLite 3.50.0 or later with [swarm] rsync_bin and rsync_sha256"
+        ));
+    }
+    out
 }
 
 /// The rows the broker-side commands' check evaluates (F-F): the root
@@ -1291,7 +1299,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         work_repos: settings.work.repos.len(),
         watch: crate::services::count_targets(&root).map_err(|e| format!("{e:#}")),
         swarm_enabled: settings.swarm.enabled,
-        swarm_warnings: swarm_warnings(&root, settings.swarm.enabled),
+        swarm_warnings: swarm_warnings(&root, &settings.swarm),
         decider_url: crate::swarm::report::decider_url(&root, settings.instance.test).map_err(|e| format!("{e:#}")),
         work_remotes: settings.work.repos.iter().map(|r| settings.work.github.remote_url.replace("{repo}", &r.repo)).collect(),
         engineer_draft_prs: engineer_draft_prs(&root, settings),
@@ -2201,9 +2209,13 @@ mod tests {
     fn f_a_the_check_names_a_missing_generation() {
         let t = root();
         marked(t.path(), true);
-        assert!(swarm_warnings(t.path(), false).is_empty(), "swarm off: nothing");
-        let w = swarm_warnings(t.path(), true);
-        assert_eq!(w, vec![crate::swarm::beat::NO_GENERATION.to_string()]);
+        let mut swarm = crate::config::SwarmConfig::default();
+        assert!(swarm_warnings(t.path(), &swarm).is_empty(), "swarm off: nothing");
+        swarm.enabled = true;
+        let w = swarm_warnings(t.path(), &swarm);
+        assert_eq!(w[0], crate::swarm::beat::NO_GENERATION);
+        // F-D: the missing sqlite3_rsync pin is named too.
+        assert!(w[1].contains("rsync-not-pinned") && w[1].contains("sqlite3_rsync"), "{w:?}");
         let mut i = passing(t.path());
         i.swarm_warnings = w;
         let r = report(&i);
