@@ -21,6 +21,11 @@ signer broker setup (Darwin) — dry run: nothing is changed
 + sudo chmod +a user:_nucleussigner allow read __BOX__/repo/memory/tasks.db
 + sudo chmod +a user:_nucleussigner allow read __BOX__/repo/memory/tasks.db-wal
 + sudo chmod +a user:_nucleussigner allow read __BOX__/repo/memory/tasks.db-shm
++ sudo chgrp _nucleussigner __BOX__/repo/memory
++ sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db
++ sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db-wal
++ sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db-shm
++ sudo chmod g+r __BOX__/repo/memory/tasks.db
 + sudo sh -c sed 's|__SIGNER_USER__|_nucleussigner|g' '__BOX__/repo/tools/deploy/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist
 + sudo chown root:wheel /Library/LaunchDaemons/dev.nucleus.signer.plist
 

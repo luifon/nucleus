@@ -22,6 +22,12 @@ signer broker setup (Linux) — dry run: nothing is changed
 + setfacl -m u:nucleus-signer:r __BOX__/repo/memory/tasks.db
 + setfacl -m u:nucleus-signer:r __BOX__/repo/memory/tasks.db-wal
 + setfacl -m u:nucleus-signer:r __BOX__/repo/memory/tasks.db-shm
++ chgrp nucleus-signer __BOX__/repo/memory
++ chmod g+s __BOX__/repo/memory
++ chgrp nucleus-signer __BOX__/repo/memory/tasks.db
++ chgrp nucleus-signer __BOX__/repo/memory/tasks.db-wal
++ chgrp nucleus-signer __BOX__/repo/memory/tasks.db-shm
++ chmod g+r __BOX__/repo/memory/tasks.db
 + install -o root -g __ROOTGRP__ -m 0644 __BOX__/repo/tools/deploy/nucleus-signer.service.example /etc/systemd/system/nucleus-signer.service
 + sed -i s|__SIGNER_USER__|nucleus-signer|g /etc/systemd/system/nucleus-signer.service
 + systemctl daemon-reload

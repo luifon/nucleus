@@ -14517,3 +14517,36 @@ Seen while designing, not changed here: the broker's process-tree check of
 a forwarded command (`statement_matches_origin`) cannot read another
 user's process environments, so every workspace process looks detached or
 terminal to it; that check is not a boundary.
+
+### The broker keeps its access to tasks.db's log files (F-C)
+
+**The defect.** `setup-signer-user.sh` gave the broker's user an ACL entry
+on `tasks.db`, `-wal` and `-shm` only where they existed. SQLite deletes
+the `-wal` and `-shm` when the last connection closes and creates them
+again at the next writer's open; the new files carried no entry, and a
+read-only open of a WAL database needs both readable. So the broker's
+ledger lost tasks.db at the next restart of a writer.
+
+**The fix, by cause.** SQLite creates `-wal` and `-shm` with the database
+file's mode (verified on this Linux with SQLite 3.53: a 0640 database with
+an ACL gives 0640 `-wal`/`-shm` without any ACL), and a new file takes its
+folder's group when the folder is set-group-ID (Linux; macOS always). The
+script now gives `memory/` the signer's group (and on Linux the
+set-group-ID bit), `tasks.db` (and an existing `-wal`/`-shm`) the signer's
+group and group read (`signer_group_access`). Every `-wal`/`-shm` made later
+is readable by the signer's group, by cause. No default ACL: it was tried
+and refused, because a default ACL replaces the umask of every new file in
+`memory/` (a file created with mode 0666 got the named user's read). Other
+new files in `memory/` get the signer's group but keep the mode their
+creator asks for under its umask (the databases Nucleus creates 0600 give
+the group nothing). The ACL entries stay as before. No file mode is
+weakened: the only new group bit is `tasks.db`'s read for the signer's
+group.
+
+**A restore.** A restored `tasks.db` is a new file: it takes the signer's
+group from the folder, but neither the ACL entry nor group read. Run
+`setup-signer-user.sh --apply` again after any restore of `tasks.db`.
+
+Tests: shell "signer setup …" (Linux as the workspace user and as root,
+macOS; no default ACL), the three signer golden outputs (only the new
+lines added).

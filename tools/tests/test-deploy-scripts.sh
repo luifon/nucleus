@@ -471,6 +471,11 @@ case "$OUT" in
   *) assert_contains "$OUT" "+ sudo dscl . -create /Users/_nucleussigner UniqueID" ;;
 esac
 assert_contains "$OUT" "+ sudo chmod +a user:_nucleussigner allow read $R/memory/tasks.db"
+# F-C: new files in memory/ take the signer's group (BSD: always the
+# folder's group), so tasks.db-wal and -shm, which SQLite creates later with
+# the database's mode, stay readable for the broker.
+assert_contains "$OUT" "+ sudo chgrp _nucleussigner $R/memory"
+assert_contains "$OUT" "+ sudo chmod g+r $R/memory/tasks.db"
 assert_contains "$OUT" "/Library/LaunchDaemons/dev.nucleus.signer.plist"
 assert_contains "$OUT" 'signer_socket = "/var/db/nucleus-signer-run/signer.sock"'
 assert_contains "$OUT" "signer_client_uid = $(id -u)"
@@ -496,6 +501,14 @@ assert_contains "$OUT" "run as:           root"
 assert_contains "$OUT" "workspace user:   $me (uid $(id -u))"
 assert_contains "$OUT" "+ install -o root -g root -m 0755 $TRUE_BIN /usr/local/lib/nucleus-signer/nucleus"
 assert_contains "$OUT" "+ setfacl -m u:nucleus-signer:r $R/memory/tasks.db"
+# F-C: the -wal and -shm SQLite creates later keep the broker's access by
+# cause: memory/ is set-group-ID with the signer's group (new files take
+# it) and SQLite creates them with tasks.db's mode (0640); no default ACL
+# (it would replace the umask of every new file in memory/).
+assert_contains "$OUT" "+ chgrp nucleus-signer $R/memory"
+assert_contains "$OUT" "+ chmod g+s $R/memory"
+assert_contains "$OUT" "+ chmod g+r $R/memory/tasks.db"
+assert_not_contains "$OUT" "setfacl -d"
 assert_contains "$OUT" "+ install -o root -g nucleus-signer -m 0640 /dev/stdin /etc/nucleus-signer/.env"
 assert_contains "$OUT" "runuser -u nucleus-signer -- sh -c"
 assert_contains "$OUT" "  systemctl enable --now nucleus-signer.service"

@@ -44,14 +44,19 @@
 #      key_file in the workspace's nucleus.toml as printed, then copy it to the
 #      configuration directory again (rerun this script with --apply).
 #
-# After this machine’s signer configuration changes, run it again with
-# --apply: the import installs tasks.db as a new file (the import keeps the
-# ACL of the file it replaced on Linux, but not on its -wal/-shm).
+# After this machine’s signer configuration changes, and after any restore
+# of tasks.db, run it again with --apply: a restored database is a new file
+# without the ACL entry and group read. The -wal and -shm that SQLite makes
+# later stay readable by cause (memory/ carries the signer's group, see
+# signer_group_access).
 #
 # Rollback: stop and remove the service, then `userdel <user>` (Linux) or
 # `dscl . -delete /Users/<user>` (macOS); remove the directories listed in the
 # plan. Nothing in the workspace is changed except ACL entries on the path to
-# memory/tasks.db (removed with `setfacl -x u:<user>` / `chmod -a`).
+# memory/tasks.db (removed with `setfacl -x u:<user>` / `chmod -a`), the group
+# of memory/ and of tasks.db and its -wal/-shm (set back with `chgrp`), the
+# set-group-ID bit of memory/ on Linux (`chmod g-s`) and group read on
+# tasks.db (`chmod g-r`).
 
 set -euo pipefail
 
@@ -227,6 +232,29 @@ acl_dirs() {
   done
 }
 
+# F-C: tasks.db-wal and -shm are created again by SQLite whenever a writer
+# opens the database after the last one closed, so an ACL entry on them is
+# lost. SQLite creates them with the database file's mode (verified on
+# Linux with SQLite 3.53: a 0640 database gives 0640 -wal/-shm), and a new
+# file takes the group of its folder when the folder is set-group-ID (Linux)
+# or always (macOS). So memory/ gets the signer's group (and on Linux the
+# set-group-ID bit) and tasks.db group read: the -wal and -shm made later
+# are readable by the signer's group, and nothing else changes. Other new
+# files in memory/ get the signer's group too, but keep the mode their
+# creator asks for under its umask (no default ACL, which would replace the
+# umask of every new file). After a restore of tasks.db (a new file) run
+# this script again with --apply.
+#   signer_group_access <"g+s" on Linux, "" on macOS>
+signer_group_access() {
+  local f
+  root_step chgrp "$USER_NAME" "$ROOT/memory"
+  [ -z "$1" ] || root_step chmod "$1" "$ROOT/memory"
+  for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
+    if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chgrp "$USER_NAME" "$f"; fi
+  done
+  if [ -e "$TASKS_DB" ] || [ "$APPLY" = 0 ]; then root_step chmod g+r "$TASKS_DB"; fi
+}
+
 if [ "$OS" = Linux ]; then
   if getent passwd "$USER_NAME" >/dev/null 2>&1; then
     echo "user $USER_NAME exists"
@@ -246,6 +274,7 @@ if [ "$OS" = Linux ]; then
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step setfacl -m "u:$USER_NAME:r" "$f"; fi
   done
+  signer_group_access "g+s"
   UNIT="$(basename "$SIGNER_UNIT")"
   if [ -n "$INSTANCE_DEFAULT" ]; then
     root_step install -o root -g root -m 0644 "$SCRIPT_DIR/nucleus-signer.service.example" "/etc/systemd/system/$UNIT"
@@ -292,6 +321,7 @@ else
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chmod +a "user:$USER_NAME allow read" "$f"; fi
   done
+  signer_group_access ""
   LABEL="$SIGNER_LABEL"
   if [ -n "$INSTANCE_DEFAULT" ]; then
     root_step sh -c "sed 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist"
