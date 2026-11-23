@@ -387,12 +387,7 @@ async fn primary_row(ws: &Path, rec: &ChangeRecord) -> Result<(Option<Map<String
 /// outbound message with the same `dedup_key` is the same message). A key
 /// with a NULL part never conflicts; a partial unique index counts as a
 /// conflict when any row matches (the safe side: the row is then not
-/// offered as new).
-async fn unique_taken(ws: &Path, db: &str, table: &str, row: &Map<String, Value>) -> Result<bool> {
-    Ok(unique_taken_by(ws, db, table, row, None).await?.is_some())
-}
-
-/// [`unique_taken`], not counting the row `except` (review L7: an update of
+/// offered as new). Not counting the row `except` (review L7: an update of
 /// the primary's row may keep its own unique key).
 async fn unique_taken_except(ws: &Path, db: &str, table: &str, row: &Map<String, Value>, except: Option<&Map<String, Value>>) -> Result<bool> {
     Ok(unique_taken_by(ws, db, table, row, except).await?.is_some())
