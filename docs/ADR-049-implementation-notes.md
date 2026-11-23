@@ -15581,3 +15581,21 @@ Tests: `swarm::receive::f8_tests::f8_the_status_names_a_daemon_whose_installed_f
 `install-node-binary.sh` does, removed, gone, no record),
 `swarm::tests::f8_the_status_says_when_the_node_daemons_file_was_replaced`
 (one line in the status text; fails with the line left out).
+
+### Tests of the round after the acceptance
+
+Each finding's test was run with its fix disabled and failed (finding 1: the
+return's age as the condition; 2: the sender's record a no-op; 3: the
+early refusal off; 4: the restart mark forced off; 5: the earlier job
+command; 6: the line suppressed; 7: the list's parse error back; 8: the
+status line left out).
+
+Complete Rust suite at the round's last code commit (`cargo test
+--workspace --no-fail-fast -- --test-threads=6`, nice 19, six jobs,
+incremental off): 2883 passed, 0 failed, 29 ignored (one helper left unused
+by finding 6 was removed after it; the agent tests pass again). TypeScript
+(`messaging/whatsapp`, `npm test`): 408 tests, 402 passed, 0 failed, 6
+skipped; `tsc --noEmit` clean. Dashboard web (`vitest run`): 314 passed;
+`tsc --noEmit` clean; `npm run check:api` clean. The shell suites of
+`tools/tests` pass with the built binary (the wrapper suite skips without
+zsh). `tools/check-secrets.sh` on the diff against `ed95c13` is clean.
