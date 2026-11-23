@@ -395,6 +395,30 @@ fn f_a2_the_first_install_leaves_a_working_supervisor() {
 /// (here the installed generation's binary, the rollback target) refuses
 /// the settings file refuses to start, names the cause and records it, so
 /// the node's needs-you line becomes a notice. Nothing is installed.
+/// The rare cases, rule A: an install on a node with the swarm on, no
+/// confirmed copy, no role history and no other node known to have one
+/// would leave no node that may be named: refused before anything changes,
+/// naming genesis; with the record (genesis) it installs.
+#[test]
+fn an_install_that_would_leave_no_eligible_node_is_refused() {
+    let r = Root::new("1h");
+    std::fs::create_dir_all(r.root.join("memory/swarm")).unwrap();
+    let rec = Recording::default();
+    r.install(&rec, &r.build("old", &[], PASS));
+    std::fs::write(r.root.join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n").unwrap();
+    let new = r.build("new", &[], PASS);
+    let e = r.try_install(&rec, &new).unwrap_err().to_string();
+    assert!(e.contains("nucleus swarm genesis") && e.contains("Nothing was installed"), "{e}");
+    assert!(r.installed_text().contains("# build old"), "nothing was installed");
+    let record = serde_json::json!({"format": 1, "node": "node-a", "kind": "genesis", "from": null, "term": null, "at_wall": 0, "dbs": [], "evidence": null});
+    let path = r.root.join(nucleus_core::swarm::copy::COPY_FILE);
+    std::fs::write(&path, record.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(nucleus_core::swarm::copy::install_guard(&r.root).is_none());
+    r.install(&rec, &new);
+    assert!(r.installed_text().contains("# build new"));
+}
+
 #[test]
 fn m1_an_install_whose_supervisor_refuses_the_settings_refuses_and_records_it() {
     let r = Root::new("1h");

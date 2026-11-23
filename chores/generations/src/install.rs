@@ -283,6 +283,14 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             }
         }
     }
+    // The rare cases, rule A (operator decision of 2026-11-23): an install
+    // after which no node of the swarm could be named primary (this node
+    // has no confirmed copy and nothing to migrate from, and no other node
+    // is known to have one and work) would stop the service: refused, with
+    // genesis named as the fix.
+    if let Some(refusal) = nucleus_core::swarm::copy::install_guard(&l.root) {
+        bail!("{refusal}");
+    }
     // F-L: what this install does to the swarm's role, decided before
     // anything changes and said before it starts.
     if let Some((term, eligible)) = swarm_primary(&l.root) {
