@@ -14789,3 +14789,17 @@ that covers the act gives the permit (long acts still wait for the
 decider); the deadline is the act's own, as before. Test:
 `swarm::s2b_tests::f_k_a_running_outage_permit_covers_the_end_of_the_answers_validity`
 (failed with "TooShort … remaining 40 s, needed 45 s" before the change).
+
+### A job stopped before the install does not fail the window (C-11)
+
+On test instance A an upgrade was rolled back at its window's end because
+two jobs the operator had stopped before it ("test-nucleus-backup: not
+loaded; test-nucleus-vault-check: not loaded") failed the service check.
+`window::evaluate_services` now skips a job that was not loaded in the
+baseline (read before the install changed anything) while it stays so; a
+job that was loaded and is not any more still fails the check. A timer job
+between its runs was already healthy (it counts as loaded while its timer
+runs). The rollback did tell the operator: one alert per problem, under
+the keys `failed` and `rolled-back` (`generations/alerts.log`, the
+alerter's channel). Test:
+`window::tests::c11_a_job_stopped_before_the_install_does_not_fail_the_window`.

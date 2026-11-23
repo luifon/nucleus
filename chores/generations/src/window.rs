@@ -243,7 +243,8 @@ impl Window {
 }
 
 /// The service check of a round (reviews H7, M1): every job that runs the
-/// binary is loaded; a resident job has a process; and no job has exited
+/// binary is loaded (C-11: except one that was not loaded before the
+/// install, which the operator stopped on purpose); a resident job has a process; and no job has exited
 /// with a failure, or been restarted twice or more, since the window
 /// started. `baseline` is the state before the install restarted anything,
 /// read in the boot `base_boot`; `now` is read in `now_boot`. After a reboot,
@@ -262,6 +263,11 @@ pub fn evaluate_services(
         let base_runs = if s.runs < base_runs { 0 } else { base_runs };
         let new_runs = s.runs - base_runs;
         if !s.loaded {
+            // C-11: a job the operator stopped before the install (not
+            // loaded in the baseline) stays stopped on purpose.
+            if baseline.iter().any(|b| b.label == s.label && !b.loaded) {
+                continue;
+            }
             fails.push(format!("{}: not loaded", s.label));
             continue;
         }
@@ -362,6 +368,26 @@ mod tests {
         let mut unloaded = healthy.clone();
         unloaded[1].loaded = false;
         assert!(!evaluate_services(&base, None, &unloaded, None).ok);
+    }
+
+    /// C-11 (takeover acceptance preparation): a job the operator stopped
+    /// before the install (not loaded in the baseline: its timer stopped, or
+    /// its unit unloaded) does not fail the window's service check while it
+    /// stays stopped; a job that was loaded and is not any more still fails
+    /// it. A timer job between runs is loaded (its timer runs).
+    #[test]
+    fn c11_a_job_stopped_before_the_install_does_not_fail_the_window() {
+        use crate::deps::ServiceState;
+        let st = |label: &str, loaded: bool| ServiceState { label: label.into(), resident: false, loaded, pid: None, runs: 3, last_exit: Some(0) };
+        let base = vec![st("backup", false), st("tick", true)];
+        let now = vec![st("backup", false), st("tick", true)];
+        let r = evaluate_services(&base, None, &now, None);
+        assert!(r.ok, "{}", r.detail);
+        let now = vec![st("backup", false), st("tick", false)];
+        let r = evaluate_services(&base, None, &now, None);
+        assert!(!r.ok && r.detail.contains("tick: not loaded") && !r.detail.contains("backup"), "{}", r.detail);
+        // After a reboot the baseline still says what the operator stopped.
+        assert!(evaluate_services(&base, Some("b1"), &[st("backup", false), st("tick", true)], Some("b2")).ok);
     }
 
     #[test]
