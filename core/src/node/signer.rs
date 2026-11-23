@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// One signature request (a JSON line on the socket).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SignRequest {
     pub target: String,
     pub caller: String,
@@ -57,6 +57,11 @@ pub struct SignRequest {
     /// whose statement differs from its own instance's.
     #[serde(default)]
     pub test_instance: bool,
+    /// F-B: what a primary-only request carries so that the broker can
+    /// verify the role itself ([`super::signer_role`]); the client attaches
+    /// it from the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_proof: Option<super::signer_role::RoleProof>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -109,6 +114,106 @@ pub struct Broker {
     /// Refuse a broker that runs as this process's uid. Only tests turn it
     /// off (they cannot run as two users).
     pub require_other_uid: bool,
+    /// The workspace this client runs for (F-B): a primary-only request
+    /// carries its stored answer and promises, a data clone request the
+    /// candidate file's descriptor. None: nothing is attached.
+    pub workspace: Option<PathBuf>,
+}
+
+/// The candidate file of a data clone request (the sender job's copy).
+pub fn candidate_path(memory: &Path, peer: &str, db: &str) -> PathBuf {
+    memory.join("swarm/sent").join(peer).join(crate::swarm::clone::CANDIDATE_DIR).join(db)
+}
+
+/// Send `data` on `s`, with `fd` (if any) passed in the first message.
+fn send_with_fd(s: &std::os::unix::net::UnixStream, data: &[u8], fd: Option<&std::fs::File>) -> std::io::Result<()> {
+    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    let mut rest = data;
+    if let Some(f) = fd {
+        let fds = [f.as_fd()];
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        control.push(SendAncillaryMessage::ScmRights(&fds));
+        let n = sendmsg(s, &[std::io::IoSlice::new(rest)], &mut control, SendFlags::empty())?;
+        rest = &rest[n..];
+    }
+    let mut w = s;
+    w.write_all(rest)
+}
+
+/// Read one line from `s` (at most `max` bytes), keeping the descriptors
+/// passed with it (at most one is used; the rest are closed).
+fn recv_line_with_fds(s: &std::os::unix::net::UnixStream, max: usize) -> std::io::Result<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
+    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    let mut line = Vec::new();
+    let mut fds = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = RecvFlags::empty();
+    loop {
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let got = recvmsg(s, &mut [std::io::IoSliceMut::new(&mut buf)], &mut control, flags)?;
+        for m in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(r) = m {
+                fds.extend(r);
+            }
+        }
+        if got.bytes == 0 {
+            return Ok((line, fds));
+        }
+        line.extend_from_slice(&buf[..got.bytes]);
+        if line.contains(&b'\n') || line.len() > max {
+            return Ok((line, fds));
+        }
+    }
+}
+
+/// The path the kernel gives an open descriptor.
+fn path_of_fd(f: &std::fs::File) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        Ok(std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let p = rustix::fs::getpath(f)?;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(p.into_bytes())))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = f;
+        bail!("this system cannot name an open descriptor's file")
+    }
+}
+
+/// F-B: the data clone's candidate, verified by the broker itself through
+/// the descriptor the request passed: the kernel's path of it is exactly
+/// `expected`, a regular file of `owner` with one link, and its content
+/// hash (read through the descriptor) is `sha256`.
+pub fn check_candidate(f: &std::fs::File, expected: &Path, owner: u32, sha256: &str) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let at = path_of_fd(f).context("naming the passed candidate")?;
+    if at != expected {
+        bail!("the passed file is not the candidate the swarm-clone job keeps ({})", expected.display());
+    }
+    let m = f.metadata()?;
+    if !m.is_file() || m.uid() != owner || m.nlink() != 1 {
+        bail!("the passed candidate is not a regular file of the workspace user with one link");
+    }
+    let mut r = f;
+    r.seek(SeekFrom::Start(0))?;
+    if crate::swarm::receive::content_sha256_of(&mut r)? != sha256 {
+        bail!("the candidate's content hash is not the request's");
+    }
+    Ok(())
 }
 
 /// The broker must run as another user than the client: a broker of the
@@ -126,7 +231,21 @@ pub fn check_broker_uid(own: u32, broker: u32) -> Result<()> {
 #[async_trait]
 impl RequestSigner for Broker {
     async fn sign(&self, req: &SignRequest) -> Result<Signed> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let mut req = req.clone();
+        let mut candidate = None;
+        if let (Some(ws), Some(r)) = (&self.workspace, route(&req.method, &req.path)) {
+            if r.primary_only() && req.role_proof.is_none() {
+                req.role_proof = super::signer_role::RoleProof::of_workspace(ws);
+            }
+            if r == Route::SwarmClone {
+                let cr: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
+                if crate::swarm::shared::shared_name(&cr.db).is_none() || !crate::swarm::clone::valid_peer(&req.target) {
+                    bail!("the clone request names no shared database or peer");
+                }
+                let p = candidate_path(&ws.join("memory"), &req.target, &cr.db);
+                candidate = Some(std::fs::File::open(&p).with_context(|| format!("opening the candidate {}", p.display()))?);
+            }
+        }
         let work = async {
             let s = tokio::net::UnixStream::connect(&self.socket)
                 .await
@@ -135,12 +254,20 @@ impl RequestSigner for Broker {
                 let cred = s.peer_cred().context("reading the signer broker's credentials")?;
                 check_broker_uid(current_uid(), cred.uid())?;
             }
-            let (r, mut w) = s.into_split();
-            let mut line = serde_json::to_vec(req)?;
+            let s = s.into_std()?;
+            s.set_nonblocking(false)?;
+            s.set_read_timeout(Some(BROKER_TIMEOUT))?;
+            s.set_write_timeout(Some(BROKER_TIMEOUT))?;
+            let mut line = serde_json::to_vec(&req)?;
             line.push(b'\n');
-            w.write_all(&line).await?;
-            let mut out = String::new();
-            tokio::io::BufReader::new(r.take(64 * 1024)).read_line(&mut out).await?;
+            let out = tokio::task::spawn_blocking(move || -> Result<String> {
+                use std::io::{BufRead, Read};
+                send_with_fd(&s, &line, candidate.as_ref())?;
+                let mut out = String::new();
+                std::io::BufReader::new((&s).take(64 * 1024)).read_line(&mut out)?;
+                Ok(out)
+            })
+            .await??;
             let reply: Reply = serde_json::from_str(out.trim()).context("the signer broker's answer is not JSON")?;
             match (reply.signed, reply.error) {
                 (Some(s), None) => Ok(s),
@@ -365,10 +492,11 @@ pub trait TaskLedger: Send + Sync {
     async fn session_delivery(&self, _task: &str, _peer: &str, _session: &str, _status: &str, _result: Option<&str>) -> Result<bool> {
         Ok(false)
     }
-    /// ADR-049 S5 fix round M2: whether `sha256` is the recorded clone
-    /// candidate of `db` for `peer` (`swarm::store::candidate_recorded`).
-    async fn clone_candidate(&self, _peer: &str, _db: &str, _sha256: &str) -> Result<bool> {
-        Ok(false)
+    /// ADR-049 S5 fix round M2, F-B: where the candidate file of `db` for
+    /// `peer` is (the path the passed descriptor must have); None: no
+    /// clone request is signed.
+    fn candidate_path(&self, _peer: &str, _db: &str) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -430,9 +558,15 @@ impl TaskLedger for SqliteLedger {
         Ok(true)
     }
 
-    async fn clone_candidate(&self, peer: &str, db: &str, sha256: &str) -> Result<bool> {
-        let Some(memory) = self.path.parent() else { return Ok(false) };
-        crate::swarm::store::candidate_recorded(memory, peer, db, sha256).await
+    fn candidate_path(&self, peer: &str, db: &str) -> Option<PathBuf> {
+        if !crate::swarm::clone::valid_peer(peer) || crate::swarm::shared::shared_name(db).is_none() {
+            return None;
+        }
+        // The configured ledger's folder (the broker's root-owned copy),
+        // resolved up to `memory/` (the broker may search that far).
+        let memory = self.path.parent()?;
+        let memory = std::fs::canonicalize(memory).unwrap_or_else(|_| memory.to_path_buf());
+        Some(candidate_path(&memory, peer, db))
     }
 }
 
@@ -701,15 +835,32 @@ pub struct BrokerPolicy {
     /// How long after a builder finished its clone may still be collected
     /// and checked ([`clone_collect_window`]).
     pub clone_collect_window: Duration,
-    /// ADR-049 S7: this node's role (the workspace's stored answer); `None`
-    /// signs as before (no swarm). On a worker, nothing only the primary may
-    /// ask for is signed ([`Route::primary_only`]).
-    pub role: Option<Arc<crate::swarm::switch::RoleWatch>>,
+    /// ADR-049 S7, F-B: this node's role, verified by the broker itself
+    /// from the request's proof ([`super::signer_role`]); `None` (`[swarm]`
+    /// off in the broker's own configuration) signs as before. Nothing only
+    /// the primary may ask for is signed without a proof that this node is
+    /// the primary now ([`Route::primary_only`]).
+    pub role: Option<Arc<super::signer_role::BrokerRole>>,
 }
 
 impl BrokerPolicy {
     /// Check and sign one request from the process `pid` of `uid`.
     pub async fn handle(&self, key: &Signer, uid: u32, pid: Option<i32>, req: &SignRequest) -> Result<Signed> {
+        self.handle_with(key, uid, pid, req, None).await
+    }
+
+    /// A report's notice from `uid` (F-B).
+    pub fn notice(&self, uid: u32, seq: u64) -> Result<()> {
+        if uid != self.client_uid {
+            bail!("uid {uid} may not send report notices");
+        }
+        let Some(role) = &self.role else { bail!("the broker's own [swarm] is off: no report notices are kept") };
+        role.notice(seq).map_err(anyhow::Error::msg)
+    }
+
+    /// [`Self::handle`] with the descriptor passed with the request, if any
+    /// (a data clone's candidate).
+    pub async fn handle_with(&self, key: &Signer, uid: u32, pid: Option<i32>, req: &SignRequest, passed: Option<std::fs::File>) -> Result<Signed> {
         if uid != self.client_uid {
             bail!("uid {uid} may not ask for signatures");
         }
@@ -734,17 +885,18 @@ impl BrokerPolicy {
         let Some(r) = route(&req.method, &req.path) else {
             bail!("{} {} is not a route the task worker uses", req.method, req.path);
         };
-        // ADR-049 S7: a worker signs nothing only the primary may ask for,
-        // whatever its task ledger (a replica) shows.
+        // ADR-049 S7, F-B: a worker signs nothing only the primary may ask
+        // for, whatever its task ledger (a replica) shows; the broker
+        // verifies the role from the request's proof itself.
         if let Some(role) = &self.role {
-            if r.primary_only() && !role.role().acts() {
-                bail!("this node is not the primary now: {} {} is signed only on the primary", req.method, req.path);
+            if r.primary_only() {
+                if let Err(why) = role.verify(req.role_proof.as_ref()) {
+                    bail!("this node is not the primary now ({why}): {} {} is signed only on the primary", req.method, req.path);
+                }
             }
         }
         if matches!(r, Route::SessionList | Route::OwnedResult(_) | Route::OwnedResultReceipt(_) | Route::Attach(_) | Route::Delivery(_)) {
-            use crate::swarm::switch::NodeRole;
-            anyhow::ensure!(self.role.as_ref().is_some_and(|watch| matches!(watch.role(), NodeRole::Primary { .. })),
-                "the session inventory is signed only on an enabled swarm primary");
+            anyhow::ensure!(self.role.is_some(), "the session inventory is signed only on an enabled swarm primary");
         }
         let facts = match (&r, req.task_id.as_deref()) {
             (Route::Capabilities | Route::Health | Route::OwnedResult(_), _) | (_, None) => None,
@@ -777,12 +929,25 @@ impl BrokerPolicy {
             let origin = tokio::task::spawn_blocking(move || crate::proc_tree::origin_of(pid)).await?;
             crate::swarm::forward::statement_matches_origin(&origin, &fr.caller).map_err(anyhow::Error::msg)?;
         }
-        // ADR-049 S5 fix round M2: a clone request only for the candidate
-        // the sender job recorded, with the file still holding that hash.
+        // ADR-049 S5 fix round M2, F-B: a clone request only for the
+        // candidate the sender job keeps, verified through the descriptor
+        // the request passed (the broker reads no workspace file itself).
         if matches!(r, Route::SwarmClone) {
             let cr: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
-            if !self.ledger.clone_candidate(&req.target, &cr.db, &cr.sha256).await? {
-                bail!("{} for {} is not a candidate the swarm-clone job recorded", cr.db, req.target);
+            let Some(expected) = self.ledger.candidate_path(&req.target, &cr.db) else {
+                bail!("{} for {} has no candidate this broker can check", cr.db, req.target);
+            };
+            let Some(f) = passed else { bail!("{} for {}: the request passed no candidate", cr.db, req.target) };
+            let (owner, sha) = (self.client_uid, cr.sha256.clone());
+            tokio::task::spawn_blocking(move || check_candidate(&f, &expected, owner, &sha))
+                .await?
+                .with_context(|| format!("{} for {} is not the candidate the swarm-clone job keeps", cr.db, req.target))?;
+        }
+        // F-B: the broker records each promise request it signs; a promise
+        // that answers it can later carry the outage path's proof.
+        if let (Route::SwarmPromise, Some(role)) = (&r, &self.role) {
+            if let Err(e) = role.record_promise_request(&req.target, &req.body) {
+                tracing::warn!(err = %e, "signer: the promise request was not recorded");
             }
         }
         Ok(sign_now(key, req))
@@ -834,8 +999,14 @@ pub async fn serve(listener: tokio::net::UnixListener, key: Arc<Signer>, policy:
     }
 }
 
+/// A report's notice line (F-B): `{"report_notice":{"seq":N}}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoticeLine {
+    report_notice: super::signer_role::ReportNotice,
+}
+
 async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let (uid, pid) = match s.peer_cred() {
         Ok(c) => (c.uid(), peer_pid(&s, &c)),
         Err(e) => {
@@ -843,14 +1014,36 @@ async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
             return;
         }
     };
-    let (r, mut w) = s.into_split();
-    let mut line = String::new();
-    let read = tokio::io::BufReader::new(r.take(MAX_LINE as u64)).read_line(&mut line).await;
-    let reply = match read.map_err(anyhow::Error::from).and_then(|_| {
-        serde_json::from_str::<SignRequest>(line.trim()).context("not a signature request")
-    }) {
+    let Ok(s) = s.into_std().and_then(|s| {
+        s.set_nonblocking(false)?;
+        s.set_read_timeout(Some(BROKER_TIMEOUT))?;
+        s.set_write_timeout(Some(BROKER_TIMEOUT))?;
+        Ok(s)
+    }) else {
+        return;
+    };
+    let s = Arc::new(s);
+    let reader = s.clone();
+    let read = tokio::task::spawn_blocking(move || recv_line_with_fds(&reader, MAX_LINE)).await;
+    let (line, mut fds) = match read {
+        Ok(Ok(v)) => v,
+        _ => return,
+    };
+    // At most one descriptor is used: the first.
+    let passed = if fds.is_empty() { None } else { Some(std::fs::File::from(fds.remove(0))) };
+    drop(fds);
+    let line = String::from_utf8_lossy(&line[..line.len().min(MAX_LINE)]).into_owned();
+    let reply = if let Ok(n) = serde_json::from_str::<NoticeLine>(line.trim()) {
+        match policy.notice(uid, n.report_notice.seq) {
+            Ok(()) => Reply { signed: None, error: None },
+            Err(e) => {
+                tracing::warn!(uid, seq = n.report_notice.seq, err = %format!("{e:#}"), "signer: report notice refused");
+                Reply { signed: None, error: Some(format!("{e:#}")) }
+            }
+        }
+    } else { match serde_json::from_str::<SignRequest>(line.trim()).context("not a signature request") {
         Err(e) => Reply { signed: None, error: Some(format!("{e:#}")) },
-        Ok(req) => match policy.handle(key, uid, pid, &req).await {
+        Ok(req) => match policy.handle_with(key, uid, pid, &req, passed).await {
             Ok(signed) => {
                 tracing::info!(uid, pid, target = %req.target, method = %req.method, path = %req.path, task = ?req.task_id, "signer: signed");
                 Reply { signed: Some(signed), error: None }
@@ -860,10 +1053,14 @@ async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
                 Reply { signed: None, error: Some(format!("{e:#}")) }
             }
         },
-    };
+    } };
     let mut out = serde_json::to_vec(&reply).unwrap_or_default();
     out.push(b'\n');
-    let _ = w.write_all(&out).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        (&*s).write_all(&out)
+    })
+    .await;
 }
 
 /// Bind the broker's socket: remove a stale one, bind, and let the workspace
@@ -880,6 +1077,10 @@ pub fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
     Ok(l)
 }
+
+#[cfg(test)]
+#[path = "signer_role_proof_tests.rs"]
+mod role_proof_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -938,38 +1139,8 @@ pub(crate) mod tests {
             body: body.into(),
             task_id: task.map(str::to_string),
             test_instance: false,
+            role_proof: None,
         }
-    }
-
-    /// ADR-049 S5 fix round M2: the broker signs a clone request only for
-    /// the candidate the sender job recorded, while the candidate file still
-    /// has that content hash; a session's own file (an unrecorded hash) and
-    /// a changed candidate are refused.
-    #[tokio::test]
-    async fn a_clone_request_only_for_a_recorded_candidate() {
-        let d = tempfile::tempdir().unwrap();
-        let ws = d.path();
-        std::fs::create_dir_all(ws.join("memory")).unwrap();
-        let ledger = Arc::new(SqliteLedger { path: ws.join("memory/tasks.db") });
-        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None };
-        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
-        let cand = ws.join("memory/swarm/sent/homelab/candidate/tasks.db");
-        std::fs::create_dir_all(cand.parent().unwrap()).unwrap();
-        std::fs::write(&cand, vec![7u8; 4096]).unwrap();
-        let sha = crate::swarm::receive::content_sha256(&cand).unwrap();
-        let body = |sha: &str| serde_json::json!({"db": "tasks.db", "term": 3, "sha256": sha, "nonce": "0123456789abcdef0123456789abcdef"}).to_string();
-        let sign = |b: String| {
-            let p = &p;
-            let key = &key;
-            async move { p.handle(key, 501, Some(4242), &req("POST", "/v1/swarm/clone", &b, None)).await }
-        };
-        assert!(sign(body(&sha)).await.is_err(), "not recorded");
-        crate::swarm::store::record_candidate(ws, "homelab", "tasks.db", &sha).await.unwrap();
-        assert!(sign(body(&sha)).await.is_ok());
-        let e = sign(body(&"b".repeat(64))).await.unwrap_err();
-        assert!(format!("{e:#}").contains("not a candidate the swarm-clone job recorded"), "{e:#}");
-        std::fs::write(&cand, vec![8u8; 4096]).unwrap();
-        assert!(sign(body(&sha)).await.is_err(), "the candidate changed after it was recorded");
     }
 
     fn running(pid: i64) -> TaskFacts {
@@ -1093,40 +1264,18 @@ pub(crate) mod tests {
         assert!(!old.test_instance);
     }
 
-    /// ADR-049 S7 acceptance: on a worker the broker refuses a request for
-    /// a task its replica shows running, from that task's own runner pid;
-    /// the worker's own requests (capabilities, promise, forward, changes)
-    /// are still signed; on the primary the same request is signed.
-    #[tokio::test]
-    async fn a_worker_signs_nothing_only_the_primary_may_ask_for() {
-        use crate::swarm::test_support::{self, Gate, PRIMARY};
-        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
-        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(77))]))));
-        let d = test_support::ws(Gate::NotPrimary);
-        let p = BrokerPolicy {
-            client_uid: 501,
-            caller: "mac".into(),
-            peers: vec!["homelab".into()],
-            ledger,
-            test_instance: false,
-            clone_collect_window: CLONE_COLLECT_WINDOW_MIN,
-            role: Some(Arc::new(crate::swarm::switch::RoleWatch::new(d.path()))),
-        };
-        let submit = req("POST", &format!("/v1/sessions/{SID}/submit"), "{}", Some(TASK));
-        let e = p.handle(&key, 501, Some(77), &submit).await.unwrap_err();
-        assert!(format!("{e:#}").contains("not the primary now"), "{e:#}");
-        assert!(p.handle(&key, 501, Some(77), &req("POST", "/v1/sessions", "{}", Some(TASK))).await.is_err());
-        assert!(p.handle(&key, 501, Some(1), &req("GET", "/v1/capabilities", "", None)).await.is_ok());
-        for r in [Route::SwarmPromise, Route::SwarmForward, Route::SwarmChanges, Route::SwarmTakeOver, Route::SwarmReturnComplete, Route::Health] {
+    /// ADR-049 S7: the routes only the primary may ask for; a worker's own
+    /// requests (capabilities, promise, forward, changes) are not among
+    /// them. The broker's refusal on a worker and its signing on the
+    /// primary are in `role_proof_tests` (F-B).
+    #[test]
+    fn the_routes_only_the_primary_may_ask_for() {
+        for r in [Route::SwarmPromise, Route::SwarmForward, Route::SwarmChanges, Route::SwarmTakeOver, Route::SwarmReturnComplete, Route::Health, Route::Capabilities] {
             assert!(!r.primary_only(), "{r:?}");
         }
         for r in [Route::Spawn, Route::SwarmClone, Route::SwarmCloneReceipt, Route::CloneReserve, Route::Close(SID.into())] {
             assert!(r.primary_only(), "{r:?}");
         }
-        // The primary signs it.
-        let d = test_support::ws(PRIMARY);
-        let primary = BrokerPolicy { role: Some(Arc::new(crate::swarm::switch::RoleWatch::new(d.path()))), ..live_clone(&p) };
-        assert!(primary.handle(&key, 501, Some(77), &submit).await.is_ok());
     }
 
     fn live_clone(p: &BrokerPolicy) -> BrokerPolicy {
@@ -1146,13 +1295,13 @@ pub(crate) mod tests {
         let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None });
         let l = bind(&path).unwrap();
         tokio::spawn(serve(l, key.clone(), policy));
-        let b = Broker { socket: path.clone(), require_other_uid: false };
+        let b = Broker { socket: path.clone(), require_other_uid: false, workspace: None };
         let sub = req("POST", &format!("/v1/sessions/{SID}/submit"), "{}", Some(TASK));
         assert!(b.sign(&sub).await.is_ok());
         let e = b.sign(&req("POST", &format!("/v1/sessions/{SID}/ask"), "{}", Some(TASK))).await.unwrap_err();
         assert!(format!("{e:#}").contains("refused"), "{e:#}");
         // The client refuses a broker of its own uid.
-        let strict = Broker { socket: path, require_other_uid: true };
+        let strict = Broker { socket: path, require_other_uid: true, workspace: None };
         assert!(format!("{:#}", strict.sign(&sub).await.unwrap_err()).contains("own OS user"));
         assert!(check_broker_uid(501, 502).is_ok());
     }
@@ -1172,7 +1321,7 @@ pub(crate) mod tests {
         let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None });
         let l = bind(&path).unwrap();
         tokio::spawn(serve(l, key.clone(), policy));
-        let b = Broker { socket: path, require_other_uid: false };
+        let b = Broker { socket: path, require_other_uid: false, workspace: None };
         let s = b.sign(&req("GET", &format!("/v1/sessions/{SID}/result"), "", Some(TASK))).await.unwrap();
         let c = sign::canonical("homelab", "mac", "GET", &format!("/v1/sessions/{SID}/result"), s.ts, &s.nonce, b"");
         assert!(sign::verify(&key.public_key_b64(), &c, &s.signature));
@@ -1214,6 +1363,7 @@ pub(crate) mod tests {
             body: body.into(),
             task_id: Some(BTASK.into()),
             test_instance: false,
+            role_proof: None,
         }
     }
 
@@ -1362,7 +1512,7 @@ pub(crate) mod tests {
         let request = SignRequest {
             target: "session-node".into(), caller: "new-primary".into(), method: "GET".into(),
             path: format!("/v1/sessions/{sid}/result"), body: String::new(),
-            task_id: Some(id), test_instance: true,
+            task_id: Some(id), test_instance: true, role_proof: None,
         };
         let facts = TaskFacts {
             status: "running".into(),

@@ -236,6 +236,7 @@ async fn a_two_item_run_builds_one_item_on_each_node_and_joins_as_built_locally(
             body: "{}".into(),
             task_id: Some(task.clone()),
             test_instance: true,
+            role_proof: None,
         };
         let host = it.host.clone().unwrap();
         let decide = |r: &crate::node::signer::SignRequest, facts: &Option<crate::node::signer::TaskFacts>| {

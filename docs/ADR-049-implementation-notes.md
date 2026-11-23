@@ -14380,3 +14380,140 @@ Tests: `instance::tests::f_f_the_broker_side_commands_check_only_what_the_broker
 (work on and off, decider, shared folders; the live signer names still
 refused; `tasks list` still refused), `cmd::node::tests::who_may_run_node_commands`,
 shell "P2-08: …" (the exact texts).
+
+### The broker's own proof of the role (F-B)
+
+**The defect.** The signer broker refused every primary-only route unless
+`RoleWatch::role().acts()`. `RoleWatch` read the workspace's `nucleus.toml`
+and `memory/swarm/answer.json` as the broker's own OS user. Both are mode
+0600 (the answer is rewritten with a rename every report, so an ACL entry
+does not survive, and a default ACL gives an empty mask under the create
+mode 0600). An unreadable `nucleus.toml` is an error, and an error gives
+`Worker`: the primary's own broker refused the data clone with "this node
+is not the primary now". `SwarmClone` also read `memory/swarm.db`
+(`candidates`) and the candidate file. Confirmed at `2c3212a` by the first
+form of `node::signer::role_proof_tests::f_b_the_workspace_files_are_unreadable_to_the_broker`
+(the workspace's `nucleus.toml` and answer made unreadable: the old policy
+refused a primary's session request); the same test now shows the broker
+signing from the request's proof.
+
+**The rule.** The broker decides from what it can verify itself. It never
+reads the workspace's settings, answer, outage state or `swarm.db`, and no
+file mode changes. What it has of its own: the root-owned configuration
+copy (`[swarm]` with `decider_key`, the timing and `outage_path`; `[nodes]
+name`; `[instance] test`), its sleep-counting clock and boot identity
+(`swarm_proto::clock::SystemClock`), and its own state file
+(`role-state.json` beside the key, in the signer user's 0700 folder, mode
+0600, written whole with a flushed rename).
+
+**What a primary-only request carries.** The client (`signer::Broker`, a
+workspace process) attaches a `role_proof`: the stored answer exactly as
+the decider signed it, and, on the outage path, the latest counted promise
+reply of every other node (stored signed in `outage.json` from now on).
+
+**What the broker records itself.**
+- A *report notice* (`{"report_notice":{"seq":N}}` on the socket, from the
+  workspace uid only): the reporter sends it immediately before it sends
+  report `N` to the decider (after taking the number; a failed notice is
+  logged and the report still goes). The broker records `N` with its own
+  clock reading `n_N`, only when `N` is above the highest number noticed so
+  far and at most one day ahead of its wall clock (report numbers follow
+  the wall clock in milliseconds; the bound only stops a far-future number
+  from blocking later notices). It keeps the last 64 notices of this boot.
+- A *promise request record*: when it signs a `SwarmPromise` request, the
+  target, the request's nonce and term, and its clock reading `s_i` at
+  signing (last 64 of this boot).
+
+**What the broker verifies** (with `[swarm] enabled` in its own copy):
+1. the answer opens with `decider_key` under this instance kind's domain;
+2. `to` and `primary` are this node's `[nodes] name`;
+3. its term is not below the highest term the broker has stored (a higher
+   one is stored);
+4. a notice of the answer's `seq` exists in this boot, at `n`;
+5. normal case: `now + send_margin < n + validity`;
+6. decision B (otherwise, with `outage_path` on): every other node of the
+   answer's list has a promise reply that opens with that node's key from
+   the answer's list (signed by the decider), names that node, this node
+   and the answer's term, promises (no refusal), and echoes the nonce of a
+   promise request the broker itself signed to that node for that term in
+   this boot at `s_i >= n`. Then `E = min(s_i + min(promised, promise_for)
+   - promise_grace)`, and the request is signed when `now + send_margin <
+   E`.
+
+Anything else is refused with "this node is not the primary now (<reason>)".
+
+**Why this freshness is safe.** The notice precedes the send, so `n` is at
+most the node's own send time and `n + validity` is at most the node's own
+`until`, which is the time the decider waits out before it names another
+node. An answer held back by anything does not gain time: its window starts
+at its report's notice, not when the broker first sees it. An answer whose
+report was never noticed is refused, and a notice of an old number is
+refused (not above the highest). A notice of a future number only makes a
+later answer's window start earlier (shorter). A promise's `s_i` is the
+broker's signing time, before the request leaves, so `s_i + L` is at most
+what the peer promised on its own clock (the same bound as `outage.rs`).
+"First sight" (the time the broker first sees an answer) was not taken: a
+process of the workspace user that withholds a series of answers of one
+term could show them one by one after a role switch, each with a fresh
+validity.
+
+**At a broker restart.** Same boot: the state file is read; the notices and
+promise records keep their clock readings (the sleep-counting clock goes
+on), so nothing changes. After a reboot (the boot identity differs): the
+notices and promise records are dropped, the highest term and the highest
+noticed number are kept, so primary-only requests are refused until the
+next report's notice and answer (at most one `report_every`); an answer of
+a report from before the reboot cannot be noticed again. A missing or
+unreadable state file starts empty with the highest noticed number set to
+the broker's wall clock in milliseconds at its start, so no report sent
+before it can be noticed.
+
+**With the swarm off** (in the broker's copy): no role check, as before the
+swarm. With the swarm on in the copy and off in the workspace (or the other
+way round) the copy is stale: the broker's log shows the refusals; rerun
+`setup-signer-user.sh --apply`.
+
+**The clone's candidate.** The broker no longer reads `swarm.db`: the
+request carries the candidate itself in a form the broker verifies, an
+open read-only descriptor of the candidate file passed with the request
+line (`SCM_RIGHTS`). The broker asks the kernel for the descriptor's path
+(Linux `/proc/self/fd/<n>`, macOS `F_GETPATH`) and requires exactly
+`<workspace>/memory/swarm/sent/<target>/candidate/<db>` (the workspace from
+its own configuration), a regular file owned by the workspace uid with one
+link, and computes `content_sha256` through the descriptor: it must be the
+request's hash. Why this is as safe as the record it replaces: the record
+and the file sat in the same place sessions cannot write (the sandbox
+denies `memory/swarm` and `swarm.db`); the path comes from the kernel and
+the content is read by the broker, so a file made elsewhere, a link or a
+renamed file does not match; the receiver still installs only that hash.
+The sender job still records the candidate in `swarm.db` for its own
+bookkeeping.
+
+**Attack cases the broker refuses.**
+- *Replay of an old answer after a role switch:* its report's notice is
+  older than its validity (refused as expired); after a reboot its number
+  cannot be noticed again; a lower term is refused.
+- *An answer for another node, or naming another primary:* refused (`to`,
+  `primary`).
+- *A forged promise:* it must verify with the key the decider's signed list
+  gives that node, and echo the nonce of a request this broker signed for
+  that term; an old promise has an old `s_i` (its end has passed).
+- *A request from a session in the workspace:* a sandboxed session cannot
+  open a Unix socket on this Linux (seccomp, run i.5 above), so it never
+  reaches the broker. Anything that does reach it gets only what the node
+  is: the proof shows the node's role, not who asks; the route's own checks
+  (the task ledger, the candidate descriptor) decide the caller.
+
+**What stays possible for something that runs as the workspace user.** On
+the primary, while it is primary, it can get primary-only requests signed
+within the route checks, which trust `tasks.db`, a file this user can write
+(the ADR-047 residual, unchanged). It cannot extend the primary's window
+beyond the node's own `until`, and cannot get a primary-only request signed
+on a worker. It can stop the role proof from working (withhold notices,
+stop the reporter, send far-future notices that shorten windows): a denial
+of service, not a wrong signature. It can send reports itself with the
+reporter key (readable by this user); the decider still decides the role.
+Seen while designing, not changed here: the broker's process-tree check of
+a forwarded command (`statement_matches_origin`) cannot read another
+user's process environments, so every workspace process looks detached or
+terminal to it; that check is not a boundary.

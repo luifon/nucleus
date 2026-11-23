@@ -146,10 +146,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 // ADR-049 P8: the build check's time limit decides how long
                 // a finished builder's clone may still be collected.
                 clone_collect_window: signer::clone_collect_window(settings.work.test_timeout_minutes),
-                // ADR-049 S7: the role from the workspace's stored answer
-                // (this broker's user must be able to read memory/swarm/;
-                // when it cannot, every primary-only request is refused).
-                role: Some(Arc::new(crate::swarm::switch::RoleWatch::new(&settings.workspace_root()?))),
+                // ADR-049 S7, F-B: the role verified by the broker itself,
+                // from its own configuration copy (the working folder), its
+                // own clock and its state beside the key; it reads no file
+                // of the workspace for it.
+                role: crate::node::signer_role::BrokerRole::open(
+                    &std::env::current_dir().context("the broker's working folder")?,
+                    cfg.key_path().with_file_name(crate::node::signer_role::STATE_FILE),
+                    Arc::new(swarm_proto::clock::SystemClock),
+                )?,
             });
             let path = crate::config::expand_home(socket);
             let listener = signer::bind(&path)?;

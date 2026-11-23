@@ -231,6 +231,7 @@ impl NodeClient {
                 body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
                 task_id: self.task.clone(),
                 test_instance: self.test_instance,
+                role_proof: None,
             })
             .await
             .with_context(|| format!("signing a request to node {}", self.peer.name))?;
@@ -291,6 +292,7 @@ impl NodeClient {
                 body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
                 task_id: None,
                 test_instance: self.test_instance,
+                role_proof: None,
             })
             .await
             .with_context(|| format!("signing a clone request to node {}", self.peer.name))?;
@@ -738,12 +740,13 @@ pub fn clients(settings: &crate::config::Settings) -> Result<Vec<NodeClient>> {
              (`nucleus node signer`, run as its own OS user); tasks stay on this machine"
         );
     };
+    let ws = settings.workspace_root()?;
     let signer: Arc<dyn RequestSigner> = Arc::new(super::signer::Broker {
         socket: crate::config::expand_home(socket),
         require_other_uid: true,
+        workspace: Some(ws.clone()),
     });
     let identity: Arc<dyn IdentityProvider> = Arc::from(super::identity::from_config(cfg)?);
-    let ws = settings.workspace_root()?;
     cfg.peers
         .iter()
         .map(|p| NodeClient::new(ws.clone(), p.clone(), cfg.name.clone(), signer.clone(), identity.clone()).map(|c| c.with_instance(cfg.test_instance)))

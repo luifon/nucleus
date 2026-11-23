@@ -17,6 +17,7 @@ use nucleus_core::node::sign::Signer;
 use nucleus_core::node::signer::{self, BrokerPolicy, SignRequest, SqliteLedger};
 use nucleus_core::swarm::report::{Http, Reporter, Round};
 use nucleus_core::swarm::role::Local;
+use nucleus_core::node::signer_role::{BrokerRole, RoleProof};
 use nucleus_core::swarm::switch::{self, Kind, NodeRole, RoleWatch};
 use swarm_proto::clock::{Clock, SystemClock};
 use swarm_proto::keys::SigningKey;
@@ -40,7 +41,7 @@ fn workspace(name: &str, kd: &SigningKey) -> tempfile::TempDir {
         .replacen("report_every = \"5s\"", "report_every = \"2s\"", 1)
         .replacen("send_margin = \"5s\"", "send_margin = \"1s\"\ncontrol_tick_max = \"1s\"", 1)
         .replacen("request_timeout = \"3s\"", "request_timeout = \"1s\"", 1)
-        .replacen("[nodes]\nenabled = false", &format!("[nodes]\nenabled = false\nname = \"{name}\""), 1);
+        .replacen("[nodes]\nenabled = false", &format!("[nodes]\nenabled = false\nname = \"{name}\"\nsigner_socket = \"{}\"", ws.join("signer.sock").display()), 1);
     assert!(toml.contains(&format!("name = \"{name}\"")) && toml.contains("control_tick_max = \"1s\""), "the example's keys moved");
     // The interlock (config::SWARM_TAKEOVER_COMPLETE): [swarm] on only on a
     // test instance.
@@ -79,6 +80,9 @@ struct Node {
     http: Http,
     control: tempfile::TempDir,
     _proxy: swarm_fault_proxy::Proxy,
+    /// F-B: this node's signer broker's own role check (its reporter sends
+    /// it each report's notice over the socket `[nodes] signer_socket`).
+    broker: Arc<BrokerRole>,
 }
 
 impl Node {
@@ -174,7 +178,23 @@ fn the_primary_switches_three_times_and_each_node_follows() {
         let proxy = rt.block_on(swarm_fault_proxy::start("127.0.0.1:0".parse().unwrap(), decider, control.path(), &swarm_fault_proxy::Allowed::UnitTest)).unwrap();
         let http = Http::new(&format!("http://{}", proxy.addr), Duration::from_secs(1)).unwrap();
         let local = Local::load(&ws).unwrap();
-        Node { name, ws, _dir: dir, der, local, http, control, _proxy: proxy }
+        // The node's signer broker, with its own copy of the settings (here
+        // the same file) and its own state; it reads no workspace file for
+        // the role.
+        let broker = Arc::new(BrokerRole::with(local.clone(), ws.join("broker-role-state.json"), Arc::new(SystemClock)).unwrap());
+        let served = Arc::new(BrokerPolicy {
+            client_uid: signer::current_uid(),
+            caller: "x".into(),
+            peers: vec!["peer".into()],
+            ledger: Arc::new(SqliteLedger { path: ws.join("memory/tasks-replica.db") }),
+            test_instance: true,
+            clone_collect_window: signer::CLONE_COLLECT_WINDOW_MIN,
+            role: Some(broker.clone()),
+        });
+        let sock = ws.join("signer.sock");
+        let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        rt.block_on(async { tokio::spawn(signer::serve(signer::bind(&sock).unwrap(), key, served)) });
+        Node { name, ws, _dir: dir, der, local, http, control, _proxy: proxy, broker }
     };
     let a = node("node-a", da);
     let b = node("node-b", db);
@@ -185,7 +205,7 @@ fn the_primary_switches_three_times_and_each_node_follows() {
     assert!(rt.block_on(switch::run(&b.ws, &b.local, &switch::Live)).unwrap().is_none(), "a first worker answer starts nothing");
 
     let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
-    let submit = |peer: &str| SignRequest {
+    let submit = |n: &Node, peer: &str| SignRequest {
         target: peer.into(),
         caller: "x".into(),
         method: "POST".into(),
@@ -193,6 +213,8 @@ fn the_primary_switches_three_times_and_each_node_follows() {
         body: "{}".into(),
         task_id: Some("0123456789abcdef0123456789abcdef".into()),
         test_instance: true,
+        // F-B: the proof the client attaches from its workspace.
+        role_proof: RoleProof::of_workspace(&n.ws),
     };
     let policy = |n: &Node| BrokerPolicy {
         client_uid: 501,
@@ -201,7 +223,7 @@ fn the_primary_switches_three_times_and_each_node_follows() {
         ledger: Arc::new(SqliteLedger { path: n.ws.join("memory/tasks-replica.db") }),
         test_instance: true,
         clone_collect_window: signer::CLONE_COLLECT_WINDOW_MIN,
-        role: Some(Arc::new(RoleWatch::new(&n.ws))),
+        role: Some(n.broker.clone()),
     };
 
     let (mut old, mut new) = (&a, &b);
@@ -229,9 +251,9 @@ fn the_primary_switches_three_times_and_each_node_follows() {
         // role; the signer refuses a session request for a task the replica
         // shows running, from its runner pid; the new primary's signs it.
         assert!(!RoleWatch::new(&old.ws).role().acts());
-        let e = rt.block_on(policy(old).handle(&key, 501, Some(4242), &submit("peer"))).unwrap_err();
+        let e = rt.block_on(policy(old).handle(&key, 501, Some(4242), &submit(old, "peer"))).unwrap_err();
         assert!(format!("{e:#}").contains("not the primary now"), "switch {round}: {e:#}");
-        assert!(rt.block_on(policy(new).handle(&key, 501, Some(4242), &submit("peer"))).is_ok(), "switch {round}");
+        assert!(rt.block_on(policy(new).handle(&key, 501, Some(4242), &submit(new, "peer"))).is_ok(), "switch {round}");
         std::mem::swap(&mut old, &mut new);
         assert!(started.elapsed() < Duration::from_secs(240), "time limit");
     }

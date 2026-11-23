@@ -39,6 +39,7 @@ pub mod placement;
 pub mod server;
 pub mod sign;
 pub mod signer;
+pub mod signer_role;
 
 use serde::{Deserialize, Serialize};
 

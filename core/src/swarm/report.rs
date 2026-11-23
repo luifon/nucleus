@@ -246,6 +246,10 @@ impl Reporter<'_> {
             want_validity_ms: super::long_act::wanted(&self.ws, self.clock),
             reconciling,
         };
+        // F-B: the signer broker records this report's number on its own
+        // clock before the report leaves; an answer to it counts from there.
+        let ws = self.ws.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::node::signer_role::notice_for_workspace(&ws, seq)).await;
         let boot_id = self.clock.boot_id();
         // The send time: the permit is measured from here (§6).
         let sent_at = self.clock.now();

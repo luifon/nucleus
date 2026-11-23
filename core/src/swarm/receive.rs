@@ -123,9 +123,14 @@ pub fn staging_files(ws: &Path, db: &str) -> Vec<PathBuf> {
 /// replica equal to the origin in every other byte, so equal hashes confirm
 /// a complete transfer. Hex.
 pub fn content_sha256(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
     let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    content_sha256_of(&mut f)
+}
+
+/// [`content_sha256`] of an open file read from its current position (the
+/// signer broker reads a passed descriptor, F-B).
+pub fn content_sha256_of(f: &mut impl std::io::Read) -> Result<String> {
+    use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let mut head = vec![0u8; 100];
     let n = f.read(&mut head)?;

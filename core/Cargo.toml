@@ -47,7 +47,7 @@ comrak = { version = "0.55", default-features = false }
 emojis = "0.9"
 unicode-joining-type = "1"
 url = { version = "2", features = ["serde"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "net"] }
 sha2 = "0.10"
 # ADR-045: keyed fingerprints of credential values, values zeroed on drop,
 # per-machine random key.

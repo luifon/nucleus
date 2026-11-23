@@ -67,6 +67,10 @@ pub struct PeerPromise {
     /// The round of the latest promise (review S2b-02).
     #[serde(default)]
     pub round: u64,
+    /// The latest counted promise exactly as the peer signed it: the
+    /// signer broker verifies it itself (F-B, `node::signer_role`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Signed>,
 }
 
 impl PeerPromise {
@@ -339,6 +343,7 @@ pub async fn round(ws: &Path, local: &Local, clock: &dyn Clock, key: &SigningKey
                     return Ok(());
                 }
                 p.round = r;
+                p.reply = Some(signed.clone());
                 p.sent_at_boot_ms = Some(sent.as_millis() as u64);
                 p.length_ms = ms.min(t.promise_for.as_millis() as u64);
             }
