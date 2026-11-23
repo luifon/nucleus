@@ -495,7 +495,9 @@ async fn a_return_decided_by_the_agent_and_the_operator() {
         assert_eq!(agent::waiting_returns(h.path()).await.unwrap().len(), 1);
         let open = agent::open_records(h.path()).await.unwrap();
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].options, vec![Action::KeepPrimary, Action::InsertAsNew, Action::ApplyUpdate]);
+        // F-O: no "insert as new": the row's (month, profile) is the
+        // primary's row's unique key, so inserting it would fail.
+        assert_eq!(open[0].options, vec![Action::KeepPrimary, Action::ApplyUpdate]);
         agent::decide(h.path(), &r2, Action::KeepPrimary).await.unwrap();
         assert_eq!(rows(&hdb, "SELECT id, detail FROM agent_review_items WHERE id = 2").await, vec![(2, "pass".to_string())]);
         // The decision history with its evidence and inverse.

@@ -14918,6 +14918,11 @@ when any row matches, the safe side). The operator then has keep-primary
 (the same message). Not changed: such a record still goes to the list
 rather than being decided by code. Test:
 `swarm::agent::f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken`.
+The complete suite found one test whose expectation offered "insert as new"
+for an `agent_review_items` row with the primary's `UNIQUE (month,
+profile)`, which would have failed if chosen
+(`swarm::s11_tests::a_return_decided_by_the_agent_and_the_operator`); it now
+expects keep-primary and apply-update.
 
 ### `swarm discard-local` clears the uncertain mark
 
