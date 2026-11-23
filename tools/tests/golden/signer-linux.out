@@ -14,7 +14,7 @@ signer broker setup (Linux) — dry run: nothing is changed
 + sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-signer/nucleus
 + sudo install -d -o root -g nucleus-signer -m 0750 /etc/nucleus-signer
 + sudo install -o root -g nucleus-signer -m 0640 __BOX__/repo/nucleus.toml /etc/nucleus-signer/nucleus.toml
-+ sudo install -o root -g nucleus-signer -m 0640 /dev/stdin /etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
++ sudo install -o root -g nucleus-signer -m 0640 /dev/null /etc/nucleus-signer/.env && … | sudo tee /etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
 + sudo install -d -o nucleus-signer -g nucleus-signer -m 0700 /var/lib/nucleus-signer
 + sudo setfacl -m u:nucleus-signer:x __BOX__/repo/memory
 + sudo setfacl -m u:nucleus-signer:x __BOX__/repo

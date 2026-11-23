@@ -12,7 +12,7 @@ signer broker setup (Darwin) — dry run: nothing is changed
 + sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-signer/nucleus
 + sudo install -d -o root -g _nucleussigner -m 0750 /usr/local/etc/nucleus-signer
 + sudo install -o root -g _nucleussigner -m 0640 __BOX__/repo/nucleus.toml /usr/local/etc/nucleus-signer/nucleus.toml
-+ sudo install -o root -g _nucleussigner -m 0640 /dev/stdin /usr/local/etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
++ sudo install -o root -g _nucleussigner -m 0640 /dev/null /usr/local/etc/nucleus-signer/.env && … | sudo tee /usr/local/etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
 + sudo install -d -o _nucleussigner -g _nucleussigner -m 0700 /var/db/nucleus-signer
 + sudo install -d -o _nucleussigner -g _nucleussigner -m 0755 /var/db/nucleus-signer-run
 + sudo chmod +a user:_nucleussigner allow search __BOX__/repo/memory

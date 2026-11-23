@@ -172,7 +172,7 @@ root_step() {
 
 # The signer's .env holds only what `nucleus node signer` needs to load its
 # settings (review M7), never a copy of the workspace's .env with every
-# token in it. Written from stdin, so no copy lands anywhere else.
+# token in it. Written through a pipe, so no copy lands anywhere else.
 SIGNER_ENV_KEYS="NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ"
 # A test instance's signer checks its own prefix (ADR-049).
 [ -n "$INSTANCE_DEFAULT" ] || SIGNER_ENV_KEYS="$SIGNER_ENV_KEYS NUCLEUS_LAUNCHD_PREFIX"
@@ -185,8 +185,14 @@ signer_env() {
   return 0
 }
 install_signer_env() {  # <group>
-  printf '+ %sinstall -o root -g %s -m 0640 /dev/stdin %s   (only: %s)\n' "${SUDO:+sudo }" "$1" "$ETC/.env" "$SIGNER_ENV_KEYS"
-  if [ "$APPLY" = 1 ]; then signer_env | ${SUDO:+sudo} install -o root -g "$1" -m 0640 /dev/stdin "$ETC/.env"; fi
+  # BSD install (macOS) refuses /dev/stdin as a source ("Inappropriate file
+  # type or format"), so the file is created empty with its owner and mode and
+  # then filled through tee: still no copy anywhere else, on both systems.
+  printf '+ %sinstall -o root -g %s -m 0640 /dev/null %s && … | %stee %s   (only: %s)\n' "${SUDO:+sudo }" "$1" "$ETC/.env" "${SUDO:+sudo }" "$ETC/.env" "$SIGNER_ENV_KEYS"
+  if [ "$APPLY" = 1 ]; then
+    ${SUDO:+sudo} install -o root -g "$1" -m 0640 /dev/null "$ETC/.env"
+    signer_env | ${SUDO:+sudo} tee "$ETC/.env" >/dev/null
+  fi
 }
 
 # P2-02: every destination, before any root step: no symbolic link on the
