@@ -452,6 +452,40 @@ fn a_snapshot_is_taken_only_for_changed_schemas_and_a_failed_one_stops_the_insta
     assert_eq!(changed.snapshots, vec!["memory/b.db".to_string()], "only the changed database");
 }
 
+/// F-L (takeover acceptance preparation): while a check window is open,
+/// the window supervisor runs for the whole window (the minute job cannot
+/// start again while it runs), so the swarm's "own jobs" beat must come
+/// from the supervisor itself: it is written during the window, not only
+/// when the supervisor ends. A dead supervisor writes nothing.
+#[test]
+fn f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises() {
+    let r = Root::new("4s");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    r.install(&rec, &r.build("next", &[], PASS));
+    let beats = r.root.join("memory/swarm/beats");
+    std::fs::create_dir_all(&beats).unwrap();
+    let beat = beats.join("generations");
+    let ends_at = r.window().ends_at;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (seen, stop, beat) = (seen.clone(), stop.clone(), beat.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if beat.exists() && chrono::Utc::now().timestamp() < ends_at {
+                    seen.lock().unwrap().push(chrono::Utc::now().timestamp());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
+    r.supervise(&rec);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    watcher.join().unwrap();
+    assert!(!seen.lock().unwrap().is_empty(), "the beat was written while the window was open");
+}
+
 #[test]
 fn a_failing_build_alerts_at_once_and_is_rolled_back_at_the_end_binary_only() {
     let r = Root::new("3s");

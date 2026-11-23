@@ -31,6 +31,9 @@ use std::time::Duration;
 /// Longest sleep between two looks at `window.json` (answers from the
 /// operator are seen within this time).
 const POLL: Duration = Duration::from_secs(1);
+/// F-L: how often a running supervisor renews the swarm's jobs beat (well
+/// inside `[swarm] jobs_within`, default 3 minutes).
+const BEAT_EVERY: Duration = Duration::from_secs(20);
 
 /// Pause between two attempts at completing an interrupted transaction.
 const RECOVERY_RETRY: Duration = Duration::from_secs(5);
@@ -207,7 +210,18 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
     };
     let mut running = Some(_running);
     let mut recovery_alerted: Option<String> = None;
+    let mut beat_at: Option<std::time::Instant> = None;
     loop {
+        // F-L: the swarm's "own jobs" evidence while this supervisor runs:
+        // during a check window it runs for the whole window and the minute
+        // job cannot start again, so its end alone would leave the beat
+        // stale and take the node out of the list for every upgrade. Written
+        // each round while this process holds the supervisor lock; a dead
+        // supervisor writes nothing.
+        if beat_at.is_none_or(|t: std::time::Instant| t.elapsed() >= BEAT_EVERY) {
+            nucleus_core::swarm::beat::record(&l.root, nucleus_core::swarm::beat::Beat::Generations);
+            beat_at = Some(std::time::Instant::now());
+        }
         let now = chrono::Utc::now().timestamp();
         let lock = store::FileLock::acquire(&l.lock_path())?;
 

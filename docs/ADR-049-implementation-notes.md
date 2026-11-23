@@ -14703,3 +14703,39 @@ connect failure to the node stays "forward-unreachable" (after the one
 resend), and a not-sent resend after a send whose answer was lost stays
 "outcome unknown" (the first send may have run). Test:
 `swarm::tests::s4b::a_request_that_was_never_sent_is_not_an_unknown_outcome`.
+
+### An upgrade keeps the node working (F-L)
+
+**The defect.** During a check window the window supervisor runs for the
+whole window (30 minutes by default), started by the install or by the
+minute job, whose systemd unit then stays active, so the job does not run
+again (and when it does, a second supervisor exits at once). The jobs beat
+was written only when `generations supervise` returned, so it went stale
+for the whole window: every upgrade took the node out of the list, and an
+upgrade of the primary withdrew it (seen on test instance B: no primary
+from 00:44:10 until the other node took over at 00:46:58).
+
+**The fix.** The window supervisor renews the beat itself while it holds
+the supervisor lock: at its first round and then at least every 20 s
+(`supervisor::BEAT_EVERY`, well inside `[swarm] jobs_within`). A
+supervisor that is dead holds no lock and writes nothing, so the beat still
+means "this node's jobs run". The fix takes effect when the supervisor
+binary is this build or later: during a window the supervisor is the
+rollback target's binary, so the first upgrade from an older build still
+runs the old supervisor (and still loses the beat for that one window).
+
+**"reconciling".** `swarm::changes::report_state` adds it while the node is
+returning or still waits for clones after its return (`AWAITING_FILE`). It
+sets `may_be_primary = false` and does not change `working`: alone it does
+not take a node out of the list; the decider prefers a working node that
+may be primary (`decider::rule`, `allowed`), and keeps or hands over by its
+ordinary rules. On B the withdrawal came from "jobs not running".
+
+**An upgrade of the primary, by design:** the node keeps the role through
+the install and its check window (the writer jobs stop only during the
+install's own steps; a rollback at the window's end stops and starts them
+again). Handing the role over first is the operator's choice: stop the
+node's reporter until the decider names another node. `nucleus generations
+install` on the primary says this before it starts
+(`install::primary_upgrade_note`). Test:
+`flow_it::f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises`.

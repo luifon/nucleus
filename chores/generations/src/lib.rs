@@ -253,6 +253,10 @@ fn run_sync(cli: Cli) -> Result<()> {
             let l = layout(&root, &cfg);
             let p = Production::new(&l, &cfg)?;
             let binary = std::fs::canonicalize(&binary).with_context(|| format!("{}", binary.display()))?;
+            // F-L: what an install does to the swarm's role, said before it.
+            if let nucleus_core::swarm::switch::NodeRole::Primary { term } = nucleus_core::swarm::switch::role_now(&root) {
+                println!("{}", install::primary_upgrade_note(term));
+            }
             let r = install::install(
                 &l,
                 &cfg,

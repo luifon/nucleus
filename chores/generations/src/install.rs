@@ -737,6 +737,18 @@ pub fn abort_preparing(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn) -> R
 
 /// The rollback target answers `generations protocol` with this build's
 /// supervisor protocol.
+/// F-L: what an install on the swarm's primary does to the role, by
+/// design: the node keeps it (the window supervisor renews the jobs beat for
+/// the whole check window; the writer jobs stop only for the install's own
+/// steps). Handing the role over first is the operator's choice.
+pub fn primary_upgrade_note(term: u64) -> String {
+    format!(
+        "this node is the swarm's primary (term {term}): it keeps the role through this install and its check window \
+         (the window supervisor keeps its jobs beat fresh; the writer jobs stop only while the install runs). \
+         To hand the role over first, stop this node's reporter until the decider names another node."
+    )
+}
+
 /// F-A2 (takeover acceptance preparation): when `supervisor/nucleus` is
 /// missing, make it the known-good generation's binary (else the installed
 /// one's) when that binary speaks this build's supervisor protocol. The
