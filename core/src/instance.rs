@@ -1035,9 +1035,7 @@ pub fn swarm_warnings(root: &Path, swarm: &crate::config::SwarmConfig) -> Vec<St
         out.push("NUCLEUS_PUBLIC_URL is not set (or not an http(s) address): the swarm's notices go without their dashboard link".into());
     }
     // F-R: what a return needs to prepare the bot's databases.
-    if let Err(e) = crate::swarm::base_schema::bot_module(root)
-        .and_then(|_| crate::swarm::base_schema::whatsapp_node(root, swarm).map(|_| ()))
-    {
+    if let Err(e) = crate::swarm::base_schema::tool_check(root, swarm) {
         out.push(format!("a return cannot be compared: {e:#}"));
     }
     if let Err(e) = crate::swarm::clone::tool(swarm) {

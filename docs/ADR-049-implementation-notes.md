@@ -15032,9 +15032,9 @@ for any database makes the return persistently uncertain"), whose tests
 rows of one database can depend on another's. What made last night's
 returns uncertain was the tool failure, which is now an error, not missing
 evidence. A per-database rule needs a design decision against F8.
-No needs-you line is written for the tool failure: the swarm's operator
-alerts are a closed wire list (`AlertKind`), so the cause is in the
-reporter's log and the instance check.
+The first form wrote no needs-you line for the tool failure, so a return
+could stay stuck with no bound and no notice; see "A return stuck on the
+bot's schema tool" (review M3) below.
 
 ### Tests of the acceptance preparation fixes
 
@@ -15159,3 +15159,63 @@ Tests: `flow_it::m2_the_beat_during_a_window_needs_the_supervisors_progress`
 and dc1aa93's test now runs the generated job's own command with a
 supervisor that runs 30 s: the job ends at once and the supervisor goes on
 (`deploy::units::tests::f_l_the_supervisor_job_never_supervises_in_its_own_process`).
+
+### A return stuck on the bot's schema tool (M3)
+
+**The defect.** F-R made a schema tool that cannot run a retried error,
+never an uncertain base. Nothing bounded the retries: a node without the
+bot's runner, Node.js or module stayed "may not be primary: reconciling"
+for good, with only a log line; and a loader or native-module failure (a
+better-sqlite3 ABI mismatch after a Node.js upgrade) ended with a non-zero
+status and was still recorded as a failed migration (an uncertain base),
+the class F-R meant to remove.
+
+**The fix.**
+- The cause is a closed list (`base_schema::ToolCause`: module, runner,
+  Node.js, start, loader), each with code-owned words and the command that
+  repairs it ('npm ci' in messaging/whatsapp; `[swarm] whatsapp_node_bin`;
+  'git checkout -- messaging/whatsapp/src/migrate_copy.ts'; then 'nucleus
+  instance check').
+- The module (`migrate_copy.ts`) ends with status 3 for a failed migration
+  and 4 when a native module or the runtime does not load
+  (`isToolFailure`); the Rust side makes the base uncertain only for status
+  3. Any other status or a signal (a loader that crashes before the
+  module's handler) is the tool's: `ToolCause::Loader`.
+- Each return step records a tool failure in
+  `memory/swarm/return-tool.json` (the cause and its first time; another
+  cause starts its own time) and clears it when a step gets past it
+  (`base_schema::note_step`). After `TOOL_BOUND` (15 minutes) the needs-you
+  list has **one** line (`Pending::ReturnTool`, source "return tool"):
+  "this node's return has waited N min: <cause>; it stays returning and may
+  not be primary → <repair>". Unlike the other swarm lines (whose problems
+  have their own notices), the daily message carries it
+  (`needs_you::RETURN_TOOL_ROUTE`). It goes when a step succeeds.
+- The swarm's start check (the reporter's start) and `nucleus instance
+  check` name the missing piece and its repair before any return needs it
+  (`base_schema::tool_check`: the module, the runner, Node.js).
+
+**From where the module runs, and why that is the bot's own trust.** The
+step runs `<node> --import <ws>/messaging/whatsapp/node_modules/tsx/dist/loader.mjs
+<ws>/messaging/whatsapp/src/migrate_copy.ts <db> <private copy>` from the
+package folder, as the workspace user, with that user's environment. That
+is exactly how the bot runs (`npm start` = tsx over `src/`, from the
+working tree, with the same `node_modules` and the same Node.js, recorded
+by the bot in `memory/swarm/whatsapp-node-path` or set by
+`[swarm] whatsapp_node_bin`): whatever can change those files can already
+change the bot, which runs with the same user and more (its device
+credentials). The arguments are a fixed database name and a path the
+module refuses unless it is in `memory/swarm/return-base/schema/`; nothing
+from the copied database reaches argv or a shell. The one difference from
+the bot is version skew: a generation's Rust binary runs the working
+tree's TypeScript, not a copy pinned to the generation, and a change there
+takes effect at the next return without a bot restart. That is the same
+skew the bot itself has against an installed generation (it runs from the
+working tree too); pinning both to the generation is a change of how the
+bot is installed, not of this step, and is not made here.
+
+Tests: `swarm::base_schema::m3_tests::m3_a_stuck_return_gets_one_line_after_the_bound`
+(the start check, the bound, one line with the repair, the first time
+kept, a new cause, cleared by a step),
+`m3_a_loader_failure_is_the_tools_not_the_migrations` (statuses 1 and 4
+are the tool's, 3 a failed migration), TypeScript
+`migrate_copy.test.ts` (`isToolFailure`).

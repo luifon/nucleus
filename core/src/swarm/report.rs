@@ -464,7 +464,12 @@ async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::N
     }
     let sender = super::changes::NodeSender { clients };
     let max = (local.cfg.reconcile_rate.max(1) as usize) * 2;
-    match super::changes::step(ws, local, &sender, max).await {
+    let r = super::changes::step(ws, local, &sender, max).await;
+    // Review M3: a return that fails on a tool that cannot run is recorded;
+    // past `base_schema::TOOL_BOUND` the needs-you list names it, and a
+    // step that gets past it clears it.
+    super::base_schema::note_step(ws, r.as_ref().err().and_then(super::base_schema::tool_cause), chrono::Utc::now().timestamp_millis());
+    match r {
         Ok(super::changes::Stepped::Ended) => {
             log.write("the return step", Ok(()));
             eprintln!("{} swarm report: the return ended; the next clone is accepted", chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
@@ -491,7 +496,8 @@ pub async fn run(ws: &Path) -> Result<()> {
     let t = local.cfg.timing()?;
     super::base_schema::whatsapp_node(ws, &local.cfg).context("Swarm WhatsApp schema Node.js")?;
     // F-R: the start check names what a return will need and lacks.
-    if let Err(e) = super::base_schema::bot_module(ws) {
+    // Review M3: with the cause and the command that repairs it.
+    if let Err(e) = super::base_schema::tool_check(ws, &local.cfg) {
         eprintln!("swarm report: warning: a return cannot be compared: {e:#}");
     }
     // Review H1/L5: every database in memory/ (also those the bot creates)

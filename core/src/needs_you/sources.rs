@@ -1083,6 +1083,30 @@ impl Source for StartProblems {
     }
 }
 
+/// Review M3: one line while this node's return has failed for at least
+/// the bound on a schema tool that cannot run.
+pub struct ReturnTool {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for ReturnTool {
+    fn name(&self) -> &'static str {
+        "return tool"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        let now = chrono::Utc::now().timestamp_millis();
+        Ok(crate::swarm::base_schema::stuck_past_bound(&self.workspace_root, now)
+            .map(|(s, age)| {
+                let since = chrono::DateTime::from_timestamp_millis(s.since_wall).map(|t| t.to_rfc3339()).unwrap_or_default();
+                Entry::new(Pending::ReturnTool { cause: s.cause, minutes: (age.as_secs() / 60) as i64 }).since(since)
+            })
+            .into_iter()
+            .collect())
+    }
+}
+
 /// S13: one line per problem, including one private-network key expiry item.
 pub struct SwarmProblems { pub workspace_root: PathBuf }
 #[async_trait::async_trait]

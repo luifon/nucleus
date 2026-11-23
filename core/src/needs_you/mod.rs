@@ -35,6 +35,11 @@ use serde::Serialize;
 /// dashboard shows, in characters, after the secret filter.
 pub const SOURCE_TEXT_CHARS: usize = 280;
 
+/// Review M3: the route of the return-tool line, which (unlike the other
+/// swarm lines, whose problems have their own notices) the daily message
+/// carries too.
+pub const RETURN_TOOL_ROUTE: &str = "/swarm?return-tool";
+
 /// What kind of thing waits. The dashboard groups and labels lines by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
@@ -251,6 +256,10 @@ pub enum Pending {
     /// failed on it (`runner::start_problems`).
     StartProblem { cause: crate::runner::StartError, count: u64 },
     Swarm { state: String },
+    /// Review M3: this node's return has failed for at least
+    /// `swarm::base_schema::TOOL_BOUND` because the bot's schema tool
+    /// cannot run (one line, until a step gets past it).
+    ReturnTool { cause: crate::swarm::base_schema::ToolCause, minutes: i64 },
 }
 
 /// A line's code-written parts.
@@ -291,7 +300,7 @@ impl Pending {
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
             Pending::ModelPin { .. } => Kind::ModelPin,
             Pending::ModelFallback { .. } => Kind::ModelFallback,
-            Pending::Swarm { .. } => Kind::Swarm,
+            Pending::Swarm { .. } | Pending::ReturnTool { .. } => Kind::Swarm,
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
             Pending::UnownedTranscripts { .. } => Kind::UnownedTranscripts,
@@ -514,6 +523,15 @@ impl Pending {
                 format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
+            Pending::ReturnTool { cause, minutes } => Written {
+                numbered: false,
+                ..w(
+                    0,
+                    format!("this node's return has waited {minutes} min: {}; it stays returning and may not be primary", cause.words()),
+                    cause.repair().into(),
+                    RETURN_TOOL_ROUTE.into(),
+                )
+            },
             Pending::Swarm { ref state } => Written {
                 numbered: false, ..w(0, state.clone(), "open the swarm page on the primary and review this node".into(), "/swarm".into())
             },
@@ -786,6 +804,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::LearnerSkipped { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::UnownedTranscripts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::StartProblems { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::ReturnTool { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -821,6 +840,7 @@ mod tests {
                 "skipped learner windows",
                 "unowned session transcripts",
                 "session start problems",
+                "return tool",
                 "job applications"
             ]
         );

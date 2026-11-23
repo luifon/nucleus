@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { migratePrivateCopy } from "./migrate_copy.js";
+import { isToolFailure, migratePrivateCopy } from "./migrate_copy.js";
 
 test("the schema-only module uses the owners on a private copy and never opens a live database", { timeout: 5000 }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "schema-copy-"));
@@ -25,4 +25,12 @@ test("the schema-only module uses the owners on a private copy and never opens a
     assert.equal(fs.existsSync(path.join(root, "memory/whatsapp.db")), false);
     assert.throws(() => migratePrivateCopy("other.db", path.join(dir, "other.db")), /no WhatsApp owning schema/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a native module that does not load is the tool's failure, a migration error is not (review M3)", () => {
+  assert.equal(isToolFailure(Object.assign(new Error("dlopen failed"), { code: "ERR_DLOPEN_FAILED" })), true);
+  assert.equal(isToolFailure(new Error("was compiled against a different Node.js version using NODE_MODULE_VERSION 115")), true);
+  assert.equal(isToolFailure(new Error("Could not locate the bindings file")), true);
+  assert.equal(isToolFailure(new Error("SqliteError: no such column: status")), false);
+  assert.equal(isToolFailure(new Error("schema-only migration requires a private copy in the return folder")), false);
 });

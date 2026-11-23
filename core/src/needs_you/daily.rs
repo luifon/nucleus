@@ -206,7 +206,9 @@ pub async fn tick<Tz: TimeZone>(
     let mut list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
     // S13: swarm problems have their own once-per-problem notices. Their
     // dashboard entries must not become a second, daily notification path.
-    list.lines.retain(|line| !matches!(line.kind, super::Kind::Swarm | super::Kind::SwarmReturn));
+    // Review M3: the return-tool line has no notice, so the daily message
+    // carries it.
+    list.lines.retain(|line| !matches!(line.kind, super::Kind::Swarm | super::Kind::SwarmReturn) || line.route == super::RETURN_TOOL_ROUTE);
     list.unreadable.retain(|name| name != "swarm" && name != "node returns");
     if !list.unreadable.is_empty() {
         let since = crate::chore_state::watermark(workspace_root, UNREADABLE_SINCE_KEY).await?;

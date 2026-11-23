@@ -131,15 +131,125 @@ pub fn whatsapp_node(ws: &Path, config: &crate::config::SwarmConfig) -> Result<P
 
 /// F-R: the return's schema step for the bot's databases could not run (its
 /// runner or module is missing, or the process could not start): an error
-/// the return retries and reports, never an uncertain base.
+/// the return retries and reports, never an uncertain base. Review M3: the
+/// cause is one of a closed list, each with the command that repairs it.
 #[derive(Debug)]
-pub struct ToolUnavailable(pub String);
+pub struct ToolUnavailable {
+    pub cause: ToolCause,
+    pub detail: String,
+}
+impl ToolUnavailable {
+    fn new(cause: ToolCause, detail: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(ToolUnavailable { cause, detail: detail.into() })
+    }
+}
 impl std::fmt::Display for ToolUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the return's schema step for the bot's databases cannot run: {}", self.0)
+        write!(f, "the return's schema step for the bot's databases cannot run: {}; repair: {}", self.detail, self.cause.repair())
     }
 }
 impl std::error::Error for ToolUnavailable {}
+
+/// Review M3: why the bot's schema tool cannot run, a closed list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolCause {
+    /// `messaging/whatsapp/src/migrate_copy.ts` is missing.
+    Module,
+    /// The bot's runner (`node_modules/tsx`) is not installed.
+    Runner,
+    /// No Node.js for the bot was found.
+    Node,
+    /// The process could not start.
+    Start,
+    /// The module did not load: the runner or a native module failed
+    /// before any migration ran (an ABI mismatch after a Node.js upgrade).
+    Loader,
+}
+
+impl ToolCause {
+    /// The cause in a few code-owned words.
+    pub fn words(self) -> &'static str {
+        match self {
+            ToolCause::Module => "the bot's schema module messaging/whatsapp/src/migrate_copy.ts is missing",
+            ToolCause::Runner => "the bot's runner (messaging/whatsapp/node_modules/tsx) is not installed",
+            ToolCause::Node => "no Node.js for the bot was found",
+            ToolCause::Start => "the bot's Node.js could not be started",
+            ToolCause::Loader => "the bot's schema module did not load (its runner or a native module failed)",
+        }
+    }
+
+    /// The command that repairs it (command names in single quotes).
+    pub fn repair(self) -> &'static str {
+        match self {
+            ToolCause::Module => "restore it from the checkout ('git checkout -- messaging/whatsapp/src/migrate_copy.ts'), then run 'nucleus instance check'",
+            ToolCause::Runner | ToolCause::Loader => "run 'npm ci' in messaging/whatsapp, then 'nucleus instance check'",
+            ToolCause::Node | ToolCause::Start => "set [swarm] whatsapp_node_bin in nucleus.toml to the bot's Node.js, then run 'nucleus instance check'",
+        }
+    }
+}
+
+/// Review M3: how long a return may fail on a tool that cannot run before
+/// the operator gets the needs-you line.
+pub const TOOL_BOUND: Duration = Duration::from_secs(15 * 60);
+
+/// The record of a return that fails on a tool that cannot run.
+pub const TOOL_FILE: &str = "memory/swarm/return-tool.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolStuck {
+    pub cause: ToolCause,
+    /// Wall clock (ms) of the first failure on this cause.
+    pub since_wall: i64,
+}
+
+/// The cause of `e` when it is a tool that cannot run.
+pub fn tool_cause(e: &anyhow::Error) -> Option<ToolCause> {
+    e.chain().find_map(|c| c.downcast_ref::<ToolUnavailable>()).map(|t| t.cause)
+}
+
+/// After a return step: a failure on a tool that cannot run is recorded
+/// (its first time kept while the cause stays), anything else clears it.
+pub fn note_step(ws: &Path, cause: Option<ToolCause>, now_wall: i64) {
+    let path = ws.join(TOOL_FILE);
+    match cause {
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+        Some(cause) => {
+            let since_wall = match stuck(ws) {
+                Some(s) if s.cause == cause => s.since_wall,
+                _ => now_wall,
+            };
+            if let Ok(b) = serde_json::to_vec(&ToolStuck { cause, since_wall }) {
+                if let Err(e) = super::role::write_private(&path, &b) {
+                    tracing::warn!(err = %format!("{e:#}"), "swarm return: the tool record was not written");
+                }
+            }
+        }
+    }
+}
+
+/// The recorded failure, if any.
+pub fn stuck(ws: &Path) -> Option<ToolStuck> {
+    serde_json::from_slice(&std::fs::read(ws.join(TOOL_FILE)).ok()?).ok()
+}
+
+/// The recorded failure once it has lasted [`TOOL_BOUND`] (the needs-you
+/// line), with its age.
+pub fn stuck_past_bound(ws: &Path, now_wall: i64) -> Option<(ToolStuck, Duration)> {
+    let s = stuck(ws)?;
+    let age = Duration::from_millis(now_wall.saturating_sub(s.since_wall).max(0) as u64);
+    (age >= TOOL_BOUND).then_some((s, age))
+}
+
+/// Review M3: what a return needs for the bot's databases, checked without
+/// running anything (the swarm's start check and `nucleus instance check`).
+pub fn tool_check(ws: &Path, config: &crate::config::SwarmConfig) -> Result<()> {
+    bot_module(ws)?;
+    whatsapp_node(ws, config).map_err(|e| ToolUnavailable::new(ToolCause::Node, format!("{e:#}")))?;
+    Ok(())
+}
 
 /// The bot's package folder, its runner's loader and the schema module, or
 /// why they are missing (F-R; also named by `nucleus instance check`).
@@ -152,21 +262,21 @@ pub fn bot_module(ws: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let script = package.join("src/migrate_copy.ts");
     let loader = package.join("node_modules/tsx/dist/loader.mjs");
     if !script.is_file() {
-        return Err(anyhow::Error::new(ToolUnavailable(format!("{} is missing", script.display()))));
+        return Err(ToolUnavailable::new(ToolCause::Module, format!("{} is missing", script.display())));
     }
     if !loader.is_file() {
-        return Err(anyhow::Error::new(ToolUnavailable(format!(
-            "the bot's runner {} is missing; run `npm ci` in {}",
-            loader.display(),
-            package.display()
-        ))));
+        return Err(ToolUnavailable::new(ToolCause::Runner, format!("the bot's runner {} is missing; run `npm ci` in {}", loader.display(), package.display())));
     }
     // The module runs its work only when it is the main module, decided by
     // its real path: give it that path (a linked folder would make it a
     // silent no-op).
-    let script = script.canonicalize().map_err(|e| anyhow::Error::new(ToolUnavailable(format!("{}: {e}", script.display()))))?;
+    let script = script.canonicalize().map_err(|e| ToolUnavailable::new(ToolCause::Module, format!("{}: {e}", script.display())))?;
     Ok((package, loader, script))
 }
+
+/// The module's exit status for a failed migration (`migrate_copy.ts`):
+/// only this one makes the base uncertain; any other failure is the tool's.
+pub const MIGRATION_FAILED_EXIT: i32 = 3;
 
 pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usize> {
     if let Some(schema) = schema(db) {
@@ -185,7 +295,7 @@ pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usi
     // which the return retries and reports, never an uncertain base.
     let (package, loader, script) = bot_module(ws)?;
     let config = super::role::Local::load(ws).map(|local| local.cfg).unwrap_or_default();
-    let node = whatsapp_node(ws, &config).map_err(|e| anyhow::Error::new(ToolUnavailable(format!("{e:#}"))))?;
+    let node = whatsapp_node(ws, &config).map_err(|e| ToolUnavailable::new(ToolCause::Node, format!("{e:#}")))?;
     let mut command = tokio::process::Command::new(node);
     command
         .arg("--import")
@@ -199,16 +309,16 @@ pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usi
     let result = command
         .output()
         .await
-        .map_err(|e| anyhow::Error::new(ToolUnavailable(format!("starting the bot's schema module: {e}"))))?;
-    anyhow::ensure!(
-        result.status.success(),
-        "the bot schema migration failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-            .chars()
-            .take(400)
-            .collect::<String>()
-    );
-    Ok(0)
+        .map_err(|e| ToolUnavailable::new(ToolCause::Start, format!("starting the bot's schema module: {e}")))?;
+    let stderr = || String::from_utf8_lossy(&result.stderr).chars().take(400).collect::<String>();
+    // Review M3: only the module's own "migration failed" status makes the
+    // base uncertain; a loader or native-module failure (any other status,
+    // or a signal) is a tool that cannot run.
+    match result.status.code() {
+        Some(0) => Ok(0),
+        Some(MIGRATION_FAILED_EXIT) => anyhow::bail!("the bot schema migration failed: {}", stderr()),
+        other => Err(ToolUnavailable::new(ToolCause::Loader, format!("the module ended with {} before any migration ran: {}", other.map_or("a signal".to_string(), |c| format!("status {c}")), stderr()))),
+    }
 }
 
 async fn normalize(
@@ -391,6 +501,81 @@ mod f_r_tests {
         };
         assert!(e.contains("cannot run") && e.contains("npm ci"), "{e}");
         assert!(!failed(&ws, "whatsapp.db").exists(), "no failed mark: the next step tries again");
+    }
+}
+
+#[cfg(test)]
+mod m3_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Review M3: a return that fails on a tool that cannot run gets ONE
+    /// needs-you line after the bound, naming the cause and the command
+    /// that repairs it; a step that gets past it clears the line. The start
+    /// check names the missing piece before any return needs it.
+    #[tokio::test]
+    async fn m3_a_stuck_return_gets_one_line_after_the_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path();
+        std::fs::create_dir_all(ws.join("memory/swarm")).unwrap();
+        // The start check (and `nucleus instance check`, which calls it):
+        // the runner is missing in a package without node_modules.
+        let pkg = ws.join("messaging/whatsapp/src");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("migrate_copy.ts"), "").unwrap();
+        let e = tool_check(ws, &Default::default()).unwrap_err();
+        assert_eq!(tool_cause(&e), Some(ToolCause::Runner));
+        assert!(format!("{e:#}").contains("'npm ci'"), "{e:#}");
+        let source = crate::needs_you::sources::ReturnTool { workspace_root: ws.to_path_buf() };
+        use crate::needs_you::Source;
+        let t0 = chrono::Utc::now().timestamp_millis() - 10 * 60 * 1000;
+        note_step(ws, Some(ToolCause::Runner), t0);
+        assert!(source.pending().await.unwrap().is_empty(), "within the bound: no line yet");
+        // The same cause again keeps its first time; past the bound, one line.
+        note_step(ws, Some(ToolCause::Runner), t0 + 60_000);
+        assert_eq!(stuck(ws).unwrap().since_wall, t0);
+        note_step(ws, Some(ToolCause::Runner), t0 - 6 * 60 * 1000);
+        let rec = stuck(ws).unwrap();
+        assert_eq!(rec.since_wall, t0, "the first time is kept");
+        std::fs::write(ws.join(TOOL_FILE), serde_json::to_vec(&ToolStuck { cause: ToolCause::Runner, since_wall: t0 - 6 * 60 * 1000 }).unwrap()).unwrap();
+        let lines = source.pending().await.unwrap();
+        assert_eq!(lines.len(), 1);
+        let text = lines[0].pending.line().text;
+        assert!(text.contains("tsx") && text.contains("'npm ci'") && text.contains("may not be primary"), "{text}");
+        assert_eq!(lines[0].pending.line().route, crate::needs_you::RETURN_TOOL_ROUTE, "the daily message carries it");
+        // Another cause starts its own time.
+        note_step(ws, Some(ToolCause::Node), t0 + 1);
+        assert_eq!(stuck(ws).unwrap(), ToolStuck { cause: ToolCause::Node, since_wall: t0 + 1 });
+        // A step that gets past it clears it.
+        note_step(ws, None, t0 + 2);
+        assert!(stuck(ws).is_none());
+        assert!(source.pending().await.unwrap().is_empty());
+    }
+
+    /// Review M3, the classification gap: a module that ends before any
+    /// migration ran (a loader crash, a native module of another Node.js
+    /// ABI: any status but the module's own "migration failed" 3) is a tool
+    /// that cannot run, never an uncertain base; status 3 is a failed
+    /// migration.
+    #[tokio::test]
+    async fn m3_a_loader_failure_is_the_tools_not_the_migrations() {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../messaging/whatsapp").canonicalize().unwrap();
+        for (status, tool) in [(1, true), (4, true), (MIGRATION_FAILED_EXIT, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let ws = d.path().canonicalize().unwrap();
+            let pkg = ws.join("messaging/whatsapp");
+            std::fs::create_dir_all(pkg.join("node_modules/tsx/dist")).unwrap();
+            std::fs::write(pkg.join("node_modules/tsx/dist/loader.mjs"), "").unwrap();
+            std::os::unix::fs::symlink(checkout.join("src"), pkg.join("src")).unwrap();
+            let node = ws.join("fake-node");
+            std::fs::write(&node, format!("#!/bin/sh\necho 'Error: NODE_MODULE_VERSION 115' >&2\nexit {status}\n")).unwrap();
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(ws.join("nucleus.toml"), format!("[swarm]\nwhatsapp_node_bin = \"{}\"\n", node.display())).unwrap();
+            let private = ws.join("memory/swarm/return-base/schema/current-whatsapp.db");
+            std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+            let e = migrate_copy(&ws, "whatsapp.db", &private).await.unwrap_err();
+            assert_eq!(tool_cause(&e), if tool { Some(ToolCause::Loader) } else { None }, "status {status}: {e:#}");
+        }
     }
 }
 

@@ -23,9 +23,22 @@ export function migratePrivateCopy(name: string, filename: string): void {
   } else throw new Error("no WhatsApp owning schema for this database");
 }
 
+/** A failure of the runtime or a native module, not of a migration. */
+export function isToolFailure(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "";
+  return /ERR_DLOPEN_FAILED|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/.test(code) || /NODE_MODULE_VERSION|bindings file|was compiled against a different Node\.js version/.test(String(error));
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     if (process.argv.length !== 4) throw new Error("schema-only migration expects database and private-copy path");
     migratePrivateCopy(process.argv[2], process.argv[3]);
-  } catch (error) { console.error(String(error)); process.exitCode = 1; }
+  } catch (error) {
+    console.error(String(error));
+    // Review M3: status 3 is a failed migration (the Rust side then makes
+    // the base uncertain). A native module that does not load (an ABI
+    // mismatch after a Node.js upgrade, a missing build) is the tool's
+    // failure: status 4, as is anything that ends before this handler.
+    process.exitCode = isToolFailure(error) ? 4 : 3;
+  }
 }
