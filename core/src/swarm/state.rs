@@ -414,7 +414,7 @@ pub fn discard_local(ws: &Path, local: &Local) -> Result<()> {
     // The uncertain mark (a comparison without a certain base) belongs to
     // the return discarded here: left behind, it made the next return
     // uncertain.
-    for f in [RETURNING_FILE, WROTE_FILE, super::changes::UNCERTAIN_FILE] {
+    for f in [RETURNING_FILE, WROTE_FILE, super::changes::UNCERTAIN_FILE, super::changes::RETURN_SENT_FILE] {
         match std::fs::remove_file(ws.join(f)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

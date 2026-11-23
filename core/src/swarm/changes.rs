@@ -203,6 +203,11 @@ pub const END_JOURNAL: &str = "memory/swarm/return-end.json";
 /// received into [`COMPARE_DIR`] (the primary's copy), not over the file.
 pub const NEED_COPY_DIR: &str = "memory/swarm/need-copy";
 pub const UNCERTAIN_FILE: &str = "memory/swarm/uncertain.json";
+/// Rule B: this return already sent, held or had refused a record before a
+/// new comparison (a primary change) deleted its records: the return is in
+/// progress and keeps today's handling. Names the return (its start term
+/// and time), so a file left by an earlier return never counts.
+pub const RETURN_SENT_FILE: &str = "memory/swarm/return-sent.json";
 
 /// The promotion manifest is also its journal: unknown is flushed before
 /// snapshotting starts; a finished snapshot replaces it before role admission.
@@ -599,6 +604,22 @@ pub fn base_for(ws: &Path, primary: &str, db: &str) -> Base {
             }
         }
     }
+}
+
+/// The receiving node's bookkeeping after a verified receive of `db` from
+/// `sender` (`nucleus swarm receive`). Only an installed clone is recorded
+/// in `swarm.db clones`: the primary's copy received into [`COMPARE_DIR`]
+/// for a return's comparison is not a clone with the primary, and a
+/// `received` row for it would read as evidence of a shared base (rule B's
+/// "no base at all") and as a received clone (rule A's copy check).
+pub async fn after_receive(ws: &Path, sender: &str, db: &str, term: u64, sha256: &str, into_compare: bool) -> Result<()> {
+    if into_compare {
+        return Ok(());
+    }
+    // Package S10: a database moved aside at the end of a return has its
+    // clone.
+    clone_installed(ws, db);
+    super::store::record(ws, sender, db, "received", term, Some(sha256)).await
 }
 
 /// Whether the next clone of `db` is received as the primary's copy (no
@@ -1247,9 +1268,15 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
     // with no base at all is closed by code before anything is sent: the
     // primary's rows stay, this node's differing rows are kept in one dated
     // file, and one notice is owed. Every other return goes on as before.
-    if !needs_compute(ws).await? && no_base_at_all(ws, &primary).await? {
-        let closed = super::agent::superseded::close_no_base(ws, &local.node, &primary, &returning).await?;
-        tracing::info!(kept = closed.kept, file = ?closed.file, "swarm return: no base at all; the primary's copy stays, this node's differing rows are kept");
+    // The decision waits until every database has the primary's copy: a
+    // record sent before would make the return one in progress.
+    match no_base(ws, &primary).await? {
+        NoBase::Yes => {
+            let closed = super::agent::superseded::close_no_base(ws, &local.node, &primary, &returning).await?;
+            tracing::info!(kept = closed.kept, file = ?closed.file, "swarm return: no base at all; the primary's copy stays, this node's differing rows are kept");
+        }
+        NoBase::Waiting => return Ok(Stepped::Sent { sent: 0, left: counts(ws).await }),
+        NoBase::No => {}
     }
     let rate = local.cfg.reconcile_rate.max(1);
     let pool = super::store::open(ws).await?;
@@ -1398,6 +1425,14 @@ async fn reset_comparison(ws: &Path, local: &Local, wanted: &(String, u64), cont
         }
         let mut connection = super::switch::synchronous_store(ws)?;
         let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Rule B: the records about to be deleted show whether this return
+        // is already in progress; that stays known for the next comparison.
+        let started: i64 = transaction.query_row(STARTED_RECORDS, [], |r| r.get(0))?;
+        if started > 0 {
+            if let Some(r) = super::state::returning(ws)? {
+                super::role::write_private(&ws.join(RETURN_SENT_FILE), &serde_json::to_vec(&(r.since_term, r.at_wall))?)?;
+            }
+        }
         transaction.execute("DELETE FROM change_records", [])?;
         transaction.execute("DELETE FROM return_dbs", [])?;
         transaction.commit()?;
@@ -1414,21 +1449,43 @@ async fn reset_comparison(ws: &Path, local: &Local, wanted: &(String, u64), cont
 ///   the primary's copy);
 /// - `swarm.db clones` has no row with `primary` in either direction (a
 ///   `sent` row is written only after the signed receipt, a `received` row
-///   only after the verified install).
+///   only after the verified install of a clone, never for the primary's
+///   copy received for the comparison, [`after_receive`]).
 /// Partial evidence (one database with a hash base, or any clone record)
 /// keeps today's handling (F8: uncertain, every record for the operator).
 pub async fn no_base_at_all(ws: &Path, primary: &str) -> Result<bool> {
+    Ok(no_base(ws, primary).await? == NoBase::Yes)
+}
+
+/// The records that show a return in progress: sent (answered or
+/// attempted), refused, or held on the primary.
+const STARTED_RECORDS: &str =
+    "SELECT COUNT(*) FROM change_records WHERE answer IS NOT NULL OR attempted_at IS NOT NULL OR refusals > 0 OR state = 'waiting'";
+
+/// Rule B's decision for this return (see [`no_base_at_all`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoBase {
+    /// No base at all, every database compared with the primary's copy:
+    /// closed by code.
+    Yes,
+    /// No evidence of a base so far, and a database still waits for the
+    /// primary's copy: nothing is sent until it arrives.
+    Waiting,
+    /// Evidence of a base, or a return already in progress: today's
+    /// handling.
+    No,
+}
+
+/// Rule B: whether this return has no base at all with `primary`, or may
+/// have once the primary's copies have arrived.
+pub async fn no_base(ws: &Path, primary: &str) -> Result<NoBase> {
     let pool = super::store::open(ws).await?;
     let r = async {
         let bases: Vec<String> = sqlx::query_scalar("SELECT base FROM return_dbs").fetch_all(&pool).await?;
-        if bases.is_empty() || bases.iter().any(|b| b != "primary-copy") {
+        if bases.is_empty() || bases.iter().any(|b| b != "primary-copy" && b != "none") {
             return anyhow::Ok(false);
         }
-        let started: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM change_records WHERE answer IS NOT NULL OR attempted_at IS NOT NULL OR refusals > 0 OR state = 'waiting'",
-        )
-        .fetch_one(&pool)
-        .await?;
+        let started: i64 = sqlx::query_scalar(STARTED_RECORDS).fetch_one(&pool).await?;
         if started > 0 {
             return Ok(false);
         }
@@ -1437,11 +1494,15 @@ pub async fn no_base_at_all(ws: &Path, primary: &str) -> Result<bool> {
     }
     .await;
     pool.close().await;
-    if !r? {
-        return Ok(false);
+    if !r? || super::shared::shared_names().any(|db| ws.join(RETURN_BASE_DIR).join(db).is_file()) {
+        return Ok(NoBase::No);
     }
-    let frozen = super::shared::shared_names().any(|db| ws.join(RETURN_BASE_DIR).join(db).is_file());
-    Ok(!frozen)
+    // A return that sent records before a primary change is in progress.
+    let sent_before = std::fs::read(ws.join(RETURN_SENT_FILE)).ok().and_then(|b| serde_json::from_slice::<(u64, i64)>(&b).ok());
+    if sent_before.is_some() && sent_before == super::state::returning(ws)?.map(|r| (r.since_term, r.at_wall)) {
+        return Ok(NoBase::No);
+    }
+    Ok(if needs_compute(ws).await? { NoBase::Waiting } else { NoBase::Yes })
 }
 
 /// Whether a shared database still has no comparison in this return.
@@ -1481,6 +1542,7 @@ async fn supersede(ws: &Path, local: &Local) -> Result<u64> {
     let _ = std::fs::remove_dir_all(ws.join(NEED_COPY_DIR));
     super::state::end_return_locked(ws, local)?;
     let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
+    let _=std::fs::remove_file(ws.join(RETURN_SENT_FILE));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context-v2.json"));
     tracing::info!(closed = n, "swarm return: named while returning; open records superseded, the return ended");
@@ -1661,6 +1723,7 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
     std::fs::remove_file(&jpath)?;
     prune_returned(ws, local);
     let _=std::fs::remove_file(ws.join(UNCERTAIN_FILE));
+    let _=std::fs::remove_file(ws.join(RETURN_SENT_FILE));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context.json"));
     let _=std::fs::remove_file(ws.join("memory/swarm/return-context-v2.json"));
     Ok(true)

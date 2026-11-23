@@ -309,12 +309,7 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             // Fix round of S4b, F2: the signed result the sender reads.
             receive::record_receipt(ws, &local, &sender, name, &sha256, term, &nonce, r.as_ref().err().map(|e| format!("{e:#}"))).await?;
             r?;
-            if !into_compare {
-                // Package S10: a database moved aside at the end of a return
-                // has its clone.
-                crate::swarm::changes::clone_installed(ws, name);
-            }
-            crate::swarm::store::record(ws, &sender, name, "received", term, Some(&sha256)).await
+            crate::swarm::changes::after_receive(ws, &sender, name, term, &sha256, into_compare).await
         }
         Cmd::Mark => match crate::swarm::state::admit_write(ws) {
             Ok(()) => Ok(()),

@@ -16422,3 +16422,50 @@ Tests:
   reporter writes the record and reports working, and after the stable
   period the decider names it.
 - **Never run genesis on the homelab.**
+
+### The finishing round after the power loss (2026-11-23)
+
+The complete suite had not run on the package's last commit. It found
+three tests of earlier packages failing (the moving-primary return and
+both property tests), and the check of the design against the code found
+two places where rule B did not do what B above says:
+
+- **The decision did not wait for every copy.** While one database still
+  waited for the primary's copy, the records of the databases already
+  compared were sent, so the return was "in progress" before the rule
+  could decide, and it never applied to a node with more than one shared
+  database. Now `changes::no_base` answers `Waiting` while no evidence of
+  a base exists and a copy is still on its way; the step sends nothing
+  until the last copy is there. Test:
+  `no_base_tests::the_decision_waits_until_every_database_has_the_primarys_copy`.
+- **The primary's copy for the comparison was recorded as a clone.**
+  `nucleus swarm receive` wrote a `received` row in `swarm.db clones` for
+  a copy received into `memory/swarm/compare/`, so every return had a
+  clone row with its primary by the time it compared, and rule B never
+  applied (it would also have counted towards rule A's copy check). Only
+  an installed clone is recorded now (`changes::after_receive`, used by
+  the command and by the test transports). Test:
+  `no_base_tests::a_copy_received_for_the_comparison_is_not_clone_evidence`.
+- **A return in progress lost that state at a primary change.** A
+  primary change deletes the return's records for a new comparison, so a
+  return that had already sent records looked new and rule B closed it.
+  The comparison reset now leaves `memory/swarm/return-sent.json` (the
+  return's start term and time, mode 0600; removed when the return ends)
+  when a record had been sent, held or refused; `no_base` keeps today's
+  handling for that return. Test: the existing
+  `s10_tests::the_primary_changes_during_the_return` (it failed on the
+  package's last commit).
+- **The property fixtures.** The two-node property's simulated clones now
+  leave the `clones` rows a real clone leaves (the receiver's row; the
+  sender's only with a confirmed receipt). In the three-node property,
+  node B (primary in term 2, fed by A's clones) returns to C, with which
+  it never exchanged a clone: under rule B that is a return with no base
+  at all, so its rows go to the file. The property is about returns with
+  a base, so its fixture records an earlier clone between every pair, as
+  the design said for the older tests.
+- Smaller additions: genesis allowed when the other node reports
+  `missing`; the manifest limit (`copy::may_fetch`); the dashboard's
+  `copy_word`.
+
+No schema, unit template or wire change; the marker is a file.
+

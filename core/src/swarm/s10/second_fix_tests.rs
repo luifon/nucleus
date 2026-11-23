@@ -957,10 +957,9 @@ impl super::super::clone::Transfer for VerifiedFiles {
         .await?;
         super::super::receive::record_receipt(ws, &local, &from, db, sha, term, nonce, None)
             .await?;
-        if !into_compare {
-            changes::clone_installed(ws, db);
-        }
-        Ok(())
+        // The receiving side's bookkeeping, as `nucleus swarm receive` does
+        // it (an installed clone is recorded in `swarm.db clones`).
+        changes::after_receive(ws, &from, db, term, sha, into_compare).await
     }
     async fn confirm(&self, peer: &str, db: &str, sha: &str, nonce: &str) -> anyhow::Result<()> {
         if std::mem::take(&mut *self.lose.lock().unwrap()) {
@@ -1262,6 +1261,16 @@ async fn three_node_history(seed: u64) {
     }
     verified_clone(&paths, &names, 0, 1, seed % 2 == 0).await;
     verified_clone(&paths, &names, 0, 2, false).await;
+    // Every pair of nodes once exchanged a clone in an earlier term: the
+    // returns here have evidence of a shared base (the rare cases, rule B,
+    // a return with no base at all, has its own tests in no_base_tests).
+    for (i, ws) in paths.iter().enumerate() {
+        for (j, peer) in names.iter().enumerate() {
+            if i != j {
+                super::super::store::record(ws, peer, "tasks.db", "received", 0, None).await.unwrap();
+            }
+        }
+    }
     let mut tokens = Vec::new();
     let mut tasks = Vec::new();
     let mut sent_tokens = Vec::new();

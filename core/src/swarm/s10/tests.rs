@@ -994,6 +994,18 @@ impl super::agent::Runner for NoRunner {
     }
 }
 
+/// The rows a clone leaves in `swarm.db clones` in production: the
+/// receiver's `received` row after its verified install, and the sender's
+/// `sent` row once the receipt confirmed it (rule B reads them as evidence
+/// of a shared base).
+async fn clone_rows(from: &Path, to: &Path, db: &str, term: u64, confirmed: bool) {
+    let (from_name, to_name) = (Local::load(from).unwrap().node, Local::load(to).unwrap().node);
+    super::store::record(to, &from_name, db, "received", term, Some("x")).await.unwrap();
+    if confirmed {
+        super::store::record(from, &to_name, db, "sent", term, Some("x")).await.unwrap();
+    }
+}
+
 /// A small seeded generator (no outside crate).
 struct Lcg(u64);
 impl Lcg {
@@ -1043,6 +1055,7 @@ async fn property_run(seed: u64, ops: usize) {
         let kept = from.join(super::clone::SENT_DIR).join(names[1]);
         std::fs::create_dir_all(&kept).unwrap();
         std::fs::copy(from.join("memory").join(db), kept.join(db)).unwrap();
+        clone_rows(from, to, db, term, true).await;
     }
     record_take_over(&paths[primary]);
     let mut rng = Lcg(seed);
@@ -1110,6 +1123,8 @@ async fn property_run(seed: u64, ops: usize) {
                                 std::fs::create_dir_all(&kept).unwrap();
                                 std::fs::copy(from.join("memory").join(db), kept.join(db)).unwrap();
                                 changes::clone_installed(p, db);
+                                let term = role::load(from).ok().flatten().and_then(|s| role::verified(&Local::load(from).unwrap(), &s).ok()).map(|a| a.term).unwrap_or(1);
+                                clone_rows(from, p, db, term, true).await;
                             }
                         }
                     }
@@ -1146,9 +1161,11 @@ async fn property_run(seed: u64, ops: usize) {
                 for db in ["whatsapp.db", "tasks.db"] {
                     fold(&p.join("memory").join(db)).await;
                     std::fs::copy(p.join("memory").join(db), paths[other].join("memory").join(db)).unwrap();
-                    let dir = if rng.next(3) == 0 { p.join(super::clone::SENT_DIR).join(names[other]).join(super::clone::UNCONFIRMED_DIR) } else { p.join(super::clone::SENT_DIR).join(names[other]) };
+                    let lost = rng.next(3) == 0;
+                    let dir = if lost { p.join(super::clone::SENT_DIR).join(names[other]).join(super::clone::UNCONFIRMED_DIR) } else { p.join(super::clone::SENT_DIR).join(names[other]) };
                     std::fs::create_dir_all(&dir).unwrap();
                     std::fs::copy(p.join("memory").join(db), dir.join(db)).unwrap();
+                    clone_rows(p, &paths[other], db, term, !lost).await;
                 }
             }
             4 if state::returning(&paths[other]).unwrap().is_none() => {

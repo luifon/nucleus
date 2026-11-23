@@ -154,3 +154,81 @@ async fn no_differing_row_means_no_file_and_no_notice() {
     .await
     .expect("time limit");
 }
+
+/// Rule B waits until every database has the primary's copy: while one
+/// copy is still on its way, the records of the databases already compared
+/// are not sent (a sent record would make the return "in progress" and the
+/// rule could no longer close it). Once the last copy is there, the rule
+/// closes the return.
+#[tokio::test]
+async fn the_decision_waits_until_every_database_has_the_primarys_copy() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let pair = no_base_pair(false).await;
+        let (p, q) = (pair.p.path(), pair.q.path());
+        // A second shared database on both nodes; its copy from Q has not
+        // arrived yet.
+        schema_into(p, "whatsapp.db").await;
+        std::fs::copy(p.join("memory/whatsapp.db"), q.join("memory/whatsapp.db")).unwrap();
+        record_take_over(q);
+        let local = pair.p_local();
+        let sender = direct(&pair);
+        let first = changes::step(p, &local, &sender, 100).await.unwrap();
+        assert!(changes::wants_copy(p, "whatsapp.db"), "the copy of whatsapp.db is asked for");
+        assert!(sender.sent.lock().unwrap().is_empty(), "nothing is sent while a copy is missing: {first:?}");
+        assert!(stale_files(p).is_empty());
+        // The last copy arrives: the rule closes the return.
+        std::fs::copy(q.join("memory/whatsapp.db"), p.join(changes::COMPARE_DIR).join("whatsapp.db")).unwrap();
+        let mut ended = false;
+        for _ in 0..5 {
+            if changes::step(p, &local, &sender, 100).await.unwrap() == Stepped::Ended {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "the return ends by code");
+        assert!(sender.sent.lock().unwrap().is_empty(), "no record is sent");
+        assert_eq!(stale_files(p).len(), 1);
+        assert_eq!(super::super::agent::superseded::owed(p).await.unwrap().len(), 1);
+    })
+    .await
+    .expect("time limit");
+}
+
+/// The primary's copy received into the comparison folder is not a clone
+/// with the primary: the receiving side's bookkeeping (the one the
+/// `nucleus swarm receive` command runs) writes no `clones` row for it, so
+/// it does not count as evidence of a shared base and the rule still
+/// closes the return.
+#[tokio::test]
+async fn a_copy_received_for_the_comparison_is_not_clone_evidence() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let pair = no_base_pair(false).await;
+        let (p, q) = (pair.p.path(), pair.q.path());
+        // The copy has not arrived yet: the first step asks for it.
+        std::fs::remove_file(p.join(changes::COMPARE_DIR).join("tasks.db")).unwrap();
+        let local = pair.p_local();
+        let sender = direct(&pair);
+        changes::step(p, &local, &sender, 100).await.unwrap();
+        assert!(changes::wants_copy(p, "tasks.db"));
+        // It arrives through the receive path.
+        std::fs::copy(q.join("memory/tasks.db"), p.join(changes::COMPARE_DIR).join("tasks.db")).unwrap();
+        let into_compare = changes::wants_copy(p, "tasks.db");
+        changes::after_receive(p, "node-q", "tasks.db", 4, &"ab".repeat(32), into_compare).await.unwrap();
+        assert!(super::super::store::list(p).await.unwrap().is_empty(), "no clone row for a comparison copy");
+        let mut ended = false;
+        for _ in 0..5 {
+            if changes::step(p, &local, &sender, 100).await.unwrap() == Stepped::Ended {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "the return ends by code");
+        assert!(sender.sent.lock().unwrap().is_empty(), "no record is sent");
+        assert_eq!(stale_files(p).len(), 1);
+        // An installed clone (not for the comparison) is recorded.
+        changes::after_receive(p, "node-q", "tasks.db", 4, &"ab".repeat(32), false).await.unwrap();
+        assert_eq!(super::super::store::list(p).await.unwrap().len(), 1);
+    })
+    .await
+    .expect("time limit");
+}

@@ -196,6 +196,16 @@ impl ManifestSource for super::changes::NodeSender<'_> {
     }
 }
 
+/// Whether the copy check may ask the primary's manifest at `now`: at most
+/// once a minute (`last`: the last ask, updated when it may).
+pub fn may_fetch(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    let may = last.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(60));
+    if may {
+        *last = Some(now);
+    }
+    may
+}
+
 /// What one copy check did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checked {

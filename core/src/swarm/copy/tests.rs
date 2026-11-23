@@ -290,6 +290,9 @@ fn genesis_is_refused_on_a_second_node_known_from_the_deciders_answer() {
     store(b.ws.path(), &kd, "node-b", None, 7, &nodes, vec![report("node-a", 9, false, None)]);
     assert!(genesis(b.ws.path(), &l).is_err());
     // A reports missing, or only the decider's placeholder: allowed.
+    store(b.ws.path(), &kd, "node-b", None, 7, &nodes, vec![report("node-a", 9, true, Some(CopyState::Missing))]);
+    assert!(genesis(b.ws.path(), &l).is_ok());
+    std::fs::remove_file(b.ws.path().join(COPY_FILE)).unwrap();
     store(b.ws.path(), &kd, "node-b", None, 7, &nodes, vec![report("node-a", 0, false, None)]);
     assert!(genesis(b.ws.path(), &l).is_ok());
 }
@@ -426,4 +429,16 @@ fn the_instance_check_row_fails_only_when_no_node_may_serve() {
     crate::swarm::test_support::give_copy(b.ws.path());
     let (ok, detail, warning) = instance_row(b.ws.path());
     assert!(ok && detail.starts_with("copy: confirmed") && warning.is_none(), "{detail}");
+}
+
+/// The copy check asks the primary's manifest at most once a minute.
+#[test]
+fn the_manifest_is_asked_at_most_once_a_minute() {
+    let t0 = std::time::Instant::now();
+    let mut last = None;
+    assert!(may_fetch(&mut last, t0), "the first check may ask");
+    assert!(!may_fetch(&mut last, t0 + std::time::Duration::from_secs(30)));
+    assert!(!may_fetch(&mut last, t0 + std::time::Duration::from_secs(59)));
+    assert!(may_fetch(&mut last, t0 + std::time::Duration::from_secs(60)));
+    assert!(!may_fetch(&mut last, t0 + std::time::Duration::from_secs(61)), "counted from the last ask");
 }

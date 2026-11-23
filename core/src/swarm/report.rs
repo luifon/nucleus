@@ -498,10 +498,7 @@ async fn copy_step(ws: &Path, local: &Local, clients: &[crate::node::client::Nod
     if super::copy::state(ws, &local.node) != super::copy::State::Missing {
         return;
     }
-    let fetch = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-    if fetch {
-        *last = Some(std::time::Instant::now());
-    }
+    let fetch = super::copy::may_fetch(last, std::time::Instant::now());
     let sender = super::changes::NodeSender { clients };
     match super::copy::check(ws, local, &sender, fetch).await {
         Ok(super::copy::Checked::Confirmed { written: true }) => {

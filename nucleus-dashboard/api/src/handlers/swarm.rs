@@ -445,3 +445,17 @@ mod fix_round_tests {
         assert!(snapshot.state.contains("No primary permit is confirmed"));
     }
 }
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    /// Rule A: each node's confirmed copy on the node list, including a
+    /// node of an older build that does not report it.
+    #[test]
+    fn each_nodes_confirmed_copy_is_named() {
+        use swarm_proto::wire::CopyState;
+        assert_eq!(copy_word(Some(CopyState::Confirmed)), "confirmed");
+        assert!(copy_word(Some(CopyState::Missing)).starts_with("none: may not be named primary"));
+        assert_eq!(copy_word(None), "not reported (an older build)");
+    }
+}
