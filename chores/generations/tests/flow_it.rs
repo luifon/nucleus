@@ -361,6 +361,36 @@ fn an_identical_build_installs_nothing() {
     assert_eq!(r.layout().generations().unwrap(), vec![1]);
 }
 
+/// F-A2 (takeover acceptance preparation): the first install leaves a
+/// working window supervisor (`supervisor/nucleus`), whatever build runs:
+/// the job `generations-supervisor` exits 0 without it, so the swarm's
+/// "own jobs" beat would never be written. Also when the build is identical
+/// to an adopted installed binary (nothing installed) or to the installed
+/// generation.
+#[test]
+fn f_a2_the_first_install_leaves_a_working_supervisor() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    let b = r.build("first", &[], PASS);
+    let rep = r.install(&rec, &b);
+    assert!(rep.window.is_none());
+    let l = r.layout();
+    assert_eq!(store::sha256_file(&l.supervisor_bin()).ok(), Some(store::load_record(&l, 1).unwrap().sha256), "the first generation supervises");
+    // Removed by hand, an identical install puts it back.
+    std::fs::remove_file(l.supervisor_bin()).unwrap();
+    assert!(r.install(&rec, &b).unchanged);
+    assert!(l.supervisor_bin().exists(), "an identical install leaves a supervisor");
+
+    // An adopted installed binary identical to the candidate.
+    let r = Root::new("1h");
+    let b = r.build("same", &[], PASS);
+    std::fs::copy(&b, r.root.join("target/release/nucleus")).unwrap();
+    let rep = r.install(&rec, &b);
+    assert!(rep.unchanged && rep.adopted == Some(1), "{rep:?}");
+    let l = r.layout();
+    assert_eq!(store::sha256_file(&l.supervisor_bin()).ok(), Some(store::load_record(&l, 1).unwrap().sha256));
+}
+
 #[test]
 fn an_existing_installed_binary_is_adopted_and_supervises_when_it_can() {
     let r = Root::new("1h");

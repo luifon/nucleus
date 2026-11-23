@@ -14244,6 +14244,13 @@ Operator steps for the live move (runbook):
    Recommended: set it, and update by hand: `claude update`, then repeat
    step 1 once in `.nucleus`, then check one reminder fire and the needs-you
    list (a `session_start` line clears with the next passing start).
+3. Before `[swarm] enabled = true` on any node (takeover acceptance
+   preparation, F-A, F-A2): install a generation there (`nucleus generations
+   install` with the build that runs), which leaves
+   `<generations dir>/supervisor/nucleus`; then `nucleus swarm status` must
+   show no "self-check: own jobs:" line and `memory/swarm/beats/generations`
+   must appear within a minute. Without it the node never reports
+   "working" and its reporter does not start.
 
 ### The low findings (L2, L3, L4, L6; L1 and L5 above)
 
@@ -14606,3 +14613,23 @@ group from the folder, but neither the ACL entry nor group read. Run
 Tests: shell "signer setup …" (Linux as the workspace user and as root,
 macOS; no default ACL), the three signer golden outputs (only the new
 lines added).
+
+### The first install leaves a working supervisor (F-A2)
+
+**The defect.** `generations install` of a build identical to the installed
+(or adopted) generation returned before anything else, and
+`supervisor/nucleus` was prepared only when a rollback target speaks the
+supervisor protocol. A first install (no target) and an identical install
+therefore left no supervisor binary; the job `generations-supervisor` exits
+0 without it, the "own jobs" beat was never written and the decider found
+"no node of the list is working" (the driver placed the binary by hand on
+both test instances).
+
+**The fix.** `install::ensure_supervisor`: when `supervisor/nucleus` is
+missing, it becomes the known-good generation's binary (else the installed
+one's) when that binary speaks this build's protocol. It runs at the end
+of every install and on the identical-build path. An existing file is
+never replaced there (during a window it is the rollback target's).
+Test: `flow_it::f_a2_the_first_install_leaves_a_working_supervisor` (first
+install, a removed file put back by an identical install, an adopted
+identical binary).

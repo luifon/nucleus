@@ -226,6 +226,11 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     let sha = store::sha256_file(&args.binary)?;
     if let Some(p) = previous {
         if store::load_record(l, p)?.sha256 == sha {
+            // F-A2: nothing is installed, but the node still gets a working
+            // window supervisor (the first install of an adopted binary).
+            if let Err(e) = ensure_supervisor(l) {
+                eprintln!("preparing the window supervisor failed: {e:#}");
+            }
             return Ok(Report {
                 unchanged: true,
                 generation: p,
@@ -574,6 +579,11 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     if let Err(e) = store::write_json(&l.settings_path(), cfg) {
         eprintln!("writing {} failed: {e:#}", l.settings_path().display());
     }
+    // F-A2: an install without a window (the first one) leaves a working
+    // supervisor too; one with a window prepared it above.
+    if let Err(e) = ensure_supervisor(l) {
+        eprintln!("preparing the window supervisor failed: {e:#}");
+    }
     if let (Err(e), Some(w)) = (&reserve_result, &new_window) {
         deps.alerter.alert(
             &format!("{}:reserve", w.id),
@@ -727,6 +737,29 @@ pub fn abort_preparing(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn) -> R
 
 /// The rollback target answers `generations protocol` with this build's
 /// supervisor protocol.
+/// F-A2 (takeover acceptance preparation): when `supervisor/nucleus` is
+/// missing, make it the known-good generation's binary (else the installed
+/// one's) when that binary speaks this build's supervisor protocol. The
+/// job `generations-supervisor` exits 0 without the file, so without this a
+/// node whose first install had no rollback target (the first generation,
+/// or a build identical to an adopted binary) never ran its supervisor and
+/// never wrote the swarm's "own jobs" beat. An existing file is never
+/// replaced here: during a window it is the rollback target's.
+pub fn ensure_supervisor(l: &Layout) -> Result<()> {
+    if l.supervisor_bin().exists() {
+        return Ok(());
+    }
+    let state = store::load_state(l)?;
+    let Some(g) = state.known_good.or(state.installed) else { return Ok(()) };
+    if !speaks_protocol(l, g) {
+        return Ok(());
+    }
+    if let Some(dir) = l.supervisor_bin().parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::rollback::prepare_supervisor(l, g)
+}
+
 fn speaks_protocol(l: &Layout, target: u64) -> bool {
     run_with_timeout(&l.gen_bin(target), &["generations".into(), "protocol".into()], &l.root, Duration::from_secs(10))
         .is_ok_and(|o| o.ok && o.stdout.trim() == store::PROTOCOL.to_string())
