@@ -571,6 +571,63 @@ async fn a_seed_node_that_never_cloned_reports_not_working() {
     assert!(sent[1].state.working && sent[1].state.copy == Some(wire::CopyState::Confirmed));
 }
 
+/// Rule A, a joining node: with no record it may start (the instance
+/// check's copy row waits, it does not refuse), it reports `copy: missing`
+/// and is not working, it receives a confirmed clone of every shared
+/// database from the primary, its copy check writes the record, and its
+/// next report says working with `copy: confirmed`.
+#[tokio::test]
+async fn a_joining_node_without_a_copy_starts_takes_its_clones_and_becomes_eligible() {
+    struct Capture(std::sync::Mutex<Vec<wire::Report>>, FakeDecider);
+    #[async_trait::async_trait]
+    impl Transport for Capture {
+        async fn send(&self, report: &Signed) -> Result<Signed, String> {
+            self.0.lock().unwrap().push(serde_json::from_str(&report.body).unwrap());
+            self.1.send(report).await
+        }
+    }
+    struct NoManifest;
+    #[async_trait::async_trait]
+    impl super::copy::ManifestSource for NoManifest {
+        async fn take_over(&self, _primary: &str) -> anyhow::Result<Signed> {
+            anyhow::bail!("not asked: every shared database was received")
+        }
+    }
+    let f = fx();
+    std::fs::create_dir_all(f.ws.path().join(super::BEATS_DIR)).unwrap();
+    std::fs::write(f.ws.path().join(super::BEATS_DIR).join("generations"), (f.clock.wall_ms() - 10_000).to_string()).unwrap();
+    let _ = std::fs::remove_file(f.ws.path().join(super::copy::COPY_FILE));
+    // It may start.
+    let mut check = crate::instance::report(&crate::instance::tests::passing(f.ws.path()));
+    crate::instance::add_copy_state(&mut check, f.ws.path());
+    assert!(check.passes(), "{}", check.render());
+    assert!(check.render().contains("waiting") && !check.render().contains("REFUSED"), "{}", check.render());
+    // Its first report: not working, copy missing; node-b is the primary.
+    let cap = Capture(Default::default(), FakeDecider { primary: Some("node-b"), term: 3, ..fake(&f) });
+    let (rk, _) = key();
+    let mut r = Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: &cap };
+    r.round(true).await.unwrap();
+    {
+        let sent = cap.0.lock().unwrap();
+        assert!(!sent[0].state.working && sent[0].state.copy == Some(wire::CopyState::Missing));
+    }
+    // Not yet: no clone received.
+    assert!(matches!(super::copy::check(f.ws.path(), &f.local, &NoManifest, true).await.unwrap(), super::copy::Checked::Incomplete { .. }));
+    // A confirmed clone of every shared database, recorded as the receive
+    // command records an installed clone.
+    std::fs::create_dir_all(f.ws.path().join("memory")).unwrap();
+    for db in super::shared::shared_names() {
+        crate::swarm::changes::after_receive(f.ws.path(), "node-b", db, 3, &"ab".repeat(32), false).await.unwrap();
+    }
+    assert_eq!(super::copy::check(f.ws.path(), &f.local, &NoManifest, true).await.unwrap(), super::copy::Checked::Confirmed { written: true });
+    r.round(true).await.unwrap();
+    let sent = cap.0.lock().unwrap().clone();
+    assert!(sent[1].state.working && sent[1].state.copy == Some(wire::CopyState::Confirmed), "{:?}", sent[1].state);
+    let mut check = crate::instance::report(&crate::instance::tests::passing(f.ws.path()));
+    crate::instance::add_copy_state(&mut check, f.ws.path());
+    assert!(check.passes() && check.render().contains("copy: confirmed (clone from node-b, term 3"), "{}", check.render());
+}
+
 /// The test instance's decider URL comes only from its own .env.
 #[test]
 fn a_test_instance_reports_only_to_the_decider_its_env_names() {

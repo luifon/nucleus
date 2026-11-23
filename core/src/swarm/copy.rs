@@ -389,54 +389,77 @@ pub fn genesis(ws: &Path, local: &Local) -> Result<CopyRecord> {
     Ok(rec)
 }
 
-/// Whether, after an install of this build, a node would be eligible: this
-/// node (a valid record, migration evidence, or every shared database
-/// received from the current primary), or another node the last answer
-/// knows to have a copy and to work. None when the swarm is off. The
-/// refusal's text otherwise.
+/// The generation install's guard: the refusal's text when this install
+/// itself would leave no node that may be named primary. That is only when
+/// this node counts as eligible now (its own last report in the stored
+/// answer says working, without the copy field: a build before rule A),
+/// would not be after the install (no valid record, no migration evidence,
+/// not every shared database received from the current primary), and no
+/// other node of the answer is known to have a copy and work. A joining
+/// node (no answer yet, or no report of its own, or one that already says
+/// `missing`) is never refused for its own missing record: it must install
+/// and start to receive its first clone. None when the swarm is off.
 pub fn install_guard(ws: &Path) -> Option<String> {
     let local = Local::load(ws).ok()?;
     if !local.cfg.enabled {
         return None;
     }
-    let me = match state(ws, &local.node) {
+    let a = role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok())?;
+    let eligible_now = a.observations.iter().any(|o| o.report.node == local.node && o.report.seq > 0 && o.report.state.working && o.report.state.copy.is_none());
+    if !eligible_now {
+        return None;
+    }
+    let after = match state(ws, &local.node) {
         State::Confirmed(_) => true,
         State::Unreadable(_) => false,
         State::Missing => {
             (!ws.join(MIGRATION_FILE).exists() && role_evidence(ws, &local).is_some())
-                || role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok()).and_then(|a| a.primary).filter(|p| *p != local.node).is_some_and(|p| received_from(ws, &p).is_ok_and(|r| complete(&r, None)))
+                || a.primary.clone().filter(|p| *p != local.node).is_some_and(|p| received_from(ws, &p).is_ok_and(|r| complete(&r, None)))
         }
     };
-    if me {
-        return None;
-    }
-    let others = role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok()).map(|a| known_holders(&a, &local.node, true)).unwrap_or_default();
-    if !others.is_empty() {
+    if after || !known_holders(&a, &local.node, true).is_empty() {
         return None;
     }
     Some(format!(
-        "after this install no node of the swarm could be named primary: this node ({}) has no confirmed copy of the data and no role history to migrate from, and the decider's last answer shows no other working node with one. The service would stop. Nothing was installed. If this machine holds the installation's data, run 'nucleus swarm genesis' here first, then install again",
+        "after this install no node of the swarm could be named primary: this node ({}) works on a build before rule A but has no confirmed copy of the data and no role history to migrate from, and the decider's last answer shows no other working node with one. The service would stop. Nothing was installed. If this machine holds the installation's data, run 'nucleus swarm genesis' here first, then install again",
         local.node
     ))
 }
 
-/// The row "Swarm confirmed copy" of `nucleus instance check` (the swarm
-/// on): whether it passes, its detail, and a warning. It fails when this
-/// node may not be named and no other node is known to have a copy and
-/// work (the service would stop); a node without a copy while another
-/// serves passes with a warning that names the fix.
-pub fn instance_row(ws: &Path) -> (bool, String, Option<String>) {
-    let Ok(local) = Local::load(ws) else { return (true, "the swarm settings cannot be read".into(), None) };
+/// The state "Swarm confirmed copy" of `nucleus instance check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyRow {
+    /// This node has a valid record (shown "ok"; otherwise "waiting").
+    pub eligible: bool,
+    pub detail: String,
+    /// A warning that names the fix, when the node has no copy.
+    pub warning: Option<String>,
+}
+
+/// The state "Swarm confirmed copy" of `nucleus instance check` (the swarm
+/// on). It never refuses a start: a node without a copy waits for the
+/// primary's clones, which only a started node can receive. Its warning
+/// names the fix, and says when no node is known to be able to serve.
+pub fn instance_row(ws: &Path) -> CopyRow {
+    let Ok(local) = Local::load(ws) else {
+        return CopyRow { eligible: false, detail: "the swarm settings cannot be read".into(), warning: None };
+    };
     let mine = state(ws, &local.node);
     if mine.eligible() {
-        return (true, status_line(&mine), None);
+        return CopyRow { eligible: true, detail: status_line(&mine), warning: None };
     }
-    let others = role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok()).map(|a| known_holders(&a, &local.node, true)).unwrap_or_default();
-    if others.is_empty() {
-        (false, format!("{}; no other node is known to have one and work, so no node may serve", status_line(&mine)), None)
-    } else {
-        (true, format!("{} (serving with a copy: {})", status_line(&mine), others.join(", ")), Some(status_line(&mine)))
-    }
+    let answer = role::load(ws).ok().flatten().and_then(|s| role::verified(&local, &s).ok());
+    let others = answer.as_ref().map(|a| known_holders(a, &local.node, true)).unwrap_or_default();
+    let line = status_line(&mine);
+    let (detail, warning) = match (&answer, others.is_empty()) {
+        (None, _) => (format!("waiting: {line}; no answer from the decider yet"), line.clone()),
+        (Some(_), true) => (
+            format!("waiting: {line}"),
+            format!("{line}; no other node is known to have a copy and work, so no node may serve until one does"),
+        ),
+        (Some(_), false) => (format!("waiting: {line} (serving with a copy: {})", others.join(", ")), line.clone()),
+    };
+    CopyRow { eligible: false, detail, warning: Some(warning) }
 }
 
 /// The status line of this node's copy.

@@ -16228,18 +16228,24 @@ the decider first (for the push text, not for safety), then the worker,
 then the primary.
 
 **The guard.** The generation install refuses the dangerous order: on a
-node with `[swarm] enabled`, it refuses when after the install no node of
-the list would be eligible. That is when:
-- this node has no valid record and no migration evidence; and
+node with `[swarm] enabled`, it refuses when the install itself would
+leave no node of the list eligible. That is when (corrected the same
+day, see "The joining node" below):
+- this node counts as eligible now: its own last report in the stored
+  answer says working, without the copy field (a build before rule A);
+- it has no valid record and no migration evidence, and has not received
+  every shared database from the current primary; and
 - no other node in the last answer is known eligible (`copy: confirmed`,
   or an older build that is working).
-The refusal names genesis as the fix.
+A joining node (no answer yet, no report of its own, or one that says
+`missing`) is never refused. The refusal names genesis as the fix.
 
 **The live move.** The Mac's install runs with `[swarm]` off, so the guard
 cannot see it. The runbook step is: install, then `nucleus swarm
 genesis`, then enable. If enabling comes first, `nucleus instance check`
-fails on the row "Swarm confirmed copy", `swarm status` names the fix,
-and running genesis restores service at the next report.
+shows the state "Swarm confirmed copy" as `waiting` with a warning that
+no node may serve, `swarm status` names the fix, and running genesis
+restores service at the next report.
 
 ### A4. What the operator sees
 
@@ -16251,10 +16257,10 @@ and running genesis restores service at the next report.
     genesis' on the machine whose data is the origin`;
   - when the answer names nobody and no node of it is known eligible: `no
     node may serve: …` with the same fix.
-- **`nucleus instance check`** (swarm on): the row "Swarm confirmed copy".
-  It fails when this node is not eligible and no other node is known
-  eligible (the service would stop). A node without a copy while another
-  serves gets a warning with the fix.
+- **`nucleus instance check`** (swarm on): the state "Swarm confirmed
+  copy", `ok` or `waiting`, live and test alike. It never stops a start
+  (corrected the same day, see "The joining node" below): a node without
+  a copy gets a warning with the fix, which says when no node may serve.
 - **The dashboard**: a `copy` value per node (a DTO change; the types are
   regenerated).
 - **When the only eligible node is down and the other never had a copy**,
@@ -16402,7 +16408,7 @@ Tests:
 2. After each node's install, run `nucleus swarm status` on it.
    - It shows `copy: confirmed (migration …)`: the record came from the
      role history (A is primary; B was named in terms 14, 16 and 18).
-   - `nucleus instance check` passes the row "Swarm confirmed copy".
+   - `nucleus instance check` shows "Swarm confirmed copy  ok".
 3. No genesis on either.
 4. If a node shows `copy: none`, do not install the other node until it
    is resolved:
@@ -16476,4 +16482,37 @@ two places where rule B did not do what B above says:
   `copy_word`.
 
 No schema, unit template or wire change; the marker is a file.
+
+### The joining node (found on the Mac test node, 2026-11-23)
+
+A second node that joined with the swarm on and no record failed
+`nucleus instance check` on the row "Swarm confirmed copy" (REFUSED). In a
+test instance a failing check stops the node daemon, the signer and the
+bot, so the joiner could never run the daemon that receives its first
+clone, and the row's own fix could not come true. The cause: a missing
+record is a state of the node (not eligible: `working = false`, `copy =
+missing`), and it had been made a reason to refuse its start.
+
+- The row is now a state (`instance::StateRow`, `add_copy_state`), shown
+  `ok` or `waiting` with the paths and never counted by `passes`, live
+  and test alike; the broker does not evaluate it. Its warning names the
+  fix, and says when no node is known to be able to serve. The bot's
+  check (exit 78), the node daemon and the signer follow `passes`. The
+  admission gate of each command never had the row, and the reporter's
+  start only prints the state.
+- The generation install no longer refuses a joiner for its own missing
+  record: it refuses only an install that itself removes the last
+  eligible node (A3, "The guard").
+- Tests: `instance::tests::a_node_without_a_confirmed_copy_may_start`,
+  `copy::tests::the_instance_check_row_never_refuses_a_node_without_a_copy`,
+  `copy::tests::the_install_guard_refuses_when_no_node_would_stay_eligible`
+  (rewritten), `generations` `an_install_that_would_leave_no_eligible_node_is_refused`
+  (rewritten: the refusal from a stored answer, then a joiner installs),
+  and the end-to-end
+  `swarm::tests::a_joining_node_without_a_copy_starts_takes_its_clones_and_becomes_eligible`
+  (it may start, reports `missing`, receives an installed clone of every
+  shared database, its copy check writes the record, it reports working
+  with `confirmed`).
+- The macOS build fix `5684a81` (`memory_files.rs`: the platform's raw
+  mode type) is on the branch.
 

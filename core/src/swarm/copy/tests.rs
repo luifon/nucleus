@@ -368,21 +368,35 @@ fn the_migration_without_evidence_leaves_the_node_not_eligible_and_says_how_to_f
     assert_eq!(state(b.ws.path(), "node-b"), State::Missing);
 }
 
+/// The install guard refuses only an install that itself removes the last
+/// node that may be named: this node serves capacity on an older build
+/// (its own last report says working, without the copy field), has no
+/// record and no role history, and no other node is known to have a copy
+/// and work. A joiner (no report of its own yet, or one that already says
+/// `missing`) is never refused for its own missing record.
 #[tokio::test]
 async fn the_install_guard_refuses_when_no_node_would_stay_eligible() {
     let kd = key();
     let (a, b) = (node("node-a", &kd, true), node("node-b", &kd, true));
     let nodes = [("node-a", &a.key), ("node-b", &b.key)];
-    // B has no record, no role history; the answer shows A working on an
-    // older build: allowed.
-    store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, None)]);
-    assert_eq!(install_guard(b.ws.path()), None);
-    // A down, or reporting missing: refused, naming genesis.
+    // A joiner: no answer at all; then an answer without its own report,
+    // or with its own report saying missing, while A is down: allowed.
+    assert_eq!(install_guard(b.ws.path()), None, "no answer yet");
     store(b.ws.path(), &kd, "node-b", None, 3, &nodes, vec![report("node-a", 5, false, None)]);
+    assert_eq!(install_guard(b.ws.path()), None, "no report of its own");
+    store(b.ws.path(), &kd, "node-b", None, 3, &nodes, vec![report("node-a", 5, false, None), report("node-b", 5, false, Some(CopyState::Missing))]);
+    assert_eq!(install_guard(b.ws.path()), None, "already a build of rule A");
+    // B working on an older build, no history, A down or missing: refused,
+    // naming genesis.
+    store(b.ws.path(), &kd, "node-b", None, 3, &nodes, vec![report("node-a", 5, false, None), report("node-b", 5, true, None)]);
     assert!(install_guard(b.ws.path()).unwrap().contains("nucleus swarm genesis"));
-    store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, Some(CopyState::Missing))]);
+    store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, Some(CopyState::Missing)), report("node-b", 5, true, None)]);
     assert!(install_guard(b.ws.path()).is_some());
+    // The same with A working on an older build: allowed.
+    store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, None), report("node-b", 5, true, None)]);
+    assert_eq!(install_guard(b.ws.path()), None);
     // B with every database received from A: allowed (its check records it).
+    store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, Some(CopyState::Missing)), report("node-b", 5, true, None)]);
     received(b.ws.path(), "node-a", &all_dbs()).await;
     assert_eq!(install_guard(b.ws.path()), None);
     // A primary of an older build (role history): allowed whatever B says.
@@ -413,22 +427,30 @@ fn the_status_lines_name_the_state_and_the_fix() {
     assert!(text.contains("copy: none"), "{text}");
 }
 
+/// The row "Swarm confirmed copy" is a state, never a refusal: a joining
+/// node without a copy must start (its daemon receives the first clone).
 #[test]
-fn the_instance_check_row_fails_only_when_no_node_may_serve() {
+fn the_instance_check_row_never_refuses_a_node_without_a_copy() {
     let kd = key();
     let (a, b) = (node("node-a", &kd, true), node("node-b", &kd, true));
     let nodes = [("node-a", &a.key), ("node-b", &b.key)];
-    // No answer, no record: fails, naming genesis.
-    let (ok, detail, _) = instance_row(b.ws.path());
-    assert!(!ok && detail.contains("genesis") && detail.contains("no node may serve"), "{detail}");
-    // A serves with a copy: passes with a warning naming the fix.
+    // A joiner: no answer, no record: waiting, with the fix as a warning.
+    let row = instance_row(b.ws.path());
+    assert!(!row.eligible && row.detail.contains("copy: none") && row.detail.contains("waiting"), "{}", row.detail);
+    assert!(row.warning.as_deref().is_some_and(|w| w.contains("clones")));
+    // Nothing may serve (A down, B without a copy): still waiting, and the
+    // warning says that no node may serve.
+    store(b.ws.path(), &kd, "node-b", None, 3, &nodes, vec![report("node-a", 5, false, Some(CopyState::Confirmed))]);
+    let row = instance_row(b.ws.path());
+    assert!(!row.eligible && row.warning.as_deref().is_some_and(|w| w.contains("no node may serve")), "{row:?}");
+    // A serves with a copy: waiting, naming it.
     store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, Some(CopyState::Confirmed))]);
-    let (ok, detail, warning) = instance_row(b.ws.path());
-    assert!(ok && detail.contains("node-a") && warning.unwrap().contains("clones"), "{detail}");
-    // With its own record: passes, no warning.
+    let row = instance_row(b.ws.path());
+    assert!(!row.eligible && row.detail.contains("node-a"), "{}", row.detail);
+    // With its own record: confirmed, no warning.
     crate::swarm::test_support::give_copy(b.ws.path());
-    let (ok, detail, warning) = instance_row(b.ws.path());
-    assert!(ok && detail.starts_with("copy: confirmed") && warning.is_none(), "{detail}");
+    let row = instance_row(b.ws.path());
+    assert!(row.eligible && row.detail.starts_with("copy: confirmed") && row.warning.is_none(), "{}", row.detail);
 }
 
 /// The copy check asks the primary's manifest at most once a minute.

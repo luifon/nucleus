@@ -628,11 +628,24 @@ pub struct PathRule {
     pub detail: String,
 }
 
+/// A state shown with the paths that never stops a start (rule A: a node
+/// without a confirmed copy waits for its first clone, which only a
+/// started node can receive).
+#[derive(Debug, Clone)]
+pub struct StateRow {
+    pub name: &'static str,
+    /// Shown as "waiting" (otherwise "ok"); never counted by `passes`.
+    pub waiting: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub test: bool,
     pub actions: Vec<Action>,
     pub paths: Vec<PathRule>,
+    /// States that never stop a start ([`StateRow`]).
+    pub states: Vec<StateRow>,
     /// Code-owned lines that do not stop a start but name why something
     /// will not work (F-A: no jobs beat with the swarm on).
     pub warnings: Vec<String>,
@@ -642,7 +655,7 @@ impl Report {
     /// False when the process mixes kinds of roots, or in a test instance
     /// with an action ON or a path refused.
     pub fn passes(&self) -> bool {
-        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js" || p.name == "Swarm confirmed copy").all(|p| p.ok)
+        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js").all(|p| p.ok)
             && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
@@ -659,9 +672,12 @@ impl Report {
             s.push_str(&format!("  {:<w$}  {:<15}  {}\n", a.name, a.state.label(), a.detail, w = w));
         }
         s.push_str("\nPaths:\n");
-        let w = self.paths.iter().map(|p| p.name.len()).max().unwrap_or(0);
+        let w = self.paths.iter().map(|p| p.name.len()).chain(self.states.iter().map(|r| r.name.len())).max().unwrap_or(0);
         for p in &self.paths {
             s.push_str(&format!("  {:<w$}  {:<7}  {}\n", p.name, if p.ok { "ok" } else { "REFUSED" }, p.detail, w = w));
+        }
+        for r in &self.states {
+            s.push_str(&format!("  {:<w$}  {:<7}  {}\n", r.name, if r.waiting { "waiting" } else { "ok" }, r.detail, w = w));
         }
         if !self.warnings.is_empty() {
             s.push_str("\nWarnings:\n");
@@ -1015,9 +1031,9 @@ pub fn report(i: &Inputs) -> Report {
         detail: format!("{}; a test instance never uses the live broker's socket", i.broker_socket.display()),
     });
     if i.signer_command {
-        return broker_side(Report { test: i.test, actions, paths, warnings: Vec::new() });
+        return broker_side(Report { test: i.test, actions, paths, states: Vec::new(), warnings: Vec::new() });
     }
-    Report { test: i.test, actions, paths, warnings: i.swarm_warnings.clone() }
+    Report { test: i.test, actions, paths, states: Vec::new(), warnings: i.swarm_warnings.clone() }
 }
 
 /// What will not work with `[swarm]` on, in code-owned lines (none with it
@@ -1064,7 +1080,6 @@ const BROKER_UNCHECKED_ROWS: &[&str] = &[
     "Broker socket",
     "Swarm Linux socket isolation",
     "Swarm WhatsApp schema Node.js",
-    "Swarm confirmed copy",
 ];
 
 /// F-F: the check of `node signer`, `keygen` and `pubkey`, run as the
@@ -1088,7 +1103,21 @@ fn broker_side(mut r: Report) -> Report {
             p.detail = format!("{NOTE}: {}", p.detail);
         }
     }
+    for s in &mut r.states {
+        s.waiting = false;
+        s.detail = format!("{NOTE}: {}", s.detail);
+    }
     r
+}
+
+/// Rule A (operator decision of 2026-11-23): the state "Swarm confirmed
+/// copy" of this node. A node without one waits for the primary's clones
+/// and starts as any other node: it is not eligible to be named (its
+/// reports say `working = false`, `copy = missing`), never refused.
+pub fn add_copy_state(report: &mut Report, workspace_root: &Path) {
+    let row = crate::swarm::copy::instance_row(workspace_root);
+    report.states.push(StateRow { name: "Swarm confirmed copy", waiting: !row.eligible, detail: row.detail });
+    report.warnings.extend(row.warning);
 }
 
 /// The folders under the OS user's home that the live instance or another
@@ -1433,9 +1462,7 @@ pub fn check() -> Result<Report> {
         }
         // Rule A (operator decision of 2026-11-23): this node's confirmed
         // copy, and whether any node may serve.
-        let (ok, detail, warning) = crate::swarm::copy::instance_row(&inputs.workspace_root);
-        report.paths.push(PathRule { name: "Swarm confirmed copy", ok, detail });
-        report.warnings.extend(warning);
+        add_copy_state(&mut report, &inputs.workspace_root);
         let node = crate::swarm::whatsapp_node(&inputs.workspace_root, &settings.swarm);
         report.paths.push(PathRule {
             name: "Swarm WhatsApp schema Node.js",
@@ -1686,10 +1713,10 @@ pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn passing(root: &Path) -> Inputs {
+    pub(crate) fn passing(root: &Path) -> Inputs {
         Inputs {
             test: true,
             workspace_root: root.to_path_buf(),
@@ -1723,6 +1750,28 @@ mod tests {
         assert!(only_supervises("generations", &a(&["--root", "/r", "supervise", "--dir", "/d"])));
         assert!(!only_supervises("generations", &a(&["install", "--binary", "/b"])));
         assert!(!only_supervises("swarm", &a(&["report"])));
+    }
+
+    /// Rule A: a node without a confirmed copy is a state of the swarm,
+    /// never a reason to refuse a start (a joiner's daemon receives its
+    /// first clone); the row waits, live or test, and the broker does not
+    /// evaluate it.
+    #[test]
+    fn a_node_without_a_confirmed_copy_may_start() {
+        let d = root();
+        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-j\"\n[instance]\ntest = true\n").unwrap();
+        for test in [true, false] {
+            let mut r = report(&Inputs { test, ..passing(d.path()) });
+            add_copy_state(&mut r, d.path());
+            let text = r.render();
+            assert!(r.passes(), "{text}");
+            assert!(text.contains("Swarm confirmed copy") && text.contains("waiting") && !text.contains("REFUSED"), "{text}");
+            assert!(r.warnings.iter().any(|w| w.contains("genesis")), "{text}");
+        }
+        let mut r = report(&passing(d.path()));
+        add_copy_state(&mut r, d.path());
+        let b = broker_side(r);
+        assert!(b.states.iter().all(|s| s.detail.starts_with("not checked by the broker")), "{:?}", b.states);
     }
 
     #[test]

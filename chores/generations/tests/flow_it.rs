@@ -395,25 +395,86 @@ fn f_a2_the_first_install_leaves_a_working_supervisor() {
 /// (here the installed generation's binary, the rollback target) refuses
 /// the settings file refuses to start, names the cause and records it, so
 /// the node's needs-you line becomes a notice. Nothing is installed.
-/// The rare cases, rule A: an install on a node with the swarm on, no
-/// confirmed copy, no role history and no other node known to have one
-/// would leave no node that may be named: refused before anything changes,
-/// naming genesis; with the record (genesis) it installs.
+/// The rare cases, rule A: an install that itself would leave no node that
+/// may be named is refused before anything changes, naming genesis: this
+/// node works on a build before rule A (its own last report says working,
+/// without the copy field), has no record and no role history, and no
+/// other node is known to have a copy. A joining node (no answer yet) is
+/// never refused for its own missing record: it must install and start to
+/// receive its first clone.
 #[test]
 fn an_install_that_would_leave_no_eligible_node_is_refused() {
+    use swarm_proto::clock::{Clock, SystemClock};
+    use swarm_proto::keys::SigningKey;
+    use swarm_proto::wire;
     let r = Root::new("1h");
     std::fs::create_dir_all(r.root.join("memory/swarm")).unwrap();
     let rec = Recording::default();
     r.install(&rec, &r.build("old", &[], PASS));
-    std::fs::write(r.root.join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n").unwrap();
+    let kd = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
+    std::fs::write(
+        r.root.join("nucleus.toml"),
+        format!("[swarm]\nenabled = true\ndecider_key = \"{}\"\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n", kd.public_key_b64()),
+    )
+    .unwrap();
+    // The decider's last answer: node-a works (an older build), node-b is
+    // down, nobody is named.
+    let own = |node: &str, working: bool| wire::Observation {
+        report: wire::Report {
+            operator: Default::default(),
+            node: node.into(),
+            instance_kind: wire::InstanceKind::Test,
+            seq: 4,
+            sent_at_wall: 1,
+            self_check: wire::SelfCheck { internet: wire::Check::Ok, disk: wire::Check::Ok, jobs: wire::Check::Ok, ticks: wire::Check::NotChecked, whatsapp: wire::Check::NotChecked },
+            state: wire::NodeState { working, may_be_primary: true, why: vec![], copy: None },
+            term_seen: 0,
+            list_version: None,
+            clone: Default::default(),
+            want_validity_ms: None,
+            reconciling: None,
+            broker_nonce: None,
+        },
+        received_wall: 0,
+        problems: vec![],
+        down_since_wall: None,
+        return_since_wall: None,
+    };
+    let a = wire::Answer {
+        observations: vec![own("node-a", true), own("node-b", false)],
+        history: vec![],
+        push_receipts: vec![],
+        to: "node-a".into(),
+        seq: 4,
+        instance_kind: wire::InstanceKind::Test,
+        primary: None,
+        term: 3,
+        validity_ms: 60_000,
+        list_version: "v".into(),
+        nodes: ["node-a", "node-b"].iter().map(|n| wire::NodeKey { name: n.to_string(), public_key: kd.public_key_b64() }).collect(),
+        as_of_wall: 0,
+        note: None,
+        broker_nonce: None,
+    };
+    let clock = SystemClock;
+    let stored = nucleus_core::swarm::role::StoredAnswer {
+        format: nucleus_core::swarm::role::ANSWER_FORMAT,
+        answer: wire::seal(&kd, &a),
+        sent_at_boot_ms: clock.now().as_millis() as u64,
+        boot_id: clock.boot_id().unwrap(),
+        sent_at_wall: clock.wall_ms(),
+        received_at_wall: clock.wall_ms(),
+        highest_term: 3,
+        named_since_boot_ms: None,
+        named_term: None,
+    };
+    nucleus_core::swarm::role::store(&r.root, &stored).unwrap();
     let new = r.build("new", &[], PASS);
     let e = r.try_install(&rec, &new).unwrap_err().to_string();
     assert!(e.contains("nucleus swarm genesis") && e.contains("Nothing was installed"), "{e}");
     assert!(r.installed_text().contains("# build old"), "nothing was installed");
-    let record = serde_json::json!({"format": 1, "node": "node-a", "kind": "genesis", "from": null, "term": null, "at_wall": 0, "dbs": [], "evidence": null});
-    let path = r.root.join(nucleus_core::swarm::copy::COPY_FILE);
-    std::fs::write(&path, record.to_string()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // A joining node: no answer yet, no record: it installs.
+    std::fs::remove_file(r.root.join(nucleus_core::swarm::ANSWER_FILE)).unwrap();
     assert!(nucleus_core::swarm::copy::install_guard(&r.root).is_none());
     r.install(&rec, &new);
     assert!(r.installed_text().contains("# build new"));
