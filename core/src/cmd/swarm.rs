@@ -575,7 +575,7 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
                 }
                 // Finding 2: a peer whose clones keep failing becomes one
                 // needs-you line and one notice after clone_failing_after.
-                if let Err(e) = crate::swarm::clone_health::record_cycle(ws, &outcomes, now_wall()) {
+                if let Err(e) = crate::swarm::clone_health::record_cycle(ws, &outcomes, now_wall(), &configured) {
                     tracing::warn!(err = %format!("{e:#}"), "swarm clone: the clone health was not recorded");
                 }
                 last = sender.last;
@@ -586,7 +586,7 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
                     .into_iter()
                     .map(|peer| clone::Outcome::Failed { peer, db: "", why: "the clone tool cannot be used (see the swarm-clone log)".into() })
                     .collect();
-                let _ = crate::swarm::clone_health::record_cycle(ws, &failed, now_wall());
+                let _ = crate::swarm::clone_health::record_cycle(ws, &failed, now_wall(), &configured);
             }
             (_, Err(_)) => {
                 // A node that is no longer primary sends nothing: what it

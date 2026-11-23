@@ -1084,7 +1084,7 @@ code = []
 [swarm.texts]
 blocked = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}"
 # (new in this build: see the F-S note under [swarm])
-# clone_failing = "Nucleus needs you: every clone from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}"
+# clone_failing = "Nucleus needs you: every clone of {dbs} from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}"
 # stalled = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}"
 action = "Nucleus needs you: {node} needs you to {action}. {link}"
 first_down = "Nucleus needs you: the first node, {node}, is still down. {link}"

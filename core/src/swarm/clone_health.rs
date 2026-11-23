@@ -98,12 +98,36 @@ impl FailClass {
     }
 }
 
-/// One peer whose clones have failed since its last confirmed clone.
+/// One peer whose clones have failed since its last confirmed clone. M5
+/// (review after the acceptance): per database; the peer-level fields are
+/// the oldest failure and the last class of the databases that fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerHealth {
     pub failing_since_wall: i64,
     pub class: FailClass,
     pub rounds: u64,
+    /// Each database whose clones to this peer have failed since its own
+    /// last confirmed clone (`""`: every database, the tool could not run).
+    #[serde(default)]
+    pub dbs: BTreeMap<String, DbHealth>,
+}
+
+/// One database's failures to one peer since its last confirmed clone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbHealth {
+    pub failing_since_wall: i64,
+    pub class: FailClass,
+    pub rounds: u64,
+}
+
+impl PeerHealth {
+    /// The databases that fail, for the line (`every database` for `""`).
+    pub fn databases(&self) -> String {
+        if self.dbs.contains_key("") || self.dbs.is_empty() {
+            return "every database".into();
+        }
+        self.dbs.keys().filter(|d| super::shared::shared_name(d).is_some()).cloned().collect::<Vec<_>>().join(", ")
+    }
 }
 
 pub type Health = BTreeMap<String, PeerHealth>;
@@ -113,7 +137,9 @@ pub fn load(ws: &Path) -> Health {
         .ok()
         .filter(|b| b.len() <= 64 * 1024)
         .and_then(|b| serde_json::from_slice::<Health>(&b).ok())
-        .map(|h| h.into_iter().filter(|(p, _)| super::clone::valid_peer(p)).collect())
+        // An entry of the earlier per-peer format has no databases: dropped
+        // (the next failure starts it again).
+        .map(|h| h.into_iter().filter(|(p, e)| super::clone::valid_peer(p) && !e.dbs.is_empty()).collect())
         .unwrap_or_default()
 }
 
@@ -131,34 +157,46 @@ fn save(ws: &Path, h: &Health) -> Result<()> {
     super::role::write_private(&ws.join(HEALTH_FILE), &serde_json::to_vec(h)?)
 }
 
-/// Record one cycle's outcomes: a confirmed clone to a peer clears it; a
-/// failure starts its time (kept while it goes on) and sets the last class;
-/// a peer with only unchanged databases keeps its state.
-pub fn record_cycle(ws: &Path, outcomes: &[Outcome], now_wall: i64) -> Result<()> {
+/// Record one cycle's outcomes. M5: per (peer, database): a confirmed
+/// clone of a database clears that database only; a failure starts its
+/// time (kept while it goes on) and sets its last class; an unchanged
+/// database keeps its state. A peer is clear only when every database that
+/// failed has had a confirmed clone since. The "every database" entry
+/// (the tool could not run) is cleared by any confirmed clone to the peer.
+/// L8: entries of peers no longer in `configured` (the `[nodes]` peers)
+/// are dropped.
+pub fn record_cycle(ws: &Path, outcomes: &[Outcome], now_wall: i64, configured: &[String]) -> Result<()> {
     let mut h = load(ws);
     let before = h.clone();
-    let mut sent = std::collections::BTreeSet::new();
+    h.retain(|p, _| configured.contains(p));
     for o in outcomes {
-        if let Outcome::Sent { peer, .. } = o {
-            sent.insert(peer.clone());
+        if let Outcome::Sent { peer, db, .. } = o {
+            if let Some(e) = h.get_mut(peer) {
+                e.dbs.remove(*db);
+                e.dbs.remove("");
+            }
         }
-    }
-    for p in &sent {
-        h.remove(p);
     }
     let mut counted = std::collections::BTreeSet::new();
     for o in outcomes {
-        if let Outcome::Failed { peer, why, .. } = o {
-            if sent.contains(peer) || !super::clone::valid_peer(peer) {
+        if let Outcome::Failed { peer, db, why } = o {
+            if !super::clone::valid_peer(peer) || !configured.contains(peer) {
                 continue;
             }
             let class = FailClass::of(why);
-            let e = h.entry(peer.clone()).or_insert(PeerHealth { failing_since_wall: now_wall, class, rounds: 0 });
+            let e = h.entry(peer.clone()).or_insert(PeerHealth { failing_since_wall: now_wall, class, rounds: 0, dbs: BTreeMap::new() });
+            let d = e.dbs.entry(db.to_string()).or_insert(DbHealth { failing_since_wall: now_wall, class, rounds: 0 });
+            d.class = class;
+            d.rounds += 1;
             e.class = class;
             if counted.insert(peer.clone()) {
                 e.rounds += 1;
             }
         }
+    }
+    h.retain(|_, e| !e.dbs.is_empty());
+    for e in h.values_mut() {
+        e.failing_since_wall = e.dbs.values().map(|d| d.failing_since_wall).min().unwrap_or(now_wall);
     }
     if h != before {
         save(ws, &h)?;
@@ -172,11 +210,19 @@ pub fn clear(ws: &Path) -> Result<()> {
     save(ws, &Health::new())
 }
 
-/// The peers whose clones have failed longer than `bound_ms`.
+/// The peers with a database whose clones have failed longer than
+/// `bound_ms`; each with only those databases (and their oldest time and
+/// last class).
 pub fn failing_past(ws: &Path, bound_ms: i64, now_wall: i64) -> Vec<(String, PeerHealth)> {
     load(ws)
         .into_iter()
-        .filter(|(_, p)| now_wall.saturating_sub(p.failing_since_wall) >= bound_ms)
+        .filter_map(|(peer, mut p)| {
+            p.dbs.retain(|_, d| now_wall.saturating_sub(d.failing_since_wall) >= bound_ms);
+            let oldest = p.dbs.iter().min_by_key(|(_, d)| d.failing_since_wall).map(|(_, d)| (d.failing_since_wall, d.class))?;
+            p.failing_since_wall = oldest.0;
+            p.class = oldest.1;
+            Some((peer, p))
+        })
         .collect()
 }
 
@@ -204,25 +250,60 @@ mod tests {
         assert!(FailClass::SignerNoNonce.repair().unwrap().contains("setup-signer-user.sh --apply"));
         assert!(FailClass::PeerRefused.repair().is_none());
     }
+    fn peers() -> Vec<String> {
+        vec!["node-b".into(), "node-c".into()]
+    }
     #[test]
     fn f2_a_failure_keeps_its_first_time_until_a_confirmed_clone() {
         let ws = tempfile::tempdir().unwrap();
         let w = ws.path();
-        record_cycle(w, &[failed("node-b", "connecting to the signer broker at /x")], 1_000).unwrap();
-        record_cycle(w, &[failed("node-b", "the signer broker refused: echoes no nonce of this broker"), failed("node-b", "x")], 2_000).unwrap();
+        record_cycle(w, &[failed("node-b", "connecting to the signer broker at /x")], 1_000, &peers()).unwrap();
+        record_cycle(w, &[failed("node-b", "the signer broker refused: echoes no nonce of this broker"), failed("node-b", "x")], 2_000, &peers()).unwrap();
         let h = load(w);
         assert_eq!(h["node-b"].failing_since_wall, 1_000);
         assert_eq!(h["node-b"].class, FailClass::Local, "the last error's class");
         assert_eq!(h["node-b"].rounds, 2);
-        record_cycle(w, &[Outcome::Unchanged { peer: "node-b".into(), db: "jobs.db" }], 3_000).unwrap();
+        record_cycle(w, &[Outcome::Unchanged { peer: "node-b".into(), db: "jobs.db" }], 3_000, &peers()).unwrap();
         assert_eq!(load(w)["node-b"].failing_since_wall, 1_000, "an unchanged round does not clear it");
         assert!(failing_past(w, 600_000, 600_999).is_empty());
         assert_eq!(failing_past(w, 600_000, 601_000).len(), 1);
-        record_cycle(w, &[Outcome::Sent { peer: "node-b".into(), db: "jobs.db", term: 3 }, failed("node-b", "x")], 4_000).unwrap();
-        assert!(load(w).is_empty(), "a confirmed clone clears it");
+        record_cycle(w, &[Outcome::Sent { peer: "node-b".into(), db: "reminders.db", term: 3 }], 4_000, &peers()).unwrap();
+        assert!(load(w).is_empty(), "a confirmed clone of the database that failed clears it");
         assert!(!w.join(HEALTH_FILE).exists());
-        record_cycle(w, &[failed("node-b", "x")], 5_000).unwrap();
+        record_cycle(w, &[failed("node-b", "x")], 5_000, &peers()).unwrap();
         clear(w).unwrap();
         assert!(load(w).is_empty());
+    }
+
+    /// M5 (review after the acceptance): one database that always fails is
+    /// named, while another database of the same peer clones fine.
+    #[test]
+    fn m5_a_database_that_keeps_failing_is_named_while_another_clones() {
+        let ws = tempfile::tempdir().unwrap();
+        let w = ws.path();
+        let work = |why: &str| Outcome::Failed { peer: "node-b".into(), db: "work.db", why: why.into() };
+        let reminders = Outcome::Sent { peer: "node-b".into(), db: "reminders.db", term: 3 };
+        for t in (0..12).map(|m| 1_000 + m * 60_000) {
+            record_cycle(w, &[reminders.clone(), work("the clone transfer took longer than its limit of 30 s")], t, &peers()).unwrap();
+        }
+        let past = failing_past(w, 600_000, 1_000 + 11 * 60_000);
+        assert_eq!(past.len(), 1, "{past:?}");
+        assert_eq!(past[0].1.failing_since_wall, 1_000, "the first failure's time is kept");
+        assert_eq!(past[0].1.databases(), "work.db");
+        assert_eq!(past[0].1.class, FailClass::TimedOut);
+        // Cleared only by a confirmed clone of that database.
+        record_cycle(w, &[Outcome::Sent { peer: "node-b".into(), db: "work.db", term: 3 }], 900_000, &peers()).unwrap();
+        assert!(load(w).is_empty());
+    }
+
+    /// L8: a peer no longer configured keeps no entry.
+    #[test]
+    fn l8_a_peer_removed_from_the_settings_is_dropped() {
+        let ws = tempfile::tempdir().unwrap();
+        let w = ws.path();
+        record_cycle(w, &[failed("node-c", "x")], 1_000, &peers()).unwrap();
+        assert!(load(w).contains_key("node-c"));
+        record_cycle(w, &[], 2_000, &["node-b".to_string()]).unwrap();
+        assert!(load(w).is_empty(), "node-c was removed from [nodes]");
     }
 }
