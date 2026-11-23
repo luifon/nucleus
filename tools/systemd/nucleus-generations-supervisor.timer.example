@@ -20,13 +20,15 @@
 # fresh; the running supervisor renews it too. KillMode=process (systemd) and
 # AbandonProcessGroup (launchd): the background supervisor outlives the job,
 # as one the install started does. Finding 5 after the acceptance on the
-# final build: the job waits one second for the background supervisor; one
-# that did not start or ended at once with a non-zero status makes the job
-# exit with that status and the cause (one that ended with 0 or still runs:
-# exit 0). F-S after the third upgrade: the jobs beat means that the scheduler
+# final build: the job waits for the background supervisor, up to five
+# seconds (L4 of the review after the acceptance: a slow start still counts);
+# one that did not start or ended with a non-zero status in that time makes
+# the job exit with that status and the cause (one that ended with 0 or still
+# runs: exit 0). F-S after the third upgrade: the jobs beat means that the scheduler
 # ran this job. When the supervisor binary is missing, or ended non-zero, the
-# job runs the installed build's `generations beat-without-supervisor`, which
-# writes the beat only outside a check window and a transaction and only when
+# job runs the installed build's `generations beat-without-supervisor` (it
+# reads the recorded generations directory itself and holds the generations
+# lock through its check), which writes the beat only outside a check window and a transaction and only when
 # the bounded check finds "settings refused by the supervisor" or "supervisor
 # binary missing"; inside a window, or for any other failure, the beat goes
 # stale.

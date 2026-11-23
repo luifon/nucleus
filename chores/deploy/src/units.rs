@@ -698,7 +698,16 @@ mod tests {
         assert_eq!(o.status.code(), Some(1), "{o:?}");
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(err.contains("ended at once with status 1") && !err.contains("jobs beat goes stale"), "{err}");
-        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), format!("generations beat-without-supervisor --root {} --dir {}", root.display(), dir.display()));
+        // M2: the installed build reads the recorded directory itself.
+        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), format!("generations beat-without-supervisor --root {}", root.display()));
+        // L4 (review after the acceptance): a refusal that takes longer than
+        // a second (a slow start) is still handled.
+        std::fs::remove_file(&args).ok();
+        exe(&sup, "#!/bin/sh\nsleep 2\necho 'Error: loading nucleus.toml: unknown field `clone_failing_after`' >&2\nexit 1\n");
+        let o = run();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(std::fs::read_to_string(&args).is_ok_and(|a| a.starts_with("generations beat-without-supervisor")), "the slow refusal is handled: {o:?}");
+        exe(&sup, "#!/bin/sh\necho 'Error: loading nucleus.toml: unknown field `clone_failing_after`, expected one of `enabled`' >&2\nexit 1\n");
         // It refused (inside a window, or another failure): the beat goes stale.
         exe(&cur, "#!/bin/sh\nexit 1\n");
         let err = String::from_utf8_lossy(&run().stderr).into_owned();
