@@ -14873,3 +14873,12 @@ the outage round, the self-check's "own jobs" cause), one line with the
 time (RFC 3339, seconds) at the first failure and at a changed failure,
 and one line "works again" when a failing step succeeds; a repeated
 failure writes nothing. Test: `swarm::tests::f_j2_the_report_log_writes_changes_of_state_only`.
+
+### `swarm enabled` and `swarm status` exit 2 on unreadable settings
+
+Their documented contract is 0 on, 1 off, 2 unreadable, but the settings
+were loaded first and an error ended the command with 1 ("off"), for
+example on a live-shaped workspace that the interlock refuses. Both now
+print the reason and exit 2 when the settings cannot be read
+(`cmd::swarm::settings_failure_exit`). Test:
+`cmd::swarm::exit_tests::enabled_and_status_exit_2_on_unreadable_settings`.

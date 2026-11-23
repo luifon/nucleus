@@ -19,7 +19,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// This node's role, term, the answer's remaining validity and why a
-    /// permit would be refused.
+    /// permit would be refused. Exit 2 when the settings cannot be read.
     Status,
     /// The resident reporter (the `swarm-report` job). Does nothing while
     /// `[swarm] enabled = false`.
@@ -188,7 +188,19 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         println!("{v}");
         return Ok(());
     }
-    let settings = crate::config::Settings::load().context("loading settings")?;
+    let settings = match crate::config::Settings::load().context("loading settings") {
+        Ok(s) => s,
+        Err(e) => {
+            // F-J2 round (the small item): `enabled` and `status` exit 2
+            // when the settings cannot be read, as documented; before, the
+            // error ended the command with 1, which reads as "off".
+            if let Some(code) = settings_failure_exit(&cli.cmd) {
+                eprintln!("swarm: the settings cannot be read ({e:#})");
+                std::process::exit(code);
+            }
+            return Err(e);
+        }
+    };
     let ws = settings.workspace_root()?;
     match cli.cmd {
         Cmd::Transport { words } => transport(&settings, &words).await,
@@ -336,6 +348,12 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
 
 fn ago(now_wall: i64, at: i64) -> String {
     format!("{} s ago", (now_wall - at).max(0) / 1000)
+}
+
+/// The exit status of a command whose settings cannot be read, when it has
+/// a documented one: 2 for `enabled` and `status`.
+fn settings_failure_exit(cmd: &Cmd) -> Option<i32> {
+    matches!(cmd, Cmd::Enabled | Cmd::Status).then_some(2)
 }
 
 /// The status lines (code-owned text).
@@ -548,6 +566,19 @@ pub async fn clone_status(ws: &Path) -> String {
         Err(e) => s.push_str(&format!("the clone record cannot be read: {e:#}\n")),
     }
     s
+}
+
+#[cfg(test)]
+mod exit_tests {
+    /// `swarm enabled` and `swarm status` exit 2 when the settings cannot
+    /// be read (the documented contract); other commands keep their error.
+    #[test]
+    fn enabled_and_status_exit_2_on_unreadable_settings() {
+        use super::{settings_failure_exit, Cmd};
+        assert_eq!(settings_failure_exit(&Cmd::Enabled), Some(2));
+        assert_eq!(settings_failure_exit(&Cmd::Status), Some(2));
+        assert_eq!(settings_failure_exit(&Cmd::Pubkey), None);
+    }
 }
 
 #[cfg(test)]
