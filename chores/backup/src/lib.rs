@@ -1013,6 +1013,11 @@ fn relocate_staged(to: &Path, staged_root_abs: &Path) -> Result<usize> {
             bail!("{} exists in the snapshot twice (as a file and as a SQLite copy)", dest.display());
         }
         std::fs::rename(f, &dest)?;
+        // Review H1: a restored database in memory/ gets the policy's mode
+        // and group (a restore writes new files).
+        if let Err(e) = nucleus_core::memory_files::apply(&dest) {
+            tracing::warn!(file = %dest.display(), err = %format!("{e:#}"), "backup restore: the database's mode or group");
+        }
     }
     std::fs::remove_dir_all(&staged_root)?;
     Ok(files.len())

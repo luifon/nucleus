@@ -43,6 +43,7 @@ pub mod services;
 pub mod instance_names;
 pub mod work;
 pub mod memory;
+pub mod memory_files;
 pub mod memdir;
 pub mod migrate;
 pub mod models;

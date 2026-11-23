@@ -350,3 +350,65 @@ async fn a_superseded_demotion_checks_the_role_before_waiting_again() {
     assert!(run(ws.path(), &local, &hook).await.is_err());
     assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+/// Review H1: a clone install and then a promotion leave tasks.db, and the
+/// `-wal` and `-shm` a writer makes after them, readable by the signer's
+/// group (mode 0640, the group of `memory/`); every other database 0600.
+/// Before the fix the installed replica kept its staging file's 0600, and
+/// the promotion's conversion made 0600 log files.
+#[tokio::test]
+async fn h1_a_clone_install_and_a_promotion_keep_the_ledger_readable_by_the_signers_group() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    struct Copy(std::path::PathBuf);
+    #[async_trait::async_trait]
+    impl crate::swarm::receive::ReplicaSide for Copy {
+        async fn run(&self, _db: &str, staging: &Path, _limit: Duration) -> Result<()> {
+            std::fs::write(staging, std::fs::read(&self.0)?)?;
+            Ok(())
+        }
+    }
+    limited(async {
+        let d = test_support::ws(Gate::NotPrimary);
+        let ws = d.path();
+        let memory = ws.join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        // `memory/` carries the signer's group (the script's chgrp; in a
+        // test its own group stands in, see `memory_files`).
+        crate::memory_files::declare_signer_group_for_tests(&memory);
+        let g = std::fs::metadata(&memory).unwrap().gid();
+        let readable = |f: &str| {
+            let m = std::fs::metadata(memory.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            (m.mode() & 0o777, m.gid())
+        };
+        // The primary's candidate.
+        let source = ws.join("origin.db");
+        {
+            let c = rusqlite::Connection::open(&source).unwrap();
+            c.execute_batch("CREATE TABLE tasks (id TEXT); INSERT INTO tasks VALUES ('a');").unwrap();
+        }
+        let sha = crate::swarm::receive::content_sha256(&source).unwrap();
+        let l = local(ws);
+        let inc = crate::swarm::receive::Incoming { db: "tasks.db", sender: "node-b", term: 1, sha256: &sha, limit: Duration::from_secs(20), into_compare: false };
+        crate::swarm::receive::receive(ws, &l, &swarm_proto::clock::SystemClock, &inc, &Copy(source.clone()), &crate::swarm::state::NoStop).await.expect("the clone installs");
+        assert_eq!(readable("tasks.db"), (0o640, g), "the installed replica");
+        // A database the signer does not read, installed the same way: 0600.
+        let inc = crate::swarm::receive::Incoming { db: "work.db", ..inc };
+        crate::swarm::receive::receive(ws, &l, &swarm_proto::clock::SystemClock, &inc, &Copy(source), &crate::swarm::state::NoStop).await.expect("the clone installs");
+        assert_eq!(readable("work.db").0, 0o600);
+        // The node is promoted: the promotion converts tasks.db to WAL.
+        std::fs::set_permissions(memory.join("tasks.db"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        test_support::set_gate(ws, PRIMARY, "");
+        let j = run(ws, &local(ws), &Test::none()).await.unwrap().expect("promoted");
+        assert!(j.finished && j.kind == Kind::Promote);
+        assert!(crate::swarm::state::in_wal_mode(&memory.join("tasks.db")), "the promotion converted it");
+        assert_eq!(readable("tasks.db"), (0o640, g), "after the promotion");
+        // A writer opens it: the log files it makes carry the mode.
+        let w = rusqlite::Connection::open(memory.join("tasks.db")).unwrap();
+        w.execute_batch("INSERT INTO tasks VALUES ('b');").unwrap();
+        for f in ["tasks.db-wal", "tasks.db-shm"] {
+            assert_eq!(readable(f), (0o640, g), "{f}");
+        }
+        drop(w);
+    })
+    .await;
+}

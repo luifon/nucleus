@@ -330,7 +330,13 @@ async fn do_step(ws: &Path, local: &Local, j: &mut Journal, step: &str, hooks: &
         (Kind::Promote, "database-modes") => {
             let _l = require_sequence(ws,local,j)?;
             for db in super::shared::shared_names() {
-                to_wal(&ws.join("memory").join(db));
+                let path = ws.join("memory").join(db);
+                // Review H1: the policy's mode and group first, so the
+                // `-wal` and `-shm` the conversion makes carry them.
+                if let Err(e) = crate::memory_files::apply_db(&path) {
+                    tracing::error!(err = %format!("{e:#}"), "swarm promotion: a database's mode or group");
+                }
+                to_wal(&path);
             }
             // S4's write mark of this term (a node that wrote as primary
             // becomes "returning" if it is demoted later).

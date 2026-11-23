@@ -1580,6 +1580,7 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
             let reader = rusqlite::Connection::open_with_flags(&archived, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             reader.execute("VACUUM INTO ?1", [restore.to_str().context("non-UTF-8 return restore path")?])?;
             std::fs::rename(restore, &file)?;
+            crate::memory_files::log_apply_db(&file);
         }
         if file.exists() {
             // Keep the serving file until a verified clone atomically
@@ -2650,6 +2651,7 @@ pub fn abandon_end_for_promotion_locked(ws:&Path)->Result<()> {
             if !serving.exists() {
                 std::fs::rename(archive.join(db), &serving)
                     .with_context(|| format!("restoring the prior serving database {db} from the recorded return"))?;
+                crate::memory_files::log_apply_db(&serving);
             }
         }
         super::role::write_private(&ws.join(AWAITING_FILE), b"[]")?;
@@ -2668,6 +2670,7 @@ pub fn abandon_end_for_promotion_locked(ws:&Path)->Result<()> {
                 let from=archive.join(format!("{db}{suffix}"));
                 if from.exists(){std::fs::rename(from,ws.join("memory").join(format!("{db}{suffix}")))?;}
             }
+            crate::memory_files::log_apply_db(&ws.join("memory").join(db));
         }
     }
     let waiting:Vec<_>=awaiting(ws).into_iter().filter(|db|!end.dbs.contains(db)).collect();

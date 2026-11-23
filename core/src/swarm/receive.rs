@@ -351,7 +351,9 @@ async fn install(
         }
     }
     stops.at(super::state::Step::LogEmptied)?;
-    rustix::fs::renameat(staging_dir, name, memory, inc.db).context("renaming the staging file over the replica")?;
+    // Review H1: the replica gets the mode and group of the policy
+    // (`memory_files`): tasks.db stays readable by the signer's group.
+    crate::memory_files::place_at(staging_dir, name, memory, &ws.join("memory"), inc.db).context("installing the staging file as the replica")?;
     rustix::fs::fsync(memory).ok();
     stops.at(super::state::Step::Renamed)?;
     Ok(())

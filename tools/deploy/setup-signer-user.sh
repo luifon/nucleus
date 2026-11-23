@@ -44,11 +44,18 @@
 #      key_file in the workspace's nucleus.toml as printed, then copy it to the
 #      configuration directory again (rerun this script with --apply).
 #
-# After this machine’s signer configuration changes, and after any restore
-# of tasks.db, run it again with --apply: a restored database is a new file
-# without the ACL entry and group read. The -wal and -shm that SQLite makes
-# later stay readable by cause (memory/ carries the signer's group, see
-# signer_group_access).
+# After this machine’s signer configuration changes, run it again with
+# --apply. The modes of memory/'s databases are one policy in Nucleus
+# (core/src/memory_files.rs): tasks.db and its -wal/-shm/-journal 0640 with
+# memory/'s group once this script gave memory/ the signer's group (and on
+# Linux the set-group-ID bit, see signer_group_access); every other
+# database 0600. Nucleus applies it wherever it creates or replaces a
+# database there (a clone install, a promotion, a restore of a generation
+# snapshot or a backup, a database's open), so a replaced tasks.db stays
+# readable by the signer's group by cause. The ACL entry this script adds is
+# per file and is lost with a replaced file; the group read is what keeps
+# the access. A restore that recreates memory/ itself loses its group and
+# set-group-ID bit: run this script again then.
 #
 # Rollback: stop and remove the service, then `userdel <user>` (Linux) or
 # `dscl . -delete /Users/<user>` (macOS); remove the directories listed in the

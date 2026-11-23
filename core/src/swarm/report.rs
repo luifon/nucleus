@@ -494,6 +494,11 @@ pub async fn run(ws: &Path) -> Result<()> {
     if let Err(e) = super::base_schema::bot_module(ws) {
         eprintln!("swarm report: warning: a return cannot be compared: {e:#}");
     }
+    // Review H1/L5: every database in memory/ (also those the bot creates)
+    // gets the policy's mode and group; what cannot be given is named.
+    for e in crate::memory_files::apply_all(ws) {
+        eprintln!("swarm report: warning: {e}");
+    }
     let key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(ws.join(super::BEATS_DIR))?;
     let transport = Http::new(&url, t.request_timeout)?;

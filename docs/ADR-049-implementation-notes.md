@@ -14659,14 +14659,20 @@ is readable by the signer's group, by cause. No default ACL: it was tried
 and refused, because a default ACL replaces the umask of every new file in
 `memory/` (a file created with mode 0666 got the named user's read). Other
 new files in `memory/` get the signer's group but keep the mode their
-creator asks for under its umask (the databases Nucleus creates 0600 give
-the group nothing). The ACL entries stay as before. No file mode is
-weakened: the only new group bit is `tasks.db`'s read for the signer's
-group.
+creator asks for under its umask. **Corrected by the review (L5):** the
+databases were not all 0600: `approvals.db`, `swarm.db`,
+`machine_state.db` and `reminder-commands.db` were 0644 on test instance A
+(SQLite's default under umask 022), readable by the signer's group and,
+with `memory/` searchable by others, by every local user (older than this
+change). The modes are now one policy, below (H1).
 
-**A restore.** A restored `tasks.db` is a new file: it takes the signer's
-group from the folder, but neither the ACL entry nor group read. Run
-`setup-signer-user.sh --apply` again after any restore of `tasks.db`.
+**A restore, a clone install, a promotion (review H1).** The first form of
+this fix held only while `tasks.db` stayed the same inode: every clone
+install replaced it with a 0600 file made in `memory/swarm/staging` (the
+workspace group, no ACL), and a promotion's conversion to WAL then made
+0600 `-wal`/`-shm`: a new primary's broker could not read the ledger after
+the first takeover. Fixed by cause in "One policy for the databases in
+memory/ (H1, L5)" below.
 
 Tests: shell "signer setup …" (Linux as the workspace user and as root,
 macOS; no default ACL), the three signer golden outputs (only the new
@@ -15045,3 +15051,68 @@ deadlock F-M fixed in `nucleus swarm transport`, here in the test's own
 transport (without the variable the scenario passes; not changed).
 TypeScript suites were not run (no TypeScript changed).
 `tools/check-secrets.sh` on the diff against `2c3212a` is clean.
+
+## Review of the takeover acceptance fixes: the fix round
+
+The review of `2c3212a..2251419` (1 high, 3 medium, 8 low, 2 nits, and
+four fixes whose tests passed with the bug present). One commit per finding
+or small group, each with a test that fails without its fix.
+
+### One policy for the databases in memory/ (H1, L5)
+
+`nucleus_core::memory_files` states the mode and group of every database
+file in `memory/` (`access`, `mode`):
+- `tasks.db` and its `-wal`, `-shm`, `-journal`: 0640 with the group of
+  `memory/` when `memory/` carries the signer's group (its group is not
+  the workspace user's primary group: `setup-signer-user.sh` gives it the
+  signer's group and on Linux the set-group-ID bit); 0600 otherwise, so a
+  workspace without the signer (a user-private group, or `staff` on macOS)
+  never gives the ledger to a group;
+- every other `*.db` in `memory/` and its side files: 0600.
+SQLite gives `-wal`/`-shm` the database file's mode, so the database's own
+mode carries to them by cause. A workspace user who is not a member of the
+signer's group cannot `chgrp` a file to it, and a renamed file keeps the
+group of the folder it was made in, so a replacement of `tasks.db` is
+**created in `memory/` itself** (`memory_files::place_at`: a new file
+`.tasks.db.place-<hex>` with the policy's mode, which takes the folder's
+group; copied from the staging file, synced, renamed over `tasks.db`; a
+new file that does not take the group means `memory/` lost its
+set-group-ID bit, and the install is refused with that remedy). Every other
+database is renamed as it is after its mode is set.
+
+Every path that creates or replaces a database file in `memory/`, and what
+it gives it now:
+| Path | Before | Now |
+|---|---|---|
+| `db::open` (every Rust store: approvals, swarm, machine_state, tasks, …) | SQLite default 0644 under the umask | the policy, applied after each open (`apply_db`, the side files too) |
+| clone install (`swarm::receive::install`) | the staging file's 0600, workspace group | `place_at` (tasks.db 0640 + memory/'s group; others 0600) |
+| promotion, step `database-modes` (`swarm::switch`) | WAL conversion only | the policy first (`apply_db`), then the conversion; a failure is logged at error level and the promotion goes on |
+| generation snapshot restore (`generations::snapshot::restore`, the backup API into the live file, or a new file) | unchanged inode, or a new file under the umask | the policy after the restore |
+| backup restore (`backup::relocate_staged`) | restored files as restic wrote them | the policy for each restored database in a `memory/` folder (a failure is logged) |
+| the return's restore and journal paths (`swarm::changes`: `VACUUM INTO` a `.<db>.return-restore` in `memory/` and rename; a database renamed back from `memory/swarm/returned/`) | under the umask, or the moved file's mode | the policy after the rename (logged on failure; the return goes on) |
+| the swarm reporter's start (`swarm::report::run`) | — | the policy over every database in `memory/`, also those the bot (better-sqlite3) creates: `whatsapp.db`, `documents.db`, `jobs.db` |
+| the bot's own creation of its databases (TypeScript) | under the umask | not changed in TypeScript; corrected by the next Rust open or the reporter's start |
+Other files in `memory/` keep their modes and are not databases: the swarm
+state under `memory/swarm/` (written with `role::write_private`, 0600, in
+0700 folders), the receive staging and locks (0600 in `memory/swarm/staging`),
+the logs (`node.log`, `swarm-*.log`, `reminders.log`, 0644 under umask 022:
+appended by their jobs), locks (`*.lock`, empty), `authorization-epoch.json`
+and `generations-location` (written whole, under the umask). The policy
+deliberately covers databases only; the logs' 0644 is older and readable
+because `memory/` is `o+rx` on the test instance, which the operator can
+narrow (`setfacl -m g::--x,o::--x memory` keeps the broker's named entry).
+
+The script's documentation names the policy and says when to run it again
+(a restore that recreates `memory/` itself loses its group and
+set-group-ID bit). The ACL entries it adds stay, but they are per file and
+lost with a replaced file; the group read is what keeps the access.
+
+Test: `swarm::switch::tests::h1_a_clone_install_and_a_promotion_keep_the_ledger_readable_by_the_signers_group`
+(a clone of `tasks.db` installed through `swarm receive`, a clone of
+`work.db`, then a promotion and a writer: `tasks.db`, `-wal` and `-shm` are
+0640 with `memory/`'s group, `work.db` 0600; a test cannot make a second
+group, so `memory_files::declare_signer_group_for_tests` lets the folder's
+own group stand for the signer's). Before the fix the installed replica was
+0600. `memory_files::tests` (the policy's names and modes; L5: 0644
+databases become 0600 with their side files).
+

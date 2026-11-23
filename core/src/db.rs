@@ -190,6 +190,11 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         opts = opts.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
     }
     let pool = gated(path, shared)?.connect_with(opts).await?;
+    // Review H1/L5: a database in memory/ gets the policy's mode and group
+    // (SQLite created it under the umask; its -wal/-shm follow its mode).
+    if let Err(e) = crate::memory_files::apply_db(path) {
+        tracing::warn!(db = %path.display(), err = %format!("{e:#}"), "db: the database's mode or group");
+    }
     Ok(pool)
 }
 

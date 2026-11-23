@@ -51,8 +51,14 @@ pub fn take(l: &Layout, stored_with: u64, for_gen: u64, changes: &[Change]) -> R
 }
 
 /// Copy `snapshot` back into the live database at `live`, then check it.
-/// The live database keeps its journal mode.
+/// The live database keeps its journal mode, and gets the mode and group of
+/// the policy (`nucleus_core::memory_files`, review H1).
 pub fn restore(snapshot: &Path, live: &Path) -> Result<()> {
+    restore_contents(snapshot, live)?;
+    nucleus_core::memory_files::apply_db(live)
+}
+
+fn restore_contents(snapshot: &Path, live: &Path) -> Result<()> {
     let src = Connection::open_with_flags(snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("opening {}", snapshot.display()))?;
     let check: String = src.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
