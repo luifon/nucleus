@@ -481,6 +481,30 @@ where
 }
 
 #[cfg(test)]
+mod f_p_tests {
+    /// F-P (takeover acceptance preparation): a daemon whose installed file
+    /// was replaced (install writes a new file: the running process's own
+    /// path then reads "<path> (deleted)") starts its clone receiver from
+    /// the installed path and names the cause, instead of failing every
+    /// clone with "No such file or directory".
+    #[test]
+    fn f_p_a_replaced_binary_is_named_and_the_installed_path_used() {
+        let d = tempfile::tempdir().unwrap();
+        let installed = d.path().join("nucleus");
+        std::fs::write(&installed, "new").unwrap();
+        let (exe, why) = super::child_exe_of(std::path::PathBuf::from(format!("{} (deleted)", installed.display()))).unwrap();
+        assert_eq!(exe, installed);
+        let why = why.expect("the cause is named");
+        assert!(why.contains("was replaced since this process started") && why.contains("restart"), "{why}");
+        let (exe, why) = super::child_exe_of(installed.clone()).unwrap();
+        assert_eq!((exe, why), (installed.clone(), None));
+        std::fs::remove_file(&installed).unwrap();
+        let e = super::child_exe_of(std::path::PathBuf::from(format!("{} (deleted)", installed.display()))).unwrap_err();
+        assert!(format!("{e:#}").contains("was removed"), "{e:#}");
+    }
+}
+
+#[cfg(test)]
 mod pump_tests {
     /// A child that reads its input to the end: when the connection ends,
     /// the child ends at once (its input pipe is closed).
@@ -602,6 +626,36 @@ pub trait CloneReceiver: Send + Sync {
 /// caller, the database a name from this node's own list.
 pub struct ProcessReceiver;
 
+/// F-P: the binary a long-lived process starts its children from: its own
+/// installed path. After the install replaced that file (a new file, so the
+/// running process's own path reads "<path> (deleted)"), the installed path
+/// holds the new build: the child starts from it, and the cause is logged
+/// once, so the operator knows to restart the job.
+pub fn child_exe() -> Result<PathBuf> {
+    let (exe, why) = child_exe_of(std::env::current_exe().context("this binary's path")?)?;
+    if let Some(why) = why {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("{why}"));
+    }
+    Ok(exe)
+}
+
+/// [`child_exe`] for a given own path: the path to start and the cause, if
+/// the file was replaced. Pure but for one look at the path.
+pub fn child_exe_of(own: PathBuf) -> Result<(PathBuf, Option<String>)> {
+    let text = own.to_string_lossy().into_owned();
+    let Some(installed) = text.strip_suffix(" (deleted)") else { return Ok((own, None)) };
+    let installed = PathBuf::from(installed);
+    if !installed.is_file() {
+        bail!("this process's binary {} was removed since it started; restart its job", installed.display());
+    }
+    let why = format!(
+        "this process's binary {} was replaced since this process started; its children start from the new file; restart the job (the node daemon) to run it whole",
+        installed.display()
+    );
+    Ok((installed, Some(why)))
+}
+
 impl CloneReceiver for ProcessReceiver {
     fn check(&self, ws: &Path, db: &str, sender: &str, term: u64) -> std::result::Result<&'static str, String> {
         let local = Local::load(ws).map_err(|e| format!("clone-refused: the swarm settings cannot be read: {e:#}"))?;
@@ -612,7 +666,7 @@ impl CloneReceiver for ProcessReceiver {
         if !valid_sha256(sha256) || !valid_nonce(nonce) {
             bail!("the content hash or the nonce is not one");
         }
-        let exe = std::env::current_exe().context("this binary's path")?;
+        let exe = child_exe()?;
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(["swarm", "receive", db, "--sender", sender, "--term", &term.to_string(), "--sha256", sha256, "--nonce", nonce])
             .env("NUCLEUS_WORKSPACE_ROOT", ws)

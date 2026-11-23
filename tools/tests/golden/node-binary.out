@@ -1,6 +1,7 @@
 node binary install — workspace user __USER__ (group __GROUP__), workspace __BOX__/repo, run as __USER__ with sudo; dry run
 + sudo install -d -o root -g __ROOTGRP__ -m 0755 /usr/local/lib/nucleus-node
-+ sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-node/nucleus
++ sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-node/.nucleus.new
++ sudo mv -f /usr/local/lib/nucleus-node/.nucleus.new /usr/local/lib/nucleus-node/nucleus
 + sudo install -d -o root -g __ROOTGRP__ -m 0755 /etc/nucleus-node
 + sudo install -o root -g __GROUP__ -m 0640 __BOX__/repo/nucleus.toml /etc/nucleus-node/nucleus.toml
 + sudo install -o root -g __GROUP__ -m 0640 __BOX__/repo/.env /etc/nucleus-node/.env

@@ -540,10 +540,14 @@ assert_contains "$OUT" "+ install -o root -g $grp -m 0640 $R/.env /etc/nucleus-n
 assert_not_contains "$OUT" "sudo"
 # --apply as root runs each step directly (a fake install here).
 printf '#!/usr/bin/env bash\necho "install $*" >> "$FAKE_LOG/install.log"\n' > "$B/install"; chmod +x "$B/install"
+printf '#!/usr/bin/env bash\necho "mv $*" >> "$FAKE_LOG/install.log"\n' > "$B/mv"; chmod +x "$B/mv"
 EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN --workspace-user "$me" --workspace-root "$R" --apply
 assert_eq "$RC" 0
 rootgrp=root; [ "$(uname -s)" = Darwin ] && rootgrp=wheel
-assert_contains "$(logf install)" "install -o root -g $rootgrp -m 0755 $TRUE_BIN /usr/local/lib/nucleus-node/nucleus"
+# F-P: the binary is written beside its path and renamed over it, so the
+# path always exists (a running daemon starts its children from it).
+assert_contains "$(logf install)" "install -o root -g $rootgrp -m 0755 $TRUE_BIN /usr/local/lib/nucleus-node/.nucleus.new"
+assert_contains "$(logf install)" "mv -f /usr/local/lib/nucleus-node/.nucleus.new /usr/local/lib/nucleus-node/nucleus"
 assert_contains "$(logf install)" "install -o root -g $grp -m 0640 $R/nucleus.toml /etc/nucleus-node/nucleus.toml"
 assert_eq "$(logf sudo)" ""
 

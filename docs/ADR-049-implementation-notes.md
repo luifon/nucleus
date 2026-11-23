@@ -14843,3 +14843,21 @@ window supervisor runs; exiting" once a minute; the systemd journal of the
 job with a "Finished" after every "Starting"; the self-check without
 `jobs_not_running`; the decider's history without a "Withdrawn" or a new
 term for the window; `swarm status` "role: primary" throughout.
+
+### A daemon whose installed file was replaced still receives clones (F-P)
+
+`install-node-binary.sh` installed the binary with `install`, which writes
+a new file at the path; the running daemon's own path then reads
+"<path> (deleted)", and it started its clone receiver from that path:
+every clone failed with "500: starting the clone receiver: No such file or
+directory" until a restart, and nothing said why. Now:
+- the script writes `.nucleus.new` beside the path and renames it over the
+  path (`mv -f`), so the path always holds a whole binary; its last line
+  still tells the operator to restart the node job;
+- `receive::child_exe` gives a long-lived process the path its children
+  start from: its own installed path, with " (deleted)" stripped when the
+  file was replaced, and one log line naming the cause ("this process's
+  binary … was replaced since this process started; … restart the job");
+  a removed file is a named error.
+Tests: `swarm::receive::f_p_tests::f_p_a_replaced_binary_is_named_and_the_installed_path_used`,
+shell "node binary install …" (the rename), the node golden output.

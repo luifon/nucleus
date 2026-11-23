@@ -85,7 +85,11 @@ if [ "$APPLY" = 1 ]; then
   grep -q '^NUCLEUS_WORKSPACE_ROOT=' "$ROOT/.env" || { echo "$ROOT/.env does not set NUCLEUS_WORKSPACE_ROOT" >&2; exit 1; }
 fi
 root_step install -d -o root -g "$ROOTGRP" -m 0755 "$LIBDIR"
-root_step install -o root -g "$ROOTGRP" -m 0755 "$BINARY" "$LIBDIR/nucleus"
+# F-P: a new file beside the path, then a rename over it, so the path
+# always holds a whole binary (a running daemon starts its clone receiver
+# from it; it names the replaced file in its log until it is restarted).
+root_step install -o root -g "$ROOTGRP" -m 0755 "$BINARY" "$LIBDIR/.nucleus.new"
+root_step mv -f "$LIBDIR/.nucleus.new" "$LIBDIR/nucleus"
 root_step install -d -o root -g "$ROOTGRP" -m 0755 "$ETC"
 root_step install -o root -g "$GROUP" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
 root_step install -o root -g "$GROUP" -m 0640 "$ROOT/.env" "$ETC/.env"
