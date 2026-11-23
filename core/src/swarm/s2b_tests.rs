@@ -305,6 +305,34 @@ async fn the_outage_permit_runs_to_e_and_lapses_without_re_entry() {
     .unwrap();
 }
 
+/// F-K (takeover acceptance preparation): while the stored answer still
+/// names this node but its remaining validity no longer covers an act, a
+/// running outage permit that covers it gives the permit (the act is
+/// allowed whichever of the two covers it); before, the act was refused
+/// until the answer expired.
+#[tokio::test]
+async fn f_k_a_running_outage_permit_covers_the_end_of_the_answers_validity() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let s = swarm();
+        let t = s.direct();
+        assert!(outage::on_report_failed(s.a.ws.path(), &s.a.local(), &s.a.clock));
+        outage::round(s.a.ws.path(), &s.a.local(), &s.a.clock, &s.a.key(), &t).await.unwrap();
+        s.advance(20 * S);
+        outage::round(s.a.ws.path(), &s.a.local(), &s.a.clock, &s.a.key(), &t).await.unwrap();
+        // The answer has 40 s left; an act of 40 s needs 45 s with the margin.
+        // The outage permit runs 58 s more.
+        let e = outage::permit_end(s.a.ws.path(), &s.a.local(), &s.a.clock).unwrap();
+        assert!(e.saturating_sub(s.a.clock.now()) > 50 * S);
+        assert!(matches!(gate::role_for_display(s.a.ws.path(), &s.a.local(), &s.a.clock), super::role::Role::Primary { .. }));
+        let p = permit(&s.a, 40).expect("the outage permit covers the act");
+        assert_eq!(p.term(), 3);
+        // Neither covers a longer act.
+        assert!(matches!(permit(&s.a, 60).unwrap_err(), Refusal::ActTooLong { .. } | Refusal::TooShort { .. }));
+    })
+    .await
+    .unwrap();
+}
+
 /// Continuing past the answer's validity on the peers' promises, a sleep
 /// that passes E, a report that reaches the decider, and the outage's one
 /// message (due after outage_notice_after, ended with the outage).

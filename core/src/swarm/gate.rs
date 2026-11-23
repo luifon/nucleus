@@ -717,6 +717,11 @@ fn decide(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, long_key
             // n + d + m < until.
             if needed < remaining {
                 Ok(grant(term))
+            } else if !long && super::outage::permit_end(ws, local, clock).is_ok_and(|e| needed < e.saturating_sub(clock.now())) {
+                // F-K: the answer's remaining validity does not cover the act,
+                // but a running outage permit does (the peers' promises): the
+                // act is allowed, as it will be once the answer expires.
+                Ok(grant(term))
             } else if let (true, Some(key)) = (long, long_key) {
                 // The next report asks for a validity that covers the act
                 // from a fresh answer: its maximum, the margin, one report

@@ -14765,3 +14765,16 @@ child process, the daemon's pump with the replica as its child):
 (skipped with a line without `NUCLEUS_TEST_SQLITE3_RSYNC`). With the
 output held open it failed after its 20 s limit; with the fix it ends in
 under a second.
+
+### A running outage permit covers the end of the answer's validity (F-K)
+
+While the stored answer still named this node but its remaining validity
+no longer covered an act (`act + send_margin`), `gate::decide` refused the
+act although the node was on the outage path with a committed end `E` that
+covered it: the outage permit was consulted only once the role read
+"not primary". Seen at every hand-over from the answer to the outage path
+(one refused tick per outage). Now, in that case, a running outage permit
+that covers the act gives the permit (long acts still wait for the
+decider); the deadline is the act's own, as before. Test:
+`swarm::s2b_tests::f_k_a_running_outage_permit_covers_the_end_of_the_answers_validity`
+(failed with "TooShort … remaining 40 s, needed 45 s" before the change).
