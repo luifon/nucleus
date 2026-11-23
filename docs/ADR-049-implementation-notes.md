@@ -14675,3 +14675,14 @@ change; with `[swarm]` on, `nucleus instance check` names a missing or
 unverifiable pin under "Warnings:" ("the data clone cannot run:
 rsync-not-pinned: …"). Tests: `config::f_d_tests::f_d_the_report_keys_default_is_the_test_instances_own`,
 `instance::tests::f_a_the_check_names_a_missing_generation` (the pin line).
+
+### A swarm notice goes without its link when no public address is set (F-H)
+
+With `NUCLEUS_PUBLIC_URL` unset every swarm notice failed
+("swarm-notice-dashboard-link-missing"), so a notice that there is no
+primary or that a node is down was never sent. `notices::step` now renders
+the notice with an empty link (no trailing space), as the work notices do
+("none when unset"); the texts and their checks are unchanged. With
+`[swarm]` on, `nucleus instance check` names the unset variable under
+"Warnings:". Tests: `swarm::notices::tests::f_h_a_notice_goes_without_a_link_when_no_public_url_is_set`,
+`instance::tests::f_a_the_check_names_a_missing_generation` (the warning).

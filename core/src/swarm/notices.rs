@@ -433,6 +433,8 @@ fn render(template: &str, node: &str, action: &str, link: &str) -> Result<String
         .replace("{node}", node)
         .replace("{action}", action)
         .replace("{link}", link);
+    // F-H: an empty link leaves no trailing space.
+    let t = t.trim_end().to_string();
     if t.len() > 1000 || t.contains(['\n', '\r', '{', '}']) || !t.contains(link) {
         bail!("swarm-notice-invalid-text")
     }
@@ -546,9 +548,9 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
         return Ok(());
     };
     let a = role::verified(local, &stored).map_err(anyhow::Error::msg)?;
-    let Some(link) = dashboard_link(ws) else {
-        bail!("swarm-notice-dashboard-link-missing: set NUCLEUS_PUBLIC_URL; problems stay on the dashboard")
-    };
+    // F-H: without NUCLEUS_PUBLIC_URL a notice goes without its link (as
+    // the work notices); the instance check warns about the unset variable.
+    let link = dashboard_link(ws).unwrap_or_default();
     let mut due = problems(local, &a, clock.wall_ms(), &link)?;
     let outage = super::outage::load(ws);
     if outage.active {
@@ -940,6 +942,29 @@ mod tests {
             db.close().await;
         }).await.unwrap();
     }
+    /// F-H (takeover acceptance preparation): with NUCLEUS_PUBLIC_URL
+    /// unset, a notice still goes, without the link (as the work notices:
+    /// "none when unset"); it never fails because a link cannot be built.
+    #[tokio::test]
+    async fn f_h_a_notice_goes_without_a_link_when_no_public_url_is_set() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (ws, key, local, clock, a) = setup();
+            if std::env::var_os("NUCLEUS_PUBLIC_URL").is_some() {
+                return;
+            }
+            std::fs::write(ws.path().join(".env"), "").unwrap();
+            store(ws.path(), &key, &clock, &a);
+            step(ws.path(), &local, &clock).await.expect("no link is not a failure");
+            let db = crate::whatsapp_queue::open(ws.path()).await.unwrap();
+            let rows: Vec<String> = sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_all(&db).await.unwrap();
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().all(|t| t.starts_with("Nucleus needs you:") && !t.contains("{link}") && !t.contains("http") && t == t.trim_end()), "{rows:?}");
+            db.close().await;
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn thresholds_and_plain_code_owned_text_and_key_expiry() {
         let (_, _, local, clock, mut a) = setup();

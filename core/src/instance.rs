@@ -1030,6 +1030,10 @@ pub fn swarm_warnings(root: &Path, swarm: &crate::config::SwarmConfig) -> Vec<St
         return Vec::new();
     }
     let mut out: Vec<String> = crate::swarm::beat::jobs_beat_cause(root).into_iter().collect();
+    // F-H: the swarm's notices then go without their dashboard link.
+    if crate::swarm::notices::dashboard_link(root).is_none() {
+        out.push("NUCLEUS_PUBLIC_URL is not set (or not an http(s) address): the swarm's notices go without their dashboard link".into());
+    }
     if let Err(e) = crate::swarm::clone::tool(swarm) {
         out.push(format!(
             "the data clone cannot run: {e:#}; pin a root-owned sqlite3_rsync of SQLite 3.50.0 or later with [swarm] rsync_bin and rsync_sha256"
@@ -2215,7 +2219,11 @@ mod tests {
         let w = swarm_warnings(t.path(), &swarm);
         assert_eq!(w[0], crate::swarm::beat::NO_GENERATION);
         // F-D: the missing sqlite3_rsync pin is named too.
-        assert!(w[1].contains("rsync-not-pinned") && w[1].contains("sqlite3_rsync"), "{w:?}");
+        // F-H: the unset public address is named.
+        if std::env::var_os("NUCLEUS_PUBLIC_URL").is_none() {
+            assert!(w.iter().any(|l| l.starts_with("NUCLEUS_PUBLIC_URL is not set")), "{w:?}");
+        }
+        assert!(w.iter().any(|l| l.contains("rsync-not-pinned") && l.contains("sqlite3_rsync")), "{w:?}");
         let mut i = passing(t.path());
         i.swarm_warnings = w;
         let r = report(&i);
