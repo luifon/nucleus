@@ -1050,10 +1050,26 @@ pub fn swarm_warnings(root: &Path, swarm: &crate::config::SwarmConfig) -> Vec<St
 /// kind, the workspace root, the instance prefix and the signer's own names.
 const BROKER_ROWS: &[&str] = &[ROOT_KIND, "Workspace root", "Instance prefix", "Node signer"];
 
+/// Review nit-1: the path rows the broker does not check, by name (files
+/// and settings only the workspace user's processes use). Every other row,
+/// a new one included, is evaluated for the broker too (fail closed).
+const BROKER_UNCHECKED_ROWS: &[&str] = &[
+    WHATSAPP_SETTINGS_RULE,
+    "Test WhatsApp device auth",
+    "Tier-2 memory",
+    "Vault",
+    "Backup staging",
+    "Claude config",
+    "Shared folders",
+    "Broker socket",
+    "Swarm Linux socket isolation",
+    "Swarm WhatsApp schema Node.js",
+];
+
 /// F-F: the check of `node signer`, `keygen` and `pubkey`, run as the
 /// signer's OS user. The broker sends nothing outward and acts on no file
 /// or setting of the workspace user's processes; it signs. So every
-/// outward action and every path rule outside [`BROKER_ROWS`] is shown as
+/// outward action and every path rule of [`BROKER_UNCHECKED_ROWS`] is shown as
 /// "not checked by the broker" (with what it found), never evaluated: the
 /// signer user cannot read the workspace user's files, so those rows would
 /// fail closed for a reason that is not the broker's. The workspace user's
@@ -1066,7 +1082,7 @@ fn broker_side(mut r: Report) -> Report {
         a.detail = format!("{NOTE}: {}", a.detail);
     }
     for p in &mut r.paths {
-        if !BROKER_ROWS.contains(&p.name) {
+        if BROKER_UNCHECKED_ROWS.contains(&p.name) {
             p.ok = true;
             p.detail = format!("{NOTE}: {}", p.detail);
         }
@@ -2138,6 +2154,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("Node signer"), "{e:#}");
+        // Review nit-1: a row on neither list (a new one) is evaluated for
+        // the broker too; the two lists do not overlap.
+        let mut i = passing(l.path());
+        i.signer_command = true;
+        let mut rep = report(&i);
+        rep.paths.push(PathRule { name: "A new rule", ok: false, detail: "fails".into() });
+        let rep = broker_side(rep);
+        assert!(rep.paths.iter().any(|p| p.name == "A new rule" && !p.ok), "a new row is not skipped");
+        assert!(BROKER_ROWS.iter().all(|r| !BROKER_UNCHECKED_ROWS.contains(r)));
+        // Every row the check makes today is on one of the lists.
+        let mut i = passing(l.path());
+        i.test = true;
+        for p in report(&i).paths {
+            assert!(BROKER_ROWS.contains(&p.name) || BROKER_UNCHECKED_ROWS.contains(&p.name), "{} is on neither list", p.name);
+        }
     }
 
     /// F-F, F-F2, F-G (takeover acceptance preparation): the broker-side

@@ -15239,3 +15239,14 @@ are the tool's, 3 a failed migration), TypeScript
   fits) without saying why "insert as new" is missing. Saying it needs a new
   field in the record's options on the wire to the dashboard; the options
   offered are correct, only the explanation is missing.
+
+### The broker's check skips only rows it names (nit-1)
+
+`instance::broker_side` turned every path row outside `BROKER_ROWS` to ok.
+It now skips only the rows on `BROKER_UNCHECKED_ROWS` (the WhatsApp
+settings, the test device's auth, Tier-2 memory, the vault, backup
+staging, Claude's config, shared folders, the broker socket and the two
+swarm rows the full check adds); any other row, a new one included, is
+evaluated for the broker too. Outward actions stay "not checked" (the
+broker performs none). Test: the F-F test (a new failing row stays failing
+under `broker_side`; every row the check makes is on one of the lists).
