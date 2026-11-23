@@ -68,6 +68,10 @@ enum Cmd {
         /// build's check window: no window and no automatic rollback.
         #[arg(long)]
         without_window: bool,
+        /// On the swarm's primary: go on although the window's supervisor
+        /// does not renew the jobs beat (the role moves for the window).
+        #[arg(long)]
+        move_role: bool,
     },
     /// The guard of an install (started by the install itself): undo the
     /// install when its installer ends while the journal is preparing.
@@ -119,6 +123,8 @@ enum Cmd {
     },
     /// Print the window supervisor protocol of this build.
     Protocol,
+    /// Print the capability words of this build's window supervisor.
+    Capabilities,
     /// Read the files of a protocol probe written by a newer build's
     /// install; prints `ok <protocol>` when this build can supervise them
     /// (review r3 H1).
@@ -242,26 +248,28 @@ fn run_sync(cli: Cli) -> Result<()> {
             println!("{}", store::PROTOCOL);
             Ok(())
         }
+        Cmd::Capabilities => {
+            for w in install::CAPABILITIES {
+                println!("{w}");
+            }
+            Ok(())
+        }
         Cmd::AcceptsState { dir } => {
             protocol::read_probe(&dir)?;
             println!("ok {}", store::PROTOCOL);
             Ok(())
         }
-        Cmd::Install { binary, root, built_at, source_rev, without_window } => {
+        Cmd::Install { binary, root, built_at, source_rev, without_window, move_role } => {
             let root = resolve_root(root)?;
             let cfg = nucleus_core::config::load_generations(&root)?;
             let l = layout(&root, &cfg);
             let p = Production::new(&l, &cfg)?;
             let binary = std::fs::canonicalize(&binary).with_context(|| format!("{}", binary.display()))?;
-            // F-L: what an install does to the swarm's role, said before it.
-            if let nucleus_core::swarm::switch::NodeRole::Primary { term } = nucleus_core::swarm::switch::role_now(&root) {
-                println!("{}", install::primary_upgrade_note(term));
-            }
             let r = install::install(
                 &l,
                 &cfg,
                 &p.deps(),
-                &install::Args { binary, built_at, source_rev, without_window, wait: None, handle_signals: true },
+                &install::Args { binary, built_at, source_rev, without_window, move_role, wait: None, handle_signals: true },
             )?;
             print_install(&l, &r);
             Ok(())

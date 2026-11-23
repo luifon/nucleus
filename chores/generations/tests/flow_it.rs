@@ -486,6 +486,40 @@ fn f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises() {
     assert!(!seen.lock().unwrap().is_empty(), "the beat was written while the window was open");
 }
 
+/// F-L: on the swarm's primary, what the install says and does depends on
+/// what the window's supervisor (the rollback target) does, asked of that
+/// binary itself: it keeps the role when the target renews the jobs beat
+/// (or there is no window); otherwise the role moves, which needs the
+/// operator's --move-role, and is refused when no other node could take
+/// over.
+#[test]
+fn f_l_an_install_on_the_primary_says_what_happens_to_the_role() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("old", &[], PASS));
+    let l = r.layout();
+    assert!(!install::target_renews_beat(&l, 1), "a build that does not know the command answers no");
+    // A target whose binary states the capability.
+    let bin = l.gen_bin(1);
+    let text = std::fs::read_to_string(&bin).unwrap();
+    let patched = text.replacen("generations) case \"$2\" in", "generations) case \"$2\" in capabilities) echo supervisor-jobs-beat ;;", 1);
+    assert_ne!(text, patched, "the fake build's generations case");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&bin, patched).unwrap();
+    assert!(install::target_renews_beat(&l, 1));
+
+    let keeps = install::primary_decision(11, Some(true), &[], false).unwrap().unwrap();
+    assert!(keeps.contains("keeps the role through this install and its check window"), "{keeps}");
+    assert!(install::primary_decision(11, None, &[], false).unwrap().unwrap().contains("keeps the role"));
+    let e = install::primary_decision(11, Some(false), &["node-b".into()], false).unwrap_err();
+    assert!(format!("{e:#}").contains("the role will move to another node (node-b)") && format!("{e:#}").contains("--move-role"), "{e:#}");
+    let moves = install::primary_decision(11, Some(false), &["node-b".into()], true).unwrap().unwrap();
+    assert!(moves.contains("the role moves to another node (node-b)"), "{moves}");
+    let e = install::primary_decision(11, Some(false), &[], true).unwrap_err();
+    assert!(format!("{e:#}").contains("no other node can take over: the service would stop"), "{e:#}");
+}
+
 #[test]
 fn a_failing_build_alerts_at_once_and_is_rolled_back_at_the_end_binary_only() {
     let r = Root::new("3s");

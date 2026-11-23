@@ -14732,13 +14732,24 @@ may be primary (`decider::rule`, `allowed`), and keeps or hands over by its
 ordinary rules. On B the withdrawal came from "jobs not running".
 
 **An upgrade of the primary, by design:** the node keeps the role through
-the install and its check window (the writer jobs stop only during the
-install's own steps; a rollback at the window's end stops and starts them
-again). Handing the role over first is the operator's choice: stop the
-node's reporter until the decider names another node. `nucleus generations
-install` on the primary says this before it starts
-(`install::primary_upgrade_note`). Test:
-`flow_it::f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises`.
+the install and its check window when the window's supervisor (the
+rollback target's binary) renews the jobs beat (the writer jobs stop only
+during the install's own steps; a rollback at the window's end stops and
+starts them again). The install asks the target's binary itself
+(`nucleus generations capabilities`, word `supervisor-jobs-beat`; a build
+without the command answers nothing) and decides before anything changes
+(`install::primary_decision`, printed before the install starts):
+- no window, or a target that renews the beat: "it keeps the role";
+- a target that does not: the node would read "jobs not running" for the
+  window and the role moves. Refused, nothing installed, when the decider's
+  last answer observes no other working node allowed to be primary (the
+  service would stop); otherwise refused unless the operator passes
+  `--move-role` ("upgrade the worker first").
+Tests: `flow_it::f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises`,
+`flow_it::f_l_an_install_on_the_primary_says_what_happens_to_the_role` (the
+capability asked of a fake target binary with and without the word; the
+decision's four cases). The decision inside `install()` on a real primary
+is not exercised by a test (its role reading needs a running gate binding).
 
 ### A clone transfer ends when the remote side ends (F-M)
 

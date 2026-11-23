@@ -75,6 +75,10 @@ pub struct Args {
     /// `NUCLEUS_INSTALL_WITHOUT_WINDOW=1`). Without it such an install is
     /// refused (review r3 H1).
     pub without_window: bool,
+    /// F-L: on the swarm's primary, go on although the rollback target's
+    /// supervisor does not renew the jobs beat, so the role moves to another
+    /// node for the window (`--move-role`).
+    pub move_role: bool,
     /// The longest wait for the other processes of the installed binary;
     /// `None`: `[install] wait_timeout` of the workspace's `nucleus.toml`.
     pub wait: Option<Duration>,
@@ -259,6 +263,14 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         (None, Some(p)) => (Some(p), vec![n]),
         (None, None) => (None, vec![n]),
     };
+    // F-L: what this install does to the swarm's role, decided before
+    // anything changes and said before it starts.
+    if let Some((term, eligible)) = swarm_primary(&l.root) {
+        let renews = if args.without_window { None } else { target.map(|t| target_renews_beat(l, t)) };
+        if let Some(note) = primary_decision(term, renews, &eligible, args.move_role)? {
+            println!("{note}");
+        }
+    }
     if open.is_some() && chain.len() > cfg.chain_max_generations {
         bail!(
             "the open check window already chains {} installs ([generations] chain_max_generations = {}); keep the build or roll it back first: nothing was installed",
@@ -737,16 +749,70 @@ pub fn abort_preparing(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn) -> R
 
 /// The rollback target answers `generations protocol` with this build's
 /// supervisor protocol.
-/// F-L: what an install on the swarm's primary does to the role, by
-/// design: the node keeps it (the window supervisor renews the jobs beat for
-/// the whole check window; the writer jobs stop only for the install's own
-/// steps). Handing the role over first is the operator's choice.
-pub fn primary_upgrade_note(term: u64) -> String {
-    format!(
-        "this node is the swarm's primary (term {term}): it keeps the role through this install and its check window \
-         (the window supervisor keeps its jobs beat fresh; the writer jobs stop only while the install runs). \
-         To hand the role over first, stop this node's reporter until the decider names another node."
-    )
+/// The capability words of this build's window supervisor (`nucleus
+/// generations capabilities`). F-L: `supervisor-jobs-beat`, the supervisor
+/// renews the swarm's jobs beat while it supervises a window.
+pub const CAPABILITIES: &[&str] = &["supervisor-jobs-beat"];
+
+/// F-L: whether generation `target`'s binary, which supervises the window
+/// as the rollback target, renews the jobs beat: asked of that binary
+/// itself (a build without the command answers nothing: no).
+pub fn target_renews_beat(l: &Layout, target: u64) -> bool {
+    run_with_timeout(&l.gen_bin(target), &["generations".into(), "capabilities".into()], &l.root, Duration::from_secs(10))
+        .is_ok_and(|o| o.ok && o.stdout.lines().any(|w| w.trim() == "supervisor-jobs-beat"))
+}
+
+/// This node's swarm role when it is the primary: its term and the other
+/// nodes the decider's last answer observed as working and allowed to be
+/// primary. None when the swarm is off or this node is not the primary.
+pub fn swarm_primary(root: &Path) -> Option<(u64, Vec<String>)> {
+    let nucleus_core::swarm::switch::NodeRole::Primary { term } = nucleus_core::swarm::switch::role_now(root) else { return None };
+    let local = nucleus_core::swarm::role::Local::load(root).ok()?;
+    let stored = nucleus_core::swarm::role::load(root).ok().flatten();
+    let eligible = stored
+        .and_then(|s| nucleus_core::swarm::role::verified(&local, &s).ok())
+        .map(|a| {
+            a.observations
+                .iter()
+                .filter(|o| o.report.node != local.node && o.report.state.working && o.report.state.may_be_primary)
+                .map(|o| o.report.node.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((term, eligible))
+}
+
+/// F-L: what an install on the swarm's primary (term `term`) does to the
+/// role. `renews`: whether the window's supervisor (the rollback target)
+/// renews the jobs beat; None: no window. The note to print, or the refusal.
+/// - no window, or a supervisor that renews the beat: the node keeps the
+///   role (the writer jobs stop only while the install runs);
+/// - otherwise the node reads "jobs not running" for the window and the
+///   role moves: refused without another eligible node (the service would
+///   stop), and without the operator's `--move-role` otherwise.
+pub fn primary_decision(term: u64, renews: Option<bool>, eligible: &[String], move_role: bool) -> Result<Option<String>> {
+    match renews {
+        None | Some(true) => Ok(Some(format!(
+            "this node is the swarm's primary (term {term}): it keeps the role through this install{} (the writer jobs stop only while the install runs)",
+            if renews.is_some() { " and its check window (the window supervisor keeps its jobs beat fresh)" } else { "" }
+        ))),
+        Some(false) if eligible.is_empty() => bail!(
+            "this node is the swarm's primary (term {term}) and the window's supervisor (the rollback target) does not renew the jobs beat, \
+             so the node would read \"jobs not running\" for the whole check window and no other node can take over: the service would stop. \
+             Nothing was installed. Upgrade a worker first, or install without a window (--without-window)"
+        ),
+        Some(false) if !move_role => bail!(
+            "this node is the swarm's primary (term {term}) and the window's supervisor (the rollback target) does not renew the jobs beat: \
+             the role will move to another node ({}) for the window. Nothing was installed. Upgrade the worker first, \
+             or pass --move-role to go on",
+            eligible.join(", ")
+        ),
+        Some(false) => Ok(Some(format!(
+            "this node is the swarm's primary (term {term}): the role moves to another node ({}) for this install's check window \
+             (its supervisor does not renew the jobs beat; --move-role)",
+            eligible.join(", ")
+        ))),
+    }
 }
 
 /// F-A2 (takeover acceptance preparation): when `supervisor/nucleus` is
