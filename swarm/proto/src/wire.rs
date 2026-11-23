@@ -206,6 +206,33 @@ pub struct NodeState {
     pub working: bool,
     pub may_be_primary: bool,
     pub why: Vec<Reason>,
+    /// The rare cases, rule A (operator decision of 2026-11-23): whether
+    /// this node has ever received a confirmed copy of the primary's data
+    /// (or was declared the installation's origin). A node without one
+    /// reports `working = false` with `missing`, so no decider names it.
+    /// Not a [`Reason`]: a decider of an older build would refuse an
+    /// unknown reason and the report with it; it ignores this field.
+    /// Absent from reports of older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopyState>,
+}
+
+/// Rule A: a node's confirmed copy (see [`NodeState::copy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyState {
+    /// The node has the record of a confirmed copy.
+    Confirmed,
+    /// It has none: it may not be named primary.
+    Missing,
+}
+
+impl NodeState {
+    /// Rule A: the report says that this node has never received a
+    /// confirmed copy (and so is not eligible).
+    pub fn copy_missing(&self) -> bool {
+        self.copy == Some(CopyState::Missing)
+    }
 }
 
 /// The data clone's last transfers (package S5), wall-clock milliseconds,
@@ -693,7 +720,7 @@ mod tests {
             seq: 1,
             sent_at_wall: 1,
             self_check: SelfCheck { internet: ok, disk: ok, jobs: ok, ticks: Check::NotChecked, whatsapp: Check::NotChecked },
-            state: NodeState { working: true, may_be_primary: true, why: vec![] },
+            state: NodeState { working: true, may_be_primary: true, why: vec![], copy: None },
             term_seen: 0,
             list_version: None,
             clone: CloneInfo::default(),
@@ -933,4 +960,8 @@ pub struct ApprovalReview {
 }
 /// Closed push texts. No registration carries a node's text or dashboard address.
 pub const NO_REPORTS_NOTICE: &str = "Nucleus: the decider receives no report from any node. If Nucleus still answers on WhatsApp, a node is serving and only the decider connection is affected. Open this dashboard to check the nodes.";
+/// Rule A (operator decision of 2026-11-23): the no-primary push when the
+/// nodes that report have never received a confirmed copy, so none may
+/// serve.
+pub const NO_COPY_NOTICE: &str = "Nucleus: no node serves. The nodes that report have never received a confirmed copy of Nucleus's data, so none may be named primary; the node that has a copy does not report. Bring that node back. Only if its data is lost for good: remove it from the decider's list and run 'nucleus swarm genesis' on the node whose data should be the origin. Open this dashboard to check the nodes.";
 pub const NO_WORKING_REPORTS_NOTICE: &str = "Nucleus: no node reports working to the decider. If Nucleus still answers on WhatsApp, a node is serving and only the decider connection is affected. Open this dashboard to check the nodes.";

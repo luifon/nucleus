@@ -16,6 +16,8 @@ struct Node {
     kind: InstanceKind,
     /// The validity the next reports ask for (package S3).
     want: std::cell::Cell<Option<u64>>,
+    /// Rule A: what the next reports say about the node's confirmed copy.
+    copy: std::cell::Cell<Option<wire::CopyState>>,
 }
 
 impl Node {
@@ -28,6 +30,7 @@ impl Node {
             seq: Default::default(),
             kind: InstanceKind::Test,
             want: Default::default(),
+            copy: Default::default(),
         }
     }
     /// The same node and key, reporting as another instance kind.
@@ -39,6 +42,7 @@ impl Node {
             seq: self.seq.clone(),
             kind,
             want: Default::default(),
+            copy: Default::default(),
         }
     }
     fn report(&self, clock: &FakeClock, working: bool) -> Signed {
@@ -70,6 +74,7 @@ impl Node {
                 working,
                 may_be_primary: true,
                 why: vec![],
+                copy: self.copy.get(),
             },
             term_seen: 0,
             list_version,
@@ -1540,7 +1545,7 @@ async fn f3_an_incomplete_saved_hold_uses_the_same_full_bound_as_naming() {
 /// lowercase hex digits makes the report malformed.
 #[test]
 fn the_answer_echoes_the_reports_broker_nonce() {
-    let mut f = fixture();
+    let f = fixture();
     let d = f.start();
     let with = |n: Option<&str>, seq: u64| {
         let r: Report = serde_json::from_str(&f.a.report_with(&f.clock, true, seq, None).body).unwrap();
@@ -1597,4 +1602,80 @@ fn f4_a_restarts_wait_for_the_stored_primary_is_recorded_under_its_own_name() {
     assert_eq!(old["restart"], serde_json::Value::Bool(true));
     let plain = serde_json::to_value(later[0]).unwrap();
     assert!(plain.get("restart").is_none(), "absent when false: {plain}");
+}
+
+/// Rule A (operator decision of 2026-11-23): a node made from a seed that
+/// never cloned reports "not working" with `copy: missing`. It is never
+/// named, even as the only reporting node, after the start hold, and after
+/// a restart of the decider; the node with a copy is named at once.
+#[test]
+fn a_node_that_never_received_a_confirmed_copy_is_never_named() {
+    let f = fixture();
+    f.b.copy.set(Some(wire::CopyState::Missing));
+    let d = f.start();
+    for _ in 0..200 {
+        let ans = f.answer(&d.report(&f.b.report(&f.clock, false)).unwrap());
+        assert_eq!((ans.primary, ans.term), (None, 0));
+        f.clock.advance(5 * S);
+    }
+    drop(d);
+    let d = f.start();
+    for _ in 0..200 {
+        let ans = f.answer(&d.report(&f.b.report(&f.clock, false)).unwrap());
+        assert_eq!(ans.primary, None);
+        let seen = ans.observations.iter().find(|o| o.report.node == "node-b").expect("the report is observed");
+        assert!(seen.report.state.copy_missing(), "the field travels to the other nodes");
+        f.clock.advance(5 * S);
+    }
+    f.a.copy.set(Some(wire::CopyState::Confirmed));
+    let ans = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((ans.primary.as_deref(), ans.term), (Some("node-a"), 1));
+}
+
+/// Rule A: when the node with a copy is down and the other never had one,
+/// the decider's existing no-primary push names that cause, once.
+#[tokio::test]
+async fn the_no_primary_push_names_a_missing_copy_once() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let f = fixture();
+        let d = Arc::new(f.start());
+        f.a.copy.set(Some(wire::CopyState::Confirmed));
+        f.b.copy.set(Some(wire::CopyState::Missing));
+        d.report(&f.a.report(&f.clock, true)).unwrap();
+        let pk = swarm_proto::push::generate().unwrap();
+        let q = wire::Subscribe {
+            node: "node-a".into(),
+            instance_kind: InstanceKind::Test,
+            sent_at_wall: f.clock.wall_ms(),
+            subscription: wire::PushSubscription {
+                endpoint: "https://push.example.test/phone".into(),
+                p256dh: swarm_proto::push::public_key(&pk).unwrap(),
+                auth: swarm_proto::push::encode(&[7; 16]),
+            },
+            vapid_pkcs8: pk,
+        };
+        let _ = crate::push::subscribe_route(State(d.clone()), Json(wire::seal(&f.a.key, &q))).await.unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deliver = |_: crate::push::Target, text: String, _: i64| {
+            count.fetch_add(1, Ordering::SeqCst);
+            texts.lock().unwrap().push(text);
+            async { Ok(()) }
+        };
+        // A is silent; B reports "no copy" every 10 s.
+        let mut last = None;
+        for _ in 0..61 {
+            f.clock.advance(10 * S);
+            last = Some(f.answer(&d.report(&f.b.report(&f.clock, false)).unwrap()));
+        }
+        assert_eq!(last.unwrap().primary, None, "B is never named");
+        crate::push::tick_with(&d, deliver).await.unwrap();
+        crate::push::tick_with(&d, deliver).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(texts.lock().unwrap()[0], wire::NO_COPY_NOTICE);
+        assert!(wire::NO_COPY_NOTICE.contains("confirmed copy") && wire::NO_COPY_NOTICE.contains("genesis"));
+    })
+    .await
+    .unwrap();
 }

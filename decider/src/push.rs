@@ -463,17 +463,7 @@ where
         )
         .expect("active condition");
         crate::state::store(&d.config().state_file, state).map_err(|_| "push-problem-store")?;
-        let any_recent = state.observations.iter().any(|o| {
-            now.saturating_sub(o.received_wall) < d.config().no_primary_after.as_millis() as i64
-        });
-        (
-            format!("swarm:no-primary:{}", identity(&p)),
-            if any_recent {
-                swarm_proto::wire::NO_WORKING_REPORTS_NOTICE
-            } else {
-                swarm_proto::wire::NO_REPORTS_NOTICE
-            },
-        )
+        (format!("swarm:no-primary:{}", identity(&p)), no_primary_text(state, now, d.config().no_primary_after))
     };
     let db = store(d).await?;
     let rows = sqlx::query("SELECT body FROM subscriptions")
@@ -517,6 +507,25 @@ where
     db.close().await;
     Ok(())
 }
+/// The no-primary push's text: no recent report; recent reports, none
+/// working; or (rule A, operator decision of 2026-11-23) a recent report
+/// that says its node has never received a confirmed copy, which names
+/// that cause and the fix.
+pub(crate) fn no_primary_text(state: &StateFile, now: i64, no_primary_after: Duration) -> &'static str {
+    let recent: Vec<&Observation> = state
+        .observations
+        .iter()
+        .filter(|o| now.saturating_sub(o.received_wall) < no_primary_after.as_millis() as i64)
+        .collect();
+    if recent.iter().any(|o| o.report.state.copy_missing()) {
+        swarm_proto::wire::NO_COPY_NOTICE
+    } else if !recent.is_empty() {
+        swarm_proto::wire::NO_WORKING_REPORTS_NOTICE
+    } else {
+        swarm_proto::wire::NO_REPORTS_NOTICE
+    }
+}
+
 async fn send(
     q: &Target,
     text: &str,
