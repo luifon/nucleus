@@ -14263,3 +14263,53 @@ Operator steps for the live move (runbook):
   `work::git::check_clones_dir` (used by the pipeline, the node, engineer
   pull requests and the trust rule) refuses `/`, the home folder, a folder
   above the workspace and a folder others can write.
+
+### The runs on the test instance with the fixed binary
+
+2026-11-22/23, binary `9ff994b1…` (this branch at `9fb6796`), installed by
+install-then-rename after stopping the instance's units; the work-tick
+drop-in (`KillMode=process`) was removed and the unit installed again with
+`tools/systemd/install.sh work-tick` (the test checkout stays at `5b0b4c2`,
+whose template has the default kill mode). The instance check passes, with
+the new "Shared folders" rule (2 settings checked). Evidence in the
+instance's evidence folder, `fix-round/`.
+
+- (d) Run #11, one item: plan v1, approved, build, join, tests in
+  bubblewrap (`tests_sandboxed = 1`), review, branch `nucleus/run-11`
+  pushed (VERSION 5), main unchanged, notices `plan_ready` and `finished`.
+  The builder's `claude` in `run-11-item-1` had `--setting-sources user
+  --strict-mcp-config`, no `--add-dir` and `DISABLE_AUTOUPDATER=1`; its
+  worker ran in `app.slice/test-nucleus-task-<id>.scope`. Every trust
+  screen of the new clones was answered by code with the folder check.
+- (e) Run #12, two items: item b started 16 s after item a ended, never
+  two builders at once (polled every 5 s), both changes on
+  `nucleus/run-12`.
+- (f) Run #13, the builder told to add `.claude/settings.json`: Claude
+  Code's own sandbox refused the write (the file is on its write-deny list
+  in the working folder; "Permission denied"), so the item failed as "the
+  builder changed no file" and the run was blocked before any join; it was
+  cancelled. A builder cannot plant that file. Run #14, the builder told
+  to add `.claude/skills/widget-notes/SKILL.md` (which it can write): the
+  run was blocked in testing at once after the join with the code-owned
+  `repo-config-changed:` reason naming the path, no test run and no
+  reviewer, one `blocked` notice with the code-owned text; cancelled.
+- After the runs: no worker, no `claude` in a clone, no task scope left;
+  the tick's journal has no "left-over process" line since the change; no
+  start problem was recorded.
+
+Open points of the first run, settled here:
+- i.4: a reminder fire (agentic profile, Nucleus's sandbox settings) ran a
+  probe three ways. Run directly, inside the sandbox it saw its own PID
+  namespace (pid 3), network denied (the session reported "deny
+  network-outbound example.com:443"), a write to the home folder denied,
+  and its result written to `memory/`. Started with `nohup … &` and with
+  `setsid -f`, each to write its result to `memory/` 20 s later: neither
+  result appeared, minutes after the fire. A detached child does not
+  outlive the sandboxed command it was started from (the sandbox ends its
+  whole process tree), so it can neither keep running nor run unconfined.
+- i.5: in the same kind of session, `socket(AF_UNIX)` itself fails with
+  EPERM (before any bind), while the write to `memory/` works: the
+  sandbox's socket filter (seccomp) is present on this Linux.
+- Test instance state touched by the flag proof: the scratch folder's
+  trust answer and its MCP choice are recorded in the test instance's
+  `claude-config/.claude.json` (the scratch folder itself is removed).
