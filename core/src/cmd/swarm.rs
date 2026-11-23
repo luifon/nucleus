@@ -454,7 +454,14 @@ async fn transport(settings: &crate::config::Settings, words: &[String]) -> Resu
         .with_context(|| format!("{peer} is not a peer in [nodes] peers"))?;
     let carry = async {
         let up = client.clone_stream(db, term, &sha256, &nonce).await?;
-        crate::swarm::receive::pump(up, tokio::io::stdin(), tokio::io::stdout()).await.context("carrying the clone")
+        // F-M: the tool's input and output owned, so the output closes as
+        // soon as the remote side ends (the origin reads to its end).
+        use std::os::fd::FromRawFd;
+        // SAFETY: fds 0 and 1 are this process's standard input and output,
+        // which the tool gave it; nothing else in this process uses them
+        // (logs go to standard error).
+        let (input, output) = unsafe { (std::os::fd::OwnedFd::from_raw_fd(0), std::os::fd::OwnedFd::from_raw_fd(1)) };
+        crate::swarm::receive::carry_stdio(up, input, output).await.context("carrying the clone")
     };
     tokio::time::timeout(limit, carry).await.map_err(|_| anyhow::anyhow!("the clone transport took longer than clone_timeout"))?
 }

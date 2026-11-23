@@ -787,6 +787,99 @@ mod tests {
         .expect("time limit");
     }
 
+    /// F-M (takeover acceptance preparation): the real tool on both sides,
+    /// the transport's own carrying code (`receive::carry_stdio`, run in a
+    /// child process as `nucleus swarm transport` runs it, with its output on
+    /// fd 3 because the test harness writes to fd 1) and the daemon's
+    /// `receive::pump` with the replica side as its child. The origin side
+    /// reads until the end of its input after it sends ORIGIN_END, so the
+    /// transfer ends only when the transport closes its output once the
+    /// remote side ended: the send must end well inside its limit. Skipped
+    /// without the tool (`NUCLEUS_TEST_SQLITE3_RSYNC`).
+    #[tokio::test]
+    async fn f_m_a_transfer_through_the_transport_ends_when_the_remote_side_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(real) = std::env::var_os("NUCLEUS_TEST_SQLITE3_RSYNC").map(PathBuf::from).filter(|p| p.exists()) else {
+            eprintln!("skipped: NUCLEUS_TEST_SQLITE3_RSYNC does not name a sqlite3_rsync binary (see the S5 notes)");
+            return;
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let d = tempfile::tempdir().unwrap();
+            let ws = d.path().canonicalize().unwrap();
+            std::fs::create_dir_all(ws.join("memory")).unwrap();
+            let remote = ws.join("remote");
+            std::fs::create_dir_all(&remote).unwrap();
+            // The "daemon": one connection, the replica side as its child,
+            // carried by the daemon's pump.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (real2, remote2) = (real.clone(), remote.clone());
+            let daemon = tokio::spawn(async move {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut child = tokio::process::Command::new(&real2)
+                    .arg("--replica")
+                    .arg("tasks.db")
+                    .arg(remote2.join("tasks.db"))
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+                let _ = crate::swarm::receive::pump(io, stdout, stdin).await;
+                let _ = child.wait().await;
+            });
+            let bin = ws.join(BIN_DIR);
+            std::fs::create_dir_all(&bin).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let script = format!(
+                "#!/bin/sh\nexec 3>&1 1>&2\nNUCLEUS_TEST_TRANSPORT_ADDR={addr} exec '{}' --exact swarm::clone::tests::f_m_transport_child --ignored --nocapture --quiet\n",
+                exe.display()
+            );
+            std::fs::write(bin.join(TRANSPORT_NAME), script).unwrap();
+            std::fs::set_permissions(bin.join(TRANSPORT_NAME), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let origin = ws.join("memory/tasks.db");
+            {
+                use sqlx::{ConnectOptions, Connection};
+                use std::str::FromStr;
+                let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", origin.display())).unwrap().create_if_missing(true).connect().await.unwrap();
+                sqlx::query("CREATE TABLE t (x)").execute(&mut c).await.unwrap();
+                sqlx::query("INSERT INTO t VALUES (1), (2), (3)").execute(&mut c).await.unwrap();
+                c.close().await.unwrap();
+            }
+            let pin = crate::work::tools::Pin::new(&real).unwrap();
+            let t = ToolTransfer { pin, ws: ws.clone(), clients: vec![] };
+            let kept_dir = ws.join(SENT_DIR).join("node-b");
+            t.copy_local(&origin, &kept_dir.join("tasks.db"), Duration::from_secs(20)).await.unwrap();
+            fold_log(&kept_dir.join("tasks.db")).await.unwrap();
+            let sha = crate::swarm::receive::content_sha256(&kept_dir.join("tasks.db")).unwrap();
+            let started = std::time::Instant::now();
+            t.send("node-b", "tasks.db", &kept_dir, 7, &sha, &"0".repeat(32), Duration::from_secs(20)).await.expect("the transfer ends within its limit");
+            assert!(started.elapsed() < Duration::from_secs(10), "the transfer took {:?}", started.elapsed());
+            daemon.await.unwrap();
+            assert_eq!(crate::swarm::receive::content_sha256(&remote.join("tasks.db")).unwrap(), sha);
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// The transport child of the F-M test (not run on its own).
+    #[test]
+    #[ignore]
+    fn f_m_transport_child() {
+        use std::os::fd::FromRawFd;
+        let Ok(addr) = std::env::var("NUCLEUS_TEST_TRANSPORT_ADDR") else { return };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let up = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // SAFETY: fds 0 and 3 are this process's own (the script set 3);
+            // nothing else uses them.
+            let (input, output) = unsafe { (std::os::fd::OwnedFd::from_raw_fd(0), std::os::fd::OwnedFd::from_raw_fd(3)) };
+            crate::swarm::receive::carry_stdio(up, input, output).await.unwrap();
+        });
+    }
+
     /// At promotion every replica is copied to `memory/swarm/base/<db>`;
     /// per-machine databases are not.
     #[test]

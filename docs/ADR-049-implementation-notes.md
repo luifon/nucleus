@@ -14739,3 +14739,29 @@ node's reporter until the decider names another node. `nucleus generations
 install` on the primary says this before it starts
 (`install::primary_upgrade_note`). Test:
 `flow_it::f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises`.
+
+### A clone transfer ends when the remote side ends (F-M)
+
+**The defect.** Every clone was delivered (the receiver recorded each
+database), but the sender's `sqlite3_rsync` never ended before the 30 s
+limit, so the sender logged "took longer than its limit", kept nothing
+confirmed and recorded no clone. **Cause** (read in the tool's source,
+3.54.1, `tool/sqlite3_rsync.c`, and reproduced with the real tool): after
+it sends ORIGIN_END the origin side keeps reading until REPLICA_END or the
+end of its input; the replica side exits at ORIGIN_END without writing
+REPLICA_END, so the origin waits for the end of its input. `nucleus swarm
+transport` carried the bytes with tokio's `Stdout`, whose shutdown only
+flushes: its output stayed open, so the origin never saw the end, and the
+transport waited for the end of its own input (the origin's output): a
+deadlock until the limit killed both.
+
+**The fix.** `receive::carry_stdio` owns the transport's standard input
+and output (fds 0 and 1, taken by `nucleus swarm transport`) and closes the
+output as soon as the remote side ends; the origin then reads the end,
+closes its pipes and exits, and the transport's input ends too.
+Test (real tool on both sides, the transport's own carrying code in a
+child process, the daemon's pump with the replica as its child):
+`swarm::clone::tests::f_m_a_transfer_through_the_transport_ends_when_the_remote_side_ends`
+(skipped with a line without `NUCLEUS_TEST_SQLITE3_RSYNC`). With the
+output held open it failed after its 20 s limit; with the fix it ends in
+under a second.

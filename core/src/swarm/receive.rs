@@ -464,6 +464,22 @@ where
     x.and(y)
 }
 
+/// F-M (takeover acceptance preparation): carry the tool's standard input
+/// and output (`input`, `output`, owned) over `up`, as `nucleus swarm
+/// transport` does. `output` is closed as soon as the remote side ends: the
+/// tool's origin side reads until the end of its input after it sent
+/// ORIGIN_END, so with an output that stays open (tokio's `Stdout`, whose
+/// shutdown only flushes) the origin waited for an end of input while the
+/// transport waited for the origin's, until the transfer's time limit.
+pub async fn carry_stdio<A>(up: A, input: std::os::fd::OwnedFd, output: std::os::fd::OwnedFd) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let r = tokio::fs::File::from_std(std::fs::File::from(input));
+    let w = tokio::fs::File::from_std(std::fs::File::from(output));
+    pump(up, r, w).await
+}
+
 #[cfg(test)]
 mod pump_tests {
     /// A child that reads its input to the end: when the connection ends,
