@@ -14889,3 +14889,19 @@ scratch binary's off check read more than `nucleus.toml`
 (`interlock_it::a_scratch_binary_and_its_connector_hook_only_read_the_off_setting`).
 The prefix is now read only when it decides: a test instance whose key file
 is the live default.
+
+### The reminders applier accepts every status the store holds (F-Q)
+
+The return's applier for `reminders.db` allowed only active, paused, fired
+and cancelled, but a one-shot reminder is stored `pending`: for a
+returning node's one-shot reminder "insert-as-new" and "apply-update" both
+failed, and only keep-primary applied (losing the returning node's
+reminder or edit). The store now has its one list of statuses
+(`store::REMINDER_STATUSES`, `store::CHANNEL_STATUSES`) and the applier reads
+it. Test: `store::seed_tests::f_q_the_applier_accepts_every_status_the_store_holds`
+(rows made through the store's own functions: one-shot, recurring, paused,
+cancelled, fired; channels pending, sent, failed). The other appliers were
+read for the same pattern: `outbound_queue` (pending, in_flight, failed,
+sent: every status the Rust and TypeScript writers set), `tasks` (every
+status of the task table), documents; `reminder_fires`, intake and work
+check no status list.

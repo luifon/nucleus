@@ -1619,6 +1619,44 @@ mod seed_tests {
         ntfy_when_configured: false,
     }];
 
+    /// F-Q (takeover acceptance preparation): every status the store gives
+    /// a reminder or a channel row (made through the store's own functions:
+    /// a one-shot, a recurring one, paused, cancelled, fired; a channel
+    /// pending, sent, failed) is one the return's applier accepts; the
+    /// applier reads the store's one list, not a second one. Before, a
+    /// one-shot reminder ("pending") was refused, so insert-as-new and
+    /// apply-update failed for it.
+    #[tokio::test]
+    async fn f_q_the_applier_accepts_every_status_the_store_holds() {
+        let pool = temp_pool("statuses").await;
+        let due = Utc::now() + chrono::Duration::hours(1);
+        let ch = vec!["discord-home".to_string()];
+        insert_with_channels(&pool, None, "once", "", true, due, &ch, "test", None, None, None, None).await.unwrap();
+        let rec = insert_with_channels(&pool, None, "weekly", "0 9 * * 1", false, due, &ch, "test", None, None, None, None).await.unwrap();
+        let paused = insert_with_channels(&pool, None, "p", "0 9 * * 1", false, due, &ch, "test", None, None, None, None).await.unwrap();
+        let cancelled = insert_with_channels(&pool, None, "c", "", true, due, &ch, "test", None, None, None, None).await.unwrap();
+        let fired = insert_with_channels(&pool, None, "f", "", true, Utc::now() - chrono::Duration::minutes(1), &ch, "test", None, None, None, None).await.unwrap();
+        pause(&pool, paused, None).await.unwrap();
+        cancel(&pool, cancelled).await.unwrap();
+        record_channel_fire(&pool, fired, "discord-home", Utc::now(), FireOutcome { success: true, msg_id: None, error: None }).await.unwrap();
+        advance_after_fire(&pool, fired).await.unwrap();
+        exhaust_attempts(&pool, rec, "discord-home").await.unwrap();
+        let statuses: Vec<String> = sqlx::query_scalar("SELECT DISTINCT status FROM reminders").fetch_all(&pool).await.unwrap();
+        for st in ["pending", "active", "paused", "cancelled", "fired"] {
+            assert!(statuses.iter().any(|s| s == st), "the store made no {st:?} row: {statuses:?}");
+        }
+        for st in &statuses {
+            assert!(REMINDER_STATUSES.contains(&st.as_str()), "{st:?} is not in REMINDER_STATUSES");
+            let row = serde_json::json!({ "status": st }).as_object().unwrap().clone();
+            nucleus_core::swarm::changes::check_state(&row, "status", REMINDER_STATUSES).unwrap();
+        }
+        let channels: Vec<String> = sqlx::query_scalar("SELECT DISTINCT status FROM reminder_channels").fetch_all(&pool).await.unwrap();
+        for st in &channels {
+            assert!(CHANNEL_STATUSES.contains(&st.as_str()), "{st:?} is not in CHANNEL_STATUSES ({channels:?})");
+        }
+        assert!(channels.len() >= 2, "{channels:?}");
+    }
+
     /// Seeding twice inserts one row; the row starts active with a
     /// computed next fire time.
     #[tokio::test]
@@ -1796,7 +1834,13 @@ mod parse_at_tests {
 pub struct ChangeApplier;
 
 const TERMINAL: &[&str] = &["fired", "cancelled"];
-const STATUSES: &[&str] = &["active", "paused", "fired", "cancelled"];
+
+/// Every status a reminder row can hold: the store's one list (a one-shot
+/// starts `pending`, a recurring one `active`; `paused`; the terminal ones).
+/// F-Q: the return's applier reads this list, never a second one.
+pub const REMINDER_STATUSES: &[&str] = &["pending", "active", "paused", "fired", "cancelled"];
+/// Every status a reminder's channel row can hold.
+pub const CHANNEL_STATUSES: &[&str] = &["pending", "sent", "failed"];
 
 #[async_trait::async_trait]
 impl nucleus_core::swarm::changes::Applier for ChangeApplier {
@@ -1830,13 +1874,13 @@ impl nucleus_core::swarm::changes::Applier for ChangeApplier {
         let pool = open(&ws.join("memory/reminders.db")).await.map_err(|e| format!("{e:#}"))?;
         let r = if rule == nucleus_core::swarm::rules::Rule::Exact {
             nucleus_core::swarm::changes::apply_with_floor(&pool,rec,rule,&|row| {
-                nucleus_core::swarm::changes::check_state(row,"status",if rec.table=="reminders" {STATUSES} else {&["pending","failed","sent"]})
+                nucleus_core::swarm::changes::check_state(row,"status",if rec.table=="reminders" {REMINDER_STATUSES} else {CHANNEL_STATUSES})
             },&|before,after| self.floor(&rec.table,before,after)).await
         } else if rec.table == "reminders" {
             apply_reminder(&pool, rec).await
         } else {
             nucleus_core::swarm::changes::apply_with(&pool, rec, rule, &|row| {
-                nucleus_core::swarm::changes::check_state(row, "status", &["pending", "failed", "sent"])
+                nucleus_core::swarm::changes::check_state(row, "status", CHANNEL_STATUSES)
             })
             .await
         };
@@ -1854,7 +1898,7 @@ async fn apply_reminder(pool: &SqlitePool, rec: &nucleus_core::swarm::changes::C
         return Ok(Applied::Already);
     }
     let mut rec = rec.clone();
-    nucleus_core::swarm::changes::check_state(rec.after.as_ref().unwrap(), "status", STATUSES)?;
+    nucleus_core::swarm::changes::check_state(rec.after.as_ref().unwrap(), "status", REMINDER_STATUSES)?;
     if rec.after.as_ref().and_then(|a| a.get("body")).and_then(|v| v.as_str()).is_none() {
         return Err("a reminder without a body".into());
     }
