@@ -260,6 +260,13 @@ crate::migrate::Migration {
          CREATE TABLE return_projection (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), term INTEGER NOT NULL)",
     ),
 },
+crate::migrate::Migration {
+    version: 15,
+    name: "adr049-f7b-closed-reason",
+    // F-7b after the third upgrade: why the code closed a return (one
+    // interrupted by a later serving term); NULL for every other close.
+    step: crate::migrate::Step::Sql("ALTER TABLE returns ADD COLUMN closed_reason TEXT"),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

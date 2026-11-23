@@ -516,6 +516,17 @@ pub async fn run(ws: &Path) -> Result<()> {
     }
     let key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(ws.join(super::BEATS_DIR))?;
+    // F-7b: open returns an earlier build left inactive are closed the
+    // way a return interrupted by a new serving term is.
+    match super::agent::superseded::close_at_start(ws).await {
+        Ok(c) if !c.returns.is_empty() => eprintln!(
+            "swarm report: closed {} return(s) left open and inactive by an earlier build (superseded){}",
+            c.returns.len(),
+            c.file.as_ref().map(|f| format!("; {} record(s) not applied are kept in {}", c.kept, f.display())).unwrap_or_default()
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("swarm report: warning: the inactive returns could not be closed: {e:#}"),
+    }
     // F-S: the start check runs the installed supervisor binary's own
     // settings check against the current file and names what it refuses.
     {

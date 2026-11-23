@@ -52,6 +52,7 @@ use super::rules::{self, Rule};
 
 mod return_state;
 pub mod stale;
+pub mod superseded;
 pub(super) use return_state::refresh as refresh_returns;
 
 /// The closed set of actions (D-S11.1).

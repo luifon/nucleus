@@ -332,6 +332,21 @@ fn add_supervisor(out: &mut Vec<Pending>, node: &str, p: &wire::SupervisorProble
     add_pending(out, key, node, "supervisor", supervisor_text(node, &p.cause, link));
 }
 
+/// F-7b: the one notice of a closing of interrupted returns that kept
+/// records another node wrote and this node did not apply (a node's own
+/// kind; it stays owed until its message was sent).
+pub fn superseded_problems(ws: &Path, local: &Local, link: &str, out: &mut Vec<Pending>) {
+    for k in super::agent::superseded::pending(ws) {
+        let file_ok = !k.file.is_empty() && k.file.len() <= 200 && k.file.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'-' | b'_'));
+        let file = if file_ok { k.file.as_str() } else { "memory/swarm/stale-returns/" };
+        let text = format!(
+            "Nucleus needs you to look: {} record(s) of {} return(s) interrupted by a later serving term were not applied on {{node}}; they are kept in {file}. {{link}}",
+            k.records, k.returns
+        );
+        add_pending(out, k.key.clone(), &local.node, "superseded", render_vars(&text, &local.node, &[], link));
+    }
+}
+
 /// F-S: this node's own supervisor problem, from its own check (so the
 /// line shows without waiting for the decider's next answer).
 pub fn own_supervisor_problems(ws: &Path, local: &Local, link: &str, out: &mut Vec<Pending>) {
@@ -382,7 +397,7 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
             // A node's own problem; the decider has no kind for it.
-            "clone-failing" | "supervisor" => continue,
+            "clone-failing" | "supervisor" | "superseded" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -780,6 +795,7 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     let mut out = problems(&local, &a, now, "/swarm", &waits)?;
     out.extend(clone_problems(ws, &local, now, "/swarm"));
     own_supervisor_problems(ws, &local, "/swarm", &mut out);
+    superseded_problems(ws, &local, "/swarm", &mut out);
     Ok(out)
 }
 /// A crash between queue and ledger retries the same unique queue key.
@@ -800,6 +816,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
     own_supervisor_problems(ws, local, &link, &mut due);
+    superseded_problems(ws, local, &link, &mut due);
     let outage = super::outage::load(ws);
     if outage.active {
         if let Some(n) = outage.notice {
@@ -840,7 +857,20 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
                 sqlx::query("UPDATE outbound_queue SET status='failed',last_error='swarm-problem-ended' WHERE id=? AND status='pending'").bind(id).execute(&queue).await?;
             }
         }
+        // F-7b: an owed notice whose message was sent is no longer owed.
+        let mut done = Vec::new();
+        for p in due.iter().filter(|p| p.kind == "superseded") {
+            let status: Option<String> = sqlx::query_scalar("SELECT status FROM outbound_queue WHERE source='swarm' AND dedup_key=?")
+                .bind(&p.key).fetch_optional(&queue).await?;
+            if status.as_deref() == Some("sent") {
+                done.push(p.key.clone());
+            }
+        }
         queue.close().await;
+        if !done.is_empty() {
+            super::agent::superseded::sent(ws, &done)?;
+            due.retain(|p| !done.contains(&p.key));
+        }
     }
     if due.is_empty() {
         return Ok(());

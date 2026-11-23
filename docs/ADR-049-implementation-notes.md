@@ -15751,3 +15751,77 @@ episode.
 
 Test: `swarm::notices::supervisor_tests::f3_the_local_jobs_notice_names_the_cause_the_report_carries`
 (the clause with status 126; without a cause, the earlier text).
+
+### A return interrupted by a new serving term is closed, not left open and hidden (F-7b)
+
+**The defect.** When the node starts to serve a new term, the serving node's
+projection (`return_state::refresh`) sets every termed return inactive
+(`active_here = 0`). It then makes active again only the returns whose
+records still travel in the shared holds table. Every other path reads only
+active returns: the stale list and `close-stale` (finding 7), the
+operator's held list and `decide`, and the return notice. A return that
+stayed inactive therefore stayed open in the database, with its records
+held for the operator, and nothing could list it, decide it or close it,
+and no notice named it. The test instances hold four such rows.
+
+**What such a return is.** When the node that was returning is this node,
+now the primary, its own rows are the current data, so the open records of
+that return are superseded (as `changes::Stepped::Superseded` does for a
+node named while returning). When it is another node, that node's later
+return into this term sends again what is still open on its side. A
+record that arrives for an inactive return already resets its held record
+and reopens the return (`agent::hold`). So the return is over here.
+
+**The fix** (`swarm::agent::superseded`). In the same transaction as the
+projection that leaves it inactive, the code closes it:
+- `closed_at`, `acknowledged = 1`, and the reason in a new column
+  `returns.closed_reason` (swarm.db migration 15): "superseded: interrupted
+  by serving term N (…)";
+- its held records that were not applied go to the terminal state F-7's
+  close uses (`applied`, action `keep-primary`, the reason in `error`,
+  `decided_by` NULL: nobody decided it). No decision is written into the
+  target database, so a resent record is held again instead of being
+  answered "kept primary";
+- **who wrote a row is not recorded** (no record says whether a person or
+  a program wrote it), so the code cannot tell. Every record of another
+  node's return that was not applied is kept in one dated file,
+  `memory/swarm/stale-returns/superseded-<UTC time>-<node>.json` (0600,
+  never pruned), written before the transaction commits. When the file is
+  not empty, one notice is owed (`memory/swarm/superseded-returns.json`; a
+  node's own kind, key `swarm:superseded:<node>:<time>`): "Nucleus needs
+  you to look: N record(s) of M return(s) interrupted by a later serving
+  term were not applied on <node>; they are kept in <file>." It is a
+  needs-you line until the message was sent, then it is dropped. The
+  records of this node's own return are its current rows: they are not
+  kept and owe nothing.
+
+**At start.** The reporter's start (`superseded::close_at_start`, any role)
+closes the open, inactive rows an earlier build left behind, the same way,
+with the reason "superseded: inactive since a later serving term (left open
+by an earlier build; closed at the reporter's start)". On the test
+instances this closes all four rows at the first start of this build:
+- A: return 6147738624092778 (homelab-test2, term 11). Another node's
+  return: its 70 operator records go to the file, and A (the primary) sends
+  the one notice.
+- B: 6147738624092778 is B's own return (homelab-test2, term 11), so its
+  rows are B's current data: closed, nothing kept. 6420814675178235
+  (homelab-test, term 12, 7 operator records) and 7119501547319891
+  (homelab-test, term 6, 9 operator records) are another node's: their 16
+  records go to one file, and B shows one needs-you line. B is a worker
+  without a send permit, so the notice goes once B holds one.
+- On both, the records already applied stay as they are.
+
+After that, `nucleus swarm return list` and `close-stale` never meet an
+unreachable row: no open return is inactive.
+
+Tests: `swarm::agent::superseded::tests::f7b_a_return_interrupted_by_a_takeover_is_closed_and_nothing_stays_open_and_hidden`
+(another node's and the node's own return open when it starts to serve a
+new term: both closed with the reason, no record left open, one file with
+only the other node's records not applied, one notice owed with the count
+and the file, the stale list empty, and a record sent again reopens the
+return and waits for the operator),
+`f7b_open_inactive_rows_of_an_earlier_build_are_closed_at_start` (three
+rows as on the instances: closed at start, one file, one notice; a second
+start owes nothing new; only own records: no file, no notice),
+`f7b_an_owed_notice_is_dropped_once_sent`. With the closing disabled the
+first two fail.

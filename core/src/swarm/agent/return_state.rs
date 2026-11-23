@@ -172,9 +172,17 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                 .bind(json).bind(state).bind(at).bind(reason).bind(action).bind(new_id).bind(by)
                 .execute(&mut *txn).await?;
         }
+        // F-7b: a return that stays inactive was interrupted by this term;
+        // it is closed here, in the same transaction (`super::superseded`).
+        let node = role::Local::load(ws).map(|l| l.node)?;
+        let now = now_ms();
+        let closed = super::superseded::close_inactive(&mut txn, ws, &node, &super::superseded::reason_for_term(serving), now).await?;
         sqlx::query("INSERT INTO return_projection VALUES (1, ?1)
             ON CONFLICT(singleton) DO UPDATE SET term=excluded.term")
             .bind(serving).execute(&mut *txn).await?;
+        txn.commit().await?;
+        super::superseded::owe_notice(ws, &node, &closed, now);
+        return Ok(());
     }
     txn.commit().await?;
     Ok(())
