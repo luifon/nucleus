@@ -12,7 +12,11 @@ use swarm_proto::clock::Clock;
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Texts {
+    /// A return waits for the operator: `{count}` decisions of his.
     pub blocked: String,
+    /// A return has waited longer than `[swarm] return_stall_notice_after`
+    /// for the code or the other node (`{cause}`, `{bound}`).
+    pub stalled: String,
     pub action: String,
     pub first_down: String,
     pub decider_outage: String,
@@ -20,8 +24,8 @@ pub struct Texts {
 impl Default for Texts {
     fn default() -> Self {
         Self {
-            blocked: "Nucleus needs you: {node} is still waiting to finish its return. {link}"
-                .into(),
+            blocked: BLOCKED_TEXT.into(),
+            stalled: STALLED_TEXT.into(),
             action: "Nucleus needs you: {node} needs you to {action}. {link}".into(),
             first_down: "Nucleus needs you: the first node, {node}, is still down. {link}".into(),
             decider_outage:
@@ -30,6 +34,8 @@ impl Default for Texts {
         }
     }
 }
+pub const BLOCKED_TEXT: &str = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}";
+pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
@@ -426,13 +432,19 @@ pub fn dashboard_link(ws: &Path) -> Option<String> {
     Some(format!("{}/swarm", base.trim().trim_end_matches('/')))
 }
 fn render(template: &str, node: &str, action: &str, link: &str) -> Result<String> {
+    render_vars(template, node, &[("{action}", action)], link)
+}
+/// Every value is code-owned (a node name checked here, a number, a closed
+/// cause word, a duration from the settings).
+fn render_vars(template: &str, node: &str, vars: &[(&str, &str)], link: &str) -> Result<String> {
     if !node_ok(node) {
         bail!("swarm-notice-invalid-node")
     }
-    let t = template
-        .replace("{node}", node)
-        .replace("{action}", action)
-        .replace("{link}", link);
+    let mut t = template.replace("{node}", node);
+    for (name, value) in vars {
+        t = t.replace(name, value);
+    }
+    let t = t.replace("{link}", link);
     // F-H: an empty link leaves no trailing space.
     let t = t.trim_end().to_string();
     if t.len() > 1000 || t.contains(['\n', '\r', '{', '}']) || !t.contains(link) {
@@ -456,9 +468,105 @@ fn add_pending(
         });
     }
 }
+/// What one node's return waits on, read from this node's held records
+/// (the primary holds them; on any other node the map is empty).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReturnWait {
+    /// Records held for the operator (`state = 'operator'`).
+    pub operator: u64,
+    /// The time the oldest of them was held.
+    pub operator_oldest: Option<i64>,
+    /// Records the code or the agent still works on (pending, in a run,
+    /// decided but not applied).
+    pub code: u64,
+}
+/// Keyed by the returning node and the term its return began in (the
+/// return's id `<term>-<time>` in its report).
+pub type ReturnWaits = std::collections::BTreeMap<(String, u64), ReturnWait>;
+
+/// Why a return that waits for nobody's decision has not finished: a closed
+/// list, each with code-owned words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallCause {
+    /// The primary still holds records the code or the agent works on.
+    Code,
+    /// Nothing is held here: the returning node's own steps (its comparison,
+    /// its sends, its retries of records this node refused).
+    OtherNode,
+}
+impl StallCause {
+    pub fn text(self) -> &'static str {
+        match self {
+            StallCause::Code => "the code's own retries of the records the primary holds",
+            StallCause::OtherNode => "the returning node's own steps (its comparison, its sends and its retries of refused records)",
+        }
+    }
+}
+
+/// The waits of the returns open on this node (empty without the store).
+pub async fn return_waits(ws: &Path) -> Result<ReturnWaits> {
+    let path = ws.join(super::store::DB_PATH);
+    if !path.exists() {
+        return Ok(ReturnWaits::new());
+    }
+    let db = crate::db::open_read_only(&path).await?;
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='held_records')
+            AND EXISTS(SELECT 1 FROM pragma_table_info('returns') WHERE name='active_here')",
+    )
+    .fetch_one(&db)
+    .await?;
+    if !has {
+        db.close().await;
+        return Ok(ReturnWaits::new());
+    }
+    let rows: Vec<(String, i64, i64, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT r.node, r.term,
+                COALESCE(SUM(h.state = 'operator'), 0),
+                MIN(CASE WHEN h.state = 'operator' THEN h.at_wall END),
+                COALESCE(SUM(h.state IN ('pending', 'in_run', 'decided')), 0)
+           FROM returns r LEFT JOIN held_records h ON h.return_id = r.id
+          WHERE r.closed_at IS NULL AND r.active_here = 1 AND r.term IS NOT NULL
+          GROUP BY r.id",
+    )
+    .fetch_all(&db)
+    .await?;
+    db.close().await;
+    let mut out = ReturnWaits::new();
+    for (node, term, operator, oldest, code) in rows {
+        let Ok(term) = u64::try_from(term) else { continue };
+        let w = out.entry((node, term)).or_default();
+        w.operator += operator.max(0) as u64;
+        w.operator_oldest = match (w.operator_oldest, oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        w.code += code.max(0) as u64;
+    }
+    Ok(out)
+}
+
+/// The term a reported return id (`<term>-<time>`) began in.
+fn return_term(id: &str) -> Option<u64> {
+    id.split_once('-').and_then(|(t, _)| t.parse().ok())
+}
+
 /// Display/notice times never decide election or permission. Needs-you uses
 /// the same computation as the WhatsApp producer.
-pub fn problems(local: &Local, a: &wire::Answer, now: i64, link: &str) -> Result<Vec<Pending>> {
+///
+/// A return's notice (finding 1 after the acceptance on the final build):
+/// it goes only when the return waits for the OPERATOR, a record held for
+/// him longer than `return_notice_after`, and says how many decisions wait
+/// and where to see them. A return that waits for the code's retry or for
+/// the other node sends nothing until `return_stall_notice_after` from its
+/// start, and then one notice that names the cause.
+pub fn problems(
+    local: &Local,
+    a: &wire::Answer,
+    now: i64,
+    link: &str,
+    waits: &ReturnWaits,
+) -> Result<Vec<Pending>> {
     let mut out = Vec::new();
     // Age thresholds advance only with a fresh signed report view, never
     // against an answer stranded by a decider outage.
@@ -467,6 +575,11 @@ pub fn problems(local: &Local, a: &wire::Answer, now: i64, link: &str) -> Result
     let blocked = input_or_default(
         "blocked",
         crate::config::parse_duration(&cfg.return_notice_after).map(|d| Some(d.as_millis() as i64)),
+    );
+    let stall = input_or_default(
+        "blocked",
+        crate::config::parse_duration(&cfg.return_stall_notice_after)
+            .map(|d| Some(d.as_millis() as i64)),
     );
     let down = input_or_default(
         "first-down",
@@ -479,13 +592,37 @@ pub fn problems(local: &Local, a: &wire::Answer, now: i64, link: &str) -> Result
             continue;
         }
         if let (Some(id), Some(since)) = (&o.report.operator.return_id, o.return_since_wall) {
-            if blocked.is_some_and(|hold| now.saturating_sub(since) >= hold) {
+            let wait = return_term(id)
+                .and_then(|term| waits.get(&(name.clone(), term)))
+                .cloned()
+                .unwrap_or_default();
+            let for_operator = wait.operator > 0
+                && wait.operator_oldest.is_some_and(|oldest| {
+                    blocked.is_some_and(|hold| now.saturating_sub(oldest) >= hold)
+                });
+            if for_operator {
                 add_pending(
                     &mut out,
                     format!("swarm:blocked:{name}:{id}"),
                     name,
                     "blocked",
-                    render(&cfg.texts.blocked, name, "", link),
+                    render_vars(&cfg.texts.blocked, name, &[("{count}", &wait.operator.to_string())], link),
+                );
+            } else if wait.operator == 0
+                && stall.is_some_and(|hold| now.saturating_sub(since) >= hold)
+            {
+                let cause = if wait.code > 0 { StallCause::Code } else { StallCause::OtherNode };
+                add_pending(
+                    &mut out,
+                    format!("swarm:return-stalled:{name}:{id}"),
+                    name,
+                    "blocked",
+                    render_vars(
+                        &cfg.texts.stalled,
+                        name,
+                        &[("{cause}", cause.text()), ("{bound}", cfg.return_stall_notice_after.trim())],
+                        link,
+                    ),
                 );
             }
         }
@@ -526,7 +663,7 @@ pub fn problems(local: &Local, a: &wire::Answer, now: i64, link: &str) -> Result
     }
     Ok(out)
 }
-pub fn pending(ws: &Path) -> Result<Vec<Pending>> {
+pub async fn pending(ws: &Path) -> Result<Vec<Pending>> {
     let local = Local::load(ws)?;
     if !local.cfg.enabled {
         return Ok(vec![]);
@@ -535,7 +672,8 @@ pub fn pending(ws: &Path) -> Result<Vec<Pending>> {
         return Ok(vec![]);
     };
     let a = role::verified(&local, &stored).map_err(anyhow::Error::msg)?;
-    problems(&local, &a, chrono::Utc::now().timestamp_millis(), "/swarm")
+    let waits = input_or_default("blocked", return_waits(ws).await);
+    problems(&local, &a, chrono::Utc::now().timestamp_millis(), "/swarm", &waits)
 }
 /// A crash between queue and ledger retries the same unique queue key.
 /// Actual transport takes another permit in the bot drain/socket wrapper.
@@ -551,7 +689,8 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     // F-H: without NUCLEUS_PUBLIC_URL a notice goes without its link (as
     // the work notices); the instance check warns about the unset variable.
     let link = dashboard_link(ws).unwrap_or_default();
-    let mut due = problems(local, &a, clock.wall_ms(), &link)?;
+    let waits = input_or_default("blocked", return_waits(ws).await);
+    let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
     let outage = super::outage::load(ws);
     if outage.active {
         if let Some(n) = outage.notice {
@@ -711,7 +850,7 @@ mod tests {
         let report = Report {
             operator: OperatorStatus {
                 alerts: vec![AlertKind::LinkDevice],
-                return_id: Some("return-1".into()),
+                return_id: Some("1-1800000000000".into()),
                 ..Default::default()
             },
             node: "node-a".into(),
@@ -768,6 +907,31 @@ mod tests {
         };
         (ws, key, local, clock, a)
     }
+    /// The operator waits the old rule assumed: every reported return holds
+    /// one record for the operator since the return began.
+    pub(super) fn held(a: &Answer) -> ReturnWaits {
+        let mut w = ReturnWaits::new();
+        for o in &a.observations {
+            if let (Some(id), Some(since)) = (&o.report.operator.return_id, o.return_since_wall) {
+                if let Some(term) = return_term(id) {
+                    w.insert((o.report.node.clone(), term), ReturnWait { operator: 1, operator_oldest: Some(since), code: 0 });
+                }
+            }
+        }
+        w
+    }
+    /// A return of `node` begun in `term` on this node (the primary), with
+    /// one record held for the operator since `at`.
+    pub(super) async fn hold_for_operator(ws: &Path, node: &str, term: i64, at: i64) {
+        let pool = super::super::store::open(ws).await.unwrap();
+        let id = super::super::agent::stable_return_id(node, term);
+        sqlx::query("INSERT OR IGNORE INTO returns (id, node, opened_at, term) VALUES (?1, ?2, ?3, ?4)")
+            .bind(id).bind(node).bind(at).bind(term).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO held_records (id, return_id, node, db, tbl, op, record, state, at_wall)
+                     VALUES (?1, ?2, ?3, 'reminders.db', 'reminders', 'insert', '{}', 'operator', ?4)")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(id).bind(node).bind(at).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
     pub(super) fn store(ws: &Path, k: &SigningKey, c: &FakeClock, a: &Answer) {
         role::store(
             ws,
@@ -799,7 +963,7 @@ mod tests {
             clock.advance(Duration::from_secs(302));
             let mut a=fixture.observations[0].report.clone();a.state.working=true;a.state.why.clear();a.operator=Default::default();a.seq=1;a.sent_at_wall=clock.wall_ms();
             decider.report(&seal(&a_key,&a)).unwrap();
-            let mut b=a.clone();b.node="node-b".into();b.state.working=false;b.state.why=vec![Reason::NoWhatsAppDevice];b.state.may_be_primary=false;b.operator.alerts=vec![AlertKind::LinkDevice];b.operator.return_id=Some("return-1".into());b.operator.return_started_wall=Some(clock.wall_ms());b.reconciling=Some(ReconcileCounts {waiting:1,..Default::default()});
+            let mut b=a.clone();b.node="node-b".into();b.state.working=false;b.state.why=vec![Reason::NoWhatsAppDevice];b.state.may_be_primary=false;b.operator.alerts=vec![AlertKind::LinkDevice];b.operator.return_id=Some(format!("1-{}",clock.wall_ms()));b.operator.return_started_wall=Some(clock.wall_ms());hold_for_operator(ws.path(),"node-b",1,clock.wall_ms()-10_000).await;b.reconciling=Some(ReconcileCounts {waiting:1,..Default::default()});
             decider.report(&seal(&b_key,&b)).unwrap();
             clock.advance(Duration::from_secs(2));a.seq+=1;a.sent_at_wall=clock.wall_ms();
             let signed=decider.report(&seal(&a_key,&a)).unwrap();
@@ -921,13 +1085,14 @@ mod tests {
     async fn notices_are_once_across_restarts_and_recurring_problems_get_new_keys() {
         tokio::time::timeout(Duration::from_secs(20),async {
             let (ws,key,local,clock,mut a)=setup();store(ws.path(),&key,&clock,&a);
+            hold_for_operator(ws.path(),"node-a",1,clock.wall_ms()-3_600_000).await;
             for _ in 0..3 {step(ws.path(),&Local::load(ws.path()).unwrap(),&clock).await.unwrap()}
             let db=crate::whatsapp_queue::open(ws.path()).await.unwrap();
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),2);
             let rows:Vec<String>=sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_all(&db).await.unwrap();
             assert!(rows.iter().all(|t|t.contains("https://dash.example.test/swarm")&&!t.contains("problem-1")));
             a.observations[0].problems.clear();store(ws.path(),&key,&clock,&a);
-            assert_eq!(problems(&local,&a,clock.wall_ms(),"/swarm").unwrap().len(),2);
+            assert_eq!(problems(&local,&a,clock.wall_ms(),"/swarm", &crate::swarm::notices::tests::held(&a)).unwrap().len(),2);
             a.observations[0].problems.push(Problem {kind:AlertKind::LinkDevice,key:"problem-2".into(),since_wall:clock.wall_ms()});store(ws.path(),&key,&clock,&a);
             step(ws.path(),&local,&clock).await.unwrap();
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM outbound_queue").fetch_one(&db).await.unwrap(),3);
@@ -956,6 +1121,7 @@ mod tests {
             }
             std::fs::write(ws.path().join(".env"), "").unwrap();
             store(ws.path(), &key, &clock, &a);
+            hold_for_operator(ws.path(), "node-a", 1, clock.wall_ms() - 3_600_000).await;
             step(ws.path(), &local, &clock).await.expect("no link is not a failure");
             let db = crate::whatsapp_queue::open(ws.path()).await.unwrap();
             let rows: Vec<String> = sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_all(&db).await.unwrap();
@@ -971,7 +1137,7 @@ mod tests {
     fn thresholds_and_plain_code_owned_text_and_key_expiry() {
         let (_, _, local, clock, mut a) = setup();
         assert_eq!(
-            problems(&local, &a, clock.wall_ms(), "/swarm")
+            problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
                 .unwrap()
                 .len(),
             2
@@ -979,13 +1145,13 @@ mod tests {
         a.observations[0].return_since_wall = Some(clock.wall_ms() - 3_599_999);
         a.observations[0].down_since_wall = Some(clock.wall_ms() - 3_599_999);
         assert_eq!(
-            problems(&local, &a, clock.wall_ms(), "/swarm")
+            problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
                 .unwrap()
                 .len(),
             1
         );
         a.observations[0].report.node = "<script>".into();
-        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
             .unwrap()
             .is_empty());
         assert!(parse_key_expiry(br#"{"Self":{"KeyExpiry":"2026-01-01T00:00:00Z"}}"#).is_some());
@@ -1053,7 +1219,7 @@ mod fix_regressions {
     #[test]
     fn f5_an_action_suppresses_the_same_nodes_later_first_down_notice() {
         let (_, _, local, clock, a) = setup();
-        let due = problems(&local, &a, clock.wall_ms(), "/swarm").unwrap();
+        let due = problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a)).unwrap();
         assert!(
             !due.iter().any(|p| p.kind == "first-down"),
             "an already open action accounts for this node's outage"
@@ -1139,12 +1305,12 @@ mod low_fix_tests {
         a.observations[0].down_since_wall = Some(clock.wall_ms() - 1_800_000);
         a.observations[0].return_since_wall = Some(clock.wall_ms() - 1_800_000);
         clock.advance(Duration::from_secs(3600));
-        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
             .unwrap()
             .is_empty());
         a.as_of_wall = clock.wall_ms();
         assert_eq!(
-            problems(&local, &a, clock.wall_ms(), "/swarm")
+            problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
                 .unwrap()
                 .len(),
             2
@@ -1192,7 +1358,7 @@ mod cause_tests {
     fn f5_a_different_cause_on_the_same_node_still_needs_its_own_notice() {
         let (_, _, local, clock, mut a) = super::tests::setup();
         a.observations[0].report.state.why = vec![wire::Reason::NoInternet];
-        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
             .unwrap()
             .iter()
             .any(|p| p.kind == "first-down"));
@@ -1314,12 +1480,12 @@ mod kind_isolation_tests {
         let (_, _, mut local, clock, a) = super::tests::setup();
         local.cfg.texts.blocked = "invalid\n{link}".into();
         let before = input_error_count("blocked");
-        let due = problems(&local, &a, clock.wall_ms(), "/swarm").unwrap();
+        let due = problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a)).unwrap();
         assert!(due.iter().any(|p| p.kind == "action"));
         assert!(!due.iter().any(|p| p.kind == "blocked"));
         assert!(input_error_count("blocked") > before);
         local.cfg.return_notice_after = "invalid duration".into();
-        assert!(problems(&local, &a, clock.wall_ms(), "/swarm")
+        assert!(problems(&local, &a, clock.wall_ms(), "/swarm", &crate::swarm::notices::tests::held(&a))
             .unwrap()
             .iter()
             .any(|p| p.kind == "action"));
@@ -1344,5 +1510,65 @@ mod malformed_input_tests {
         assert!(status.episodes.is_empty());
         assert!(status.unknown_alerts.contains(&AlertKind::Backup));
         assert!(status.alerts.contains(&AlertKind::LinkDevice));
+    }
+}
+
+/// Finding 1 after the acceptance on the final build: the return notice
+/// went out while only the code's retry of a refused record was waiting.
+#[cfg(test)]
+mod return_notice_tests {
+    use super::*;
+    use swarm_proto::clock::Clock;
+    fn wait(operator: u64, oldest: Option<i64>, code: u64) -> ReturnWaits {
+        [(("node-a".to_string(), 1), ReturnWait { operator, operator_oldest: oldest, code })].into_iter().collect()
+    }
+    fn returns(due: &[Pending]) -> Vec<&Pending> {
+        due.iter().filter(|p| p.kind == "blocked").collect()
+    }
+    #[test]
+    fn a1_the_return_notice_goes_only_when_the_operator_is_waited_for() {
+        let (_, _, local, clock, mut a) = super::tests::setup();
+        let now = clock.wall_ms();
+        // The return began 1 h ago (the fixture), past return_notice_after.
+        assert!(returns(&problems(&local, &a, now, "/swarm", &wait(0, None, 1)).unwrap()).is_empty(),
+            "a code retry alone sends no notice before the stall bound");
+        assert!(returns(&problems(&local, &a, now, "/swarm", &ReturnWaits::new()).unwrap()).is_empty(),
+            "a return that waits for the other node sends no notice before the stall bound");
+        assert!(returns(&problems(&local, &a, now, "/swarm", &wait(2, Some(now - 60_000), 0)).unwrap()).is_empty(),
+            "records held for the operator for less than the notice time send nothing yet");
+        let due = problems(&local, &a, now, "/swarm", &wait(2, Some(now - 3_600_000), 1)).unwrap();
+        let due = returns(&due);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].key, "swarm:blocked:node-a:1-1800000000000");
+        assert!(due[0].text.contains("waits for 2 decision(s) of yours") && due[0].text.contains("'nucleus swarm return list'")
+            && due[0].text.ends_with("/swarm"), "{}", due[0].text);
+        // The stall bound: one notice, naming the cause, never "needs your decision".
+        a.observations[0].return_since_wall = Some(now - 6 * 3_600_000);
+        let code = problems(&local, &a, now, "/swarm", &wait(0, None, 1)).unwrap();
+        let code = returns(&code);
+        assert_eq!(code.len(), 1);
+        assert_eq!(code[0].key, "swarm:return-stalled:node-a:1-1800000000000");
+        assert!(code[0].text.contains("after 6h") && code[0].text.contains(StallCause::Code.text()), "{}", code[0].text);
+        let other = problems(&local, &a, now, "/swarm", &ReturnWaits::new()).unwrap();
+        assert!(returns(&other)[0].text.contains(StallCause::OtherNode.text()));
+        let operator = problems(&local, &a, now, "/swarm", &wait(1, Some(now - 3_600_000), 0)).unwrap();
+        assert_eq!(returns(&operator).len(), 1, "an operator wait is one notice, not two");
+        assert!(returns(&operator)[0].key.starts_with("swarm:blocked:"));
+    }
+    #[tokio::test]
+    async fn a1_the_waits_are_read_from_the_primarys_held_records() {
+        let (ws, _, _, clock, _) = super::tests::setup();
+        assert!(return_waits(ws.path()).await.unwrap().is_empty());
+        super::tests::hold_for_operator(ws.path(), "node-a", 1, clock.wall_ms() - 5_000).await;
+        super::tests::hold_for_operator(ws.path(), "node-a", 1, clock.wall_ms() - 9_000).await;
+        let pool = super::super::store::open(ws.path()).await.unwrap();
+        sqlx::query("UPDATE held_records SET state = 'pending' WHERE at_wall = ?1").bind(clock.wall_ms() - 5_000).execute(&pool).await.unwrap();
+        pool.close().await;
+        let w = return_waits(ws.path()).await.unwrap();
+        assert_eq!(w.get(&("node-a".to_string(), 1)), Some(&ReturnWait { operator: 1, operator_oldest: Some(clock.wall_ms() - 9_000), code: 1 }));
+        let pool = super::super::store::open(ws.path()).await.unwrap();
+        sqlx::query("UPDATE returns SET closed_at = 1").execute(&pool).await.unwrap();
+        pool.close().await;
+        assert!(return_waits(ws.path()).await.unwrap().is_empty(), "a closed return waits for nothing");
     }
 }

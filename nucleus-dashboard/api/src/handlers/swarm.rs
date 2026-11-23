@@ -240,8 +240,12 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
         {
             result.state="The decider answer expired. This node continues under a permit on its peers' promises; the dashboard retains the last known reports.".into();
         }
+        let waits = nucleus_core::swarm::notices::input_or_default(
+            "blocked",
+            nucleus_core::swarm::notices::return_waits(&s.ws).await,
+        );
         let all_problems =
-            nucleus_core::swarm::notices::problems(&local, &a, now, "/swarm").map_err(error)?;
+            nucleus_core::swarm::notices::problems(&local, &a, now, "/swarm", &waits).map_err(error)?;
         for n in &a.nodes {
             let observation = a.observations.iter().find(|o| o.report.node == n.name);
             let report = observation.map(|o| &o.report);

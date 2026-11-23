@@ -3047,6 +3047,10 @@ pub struct SwarmConfig {
     pub decider_outage_clear_hold: String,
     #[serde(default = "d_swarm_notice_after")]
     pub return_notice_after: String,
+    /// A return that waits for no decision of the operator (the code's own
+    /// retries, the other node) sends its one notice only after this long.
+    #[serde(default = "d_swarm_return_stall_notice_after")]
+    pub return_stall_notice_after: String,
     #[serde(default = "d_swarm_notice_after")]
     pub first_down_notice_after: String,
     #[serde(default)]
@@ -3196,6 +3200,7 @@ pub struct SwarmConfig {
 
 fn d_swarm_tailnet_status_timeout()->String { "3s".into() }
 fn d_swarm_notice_after()->String { "1h".into() }
+fn d_swarm_return_stall_notice_after() -> String { "6h".into() }
 
 fn d_swarm_validity() -> String {
     "60s".into()
@@ -3375,6 +3380,7 @@ impl SwarmConfig {
     pub fn timing(&self) -> Result<SwarmTiming> {
         parse_duration(&self.decider_outage_clear_hold)?;
         parse_duration(&self.return_notice_after)?;
+        parse_duration(&self.return_stall_notice_after).context("return_stall_notice_after")?;
         parse_duration(&self.first_down_notice_after)?;
         parse_duration(&self.tailnet_status_timeout)?;
         Ok(SwarmTiming {

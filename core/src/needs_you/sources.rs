@@ -1113,7 +1113,7 @@ pub struct SwarmProblems { pub workspace_root: PathBuf }
 impl Source for SwarmProblems {
     fn name(&self)->&'static str { "swarm" }
     async fn pending(&self)->Result<Vec<Entry>> {
-        let notices = crate::swarm::notices::pending(&self.workspace_root)?;
+        let notices = crate::swarm::notices::pending(&self.workspace_root).await?;
         let detailed_returns = if notices.iter().any(|notice| notice.kind == "blocked") {
             crate::swarm::agent::waiting_returns(&self.workspace_root).await?
                 .into_iter().map(|item| item.0).collect()

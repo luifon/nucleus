@@ -15315,3 +15315,46 @@ incremental off): 2869 passed, 0 failed, 29 ignored. TypeScript
 skipped; `tsc --noEmit` clean. The shell suites of `tools/tests` pass with
 the built binary (the wrapper suite skips without zsh).
 `tools/check-secrets.sh` on the diff against `2251419` is clean.
+
+## After the acceptance on the final build
+
+Findings of the acceptance on ed95c13 (the clean return experiment and
+the live move on the test instances), fixed one commit each.
+
+### The return notice goes only when the return waits for the operator (finding 1)
+
+**The defect.** "<node> is still waiting to finish its return" went out
+`return_notice_after` after a return began, whatever it waited on. In the
+acceptance's second direction it went out 5 minutes into a return that
+waited only on the code's own 10-minute retry of a record the primary
+refused: nothing needed the operator.
+
+**The fix** (`swarm::notices::problems`, `return_waits`). The sender (the
+primary, the only node with a permit to send) reads its own held records
+of the open return (`returns` by node and the term the return began in,
+taken from the reported return id `<term>-<time>`):
+- **waits for the operator**: a record in state `operator` held longer than
+  `return_notice_after` (from its `at_wall`). One notice, key
+  `swarm:blocked:<node>:<id>` as before, text `[swarm.texts] blocked` with
+  `{count}`: "<node>'s return waits for N decision(s) of yours ('nucleus
+  swarm return list' shows them). <dashboard link>";
+- **waits for the code or the other node** (no operator record): no notice
+  until `[swarm] return_stall_notice_after` (new, default 6 h) from the
+  return's start; then one notice, key `swarm:return-stalled:<node>:<id>`,
+  text `[swarm.texts] stalled` with `{bound}` and `{cause}` from a closed
+  list (`StallCause`): `Code` (the primary still holds pending, in-run or
+  decided records) or `OtherNode` (nothing held here: the returning node's
+  comparison, sends and retries of refused records).
+The needs-you line (`notices::pending`, now async) and the dashboard's
+problem list use the same computation. On a worker the map is empty, so it
+shows a return only after the stall bound. An operator's own `nucleus.toml`
+that still has the old `blocked` text keeps it (the text has no `{count}`);
+the example has the new one.
+
+Tests: `swarm::notices::return_notice_tests::a1_the_return_notice_goes_only_when_the_operator_is_waited_for`
+(code retry and other node: nothing before the bound, one notice naming the
+cause after it; operator records younger than the notice time: nothing;
+older: one notice with the count and the command), `a1_the_waits_are_read_from_the_primarys_held_records`.
+With the old condition (the return's age) put back the first test fails.
+The tests that sent a return notice through `step` now hold a record for
+the operator in the store first.

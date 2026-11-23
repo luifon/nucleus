@@ -814,7 +814,12 @@ transcripts_shared = false
 # whatsapp_node_bin = "/absolute/path/to/node"
 tailnet_status_timeout = "3s"
 decider_outage_clear_hold = "1h"     # a brief recovery retains the outage notice key
+# A return's notice goes only when it waits for your decisions (a record
+# held for you longer than return_notice_after); a return that waits for
+# the code's retries or for the other node notifies once, after
+# return_stall_notice_after.
 return_notice_after = "1h"
+return_stall_notice_after = "6h"
 first_down_notice_after = "1h"
 # Durations: <n>s, <n>m or <n>h.
 report_every = "5s"
@@ -1070,7 +1075,8 @@ code = []
 
 # ADR-049 S13: short operator-owned templates; only code-owned placeholders.
 [swarm.texts]
-blocked = "Nucleus needs you: {node} is still waiting to finish its return. {link}"
+blocked = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}"
+stalled = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}"
 action = "Nucleus needs you: {node} needs you to {action}. {link}"
 first_down = "Nucleus needs you: the first node, {node}, is still down. {link}"
 decider_outage = "The decider cannot be reached from any node; Nucleus continues on {node}. {link}"
