@@ -381,6 +381,42 @@ async fn primary_row(ws: &Path, rec: &ChangeRecord) -> Result<(Option<Map<String
     r
 }
 
+/// F-O: whether `row` would take a unique key (other than the primary key)
+/// that a row of the primary already has: inserting it would fail (an
+/// outbound message with the same `dedup_key` is the same message). A key
+/// with a NULL part never conflicts; a partial unique index counts as a
+/// conflict when any row matches (the safe side: the row is then not
+/// offered as new).
+async fn unique_taken(ws: &Path, db: &str, table: &str, row: &Map<String, Value>) -> Result<bool> {
+    let path = ws.join("memory").join(db);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let pool = crate::db::open_read_only(&path).await?;
+    let r = async {
+        let mut c = pool.acquire().await?;
+        let idx: Vec<(String, i64, String)> =
+            sqlx::query_as(&format!("SELECT name, \"unique\", origin FROM pragma_index_list('{table}')")).fetch_all(&mut *c).await?;
+        for (name, unique, origin) in idx {
+            if unique == 0 || origin == "pk" {
+                continue;
+            }
+            let cols: Vec<(String,)> = sqlx::query_as(&format!("SELECT name FROM pragma_index_info('{name}')")).fetch_all(&mut *c).await?;
+            let by: Vec<(String, Value)> = cols.into_iter().map(|(col,)| { let v = row.get(&col).cloned().unwrap_or(Value::Null); (col, v) }).collect();
+            if by.is_empty() || by.iter().any(|(_, v)| v.is_null()) {
+                continue;
+            }
+            if changes::select_row(&mut c, table, &by).await?.is_some() {
+                return anyhow::Ok(true);
+            }
+        }
+        anyhow::Ok(false)
+    }
+    .await;
+    pool.close().await;
+    r
+}
+
 async fn primary_for_record(ws:&Path,rec:&ChangeRecord)->Result<Option<Map<String,Value>>> {
     let mut resolved=rec.clone();
     if let Some(key)=changes::resolve_origin_key(ws,rec).await?{resolved.key=key;}
@@ -429,6 +465,7 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
         };
         match &row {
             // The key is free here: insert under it; undo by deleting it.
+            None if unique_taken(ws, &rec.db, &rec.table, &after).await? => {}
             None => {
                 let fwd = at(rec.key.clone(), after.clone(), Op::Insert, "forward");
                 let mut inv = at(rec.key.clone(), Map::new(), Op::Delete, "inverse");
@@ -440,7 +477,7 @@ pub async fn options(ws: &Path, rec: &ChangeRecord, agent: bool) -> Result<Vec<P
                 let independent_key = int_pk.as_ref().filter(|k| {
                     !rules::refs_of(&rec.db, &rec.table).any(|reference| reference.column == k.as_str())
                 });
-                if let (Some(k), Op::Insert | Op::Update, None) = (independent_key, rec.op, &identity) {
+                if let (Some(k), Op::Insert | Op::Update, None, false) = (independent_key, rec.op, &identity, unique_taken(ws, &rec.db, &rec.table, &after).await?) {
                     let new = max + 1;
                     let mut key = Map::new();
                     key.insert(k.clone(), Value::from(new));
@@ -1958,4 +1995,53 @@ pub async fn decision_history(ws: &Path) -> Result<Vec<DecisionHistory>> {
     let result = sqlx::query_as("SELECT id, node, state, action, decided_by, evidence, cannot_undo, decided_at FROM held_records WHERE decided_at IS NOT NULL ORDER BY decided_at DESC, id LIMIT 200").fetch_all(&pool).await;
     pool.close().await;
     Ok(result?)
+}
+
+/// F-O (takeover acceptance preparation): "insert as new" is not offered
+/// for a row the primary already holds under another unique key (an
+/// outbound message with the same `dedup_key` is the same message: applying
+/// it failed with a UNIQUE constraint); it is offered for a row whose unique
+/// keys are free.
+#[cfg(test)]
+#[tokio::test]
+async fn f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    let pool = crate::whatsapp_queue::open(ws).await.unwrap();
+    sqlx::query("INSERT INTO outbound_queue (id, target, body, source, enqueued_at, status, attempts, kind, dedup_key) VALUES (1, 't', 'b', 's', 'x', 'sent', 1, 'text', 'k1')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let rec = |dedup: &str| {
+        let mut key = Map::new();
+        key.insert("id".into(), Value::from(5));
+        let after: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "id": 5, "target": "t", "body": "b", "source": "s", "enqueued_at": "x", "status": "pending", "attempts": 0, "kind": "text", "dedup_key": dedup
+        }))
+        .unwrap();
+        ChangeRecord {
+            transfer: None,
+            id: "r1".into(),
+            db: "whatsapp.db".into(),
+            table: "outbound_queue".into(),
+            op: Op::Insert,
+            key,
+            before: None,
+            after: Some(after),
+            for_agent: false,
+            operator_only: false,
+            dependencies: Vec::new(),
+            origin: None,
+            refs: Vec::new(),
+            here: None,
+            return_term: None,
+            no_base: false,
+            object_member: false,
+        }
+    };
+    let offered = |plans: Vec<Plan>| plans.iter().any(|p| p.action == Action::InsertAsNew);
+    assert!(!offered(options(ws, &rec("k1"), false).await.unwrap()), "the dedup key is taken on the primary");
+    assert!(offered(options(ws, &rec("k2"), false).await.unwrap()), "a free dedup key");
 }

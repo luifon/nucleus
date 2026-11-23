@@ -14905,3 +14905,22 @@ read for the same pattern: `outbound_queue` (pending, in_flight, failed,
 sent: every status the Rust and TypeScript writers set), `tasks` (every
 status of the task table), documents; `reminder_fires`, intake and work
 check no status list.
+
+### "Insert as new" is not offered when a unique key is taken (F-O)
+
+The list offered "insert-as-new" for a returning node's outbound row whose
+`dedup_key` the primary already had, and applying it failed with a UNIQUE
+constraint. `agent::options` now checks every unique index of the table
+other than the primary key (`agent::unique_taken`, from SQLite's own index
+list): a row that would take a key the primary holds is not offered as new
+(a key with a NULL part never conflicts; a partial index counts as taken
+when any row matches, the safe side). The operator then has keep-primary
+(the same message). Not changed: such a record still goes to the list
+rather than being decided by code. Test:
+`swarm::agent::f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken`.
+
+### `swarm discard-local` clears the uncertain mark
+
+The test-only `swarm discard-local` left `memory/swarm/uncertain.json`
+behind, which made later returns uncertain. It is removed with the
+returning state and the write marks. Test: `swarm::tests::fix_round::h1_the_review_timeline`.
