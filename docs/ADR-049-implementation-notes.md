@@ -14971,3 +14971,19 @@ evidence. A per-database rule needs a design decision against F8.
 No needs-you line is written for the tool failure: the swarm's operator
 alerts are a closed wire list (`AlertKind`), so the cause is in the
 reporter's log and the instance check.
+
+### Tests of the acceptance preparation fixes
+
+Complete Rust suite at `d167713` (`cargo test --workspace --no-fail-fast --
+--test-threads=6`, nice 19, six jobs, incremental off): 2856 passed, 1
+failed, 29 ignored; the failure (an s11 expectation of "insert as new" for a
+taken unique key) is fixed in `faaec76` and its module passes (31). The
+shell scripts of `tools/tests` pass (the wrapper suite skips without zsh).
+With `NUCLEUS_TEST_SQLITE3_RSYNC` set, the F-M test passes with the real
+tool; the fault proxy's `a_clone_transfer_cut_at_random_points` then hangs
+in its final full transfer, because its stand-in transport is Linux's
+OpenBSD `nc`, which keeps its output open after the network ends: the
+deadlock F-M fixed in `nucleus swarm transport`, here in the test's own
+transport (without the variable the scenario passes; not changed).
+TypeScript suites were not run (no TypeScript changed).
+`tools/check-secrets.sh` on the diff against `2c3212a` is clean.
