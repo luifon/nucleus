@@ -207,34 +207,43 @@ impl NodeClient {
         // stored answer names as primary; what the placed session does it
         // does in its own process on that node (reason (b)).
         let route = path.split('?').next().unwrap_or(path);
+        // F-I: everything before the request leaves is "not sent": the node
+        // received nothing (a refused permit, an unknown peer, the signer
+        // broker unreachable or refusing).
+        let not_sent = |e: anyhow::Error| e.context(NotSent { node: self.peer.name.clone() });
         let _permit = if UNGATED_ROUTES.contains(&route) {
             None
         } else {
-            Some(crate::swarm::gate::act(&self.gate_root, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::NodeCall, max: Duration::ZERO })?)
+            Some(crate::swarm::gate::act(&self.gate_root, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::NodeCall, max: Duration::ZERO }).map_err(not_sent)?)
         };
-        let addr = self.addr()?;
-        self.verify_peer(addr).await?;
-        if path != "/v1/capabilities" && path != "/v1/health" {
-            self.require_same_instance().await?;
+        let (addr, bytes, signed) = async {
+            let addr = self.addr()?;
+            self.verify_peer(addr).await?;
+            if path != "/v1/capabilities" && path != "/v1/health" {
+                self.require_same_instance().await?;
+            }
+            let bytes = match &body {
+                Some(b) => serde_json::to_vec(b)?,
+                None => Vec::new(),
+            };
+            let signed = self
+                .signer
+                .sign(&SignRequest {
+                    target: self.peer.name.clone(),
+                    caller: self.caller.clone(),
+                    method: method.as_str().to_string(),
+                    path: path.to_string(),
+                    body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
+                    task_id: self.task.clone(),
+                    test_instance: self.test_instance,
+                    role_proof: None,
+                })
+                .await
+                .with_context(|| format!("signing a request to node {}", self.peer.name))?;
+            anyhow::Ok((addr, bytes, signed))
         }
-        let bytes = match &body {
-            Some(b) => serde_json::to_vec(b)?,
-            None => Vec::new(),
-        };
-        let signed = self
-            .signer
-            .sign(&SignRequest {
-                target: self.peer.name.clone(),
-                caller: self.caller.clone(),
-                method: method.as_str().to_string(),
-                path: path.to_string(),
-                body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
-                task_id: self.task.clone(),
-                test_instance: self.test_instance,
-                role_proof: None,
-            })
-            .await
-            .with_context(|| format!("signing a request to node {}", self.peer.name))?;
+        .await
+        .map_err(not_sent)?;
         let url = format!("http://{addr}{path}");
         let mut req = self
             .http
@@ -644,6 +653,25 @@ impl NodeClient {
 /// A node answered a request with an error status (ADR-049 P8 fix round,
 /// M2): callers decide from `status` and the typed answer, never from the
 /// text of an error.
+/// F-I: a call that failed before its request left this machine (a refused
+/// permit, an unknown peer, the signer broker unreachable or refusing): the
+/// node received nothing. Found with `anyhow::Error::downcast_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotSent {
+    pub node: String,
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the request to node {} was not sent", self.node)
+    }
+}
+
+/// Whether `e` is a call that never left this machine ([`NotSent`]).
+pub fn not_sent(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NotSent>().is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeAnswered {
     pub node: String,

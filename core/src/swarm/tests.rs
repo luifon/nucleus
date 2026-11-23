@@ -1440,6 +1440,35 @@ mod s4b {
         .expect("time limit");
     }
 
+    /// F-I (takeover acceptance preparation): a request that fails before
+    /// it is sent (here: the signer broker's socket is missing, so nothing
+    /// is signed) never reached the primary: the named "not sent" error,
+    /// which says the command did not run and may be repeated; never
+    /// "outcome unknown".
+    #[tokio::test]
+    async fn a_request_that_was_never_sent_is_not_an_unknown_outcome() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            use crate::node::identity::{Fixed, PeerIdentity};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut ids = Fixed::default();
+            ids.peers.insert(addr.ip(), PeerIdentity { node: "homelab.example-tailnet.ts.net".into(), stable_id: String::new(), host: "homelab".into(), login: Some(crate::node::server::tests::OPERATOR_LOGIN.into()), tags: vec![] });
+            let missing = tempfile::tempdir().unwrap();
+            let broker = crate::node::signer::Broker { socket: missing.path().join("no-signer.sock"), require_other_uid: false, workspace: None };
+            let c = crate::node::client::NodeClient::new(std::path::PathBuf::from("/nonexistent-ws"), crate::node::client::tests::test_peer(addr), "mac".into(), Arc::new(broker), Arc::new(ids))
+                .unwrap()
+                .allow_any_address();
+            let e = forward::send(&request(ID, operator("mac")), "homelab", &[c], Duration::from_secs(2)).await.unwrap_err();
+            assert!(matches!(e, ForwardError::NotSent { .. }), "{e}");
+            let text = e.to_string();
+            assert!(text.starts_with("forward-not-sent: the request to the primary homelab was not sent"), "{text}");
+            assert!(text.contains("the command did not run") && text.contains("may be repeated") && !text.contains("received it"), "{text}");
+            drop(listener);
+        })
+        .await
+        .expect("time limit");
+    }
+
     /// `[swarm]` off on the node asked: refused, nothing runs; on a worker
     /// with `[swarm]` off every command runs as usual.
     #[tokio::test]

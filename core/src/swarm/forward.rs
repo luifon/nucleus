@@ -1123,6 +1123,10 @@ pub enum ForwardError {
     NotAPeer(String),
     /// The primary did not answer.
     Unreachable { primary: String, why: String },
+    /// F-I: the request never left this machine (the signer broker
+    /// unreachable or refusing, a refused permit): the primary received
+    /// nothing.
+    NotSent { primary: String, why: String },
     /// The node asked (and the one it named) is not the primary.
     NotPrimary { asked: String, why: String },
     /// The request is recorded as running on the primary.
@@ -1148,6 +1152,10 @@ impl std::fmt::Display for ForwardError {
             Self::Unreachable { primary, why } => {
                 write!(f, "forward-unreachable: the primary {primary} cannot be reached ({why}); the command did not run and nothing was queued")
             }
+            Self::NotSent { primary, why } => write!(
+                f,
+                "forward-not-sent: the request to the primary {primary} was not sent ({why}); the command did not run and nothing was queued; it may be repeated"
+            ),
             Self::NotPrimary { asked, why } => write!(f, "forward-not-primary: {asked} is not the primary ({why}); the command did not run"),
             Self::InProgress(p) => write!(f, "forward-in-progress: {p} runs this request or ended it without an outcome; it is not run again"),
             Self::PrimaryRefused { primary, why } => write!(f, "forward-refused: the primary {primary} refused the command: {why}"),
@@ -1271,6 +1279,11 @@ pub async fn send(r: &Request, primary: &str, clients: &[crate::node::client::No
                     _ => return Err(ForwardError::NotPrimary { asked: target, why: n.message.clone() }),
                 },
                 Some(n) => return Err(ForwardError::PrimaryRefused { primary: target, why: n.message.clone() }),
+                // F-I: nothing left this machine. After a send whose answer
+                // was lost the first send may have run: still unknown.
+                None if crate::node::client::not_sent(&e) && !lost && !never_connected(&e) => {
+                    return Err(ForwardError::NotSent { primary: target, why: format!("{e:#}") });
+                }
                 None if !resent => {
                     resent = true;
                     // A connection that was never made delivered nothing;

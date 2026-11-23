@@ -14686,3 +14686,20 @@ the notice with an empty link (no trailing space), as the work notices do
 `[swarm]` on, `nucleus instance check` names the unset variable under
 "Warnings:". Tests: `swarm::notices::tests::f_h_a_notice_goes_without_a_link_when_no_public_url_is_set`,
 `instance::tests::f_a_the_check_names_a_missing_generation` (the warning).
+
+### A forward that never left the worker is "not sent" (F-I)
+
+A forwarded command on a worker whose signer socket was missing failed
+with "forward-outcome-unknown … the primary changed during the request:
+homelab-test received it …", although nothing was signed or sent:
+`forward::send` treated every failure that was not an HTTP connect error
+as a possibly lost answer. `NodeClient::call` now marks every failure
+before the request leaves this machine (a refused permit, an unknown peer,
+the signer broker unreachable or refusing) with `node::client::NotSent`,
+and `forward::send` answers it with `ForwardError::NotSent`
+("forward-not-sent: the request to the primary <p> was not sent (…); the
+command did not run and nothing was queued; it may be repeated"). A
+connect failure to the node stays "forward-unreachable" (after the one
+resend), and a not-sent resend after a send whose answer was lost stays
+"outcome unknown" (the first send may have run). Test:
+`swarm::tests::s4b::a_request_that_was_never_sent_is_not_an_unknown_outcome`.
