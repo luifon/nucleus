@@ -1555,3 +1555,46 @@ fn the_answer_echoes_the_reports_broker_nonce() {
         assert!(d.report(&with(Some(bad), 3)).is_err(), "{bad}");
     }
 }
+
+/// Finding 4 after the acceptance on the final build: right after its own
+/// restart the decider named nobody to the node that reported before the
+/// stored primary did, and its history said "Withdrawn", then "Reinstated".
+/// The case has its own name; the answers are the same.
+#[test]
+fn f4_a_restarts_wait_for_the_stored_primary_is_recorded_under_its_own_name() {
+    let mut f = fixture();
+    let d = f.start();
+    f.run(&d, 30, Some(true), Some(true));
+    drop(d);
+    f.clock.advance(3 * S);
+    let d = f.restart();
+    let b = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+    assert_eq!((b.primary, b.note), (None, Some(Note::RestartWaiting)), "the behaviour does not change");
+    f.clock.advance(3 * S);
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((a.primary.as_deref(), a.term), (Some("node-a"), 1));
+    let tail: Vec<_> = a.history.iter().rev().take(2).rev().cloned().collect();
+    assert_eq!(tail.iter().map(|h| h.change).collect::<Vec<_>>(), [Change::Withdrawn, Change::Reinstated]);
+    assert!(tail.iter().all(|h| h.restart), "{tail:?}");
+    assert_eq!(tail[0].label(), wire::RESTART_WAITING_LABEL);
+    assert_eq!(tail[0].label(), "restart: waiting for the stored primary's report");
+    assert_eq!(tail[1].label(), wire::RESTART_REPORTED_LABEL);
+    let Load::Ok(s) = state::load(&f.cfg.state_file) else { panic!() };
+    assert!(s.history.iter().rev().take(2).all(|h| h.restart), "the stored history has the name too");
+
+    // A real withdrawal (the primary stops working after it reported to
+    // this process) keeps its name.
+    for _ in 0..20 {
+        f.answer(&d.report(&f.a.report(&f.clock, false)).unwrap());
+        f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+        f.clock.advance(5 * S);
+    }
+    let Load::Ok(s) = state::load(&f.cfg.state_file) else { panic!() };
+    let later: Vec<_> = s.history.iter().skip_while(|h| !(h.change == Change::Reinstated && h.restart)).skip(1).collect();
+    assert!(!later.is_empty() && later.iter().all(|h| !h.restart), "{later:?}");
+    // An older node reads the history without the field.
+    let old = serde_json::to_value(&tail[0]).unwrap();
+    assert_eq!(old["restart"], serde_json::Value::Bool(true));
+    let plain = serde_json::to_value(later[0]).unwrap();
+    assert!(plain.get("restart").is_none(), "absent when false: {plain}");
+}

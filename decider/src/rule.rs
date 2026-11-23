@@ -146,6 +146,22 @@ pub struct Decision {
     pub hold_until: Duration,
 }
 
+/// The end of the hold after this process's start (reviews S1-01, S1-02).
+pub fn restart_hold(s: &Stored, live: &Live, t: &Timing) -> Duration {
+    live.started_at
+        + s.held.map_or(MAX_VALIDITY, |h| h.validity).max(t.validity)
+        + s.held.map_or(t.grace, |h| h.grace).max(t.grace)
+}
+
+/// Finding 4 after the acceptance on the final build: a withdrawal the rule
+/// records within the start hold while the stored primary has not reported
+/// to this process yet is the restart's wait, not a withdrawal of the
+/// primary (it was never told nobody). Only the name in the history, the
+/// journal and the status differs; the decision is the same.
+pub fn is_restart_wait(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, now: Duration, t: &Timing) -> bool {
+    now < restart_hold(stored, live, t) && stored.primary.as_ref().is_some_and(|p| !seen.contains_key(p))
+}
+
 /// The rule.
 pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, configured: &[NodeKey], now: Duration, t: &Timing) -> Decision {
     let mut s = stored.clone();
@@ -192,9 +208,7 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
     // plus the larger of the stored and the configured validity and grace
     // (the bound when the stored values are unknown); in operation, until T
     // plus the values the answer at T was given with.
-    let restart_hold = live.started_at
-        + s.held.map_or(MAX_VALIDITY, |h| h.validity).max(t.validity)
-        + s.held.map_or(t.grace, |h| h.grace).max(t.grace);
+    let restart_hold = restart_hold(&s, live, t);
     let answer_hold = live.last_answer_to_primary.map(|at| at + s.held.map_or(t.validity, |h| h.validity) + s.held.map_or(t.grace, |h| h.grace));
     let hold_until = answer_hold.map_or(restart_hold, |a| a.max(restart_hold));
     let may_switch = now >= hold_until;

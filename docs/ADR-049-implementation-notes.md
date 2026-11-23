@@ -15423,3 +15423,34 @@ the role. The earlier text ("Upgrade the worker first …") stays for the case
 where the unit cannot be read. Behaviour is unchanged: the same cases are
 refused or go on. Test: `flow_it::f3_the_refusal_names_this_nodes_old_supervisor_unit`
 (fails with the earlier text).
+
+### A decider restart's wait has its own name (finding 4)
+
+**The record.** After the decider was replaced, its journal and history
+read "term 17 names nobody (Withdrawn)" and three seconds later "term 17
+names homelab-test (Reinstated)". This is the design (`decider::rule`: after
+a start `seen` is empty, the other node's report came first, the stored
+primary counted as not working, the start hold blocked the switch and the
+answer named nobody to the other node); the stored primary was never told
+nobody and its permit never lapsed. The name was wrong, not the behaviour.
+
+**The fix.** A withdrawal the rule records within the start hold while the
+stored primary has not reported to this process yet
+(`rule::is_restart_wait`, with the hold computed by the same
+`rule::restart_hold` as the decision) is recorded with `restart: true` on
+its history entry, and the reinstatement right after it too.
+`HistoryEntry::label()` names them "restart: waiting for the stored
+primary's report" and "restart: the stored primary reported"; the journal
+line (`decider: term N names nobody (restart: waiting for the stored
+primary's report)`), the stored and answered history, the dashboard's
+history and `nucleus swarm status` (new line "decider's last change: term N
+<label> (… ago)") use it. The wire keeps `change: withdrawn` / `reinstated`
+and adds the field only when true (`skip_serializing_if`), so an older node
+(whose `HistoryEntry` ignores unknown fields) still reads every answer, and
+an older decider reads the state file. The decision is unchanged.
+
+Tests: `decider::server::tests::f4_a_restarts_wait_for_the_stored_primary_is_recorded_under_its_own_name`
+(the same answers as before; both entries marked and named, in the answer
+and the state file; a later real withdrawal keeps its name; the field is
+absent when false), `swarm::tests::f4_the_status_names_a_restarts_wait_by_its_own_name`.
+With the mark forced off the decider test fails.

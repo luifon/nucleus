@@ -442,6 +442,29 @@ pub struct HistoryEntry {
     pub primary: Option<String>,
     pub at_wall: i64,
     pub change: Change,
+    /// Finding 4 after the acceptance on the final build: the entry is of
+    /// the decider's own restart (it named nobody to a node that reported
+    /// before the stored primary did, and named the stored primary again
+    /// once it reported); not a withdrawal of the primary. Absent from older
+    /// deciders; ignored by older nodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
+}
+
+/// The name of a restart's wait in the history, the journal and the status.
+pub const RESTART_WAITING_LABEL: &str = "restart: waiting for the stored primary's report";
+/// The name of its end, when the stored primary reported.
+pub const RESTART_REPORTED_LABEL: &str = "restart: the stored primary reported";
+
+impl HistoryEntry {
+    /// The entry's name for people: the change, or a restart's own name.
+    pub fn label(&self) -> String {
+        match (self.change, self.restart) {
+            (Change::Withdrawn, true) => RESTART_WAITING_LABEL.into(),
+            (Change::Reinstated, true) => RESTART_REPORTED_LABEL.into(),
+            (c, _) => format!("{c:?}"),
+        }
+    }
 }
 
 /// The decider's answer to a history request.

@@ -270,6 +270,7 @@ pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Res
             primary: None,
             at_wall: wall_ms,
             change: Change::Init,
+            restart: false,
         }],
     };
     store(path, &state).map_err(|e| format!("writing {}: {e}", path.display()))

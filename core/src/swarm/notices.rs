@@ -1067,12 +1067,14 @@ mod tests {
             primary: Some("node-b".into()),
             at_wall: 0,
             change: Change::First,
+            restart: false,
         });
         a.history.push(HistoryEntry {
             term: 1,
             primary: Some("node-a".into()),
             at_wall: 1,
             change: Change::Takeover,
+            restart: false,
         });
         let mut previous = a.observations[0].clone();
         previous.report.node = "node-b".into();
@@ -1095,6 +1097,7 @@ mod tests {
             primary: Some("node-a".into()),
             at_wall: 2,
             change: Change::Reinstated,
+            restart: false,
         });
         store(ws.path(), &key, &clock, &a);
         assert!(
@@ -1106,12 +1109,14 @@ mod tests {
             primary: Some("node-b".into()),
             at_wall: 3,
             change: Change::Takeover,
+            restart: false,
         });
         a.history.push(HistoryEntry {
             term: 4,
             primary: Some("node-a".into()),
             at_wall: 4,
             change: Change::Takeover,
+            restart: false,
         });
         a.term = 4;
         a.observations[0]
@@ -1242,12 +1247,14 @@ mod fix_regressions {
                 primary: Some("node-b".into()),
                 at_wall: 0,
                 change: Change::First,
+                restart: false,
             },
             HistoryEntry {
                 term: 1,
                 primary: Some("node-a".into()),
                 at_wall: 1,
                 change: Change::Takeover,
+                restart: false,
             },
         ];
         let mut prior = a.observations[0].clone();

@@ -230,7 +230,7 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
             .history
             .iter()
             .rev()
-            .map(|h| format!("Term {}: {:?} at {}", h.term, h.change, h.at_wall))
+            .map(|h| format!("Term {}: {} at {}", h.term, h.label(), h.at_wall))
             .collect();
         if remaining.is_some_and(|r| r == 0)
             && matches!(

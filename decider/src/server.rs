@@ -360,13 +360,28 @@ impl Decider {
         }
         next.seqs.insert(r.node.clone(), r.seq);
         let wall = self.clock.wall_ms();
+        // Finding 4: the restart's own name (the decision is unchanged).
+        let restart_wait = rule::is_restart_wait(&stored, &inner.live, &inner.seen, now, &self.cfg.timing);
+        let mut entries = Vec::new();
         for c in &d.changes {
-            next.history.push(HistoryEntry {
+            let restart = match c {
+                wire::Change::Withdrawn => restart_wait,
+                // The end of a restart's wait: the last entry is that wait.
+                wire::Change::Reinstated => next
+                    .history
+                    .last()
+                    .is_some_and(|h| h.change == wire::Change::Withdrawn && h.restart),
+                _ => false,
+            };
+            let entry = HistoryEntry {
                 term: next.term,
                 primary: d.names.clone(),
                 at_wall: wall,
                 change: *c,
-            });
+                restart,
+            };
+            entries.push(entry.clone());
+            next.history.push(entry);
         }
         if next.history.len() > HISTORY_MAX {
             let cut = next.history.len() - HISTORY_MAX;
@@ -432,14 +447,15 @@ impl Decider {
             eprintln!("decider: the state could not be stored ({e}); no answer sent");
             return Err(Refusal::StateWrite);
         }
-        for c in &d.changes {
+        for e in &entries {
             eprintln!(
-                "decider: term {} names {} ({c:?})",
+                "decider: term {} names {} ({})",
                 next.term,
                 next.primary
                     .as_deref()
                     .filter(|_| d.names.is_some())
-                    .unwrap_or("nobody")
+                    .unwrap_or("nobody"),
+                e.label()
             );
         }
         if names_reporter {

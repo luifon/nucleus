@@ -568,6 +568,22 @@ fn the_status_names_the_role_term_validity_and_the_refusal() {
     assert!(text.contains("permit: no (the answer of term 3 is no longer valid)"), "{text}");
 }
 
+/// Finding 4 after the acceptance on the final build: the status names the
+/// decider's last change, a restart's wait by its own name.
+#[test]
+fn f4_the_status_names_a_restarts_wait_by_its_own_name() {
+    let f = fx();
+    let mut a = answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test);
+    a.history.push(wire::HistoryEntry { term: 3, primary: None, at_wall: f.clock.wall_ms() - 4_000, change: wire::Change::Withdrawn, restart: true });
+    store(f.ws.path(), &f.k, &a, &f.clock, 3);
+    let text = crate::cmd::swarm::status_text(f.ws.path(), &f.clock);
+    assert!(text.contains("decider's last change: term 3 restart: waiting for the stored primary's report (4 s ago)"), "{text}");
+    a.history.push(wire::HistoryEntry { term: 4, primary: Some("node-a".into()), at_wall: f.clock.wall_ms(), change: wire::Change::Takeover, restart: false });
+    a.term = 4;
+    store(f.ws.path(), &f.k, &a, &f.clock, 4);
+    assert!(crate::cmd::swarm::status_text(f.ws.path(), &f.clock).contains("decider's last change: term 4 Takeover"));
+}
+
 /// Two reporters and the real decider over TCP (in-process, test kind):
 /// both see the same term and primary; the worker's permit names the
 /// primary; a live node refuses the test decider's answer.

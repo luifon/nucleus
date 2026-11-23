@@ -390,6 +390,16 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
             }
         }
     }
+    // Finding 4: the decider's last change, by its name (a restart's wait
+    // is not a withdrawal).
+    if let Some(h) = stored.as_ref().and_then(|s| role::verified(&local, s).ok()).and_then(|a| a.history.last().cloned()) {
+        out.push_str(&format!(
+            "decider's last change: term {} {} ({})\n",
+            h.term,
+            h.label(),
+            ago(clock.wall_ms(), h.at_wall)
+        ));
+    }
     // F-A: the self-check's "own jobs" item can never pass.
     if let Some(cause) = crate::swarm::beat::jobs_beat_cause(ws) {
         out.push_str(&format!("self-check: own jobs: {cause}\n"));
