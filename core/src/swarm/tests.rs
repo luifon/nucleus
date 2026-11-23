@@ -584,6 +584,31 @@ fn f4_the_status_names_a_restarts_wait_by_its_own_name() {
     assert!(crate::cmd::swarm::status_text(f.ws.path(), &f.clock).contains("decider's last change: term 4 Takeover"));
 }
 
+/// Finding 8 after the acceptance on the final build: `swarm status` prints
+/// one line when the node daemon's installed file was replaced.
+#[test]
+fn f8_the_status_says_when_the_node_daemons_file_was_replaced() {
+    use std::os::unix::fs::MetadataExt;
+    let f = fx();
+    f.primary();
+    let bin = f.ws.path().join("node-bin");
+    std::fs::copy("/bin/sleep", &bin).unwrap();
+    let mut child = std::process::Command::new(&bin).arg("30").spawn().unwrap();
+    let m = std::fs::metadata(&bin).unwrap();
+    let rec = super::receive::DaemonStart { pid: child.id(), exe: bin.clone(), dev: m.dev(), ino: m.ino(), started_wall: 0 };
+    std::fs::create_dir_all(f.ws.path().join("memory/node")).unwrap();
+    std::fs::write(f.ws.path().join(super::receive::DAEMON_START_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert!(!crate::cmd::swarm::status_text(f.ws.path(), &f.clock).contains("node daemon:"));
+    let new = f.ws.path().join(".nucleus.new");
+    std::fs::copy("/bin/sleep", &new).unwrap();
+    std::fs::rename(&new, &bin).unwrap();
+    let text = crate::cmd::swarm::status_text(f.ws.path(), &f.clock);
+    assert_eq!(text.matches("node daemon: its installed binary").count(), 1, "{text}");
+    assert!(text.contains("restart the node job"), "{text}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 /// Two reporters and the real decider over TCP (in-process, test kind):
 /// both see the same term and primary; the worker's permit names the
 /// primary; a live node refuses the test decider's answer.

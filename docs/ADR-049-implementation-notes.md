@@ -15557,3 +15557,27 @@ current one, the file with the record whole, keep-primary, closed),
 return or a later one: superseded; an unreadable record no longer fails the
 list, and the return's line names the command). With the list's old
 `serde_json::from_str(..)?` back the second test fails.
+
+### `swarm status` says when the node daemon's file was replaced (finding 8)
+
+Left in L6: the daemon's health route says it is not ok while its own
+binary was replaced since it started, but `swarm status` (its own process)
+did not ask. That route takes a signed request that is checked against the
+peer's identity, which a node's CLI cannot make to its own daemon; so the
+daemon now publishes what the question needs. At start it writes
+`memory/node/daemon-start.json` (0600): its pid, its installed binary (the
+path with " (deleted)" stripped, as `child_exe`) and that file's device and
+inode. `receive::daemon_replaced` reads it: when that process still runs
+(and, where `/proc` says what it runs, runs that file) and the path now has
+another inode, or no file, `nucleus swarm status` prints one line: "node
+daemon: its installed binary <path> was replaced since it started (pid N);
+it runs the old build: restart the node job". Nothing is printed when the
+file is unchanged, when the daemon no longer runs, or when a daemon of an
+older build wrote no record (it starts writing one after its next restart
+on this build).
+
+Tests: `swarm::receive::f8_tests::f8_the_status_names_a_daemon_whose_installed_file_was_replaced`
+(a daemon started from a copied binary: unchanged, replaced by a rename as
+`install-node-binary.sh` does, removed, gone, no record),
+`swarm::tests::f8_the_status_says_when_the_node_daemons_file_was_replaced`
+(one line in the status text; fails with the line left out).

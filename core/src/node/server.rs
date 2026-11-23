@@ -2400,6 +2400,10 @@ pub async fn serve(
     // cannot bind it does not start.
     let asks_path = remote::socket_path(&state.workspace_root);
     let asks = tokio::spawn(serve_asks(state.clone(), bind_asks(&asks_path)?));
+    // Finding 8: `swarm status` says when this daemon's file was replaced.
+    if let Err(e) = crate::swarm::receive::record_daemon_start(&state.workspace_root) {
+        tracing::warn!(err = %format!("{e:#}"), "node: the daemon's start record was not written; swarm status cannot say when its binary is replaced");
+    }
     let grace = Duration::from_secs(state.cfg.shutdown_grace_secs);
     let reaper = {
         let state = state.clone();

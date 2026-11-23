@@ -416,6 +416,11 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
             ago(clock.wall_ms(), h.at_wall)
         ));
     }
+    // Finding 8: the node daemon runs an older build than its installed file.
+    if let Some(line) = crate::swarm::receive::daemon_replaced(ws) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     // F-A: the self-check's "own jobs" item can never pass.
     if let Some(cause) = crate::swarm::beat::jobs_beat_cause(ws) {
         out.push_str(&format!("self-check: own jobs: {cause}\n"));

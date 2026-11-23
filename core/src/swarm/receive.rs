@@ -665,6 +665,77 @@ pub fn replaced_binary() -> Option<String> {
     }
 }
 
+/// Finding 8 after the acceptance on the final build: the node daemon's
+/// start record, written by the daemon when it starts: its pid, its
+/// installed binary and that file's identity at the start. `swarm status`
+/// (its own process, which cannot make the signed, peer-verified call to
+/// its own daemon's health route) reads it to say that the daemon's file
+/// was replaced since it started.
+pub const DAEMON_START_FILE: &str = "memory/node/daemon-start.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonStart {
+    pub pid: u32,
+    pub exe: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub started_wall: i64,
+}
+
+/// Record this process (the node daemon) as started now.
+pub fn record_daemon_start(ws: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = std::env::current_exe().context("this binary's path")?;
+    let (exe, _) = child_exe_of(exe)?;
+    let m = std::fs::metadata(&exe).with_context(|| format!("reading {}", exe.display()))?;
+    let rec = DaemonStart { pid: std::process::id(), exe, dev: m.dev(), ino: m.ino(), started_wall: chrono::Utc::now().timestamp_millis() };
+    let path = ws.join(DAEMON_START_FILE);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    super::role::write_private(&path, &serde_json::to_vec(&rec)?)
+}
+
+/// The line `swarm status` prints when the running node daemon's installed
+/// file was replaced (or removed) since it started; None when it was not,
+/// or when no daemon of this build runs (no record, or its process is gone).
+pub fn daemon_replaced(ws: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let bytes = std::fs::read(ws.join(DAEMON_START_FILE)).ok().filter(|b| b.len() <= 8192)?;
+    let rec: DaemonStart = serde_json::from_slice(&bytes).ok()?;
+    if !process_alive(rec.pid) {
+        return None;
+    }
+    // Where the kernel says what the process runs, it must be that file
+    // (a reused pid is not the daemon).
+    if let Ok(link) = std::fs::read_link(format!("/proc/{}/exe", rec.pid)) {
+        let text = link.to_string_lossy();
+        if text.strip_suffix(" (deleted)").unwrap_or(&text) != rec.exe.to_string_lossy() {
+            return None;
+        }
+    }
+    let what = match std::fs::metadata(&rec.exe) {
+        Ok(m) if m.dev() == rec.dev && m.ino() == rec.ino => return None,
+        Ok(_) => "was replaced",
+        Err(_) => "was removed",
+    };
+    Some(format!(
+        "node daemon: its installed binary {} {what} since it started (pid {}); it runs the old build: restart the node job",
+        rec.exe.display(),
+        rec.pid
+    ))
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// F-P: the binary a long-lived process starts its children from: its own
 /// installed path. After the install replaced that file (a new file, so the
 /// running process's own path reads "<path> (deleted)"), the installed path
@@ -1346,5 +1417,43 @@ mod tests {
         })
         .await
         .expect("time limit");
+    }
+}
+
+/// Finding 8 after the acceptance on the final build: `swarm status` says
+/// when the running node daemon's installed file was replaced.
+#[cfg(test)]
+mod f8_tests {
+    use super::*;
+    #[test]
+    fn f8_the_status_names_a_daemon_whose_installed_file_was_replaced() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // This process as the daemon: its own file is unchanged.
+        record_daemon_start(&ws).unwrap();
+        assert_eq!(daemon_replaced(&ws), None);
+        // A daemon started from its installed file (a copy of sleep).
+        let bin = d.path().join("nucleus");
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let mut child = std::process::Command::new(&bin).arg("30").spawn().unwrap();
+        let m = std::fs::metadata(&bin).unwrap();
+        let rec = DaemonStart { pid: child.id(), exe: bin.clone(), dev: m.dev(), ino: m.ino(), started_wall: 0 };
+        std::fs::write(ws.join(DAEMON_START_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert_eq!(daemon_replaced(&ws), None, "not replaced");
+        // install-node-binary.sh: a new file renamed over the path.
+        let new = d.path().join(".nucleus.new");
+        std::fs::copy("/bin/sleep", &new).unwrap();
+        std::fs::rename(&new, &bin).unwrap();
+        let line = daemon_replaced(&ws).expect("one line");
+        assert!(line.contains("was replaced since it started") && line.contains(&format!("pid {}", child.id())) && line.contains("restart the node job"), "{line}");
+        std::fs::remove_file(&bin).unwrap();
+        assert!(daemon_replaced(&ws).unwrap().contains("was removed"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(daemon_replaced(&ws), None, "no daemon runs: nothing to restart");
+        std::fs::remove_file(ws.join(DAEMON_START_FILE)).unwrap();
+        assert_eq!(daemon_replaced(&ws), None, "a daemon of an older build writes no record");
     }
 }
