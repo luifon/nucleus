@@ -14882,3 +14882,10 @@ example on a live-shaped workspace that the interlock refuses. Both now
 print the reason and exit 2 when the settings cannot be read
 (`cmd::swarm::settings_failure_exit`). Test:
 `cmd::swarm::exit_tests::enabled_and_status_exit_2_on_unreadable_settings`.
+
+**F-D, follow-up.** The complete suite found that the report key's default
+read the workspace's `.env` (for the prefix) on every settings load, so the
+scratch binary's off check read more than `nucleus.toml`
+(`interlock_it::a_scratch_binary_and_its_connector_hook_only_read_the_off_setting`).
+The prefix is now read only when it decides: a test instance whose key file
+is the live default.

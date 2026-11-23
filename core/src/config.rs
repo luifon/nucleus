@@ -3242,11 +3242,19 @@ fn d_swarm_request_timeout() -> String {
 /// shared-folders rule refuses for a test instance. Unchanged for a live
 /// instance, an explicit other path, or a prefix that is not a valid test
 /// prefix (the instance check refuses that one).
-pub fn test_instance_key_file(key_file: &str, _root: &Path, test: bool, prefix: Option<&str>) -> String {
+pub fn test_instance_key_file(key_file: &str, root: &Path, test: bool) -> String {
+    // The prefix is read only when it decides (a live instance or another
+    // path reads nothing more: the scratch binary's off check reads only
+    // nucleus.toml).
+    if !test || key_file != d_swarm_key_file() {
+        return key_file.to_string();
+    }
+    key_file_for_prefix(key_file, crate::instance::instance_prefix(root).as_deref())
+}
+
+fn key_file_for_prefix(key_file: &str, prefix: Option<&str>) -> String {
     match prefix {
-        Some(p) if test && key_file == d_swarm_key_file() && crate::instance::prefix_problem(Some(p)).is_none() => {
-            format!("~/.config/{p}/swarm/report.key")
-        }
+        Some(p) if crate::instance::prefix_problem(Some(p)).is_none() => format!("~/.config/{p}/swarm/report.key"),
         _ => key_file.to_string(),
     }
 }
@@ -3535,7 +3543,7 @@ pub(crate) fn load_swarm_at(workspace_root: &Path, required: bool) -> Result<(Sw
     };
     let mut p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     swarm_interlock(p.swarm.enabled, p.instance.test)?;
-    p.swarm.key_file = test_instance_key_file(&p.swarm.key_file, workspace_root, p.instance.test, crate::instance::instance_prefix(workspace_root).as_deref());
+    p.swarm.key_file = test_instance_key_file(&p.swarm.key_file, workspace_root, p.instance.test);
     Ok((p.swarm, p.nodes.name, p.instance.test))
 }
 
@@ -3718,12 +3726,7 @@ impl Settings {
             tier2_dir: PathBuf::from(env_required("NUCLEUS_TIER2_DIR")?),
         };
         // F-D: the report key's default in a test instance.
-        let swarm_key_file = test_instance_key_file(
-            &toml.swarm.key_file,
-            &identity.workspace_root,
-            toml.instance.test,
-            crate::instance::instance_prefix(&identity.workspace_root).as_deref(),
-        );
+        let swarm_key_file = test_instance_key_file(&toml.swarm.key_file, &identity.workspace_root, toml.instance.test);
 
         let discord = DiscordConfig {
             allowed_user_ids: split_csv(&std::env::var("DISCORD_ALLOWED_USER_IDS").unwrap_or_default()),
@@ -4729,7 +4732,7 @@ mod f_d_tests {
         }
         assert_eq!(key(toml("", false)), "~/.config/nucleus/swarm/report.key", "a live instance");
         assert_eq!(key(toml("key_file = \"/srv/k\"", true)), "/srv/k", "an explicit path");
-        assert_eq!(test_instance_key_file("~/.config/nucleus/swarm/report.key", ws, true, Some("test.fd")), "~/.config/test.fd/swarm/report.key");
-        assert_eq!(test_instance_key_file("~/.config/nucleus/swarm/report.key", ws, true, Some("nucleus")), "~/.config/nucleus/swarm/report.key", "no valid prefix: unchanged (the check refuses it)");
+        assert_eq!(key_file_for_prefix("~/.config/nucleus/swarm/report.key", Some("test.fd")), "~/.config/test.fd/swarm/report.key");
+        assert_eq!(key_file_for_prefix("~/.config/nucleus/swarm/report.key", Some("nucleus")), "~/.config/nucleus/swarm/report.key", "no valid prefix: unchanged (the check refuses it)");
     }
 }
