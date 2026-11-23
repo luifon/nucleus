@@ -194,10 +194,12 @@ impl Reporter<'_> {
         o.internet = internet;
         let (self_check, mut state) = self_check(&o, &t, self.local.cfg.disk_min_free_gb);
         // F-A: the self-check names why "own jobs" can never pass.
-        if self_check.jobs == Check::Failed {
-            if let Some(cause) = beat::jobs_beat_cause(&self.ws) {
-                eprintln!("swarm report: self-check: own jobs: {cause}");
-            }
+        // F-J2: once per change, with the time.
+        {
+            static JOBS: std::sync::Mutex<Option<StepLog>> = std::sync::Mutex::new(None);
+            let mut log = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+            let cause = (self_check.jobs == Check::Failed).then(|| beat::jobs_beat_cause(&self.ws)).flatten();
+            log.get_or_insert_with(StepLog::default).write("self-check: own jobs", cause.map_or(Ok(()), Err));
         }
         // Package S10: "may not be primary: reconciling", with counts only.
         let (may, reconciling) = super::changes::report_state(&self.ws).await;
@@ -407,18 +409,55 @@ impl super::outage::PeerTransport for NodePeers {
     }
 }
 
+/// F-J2 (takeover acceptance preparation): the reporter's log writes one
+/// line per change of state of each of its steps, with the time: the first
+/// failure, a changed failure, and one line when a failing step works
+/// again; never one line per attempt. So an old failure is never read as a
+/// current one.
+#[derive(Debug, Default)]
+pub struct StepLog {
+    last: std::collections::HashMap<&'static str, String>,
+}
+
+impl StepLog {
+    /// The line to write for `step`'s result now, if its state changed.
+    pub fn note(&mut self, step: &'static str, result: std::result::Result<(), String>, at: &str) -> Option<String> {
+        match result {
+            Err(why) => {
+                if self.last.get(step) == Some(&why) {
+                    return None;
+                }
+                self.last.insert(step, why.clone());
+                Some(format!("{at} swarm report: {step}: {why}"))
+            }
+            Ok(()) => self.last.remove(step).map(|_| format!("{at} swarm report: {step}: works again")),
+        }
+    }
+
+    /// [`Self::note`] with the wall clock, written to standard error.
+    pub fn write(&mut self, step: &'static str, result: std::result::Result<(), String>) {
+        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        if let Some(line) = self.note(step, result, &at) {
+            eprintln!("{line}");
+        }
+    }
+}
+
 /// One step of a return (package S10), after an answer: at most a few
 /// seconds of records, so the reporter's rounds go on.
-async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient]) {
+async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient], log: &mut StepLog) {
     if matches!(super::state::returning(ws), Ok(None)) {
         return;
     }
     let sender = super::changes::NodeSender { clients };
     let max = (local.cfg.reconcile_rate.max(1) as usize) * 2;
     match super::changes::step(ws, local, &sender, max).await {
-        Ok(super::changes::Stepped::Ended) => eprintln!("swarm report: the return ended; the next clone is accepted"),
-        Ok(_) => {}
-        Err(e) => eprintln!("swarm report: the return step: {e:#}"),
+        Ok(super::changes::Stepped::Ended) => {
+            log.write("the return step", Ok(()));
+            eprintln!("{} swarm report: the return ended; the next clone is accepted", chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        Ok(_) => log.write("the return step", Ok(())),
+        Err(e) => log.write("the return step", Err(format!("{e:#}"))),
     }
 }
 
@@ -457,34 +496,35 @@ pub async fn run(ws: &Path) -> Result<()> {
     // Package S7: a sequence a crash left unfinished is completed at start.
     super::switch::kick(ws, &local);
     let mut notice_step: Option<tokio::task::JoinHandle<()>> = None;
+    let mut log = StepLog::default();
     loop {
         let started = std::time::Instant::now();
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
         match r.round(net).await {
             Ok(Round::Stored { .. }) => {
+                log.write("the report", Ok(()));
                 super::outage::on_report_ok(ws);
                 // Package S7: the promotion or demotion the answer asks for
                 // (its own task; the demotion's wait never holds a report).
                 super::switch::kick(ws, &local);
                 // Package S10: the return check after every answer.
-                return_step(ws, &local, &peers.clients).await;
+                return_step(ws, &local, &peers.clients, &mut log).await;
                 // Package S11 (fix round, M5): on the primary, the agent's
                 // runs and the decisions of the records held for it, as its
                 // own time-limited unit outside this loop.
                 super::agent::spawn_step(ws, &local);
             }
             Ok(Round::Failed(w)) => {
-                eprintln!("swarm report: {w}");
+                log.write("the report", Err(w.clone()));
                 // S2b: enter the path at the first failed report, then ask
                 // the peers every promise_every.
                 if super::outage::on_report_failed(ws, &local, &clock) && last_round.is_none_or(|l| l.elapsed() >= t.promise_every) {
                     last_round = Some(std::time::Instant::now());
-                    if let Err(e) = super::outage::round(ws, &local, &clock, &peer_key, &peers).await {
-                        eprintln!("swarm report: the outage round: {e:#}");
-                    }
+                    let r = super::outage::round(ws, &local, &clock, &peer_key, &peers).await;
+                    log.write("the outage round", r.map_err(|e| format!("{e:#}")));
                 }
             }
-            Err(e) => eprintln!("swarm report: {e:#}"),
+            Err(e) => log.write("the report", Err(format!("{e:#}"))),
         }
         if notice_step.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
             if let Some(previous) = notice_step.take() {

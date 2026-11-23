@@ -14861,3 +14861,15 @@ directory" until a restart, and nothing said why. Now:
   a removed file is a named error.
 Tests: `swarm::receive::f_p_tests::f_p_a_replaced_binary_is_named_and_the_installed_path_used`,
 shell "node binary install …" (the rename), the node golden output.
+
+### The reporter's log writes changes of state, with their time (F-J2)
+
+F-J (a primary's daemon refusing take-over requests as expired) was
+retracted: the lines were written during a deliberate cut of the primary's
+decider path and read later as current, because the reporter's error
+lines carried no time and a step that recovered wrote nothing. Now
+`swarm::report::StepLog` writes, per step (the report, the return step,
+the outage round, the self-check's "own jobs" cause), one line with the
+time (RFC 3339, seconds) at the first failure and at a changed failure,
+and one line "works again" when a failing step succeeds; a repeated
+failure writes nothing. Test: `swarm::tests::f_j2_the_report_log_writes_changes_of_state_only`.

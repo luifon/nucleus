@@ -284,6 +284,21 @@ fn f_a_a_node_without_a_generation_names_why_it_is_never_working() {
     assert!(!crate::cmd::swarm::status_text(ws.path(), &clock).contains("jobs beat"));
 }
 
+/// F-J2: one line per change of state, with its time; a failing step that
+/// works again writes one line; a repeated failure writes nothing.
+#[test]
+fn f_j2_the_report_log_writes_changes_of_state_only() {
+    let mut l = report::StepLog::default();
+    assert_eq!(l.note("the report", Ok(()), "t0"), None, "working from the start: nothing");
+    assert_eq!(l.note("the report", Err("decider-unreachable".into()), "t1").as_deref(), Some("t1 swarm report: the report: decider-unreachable"));
+    assert_eq!(l.note("the report", Err("decider-unreachable".into()), "t2"), None, "the same failure again");
+    assert_eq!(l.note("the return step", Err("409".into()), "t2").as_deref(), Some("t2 swarm report: the return step: 409"), "steps are apart");
+    assert_eq!(l.note("the report", Err("answer-lower-term".into()), "t3").as_deref(), Some("t3 swarm report: the report: answer-lower-term"));
+    assert_eq!(l.note("the report", Ok(()), "t4").as_deref(), Some("t4 swarm report: the report: works again"));
+    assert_eq!(l.note("the report", Ok(()), "t5"), None);
+    assert_eq!(l.note("the return step", Ok(()), "t6").as_deref(), Some("t6 swarm report: the return step: works again"));
+}
+
 /// With [swarm] off nothing is read or refused: the permit is given, every
 /// node is primary, the reporter idles, intake runs.
 #[test]
