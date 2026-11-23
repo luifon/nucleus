@@ -477,6 +477,10 @@ pub async fn run(ws: &Path) -> Result<()> {
     };
     let t = local.cfg.timing()?;
     super::base_schema::whatsapp_node(ws, &local.cfg).context("Swarm WhatsApp schema Node.js")?;
+    // F-R: the start check names what a return will need and lacks.
+    if let Err(e) = super::base_schema::bot_module(ws) {
+        eprintln!("swarm report: warning: a return cannot be compared: {e:#}");
+    }
     let key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(ws.join(super::BEATS_DIR))?;
     let transport = Http::new(&url, t.request_timeout)?;

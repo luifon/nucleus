@@ -129,6 +129,45 @@ pub fn whatsapp_node(ws: &Path, config: &crate::config::SwarmConfig) -> Result<P
         .context("Node.js for the WhatsApp schema is missing; set [swarm] whatsapp_node_bin to the bot executable")
 }
 
+/// F-R: the return's schema step for the bot's databases could not run (its
+/// runner or module is missing, or the process could not start): an error
+/// the return retries and reports, never an uncertain base.
+#[derive(Debug)]
+pub struct ToolUnavailable(pub String);
+impl std::fmt::Display for ToolUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the return's schema step for the bot's databases cannot run: {}", self.0)
+    }
+}
+impl std::error::Error for ToolUnavailable {}
+
+/// The bot's package folder, its runner's loader and the schema module, or
+/// why they are missing (F-R; also named by `nucleus instance check`).
+pub fn bot_module(ws: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let package = ws.join("messaging/whatsapp");
+    // Unit workspaces contain databases, not the bot's package: they use
+    // this checkout's package. A workspace that has the package uses its own.
+    #[cfg(test)]
+    let package = if package.exists() { package } else { Path::new(env!("CARGO_MANIFEST_DIR")).join("../messaging/whatsapp") };
+    let script = package.join("src/migrate_copy.ts");
+    let loader = package.join("node_modules/tsx/dist/loader.mjs");
+    if !script.is_file() {
+        return Err(anyhow::Error::new(ToolUnavailable(format!("{} is missing", script.display()))));
+    }
+    if !loader.is_file() {
+        return Err(anyhow::Error::new(ToolUnavailable(format!(
+            "the bot's runner {} is missing; run `npm ci` in {}",
+            loader.display(),
+            package.display()
+        ))));
+    }
+    // The module runs its work only when it is the main module, decided by
+    // its real path: give it that path (a linked folder would make it a
+    // silent no-op).
+    let script = script.canonicalize().map_err(|e| anyhow::Error::new(ToolUnavailable(format!("{}: {e}", script.display()))))?;
+    Ok((package, loader, script))
+}
+
 pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usize> {
     if let Some(schema) = schema(db) {
         let pool = crate::db::open(path).await?;
@@ -140,33 +179,27 @@ pub(crate) async fn migrate_copy(ws: &Path, db: &str, path: &Path) -> Result<usi
         ["whatsapp.db", "jobs.db", "documents.db"].contains(&db),
         "no owning schema migrator is registered for {db}"
     );
-    let script = ws.join("messaging/whatsapp/dist/migrate_copy.js");
-    // Unit workspaces contain databases, not deployed code. This selects
-    // the same built owner module from this checkout, without a test bypass
-    // of migration, role, transport or the live-instance interlock.
-    #[cfg(test)]
-    let script = if script.exists() {
-        script
-    } else {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../messaging/whatsapp/dist/migrate_copy.js")
-    };
-    anyhow::ensure!(
-        script.is_file(),
-        "the WhatsApp schema-only migration module is unavailable; build the local bot package"
-    );
+    // F-R: the bot's own module from its sources, with the bot's own runner
+    // (tsx, as `npm start` runs the bot): an installed instance has no
+    // built `dist`. A tool that cannot run is a `ToolUnavailable` error,
+    // which the return retries and reports, never an uncertain base.
+    let (package, loader, script) = bot_module(ws)?;
     let config = super::role::Local::load(ws).map(|local| local.cfg).unwrap_or_default();
-    let node = whatsapp_node(ws, &config)?;
+    let node = whatsapp_node(ws, &config).map_err(|e| anyhow::Error::new(ToolUnavailable(format!("{e:#}"))))?;
     let mut command = tokio::process::Command::new(node);
     command
-        .arg(script)
+        .arg("--import")
+        .arg(&loader)
+        .arg(&script)
         .arg(db)
         .arg(path)
+        .current_dir(&package)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let result = command
         .output()
         .await
-        .context("starting the local schema-only bot module")?;
+        .map_err(|e| anyhow::Error::new(ToolUnavailable(format!("starting the bot's schema module: {e}"))))?;
     anyhow::ensure!(
         result.status.success(),
         "the bot schema migration failed: {}",
@@ -276,6 +309,9 @@ pub async fn prepare(
                 evolved,
             })
         }
+        // F-R: a tool that cannot run is retried and reported by the return
+        // step, never recorded as a failed (uncertain) base.
+        Err(error) if error.chain().any(|c| c.downcast_ref::<ToolUnavailable>().is_some()) => Err(error),
         Err(error) => {
             super::role::write_private(&failed(ws, db), format!("{error:#}").as_bytes())?;
             let primary = ws.join(COMPARE_DIR).join(db);
@@ -289,6 +325,72 @@ pub async fn prepare(
                 evolved: true,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod f_r_tests {
+    use super::*;
+
+    /// A workspace laid out as an installed instance: the bot's package with
+    /// its sources and its own dependencies, no `dist` (nothing builds it).
+    fn installed_layout(ws: &Path, with_loader: bool) {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../messaging/whatsapp").canonicalize().unwrap();
+        let pkg = ws.join("messaging/whatsapp");
+        std::fs::create_dir_all(&pkg).unwrap();
+        for entry in ["src", "package.json", "tsconfig.json"] {
+            std::os::unix::fs::symlink(checkout.join(entry), pkg.join(entry)).unwrap();
+        }
+        if with_loader {
+            std::os::unix::fs::symlink(checkout.join("node_modules"), pkg.join("node_modules")).unwrap();
+        }
+        assert!(!pkg.join("dist").exists());
+    }
+
+    async fn private_copy(ws: &Path) -> PathBuf {
+        let private = ws.join("memory/swarm/return-base/schema/current-whatsapp.db");
+        std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+        crate::db::open(&private).await.unwrap().close().await;
+        private
+    }
+
+    /// F-R (takeover acceptance preparation): the return's schema step for
+    /// the bot's databases runs the bot's own module from its sources with
+    /// the bot's runner (tsx), as the bot itself runs; it needs no built
+    /// `dist`, which nothing in an installed instance produces.
+    #[tokio::test]
+    async fn f_r_the_schema_step_runs_in_an_installed_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().canonicalize().unwrap();
+        installed_layout(&ws, true);
+        let private = private_copy(&ws).await;
+        migrate_copy(&ws, "whatsapp.db", &private).await.expect("the schema step runs without dist");
+        let pool = crate::db::open(&private).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'outbound_queue'").fetch_one(&pool).await.unwrap();
+        pool.close().await;
+        assert_eq!(n, 1, "the bot's owner created its schema");
+    }
+
+    /// F-R: when the tool cannot run (here: the bot's dependencies are not
+    /// installed), the step is an error the return retries and reports,
+    /// never a silent "uncertain" (it marked the whole return uncertain).
+    #[tokio::test]
+    async fn f_r_a_tool_that_cannot_run_is_an_error_not_an_uncertain_base() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().canonicalize().unwrap();
+        installed_layout(&ws, false);
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let current = ws.join("memory/whatsapp.db");
+        crate::db::open(&current).await.unwrap().close().await;
+        let kept = ws.join("kept-whatsapp.db");
+        std::fs::copy(&current, &kept).unwrap();
+        let r = prepare(&ws, "whatsapp.db", &current, Base::Kept(kept), Duration::from_secs(30)).await;
+        let e = match r {
+            Ok(p) => panic!("prepared (evolved {}) although the tool cannot run", p.evolved),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(e.contains("cannot run") && e.contains("npm ci"), "{e}");
+        assert!(!failed(&ws, "whatsapp.db").exists(), "no failed mark: the next step tries again");
     }
 }
 

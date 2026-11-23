@@ -14924,3 +14924,45 @@ rather than being decided by code. Test:
 The test-only `swarm discard-local` left `memory/swarm/uncertain.json`
 behind, which made later returns uncertain. It is removed with the
 returning state and the write marks. Test: `swarm::tests::fix_round::h1_the_review_timeline`.
+
+### The return's schema step runs the bot's module as the bot runs (F-R)
+
+**The defect.** `base_schema::migrate_copy` normalised `whatsapp.db`,
+`jobs.db` and `documents.db` through `messaging/whatsapp/dist/migrate_copy.js`,
+which nothing in an installed instance produces (the bot runs from its
+sources with tsx; neither the install nor a generation install builds
+`dist`). The missing file was recorded as a failed base ("evolved"), and
+that made the whole return uncertain: every record went to the operator.
+The tests did not see it because the checkout had a built `dist` and a
+unit workspace without the package used it.
+
+**The fix, by cause.** (1) The step runs `src/migrate_copy.ts` with the
+bot's own runner, `node --import <package>/node_modules/tsx/dist/loader.mjs`,
+from the package folder, as `npm start` runs the bot; the module is given
+its real path (its main-module check compares real paths, so a linked path
+was a silent no-op). (2) A tool that cannot run (no module, no runner
+installed, no Node.js, the process cannot start) is
+`base_schema::ToolUnavailable`: `prepare` returns it as an error, records
+no failed base, and the return step fails, is retried at the next step and
+is logged once with its time (F-J2: "the return step: the return's schema
+step for the bot's databases cannot run: …"). (3) `nucleus instance check`
+warns with the swarm on ("a return cannot be compared: …") and the
+reporter's start logs the same warning. Tests (an installed layout: the
+package's sources and dependencies, no `dist`):
+`swarm::base_schema::f_r_tests::f_r_the_schema_step_runs_in_an_installed_layout`,
+`f_r_a_tool_that_cannot_run_is_an_error_not_an_uncertain_base` (failed
+before: the missing tool gave a prepared, "evolved" base).
+
+**Not changed: return-wide uncertainty for a database without certain
+evidence.** Deciding uncertainty per database was tried and reverted: it
+breaks the reviewed rule of the S10 second fix round (F8: "missing evidence
+for any database makes the return persistently uncertain"), whose tests
+(`f8_one_missing_base_makes_the_whole_return_uncertain`,
+`a_base_migration_failure_waits_for_its_own_copy_and_blocks_no_other_comparison`,
+`a_normalized_primary_copy_keeps_colliding_references_uncertain`) state that
+rows of one database can depend on another's. What made last night's
+returns uncertain was the tool failure, which is now an error, not missing
+evidence. A per-database rule needs a design decision against F8.
+No needs-you line is written for the tool failure: the swarm's operator
+alerts are a closed wire list (`AlertKind`), so the cause is in the
+reporter's log and the instance check.

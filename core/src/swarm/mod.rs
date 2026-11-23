@@ -25,7 +25,7 @@ pub mod shared;
 pub mod rules;
 pub mod compare;
 pub mod changes;
-mod base_schema;
+pub mod base_schema;
 pub(crate) use base_schema::whatsapp_node;
 pub mod agent;
 pub mod control_jobs;

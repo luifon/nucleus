@@ -1034,6 +1034,12 @@ pub fn swarm_warnings(root: &Path, swarm: &crate::config::SwarmConfig) -> Vec<St
     if crate::swarm::notices::dashboard_link(root).is_none() {
         out.push("NUCLEUS_PUBLIC_URL is not set (or not an http(s) address): the swarm's notices go without their dashboard link".into());
     }
+    // F-R: what a return needs to prepare the bot's databases.
+    if let Err(e) = crate::swarm::base_schema::bot_module(root)
+        .and_then(|_| crate::swarm::base_schema::whatsapp_node(root, swarm).map(|_| ()))
+    {
+        out.push(format!("a return cannot be compared: {e:#}"));
+    }
     if let Err(e) = crate::swarm::clone::tool(swarm) {
         out.push(format!(
             "the data clone cannot run: {e:#}; pin a root-owned sqlite3_rsync of SQLite 3.50.0 or later with [swarm] rsync_bin and rsync_sha256"
