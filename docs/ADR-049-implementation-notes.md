@@ -15250,3 +15250,22 @@ swarm rows the full check adds); any other row, a new one included, is
 evaluated for the broker too. Outward actions stay "not checked" (the
 broker performs none). Test: the F-F test (a new failing row stays failing
 under `broker_side`; every row the check makes is on one of the lists).
+
+### A replaced daemon binary is reported, and the receiver's test drives the daemon's own path (L6, F-P)
+
+- L6: the node daemon's health (`GET /v1/health`) is not ok while its own
+  binary was replaced or removed since it started, with the cause as its
+  problem ("… was replaced since this process started; … restart the job"),
+  not only a log line written once (`receive::replaced_binary`). A replaced
+  daemon runs the old build while its receivers start the new one, so the
+  primary then places nothing there until the restart that
+  `install-node-binary.sh` asks for. Left: the writable-install check of
+  `[nodes] allow_writable_install` still looks at the daemon's file at its
+  start only (that setting has no protection either way), and `swarm
+  status` (its own process) does not ask the daemon.
+- The F-P test now starts the daemon's own `ProcessReceiver` with its own
+  binary reading "<path> (deleted)" (`ProcessReceiver { own_exe }`, the
+  kernel's path in production): the receiver is started from the installed
+  file with the receive arguments. Putting `current_exe()` back in `start`
+  fails it. Test:
+  `swarm::receive::f_p_tests::f_p_the_daemons_receiver_starts_the_installed_file`.

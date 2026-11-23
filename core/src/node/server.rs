@@ -741,7 +741,7 @@ impl NodeState {
             repo_commands: Vec::new(),
             runs: std::sync::Mutex::new(HashMap::new()),
             run_slots: Arc::new(tokio::sync::Semaphore::new(max_runs)),
-            clone_receiver: Arc::new(crate::swarm::receive::ProcessReceiver),
+            clone_receiver: Arc::new(crate::swarm::receive::ProcessReceiver::default()),
             forward_runner: Arc::new(crate::swarm::forward::ProcessRunner {
                 exe: std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("nucleus")),
             }),
@@ -1523,6 +1523,12 @@ async fn capabilities(State(state): State<Arc<NodeState>>) -> Response {
 async fn health(State(state): State<Arc<NodeState>>) -> Response {
     let active = state.active().await;
     let mut h = super::capabilities::health(&state.cfg, active, state.started.elapsed().as_secs());
+    // Review L6: a daemon whose installed binary was replaced runs the old
+    // build while its children start the new one: restart needed.
+    if let Some(why) = crate::swarm::receive::replaced_binary() {
+        h.ok = false;
+        h.problems.push(why);
+    }
     if state.cfg.allow_writable_install {
         let problems = writable_install_problems(&install_paths());
         if !problems.is_empty() {
