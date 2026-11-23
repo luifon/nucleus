@@ -14327,6 +14327,62 @@ passed and 6 skipped (407), web 313 passed, the eleven shell scripts of
 `tools/tests` passed (the wrapper suite skips without zsh).
 `tools/check-secrets.sh` on the diff against `5b0b4c2` is clean.
 
+### The fix round on macOS
+
+2026-11-23, the operator's Mac (Darwin 27.2, tmux 3.7c, Node 24.14), this
+branch at `2c3212a`, with the complete suite (nice 19, three jobs,
+incremental off, at most four test threads).
+
+Defects, each with its commit:
+
+- `f60b348`: `claude_session::tests::a_tmux_server_started_without_user_gets_it`
+  failed on every run with "File name too long". The isolated tmux tests
+  put the socket root in `$TMPDIR`, which on macOS is a long
+  `/var/folders/…` path; with the test's `-L nucleus-test-runner-env-<pid>`
+  name the socket path tmux builds (`/private/var/folders/…/tmux-501/…`)
+  was 106 bytes, over the 104-byte limit of a Unix socket address on macOS
+  (108 on Linux). The socket root is now a temporary folder under `/tmp`.
+  The test is older than this branch; the other isolated tests use tmux's
+  default socket name, which fits.
+- `dc3695a`: `device_guard.test.ts` "process death releases device
+  ownership" failed once in a full bot run and passed on the rerun. Cause,
+  reproduced with a forced collection: the child fixture held its guard in
+  a binding nothing referred to, a garbage collection closed the guard's
+  SQLite handle, and the lock was released while the child still ran. The
+  bot itself keeps each guard in an `exit` handler (`index.ts`), so only the
+  fixture was wrong; it now does the same and forces a collection before it
+  reports ownership, and the test fails without the reference.
+
+Checked for Linux-only assumptions, nothing to change: the worker scope is
+used only on Linux (`cfg!(target_os = "linux")`, `INVOCATION_ID`, the
+`systemd-run` file), and its test returns before the Linux-only part;
+`setsid` is the libc call in `pre_exec`, not the Linux `setsid` program;
+`TrustableFolder`, `trust_key`, `check_clones_dir`, `instance::resolve`
+and the start-problem keys canonicalise both sides, so `/tmp`, `/var` and
+`/private/…` compare equal (the session tests run in `/var/folders/…`
+temporary folders); the signer folder's group rule accepts gid 0, which
+is `wheel` on macOS; no new code reads `/proc` or runs GNU `stat`,
+`readlink` or `cp`.
+
+What the launchd jobs do where Linux now uses a scope: when a job's
+process ends, launchd kills the remaining processes with the job's process
+group ID (`launchd.plist(5)`, `AbandonProcessGroup` unset in every
+template). A task worker calls `setsid` before it runs, so it has its own
+session and process group and is not in the job's group. So on macOS a
+stopped, restarted or finished work tick (or dashboard) ends its own
+children in its process group (git, gh, the test run), and leaves every
+running task worker running until its task ends, on the binary it started
+with; its Claude Code windows live in the tmux server, which tmux runs in
+its own session as well. `nucleus tasks cancel <id>` ends a worker. This
+is the same result as the Linux scope; nothing changed on macOS.
+
+Results: Rust workspace 2828 passed, 0 failed, 28 ignored (the first complete run: 2827 passed and the tmux test above failed; `nucleus-core --lib` run again after `f60b348`: 2042 passed); bot 401 passed and 6 skipped (407) on
+the rerun after `dc3695a` (the first run: 400 passed, the one failure
+above); web 313 passed; `npm run check:api` clean; the eleven shell
+scripts of `tools/tests` passed (the wrapper suite ran with zsh; the
+deploy, sandbox-settings and skill-use scripts used this checkout's debug
+build).
+
 ## Takeover acceptance preparation: the product fixes
 
 The preparation of the takeover acceptance found product defects in the code
