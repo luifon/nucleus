@@ -15285,3 +15285,33 @@ worktree and running the test (results in "Tests of the review round").
   (`apply_reminder`, `apply_with`) and as an exact decision.
 - 78dbdee (F-P): the daemon's `ProcessReceiver::start` with a replaced own
   path (see L6 above).
+
+### Low items and nits: where each went
+
+L1, L2, L3, nit-2 and the clone term with M1 (L2 is gone with the
+notices); L4 intended, in the F-B section; L5 with H1; L6 and F-P above;
+L7 with F-O; L8 with M2; nit-1 above. Left, each with its reason above: the
+reason "insert as new" is missing is not shown for unique keys that are not
+de-duplication keys (a new wire field); the job's exit status for a
+supervisor that fails at start, and stopping a running supervisor from the
+restore gate (M2); `swarm status` asking the daemon about a replaced binary
+(L6).
+
+### Tests of the review round
+
+Each finding's test was run with its fix disabled in a scratch worktree
+and failed: H1 (the install alone, and the promotion alone), M1 (counting
+an answer from first sight instead of the nonce's issue: the attack test
+and the normal-case test), M2 (the beat written for any holder), M3 (any
+non-zero status taken as a failed migration), F-O dedup (the rule off),
+F-Q (a literal list back at both call sites), F-P (`current_exe()` back in
+`start`), dc1aa93 (the job supervising in its own process: the job waited
+for the supervisor).
+
+Complete Rust suite at the round's last code commit (`cargo test
+--workspace --no-fail-fast -- --test-threads=6`, nice 19, six jobs,
+incremental off): 2869 passed, 0 failed, 29 ignored. TypeScript
+(`messaging/whatsapp`, `npm test`): 408 tests, 402 passed, 0 failed, 6
+skipped; `tsc --noEmit` clean. The shell suites of `tools/tests` pass with
+the built binary (the wrapper suite skips without zsh).
+`tools/check-secrets.sh` on the diff against `2251419` is clean.
