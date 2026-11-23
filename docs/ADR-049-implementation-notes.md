@@ -16245,7 +16245,7 @@ and running genesis restores service at the next report.
 
 - **`nucleus swarm status`**:
   - `copy: confirmed (<kind> from <node>, term <t>, <time>)`, or `copy:
-    none — this node may not be named primary: it has never received a
+    none: this node may not be named primary: it has never received a
     confirmed copy of the primary's data. It gets one from the primary's
     clones; on the first node of an installation run 'nucleus swarm
     genesis' on the machine whose data is the origin`;
@@ -16341,3 +16341,84 @@ return uncertain") stays. This rule replaces only what happens after
     notice, then accepts clones;
   - partial evidence keeps today's handling;
   - zero records give no file and no notice.
+
+### What was built
+
+- `core/src/swarm/copy.rs`:
+  - the record and its checked reading (`state`);
+  - `apply` for the report;
+  - the copy check (`check`, run by the reporter after each answer while
+    there is no record; the manifest is asked at most once a minute);
+  - `genesis`;
+  - `migrate` (once, at the reporter's start);
+  - `install_guard`;
+  - `instance_row`;
+  - the status lines (`status_line`, `nobody_line`).
+- `nucleus swarm genesis` (`core/src/cmd/swarm.rs`):
+  `genesis_caller_allowed` lets only the operator at his own terminal run
+  it.
+- **The wire**: `NodeState.copy` and `CopyState` (optional), and
+  `NO_COPY_NOTICE`.
+- **The decider**: `push::no_primary_text` chooses the push text. The rule
+  is unchanged.
+- **The notices**: a report with `copy = missing` sends no `first-down`
+  notice.
+- **The generation install**: refuses through `copy::install_guard`
+  before anything changes.
+- **The dashboard**: `SwarmNode.copy` (types regenerated), the line on
+  the page, and the state line from `nobody_line`.
+- **Rule B**:
+  - `changes::no_base_at_all`, decided in the return step after the
+    comparison, before anything is sent;
+  - `agent::superseded::close_no_base` (the file, the closing and the
+    owed row in one transaction);
+  - `superseded::text` branches on `no-base-` in the key.
+- **No schema migration**: the record is a file, and rule B reuses
+  `superseded_notices`.
+- **No new setting.**
+
+Tests:
+- `swarm::copy::tests` (record, copy check with and without the manifest,
+  genesis refusals, migration of each kind and without evidence, install
+  guard, status and instance-check lines);
+- `cmd::swarm::transport_tests::genesis_is_refused_for_…`;
+- `swarm::tests::a_seed_node_that_never_cloned_reports_not_working`;
+- `notices::cause_tests::a_first_node_without_a_confirmed_copy_…`;
+- the decider's `a_node_that_never_received_a_confirmed_copy_is_never_named`
+  (the only reporting node, through the start hold and a restart) and
+  `the_no_primary_push_names_a_missing_copy_once`;
+- `generations` `an_install_that_would_leave_no_eligible_node_is_refused`;
+- `s10_tests::no_base_tests` (no base: zero questions, one 0600 file, one
+  owed notice carried in the report, clones accepted; partial evidence and
+  a return in progress unchanged; zero rows, no file);
+- F8's test unchanged and passing;
+- the end-to-end fixtures (two reporters, cut-off-both-serve, the
+  simulation) give their nodes a record.
+
+### Operator steps this package adds
+
+**Upgrade of the two test instances:**
+1. Install as usual: the decider, then the worker, then the primary.
+2. After each node's install, run `nucleus swarm status` on it.
+   - It shows `copy: confirmed (migration …)`: the record came from the
+     role history (A is primary; B was named in terms 14, 16 and 18).
+   - `nucleus instance check` passes the row "Swarm confirmed copy".
+3. No genesis on either.
+4. If a node shows `copy: none`, do not install the other node until it
+   is resolved:
+   - the worker gets the record with its next complete clone;
+   - the install guard refuses an order that would leave no node
+     eligible.
+
+**The live move** (`takeover-plan.md` §7):
+- **Step 3**, on the Mac:
+  - after the generation install of this build and **before** `[swarm]
+    enabled = true`, run `nucleus swarm genesis` once, in the operator's
+    terminal on the Mac;
+  - check that `nucleus swarm status` shows `copy: confirmed (genesis …)`;
+  - then enable the swarm.
+- **Step 7**: the homelab reports "not working (copy: none)" until every
+  shared database the Mac holds has been received from it. Then its
+  reporter writes the record and reports working, and after the stable
+  period the decider names it.
+- **Never run genesis on the homelab.**
