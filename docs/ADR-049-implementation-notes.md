@@ -15116,3 +15116,46 @@ own group stand for the signer's). Before the fix the installed replica was
 0600. `memory_files::tests` (the policy's names and modes; L5: 0644
 databases become 0600 with their side files).
 
+
+### The jobs beat during a window needs the supervisor's progress (M2, L8)
+
+**The defect.** Since dc1aa93 every minute's job run that found the window
+supervisor's lock held returned Ok, and the job wrote the jobs beat: the
+lock showed only that a holder existed. A supervisor hung while holding it
+(a blocked `systemctl` or health call, a stuck check) kept the node
+"working", and eligible or primary, through a window that never ended.
+
+**The fix.** The running supervisor writes a progress mark each round of
+its loop (`memory/generations-supervisor.progress`: the boot identity and
+the sleep-counting clock, `swarm_proto::clock::boot_now`, in ms; written by
+the loop, never by the process's start or its lock). `supervise` now says
+what it did (`supervisor::Supervised`): it supervised (`Ran`), or another
+supervisor holds the lock and its mark is younger than `PROGRESS_FRESH`
+(60 s, well inside `[swarm] jobs_within`, default 3 minutes) or why not
+(no mark, another boot, too old). The job writes the beat only for `Ran` or
+a fresh mark; otherwise it logs "another window supervisor holds the lock
+but is not progressing (…); exiting without the jobs beat". A hung
+supervisor lets the beat go stale within about 60 s plus `jobs_within`; a
+dead one releases the lock, and the next minute's run supervises itself.
+A rollback target older than this build writes no mark, so during its
+window the beat goes stale: that is the case the install already decides
+(`primary_decision`: refused, or `--move-role`).
+
+L8: the install reads the installed job by the exact command token
+`: supervisor-detached;` (`install::job_is_detached`); the word also stands
+in the unit's comment block.
+
+Left, with reasons: the job still exits 0 when the background supervisor
+fails at start (its log names it; the beat goes stale, which is the signal
+the swarm reads); a running supervisor still outlives `systemctl stop` of
+its unit and a restore gate's stop of the jobs (as one the install started
+always did; the restore gate refuses while a generations transaction is
+open, and stopping the holder by pid is a change of the restore gate, not
+of this fix).
+
+Tests: `flow_it::m2_the_beat_during_a_window_needs_the_supervisors_progress`
+(healthy, hung, a holder without a mark, a mark of another boot, dead),
+`flow_it::l8_the_detached_job_is_read_from_its_command_not_its_comment`,
+and dc1aa93's test now runs the generated job's own command with a
+supervisor that runs 30 s: the job ends at once and the supervisor goes on
+(`deploy::units::tests::f_l_the_supervisor_job_never_supervises_in_its_own_process`).

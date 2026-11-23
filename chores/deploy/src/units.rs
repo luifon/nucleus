@@ -602,6 +602,33 @@ mod tests {
         assert!(j.systemd_service.iter().any(|l| l == "KillMode=process"));
         assert!(j.launchd_abandon_process_group);
         assert!(plist(j).unwrap().contains("<key>AbandonProcessGroup</key>\n    <true/>"));
+        // Review of the fixes: the job's own command, run as the service
+        // manager runs it, with a supervisor that runs for a long time: the
+        // job ends at once and the supervisor goes on. With the supervisor
+        // in the job's own process (before dc1aa93) the job waited for it.
+        let t = tempfile::tempdir().unwrap();
+        let (root, dir) = (t.path().join("root"), t.path().join("gens"));
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        std::fs::create_dir_all(dir.join("supervisor")).unwrap();
+        std::fs::write(root.join("memory/generations-location"), dir.to_str().unwrap()).unwrap();
+        let started = dir.join("started");
+        let sup = dir.join("supervisor/nucleus");
+        std::fs::write(&sup, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", started.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv: Vec<String> = j.command.clone().unwrap().iter().map(|a| a.replace("{root}", root.to_str().unwrap())).collect();
+        let t0 = std::time::Instant::now();
+        let status = std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+        assert!(status.success());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the job ended at once: {:?}", t0.elapsed());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "the supervisor started in the background");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let pid = std::fs::read_to_string(&started).unwrap().trim().to_string();
+        assert!(std::process::Command::new("kill").arg("-0").arg(&pid).status().unwrap().success(), "the supervisor outlives the job");
+        let _ = std::process::Command::new("kill").arg(&pid).status();
     }
 
     /// The committed templates are exactly what the manifest generates.

@@ -11,6 +11,8 @@ path = "src/lib.rs"
 
 [dependencies]
 nucleus-core = { workspace = true }
+# Review M2: the window supervisor's progress mark on the sleep-counting clock.
+swarm-proto = { path = "../../swarm/proto" }
 # `backup::sqlite::snapshot`: the online backup API copy + quick_check of
 # ADR-039, reused for the pre-install snapshots.
 backup = { path = "../backup" }

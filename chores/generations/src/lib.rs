@@ -297,11 +297,12 @@ fn run_sync(cli: Cli) -> Result<()> {
             let loader = || nucleus_core::config::load_generations(&root);
             let r = supervisor::supervise(&l, &loader, &p.deps());
             // ADR-049 S2: the self-check's evidence that this machine's own
-            // jobs run.
-            if r.is_ok() {
+            // jobs run. Review M2: written by an instance that found another
+            // supervisor only while that one's progress mark is fresh.
+            if r.as_ref().is_ok_and(|s| s.beat()) {
                 nucleus_core::swarm::beat::record(&root, nucleus_core::swarm::beat::Beat::Generations);
             }
-            r
+            r.map(|_| ())
         }
         Cmd::Status { root, dir, json } => {
             let root = resolve_root(root)?;

@@ -35,6 +35,71 @@ const POLL: Duration = Duration::from_secs(1);
 /// inside `[swarm] jobs_within`, default 3 minutes).
 const BEAT_EVERY: Duration = Duration::from_secs(20);
 
+/// Review M2: how young the running supervisor's progress mark must be for
+/// another instance to write the jobs beat for it. Its loop writes the mark
+/// every round (at most `POLL`, or `RECOVERY_RETRY`, plus one round's
+/// work); well inside `[swarm] jobs_within` (default 3 minutes), so a hung
+/// supervisor lets the beat go stale within about this time plus
+/// `jobs_within`.
+pub const PROGRESS_FRESH: Duration = Duration::from_secs(60);
+
+/// What one `supervise` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Supervised {
+    /// This process held the lock and supervised until nothing was open.
+    Ran,
+    /// Another supervisor holds the lock; `Ok(age)`: its progress mark,
+    /// written by its loop, is this young (it is alive and progressing);
+    /// `Err(why)`: it is not (no mark, a mark of another boot, or too old).
+    OtherRuns(std::result::Result<Duration, String>),
+}
+
+impl Supervised {
+    /// Whether the jobs beat may be written: this process supervised, or
+    /// the running supervisor shows progress.
+    pub fn beat(&self) -> bool {
+        match self {
+            Supervised::Ran => true,
+            Supervised::OtherRuns(r) => r.is_ok(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Progress {
+    boot_id: String,
+    /// The sleep-counting clock (`swarm_proto::clock::boot_now`) in ms.
+    boot_ms: u64,
+    pid: u32,
+}
+
+/// Write the progress mark: this boot, the sleep-counting clock now.
+pub fn mark_progress(l: &Layout) {
+    let Some(boot_id) = swarm_proto::clock::boot_id() else { return };
+    let p = Progress { boot_id, boot_ms: swarm_proto::clock::boot_now().as_millis() as u64, pid: std::process::id() };
+    if let Err(e) = store::write_json(&l.supervisor_progress(), &p) {
+        eprintln!("the window supervisor's progress mark was not written: {e:#}");
+    }
+}
+
+/// The age of the running supervisor's progress mark, or why it shows no
+/// progress.
+pub fn progress_age(l: &Layout) -> std::result::Result<Duration, String> {
+    let p: Progress = match store::read_json(&l.supervisor_progress()) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err("it has written no progress mark".into()),
+        Err(e) => return Err(format!("its progress mark cannot be read ({e:#})")),
+    };
+    if swarm_proto::clock::boot_id().as_deref() != Some(p.boot_id.as_str()) {
+        return Err("its progress mark is from another boot".into());
+    }
+    let age = swarm_proto::clock::boot_now().saturating_sub(Duration::from_millis(p.boot_ms));
+    if age > PROGRESS_FRESH {
+        return Err(format!("its last progress mark is {} s old", age.as_secs()));
+    }
+    Ok(age)
+}
+
 /// Pause between two attempts at completing an interrupted transaction.
 const RECOVERY_RETRY: Duration = Duration::from_secs(5);
 
@@ -201,12 +266,18 @@ pub mod texts {
 
 /// Run until no window and no transaction is open. Returns when the
 /// supervisor ends.
-pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>, deps: &Deps) -> Result<()> {
+pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>, deps: &Deps) -> Result<Supervised> {
     // Review H1: never act on another workspace's directory.
     store::check_owner(l)?;
     let Some(_running) = store::FileLock::try_acquire(&l.supervisor_lock())? else {
-        eprintln!("another window supervisor runs; exiting");
-        return Ok(());
+        // Review M2: the lock alone says only that a holder exists, not
+        // that it works; its progress mark says whether it progresses.
+        let progress = progress_age(l);
+        match &progress {
+            Ok(_) => eprintln!("another window supervisor runs; exiting"),
+            Err(why) => eprintln!("another window supervisor holds the lock but is not progressing ({why}); exiting without the jobs beat"),
+        }
+        return Ok(Supervised::OtherRuns(progress));
     };
     let mut running = Some(_running);
     let mut recovery_alerted: Option<String> = None;
@@ -218,6 +289,8 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
         // stale and take the node out of the list for every upgrade. Written
         // each round while this process holds the supervisor lock; a dead
         // supervisor writes nothing.
+        // Review M2: the progress mark, each round, from this loop.
+        mark_progress(l);
         if beat_at.is_none_or(|t: std::time::Instant| t.elapsed() >= BEAT_EVERY) {
             nucleus_core::swarm::beat::record(&l.root, nucleus_core::swarm::beat::Beat::Generations);
             beat_at = Some(std::time::Instant::now());
@@ -264,12 +337,12 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
         let Some(mut w) = store::load_window(l)? else {
             drop(running.take());
             drop(lock);
-            return Ok(());
+            return Ok(Supervised::Ran);
         };
         if !w.is_open() {
             drop(running.take());
             drop(lock);
-            return Ok(());
+            return Ok(Supervised::Ran);
         }
 
         // 2. The settings (review M4).
@@ -312,7 +385,7 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
             Next::Done => {
                 drop(running.take());
                 drop(lock);
-                return Ok(());
+                return Ok(Supervised::Ran);
             }
             Next::Wait(until) => {
                 drop(lock);

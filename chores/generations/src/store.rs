@@ -129,6 +129,11 @@ impl Layout {
     pub fn supervisor_lock(&self) -> PathBuf {
         self.root.join("memory/generations-supervisor.lock")
     }
+    /// Review M2: the running window supervisor's progress mark, written by
+    /// its loop each round.
+    pub fn supervisor_progress(&self) -> PathBuf {
+        self.root.join("memory/generations-supervisor.progress")
+    }
     pub fn supervisor_bin(&self) -> PathBuf {
         self.dir.join("supervisor/nucleus")
     }

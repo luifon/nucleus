@@ -270,7 +270,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         // supervisor job starts the supervisor in the background (each
         // minute's run then finds it and writes the beat, whatever binary
         // supervises), or when the target's supervisor renews it itself.
-        let detached = deps.services.supervisor_job_text().is_some_and(|t| t.contains("supervisor-detached"));
+        let detached = deps.services.supervisor_job_text().is_some_and(|t| job_is_detached(&t));
         let renews = if args.without_window { None } else { target.map(|t| detached || target_renews_beat(l, t)) };
         if let Some(note) = primary_decision(term, renews, &eligible, args.move_role)? {
             println!("{note}");
@@ -785,6 +785,14 @@ pub fn swarm_primary(root: &Path) -> Option<(u64, Vec<String>)> {
         })
         .unwrap_or_default();
     Some((term, eligible))
+}
+
+/// F-L, review L8: whether an installed generations-supervisor job (unit
+/// or plist text) starts the supervisor in the background: the exact
+/// command token `: supervisor-detached;`, never the word in the job's
+/// comment block.
+pub fn job_is_detached(text: &str) -> bool {
+    text.contains(": supervisor-detached;")
 }
 
 /// F-L: what an install on the swarm's primary (term `term`) does to the

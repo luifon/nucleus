@@ -2658,3 +2658,72 @@ fn c1_fix_a_rollback_to_a_build_without_a_supervisor_is_completed_by_this_build(
         assert!(r.installed_text().contains("build ancient") && !r.gate_closed());
     });
 }
+
+/// Review M2: an instance that finds another window supervisor writes the
+/// jobs beat only while that supervisor's own progress mark (written by its
+/// loop, on the sleep-counting clock) is fresh. Healthy: the beat. Hung (it
+/// holds the lock, its mark is old) or a holder that never wrote a mark: no
+/// beat. Dead (the lock is free): this instance supervises itself and
+/// writes its own mark. Before the fix every instance that found the lock
+/// held returned Ok and the beat was written, whatever the holder did.
+#[test]
+fn m2_the_beat_during_a_window_needs_the_supervisors_progress() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    let l = r.layout();
+    let root = r.root.clone();
+    let loader = move || nucleus_core::config::load_generations(&root);
+    let run = || {
+        *rec.root.lock().unwrap() = Some(r.root.clone());
+        supervisor::supervise(&l, &loader, &rec.deps()).unwrap()
+    };
+    let mark_at = |ago: Duration| {
+        let boot_ms = swarm_proto::clock::boot_now().saturating_sub(ago).as_millis() as u64;
+        let text = serde_json::json!({"boot_id": swarm_proto::clock::boot_id().unwrap(), "boot_ms": boot_ms, "pid": 1}).to_string();
+        std::fs::write(l.supervisor_progress(), text).unwrap();
+    };
+    // A supervisor holds the lock (this test, through its own descriptor).
+    let held = store::FileLock::try_acquire(&l.supervisor_lock()).unwrap().expect("the lock is free");
+    // It never wrote a mark.
+    let _ = std::fs::remove_file(l.supervisor_progress());
+    let s = run();
+    assert!(matches!(&s, supervisor::Supervised::OtherRuns(Err(why)) if why.contains("no progress mark")), "{s:?}");
+    assert!(!s.beat());
+    // Healthy: its loop wrote a mark a few seconds ago.
+    mark_at(Duration::from_secs(3));
+    let s = run();
+    assert!(matches!(s, supervisor::Supervised::OtherRuns(Ok(_))), "{s:?}");
+    assert!(s.beat(), "a progressing supervisor keeps the beat");
+    // Hung: it holds the lock, its last mark is older than the bound.
+    mark_at(supervisor::PROGRESS_FRESH + Duration::from_secs(5));
+    let s = run();
+    assert!(matches!(&s, supervisor::Supervised::OtherRuns(Err(why)) if why.contains("s old")), "{s:?}");
+    assert!(!s.beat(), "a hung supervisor lets the beat go stale");
+    // A mark of another boot counts as none.
+    std::fs::write(l.supervisor_progress(), r#"{"boot_id":"another-boot","boot_ms":1,"pid":1}"#).unwrap();
+    assert!(!run().beat());
+    // Dead: the holder is gone (its lock released); its old mark stays.
+    drop(held);
+    mark_at(supervisor::PROGRESS_FRESH * 3);
+    let s = run();
+    assert_eq!(s, supervisor::Supervised::Ran, "this instance supervises itself");
+    assert!(s.beat());
+    assert!(supervisor::progress_age(&l).is_ok(), "its own loop wrote a fresh mark");
+}
+
+/// Review L8: the install reads the installed generations-supervisor job
+/// (the committed unit and plist templates here) by the exact command
+/// token; the job's comment block names the marker too and alone is not
+/// the background form.
+#[test]
+fn l8_the_detached_job_is_read_from_its_command_not_its_comment() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for f in ["tools/systemd/nucleus-generations-supervisor.service.example", "tools/launchd/generations-supervisor.plist.example"] {
+        let text = std::fs::read_to_string(repo.join(f)).unwrap();
+        assert!(install::job_is_detached(&text), "{f}");
+        let comment_only: String = text.lines().filter(|l| !l.contains(": supervisor-detached;")).collect::<Vec<_>>().join("\n");
+        assert!(comment_only.contains("supervisor-detached"), "{f}: the comment names the marker");
+        assert!(!install::job_is_detached(&comment_only), "{f}: a comment alone is not the background form");
+    }
+}
