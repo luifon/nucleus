@@ -18,7 +18,8 @@ pub struct Texts {
     /// for the code or the other node (`{cause}`, `{bound}`).
     pub stalled: String,
     /// Every clone to a peer has failed longer than `[swarm]
-    /// clone_failing_after` (`{peer}`, `{bound}`, `{cause}`, `{repair}`).
+    /// clone_failing_after` (`{peer}`, `{dbs}`, `{bound}`, `{cause}`,
+    /// `{repair}`).
     pub clone_failing: String,
     pub action: String,
     pub first_down: String,
@@ -40,7 +41,7 @@ impl Default for Texts {
 }
 pub const BLOCKED_TEXT: &str = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}";
 pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}";
-pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
+pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone of {dbs} from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
@@ -293,6 +294,9 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
             .map(|r| format!("{}-{}", r.since_term, r.at_wall)),
         return_started_wall: returning.map(|r| r.at_wall),
         supervisor: supervisor_status(ws, local, state),
+        // M4: the notices this node owes for closed interrupted returns;
+        // the primary sends them for it.
+        superseded: input_or_default("superseded", super::agent::superseded::owed(ws).await).into_iter().take(8).collect(),
     })
 }
 
@@ -320,8 +324,11 @@ pub fn supervisor_text(node: &str, cause: &wire::SupervisorCause, link: &str) ->
 }
 
 /// F-S: one problem per node and episode (the time its cause was first
-/// seen), key `swarm:supervisor:<node>:<since>`.
-fn add_supervisor(out: &mut Vec<Pending>, node: &str, p: &wire::SupervisorProblem, link: &str) {
+/// seen; L3: the episode is the cause's kind), key
+/// `swarm:supervisor:<node>:<since>`. M1: a needs-you line; a notice only
+/// once an install refused because of it or it has stood `[swarm]
+/// supervisor_notice_after` ([`super::supervisor_check::notice_due`]).
+fn add_supervisor(out: &mut Vec<Pending>, local: &Local, node: &str, p: &wire::SupervisorProblem, link: &str, now: i64) {
     if !p.cause.found_by_check() {
         return;
     }
@@ -329,29 +336,54 @@ fn add_supervisor(out: &mut Vec<Pending>, node: &str, p: &wire::SupervisorProble
     if out.iter().any(|q| q.key == key) {
         return;
     }
+    let after = input_or_default(
+        "supervisor",
+        crate::config::parse_duration(&local.cfg.supervisor_notice_after).map(|d| Some(d.as_millis() as i64)),
+    );
+    let line_only = !super::supervisor_check::notice_due(p, now, after);
     add_pending(out, key, node, "supervisor", supervisor_text(node, &p.cause, link));
+    if let Some(last) = out.last_mut().filter(|q| q.kind == "supervisor") {
+        last.line_only = line_only;
+    }
 }
 
-/// F-7b: the one notice of a closing of interrupted returns that kept
-/// records another node wrote and this node did not apply (a node's own
-/// kind; it stays owed until its message was sent).
-pub fn superseded_problems(ws: &Path, local: &Local, link: &str, out: &mut Vec<Pending>) {
-    for k in super::agent::superseded::pending(ws) {
-        let file_ok = !k.file.is_empty() && k.file.len() <= 200 && k.file.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'-' | b'_'));
-        let file = if file_ok { k.file.as_str() } else { "memory/swarm/stale-returns/" };
-        let text = format!(
-            "Nucleus needs you to look: {} record(s) of {} return(s) interrupted by a later serving term were not applied on {{node}}; they are kept in {file}. {{link}}",
-            k.records, k.returns
-        );
-        add_pending(out, k.key.clone(), &local.node, "superseded", render_vars(&text, &local.node, &[], link));
+/// F-7b and M3/M4 of the review after the acceptance: the notices owed
+/// for returns closed because a later serving term interrupted them. This
+/// node's own rows (`superseded_notices`), and, on the node that sends, the
+/// rows another node carries in its report, keyed by that node's key.
+pub async fn superseded_problems(ws: &Path, local: &Local, a: Option<&wire::Answer>, link: &str, out: &mut Vec<Pending>) {
+    let own = input_or_default("superseded", super::agent::superseded::owed(ws).await);
+    let mut add = |node: &str, o: &wire::SupersededOwed| {
+        let prefix = format!("swarm:superseded:{node}:");
+        let key_ok = o.key.starts_with(&prefix) && o.key.len() <= 160 && o.key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-' | b'_'));
+        if !key_ok || out.iter().any(|q| q.key == o.key) {
+            return;
+        }
+        match super::agent::superseded::text(o) {
+            Some(t) => add_pending(out, o.key.clone(), node, "superseded", render_vars(&t, node, &[], link)),
+            None => input_or_default::<()>("superseded", Err(anyhow::anyhow!("swarm-notice-invalid-superseded"))),
+        }
+    };
+    for o in &own {
+        add(&local.node, o);
+    }
+    let Some(a) = a else { return };
+    for o in &a.observations {
+        let name = &o.report.node;
+        if name == &local.node || !a.nodes.iter().any(|n| &n.name == name) || !node_ok(name) {
+            continue;
+        }
+        for owed in o.report.operator.superseded.iter().take(8) {
+            add(name, owed);
+        }
     }
 }
 
 /// F-S: this node's own supervisor problem, from its own check (so the
 /// line shows without waiting for the decider's next answer).
-pub fn own_supervisor_problems(ws: &Path, local: &Local, link: &str, out: &mut Vec<Pending>) {
+pub fn own_supervisor_problems(ws: &Path, local: &Local, link: &str, now: i64, out: &mut Vec<Pending>) {
     if let Some(p) = super::supervisor_check::current(ws) {
-        add_supervisor(out, &local.node, &p, link);
+        add_supervisor(out, local, &local.node, &p, link, now);
     }
 }
 
@@ -478,6 +510,9 @@ pub struct Pending {
     pub node: String,
     pub kind: &'static str,
     pub text: String,
+    /// M1: a needs-you line that is not sent as a notice (it does not need
+    /// the operator now).
+    pub line_only: bool,
 }
 fn node_ok(name: &str) -> bool {
     !name.is_empty()
@@ -532,6 +567,7 @@ fn add_pending(
             node: node.into(),
             kind,
             text,
+            line_only: false,
         });
     }
 }
@@ -694,16 +730,17 @@ pub fn problems(
             }
         }
         // F-S: a supervisor that refuses the settings or is missing is one
-        // problem with its own line; the "local jobs" notice of the same
-        // node is then not a second message about it.
+        // problem with its own line. H1 (review after the acceptance): "this
+        // node's jobs do not run" is a different problem with its own key.
+        // It exists only while the jobs beat is stale, and then it is sent
+        // whatever the supervisor's cause says (outside a window that cause
+        // does not stop the beat, so a stale beat has another cause, such
+        // as a stopped scheduler).
         let supervisor = o.report.operator.supervisor.as_ref();
         if let Some(sp) = supervisor {
-            add_supervisor(&mut out, name, sp, link);
+            add_supervisor(&mut out, local, name, sp, link, now);
         }
         for p in &o.problems {
-            if p.kind == AlertKind::Jobs && supervisor.is_some_and(|sp| sp.cause.found_by_check()) {
-                continue;
-            }
             // Finding 3 after the third upgrade: the local-jobs notice names
             // the cause the report carries, in one code-owned clause.
             let action = match (p.kind, supervisor) {
@@ -771,7 +808,7 @@ pub fn clone_problems(ws: &Path, local: &Local, now: i64, link: &str) -> Vec<Pen
             render_vars(
                 &local.cfg.texts.clone_failing,
                 &local.node,
-                &[("{peer}", &peer), ("{bound}", local.cfg.clone_failing_after.trim()), ("{cause}", h.class.text()), ("{repair}", &repair)],
+                &[("{peer}", &peer), ("{dbs}", &h.databases()), ("{bound}", local.cfg.clone_failing_after.trim()), ("{cause}", h.class.text()), ("{repair}", &repair)],
                 link,
             ),
         );
@@ -794,8 +831,8 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut out = problems(&local, &a, now, "/swarm", &waits)?;
     out.extend(clone_problems(ws, &local, now, "/swarm"));
-    own_supervisor_problems(ws, &local, "/swarm", &mut out);
-    superseded_problems(ws, &local, "/swarm", &mut out);
+    own_supervisor_problems(ws, &local, "/swarm", now, &mut out);
+    superseded_problems(ws, &local, Some(&a), "/swarm", &mut out).await;
     Ok(out)
 }
 /// A crash between queue and ledger retries the same unique queue key.
@@ -815,8 +852,31 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
-    own_supervisor_problems(ws, local, &link, &mut due);
-    superseded_problems(ws, local, &link, &mut due);
+    own_supervisor_problems(ws, local, &link, clock.wall_ms(), &mut due);
+    superseded_problems(ws, local, Some(&a), &link, &mut due).await;
+    // M3/M4: an owed notice of a closed return is removed only once the
+    // queue shows its message sent: on the primary its own queue, on a
+    // worker its clone of the primary's. Checked before the send permit, so
+    // a worker drops what the primary sent for it.
+    if ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH).exists() {
+        let keys = input_or_default("superseded", super::agent::superseded::owed_keys(ws).await);
+        if !keys.is_empty() {
+            let queue = crate::db::open_read_only(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await?;
+            let mut done = Vec::new();
+            for k in keys {
+                let status: Option<String> = sqlx::query_scalar("SELECT status FROM outbound_queue WHERE source='swarm' AND dedup_key=?")
+                    .bind(&k).fetch_optional(&queue).await.unwrap_or(None);
+                if status.as_deref() == Some("sent") {
+                    done.push(k);
+                }
+            }
+            queue.close().await;
+            super::agent::superseded::sent(ws, &done).await?;
+            due.retain(|p| !done.contains(&p.key));
+        }
+    }
+    // M1: a line that does not need the operator now is not sent.
+    due.retain(|p| !p.line_only);
     let outage = super::outage::load(ws);
     if outage.active {
         if let Some(n) = outage.notice {
@@ -857,7 +917,9 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
                 sqlx::query("UPDATE outbound_queue SET status='failed',last_error='swarm-problem-ended' WHERE id=? AND status='pending'").bind(id).execute(&queue).await?;
             }
         }
-        // F-7b: an owed notice whose message was sent is no longer owed.
+        // M4: another node's owed notice whose message was sent is not
+        // queued again; that node drops it from its report once its clone
+        // of this queue shows it sent.
         let mut done = Vec::new();
         for p in due.iter().filter(|p| p.kind == "superseded") {
             let status: Option<String> = sqlx::query_scalar("SELECT status FROM outbound_queue WHERE source='swarm' AND dedup_key=?")
@@ -867,10 +929,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
             }
         }
         queue.close().await;
-        if !done.is_empty() {
-            super::agent::superseded::sent(ws, &done)?;
-            due.retain(|p| !done.contains(&p.key));
-        }
+        due.retain(|p| !done.contains(&p.key));
     }
     if due.is_empty() {
         return Ok(());
@@ -1737,16 +1796,16 @@ mod clone_failing_tests {
             let start = clock.wall_ms() - 9 * 60_000;
             let why = "the clone transfer ended with exit status: 1: Error: signing a clone request to node node-b\n\nCaused by:\n    the signer broker refused: the answer to report 9 echoes no nonce of this broker";
             let failed = || vec![Outcome::Failed { peer: "node-b".into(), db: "reminders.db", why: why.into() }];
-            super::super::clone_health::record_cycle(ws.path(), &failed(), start).unwrap();
+            super::super::clone_health::record_cycle(ws.path(), &failed(), start, &["node-b".to_string()]).unwrap();
             assert!(clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm").is_empty(), "9 minutes: not yet");
             clock.advance(Duration::from_secs(61));
             a.as_of_wall = clock.wall_ms();
             super::tests::store(ws.path(), &key, &clock, &a);
-            super::super::clone_health::record_cycle(ws.path(), &failed(), clock.wall_ms()).unwrap();
+            super::super::clone_health::record_cycle(ws.path(), &failed(), clock.wall_ms(), &["node-b".to_string()]).unwrap();
             let due = clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm");
             assert_eq!(due.len(), 1);
             assert_eq!(due[0].key, format!("swarm:clone-failing:node-b:{start}"));
-            for part in ["node-b", "more than 10m", "the signer broker issued no report nonce", "setup-signer-user.sh --apply"] {
+            for part in ["node-b", "every clone of reminders.db from node-a", "more than 10m", "the signer broker issued no report nonce", "setup-signer-user.sh --apply"] {
                 assert!(due[0].text.contains(part), "{part}: {}", due[0].text);
             }
             // The needs-you list carries it (one line) and the step sends it once.
@@ -1761,7 +1820,7 @@ mod clone_failing_tests {
             q.close().await;
             assert!(sent_notices(ws.path()).await.is_ok(), "a node's own notice kind does not break the report");
             // The next confirmed clone clears it.
-            super::super::clone_health::record_cycle(ws.path(), &[Outcome::Sent { peer: "node-b".into(), db: "reminders.db", term: 1 }], clock.wall_ms()).unwrap();
+            super::super::clone_health::record_cycle(ws.path(), &[Outcome::Sent { peer: "node-b".into(), db: "reminders.db", term: 1 }], clock.wall_ms(), &["node-b".to_string()]).unwrap();
             assert!(clone_problems(ws.path(), &local, clock.wall_ms(), "/swarm").is_empty());
             assert!(!pending_at(ws.path(), clock.wall_ms()).await.unwrap().iter().any(|p| p.kind == "clone-failing"));
         })
@@ -1791,29 +1850,68 @@ mod supervisor_tests {
         a.observations.push(o);
     }
 
+    async fn swarm_queued(ws: &Path) -> Vec<String> {
+        let q = crate::whatsapp_queue::open(ws).await.unwrap();
+        let keys: Vec<String> = sqlx::query_scalar("SELECT dedup_key FROM outbound_queue WHERE source='swarm' ORDER BY id").fetch_all(&q).await.unwrap();
+        q.close().await;
+        keys
+    }
+
+    /// H1 and M1 (review after the acceptance). A supervisor that refuses
+    /// the settings is a needs-you line, not a message, while nothing needs
+    /// the operator; a stale jobs beat of the same node is its own problem
+    /// and is sent whatever the supervisor's cause says; an install that
+    /// refused because of the cause, or the stated time, makes the line a
+    /// notice. The text states the fact, the consequence and the choices.
     #[tokio::test]
-    async fn fs_a_refusing_supervisor_is_one_line_and_one_notice_and_the_jobs_notice_is_not_a_second() {
+    async fn h1_m1_a_refusing_supervisor_is_a_line_and_a_stale_beat_is_its_own_notice() {
         tokio::time::timeout(Duration::from_secs(30), async {
             let (ws, key, local, clock, mut a) = super::tests::setup();
-            let refused = SupervisorProblem { cause: SupervisorCause::SettingsRefused { key: "clone_failing_after".into() }, since_wall: 77 };
-            with_worker(&mut a, &key, Some(refused));
+            let since = clock.wall_ms() - 60_000;
+            let refused = SupervisorProblem { cause: SupervisorCause::SettingsRefused { key: "clone_failing_after".into() }, since_wall: since, install_refused_wall: None };
+            with_worker(&mut a, &key, Some(refused.clone()));
+            // Outside a window the beat is fresh: no jobs problem.
+            a.observations[1].problems.clear();
+            a.observations[1].report.state.why.clear();
             let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
             assert_eq!(due.len(), 1, "{due:?}");
-            assert_eq!(due[0].key, "swarm:supervisor:node-b:77");
-            for part in ["node-b's window supervisor", "`clone_failing_after`", "until the next upgrade", "supervisor-from-current"] {
+            assert_eq!(due[0].key, format!("swarm:supervisor:node-b:{since}"));
+            assert!(due[0].line_only, "it does not need the operator now: a line, not a notice");
+            for part in ["node-b's window supervisor", "`clone_failing_after` (and possibly others of this build)", "not supervised until the supervisor is replaced", "Choices:", "supervisor-from-current", "remove the key from nucleus.toml"] {
                 assert!(due[0].text.contains(part), "{part}: {}", due[0].text);
             }
-            assert!(!due.iter().any(|p| p.key.starts_with("swarm:action:node-b:jobs")), "the same problem is not sent twice");
+            for advice in ["until the next upgrade", "Remove the key from nucleus.toml until"] {
+                assert!(!due[0].text.contains(advice), "no advice to leave anything: {}", due[0].text);
+            }
             super::tests::store(ws.path(), &key, &clock, &a);
-            for _ in 0..3 {
+            step(ws.path(), &local, &clock).await.unwrap();
+            assert!(swarm_queued(ws.path()).await.is_empty(), "no message for a line");
+            // Days later the node's scheduler stops: the beat goes stale. The
+            // jobs notice goes, whatever the supervisor's cause says.
+            a.observations[1].report.state.why = vec![wire::Reason::JobsNotRunning];
+            a.observations[1].problems = vec![wire::Problem { kind: AlertKind::Jobs, key: "jobs-2".into(), since_wall: a.as_of_wall }];
+            super::tests::store(ws.path(), &key, &clock, &a);
+            for _ in 0..2 {
                 step(ws.path(), &local, &clock).await.unwrap();
             }
-            let q = crate::whatsapp_queue::open(ws.path()).await.unwrap();
-            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue WHERE source='swarm'").fetch_one(&q).await.unwrap();
-            assert_eq!(n, 1, "one notice");
-            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE source='swarm'").execute(&q).await.unwrap();
-            q.close().await;
+            assert_eq!(swarm_queued(ws.path()).await, ["swarm:action:node-b:jobs:jobs-2"], "one jobs notice, and still no supervisor notice");
+            // An install refused because of the cause: now it needs him.
+            a.observations[1].report.operator.supervisor = Some(SupervisorProblem { install_refused_wall: Some(clock.wall_ms()), ..refused.clone() });
+            super::tests::store(ws.path(), &key, &clock, &a);
+            for _ in 0..2 {
+                step(ws.path(), &local, &clock).await.unwrap();
+            }
+            assert_eq!(swarm_queued(ws.path()).await.len(), 2, "the supervisor notice, once");
             assert!(sent_notices(ws.path()).await.is_ok(), "a node's own notice kind does not break the report");
+            // Or the cause has stood longer than supervisor_notice_after.
+            let old = SupervisorProblem { since_wall: clock.wall_ms() - 168 * 3_600_000, ..refused.clone() };
+            a.observations[1].report.operator.supervisor = Some(old);
+            let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
+            assert!(due.iter().any(|p| p.kind == "supervisor" && !p.line_only), "{due:?}");
+            let young = SupervisorProblem { since_wall: clock.wall_ms() - 167 * 3_600_000, ..refused };
+            a.observations[1].report.operator.supervisor = Some(young);
+            let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
+            assert!(due.iter().any(|p| p.kind == "supervisor" && p.line_only), "{due:?}");
             // Cleared when the worker's report no longer carries it.
             a.observations[1].report.operator.supervisor = None;
             a.observations[1].report.state.why.clear();
@@ -1828,7 +1926,7 @@ mod supervisor_tests {
     #[test]
     fn f3_the_local_jobs_notice_names_the_cause_the_report_carries() {
         let (_ws, key, local, clock, mut a) = super::tests::setup();
-        with_worker(&mut a, &key, Some(SupervisorProblem { cause: SupervisorCause::StartFailed { status: Some(126) }, since_wall: 5 }));
+        with_worker(&mut a, &key, Some(SupervisorProblem { cause: SupervisorCause::StartFailed { status: Some(126) }, since_wall: 5, install_refused_wall: None }));
         let due = problems(&local, &a, clock.wall_ms(), "/swarm", &ReturnWaits::new()).unwrap();
         assert_eq!(due.len(), 1, "{due:?}");
         assert_eq!(due[0].key, "swarm:action:node-b:jobs:jobs-1");

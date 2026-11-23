@@ -1148,6 +1148,7 @@ fn a_detailed_return_replaces_only_the_notice_for_the_same_return() {
         kind: "blocked",
         node: "node-a".into(),
         text: "return is blocked".into(),
+        line_only: false,
     };
     assert!(return_already_listed(&notice, &detailed));
     notice.key = "swarm:blocked:node-a:6-101".into();

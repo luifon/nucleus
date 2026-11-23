@@ -68,33 +68,69 @@ pub fn run(ws: &Path) -> Outcome {
 
 pub fn run_with(ws: &Path, timeout: Duration) -> Outcome {
     let Some(sup) = supervisor_bin(ws) else { return Outcome::NoGeneration };
-    if !executable(&sup) {
+    run_bin(&sup, ws, timeout)
+}
+
+/// M1: the same check of a given binary (the install asks the binary it is
+/// about to make the supervisor, before it opens a window).
+pub fn run_bin(sup: &Path, ws: &Path, timeout: Duration) -> Outcome {
+    if !executable(sup) {
         return Outcome::Cause(SupervisorCause::SupervisorMissing);
     }
     use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new(&sup)
-        .process_group(0)
-        .args(["generations", "status", "--root"])
-        .arg(ws)
-        .current_dir(ws)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
+    let spawn = || {
+        std::process::Command::new(sup)
+            .process_group(0)
+            .args(["generations", "status", "--root"])
+            .arg(ws)
+            .current_dir(ws)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+    };
+    // A binary just replaced by rename can still be open for writing in a
+    // process that forked meanwhile (ETXTBSY for a moment): try again
+    // briefly before calling it a start failure.
+    let mut child = spawn();
+    for _ in 0..5 {
+        match &child {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(50));
+                child = spawn();
+            }
+            _ => break,
+        }
+    }
     let mut child = match child {
         Ok(c) => c,
         Err(_) => return Outcome::Cause(SupervisorCause::StartFailed { status: None }),
     };
     // Read standard error on its own thread, so a full pipe never blocks
-    // the child (bounded to 64 KiB).
+    // the child (bounded to 64 KiB). L5: the result comes through a
+    // channel, so a descendant that left the group and keeps the pipe open
+    // cannot hold the check: after the child ended, the reader is waited
+    // for a bounded time and then left behind.
     let mut stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = read.clone();
+    std::thread::spawn(move || {
         use std::io::Read;
-        let mut buf = Vec::new();
         if let Some(e) = stderr.as_mut() {
-            let _ = e.take(64 * 1024).read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match e.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut b = into.lock().unwrap_or_else(|p| p.into_inner());
+                        let room = (64 * 1024usize).saturating_sub(b.len());
+                        b.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
         }
-        buf
+        let _ = tx.send(());
     });
     let started = Instant::now();
     let status = loop {
@@ -112,11 +148,10 @@ pub fn run_with(ws: &Path, timeout: Duration) -> Outcome {
         }
     };
     let Some(status) = status else {
-        // The reader ends once the killed child's pipe closes.
-        let _ = reader.join();
         return Outcome::Cause(SupervisorCause::StartFailed { status: None });
     };
-    let err = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    let _ = rx.recv_timeout(READER_WAIT);
+    let err = String::from_utf8_lossy(&read.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
     if status.success() {
         return Outcome::Ok;
     }
@@ -126,12 +161,24 @@ pub fn run_with(ws: &Path, timeout: Duration) -> Outcome {
     }
 }
 
+/// L5: how long the standard-error reader is waited for after the child
+/// ended.
+pub const READER_WAIT: Duration = Duration::from_secs(2);
+
 /// The key a settings loader refused as unknown, from its error text
-/// (serde's "unknown field `x`", as toml and figment print it); `""` when
-/// the text says "unknown field" without a readable key.
+/// (serde's "unknown field `x`", as toml and figment print it). The older
+/// binary's words cannot be changed, so they are read, but only where they
+/// are about the settings file (L1): the line that says "unknown field"
+/// must name `nucleus.toml` (anyhow's "loading nucleus.toml: unknown field
+/// `x`", figment's "... for key ... in <path>/nucleus.toml TOML file") and
+/// no other file (a generation record or the window file of a newer build
+/// is a `.json` file, a start failure of another kind). `""` (settings
+/// refused, no key named) when the line is about the settings but the key
+/// cannot be read.
 pub fn refused_key(err: &str) -> Option<String> {
-    let at = err.find("unknown field")?;
-    let rest = &err[at..];
+    let line = err.lines().find(|l| l.contains("unknown field") && l.contains("nucleus.toml") && !l.contains(".json"))?;
+    let at = line.find("unknown field")?;
+    let rest = &line[at..];
     let key = rest.split('`').nth(1).unwrap_or("").to_string();
     Some(if SupervisorCause::key_ok(&key) { key } else { String::new() })
 }
@@ -164,7 +211,15 @@ pub struct Kept {
     pub checked_wall: i64,
     /// None: the supervisor answered (or no generation is installed).
     pub problem: Option<SupervisorProblem>,
+    /// L2: the last check did not answer (timed out, could not be started,
+    /// another failure of the status command): it says nothing, so the
+    /// kept problem stays and the check runs again at this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_wall: Option<i64>,
 }
+
+/// L2: how long after a check that did not answer it runs again.
+pub const RETRY_AFTER_MS: i64 = 60_000;
 
 pub fn load(ws: &Path) -> Option<Kept> {
     std::fs::read_to_string(ws.join(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok())
@@ -194,7 +249,7 @@ pub fn current(ws: &Path) -> Option<SupervisorProblem> {
 pub fn refresh(ws: &Path, now_wall: i64) -> Option<SupervisorProblem> {
     let fp = fingerprint(ws);
     let kept = load(ws);
-    if let Some(k) = kept.as_ref().filter(|k| k.fingerprint == fp) {
+    if let Some(k) = kept.as_ref().filter(|k| k.fingerprint == fp && k.retry_wall.is_none_or(|r| now_wall < r)) {
         return k.problem.clone();
     }
     refresh_now(ws, fp, kept, now_wall)
@@ -208,23 +263,58 @@ pub fn check_now(ws: &Path, now_wall: i64) -> Option<SupervisorProblem> {
 }
 
 fn refresh_now(ws: &Path, fp: String, kept: Option<Kept>, now_wall: i64) -> Option<SupervisorProblem> {
+    let earlier = kept.as_ref().and_then(|k| k.problem.clone());
     let problem = match run(ws) {
         Outcome::NoGeneration | Outcome::Ok => None,
-        // A failure of another kind is not named before the job fails (the
-        // status command is not the supervisor); the job's own line names
-        // it then ([`job_failure`]).
-        Outcome::Cause(c) if !c.found_by_check() => None,
+        // L2: a failure of another kind (a timeout, a start error while the
+        // binary is replaced, another error of the status command) says
+        // nothing about the settings: the kept result stays, and the check
+        // runs again after a while instead of only after the next edit. The
+        // job's own line names a real start failure ([`job_failure`]).
+        Outcome::Cause(c) if !c.found_by_check() => {
+            let keep = kept.filter(|k| k.fingerprint == fp).and_then(|k| k.problem);
+            save(ws, &Kept { fingerprint: fp, checked_wall: now_wall, problem: keep.clone(), retry_wall: Some(now_wall + RETRY_AFTER_MS) });
+            return keep;
+        }
         Outcome::Cause(cause) => {
-            let since_wall = kept
-                .and_then(|k| k.problem)
-                .filter(|p| p.cause == cause)
-                .map(|p| p.since_wall)
-                .unwrap_or(now_wall);
-            Some(SupervisorProblem { cause, since_wall })
+            // L3: the episode is the cause's kind; a second refused key
+            // after the first was removed is the same problem.
+            let same = earlier.filter(|p| p.cause.same_kind(&cause));
+            Some(SupervisorProblem {
+                since_wall: same.as_ref().map(|p| p.since_wall).unwrap_or(now_wall),
+                install_refused_wall: same.and_then(|p| p.install_refused_wall),
+                cause,
+            })
         }
     };
-    save(ws, &Kept { fingerprint: fp, checked_wall: now_wall, problem: problem.clone() });
+    save(ws, &Kept { fingerprint: fp, checked_wall: now_wall, problem: problem.clone(), retry_wall: None });
     problem
+}
+
+/// M1: an install refused to start because the supervisor it would use
+/// cannot run (`cause`). Kept with the node's problem (the same episode
+/// when the kind is the same), so the problem becomes a notice.
+pub fn record_install_refusal(ws: &Path, cause: &SupervisorCause, now_wall: i64) {
+    let kept = load(ws);
+    let earlier = kept.as_ref().and_then(|k| k.problem.clone()).filter(|p| p.cause.same_kind(cause));
+    let problem = SupervisorProblem {
+        cause: cause.clone(),
+        since_wall: earlier.as_ref().map(|p| p.since_wall).unwrap_or(now_wall),
+        install_refused_wall: Some(now_wall),
+    };
+    save(ws, &Kept { fingerprint: fingerprint(ws), checked_wall: now_wall, problem: Some(problem), retry_wall: None });
+}
+
+/// M1 (review after the acceptance), the operator's rule: does it need
+/// him? Outside a check window a supervisor that cannot run supervises
+/// nothing, and nothing needs supervising; the next install replaces it
+/// with the installed generation, and refuses to start when that one
+/// cannot run either. So the problem is a needs-you line (the list and the
+/// instance check), and a pushed notice only once an install refused
+/// because of it, or once it has stood `notice_after` (`[swarm]
+/// supervisor_notice_after`, default 168h).
+pub fn notice_due(p: &SupervisorProblem, now_wall: i64, notice_after_ms: Option<i64>) -> bool {
+    p.install_refused_wall.is_some() || notice_after_ms.is_some_and(|after| now_wall.saturating_sub(p.since_wall) >= after)
 }
 
 /// The job's own failure line (finding 5) when it is the last line of its
@@ -264,24 +354,38 @@ pub fn stale_cause(ws: &Path, within: Duration, now_wall: i64) -> Option<Supervi
     if let Some(p) = current(ws) {
         return Some(p);
     }
-    job_failure(ws, within).map(|status| SupervisorProblem { cause: SupervisorCause::StartFailed { status }, since_wall: now_wall })
+    job_failure(ws, within).map(|status| SupervisorProblem { cause: SupervisorCause::StartFailed { status }, since_wall: now_wall, install_refused_wall: None })
 }
 
-/// The ways out, in one code-owned sentence, for the needs-you line, the
-/// notice and the instance check.
+/// H1 (review after the acceptance): the consequence, in one code-owned
+/// sentence: what the cause changes, and until when.
+pub fn consequence(cause: &SupervisorCause) -> &'static str {
+    match cause {
+        SupervisorCause::SettingsRefused { .. } | SupervisorCause::SupervisorMissing => {
+            "Outside a check window it changes nothing; an upgrade's check window on this node is not supervised until the supervisor is replaced, which the next install does with the installed generation (it refuses to start when that one cannot run either)"
+        }
+        SupervisorCause::StartFailed { .. } => "No supervisor runs on this node, so a check window there is not supervised and its jobs beat goes stale",
+    }
+}
+
+/// The choices, in one code-owned sentence, for the needs-you line, the
+/// notice and the instance check. No advice to leave anything as it is.
 pub fn ways_out(cause: &SupervisorCause) -> &'static str {
     match cause {
         SupervisorCause::SettingsRefused { .. } => {
-            "Remove the key from nucleus.toml until the next upgrade, or, outside a check window, run 'nucleus generations supervisor-from-current' on this node"
+            "Choices: run 'nucleus generations supervisor-from-current' on this node outside a check window, remove the key from nucleus.toml, or install the next build"
         }
-        SupervisorCause::SupervisorMissing => "Outside a check window, run 'nucleus generations supervisor-from-current' on this node",
+        SupervisorCause::SupervisorMissing => {
+            "Choices: run 'nucleus generations supervisor-from-current' on this node outside a check window, or install the next build"
+        }
         SupervisorCause::StartFailed { .. } => "See memory/generations-supervisor.log on this node",
     }
 }
 
-/// The node's own line: "<node>'s window supervisor <cause>. <ways out>."
+/// The node's own line: "<node>'s window supervisor <cause>. <consequence>.
+/// <choices>."
 pub fn line(node: &str, cause: &SupervisorCause) -> String {
-    format!("{node}'s window supervisor (the rollback target's binary) {}. {}.", cause.text(), ways_out(cause))
+    format!("{node}'s window supervisor (the rollback target's binary) {}. {}. {}.", cause.text(), consequence(cause), ways_out(cause))
 }
 
 #[cfg(test)]

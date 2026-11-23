@@ -3133,6 +3133,11 @@ pub struct SwarmConfig {
     /// retries, the other node) sends its one notice only after this long.
     #[serde(default = "d_swarm_return_stall_notice_after")]
     pub return_stall_notice_after: String,
+    /// M1 (review after the acceptance): a window supervisor that cannot
+    /// run is a needs-you line; it becomes a notice when an install refused
+    /// because of it, or after it has stood this long.
+    #[serde(default = "d_swarm_supervisor_notice_after")]
+    pub supervisor_notice_after: String,
     #[serde(default = "d_swarm_notice_after")]
     pub first_down_notice_after: String,
     #[serde(default)]
@@ -3287,6 +3292,7 @@ pub struct SwarmConfig {
 fn d_swarm_tailnet_status_timeout()->String { "3s".into() }
 fn d_swarm_notice_after()->String { "1h".into() }
 fn d_swarm_return_stall_notice_after() -> String { "6h".into() }
+fn d_swarm_supervisor_notice_after() -> String { "168h".into() }
 fn d_swarm_clone_failing_after() -> String { "10m".into() }
 
 fn d_swarm_validity() -> String {
@@ -3468,6 +3474,7 @@ impl SwarmConfig {
         parse_duration(&self.decider_outage_clear_hold)?;
         parse_duration(&self.return_notice_after)?;
         parse_duration(&self.return_stall_notice_after).context("return_stall_notice_after")?;
+        parse_duration(&self.supervisor_notice_after).context("supervisor_notice_after")?;
         parse_duration(&self.clone_failing_after).context("clone_failing_after")?;
         parse_duration(&self.first_down_notice_after)?;
         parse_duration(&self.tailnet_status_timeout)?;

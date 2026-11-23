@@ -823,6 +823,11 @@ return_notice_after = "1h"
 # older build refuses a whole file with a key it does not know. Set it once
 # every node's supervisor is of this build (`nucleus instance check` says so).
 # return_stall_notice_after = "6h"
+# A window supervisor that cannot run (it refuses the settings or is
+# missing) is a needs-you line; it is also sent as a notice when an install
+# refused because of it, or after it has stood this long. (Commented out for
+# the reason above.)
+# supervisor_notice_after = "168h"
 first_down_notice_after = "1h"
 # Durations: <n>s, <n>m or <n>h.
 report_every = "5s"

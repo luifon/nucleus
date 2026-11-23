@@ -832,6 +832,11 @@ pub struct SupersededOwed {
 pub struct SupervisorProblem {
     pub cause: SupervisorCause,
     pub since_wall: i64,
+    /// M1 (review after the acceptance): when an install refused to start
+    /// because of this cause (the supervisor it would use could not run).
+    /// The problem then needs the operator: it is a notice, not only a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_refused_wall: Option<i64>,
 }
 /// F-S: the closed list of why the window supervisor cannot run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,12 +859,18 @@ impl SupervisorCause {
     /// One code-owned phrase.
     pub fn text(&self) -> String {
         match self {
-            Self::SettingsRefused { key } if Self::key_ok(key) => format!("refuses nucleus.toml because of the key `{key}`, which its older build does not know"),
+            Self::SettingsRefused { key } if Self::key_ok(key) => format!("refuses nucleus.toml because of the key `{key}` (and possibly others of this build), which its older build does not know"),
             Self::SettingsRefused { .. } => "refuses nucleus.toml because of a key its older build does not know".into(),
             Self::SupervisorMissing => "is missing (the generations folder has no supervisor/nucleus)".into(),
             Self::StartFailed { status: Some(n) } => format!("did not start or ended at once with status {n}"),
             Self::StartFailed { status: None } => "did not start".into(),
         }
+    }
+    /// Whether two causes are of the same kind (L3: an episode is keyed by
+    /// the kind, so removing the one key the older loader named and
+    /// meeting the next is the same problem).
+    pub fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
     /// The two causes the node's own check finds before the job fails.
     pub fn found_by_check(&self) -> bool {

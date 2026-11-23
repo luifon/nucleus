@@ -263,6 +263,26 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         (None, Some(p)) => (Some(p), vec![n]),
         (None, None) => (None, vec![n]),
     };
+    // M1 (review after the acceptance): the window this install opens is
+    // supervised by the binary it makes the supervisor (the target's, when
+    // it speaks this build's protocol; otherwise the copy already there). A
+    // binary that refuses the settings file would leave the window
+    // unsupervised, so the install refuses to start, names the cause, and
+    // records it: the node's needs-you line then becomes a notice.
+    if !args.without_window {
+        if let Some(t) = target {
+            let prospective = if speaks_protocol(l, t) { l.gen_bin(t) } else { l.supervisor_bin() };
+            use nucleus_core::swarm::supervisor_check as sc;
+            if let sc::Outcome::Cause(cause @ sc::SupervisorCause::SettingsRefused { .. }) = sc::run_bin(&prospective, &l.root, sc::TIMEOUT) {
+                sc::record_install_refusal(&l.root, &cause, chrono::Utc::now().timestamp_millis());
+                bail!(
+                    "the window supervisor this install would use ({}, generation {t}) {}; a check window would not be supervised, so nothing was installed. Remove the key from nucleus.toml while generation {t} supervises, then install again.",
+                    prospective.display(),
+                    cause.text()
+                );
+            }
+        }
+    }
     // F-L: what this install does to the swarm's role, decided before
     // anything changes and said before it starts.
     if let Some((term, eligible)) = swarm_primary(&l.root) {

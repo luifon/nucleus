@@ -391,6 +391,32 @@ fn f_a2_the_first_install_leaves_a_working_supervisor() {
     assert_eq!(store::sha256_file(&l.supervisor_bin()).ok(), Some(store::load_record(&l, 1).unwrap().sha256));
 }
 
+/// M1 (review after the acceptance): an install whose window supervisor
+/// (here the installed generation's binary, the rollback target) refuses
+/// the settings file refuses to start, names the cause and records it, so
+/// the node's needs-you line becomes a notice. Nothing is installed.
+#[test]
+fn m1_an_install_whose_supervisor_refuses_the_settings_refuses_and_records_it() {
+    let r = Root::new("1h");
+    std::fs::create_dir_all(r.root.join("memory/swarm")).unwrap();
+    let rec = Recording::default();
+    let old = r.build("old", &[], PASS);
+    let text = std::fs::read_to_string(&old).unwrap().replace(
+        "accepts-state)",
+        "status) echo 'Error: loading nucleus.toml: unknown field `added_later`, expected one of `enabled`' >&2; exit 1 ;; accepts-state)",
+    );
+    std::fs::write(&old, text).unwrap();
+    r.install(&rec, &old);
+    let new = r.build("new", &[], PASS);
+    let e = r.try_install(&rec, &new).unwrap_err().to_string();
+    assert!(e.contains("would not be supervised") && e.contains("`added_later`") && e.contains("nothing was installed"), "{e}");
+    assert!(r.installed_text().contains("# build old"), "nothing was installed");
+    assert_eq!(r.layout().generations().unwrap(), vec![1]);
+    let kept = nucleus_core::swarm::supervisor_check::load(&r.root).and_then(|k| k.problem).expect("the refusal is recorded");
+    assert!(kept.install_refused_wall.is_some(), "{kept:?}");
+    assert!(matches!(kept.cause, nucleus_core::swarm::supervisor_check::SupervisorCause::SettingsRefused { ref key } if key == "added_later"));
+}
+
 #[test]
 fn an_existing_installed_binary_is_adopted_and_supervises_when_it_can() {
     let r = Root::new("1h");
