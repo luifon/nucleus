@@ -793,6 +793,39 @@ pub struct OperatorStatus {
     /// older reader ignores it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<SupervisorProblem>,
+    /// M4 (review after the acceptance): the notices this node owes for
+    /// returns it closed because a later serving term interrupted them. A
+    /// worker has no permit to send, so the primary sends them for it, keyed
+    /// by this node's key; the node drops one once its (cloned) queue shows
+    /// it sent. Absent in reports of older builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<SupersededOwed>,
+}
+/// M4: one owed notice of a closed interrupted return, in closed words and
+/// counts (the primary renders the text).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersededOwed {
+    /// `swarm:superseded:<this node>:<return id>`.
+    pub key: String,
+    /// The node whose return it was (empty: several, from an earlier build).
+    #[serde(default)]
+    pub return_node: String,
+    #[serde(default)]
+    pub returns: u64,
+    /// Records not applied, kept in `file`.
+    pub kept: u64,
+    #[serde(default)]
+    pub file: Option<String>,
+    /// The operator's decisions in it: applied since, could not be applied
+    /// (kept in `decided_file` with the reason), still waiting.
+    #[serde(default)]
+    pub applied: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub waiting: u64,
+    #[serde(default)]
+    pub decided_file: Option<String>,
 }
 /// F-S: a window supervisor that cannot run, and since when (the episode).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

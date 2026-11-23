@@ -19,6 +19,11 @@ fn serving_answer(ws: &Path) -> Option<swarm_proto::wire::Answer> {
     (answer.primary.as_deref() == Some(local.node.as_str())).then_some(answer)
 }
 
+/// Whether this node serves (its verified answer names it primary).
+pub(in crate::swarm) fn serving(ws: &Path) -> bool {
+    serving_answer(ws).is_some()
+}
+
 pub(super) fn board_visible(ws: &Path) -> bool {
     match role::Local::load(ws) {
         Ok(local) if !local.cfg.enabled => ws.join(crate::swarm::store::DB_PATH).exists(),
@@ -156,6 +161,9 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                 .bind(&node).bind(term).bind(acknowledged).execute(&mut *txn).await?;
             let ret: i64 = sqlx::query_scalar("SELECT id FROM returns WHERE node = ?1 AND term = ?2")
                 .bind(&node).bind(term).fetch_one(&mut *txn).await?;
+            // M6: held again, so the notice of an earlier closing is not
+            // owed any more (the return's own notice covers it).
+            super::superseded::reopened(&mut txn, ret).await?;
             let decision = super::stored_decision(ws, &record.db, &record.id).await;
             let (state, action, new_id, by) = match (status.as_str(), &decision) {
                 ("applied", Some((action, new_id, by))) => ("applied", Some(action), new_id.as_deref(), Some(by)),
@@ -180,8 +188,9 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
         sqlx::query("INSERT INTO return_projection VALUES (1, ?1)
             ON CONFLICT(singleton) DO UPDATE SET term=excluded.term")
             .bind(serving).execute(&mut *txn).await?;
+        // M3: the notices the closing owes were written in this transaction.
         txn.commit().await?;
-        super::superseded::owe_notice(ws, &node, &closed, now);
+        let _ = closed;
         return Ok(());
     }
     txn.commit().await?;

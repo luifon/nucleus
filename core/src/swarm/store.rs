@@ -267,6 +267,29 @@ crate::migrate::Migration {
     // interrupted by a later serving term); NULL for every other close.
     step: crate::migrate::Step::Sql("ALTER TABLE returns ADD COLUMN closed_reason TEXT"),
 },
+crate::migrate::Migration {
+    version: 16,
+    name: "adr049-superseded-notice-outbox",
+    // M3, M4 and M6 of the review after the acceptance: the notice a closing
+    // of an interrupted return owes, written in the transaction that closes
+    // it, sent by whichever node is primary (a worker's travels in its
+    // report), and removed only once the queue shows it sent. One row per
+    // closed return; `decided_ids`: the operator's decisions not yet
+    // applied when it closed (applied afterwards if they still can be).
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE superseded_notices (
+            key TEXT PRIMARY KEY,
+            return_id INTEGER NOT NULL,
+            node TEXT NOT NULL,
+            returns INTEGER NOT NULL DEFAULT 1,
+            kept INTEGER NOT NULL,
+            file TEXT,
+            decided_ids TEXT NOT NULL DEFAULT '[]',
+            decided_file TEXT,
+            at_wall INTEGER NOT NULL
+        )",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

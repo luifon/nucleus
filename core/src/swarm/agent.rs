@@ -251,10 +251,18 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
             return_state::refresh(ws, &pool).await?;
             let urgent = rec.operator_only && !follows_object_without_base(rec);
             return_state::publish_hold(ws, from, rec, if urgent { OPERATOR } else { PENDING }, None).await?;
-            let old: Option<i64> = sqlx::query_scalar("SELECT r.active_here FROM returns r
+            let old: Option<(i64, i64)> = sqlx::query_as("SELECT r.active_here, r.id FROM returns r
                 JOIN held_records h ON h.return_id = r.id WHERE h.id = ?1")
                 .bind(&rec.id).fetch_optional(&pool).await?;
+            let old_return = old.map(|(_, id)| id);
+            let old = old.map(|(active, _)| active);
             if old == Some(0) {
+                // M6: the closed return is reopened by its record: the notice
+                // of its closing is no longer owed.
+                if let Some(id) = old_return {
+                    let mut conn = pool.acquire().await?;
+                    superseded::reopened(&mut conn, id).await?;
+                }
                 let ret = return_of(&pool, from, rec.return_term).await?;
                 let (state, action, new_id, by) = match earlier.as_ref() {
                     Some((action, new_id, by)) => (DECIDED, Some(action), new_id.as_deref(), Some(by)),
@@ -1087,6 +1095,11 @@ pub async fn step(ws: &Path, local: &super::role::Local, runner: &dyn Runner) ->
     }
     let pool = super::store::open(ws).await?;
     return_state::refresh(ws, &pool).await?;
+    // M6: the operator's decisions a closing of an interrupted return left
+    // to apply.
+    if let Err(e) = superseded::settle(ws, &local.node, &pool).await {
+        tracing::warn!(err = %format!("{e:#}"), "swarm agent: the decisions of closed returns were not settled; the next step tries again");
+    }
     changes::resume_completions(ws, local, &pool).await?;
     let returns: Vec<(i64, String)> = sqlx::query_as("SELECT id, node FROM returns WHERE closed_at IS NULL AND active_here = 1 ORDER BY id").fetch_all(&pool).await?;
     for (ret, node) in returns {
