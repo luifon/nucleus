@@ -735,6 +735,7 @@ mod tests {
             clone: Default::default(),
             want_validity_ms: None,
             reconciling: Some(Default::default()),
+            broker_nonce: None,
         };
         let a = Answer {
             push_receipts: vec![],
@@ -763,6 +764,7 @@ mod tests {
                 down_since_wall: Some(clock.wall_ms() - 3_600_000),
                 return_since_wall: Some(clock.wall_ms() - 3_600_000),
             }],
+            broker_nonce: None,
         };
         (ws, key, local, clock, a)
     }

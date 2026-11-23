@@ -46,6 +46,7 @@ fn answer(to: &str, primary: Option<&str>, term: u64, seq: u64, kind: InstanceKi
         nodes: vec![NodeKey { name: "node-a".into(), public_key: "k".into() }],
         as_of_wall: 0,
         note: None,
+        broker_nonce: None,
     }
 }
 

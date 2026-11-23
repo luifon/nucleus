@@ -244,6 +244,20 @@ pub struct Report {
     /// only, never a table name or a row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconciling: Option<ReconcileCounts>,
+    /// Review of the takeover fixes, M1: the nonce this node's signer broker
+    /// issued immediately before this report (32 lowercase hex digits,
+    /// random, single use). The decider echoes it in its answer
+    /// ([`Answer::broker_nonce`]); the broker counts the answer's validity
+    /// from the moment it issued the nonce. Absent from a node without a
+    /// broker and from reports of older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_nonce: Option<String>,
+}
+
+/// Whether `n` has the form of a report's broker nonce (32 lowercase hex
+/// digits).
+pub fn valid_broker_nonce(n: &str) -> bool {
+    n.len() == 32 && n.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 /// The counts of a return's change records (package S10).
@@ -363,6 +377,12 @@ pub struct Answer {
     /// The decider's wall clock, for display only.
     pub as_of_wall: i64,
     pub note: Option<Note>,
+    /// Review of the takeover fixes, M1: the report's
+    /// [`Report::broker_nonce`], echoed (absent when the report had none,
+    /// and in answers of older deciders, which the broker then refuses as a
+    /// proof of the role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_nonce: Option<String>,
 }
 
 impl Message for Answer {
@@ -656,6 +676,7 @@ mod tests {
             clone: CloneInfo::default(),
             want_validity_ms: None,
             reconciling: None,
+            broker_nonce: None,
         }
     }
 

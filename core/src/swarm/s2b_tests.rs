@@ -63,6 +63,7 @@ pub(super) fn store_answer(n: &Node, kd: &SigningKey, primary: Option<&str>, ter
         nodes: nodes.to_vec(),
         as_of_wall: n.clock.wall_ms(),
         note: None,
+        broker_nonce: None,
     };
     let s = StoredAnswer {
         format: role::ANSWER_FORMAT,

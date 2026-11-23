@@ -77,6 +77,7 @@ fn store_answer_signed(ws: &Path, gate: Gate, k: &SigningKey, node: &str) {
         nodes: vec![NodeKey { name: node.into(), public_key: "a".into() }, NodeKey { name: "node-b".into(), public_key: "b".into() }],
         as_of_wall: 0,
         note: None,
+        broker_nonce: None,
     };
     let s = StoredAnswer {
         format: role::ANSWER_FORMAT,

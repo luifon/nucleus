@@ -342,6 +342,7 @@ async fn a_clone_transfer_cut_at_random_points() {
                 nodes: vec![],
                 as_of_wall: 0,
                 note: None,
+                broker_nonce: None,
             };
             let s = role::StoredAnswer {
                 format: role::ANSWER_FORMAT,

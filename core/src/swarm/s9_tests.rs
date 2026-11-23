@@ -63,6 +63,7 @@ async fn report(
         clone: Default::default(),
         want_validity_ms: None,
         reconciling: None,
+        broker_nonce: None,
     };
     let sent = clock.now().as_millis() as u64;
     let signed = http.send(&wire::seal(key, &report)).await?;

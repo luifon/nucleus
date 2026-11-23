@@ -58,6 +58,7 @@ fn answer_now(_ws: &Path, kd: &SigningKey, to: &str, primary: Option<&str>, term
         nodes: nodes.iter().map(|(n, k)| NodeKey { name: n.to_string(), public_key: k.public_key_b64() }).collect(),
         as_of_wall: 0,
         note: None,
+        broker_nonce: None,
     };
     StoredAnswer {
         format: role::ANSWER_FORMAT,

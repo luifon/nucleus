@@ -78,6 +78,11 @@ impl Swarm {
     }
 
     fn answer(&self, to: &str, primary: Option<&str>, term: u64, seq: u64, validity: Duration) -> wire::Signed {
+        self.answer_n(to, primary, term, seq, validity, None)
+    }
+
+    /// The decider's answer echoing the report's broker nonce `nonce`.
+    fn answer_n(&self, to: &str, primary: Option<&str>, term: u64, seq: u64, validity: Duration, nonce: Option<&str>) -> wire::Signed {
         let a = Answer {
             observations: Vec::new(),
             history: Vec::new(),
@@ -96,6 +101,7 @@ impl Swarm {
             ],
             as_of_wall: 0,
             note: None,
+            broker_nonce: nonce.map(String::from),
         };
         wire::seal(&self.decider, &a)
     }
@@ -108,6 +114,13 @@ impl Swarm {
         let nonce = serde_json::from_str::<serde_json::Value>(&req.body).unwrap()["nonce"].as_str().unwrap().to_string();
         role.record_promise_request(peer, &serde_json::to_string(&req).unwrap()).unwrap();
         wire::seal(by, &PromiseReply { node: peer.into(), to: "node-a".into(), instance_kind: InstanceKind::Test, term, nonce, promised_ms: promised, refused: None })
+    }
+
+    /// One report round: the broker issues a nonce, the decider answers
+    /// the report that carried it.
+    fn round(&self, role: &BrokerRole, primary: Option<&str>, term: u64, validity: Duration) -> wire::Signed {
+        let n = role.issue_nonce().unwrap();
+        self.answer_n("node-a", primary, term, self.now_wall_seq(), validity, Some(&n))
     }
 
     /// A new report number now: the wall clock in milliseconds, above every
@@ -131,16 +144,14 @@ fn signer() -> Signer {
 /// `2c3212a` this test's first form (the broker reading the workspace
 /// through `RoleWatch`) was refused "this node is not the primary now";
 /// now the request carries the answer, the broker verifies it with its own
-/// configuration copy and its own notice of the report, and signs.
+/// configuration copy and the nonce it issued for the report, and signs.
 #[tokio::test]
 async fn f_b_the_workspace_files_are_unreadable_to_the_broker() {
     let s = Swarm::new("");
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("nucleus.toml"), "[swarm]\nenabled = true\n").unwrap();
     let role = s.role();
-    let seq = s.now_wall_seq();
-    role.notice(seq).unwrap();
-    let answer = s.answer("node-a", Some("node-a"), 3, seq, Duration::from_secs(60));
+    let answer = s.round(&role, Some("node-a"), 3, Duration::from_secs(60));
     // The workspace's own copy of the answer, then made unreadable.
     let stored = crate::swarm::role::StoredAnswer {
         format: crate::swarm::role::ANSWER_FORMAT,
@@ -164,59 +175,89 @@ async fn f_b_the_workspace_files_are_unreadable_to_the_broker() {
     assert!(format!("{e:#}").contains("not the primary now"), "no proof: {e:#}");
 }
 
-/// The normal case and its attack cases: an answer counts from its
-/// report's notice; replay of an old answer after a role switch, an answer
-/// for another node or naming another primary, a lower term and an
-/// unnoticed report are refused.
+/// The normal case and its attack cases: an answer counts from the issue
+/// of the nonce it echoes; an answer shown late, for another node or
+/// naming another primary, of a lower term, echoing a nonce the broker
+/// never issued, echoing no nonce, or a second answer for one nonce, is
+/// refused.
 #[tokio::test]
-async fn the_answer_counts_from_its_reports_notice() {
+async fn the_answer_counts_from_its_nonces_issue() {
     let s = Swarm::new("outage_path = false");
     let role = s.role();
     let p = policy(Some(role.clone()));
     let key = signer();
     let validity = Duration::from_secs(30);
+    let n = role.issue_nonce().unwrap();
     let seq = s.now_wall_seq();
-    role.notice(seq).unwrap();
-    let a = s.answer("node-a", Some("node-a"), 3, seq, validity);
+    let a = s.answer_n("node-a", Some("node-a"), 3, seq, validity, Some(&n));
     let proof = RoleProof { answer: a.clone(), promises: vec![] };
-    // The answer arrives a little later; it counts from the notice.
+    // The answer arrives a little later; it counts from the issue, and may
+    // be shown for every request within its validity.
     s.clock.advance(Duration::from_secs(5));
     assert!(p.handle(&key, 501, Some(77), &submit(Some(proof.clone()))).await.is_ok());
-    // Shown for the first time long after: no fresh validity (first sight
-    // does not count).
+    assert!(p.handle(&key, 501, Some(77), &submit(Some(proof.clone()))).await.is_ok(), "the same answer again");
+    // A second, different answer echoing the same nonce (single use).
+    let other = s.answer_n("node-a", Some("node-a"), 3, seq + 1, validity, Some(&n));
+    let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: other, promises: vec![] }))).await.unwrap_err();
+    assert!(format!("{e:#}").contains("already used by another answer"), "{e:#}");
+    // Past its validity from the issue: refused (first sight does not count).
     s.clock.advance(Duration::from_secs(30));
-    let e = p.handle(&key, 501, Some(77), &submit(Some(proof.clone()))).await.unwrap_err();
+    let e = p.handle(&key, 501, Some(77), &submit(Some(proof))).await.unwrap_err();
     assert!(format!("{e:#}").contains("no longer valid"), "{e:#}");
-    // A notice of the old report again is refused, so the old answer stays
-    // refused (replay after a role switch).
-    assert!(role.notice(seq).is_err());
-    assert!(p.handle(&key, 501, Some(77), &submit(Some(proof))).await.is_err());
-    // A report never noticed.
-    let unnoticed = s.answer("node-a", Some("node-a"), 3, seq + 999_999, validity);
-    let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: unnoticed, promises: vec![] }))).await.unwrap_err();
-    assert!(format!("{e:#}").contains("not noticed"), "{e:#}");
+    // A nonce this broker never issued; an answer without a nonce (a
+    // decider of an older build), named as such.
+    let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.answer_n("node-a", Some("node-a"), 3, seq, validity, Some(&"0".repeat(32))), promises: vec![] }))).await.unwrap_err();
+    assert!(format!("{e:#}").contains("did not issue"), "{e:#}");
+    let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.answer("node-a", Some("node-a"), 3, seq, validity), promises: vec![] }))).await.unwrap_err();
+    assert!(format!("{e:#}").contains("echoes no nonce") && format!("{e:#}").contains("older build"), "{e:#}");
     // Another node's answer, another primary, a forged signature.
-    let seq2 = s.now_wall_seq();
-    role.notice(seq2).unwrap();
+    let n2 = role.issue_nonce().unwrap();
     for (a, want) in [
-        (s.answer("node-b", Some("node-a"), 4, seq2, validity), "another node"),
-        (s.answer("node-a", Some("node-b"), 4, seq2, validity), "names node-b"),
-        (wire::seal(&key_forged(), &serde_json::from_str::<Answer>(&s.answer("node-a", Some("node-a"), 4, seq2, validity).body).unwrap()), "signature"),
+        (s.answer_n("node-b", Some("node-a"), 4, seq, validity, Some(&n2)), "another node"),
+        (s.answer_n("node-a", Some("node-b"), 4, seq, validity, Some(&n2)), "names node-b"),
+        (wire::seal(&key_forged(), &serde_json::from_str::<Answer>(&s.answer_n("node-a", Some("node-a"), 4, seq, validity, Some(&n2)).body).unwrap()), "signature"),
     ] {
         let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: a, promises: vec![] }))).await.unwrap_err();
         assert!(format!("{e:#}").contains(want), "{want}: {e:#}");
     }
     // A higher term seen; then a lower term is refused even when fresh.
-    let seq3 = s.now_wall_seq() + 1;
-    role.notice(seq3).unwrap();
-    assert!(p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.answer("node-a", Some("node-a"), 5, seq3, validity), promises: vec![] }))).await.is_ok());
-    let seq4 = seq3 + 1;
-    role.notice(seq4).unwrap();
-    let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.answer("node-a", Some("node-a"), 4, seq4, validity), promises: vec![] }))).await.unwrap_err();
+    assert!(p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.round(&role, Some("node-a"), 5, validity), promises: vec![] }))).await.is_ok());
+    let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.round(&role, Some("node-a"), 4, validity), promises: vec![] }))).await.unwrap_err();
     assert!(format!("{e:#}").contains("lower than the highest term"), "{e:#}");
     // Routes a worker uses need no proof.
     let caps = SignRequest { method: "GET".into(), path: "/v1/capabilities".into(), body: String::new(), task_id: None, ..submit(None) };
     assert!(p.handle(&key, 501, Some(1), &caps).await.is_ok());
+}
+
+/// Review M1, the attack: a process of the workspace user, while this node
+/// is primary, collects a series of signed answers and keeps them; the role
+/// switches; later it shows them one by one, asking the broker for fresh
+/// nonces as it likes. Every one is refused: each answer counts from the
+/// issue of the nonce it echoes, before its report existed, and a nonce
+/// asked for later is echoed by no answer naming this node. (With report
+/// notices, the attack's notices sent after the switch gave each stored
+/// answer a fresh window.)
+#[tokio::test]
+async fn m1_answers_kept_while_primary_give_nothing_after_the_switch() {
+    let s = Swarm::new("outage_path = false");
+    let role = s.role();
+    let p = policy(Some(role.clone()));
+    let key = signer();
+    let validity = Duration::from_secs(60);
+    let mut kept = Vec::new();
+    for _ in 0..10 {
+        kept.push(s.round(&role, Some("node-a"), 7, validity));
+        s.clock.advance(Duration::from_secs(1));
+    }
+    // The reporter stops; the decider names another node after the
+    // validity; hours later the stored answers are shown.
+    s.clock.advance(Duration::from_secs(3 * 3600));
+    for a in kept {
+        // Fresh nonces, as many as it likes: none is echoed by a kept answer.
+        let _ = role.issue_nonce().unwrap();
+        let e = p.handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: a, promises: vec![] }))).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not the primary now"), "{e:#}");
+    }
 }
 
 fn key_forged() -> SigningKey {
@@ -235,9 +276,7 @@ async fn decision_b_rests_on_promises_to_requests_the_broker_signed() {
     let p = policy(Some(role.clone()));
     let key = signer();
     let validity = Duration::from_secs(20);
-    let seq = s.now_wall_seq();
-    role.notice(seq).unwrap();
-    let a = s.answer("node-a", Some("node-a"), 7, seq, validity);
+    let a = s.round(&role, Some("node-a"), 7, validity);
     s.clock.advance(Duration::from_secs(10));
     let long = (t.promise_for.as_millis() as u64) * 2;
     let pb = s.promise(&role, "node-b", &s.b, 7, Some(long));
@@ -262,40 +301,55 @@ async fn decision_b_rests_on_promises_to_requests_the_broker_signed() {
     assert!(format!("{e:#}").contains("promises' end has passed"), "{e:#}");
 }
 
-/// A broker restart in the same boot keeps the notices; after a reboot an
-/// answer of a report from before it is refused, and only the next report's
-/// notice gives a proof again. A missing state starts at the wall clock.
+/// A broker restart in the same boot keeps the nonces; after a reboot an
+/// answer to a report from before it is refused, and only the next report's
+/// nonce gives a proof again. A missing state starts empty; a state file of
+/// the notice format keeps its highest term. Review L3: a save that fails
+/// leaves the state in memory as the file is.
 #[tokio::test]
-async fn a_restart_keeps_the_notices_a_reboot_drops_them() {
+async fn a_restart_keeps_the_nonces_a_reboot_drops_them() {
     let s = Swarm::new("outage_path = false");
     let key = signer();
     let validity = Duration::from_secs(60);
-    let seq = s.now_wall_seq();
-    s.role().notice(seq).unwrap();
-    let proof = RoleProof { answer: s.answer("node-a", Some("node-a"), 2, seq, validity), promises: vec![] };
+    let proof = RoleProof { answer: s.round(&s.role(), Some("node-a"), 2, validity), promises: vec![] };
     // Restart: a new BrokerRole reads the state.
     assert!(policy(Some(s.role())).handle(&key, 501, Some(77), &submit(Some(proof.clone()))).await.is_ok());
     // Reboot.
     s.clock.reboot("boot-2", Duration::from_secs(30), Duration::from_secs(60));
     let after = s.role();
-    assert!(policy(Some(after.clone())).handle(&key, 501, Some(77), &submit(Some(proof))).await.is_err());
-    assert!(after.notice(seq).is_err(), "the old report cannot be noticed again");
-    let seq2 = s.now_wall_seq();
-    after.notice(seq2).unwrap();
-    assert!(policy(Some(after)).handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.answer("node-a", Some("node-a"), 2, seq2, validity), promises: vec![] }))).await.is_ok());
-    // A lost state file: reports sent before the start cannot be noticed.
+    let e = policy(Some(after.clone())).handle(&key, 501, Some(77), &submit(Some(proof.clone()))).await.unwrap_err();
+    assert!(format!("{e:#}").contains("did not issue"), "{e:#}");
+    assert!(policy(Some(after.clone())).handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.round(&after, Some("node-a"), 2, validity), promises: vec![] }))).await.is_ok());
+    // A lost state file: nothing issued before the start counts.
     std::fs::remove_file(s.state()).unwrap();
-    s.clock.advance(Duration::from_secs(1));
     let fresh = s.role();
-    assert!(fresh.notice(seq2 + 1).is_err(), "a report from before the broker's start");
-    s.clock.advance(Duration::from_secs(1));
-    assert!(fresh.notice(s.now_wall_seq()).is_ok());
-    // A far-future number is refused (it would block every later notice).
-    assert!(fresh.notice(s.now_wall_seq() + 10 * 24 * 3600 * 1000).is_err());
+    assert!(policy(Some(fresh)).handle(&key, 501, Some(77), &submit(Some(proof))).await.is_err());
+    // A state file of the notice format (format 1): its highest term stays.
+    std::fs::write(s.state(), r#"{"format":1,"boot_id":"boot-2","highest_term":9,"highest_noticed":5,"notices":[[5,1]],"promise_requests":[]}"#).unwrap();
+    let old = s.role();
+    let e = policy(Some(old.clone())).handle(&key, 501, Some(77), &submit(Some(RoleProof { answer: s.round(&old, Some("node-a"), 8, validity), promises: vec![] }))).await.unwrap_err();
+    assert!(format!("{e:#}").contains("lower than the highest term seen, 9"), "{e:#}");
+    // L3: the state file cannot be written; the nonce is refused and not
+    // kept in memory either.
+    let dir = tempfile::tempdir().unwrap();
+    let ro = dir.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    let r = BrokerRole::with(s.local(), ro.join(STATE_FILE_NAME), Arc::new(s.clock.clone())).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(r.issue_nonce().is_err(), "the save fails");
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let before = std::fs::read(ro.join(STATE_FILE_NAME)).unwrap();
+    let n = r.issue_nonce().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(ro.join(STATE_FILE_NAME)).unwrap()).unwrap();
+    assert_eq!(saved["nonces"].as_array().unwrap().len(), 1, "only the nonce whose save succeeded: {saved}");
+    assert_eq!(saved["nonces"][0]["nonce"], n.as_str());
+    assert_ne!(before, std::fs::read(ro.join(STATE_FILE_NAME)).unwrap());
 }
 
+const STATE_FILE_NAME: &str = crate::node::signer_role::STATE_FILE;
+
 /// With `[swarm]` off in the broker's own copy there is no role check (as
-/// before the swarm); a notice is refused with a reason.
+/// before the swarm); a nonce is refused with a reason.
 #[tokio::test]
 async fn swarm_off_in_the_brokers_copy_signs_as_before() {
     let config = tempfile::tempdir().unwrap();
@@ -304,11 +358,12 @@ async fn swarm_off_in_the_brokers_copy_signs_as_before() {
     assert!(role.is_none());
     let p = policy(None);
     assert!(p.handle(&signer(), 501, Some(77), &submit(None)).await.is_ok());
-    assert!(p.notice(501, 5).is_err());
+    assert!(p.issue_nonce(501).is_err());
 }
 
-/// Over the socket: a report notice, then a primary-only request whose
-/// proof the client attaches from the workspace.
+/// Over the socket: a report nonce, then a primary-only request whose
+/// proof the client attaches from the workspace. An older reporter's
+/// notice is refused by name (review M1: the older side fails closed).
 #[tokio::test]
 async fn over_the_socket_the_client_attaches_the_proof() {
     let s = Swarm::new("outage_path = false");
@@ -322,12 +377,13 @@ async fn over_the_socket_the_client_attaches_the_proof() {
     let pol = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: Some(role) });
     let l = bind(&path).unwrap();
     tokio::spawn(serve(l, Arc::new(signer()), pol));
-    let seq = s.now_wall_seq();
     let p2 = path.clone();
-    tokio::task::spawn_blocking(move || crate::node::signer_role::send_report_notice(&p2, seq)).await.unwrap().unwrap();
+    let nonce = tokio::task::spawn_blocking(move || crate::node::signer_role::request_nonce(&p2)).await.unwrap().unwrap();
+    assert!(crate::node::signer_role::valid_nonce(&nonce), "{nonce}");
+    let seq = s.now_wall_seq();
     let stored = crate::swarm::role::StoredAnswer {
         format: crate::swarm::role::ANSWER_FORMAT,
-        answer: s.answer("node-a", Some("node-a"), 1, seq, Duration::from_secs(60)),
+        answer: s.answer_n("node-a", Some("node-a"), 1, seq, Duration::from_secs(60), Some(&nonce)),
         sent_at_boot_ms: 0,
         boot_id: "b".into(),
         sent_at_wall: 0,
@@ -339,8 +395,21 @@ async fn over_the_socket_the_client_attaches_the_proof() {
     crate::swarm::role::store(&ws, &stored).unwrap();
     let without = Broker { socket: path.clone(), require_other_uid: false, workspace: None };
     assert!(without.sign(&submit(None)).await.is_err(), "no workspace, no proof");
-    let with = Broker { socket: path, require_other_uid: false, workspace: Some(ws) };
+    let with = Broker { socket: path.clone(), require_other_uid: false, workspace: Some(ws) };
     with.sign(&submit(None)).await.expect("the proof attached by the client");
+    // A reporter of the build before (a report notice).
+    let p3 = path.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, Write};
+        let c = std::os::unix::net::UnixStream::connect(&p3).unwrap();
+        (&c).write_all(b"{\"report_notice\":{\"seq\":5}}\n").unwrap();
+        let mut out = String::new();
+        std::io::BufReader::new(&c).read_line(&mut out).unwrap();
+        out
+    })
+    .await
+    .unwrap();
+    assert!(reply.contains("replaced by report nonces") && reply.contains("older build"), "{reply}");
 }
 
 /// The data clone's candidate (F-B, M2 kept): the request passes the kept
@@ -407,4 +476,64 @@ async fn over_the_socket_the_client_passes_the_candidate() {
     };
     assert!(Broker { socket: path.clone(), require_other_uid: false, workspace: None }.sign(&req).await.is_err());
     Broker { socket: path, require_other_uid: false, workspace: Some(ws) }.sign(&req).await.expect("the candidate passed");
+}
+
+/// Review L1: a client that sends its request a byte at a time is cut off
+/// at the read limit (the reading thread ends with it); a request that
+/// passes more than one descriptor gets no answer; a candidate larger than
+/// the bound is refused before it is hashed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l1_slow_clients_extra_descriptors_and_huge_candidates_are_refused() {
+    use std::io::{Read, Write};
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    let path = ws.join("signer.sock");
+    let pol = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger: Arc::new(SqliteLedger { path: ws.join("memory/tasks.db") }), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN, role: None });
+    tokio::spawn(serve(bind(&path).unwrap(), Arc::new(signer()), pol));
+    let p = path.clone();
+    let slow = tokio::task::spawn_blocking(move || {
+        let c = std::os::unix::net::UnixStream::connect(&p).unwrap();
+        let started = std::time::Instant::now();
+        // One byte every 500 ms, never a newline: before the fix each read
+        // had its own 10 s limit, so this went on for minutes.
+        loop {
+            if (&c).write_all(b"x").is_err() || started.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        started.elapsed()
+    })
+    .await
+    .unwrap();
+    assert!(slow < Duration::from_secs(8), "the slow client was cut off at the read limit: {slow:?}");
+    // Two descriptors with the request line: no answer, the connection closes.
+    let p = path.clone();
+    let got = tokio::task::spawn_blocking(move || {
+        use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::os::fd::AsFd;
+        let c = std::os::unix::net::UnixStream::connect(&p).unwrap();
+        let (f1, f2) = (std::fs::File::open("/dev/null").unwrap(), std::fs::File::open("/dev/null").unwrap());
+        let fds = [f1.as_fd(), f2.as_fd()];
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        control.push(SendAncillaryMessage::ScmRights(&fds));
+        sendmsg(&c, &[std::io::IoSlice::new(b"{}\n")], &mut control, SendFlags::empty()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut out = Vec::new();
+        let _ = (&c).read_to_end(&mut out);
+        out
+    })
+    .await
+    .unwrap();
+    assert!(got.is_empty(), "no answer: {}", String::from_utf8_lossy(&got));
+    // A sparse candidate above the bound.
+    let cand = ws.join("memory/swarm/sent/homelab/candidate/tasks.db");
+    std::fs::create_dir_all(cand.parent().unwrap()).unwrap();
+    let f = std::fs::File::create(&cand).unwrap();
+    f.set_len(MAX_CANDIDATE_BYTES + 1).unwrap();
+    let f = std::fs::File::open(&cand).unwrap();
+    let e = check_candidate(&f, &cand, current_uid(), &"a".repeat(64)).unwrap_err();
+    assert!(format!("{e:#}").contains("larger than"), "{e:#}");
 }

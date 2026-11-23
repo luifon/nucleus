@@ -77,6 +77,9 @@ struct Reply {
     signed: Option<Signed>,
     #[serde(default)]
     error: Option<String>,
+    /// A report nonce (review M1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonce: Option<String>,
 }
 
 /// Signs node requests for the client.
@@ -105,6 +108,9 @@ fn sign_now(key: &Signer, req: &SignRequest) -> Signed {
 }
 
 const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The time a request line has to arrive whole (review L1), inside
+/// [`BROKER_TIMEOUT`] so the answer can still be written.
+const READ_LIMIT: Duration = Duration::from_secs(5);
 /// Largest request line: a body is at most `server::MAX_BODY_BYTES`.
 const MAX_LINE: usize = super::server::MAX_BODY_BYTES * 2 + 4096;
 
@@ -143,32 +149,53 @@ fn send_with_fd(s: &std::os::unix::net::UnixStream, data: &[u8], fd: Option<&std
     w.write_all(rest)
 }
 
-/// Read one line from `s` (at most `max` bytes), keeping the descriptors
-/// passed with it (at most one is used; the rest are closed).
-fn recv_line_with_fds(s: &std::os::unix::net::UnixStream, max: usize) -> std::io::Result<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
+/// Read one line from `s` (at most `max` bytes) before `deadline`, with
+/// at most one descriptor passed in it (review L1): the line must arrive
+/// whole before the deadline (one wall-clock limit for the whole read, so
+/// a client sending a byte at a time cannot keep the reading thread), and
+/// a second descriptor ends the read with an error (each one is closed as
+/// it arrives, so none build up).
+fn recv_line_with_fds(s: &std::os::unix::net::UnixStream, max: usize, deadline: std::time::Instant) -> std::io::Result<(Vec<u8>, Option<std::os::fd::OwnedFd>)> {
     use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
     let mut line = Vec::new();
-    let mut fds = Vec::new();
+    let mut passed: Option<std::os::fd::OwnedFd> = None;
     let mut buf = vec![0u8; 64 * 1024];
     #[cfg(target_os = "linux")]
     let flags = RecvFlags::CMSG_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let flags = RecvFlags::empty();
     loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the request line did not arrive within the broker's time limit"));
+        }
+        s.set_read_timeout(Some(left))?;
         let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let got = recvmsg(s, &mut [std::io::IoSliceMut::new(&mut buf)], &mut control, flags)?;
+        let mut extra = false;
         for m in control.drain() {
             if let RecvAncillaryMessage::ScmRights(r) = m {
-                fds.extend(r);
+                for fd in r {
+                    if passed.is_none() {
+                        passed = Some(fd);
+                    } else {
+                        // Closed here, at once.
+                        drop(fd);
+                        extra = true;
+                    }
+                }
             }
         }
+        if extra {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the request passed more than one descriptor"));
+        }
         if got.bytes == 0 {
-            return Ok((line, fds));
+            return Ok((line, passed));
         }
         line.extend_from_slice(&buf[..got.bytes]);
         if line.contains(&b'\n') || line.len() > max {
-            return Ok((line, fds));
+            return Ok((line, passed));
         }
     }
 }
@@ -198,6 +225,20 @@ fn path_of_fd(f: &std::fs::File) -> Result<PathBuf> {
 /// `expected`, a regular file of `owner` with one link, and its content
 /// hash (read through the descriptor) is `sha256`.
 pub fn check_candidate(f: &std::fs::File, expected: &Path, owner: u32, sha256: &str) -> Result<()> {
+    check_candidate_until(f, expected, owner, sha256, std::time::Instant::now() + BROKER_TIMEOUT)
+}
+
+/// The largest candidate the broker hashes (review L1): far above any
+/// shared database (the largest is a few MB), far below what would keep a
+/// reading thread for long.
+pub const MAX_CANDIDATE_BYTES: u64 = 2 << 30;
+
+/// [`check_candidate`] with the hash ending at `deadline` (review L1): the
+/// candidate must be on the file system of `memory/` (a mount in its
+/// place, such as a FUSE file system that never answers, is refused before
+/// anything is read), at most [`MAX_CANDIDATE_BYTES`], and hashed before
+/// the deadline.
+pub fn check_candidate_until(f: &std::fs::File, expected: &Path, owner: u32, sha256: &str, deadline: std::time::Instant) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
     let at = path_of_fd(f).context("naming the passed candidate")?;
@@ -208,9 +249,26 @@ pub fn check_candidate(f: &std::fs::File, expected: &Path, owner: u32, sha256: &
     if !m.is_file() || m.uid() != owner || m.nlink() != 1 {
         bail!("the passed candidate is not a regular file of the workspace user with one link");
     }
+    let memory = expected.ancestors().find(|a| a.file_name().is_some_and(|n| n == "memory")).context("the candidate is not under memory/")?;
+    let mem = std::fs::metadata(memory).context("reading memory/")?;
+    if mem.dev() != m.dev() {
+        bail!("the passed candidate is not on the file system of memory/ (a mount in its place)");
+    }
+    if m.len() > MAX_CANDIDATE_BYTES {
+        bail!("the passed candidate is larger than {MAX_CANDIDATE_BYTES} bytes");
+    }
+    struct Until<'a>(&'a std::fs::File, std::time::Instant);
+    impl std::io::Read for Until<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::time::Instant::now() > self.1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the candidate's hash did not end within the broker's time limit"));
+            }
+            (&*self.0).read(buf)
+        }
+    }
     let mut r = f;
     r.seek(SeekFrom::Start(0))?;
-    if crate::swarm::receive::content_sha256_of(&mut r)? != sha256 {
+    if crate::swarm::receive::content_sha256_of(&mut Until(f, deadline))? != sha256 {
         bail!("the candidate's content hash is not the request's");
     }
     Ok(())
@@ -849,13 +907,13 @@ impl BrokerPolicy {
         self.handle_with(key, uid, pid, req, None).await
     }
 
-    /// A report's notice from `uid` (F-B).
-    pub fn notice(&self, uid: u32, seq: u64) -> Result<()> {
+    /// A report nonce for `uid` (review M1).
+    pub fn issue_nonce(&self, uid: u32) -> Result<String> {
         if uid != self.client_uid {
-            bail!("uid {uid} may not send report notices");
+            bail!("uid {uid} may not ask for report nonces");
         }
-        let Some(role) = &self.role else { bail!("the broker's own [swarm] is off: no report notices are kept") };
-        role.notice(seq).map_err(anyhow::Error::msg)
+        let Some(role) = &self.role else { bail!("the broker's own [swarm] is off: it issues no report nonces") };
+        role.issue_nonce().map_err(anyhow::Error::msg)
     }
 
     /// [`Self::handle`] with the descriptor passed with the request, if any
@@ -888,10 +946,12 @@ impl BrokerPolicy {
         // ADR-049 S7, F-B: a worker signs nothing only the primary may ask
         // for, whatever its task ledger (a replica) shows; the broker
         // verifies the role from the request's proof itself.
+        let mut proven_term = None;
         if let Some(role) = &self.role {
             if r.primary_only() {
-                if let Err(why) = role.verify(req.role_proof.as_ref()) {
-                    bail!("this node is not the primary now ({why}): {} {} is signed only on the primary", req.method, req.path);
+                match role.verify(req.role_proof.as_ref()) {
+                    Ok(t) => proven_term = Some(t),
+                    Err(why) => bail!("this node is not the primary now ({why}): {} {} is signed only on the primary", req.method, req.path),
                 }
             }
         }
@@ -934,12 +994,18 @@ impl BrokerPolicy {
         // the request passed (the broker reads no workspace file itself).
         if matches!(r, Route::SwarmClone) {
             let cr: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
+            // Review M1, related gap: the clone's term is the term the
+            // proof showed.
+            if let Some(term) = proven_term {
+                anyhow::ensure!(cr.term == term, "the clone request's term {} is not the term of the proof of the role, {term}", cr.term);
+            }
             let Some(expected) = self.ledger.candidate_path(&req.target, &cr.db) else {
                 bail!("{} for {} has no candidate this broker can check", cr.db, req.target);
             };
             let Some(f) = passed else { bail!("{} for {}: the request passed no candidate", cr.db, req.target) };
             let (owner, sha) = (self.client_uid, cr.sha256.clone());
-            tokio::task::spawn_blocking(move || check_candidate(&f, &expected, owner, &sha))
+            let deadline = std::time::Instant::now() + READ_LIMIT;
+            tokio::task::spawn_blocking(move || check_candidate_until(&f, &expected, owner, &sha, deadline))
                 .await?
                 .with_context(|| format!("{} for {} is not the candidate the swarm-clone job keeps", cr.db, req.target))?;
         }
@@ -999,11 +1065,20 @@ pub async fn serve(listener: tokio::net::UnixListener, key: Arc<Signer>, policy:
     }
 }
 
-/// A report's notice line (F-B): `{"report_notice":{"seq":N}}`.
+/// A report nonce request line (review M1): `{"report_nonce":{}}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NoticeLine {
-    report_notice: super::signer_role::ReportNotice,
+struct NonceLine {
+    #[allow(dead_code)]
+    report_nonce: super::signer_role::NonceRequest,
+}
+
+/// The report notice line of builds before review M1
+/// (`{"report_notice":{"seq":N}}`), only to refuse it by name.
+#[derive(Deserialize)]
+struct OldNoticeLine {
+    #[allow(dead_code)]
+    report_notice: serde_json::Value,
 }
 
 async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
@@ -1024,33 +1099,44 @@ async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
     };
     let s = Arc::new(s);
     let reader = s.clone();
-    let read = tokio::task::spawn_blocking(move || recv_line_with_fds(&reader, MAX_LINE)).await;
-    let (line, mut fds) = match read {
+    // Review L1: the blocking read ends by its own deadline (inside the
+    // caller's timeout), so a slow client never keeps a pool thread.
+    let deadline = std::time::Instant::now() + READ_LIMIT;
+    let read = tokio::task::spawn_blocking(move || recv_line_with_fds(&reader, MAX_LINE, deadline)).await;
+    let (line, passed) = match read {
         Ok(Ok(v)) => v,
-        _ => return,
+        Ok(Err(e)) => {
+            tracing::warn!(uid, pid, err = %e, "signer: the request was not read");
+            return;
+        }
+        Err(_) => return,
     };
-    // At most one descriptor is used: the first.
-    let passed = if fds.is_empty() { None } else { Some(std::fs::File::from(fds.remove(0))) };
-    drop(fds);
+    let passed = passed.map(std::fs::File::from);
     let line = String::from_utf8_lossy(&line[..line.len().min(MAX_LINE)]).into_owned();
-    let reply = if let Ok(n) = serde_json::from_str::<NoticeLine>(line.trim()) {
-        match policy.notice(uid, n.report_notice.seq) {
-            Ok(()) => Reply { signed: None, error: None },
+    let reply = if serde_json::from_str::<NonceLine>(line.trim()).is_ok() {
+        match policy.issue_nonce(uid) {
+            Ok(n) => Reply { signed: None, error: None, nonce: Some(n) },
             Err(e) => {
-                tracing::warn!(uid, seq = n.report_notice.seq, err = %format!("{e:#}"), "signer: report notice refused");
-                Reply { signed: None, error: Some(format!("{e:#}")) }
+                tracing::error!(uid, err = %format!("{e:#}"), "signer: report nonce refused");
+                Reply { signed: None, error: Some(format!("{e:#}")), nonce: None }
             }
         }
+    } else if serde_json::from_str::<OldNoticeLine>(line.trim()).is_ok() {
+        // Review M1: an older reporter's notice is refused by name (fail
+        // closed): its reports carry no nonce, so no answer to them counts.
+        let e = "report notices were replaced by report nonces: the reporter is of an older build than this broker; restart it with this build";
+        tracing::error!(uid, "signer: {e}");
+        Reply { signed: None, error: Some(e.into()), nonce: None }
     } else { match serde_json::from_str::<SignRequest>(line.trim()).context("not a signature request") {
-        Err(e) => Reply { signed: None, error: Some(format!("{e:#}")) },
+        Err(e) => Reply { signed: None, error: Some(format!("{e:#}")), nonce: None },
         Ok(req) => match policy.handle_with(key, uid, pid, &req, passed).await {
             Ok(signed) => {
                 tracing::info!(uid, pid, target = %req.target, method = %req.method, path = %req.path, task = ?req.task_id, "signer: signed");
-                Reply { signed: Some(signed), error: None }
+                Reply { signed: Some(signed), error: None, nonce: None }
             }
             Err(e) => {
                 tracing::warn!(uid, pid, target = %req.target, method = %req.method, path = %req.path, task = ?req.task_id, err = %format!("{e:#}"), "signer: refused");
-                Reply { signed: None, error: Some(format!("{e:#}")) }
+                Reply { signed: None, error: Some(format!("{e:#}")), nonce: None }
             }
         },
     } };

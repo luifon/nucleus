@@ -62,6 +62,7 @@ fn answer_now(ws: &Path, kd: &SigningKey, to: &str, primary: Option<&str>, term:
         nodes: vec![],
         as_of_wall: 0,
         note: None,
+        broker_nonce: None,
     };
     role::store(
         ws,

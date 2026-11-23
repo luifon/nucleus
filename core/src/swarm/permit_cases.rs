@@ -158,6 +158,7 @@ impl Gen {
             nodes: vec![NodeKey { name: "node-a".into(), public_key: "a".into() }, NodeKey { name: "node-b".into(), public_key: "b".into() }],
             as_of_wall: 0,
             note: None,
+            broker_nonce: None,
         }
     }
     /// The stored answer `a` signed by `key`, sent `ago_ms` before NOW.

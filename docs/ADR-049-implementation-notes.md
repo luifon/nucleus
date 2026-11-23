@@ -14474,15 +14474,17 @@ workspace process) attaches a `role_proof`: the stored answer exactly as
 the decider signed it, and, on the outage path, the latest counted promise
 reply of every other node (stored signed in `outage.json` from now on).
 
-**What the broker records itself.**
-- A *report notice* (`{"report_notice":{"seq":N}}` on the socket, from the
-  workspace uid only): the reporter sends it immediately before it sends
-  report `N` to the decider (after taking the number; a failed notice is
-  logged and the report still goes). The broker records `N` with its own
-  clock reading `n_N`, only when `N` is above the highest number noticed so
-  far and at most one day ahead of its wall clock (report numbers follow
-  the wall clock in milliseconds; the bound only stops a far-future number
-  from blocking later notices). It keeps the last 64 notices of this boot.
+**What the broker records itself** (since the review of these fixes, M1;
+the first form used report *notices*, see "Correction" below).
+- A *report nonce* (`{"report_nonce":{}}` on the socket, from the
+  workspace uid only; the broker answers `{"nonce":"<32 hex>"}`): the
+  reporter asks for one immediately before it builds each report. The
+  broker makes it from 128 random bits and records it with its own clock
+  reading `n` at the issue; it keeps the newest 64 of this boot. The report
+  carries it (`Report::broker_nonce`), and the decider's signed answer
+  echoes it (`Answer::broker_nonce`). A failed request is logged and the
+  report goes without a nonce (the broker then refuses its answer as a
+  proof).
 - A *promise request record*: when it signs a `SwarmPromise` request, the
   target, the request's nonce and term, and its clock reading `s_i` at
   signing (last 64 of this boot).
@@ -14490,9 +14492,12 @@ reply of every other node (stored signed in `outage.json` from now on).
 **What the broker verifies** (with `[swarm] enabled` in its own copy):
 1. the answer opens with `decider_key` under this instance kind's domain;
 2. `to` and `primary` are this node's `[nodes] name`;
-3. its term is not below the highest term the broker has stored (a higher
-   one is stored);
-4. a notice of the answer's `seq` exists in this boot, at `n`;
+3. its term is not below the highest term the broker has stored;
+4. it echoes a nonce this broker issued in this boot, issued at `n`; the
+   first answer verified with a nonce binds it (the SHA-256 of the
+   answer's body): a different answer echoing the same nonce is refused
+   (single use), the same answer may be shown again within its validity
+   (every primary-only request of that report interval carries it);
 5. normal case: `now + send_margin < n + validity`;
 6. decision B (otherwise, with `outage_path` on): every other node of the
    answer's list has a promise reply that opens with that node's key from
@@ -14502,34 +14507,74 @@ reply of every other node (stored signed in `outage.json` from now on).
    this boot at `s_i >= n`. Then `E = min(s_i + min(promised, promise_for)
    - promise_grace)`, and the request is signed when `now + send_margin <
    E`.
+The higher term is stored only after checks 1–4 pass; a new state is saved
+first and only then replaces the state in memory (review L3). A data clone
+request must also name the term the proof showed (review M1, related gap).
 
 Anything else is refused with "this node is not the primary now (<reason>)".
 
-**Why this freshness is safe.** The notice precedes the send, so `n` is at
-most the node's own send time and `n + validity` is at most the node's own
-`until`, which is the time the decider waits out before it names another
-node. An answer held back by anything does not gain time: its window starts
-at its report's notice, not when the broker first sees it. An answer whose
-report was never noticed is refused, and a notice of an old number is
-refused (not above the highest). A notice of a future number only makes a
-later answer's window start earlier (shorter). A promise's `s_i` is the
-broker's signing time, before the request leaves, so `s_i + L` is at most
-what the peer promised on its own clock (the same bound as `outage.rs`).
-"First sight" (the time the broker first sees an answer) was not taken: a
-process of the workspace user that withholds a series of answers of one
-term could show them one by one after a role switch, each with a fresh
-validity.
+**Why this freshness is safe.** The nonce is made by the broker, at random,
+before the report exists; the decider signs an answer that contains it; so
+every answer the broker accepts was signed after `n`, and `n + validity` is
+at most the decider's own bound for that answer (it counts the validity
+from the node's send, which is after `n`). No process can make an answer
+older than the broker's knowledge of it: holding an answer back only uses
+up its window. A nonce asked for after the role switched is in no answer
+naming this node, because the decider then answers with the current role.
+A promise's `s_i` is the broker's signing time, before the request leaves,
+so `s_i + L` is at most what the peer promised on its own clock.
 
-**At a broker restart.** Same boot: the state file is read; the notices and
+**Correction (review M1).** The first form of this fix (c0c070c) recorded a
+*notice* of the report's number, sent by the reporter before the report.
+These notes then claimed that a workspace-user process "cannot get a
+primary-only request signed on a worker". That was false: the same user
+controls the reporter, so it could sign reports with the report key,
+collect the decider's answers while the node was primary, send no notices,
+wait for the role to move, and then send the notices one at a time, giving
+each stored answer a fresh window on a node that was no longer primary
+(about N×validity for N stored answers). The peers' own checks (a node
+daemon accepts placements only from the primary its own answer names)
+refused in practice, so it broke a defence layer, not the system. Nonces
+close it by cause; the test
+`node::signer::role_proof_tests::m1_answers_kept_while_primary_give_nothing_after_the_switch`
+shows ten answers kept while primary and shown hours later, with fresh
+nonces asked for, all refused.
+
+**On the wire (review M1).** Two optional fields, no new signature domain:
+`Report::broker_nonce` and `Answer::broker_nonce` (32 lowercase hex digits;
+the decider refuses a report whose nonce has another form as malformed).
+Older peers ignore an unknown field and omit an absent one, so nothing that
+worked stops parsing; each older side fails closed and says why:
+- an older decider answers without the nonce: the reporter logs "the
+  decider's answer echoes no broker nonce (a decider of an older build)",
+  stores the answer for its own gate, and the broker refuses it as a proof
+  ("echoes no nonce of this broker (a decider of an older build …: upgrade
+  the decider)"); upgrade the decider before the nodes;
+- an older broker (the root-owned copy `setup-signer-user.sh` installed)
+  reads the nonce request as a signature request and refuses it: the
+  reporter logs "the signer broker issues no report nonces (it is of an
+  older build …); install this build for it with
+  tools/deploy/setup-signer-user.sh --apply"; the report goes without a
+  nonce and primary-only signing stops until then;
+- an older reporter sends a notice: this broker refuses it by name ("report
+  notices were replaced by report nonces: the reporter is of an older
+  build …"), and no answer of its reports counts;
+- a newer decider with an older node echoes nothing (the report had no
+  nonce); node-to-node messages (promises, clones, forwards) are unchanged,
+  so two nodes on different builds talk as before, and each node's own
+  broker decides only for itself.
+The broker's state file is format 2 (nonces); a format-1 file (notices)
+keeps only its highest term.
+
+**At a broker restart.** Same boot: the state file is read; the nonces and
 promise records keep their clock readings (the sleep-counting clock goes
-on), so nothing changes. After a reboot (the boot identity differs): the
-notices and promise records are dropped, the highest term and the highest
-noticed number are kept, so primary-only requests are refused until the
-next report's notice and answer (at most one `report_every`); an answer of
-a report from before the reboot cannot be noticed again. A missing or
-unreadable state file starts empty with the highest noticed number set to
-the broker's wall clock in milliseconds at its start, so no report sent
-before it can be noticed.
+on). After a reboot (the boot identity differs): they are dropped and the
+highest term is kept, so primary-only requests are refused until the next
+report's answer (at most one `report_every`). A missing or unreadable
+state file starts empty: no nonce issued before the start is known, so no
+earlier answer counts. Review L2 (a far-future notice blocking signing for
+a day, across reboots) is gone with the notices: nothing a client sends
+moves a bound the broker keeps.
 
 **With the swarm off** (in the broker's copy): no role check, as before the
 swarm. With the swarm on in the copy and off in the workspace (or the other
@@ -14543,43 +14588,56 @@ line (`SCM_RIGHTS`). The broker asks the kernel for the descriptor's path
 (Linux `/proc/self/fd/<n>`, macOS `F_GETPATH`) and requires exactly
 `<workspace>/memory/swarm/sent/<target>/candidate/<db>` (the workspace from
 its own configuration), a regular file owned by the workspace uid with one
-link, and computes `content_sha256` through the descriptor: it must be the
-request's hash. Why this is as safe as the record it replaces: the record
-and the file sat in the same place sessions cannot write (the sandbox
-denies `memory/swarm` and `swarm.db`); the path comes from the kernel and
-the content is read by the broker, so a file made elsewhere, a link or a
+link, on the file system of `memory/` (a mount in its place, such as a
+FUSE file system, is refused before anything is read; review L1), at most
+`MAX_CANDIDATE_BYTES` (2 GiB), and computes `content_sha256` through the
+descriptor before a deadline: it must be the request's hash. The record and
+the file sat in the same place sessions cannot write (the sandbox denies
+`memory/swarm` and `swarm.db`); the path comes from the kernel and the
+content is read by the broker, so a file made elsewhere, a link or a
 renamed file does not match; the receiver still installs only that hash.
-The sender job still records the candidate in `swarm.db` for its own
-bookkeeping.
 
-**Attack cases the broker refuses.**
-- *Replay of an old answer after a role switch:* its report's notice is
-  older than its validity (refused as expired); after a reboot its number
-  cannot be noticed again; a lower term is refused.
-- *An answer for another node, or naming another primary:* refused (`to`,
-  `primary`).
-- *A forged promise:* it must verify with the key the decider's signed list
-  gives that node, and echo the nonce of a request this broker signed for
-  that term; an old promise has an old `s_i` (its end has passed).
-- *A request from a session in the workspace:* a sandboxed session cannot
-  open a Unix socket on this Linux (seccomp, run i.5 above), so it never
-  reaches the broker. Anything that does reach it gets only what the node
-  is: the proof shows the node's role, not who asks; the route's own checks
-  (the task ledger, the candidate descriptor) decide the caller.
+**The socket (review L1).** A request line must arrive whole within 5 s
+(one wall-clock limit for the whole read, inside the 10 s request limit),
+so a client that sends a byte at a time no longer keeps a blocking thread;
+at most one descriptor may be passed (each further one is closed as it
+arrives and the request is dropped without an answer). Test:
+`node::signer::role_proof_tests::l1_slow_clients_extra_descriptors_and_huge_candidates_are_refused`.
 
-**What stays possible for something that runs as the workspace user.** On
-the primary, while it is primary, it can get primary-only requests signed
-within the route checks, which trust `tasks.db`, a file this user can write
-(the ADR-047 residual, unchanged). It cannot extend the primary's window
-beyond the node's own `until`, and cannot get a primary-only request signed
-on a worker. It can stop the role proof from working (withhold notices,
-stop the reporter, send far-future notices that shorten windows): a denial
-of service, not a wrong signature. It can send reports itself with the
-reporter key (readable by this user); the decider still decides the role.
-Seen while designing, not changed here: the broker's process-tree check of
-a forwarded command (`statement_matches_origin`) cannot read another
-user's process environments, so every workspace process looks detached or
-terminal to it; that check is not a boundary.
+**Session inventory under decision B (review L4).** Intended: on the outage
+path the node is the primary (the promises are the decision), so the
+session-inventory routes are signed there as they are on the answer; peers
+still check `answer.term == highest_term && primary == caller`.
+
+**What a process of the workspace user can still do.** On the primary,
+while it is primary: get primary-only requests signed within the route
+checks, which trust `tasks.db`, a file this user writes (the ADR-047
+residual, unchanged), and get a clone signed of any content it writes into
+the candidate path (the receiver installs that hash; as before, when the
+`swarm.db` record was writable by the same user). It can send reports
+itself with the report key (readable by this user); the decider still
+decides the role, and each answer counts from a nonce the broker issued
+before it. It can stop the role proof from working (ask for nonces until
+the reporter's is evicted, stop the reporter, withhold answers): a denial
+of service, not a wrong signature. It **cannot** obtain a primary-only
+signature on a node that is not the primary now: an answer naming this node
+was signed by the decider after a nonce the broker issued, and its window
+ends `validity` after that issue, which is no later than the decider's own
+bound before it names another node. Seen while designing, not changed: the
+broker's process-tree check of a forwarded command
+(`statement_matches_origin`) cannot read another user's process
+environments, so every workspace process looks detached or terminal to it;
+that check is not a boundary. Review nit-2: a stored answer the client
+cannot read is now logged on the client side, not only seen by the broker
+as "no proof".
+
+Tests: `node::signer::role_proof_tests` (`the_answer_counts_from_its_nonces_issue`,
+`m1_answers_kept_while_primary_give_nothing_after_the_switch`,
+`decision_b_rests_on_promises_to_requests_the_broker_signed`,
+`a_restart_keeps_the_nonces_a_reboot_drops_them` (with L3: a failed save
+keeps no nonce), `over_the_socket_the_client_attaches_the_proof` (with an
+older reporter's notice refused by name)),
+`decider::server::tests::the_answer_echoes_the_reports_broker_nonce`.
 
 ### The broker keeps its access to tasks.db's log files (F-C)
 

@@ -50,6 +50,7 @@ fn primary() -> tempfile::TempDir {
         nodes: vec![NodeKey { name: "homelab".into(), public_key: "k".into() }],
         as_of_wall: 0,
         note: None,
+        broker_nonce: None,
     };
     let stored = nucleus_core::swarm::role::StoredAnswer {
         format: nucleus_core::swarm::role::ANSWER_FORMAT,

@@ -76,6 +76,7 @@ impl Node {
             clone: CloneInfo::default(),
             want_validity_ms: self.want.get(),
             reconciling: None,
+            broker_nonce: None,
         };
         wire::seal(&self.key, &r)
     }
@@ -1532,4 +1533,25 @@ async fn f3_an_incomplete_saved_hold_uses_the_same_full_bound_as_naming() {
     .await
     .unwrap();
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Review M1: the answer echoes the report's broker nonce exactly; a
+/// report without one gets an answer without one; a nonce that is not 32
+/// lowercase hex digits makes the report malformed.
+#[test]
+fn the_answer_echoes_the_reports_broker_nonce() {
+    let mut f = fixture();
+    let d = f.start();
+    let with = |n: Option<&str>, seq: u64| {
+        let r: Report = serde_json::from_str(&f.a.report_with(&f.clock, true, seq, None).body).unwrap();
+        wire::seal(&f.a.key, &Report { broker_nonce: n.map(String::from), ..r })
+    };
+    let n = "0123456789abcdef0123456789abcdef";
+    let a = f.answer(&d.report(&with(Some(n), 1)).unwrap());
+    assert_eq!(a.broker_nonce.as_deref(), Some(n));
+    let a = f.answer(&d.report(&with(None, 2)).unwrap());
+    assert_eq!(a.broker_nonce, None);
+    for bad in ["0123", "0123456789ABCDEF0123456789ABCDEF", "g123456789abcdef0123456789abcdef"] {
+        assert!(d.report(&with(Some(bad), 3)).is_err(), "{bad}");
+    }
 }

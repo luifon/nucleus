@@ -252,6 +252,7 @@ fn on_a_worker_the_operators_session_forwards_and_a_nucleus_session_does_not() {
         nodes: vec![],
         as_of_wall: 0,
         note: None,
+        broker_nonce: None,
     };
     nucleus_core::swarm::role::store(
         &ws,

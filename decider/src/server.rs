@@ -258,6 +258,7 @@ impl Decider {
             || r.operator.return_id.as_ref().is_some_and(|s| {
                 s.len() > 96 || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             })
+            || r.broker_nonce.as_deref().is_some_and(|n| !wire::valid_broker_nonce(n))
         {
             return Err(Refusal::Malformed);
         }
@@ -515,6 +516,9 @@ impl Decider {
             nodes,
             as_of_wall: self.clock.wall_ms(),
             note,
+            // Review M1: the report's broker nonce, echoed, so the node's
+            // broker can count the answer from the nonce's issue.
+            broker_nonce: r.broker_nonce.clone(),
         };
         wire::seal(&self.key, &a)
     }

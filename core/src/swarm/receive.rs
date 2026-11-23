@@ -806,6 +806,7 @@ mod tests {
                 nodes: vec![],
                 as_of_wall: 0,
                 note: None,
+                broker_nonce: None,
             };
             let s = role::StoredAnswer {
                 format: role::ANSWER_FORMAT,
@@ -1046,6 +1047,7 @@ mod tests {
             nodes: vec![swarm_proto::wire::NodeKey { name: "node-w".into(), public_key: kpeer.public_key_b64() }],
             as_of_wall: 0,
             note: None,
+            broker_nonce: None,
         };
         let stored = role::StoredAnswer {
             format: role::ANSWER_FORMAT,

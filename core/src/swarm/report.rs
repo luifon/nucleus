@@ -240,6 +240,11 @@ impl Reporter<'_> {
                 Default::default()
             }
         };
+        // Review M1: the signer broker issues a nonce before the report
+        // exists; the report carries it and the decider's answer echoes it,
+        // so the broker counts the answer from the nonce's issue.
+        let ws = self.ws.clone();
+        let broker_nonce = tokio::task::spawn_blocking(move || crate::node::signer_role::nonce_for_workspace(&ws)).await.ok().flatten();
         let report = Report {
             operator,
             node: self.local.node.clone(),
@@ -253,11 +258,8 @@ impl Reporter<'_> {
             clone,
             want_validity_ms: super::long_act::wanted(&self.ws, self.clock),
             reconciling,
+            broker_nonce: broker_nonce.clone(),
         };
-        // F-B: the signer broker records this report's number on its own
-        // clock before the report leaves; an answer to it counts from there.
-        let ws = self.ws.clone();
-        let _ = tokio::task::spawn_blocking(move || crate::node::signer_role::notice_for_workspace(&ws, seq)).await;
         let boot_id = self.clock.boot_id();
         // The send time: the permit is measured from here (§6).
         let sent_at = self.clock.now();
@@ -265,7 +267,7 @@ impl Reporter<'_> {
         let result = self.transport.send(&wire::seal(&self.key, &report)).await;
         let outcome = match result {
             Err(word) => Round::Failed(word),
-            Ok(signed) => self.accept(signed, seq, sent_at, sent_at_wall, boot_id, stored.as_ref()),
+            Ok(signed) => self.accept(signed, seq, broker_nonce.as_deref(), sent_at, sent_at_wall, boot_id, stored.as_ref()),
         };
         match &outcome {
             Round::Stored { .. } => {
@@ -278,12 +280,23 @@ impl Reporter<'_> {
         Ok(outcome)
     }
 
-    fn accept(&self, signed: Signed, seq: u64, sent_at: Duration, sent_at_wall: i64, boot_id: Option<String>, prev: Option<&StoredAnswer>) -> Round {
+    #[allow(clippy::too_many_arguments)]
+    fn accept(&self, signed: Signed, seq: u64, nonce: Option<&str>, sent_at: Duration, sent_at_wall: i64, boot_id: Option<String>, prev: Option<&StoredAnswer>) -> Round {
         let Ok(a) = wire::open::<Answer>(&self.local.cfg.decider_key, self.local.instance, &signed) else {
             return Round::Failed("answer-bad-signature".into());
         };
         if a.to != self.local.node || a.seq != seq {
             return Round::Failed("answer-not-for-this-report".into());
+        }
+        // Review M1: an answer echoes the report's broker nonce. One with
+        // another nonce is not this report's; one with none (a decider of
+        // an older build) is stored for this node's own gate, and the
+        // broker refuses it as a proof of the role.
+        match (nonce, a.broker_nonce.as_deref()) {
+            (Some(n), Some(e)) if n != e => return Round::Failed("answer-not-for-this-report".into()),
+            (None, Some(_)) => return Round::Failed("answer-not-for-this-report".into()),
+            (Some(_), None) => tracing::warn!("swarm report: the decider's answer echoes no broker nonce (a decider of an older build): the signer broker refuses primary-only requests until the decider is upgraded"),
+            _ => {}
         }
         let highest = prev.map(|p| p.highest_term).unwrap_or(0);
         if a.term < highest {
