@@ -110,6 +110,36 @@ async fn startup_archives_a_removed_nodes_legacy_open_projection() {
     assert_eq!(owed[0].kept, 1);
 }
 
+#[tokio::test]
+async fn a_published_terminal_end_does_not_reopen_on_a_replay() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path();
+    set_gate(ws, PRIMARY, "");
+    let pool = crate::swarm::store::open(ws).await.unwrap();
+    let id = open_return(&pool, "node-b", 0, &[("replayed", "applied")]).await;
+    sqlx::query("UPDATE returns SET closed_at = 7, closed_reason = 'closed as stale by operator' WHERE id = ?1")
+        .bind(id).execute(&pool).await.unwrap();
+    super::super::return_state::publish_closed(ws, &pool).await.unwrap();
+    let replay = super::super::hold(ws, "node-b", &record("replayed", Some(0))).await.unwrap();
+    assert!(matches!(replay, super::super::Held::KeptPrimary), "{replay:?}");
+    let closed: Option<i64> = sqlx::query_scalar("SELECT closed_at FROM returns WHERE id = ?1")
+        .bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(closed, Some(7));
+}
+
+#[tokio::test]
+async fn waits_from_a_previous_serving_projection_stay_hidden() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path();
+    set_gate(ws, PRIMARY, "");
+    let pool = crate::swarm::store::open(ws).await.unwrap();
+    open_return(&pool, "node-b", 0, &[("waiting", "operator")]).await;
+    sqlx::query("INSERT INTO return_projection VALUES (1, 0)").execute(&pool).await.unwrap();
+    assert!(crate::swarm::notices::return_waits(ws).await.unwrap().is_empty());
+    sqlx::query("UPDATE return_projection SET term = 1").execute(&pool).await.unwrap();
+    assert!(crate::swarm::notices::return_waits(ws).await.unwrap().contains_key(&("node-b".into(), 0)));
+}
+
 /// Rows an earlier build left open and inactive (the test instances' four)
 /// are closed at the reporter's start; a closing with nothing another node
 /// wrote keeps no file and owes no notice.

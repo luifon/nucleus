@@ -221,7 +221,8 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                     .bind(answer.as_of_wall).execute(&mut *txn).await?;
                 // Pre-stable IDs may already have a local row for this return.
                 sqlx::query("UPDATE returns SET closed_at = COALESCE(closed_at, ?3),
-                    closed_reason = COALESCE(closed_reason, 'return finished in a later report'),
+                    closed_reason = CASE WHEN closed_reason IS NULL OR closed_reason LIKE 'superseded:%'
+                        THEN 'return finished in a later report' ELSE closed_reason END,
                     acknowledged = 1, active_here = 0, completion_problem = NULL
                     WHERE node = ?1 AND term = ?2")
                     .bind(&node).bind(term).bind(answer.as_of_wall).execute(&mut *txn).await?;
