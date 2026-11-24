@@ -46,6 +46,7 @@ export class RoleResident {
   private abandoned=0;
   private state:string|null=null;
   private roleProblem:string|null|undefined;
+  private roleProblemSince:number|null=null;
   private stopped=false;
   private generation=0;
   private nextWeekly:number|null=null;
@@ -73,16 +74,27 @@ export class RoleResident {
   private clockHealth(problem:string|null):void {
     if(this.roleProblem===problem)return;
     const file=path.join(this.ws,"memory/swarm/whatsapp-role-problem.json");
-    const previous=this.roleProblem;
-    this.roleProblem=problem;
-    if(previous===undefined&&problem===null&&!fs.existsSync(file))return;
+    if(this.roleProblem===undefined) {
+      if(problem===null&&!fs.existsSync(file)) {
+        this.roleProblem=null;
+        return;
+      }
+      try {
+        const previous=JSON.parse(fs.readFileSync(file,"utf8"));
+        if(previous?.format===1&&typeof previous.cause==="string"&&Number.isSafeInteger(previous.at_wall)) {
+          this.roleProblemSince=previous.at_wall;
+        }
+      } catch { /* The current clock result replaces missing or unreadable state. */ }
+    }
+    this.roleProblemSince=problem===null?null:this.roleProblemSince??this.wallNow();
     const line=problem?`the bot cannot read its role: ${problem}; restart the bot`:"the bot can read its role again";
     this.devices.log?.(line);
     try {
       fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
       const tmp=`${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp,JSON.stringify({format:1,pid:process.pid,cause:problem,line:problem?line:null,at_wall:this.wallNow()})+"\n",{mode:0o600});
+      fs.writeFileSync(tmp,JSON.stringify({format:1,pid:process.pid,cause:problem,line:problem?line:null,at_wall:this.roleProblemSince??this.wallNow()})+"\n",{mode:0o600});
       fs.renameSync(tmp,file);
+      this.roleProblem=problem;
     }catch{this.devices.log?.("the bot's role problem state could not be written");}
   }
   private async end(running:DeviceRun|null):Promise<void> {

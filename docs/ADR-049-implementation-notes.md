@@ -16547,3 +16547,7 @@ missing`), and it had been made a reason to refuse its start.
   signed reports that establish that an old return finished. A completed
   return carries either its recorded reason or the default `completed`.
   An explicit operator undo can open a fresh question after a closure.
+- The reporter carries WhatsApp role-read failures into the operator's
+  needs-you list and the existing deduplicated notice queue. The report
+  contains only a code-owned cause category and its start time. Successful
+  role reads clear the local episode.

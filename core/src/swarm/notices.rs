@@ -294,10 +294,57 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
             .map(|r| format!("{}-{}", r.since_term, r.at_wall)),
         return_started_wall: returning.map(|r| r.at_wall),
         supervisor: supervisor_status(ws, local, state),
+        whatsapp_role_problem: whatsapp_role_problem(ws),
         // M4: the notices this node owes for closed interrupted returns;
         // the primary sends them for it.
         superseded: input_or_default("superseded", super::agent::superseded::owed(ws).await).into_iter().take(8).collect(),
     })
+}
+
+fn whatsapp_role_problem(ws: &Path) -> Option<wire::WhatsAppRoleProblem> {
+    #[derive(serde::Deserialize)]
+    struct State {
+        format: u32,
+        cause: Option<String>,
+        at_wall: i64,
+    }
+    let bytes = std::fs::read(ws.join("memory/swarm/whatsapp-role-problem.json")).ok()?;
+    let state: State = serde_json::from_slice(&bytes).ok()?;
+    if state.format != 1 || state.at_wall <= 0 {
+        return None;
+    }
+    let cause = state.cause?;
+    use wire::WhatsAppRoleCause::*;
+    let cause = if cause.starts_with("NUCLEUS_DECIDER_URL in the process environment differs") {
+        DeciderUrlOverride
+    } else if cause.starts_with("clock subprocess exceeded") {
+        ClockTimeout
+    } else if cause.starts_with("clock ") {
+        ClockReadFailed
+    } else {
+        SettingsRefused
+    };
+    Some(wire::WhatsAppRoleProblem { since_wall: state.at_wall, cause })
+}
+
+fn add_whatsapp_role_problem(out: &mut Vec<Pending>, node: &str, problem: wire::WhatsAppRoleProblem, link: &str) {
+    if !node_ok(node) || problem.since_wall <= 0 {
+        return;
+    }
+    let key = format!("swarm:whatsapp-role:{node}:{}", problem.since_wall);
+    if out.iter().any(|p| p.key == key) {
+        return;
+    }
+    let cause = match problem.cause {
+        wire::WhatsAppRoleCause::DeciderUrlOverride => "its process decider URL differs from the workspace settings",
+        wire::WhatsAppRoleCause::ClockTimeout => "the clock check timed out",
+        wire::WhatsAppRoleCause::ClockReadFailed => "the clock check failed",
+        wire::WhatsAppRoleCause::SettingsRefused => "the workspace settings check failed",
+    };
+    add_pending(out, key, node, "whatsapp-role", render_vars(
+        "Nucleus needs you: the WhatsApp bot on {node} cannot read its role ({cause}). Check its log and restart the bot. {link}",
+        node, &[("{cause}", cause)], link,
+    ));
 }
 
 /// F-S: the window supervisor's problem this report carries: the cause the
@@ -429,7 +476,7 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
             // A node's own problem; the decider has no kind for it.
-            "clone-failing" | "supervisor" | "superseded" => continue,
+            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -753,7 +800,14 @@ pub fn problems(
         if let Some(sp) = supervisor {
             add_supervisor(&mut out, local, name, sp, link, now);
         }
+        let role_problem = o.report.operator.whatsapp_role_problem;
+        if let Some(p) = role_problem.filter(|_| name.as_str() != local.node.as_str()) {
+            add_whatsapp_role_problem(&mut out, name, p, link);
+        }
         let relevant = |p: &&wire::Problem| {
+            if p.kind == AlertKind::WhatsApp && role_problem.is_some() {
+                return false;
+            }
             a.primary.as_deref() == Some(name.as_str())
                 || !matches!(p.kind, AlertKind::Ticks | AlertKind::WhatsApp)
         };
@@ -782,7 +836,8 @@ pub fn problems(
                 _ => return false,
             };
             o.report.state.why.contains(&reason)
-        }) || o.report.state.copy_missing();
+        }) || o.report.state.copy_missing()
+            || (role_problem.is_some() && o.report.state.why.contains(&wire::Reason::WhatsAppDown));
         // Rule A: a first node that has no confirmed copy yet is not down;
         // it gets one from the primary's clones (a failing clone is its
         // own notice, `clone-failing`).
@@ -844,12 +899,17 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     if !local.cfg.enabled {
         return Ok(vec![]);
     }
+    let mut local_role = Vec::new();
+    if let Some(problem) = whatsapp_role_problem(ws) {
+        add_whatsapp_role_problem(&mut local_role, &local.node, problem, "/swarm");
+    }
     let Some(stored) = role::load(ws).map_err(anyhow::Error::msg)? else {
-        return Ok(vec![]);
+        return Ok(local_role);
     };
     let a = role::verified(&local, &stored).map_err(anyhow::Error::msg)?;
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut out = problems(&local, &a, now, "/swarm", &waits)?;
+    out.extend(local_role);
     out.extend(clone_problems(ws, &local, now, "/swarm"));
     own_supervisor_problems(ws, &local, "/swarm", now, &mut out);
     superseded_problems(ws, &local, Some(&a), "/swarm", &mut out).await;
@@ -873,6 +933,9 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
     own_supervisor_problems(ws, local, &link, clock.wall_ms(), &mut due);
+    if let Some(problem) = whatsapp_role_problem(ws) {
+        add_whatsapp_role_problem(&mut due, &local.node, problem, &link);
+    }
     superseded_problems(ws, local, Some(&a), &link, &mut due).await;
     // M3/M4: an owed notice of a closed return is removed only once the
     // queue shows its message sent: on the primary its own queue, on a
@@ -2056,3 +2119,35 @@ mod supervisor_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod whatsapp_role_problem_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_role_failure_is_one_problem_until_the_bot_recovers() {
+        let (root, key, local, clock, mut answer) = super::tests::setup();
+        answer.observations.clear();
+        let file = root.path().join("memory/swarm/whatsapp-role-problem.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"format":1,"cause":"clock subprocess exceeded its 5 s timeout","at_wall":123}"#).unwrap();
+        let pending = pending_at(root.path(), clock.wall_ms()).await.unwrap();
+        assert_eq!(pending.len(), 1, "the local list works before the first report");
+        assert!(pending[0].text.contains("timed out"));
+        assert!(local_status(root.path(), &local, &wire::NodeState {
+            working: true, may_be_primary: true, why: vec![], copy: None,
+        }).await.unwrap().whatsapp_role_problem.is_some());
+        super::tests::store(root.path(), &key, &clock, &answer);
+        for _ in 0..2 {
+            step(root.path(), &local, &clock).await.unwrap();
+        }
+        let db = crate::whatsapp_queue::open(root.path()).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue WHERE dedup_key = ?1")
+            .bind(&pending[0].key).fetch_one(&db).await.unwrap();
+        assert_eq!(count, 1);
+        db.close().await;
+        std::fs::write(&file, r#"{"format":1,"cause":null,"at_wall":124}"#).unwrap();
+        assert!(pending_at(root.path(), clock.wall_ms()).await.unwrap().is_empty());
+    }
+}
