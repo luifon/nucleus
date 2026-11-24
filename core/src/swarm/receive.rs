@@ -280,7 +280,11 @@ pub async fn receive(ws: &Path, local: &Local, clock: &dyn Clock, inc: &Incoming
         // hashes a rollback-journal candidate, so use the same mode in
         // the private seed. A live replica or its WAL stays untouched.
         if super::state::in_wal_mode(&staging) {
-            super::clone::fold_log(&staging).await?;
+            if let Err(err) = super::clone::fold_log(&staging).await {
+                tracing::warn!(db, %err, "discarding unusable private clone seed");
+                remove_with_logs(&staging);
+                std::fs::File::create(&staging)?;
+            }
         }
         stops.at(super::state::Step::Staged)?;
         side.run(db, &staging, inc.limit).await?;
@@ -329,31 +333,41 @@ async fn install(
         rustix::fs::fsync(&compare).ok();
         return Ok(());
     }
-    // The old replica is in rollback-journal mode (fix round of S4b, F4:
-    // a node that is not the writer converts its replicas once, when it
-    // stores such an answer); the rename needs no access to the old file,
-    // and readers that have it open finish on it. A replica still in
-    // write-ahead-log mode, a link in its place, or a log with content
-    // beside it refuses the clone and keeps the old replica.
-    // Fix round of S6, N4: a replica found in that mode here is converted
-    // under this lock first; one that stays in it is refused by name.
-    if super::state::in_wal_mode(replica) {
-        let _ = super::state::leave_wal(ws);
+    // Only the staged file needs to be in rollback-journal mode. An idle
+    // reader can pin the old file in WAL mode without preventing rename.
+    if std::fs::symlink_metadata(replica).is_ok_and(|m| !m.file_type().is_file()) {
+        bail!("clone-refused: memory/{} is not a regular file", inc.db);
     }
-    match std::fs::symlink_metadata(replica) {
-        Ok(m) if !m.file_type().is_file() => bail!("clone-refused: memory/{} is not a regular file", inc.db),
-        Ok(_) if super::state::in_wal_mode(replica) => {
-            bail!("clone-refused: memory/{} is still in write-ahead-log mode (another process has it open); it is converted at the next answer", inc.db)
+    let sidecar = |suffix| PathBuf::from(format!("{}{suffix}", replica.display()));
+    let wal = sidecar("-wal");
+    match std::fs::symlink_metadata(&wal) {
+        Ok(m) if !m.is_file() => bail!("clone-refused: memory/{}-wal is not a regular file", inc.db),
+        Ok(m) if m.len() > 0 => {
+            let checkpoint = || -> Result<()> {
+                let conn = rusqlite::Connection::open_with_flags(replica, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                if busy != 0 {
+                    bail!("a connection pins the non-empty WAL");
+                }
+                Ok(())
+            };
+            checkpoint().with_context(|| format!("clone-wal-blocked: memory/{} cannot checkpoint its non-empty WAL", inc.db))?;
         }
-        _ => {}
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading memory/{}-wal", inc.db)),
     }
+    // Old connections keep their file descriptors. Detach the sidecars
+    // before exposing the new inode so new connections cannot use them.
     for suffix in ["-wal", "-shm"] {
-        let p = PathBuf::from(format!("{}{suffix}", replica.display()));
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.is_file() && m.len() == 0 => std::fs::remove_file(&p)?,
-            Ok(_) => bail!("clone-refused: {} has content or is not a file", p.display()),
+        let path = sidecar(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && (suffix == "-shm" || m.len() == 0) => {
+                std::fs::remove_file(&path).with_context(|| format!("removing memory/{}{suffix}", inc.db))?;
+            }
+            Ok(_) => bail!("clone-refused: memory/{}{suffix} has WAL content or is not a regular file", inc.db),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).with_context(|| format!("reading memory/{}{suffix}", inc.db)),
         }
     }
     stops.at(super::state::Step::LogEmptied)?;
@@ -1412,7 +1426,7 @@ mod tests {
             let sha = content_sha256(&origin).unwrap();
             let conn = rusqlite::Connection::open(&replica).unwrap();
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES (999999, NULL);").unwrap();
-            if matches!(wal_state, "absent" | "empty") {
+            if matches!(wal_state, "absent" | "empty" | "pinned") {
                 conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
             }
             let hold = match wal_state {
@@ -1436,15 +1450,9 @@ mod tests {
                 _ => Some(conn),
             };
             let side = Real { tool: tool.clone(), origin, kill_after: None };
-            if hold.is_some() {
-                // A live connection prevents switching the replica out of WAL.
-                // The staged clone itself should still pass the candidate hash.
-                let err = w.receive(&side, &sha).await.unwrap_err();
-                assert!(err.to_string().contains("still in write-ahead-log mode"), "{wal_state}: {err:#}");
-                drop(hold);
-            }
             w.receive(&side, &sha).await.unwrap_or_else(|e| panic!("{wal_state}: {e:#}"));
             assert_eq!(rows(&replica).await, 42);
+            drop(hold);
         }
         tokio::time::timeout(Duration::from_secs(120), async {
             let w = Worker::new().await;

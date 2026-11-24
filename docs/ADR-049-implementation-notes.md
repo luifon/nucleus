@@ -16578,3 +16578,7 @@ missing`), and it had been made a reason to refuse its start.
 - M3. The decider push names a silent confirmed holder or the cause
   reported by an ineligible holder. It directs the operator to genesis
   on the origin only when every listed node recently reported missing.
+- M5 and L4. The receiver prepares the private seed and replaces a
+  replica even if a connection pins it in WAL mode. A nonempty old WAL
+  must checkpoint before the rename. Seed conversion failure starts
+  the transfer with an empty seed.
