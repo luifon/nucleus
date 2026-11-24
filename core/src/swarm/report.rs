@@ -172,7 +172,7 @@ pub enum Round {
 }
 
 impl Reporter<'_> {
-    fn observe(&self) -> Observed {
+    pub(super) fn observe(&self) -> Observed {
         let now_wall = self.clock.wall_ms();
         Observed {
             internet: false, // filled by the caller's probe
@@ -181,9 +181,20 @@ impl Reporter<'_> {
             reminders_age: beat::age(&self.ws, Beat::RemindersTick, now_wall),
             work_age: beat::age(&self.ws, Beat::WorkTick, now_wall),
             whatsapp_age: beat::age(&self.ws, Beat::WhatsApp, now_wall),
-            // Review S2-02: from the stored answer, so a reporter restart
-            // does not reset it.
-            named_for: role::load(&self.ws).ok().flatten().filter(|s| self.clock.boot_id().as_deref() == Some(s.boot_id.as_str())).and_then(|s| s.named_since_boot_ms).map(|ms| self.clock.now().saturating_sub(Duration::from_millis(ms))),
+            // A worker owes no control beats. An expired answer cannot
+            // establish that we were serving when those beats went stale.
+            named_for: role::load(&self.ws).ok().flatten().and_then(|stored| {
+                let (answer, until) = super::gate::evaluate(&stored, &self.local, self.clock).ok()?;
+                let now = self.clock.now();
+                if answer.primary.as_deref() != Some(self.local.node.as_str()) {
+                    return None;
+                }
+                super::promise::check(&self.ws, self.clock).ok()?;
+                if now >= until && super::outage::permit_end(&self.ws, &self.local, self.clock).is_err() {
+                    return None;
+                }
+                stored.named_since_boot_ms.map(|ms| now.saturating_sub(Duration::from_millis(ms)))
+            }),
         }
     }
 

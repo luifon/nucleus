@@ -740,7 +740,11 @@ pub fn problems(
         if let Some(sp) = supervisor {
             add_supervisor(&mut out, local, name, sp, link, now);
         }
-        for p in &o.problems {
+        let relevant = |p: &&wire::Problem| {
+            a.primary.as_deref() == Some(name.as_str())
+                || !matches!(p.kind, AlertKind::Ticks | AlertKind::WhatsApp)
+        };
+        for p in o.problems.iter().filter(relevant) {
             // Finding 3 after the third upgrade: the local-jobs notice names
             // the cause the report carries, in one code-owned clause.
             let action = match (p.kind, supervisor) {
@@ -755,7 +759,7 @@ pub fn problems(
                 render(&cfg.texts.action, name, &action, link),
             );
         }
-        let explained = o.problems.iter().any(|p| {
+        let explained = o.problems.iter().filter(relevant).any(|p| {
             let reason = match p.kind {
                 AlertKind::LinkDevice => wire::Reason::NoWhatsAppDevice,
                 AlertKind::Disk => wire::Reason::DiskLow,
@@ -1150,6 +1154,30 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn an_outage_does_not_turn_a_workers_idle_control_beats_into_notices() {
+        let (_, key, local, clock, mut answer) = setup();
+        answer.nodes.insert(0, NodeKey { name: "node-b".into(), public_key: key.public_key_b64() });
+        let worker = &mut answer.observations[0];
+        worker.report.node = "node-b".into();
+        worker.report.operator.return_id = None;
+        worker.report.state.why = vec![Reason::TicksNotRunning, Reason::WhatsAppDown];
+        worker.problems = [AlertKind::Ticks, AlertKind::WhatsApp].into_iter().map(|kind| Problem {
+            kind, key: kind.word().to_string(), since_wall: clock.wall_ms(),
+        }).collect();
+        let notices = problems(&local, &answer, clock.wall_ms(), "", &ReturnWaits::new()).unwrap();
+        assert_eq!(notices.iter().map(|p| p.kind).collect::<Vec<_>>(), ["first-down"]);
+
+        let worker = &mut answer.observations[0];
+        worker.report.state.why.push(Reason::JobsNotRunning);
+        worker.problems.push(Problem {
+            kind: AlertKind::Jobs, key: "jobs".into(), since_wall: clock.wall_ms(),
+        });
+        let notices = problems(&local, &answer, clock.wall_ms(), "", &ReturnWaits::new()).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].text.contains("check its local jobs"));
     }
 
     #[tokio::test]

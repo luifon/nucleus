@@ -16521,3 +16521,7 @@ missing`), and it had been made a reason to refuse its start.
 - Reconciliation starts no agent sessions by default. Set
   `[swarm] reconcile_agent_runs` explicitly to allow them. The instance
   check prints the effective limit.
+- Control and WhatsApp beats are checked only while this node has a
+  current answer naming it primary, with the existing promotion grace.
+  The notice producer also ignores those two alerts for workers, including
+  alerts held from older reports. The jobs beat still checks every node.

@@ -440,6 +440,27 @@ fn reporter<'a>(f: &'a Fx, t: &'a FakeDecider) -> Reporter<'a> {
     Reporter { ws: f.ws.path().to_path_buf(), local: f.local.clone(), key: rk, clock: &f.clock, transport: t }
 }
 
+#[tokio::test]
+async fn expired_primary_checks_only_jobs_on_reconnect() {
+    use wire::{Check, Reason};
+    let f = fx();
+    let d = fake(&f);
+    let mut r = reporter(&f, &d);
+    r.round(true).await.unwrap();
+    for _ in 0..12 {
+        f.clock.advance(55 * S);
+        r.round(true).await.unwrap();
+    }
+    let t = f.local.cfg.timing().unwrap();
+    let (primary, _) = report::self_check(&r.observe(), &t, 0);
+    assert_eq!((primary.ticks, primary.whatsapp), (Check::Failed, Check::Failed));
+
+    f.clock.advance(60 * S);
+    let (expired, state) = report::self_check(&r.observe(), &t, 0);
+    assert_eq!((expired.ticks, expired.whatsapp), (Check::NotChecked, Check::NotChecked));
+    assert!(state.why.contains(&Reason::JobsNotRunning));
+}
+
 /// The reporter stores the answer with the SEND time; an answer that comes
 /// later than the validity is stored and gives no permit.
 #[tokio::test]
