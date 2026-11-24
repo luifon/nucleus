@@ -12,6 +12,7 @@
 //   the one implementation of the patterns and the store reads.
 // The note texts are code-owned (texts.ts, `[whatsapp.texts]`).
 
+import { workspaceChildEnv } from "./workspace_env.js";
 import { execFile } from "node:child_process";
 
 /** Tool calls and failures of one turn. The turn tracker keeps one per open
@@ -186,7 +187,7 @@ export function nucleusActionStores(
       const child = execFile(
         bin!,
         ["actions", ...args],
-        { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+        { cwd, env:workspaceChildEnv(cwd), encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
         (err, stdout) => (err ? reject(err) : resolve(stdout)),
       );
       child.stdin?.on("error", () => {});

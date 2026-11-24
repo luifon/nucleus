@@ -5,6 +5,7 @@
 // keyboard input (ADR-033), tail the session transcript JSONL for assistant
 // turns. No TUI scraping.
 
+import { workspaceChildEnv } from "./workspace_env.js";
 import { spawn, spawnSync, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
@@ -611,7 +612,7 @@ function readFallback(workspaceRoot: string, nucleusBin: string | null): { value
     console.error("whatsapp: no fallback model: the nucleus binary is not built (target/release/nucleus)");
     return { value: null, answered: false };
   }
-  const r = spawnSync(nucleusBin, ["models", "fallback"], { cwd: workspaceRoot, encoding: "utf8", timeout: 15_000 });
+  const r = spawnSync(nucleusBin, ["models", "fallback"], { cwd: workspaceRoot, env:workspaceChildEnv(workspaceRoot), encoding: "utf8", timeout: 15_000 });
   if (r.error || r.status !== 0) {
     console.error(`whatsapp: no fallback model: nucleus models fallback failed (${r.error?.message ?? `exit ${r.status}`})`);
     return { value: null, answered: false };
@@ -967,7 +968,12 @@ export function newWindowArgs(
   bin = "claude",
 ): string[] {
   const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
-  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}${bin === "claude" ? bin : shellQuote(bin)} ${args.map(shellQuote).join(" ")}`;
+  // A tmux server retains its start environment. An imported URL must not
+  // escape into sessions and become an apparent explicit override in their
+  // later send/ack/policy children. Caller-supplied session values still win.
+  const inherited=workspaceChildEnv(opts.workspaceRoot);
+  const clean=process.env.NUCLEUS_DECIDER_URL!==undefined&&inherited.NUCLEUS_DECIDER_URL===undefined&&env.NUCLEUS_DECIDER_URL===undefined?"env -u NUCLEUS_DECIDER_URL ":"";
+  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}${clean}${bin === "claude" ? bin : shellQuote(bin)} ${args.map(shellQuote).join(" ")}`;
   return ["new-window", "-t", opts.tmuxSession, "-n", windowName, "-P", "-F", "#{window_id}", inner];
 }
 

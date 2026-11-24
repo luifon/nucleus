@@ -57,28 +57,51 @@ export interface ClockReading {
   /** L-1: the Rust loader's checks of the workspace's swarm settings
    *  (absent: not asked). */
   settingsOk?: boolean;
+  /** Local, bounded diagnostic; never a decider response or secret value. */
+  problem?: string;
 }
 
 export type ClockSource = () => Promise<ClockReading>;
 
-/** `nucleus swarm clock`, with a 5 s limit; with `ws`, also the loader's
- *  check of that workspace's swarm settings (L-1). */
+function clockCause(text:string):string|null {
+  if(text.includes("NUCLEUS_DECIDER_URL in the environment differs"))return "NUCLEUS_DECIDER_URL in the process environment differs from workspace .env";
+  const lines=text.replace(/\x1b\[[0-9;]*m/g,"").split("\n").map(line=>line.trim());
+  const settings=lines.find(line=>line.startsWith("Settings refused:"));
+  if(settings)return settings.slice(0,500);
+  const rows=lines.map(line=>line.match(/^(.+?)\s{2,}(ON|REFUSED)\s+(.+)$/)).filter(row=>row!==null);
+  const refused=rows.find(row=>row[2]==="REFUSED")??rows.find(row=>row[2]==="ON");
+  return refused?`${refused[1]}: ${refused[3]}`.slice(0,500):null;
+}
+async function clockSettingsProblem(nucleusBin:string,ws:string,text:string):Promise<string> {
+  const known=clockCause(text);if(known)return known;
+  return new Promise(resolve=>{
+    execFile(nucleusBin,["instance","check"],{cwd:ws,env:workspaceChildEnv(ws),timeout:5_000,killSignal:"SIGKILL",encoding:"utf8"},(_err,out,err)=>{
+      resolve(clockCause(`${out}\n${err}`)??"workspace settings validation failed; run nucleus instance check");
+    });
+  });
+}
+/** Read the local clock (5 s), with a bounded settings diagnosis (5 s)
+ *  when the loader refuses. No decider or network call is made. */
 export function binaryClock(nucleusBin: string, ws?: string): ClockSource {
   return () =>
     new Promise((resolve) => {
+      const failed=(problem:string):ClockReading=>({nowMs:0,bootId:null,settingsOk:ws?false:undefined,problem});
       const args = ws ? ["swarm", "clock", "--workspace", ws] : ["swarm", "clock"];
-      execFile(nucleusBin, args, { timeout: 5_000, killSignal: "SIGKILL", encoding: "utf8", env: ws ? workspaceChildEnv(ws) : process.env }, (err, stdout) => {
-        if (err) return resolve({ nowMs: 0, bootId: null, settingsOk: ws ? false : undefined });
-        try {
-          const v = JSON.parse(stdout) as { boot_id?: unknown; now_ms?: unknown; settings_ok?: unknown };
-          resolve({
-            nowMs: typeof v.now_ms === "number" ? v.now_ms : 0,
-            bootId: typeof v.boot_id === "string" && v.boot_id ? v.boot_id : null,
-            settingsOk: ws ? v.settings_ok === true : undefined,
-          });
-        } catch {
-          resolve({ nowMs: 0, bootId: null });
+      execFile(nucleusBin, args, { timeout: 5_000, killSignal: "SIGKILL", encoding: "utf8", env: ws ? workspaceChildEnv(ws) : process.env }, (err, stdout, stderr) => {
+        if (err) {
+          const cause=clockCause(`${stdout}\n${stderr}`);
+          return resolve(failed(cause??(err.killed?"clock subprocess exceeded its 5 s timeout":`clock subprocess failed (${err.code??err.signal??"unknown status"})`)));
         }
+        let v:{boot_id?:unknown;now_ms?:unknown;settings_ok?:unknown};
+        try {v=JSON.parse(stdout);}catch{return resolve(failed("clock subprocess returned invalid JSON"));}
+        if(typeof v?.now_ms!=="number"||!Number.isFinite(v.now_ms)||v.now_ms<0||typeof v.boot_id!=="string"||!v.boot_id) {
+          return resolve(failed("clock subprocess returned no valid clock or boot identity"));
+        }
+        if(ws&&v.settings_ok!==true) {
+          void clockSettingsProblem(nucleusBin,ws,stderr).then(problem=>resolve(failed(problem)),()=>resolve(failed("clock settings diagnosis failed; run nucleus instance check")));
+          return;
+        }
+        resolve({nowMs:v.now_ms,bootId:v.boot_id,settingsOk:ws?true:undefined});
       });
     });
 }

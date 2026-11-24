@@ -23,6 +23,7 @@
 //   could spell it); otherwise the spawn is refused, because the switch
 //   cannot be read safely here.
 
+import { workspaceChildEnv } from "./workspace_env.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -51,7 +52,7 @@ export const realSandboxDeps: SandboxDeps = {
   },
   findBin: findNucleusBin,
   run(bin, args, cwd) {
-    return execFileSync(bin, args, { cwd, encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] });
+    return execFileSync(bin, args, { cwd, env:workspaceChildEnv(cwd), encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] });
   },
 };
 

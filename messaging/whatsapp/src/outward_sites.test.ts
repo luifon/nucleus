@@ -70,7 +70,7 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "transcribe.ts|promisified exec call": { count: 2, class: { local: "local speech-to-text and audio conversion programs" } },
   "wa_socket.ts|.sendMessage(": { count: 1, class: { local: "the one socket call of a message; its callers hold the permit (index.ts drain, send.ts)" } },
   "send.ts|.sendMessage(": { count: 1, class: { gated: ["await enterScriptGate(", "await requirePermit(workspaceRoot, 20_000)", "permit.maxMs"] } },
-  "swarm_gate.ts|execFile(": { count: 1, class: { local: "`nucleus swarm clock`: this machine's clock" } },
+  "swarm_gate.ts|execFile(": { count: 2, class: { local: "bounded `nucleus swarm clock` and read-only `nucleus instance check` on this machine" } },
   "transcribe.ts|promisify(exec)": { count: 1, class: { local: "local speech-to-text and audio conversion programs" } },
   "scripts/redact-signal-logs.mjs|spawnSync(": { count: 1, class: { local: "lsof: reads this machine's open files" } },
 };

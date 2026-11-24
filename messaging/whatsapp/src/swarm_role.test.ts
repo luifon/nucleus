@@ -177,3 +177,21 @@ for(const initial of ["missing-answer","other","expired","missing-directory"]){
     }finally{await resident.stop();w.close();}
   });
 }
+
+test("a clock refusal is one visible local problem until it clears", {timeout:1500},async()=>{
+  const w=roleWorld();const warnings:string[]=[];let refused=true;
+  const clock:ClockSource=async()=>refused?{nowMs:0,bootId:null,settingsOk:false,problem:"test decider environment differs from .env"}:w.clock();
+  const resident=new RoleResident(w.ws,{primary:async()=>w.start("primary"),receiveOnly:async()=>null,linked:()=>true,log:line=>warnings.push(line)},clock,w.timers,w.wall);
+  const file=path.join(w.ws,"memory/swarm/whatsapp-role-problem.json");
+  try {
+    await resident.tick();const first=fs.readFileSync(file,"utf8");await w.advance(10);await resident.tick();
+    assert.equal(fs.readFileSync(file,"utf8"),first,"unchanged refusal does not rewrite its state");
+    assert.equal(warnings.filter(line=>line.includes("the bot cannot read its role:")).length,1);
+    assert.match(JSON.parse(first).line,/test decider environment differs from .env; restart the bot$/);
+    assert.equal(fs.statSync(file).mode&0o777,0o600);
+    refused=false;w.name("node-a");await resident.tick();await resident.tick();
+    assert.equal(warnings.filter(line=>line==="the bot can read its role again").length,1);
+    assert.equal(JSON.parse(fs.readFileSync(file,"utf8")).cause,null);
+    assert.equal(resident.mode,"primary");
+  }finally{await resident.stop();w.close();}
+});

@@ -45,6 +45,7 @@ export class RoleResident {
   private busy=false;
   private abandoned=0;
   private state:string|null=null;
+  private roleProblem:string|null|undefined;
   private stopped=false;
   private generation=0;
   private nextWeekly:number|null=null;
@@ -68,6 +69,21 @@ export class RoleResident {
   private report(state:string):void {
     if(this.state===state)return;this.state=state;
     this.devices.log?.(`role wait: ${state}`);
+  }
+  private clockHealth(problem:string|null):void {
+    if(this.roleProblem===problem)return;
+    const file=path.join(this.ws,"memory/swarm/whatsapp-role-problem.json");
+    const previous=this.roleProblem;
+    this.roleProblem=problem;
+    if(previous===undefined&&problem===null&&!fs.existsSync(file))return;
+    const line=problem?`the bot cannot read its role: ${problem}; restart the bot`:"the bot can read its role again";
+    this.devices.log?.(line);
+    try {
+      fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+      const tmp=`${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp,JSON.stringify({format:1,pid:process.pid,cause:problem,line:problem?line:null,at_wall:this.wallNow()})+"\n",{mode:0o600});
+      fs.renameSync(tmp,file);
+    }catch{this.devices.log?.("the bot's role problem state could not be written");}
   }
   private async end(running:DeviceRun|null):Promise<void> {
     if(!running)return;
@@ -111,10 +127,11 @@ export class RoleResident {
     // read. A failed dependency must not leave the busy latch held forever.
     const bound=15_000+this.settings.whatsappKeepaliveForMs+this.settings.whatsappStopTimeoutMs;
     let expired=false;let cancel=()=>{};let pendingPermit:Permit|null=null;
-    let clockProblem="";
+    let clockRead=false;
     const clock:ClockSource=async()=>{
       const reading=await this.clock();
-      clockProblem=reading.settingsOk===false?"; clock settings refused":!reading.bootId?"; clock unavailable":"";
+      clockRead=true;
+      this.clockHealth(reading.settingsOk===false||!reading.bootId?(reading.problem??(reading.settingsOk===false?"workspace settings validation failed":"clock boot identity is unavailable")):null);
       return reading;
     };
     const deadline=new Promise<never>((_,reject)=>{
@@ -133,6 +150,7 @@ export class RoleResident {
     try {
       const started=this.timers.now();const role=await wait(connectionRole(this.ws,clock));
       if(this.stopped)return;
+      if(!clockRead)this.clockHealth(role==="unknown"?"the [swarm] settings cannot be read":null);
       if(role==="off"||role==="named") {
         const window=Math.min(this.settings.roleWatchEveryMs,this.settings.actMaxMs);
         const next=await wait(permit(this.ws,clock,window,null),value=>{if(value.granted)value.release();});
@@ -151,7 +169,7 @@ export class RoleResident {
         this.report(`role ${role}; ${this.mode}`);
         return;
       }
-      this.report(`role ${role}${clockProblem}`);
+      this.report(`role ${role}`);
       await wait(this.stopPrimary());
       if(role!=="worker"||!this.devices.linked()){await wait(this.stopWeekly());return;}
       if(this.weekly&&!this.weekly.alive())await wait(this.stopWeekly());
