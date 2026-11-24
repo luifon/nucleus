@@ -814,6 +814,88 @@ guard "mentions liveprivname here"; assert_eq "$?" 0 "the OS user's skill names 
 # tested in tools/tests/test-skill-use-hook.sh since the record of skill use
 # replaced the frontmatter stamp (ADR-049 §4.4).
 
+test_case "prefixed signer apply can resume after every interrupted root step"
+for os in Linux Darwin; do
+  fail_at=0
+  while :; do
+    new_box
+    mkdir -p "$R/memory"
+    : > "$R/memory/tasks.db"
+    printf '[instance]\ntest = true\n' > "$R/nucleus.toml"
+    printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+    cat > "$B/sudo" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+if [ "$1" = sh ] && [ "$2" = -c ] && [ "$4" = marker ]; then exec "$@"; fi
+counter="$FAKE_STATE/steps"
+step=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
+printf '%s\n' "$step" > "$counter"
+if [ "$step" = "$FAKE_FAIL_AT" ]; then
+  echo "injected root step $step" >&2
+  exit 98
+fi
+case "$1" in
+  sh)
+    [ "$5" = prepare-signer-dir ] || exit 99
+    "$1" "$2" "$3" "$4" "$5" "$NUCLEUS_FAKE_SYSROOT$6" "$7" "$8"
+    ;;
+  useradd) : > "$FAKE_STATE/account" ;;
+  dscl)
+    printf '%s\n' "$6" > "$FAKE_STATE/${4##*/}.$5"
+    case "$4:$5" in /Users/*:UniqueID) : > "$FAKE_STATE/account" ;; esac
+    ;;
+  install)
+    shift
+    dest="${!#}"
+    case "$dest" in "$NUCLEUS_FAKE_SYSROOT"/*|"$FAKE_STATE"/*) exit 99 ;; esac
+    dest="$NUCLEUS_FAKE_SYSROOT$dest"
+    if [ "$1" = -d ]; then
+      mkdir -p "$dest"
+    else
+      mkdir -p "${dest%/*}"
+      arg=("$@")
+      cp "${arg[${#arg[@]}-2]}" "$dest"
+    fi
+    ;;
+  tee) cat > "$NUCLEUS_FAKE_SYSROOT$2" ;;
+  setfacl|chmod|chgrp|systemctl) ;;
+  *) echo "unexpected fake root command $1" >&2; exit 99 ;;
+esac
+FAKE
+    cat > "$B/getent" <<'FAKE'
+#!/usr/bin/env bash
+if [ "$2" = test-copy-signer ]; then
+  [ -f "$FAKE_STATE/account" ]
+else
+  [ ! -x /usr/bin/getent ] || exec /usr/bin/getent "$@"
+fi
+FAKE
+    cat > "$B/dscl" <<'FAKE'
+#!/usr/bin/env bash
+if [ "$2" = -read ] && [ -f "$FAKE_STATE/${3##*/}.$4" ]; then
+  printf '%s: %s\n' "$4" "$(cat "$FAKE_STATE/${3##*/}.$4")"
+  exit 0
+fi
+exit 1
+FAKE
+    chmod +x "$B/sudo" "$B/getent" "$B/dscl"
+    EXTRA_ENV="NUCLEUS_FAKE_OS=$os FAKE_FAIL_AT=$fail_at" run tools/deploy/setup-signer-user.sh --binary "$TRUE_BIN" --apply
+    if [ "$fail_at" = 0 ]; then
+      assert_eq "$RC" 0 "$os baseline: $OUT"
+      step_count="$(cat "$S/steps")"
+    else
+      assert_eq "$RC" 98 "$os interrupted at step $fail_at: $OUT"
+      EXTRA_ENV="NUCLEUS_FAKE_OS=$os FAKE_FAIL_AT=0" run tools/deploy/setup-signer-user.sh --binary "$TRUE_BIN" --apply
+      assert_eq "$RC" 0 "$os retry after step $fail_at: $OUT"
+    fi
+    case "$os" in Linux) state=/var/lib/test.copy-signer ;; Darwin) state=/var/db/test.copy-signer ;; esac
+    assert_eq "$(cat "$BOX/sys$state/.nucleus-instance")" test.copy "$os state marker"
+    [ -f "$S/account" ] || fail_test "$os account was not created"
+    [ "$fail_at" -lt "$step_count" ] || break
+    fail_at=$((fail_at + 1))
+  done
+done
+
 test_case "P2-08: one OS user does not get signers of both kinds"
 new_box
 mark_test

@@ -200,8 +200,13 @@ install_signer_env() {  # <group>
 # an existing folder must carry this prefix's marker. P2-08: no signer of
 # the other kind for this workspace user.
 SIGNER_UID="$(id -u "$USER_NAME" 2>/dev/null || echo 0)"
-for d in "$LIBDIR" "$ETC"; do check_dest "$d" dir || exit 2; done
-check_dest "$STATE" dir "$SIGNER_UID" || exit 2
+check_dest "$LIBDIR" dir || exit 2
+# The workspace user cannot traverse the signer's private directories.
+# On apply the marker check reads them as root, using only the fixed path.
+SIGNER_MARKER_SUDO=""
+if [ "$APPLY" = 1 ]; then SIGNER_MARKER_SUDO="$SUDO"; fi
+check_dest "$ETC" dir 0 "$SIGNER_MARKER_SUDO" || exit 2
+check_dest "$STATE" dir "$SIGNER_UID" "$SIGNER_MARKER_SUDO" || exit 2
 # The socket's folder: systemd's RuntimeDirectory (Linux) or created by this
 # script (macOS); owned by the signer user, no marker.
 check_dest "$(dirname "$SOCKET")" runtime "$SIGNER_UID" || exit 2
@@ -221,17 +226,29 @@ echo
 
 [ -x "$BINARY" ] || { [ "$APPLY" = 1 ] && { echo "$BINARY is missing; build it first" >&2; exit 1; }; echo "note: $BINARY does not exist yet"; }
 
-# A non-default prefix's install marker in every folder this script creates
-# (instance_names::MARKER_FILE), so a later run, and the machine check of
-# `instance names`, know them as this prefix's.
 TMPFILES=()
 trap 'rm -f "${TMPFILES[@]+"${TMPFILES[@]}"}"' EXIT
-write_markers() {  # <owner> <group>
-  local m d
-  m="$(mktemp)"; TMPFILES+=("$m"); printf '%s\n' "$INSTANCE_PREFIX" > "$m"; chmod 0644 "$m"
-  for d in "$LIBDIR" "$ETC" "$STATE"; do
-    root_step install -o "$1" -g "$2" -m 0644 "$m" "$d/$INSTANCE_MARKER"
-  done
+
+# Publish an already-marked root-owned directory by rename. A failing
+# command leaves the final name absent or complete, including the state
+# directory used by the names check to recognize the dedicated account.
+prepare_signer_dir() {
+  [ -z "$INSTANCE_DEFAULT" ] || return 0
+  [ ! -d "$(sys_path "$1")" ] || return 0
+  root_step sh -eu -c '
+    dest=$1
+    marker=$2
+    prefix=$3
+    parent=${dest%/*}
+    mkdir -p "$parent"
+    stage=$(mktemp -d "$parent/.nucleus-signer.XXXXXXXX")
+    cleanup() { rm -rf "$stage"; }; trap cleanup EXIT
+    printf "%s\n" "$prefix" > "$stage/$marker"
+    chmod 0644 "$stage/$marker"
+    chmod 0755 "$stage"
+    [ ! -e "$dest" ]
+    mv "$stage" "$dest"
+  ' prepare-signer-dir "$1" "$INSTANCE_MARKER" "$INSTANCE_PREFIX"
 }
 
 # The ACL steps give the signer user what it needs to open tasks.db read-only:
@@ -268,6 +285,8 @@ signer_group_access() {
   if [ -e "$TASKS_DB" ] || [ "$APPLY" = 0 ]; then root_step chmod g+r "$TASKS_DB"; fi
 }
 
+prepare_signer_dir "$STATE"
+
 if [ "$OS" = Linux ]; then
   if getent passwd "$USER_NAME" >/dev/null 2>&1; then
     echo "user $USER_NAME exists"
@@ -277,8 +296,10 @@ if [ "$OS" = Linux ]; then
   # ADR-047 §6: a uid that a container on the host runs as would share this
   # user's file access; show the uid so it can be checked against them.
   echo "  check: the uid of $USER_NAME must not be one a container on this host runs as (getent passwd $USER_NAME)"
+  prepare_signer_dir "$LIBDIR"
   root_step install -d -o root -g root -m 0755 "$LIBDIR"
   root_step install -o root -g root -m 0755 "$BINARY" "$LIBDIR/nucleus"
+  prepare_signer_dir "$ETC"
   root_step install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
   root_step install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
   install_signer_env "$USER_NAME"
@@ -293,7 +314,6 @@ if [ "$OS" = Linux ]; then
     root_step install -o root -g root -m 0644 "$SCRIPT_DIR/nucleus-signer.service.example" "/etc/systemd/system/$UNIT"
     root_step sed -i "s|__SIGNER_USER__|$USER_NAME|g" "/etc/systemd/system/$UNIT"
   else
-    write_markers root root
     MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
     root_step install -o root -g root -m 0644 "$MANIFEST" "$SIGNER_UNIT"
   fi
@@ -305,11 +325,10 @@ if [ "$OS" = Linux ]; then
   fi
   START="${SUDO:+sudo }systemctl enable --now $UNIT"
 else
-  if dscl . -read "/Users/$USER_NAME" >/dev/null 2>&1; then
-    echo "user $USER_NAME exists"
-  else
-    # The first free id in the system range 200–400, used for the user and its group.
-    id_free=""
+  # Reuse the reserved group ID if apply stopped between directory
+  # service writes. Every user attribute is idempotent on retry.
+  id_free="$(dscl . -read "/Groups/$USER_NAME" PrimaryGroupID 2>/dev/null | awk '$1 == "PrimaryGroupID:" { print $2 }' || true)"
+  if [ -z "$id_free" ]; then
     for i in $(seq 250 400); do
       if ! dscl . -search /Users UniqueID "$i" 2>/dev/null | grep -q . && ! dscl . -search /Groups PrimaryGroupID "$i" 2>/dev/null | grep -q .; then
         id_free="$i"; break
@@ -317,14 +336,16 @@ else
     done
     [ -n "$id_free" ] || { echo "no free system id in 250–400" >&2; exit 1; }
     root_step dscl . -create "/Groups/$USER_NAME" PrimaryGroupID "$id_free"
-    root_step dscl . -create "/Users/$USER_NAME" UniqueID "$id_free"
-    root_step dscl . -create "/Users/$USER_NAME" PrimaryGroupID "$id_free"
-    root_step dscl . -create "/Users/$USER_NAME" UserShell /usr/bin/false
-    root_step dscl . -create "/Users/$USER_NAME" NFSHomeDirectory /var/empty
-    root_step dscl . -create "/Users/$USER_NAME" IsHidden 1
   fi
+  root_step dscl . -create "/Users/$USER_NAME" UniqueID "$id_free"
+  root_step dscl . -create "/Users/$USER_NAME" PrimaryGroupID "$id_free"
+  root_step dscl . -create "/Users/$USER_NAME" UserShell /usr/bin/false
+  root_step dscl . -create "/Users/$USER_NAME" NFSHomeDirectory /var/empty
+  root_step dscl . -create "/Users/$USER_NAME" IsHidden 1
+  prepare_signer_dir "$LIBDIR"
   root_step install -d -o root -g wheel -m 0755 "$LIBDIR"
   root_step install -o root -g wheel -m 0755 "$BINARY" "$LIBDIR/nucleus"
+  prepare_signer_dir "$ETC"
   root_step install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
   root_step install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
   install_signer_env "$USER_NAME"
@@ -340,7 +361,6 @@ else
     root_step sh -c "sed 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist"
     root_step chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
   else
-    write_markers root wheel
     MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
     root_step install -o root -g wheel -m 0644 "$MANIFEST" "$SIGNER_UNIT"
   fi

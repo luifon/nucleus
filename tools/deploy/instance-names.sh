@@ -105,7 +105,7 @@ owner_of() { stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1"; }
 # non-default prefix) when an existing folder lacks this prefix's marker.
 #   check_dest <path> <dir|file> [owner uid]
 check_dest() {
-  local p="$1" kind="$2" owner="${3:-0}" real up
+  local p="$1" kind="$2" owner="${3:-0}" marker_sudo="${4:-}" real up marker
   real="$(sys_path "$p")"
   # Every component below the top-level system folder (/etc, /var, /usr …,
   # which are links on macOS: /etc → private/etc) must not be a link.
@@ -124,7 +124,8 @@ check_dest() {
     echo "refused: $real is owned by uid $o, not by root; not adopted" >&2; return 1
   fi
   if [ "$kind" = dir ] && [ -z "$INSTANCE_DEFAULT" ]; then
-    [ -f "$real/$INSTANCE_MARKER" ] && [ ! -L "$real/$INSTANCE_MARKER" ] && [ "$(cat "$real/$INSTANCE_MARKER")" = "$INSTANCE_PREFIX" ] \
+    marker="$($marker_sudo sh -c '[ -f "$1" ] && [ ! -L "$1" ] && cat "$1"' marker "$real/$INSTANCE_MARKER")"
+    [ "$marker" = "$INSTANCE_PREFIX" ] \
       || { echo "refused: $real exists and was not created for the prefix $INSTANCE_PREFIX (no $INSTANCE_MARKER)" >&2; return 1; }
   fi
   return 0

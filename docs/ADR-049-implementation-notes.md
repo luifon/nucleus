@@ -16551,3 +16551,7 @@ missing`), and it had been made a reason to refuse its start.
   needs-you list and the existing deduplicated notice queue. The report
   contains only a code-owned cause category and its start time. Successful
   role reads clear the local episode.
+- Signer setup publishes the prefix marker with each new directory. A
+  marked state directory is in place before account creation. On macOS
+  retries finish partial account setup with the same reserved group ID.
+  The fake-command harness interrupts each root step on both platforms.
