@@ -33,6 +33,7 @@ pub enum FailClass {
     /// The peer's node daemon answered with a refusal.
     PeerRefused,
     PeerWalBlocked,
+    PeerStaleWal,
     /// The peer's node daemon cannot be reached.
     PeerUnreachable,
     /// The transfer took longer than `[swarm] clone_timeout`.
@@ -48,6 +49,8 @@ impl FailClass {
         let w = why.to_ascii_lowercase();
         if w.contains("clone-wal-blocked") {
             FailClass::PeerWalBlocked
+        } else if w.contains("clone-stale-wal") {
+            FailClass::PeerStaleWal
         } else if w.contains("report nonce") || w.contains("echoes no nonce") || w.contains("nonce of this broker") {
             FailClass::SignerNoNonce
         } else if w.contains("connecting to the signer broker") {
@@ -73,6 +76,7 @@ impl FailClass {
             FailClass::SignerRefused => "signer-refused",
             FailClass::PeerRefused => "peer-refused",
             FailClass::PeerWalBlocked => "peer-wal-blocked",
+            FailClass::PeerStaleWal => "peer-stale-wal",
             FailClass::PeerUnreachable => "peer-unreachable",
             FailClass::TimedOut => "timed-out",
             FailClass::NotConfirmed => "not-confirmed",
@@ -86,6 +90,7 @@ impl FailClass {
             FailClass::SignerRefused => "the signer broker refused the clone request",
             FailClass::PeerRefused => "the peer's node daemon refused the clone",
             FailClass::PeerWalBlocked => "the peer could not checkpoint the database's non-empty write-ahead log",
+            FailClass::PeerStaleWal => "the peer found a non-empty write-ahead log beside a rollback-journal replica",
             FailClass::PeerUnreachable => "the peer's node daemon cannot be reached",
             FailClass::TimedOut => "the transfer took longer than its limit",
             FailClass::NotConfirmed => "the peer's receipt does not confirm the transfer",

@@ -343,6 +343,9 @@ async fn install(
     match std::fs::symlink_metadata(&wal) {
         Ok(m) if !m.is_file() => bail!("clone-refused: memory/{}-wal is not a regular file", inc.db),
         Ok(m) if m.len() > 0 => {
+            if !super::state::in_wal_mode(replica) {
+                bail!("clone-stale-wal: memory/{}-wal has content beside a rollback-journal replica", inc.db);
+            }
             let checkpoint = || -> Result<()> {
                 let conn = rusqlite::Connection::open_with_flags(replica, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                 let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
