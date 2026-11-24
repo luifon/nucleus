@@ -328,6 +328,11 @@ else
   # Reuse the reserved group ID if apply stopped between directory
   # service writes. Every user attribute is idempotent on retry.
   id_free="$(dscl . -read "/Groups/$USER_NAME" PrimaryGroupID 2>/dev/null | awk '$1 == "PrimaryGroupID:" { print $2 }' || true)"
+  existing_uid="$(dscl . -read "/Users/$USER_NAME" UniqueID 2>/dev/null | awk '$1 == "UniqueID:" { print $2 }' || true)"
+  if [ -n "$existing_uid" ] && [ "$existing_uid" != "$id_free" ]; then
+    echo "refused: existing signer user $USER_NAME has UniqueID $existing_uid, but its group has PrimaryGroupID ${id_free:-missing}; repair the group to match the existing user before retrying" >&2
+    exit 2
+  fi
   if [ -z "$id_free" ]; then
     for i in $(seq 250 400); do
       if ! dscl . -search /Users UniqueID "$i" 2>/dev/null | grep -q . && ! dscl . -search /Groups PrimaryGroupID "$i" 2>/dev/null | grep -q .; then

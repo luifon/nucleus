@@ -16612,3 +16612,5 @@ missing`), and it had been made a reason to refuse its start.
   handling uses them as historical evidence and leaves the rows intact.
 - L8. Broader child environment refresh needs provenance for each
   imported setting and is outside the URL-specific fix.
+- L5. macOS signer setup refuses an existing account when its group is
+  missing or has a different ID. The retry preserves the account's UID.

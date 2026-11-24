@@ -883,6 +883,16 @@ FAKE
     if [ "$fail_at" = 0 ]; then
       assert_eq "$RC" 0 "$os baseline: $OUT"
       step_count="$(cat "$S/steps")"
+      if [ "$os" = Darwin ]; then
+        uid_file="$(find "$S" -name '*.UniqueID' -print -quit)"
+        group_file="${uid_file%.UniqueID}.PrimaryGroupID"
+        signer_uid="$(cat "$uid_file")"
+        printf '%s\n' "$((signer_uid + 1))" > "$group_file"
+        EXTRA_ENV="NUCLEUS_FAKE_OS=$os FAKE_FAIL_AT=0" run tools/deploy/setup-signer-user.sh --binary "$TRUE_BIN" --apply
+        assert_eq "$RC" 2 "Darwin refuses a mismatched signer UID: $OUT"
+        assert_contains "$OUT" "repair the group to match the existing user"
+        assert_eq "$(cat "$uid_file")" "$signer_uid" "Darwin preserves existing signer UID"
+      fi
     else
       assert_eq "$RC" 98 "$os interrupted at step $fail_at: $OUT"
       EXTRA_ENV="NUCLEUS_FAKE_OS=$os FAKE_FAIL_AT=0" run tools/deploy/setup-signer-user.sh --binary "$TRUE_BIN" --apply
