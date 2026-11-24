@@ -623,6 +623,19 @@ pub async fn return_waits(ws: &Path) -> Result<ReturnWaits> {
         db.close().await;
         return Ok(ReturnWaits::new());
     }
+    let projected: Option<i64> = sqlx::query_scalar("SELECT term FROM return_projection WHERE singleton = 1")
+        .fetch_optional(&db).await?;
+    if let Some(term) = projected {
+        let current = role::Local::load(ws).ok().and_then(|local| {
+            let stored = role::load(ws).ok()??;
+            let answer = role::verified(&local, &stored).ok()?;
+            (answer.primary.as_deref() == Some(local.node.as_str())).then_some(answer.term)
+        });
+        if u64::try_from(term).ok().zip(current).is_none_or(|(projected, current)| projected != current) {
+            db.close().await;
+            return Ok(ReturnWaits::new());
+        }
+    }
     let rows: Vec<(String, i64, i64, Option<i64>, i64)> = sqlx::query_as(
         "SELECT r.node, r.term,
                 COALESCE(SUM(h.state = 'operator'), 0),

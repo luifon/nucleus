@@ -173,15 +173,15 @@ pub async fn close(ws: &Path, id: i64) -> Result<std::path::PathBuf> {
             .bind(at)
             .execute(&mut *txn)
             .await?;
-        sqlx::query("UPDATE returns SET closed_at = ?2, acknowledged = 1, active_here = 0, completion_problem = NULL WHERE id = ?1")
+        sqlx::query("UPDATE returns SET closed_at = ?2, acknowledged = 1, active_here = 0, completion_problem = NULL, closed_reason = 'closed as stale by operator' WHERE id = ?1")
             .bind(id)
             .bind(at)
             .execute(&mut *txn)
             .await?;
         txn.commit().await?;
         drop(conn);
-        if let Some(term) = stale.term {
-            super::return_state::publish_end(ws, &stale.node, term).await?;
+        if stale.term.is_some() {
+            super::return_state::publish_closed(ws, &pool).await?;
         }
         anyhow::Ok(file)
     }

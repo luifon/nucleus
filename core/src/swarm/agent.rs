@@ -157,7 +157,7 @@ async fn return_of(pool: &sqlx::SqlitePool, node: &str, term: Option<u64>) -> Re
         sqlx::query("INSERT INTO returns (id, node, opened_at, term)
                       SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM returns WHERE node = ?2 AND term = ?4)")
             .bind(id).bind(node).bind(now_ms()).bind(t).execute(pool).await?;
-        return Ok(sqlx::query_scalar("UPDATE returns SET closed_at = NULL, active_here = 1
+        return Ok(sqlx::query_scalar("UPDATE returns SET closed_at = NULL, active_here = 1, closed_reason = NULL, end_published = 0
                     WHERE id = (SELECT id FROM returns WHERE node = ?1 AND term = ?2 ORDER BY id LIMIT 1) RETURNING id")
             .bind(node).bind(t).fetch_one(pool).await?);
     }
@@ -247,8 +247,19 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
     let earlier = stored_decision(ws, &rec.db, &rec.id).await;
     let pool = super::store::open(ws).await?;
     let r = async {
-        if rec.return_term.is_some() {
+        if let Some(term) = rec.return_term {
             return_state::refresh(ws, &pool).await?;
+            let terminal: bool = sqlx::query_scalar("SELECT EXISTS (
+                SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_at IS NOT NULL AND end_published = 1)")
+                .bind(from).bind(i64::try_from(term)?).fetch_one(&pool).await?;
+            if terminal {
+                return Ok(match &earlier {
+                    Some((action, new_id, _)) if action != Action::KeepPrimary.word() => Held::Applied {
+                        new_id: new_id.as_deref().and_then(|id| serde_json::from_str(id).ok()),
+                    },
+                    _ => Held::KeptPrimary,
+                });
+            }
             let urgent = rec.operator_only && !follows_object_without_base(rec);
             return_state::publish_hold(ws, from, rec, if urgent { OPERATOR } else { PENDING }, None).await?;
             let old: Option<(i64, i64)> = sqlx::query_as("SELECT r.active_here, r.id FROM returns r
@@ -767,7 +778,7 @@ pub async fn undo(ws: &Path, id: &str) -> Result<()> {
             .execute(&pool)
             .await?;
         // L1: the record waits in an open return (its item lists it).
-        sqlx::query("UPDATE returns SET closed_at = NULL WHERE id = ?1").bind(ret).execute(&pool).await?;
+        sqlx::query("UPDATE returns SET closed_at = NULL, closed_reason = NULL, end_published = 0, active_here = 1 WHERE id = ?1").bind(ret).execute(&pool).await?;
         Ok(())
     }
     .await;
@@ -1095,6 +1106,9 @@ pub async fn step(ws: &Path, local: &super::role::Local, runner: &dyn Runner) ->
     }
     let pool = super::store::open(ws).await?;
     return_state::refresh(ws, &pool).await?;
+    if let Err(error) = return_state::publish_closed(ws, &pool).await {
+        tracing::warn!(%error, "swarm agent: publishing return closures will retry");
+    }
     // M6: the operator's decisions a closing of an interrupted return left
     // to apply.
     if let Err(e) = superseded::settle(ws, &local.node, &pool).await {
@@ -1379,7 +1393,8 @@ async fn step_return(ws: &Path, local: &super::role::Local, runner: &dyn Runner,
 pub async fn complete_return(ws: &Path, node: &str, term: i64) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let result = sqlx::query(
-        "UPDATE returns SET closed_at = COALESCE(closed_at, ?3), acknowledged = 1, completion_problem = NULL
+        "UPDATE returns SET closed_at = COALESCE(closed_at, ?3), acknowledged = 1, completion_problem = NULL,
+          closed_reason = COALESCE(closed_reason, 'completed')
           WHERE node = ?1 AND term = ?2
             AND (active_here = 0 OR NOT EXISTS (SELECT 1 FROM held_records WHERE return_id = returns.id AND state <> 'applied'))",
     ).bind(node).bind(term).bind(now_ms()).execute(&pool).await?;
@@ -1390,7 +1405,10 @@ pub async fn complete_return(ws: &Path, node: &str, term: i64) -> Result<()> {
             bail!("return-still-held: records are waiting for a decision");
         }
     }
-    return_state::publish_end(ws, node, term).await
+    if result.rows_affected() == 0 {
+        return return_state::publish_end(ws, node, term, now_ms(), "completed").await;
+    }
+    return_state::publish_closed(ws, &pool).await
 }
 
 pub async fn record_completion_problem(ws: &Path, node: &str, term: i64) -> Result<()> {
@@ -1873,7 +1891,7 @@ pub async fn open_records(ws: &Path) -> Result<Vec<OpenRecord>> {
     return_state::refresh(ws, &pool).await?;
     let rows: Vec<(String, String, String, Option<String>)> =
         sqlx::query_as("SELECT h.id, h.node, h.record, h.error FROM held_records h JOIN returns r ON r.id = h.return_id
-                     WHERE h.state = 'operator' AND r.active_here = 1 ORDER BY h.return_id, h.at_wall, h.id").fetch_all(&pool).await.unwrap_or_default();
+                     WHERE h.state = 'operator' AND r.active_here = 1 AND r.closed_at IS NULL ORDER BY h.return_id, h.at_wall, h.id").fetch_all(&pool).await.unwrap_or_default();
     let mut out = Vec::new();
     for (id, node, text, why) in rows {
         // Finding 7: a record this build cannot read is listed with its
@@ -1908,7 +1926,7 @@ pub async fn decide(ws: &Path, id: &str, action: Action) -> Result<()> {
     return_state::refresh(ws, &pool).await?;
     let r = async {
         let state: Option<String> = sqlx::query_scalar("SELECT h.state FROM held_records h JOIN returns r ON r.id = h.return_id
-            WHERE h.id = ?1 AND r.active_here = 1").bind(id).fetch_optional(&pool).await?;
+            WHERE h.id = ?1 AND r.active_here = 1 AND r.closed_at IS NULL").bind(id).fetch_optional(&pool).await?;
         match state.as_deref() {
             None => bail!("no held record {id}"),
             Some(OPERATOR) => decide_inner(ws, &pool, id, action, "operator", None).await,

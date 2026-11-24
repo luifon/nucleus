@@ -533,6 +533,9 @@ pub async fn close_at_start(ws: &Path) -> Result<Closed> {
     }
     let local = role::Local::load(ws)?;
     let pool = crate::swarm::store::open(ws).await?;
+    // Migration invalidates a projection inherited from a legacy build.
+    // Rebuild it immediately when the stored answer still names this node.
+    super::return_state::refresh(ws, &pool).await?;
     let r = async {
         use sqlx::Connection as _;
         let mut conn = pool.acquire().await?;

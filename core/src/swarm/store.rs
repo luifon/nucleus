@@ -290,6 +290,18 @@ crate::migrate::Migration {
         )",
     ),
 },
+crate::migrate::Migration {
+    version: 17,
+    name: "rebuild legacy return projection and publish terminal states",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE returns ADD COLUMN end_published INTEGER NOT NULL DEFAULT 0;
+         UPDATE returns SET closed_reason = 'completed'
+          WHERE term IS NOT NULL AND acknowledged = 1 AND closed_at IS NOT NULL AND closed_reason IS NULL;
+         INSERT INTO return_projection (singleton, term)
+           SELECT 1, -1 WHERE EXISTS (SELECT 1 FROM returns WHERE term IS NOT NULL)
+           ON CONFLICT(singleton) DO UPDATE SET term = -1",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

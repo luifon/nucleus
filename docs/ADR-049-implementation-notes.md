@@ -16537,3 +16537,13 @@ missing`), and it had been made a reason to refuse its start.
   missing receipt and the replica's clone gate. A continuing failure reaches
   the clone-failing notice after `clone_failing_after` (10 minutes by
   default), even if the other databases are successfully cloned.
+- `swarm.db` is per node. Its `returns` (including `active_here`),
+  `held_records`, `agent_runs`, `return_projection`,
+  `return_completions` and `superseded_notices` are local work or
+  delivery records. Shared target databases carry `swarm_return_holds`,
+  `swarm_return_ends`, and `swarm_return_end_reasons`. An end takes
+  precedence over cloned holds and publication retries from the local
+  closure. Startup rebuilds the legacy projection from cloned ends and
+  signed reports that establish that an old return finished. A completed
+  return carries either its recorded reason or the default `completed`.
+  An explicit operator undo can open a fresh question after a closure.
