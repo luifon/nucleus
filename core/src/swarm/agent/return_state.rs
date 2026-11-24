@@ -102,7 +102,7 @@ pub(super) async fn publish_closed(ws: &Path, store: &SqlitePool) -> Result<()> 
     let closed: Vec<(i64, String, i64, i64, String)> = sqlx::query_as(
         "SELECT id, node, term, closed_at, closed_reason FROM returns
          WHERE term IS NOT NULL AND closed_at IS NOT NULL AND closed_reason IS NOT NULL
-           AND end_published = 0 ORDER BY id",
+           AND closed_reason NOT LIKE 'superseded:%' AND end_published = 0 ORDER BY id",
     ).fetch_all(store).await?;
     for (id, node, term, at, reason) in closed {
         publish_end(ws, &node, term, at, &reason).await?;

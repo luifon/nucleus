@@ -16563,3 +16563,9 @@ missing`), and it had been made a reason to refuse its start.
   refuses a read-only WAL open, open the existing file normally and set
   `PRAGMA query_only=ON` before reading. An active WAL and its sidecars
   should stay together.
+
+## After the review of the rare cases and pass two
+
+- H1. Superseded closures remain local. A resend after a serving-term
+  change can reopen the return even after the publisher has run. The
+  regression exercises an incoming record the primary has never held.

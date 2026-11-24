@@ -73,14 +73,16 @@ async fn f7b_a_return_interrupted_by_a_takeover_is_closed_and_nothing_stays_open
     // `return list` and `close-stale` never meet an unreachable row.
     assert!(super::super::stale::list(ws, &pool).await.unwrap().is_empty());
     let _ = own;
-    // A record the returning node sends again reopens the return and waits.
+    // The next reporter step publishes terminal closures before the return resumes.
+    super::super::return_state::publish_closed(ws, &pool).await.unwrap();
+    // A record this primary never held reopens the return and waits.
     pool.close().await;
-    let held = super::super::hold(ws, "node-b", &record("b1", Some(0))).await.unwrap();
+    let held = super::super::hold(ws, "node-b", &record("b4", Some(0))).await.unwrap();
     assert!(matches!(held, super::super::Held::Waiting), "{held:?}");
     let pool = crate::swarm::store::open(ws).await.unwrap();
     let (closed, active): (Option<i64>, i64) = sqlx::query_as("SELECT closed_at, active_here FROM returns WHERE id = ?1").bind(other).fetch_one(&pool).await.unwrap();
     assert_eq!((closed, active), (None, 1), "reopened and active");
-    let state: String = sqlx::query_scalar("SELECT state FROM held_records WHERE id = 'b1'").fetch_one(&pool).await.unwrap();
+    let state: String = sqlx::query_scalar("SELECT state FROM held_records WHERE id = 'b4'").fetch_one(&pool).await.unwrap();
     assert_eq!(state, "operator");
     pool.close().await;
     // M6: the reopened return no longer owes the notice of its closing (its
