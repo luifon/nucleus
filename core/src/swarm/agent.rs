@@ -9,7 +9,7 @@
 //!
 //! [`step`] runs on the primary after every stored answer while it holds a
 //! permit: it starts one agent run per return at a time, at most `[swarm]
-//! reconcile_agent_runs` per return (default 2): a task (ADR-033) at level
+//! reconcile_agent_runs` per return (default 0): a task (ADR-033) at level
 //! `hard` with the read-only profile, whose brief is code-built ([`brief`]):
 //! the instruction names only table kinds and the closed actions; every row
 //! value is inside the data fence. The answer is a closed JSON list

@@ -919,8 +919,9 @@ keep_returned = "168h"
 role_watch_every = "2s"
 demote_wait = "2m"
 # Package S11: agent runs per return at most (records no rule covers);
-# after them every record left waits for the operator.
-reconcile_agent_runs = 2
+# 0 requires explicit opt-in before any agent session starts. Remaining records
+# wait for the operator.
+reconcile_agent_runs = 0
 held_every = "30s"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this

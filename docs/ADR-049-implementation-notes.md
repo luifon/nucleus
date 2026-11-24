@@ -10977,7 +10977,7 @@ judgment). The rules table of "Package S10" shows the current rules.
    takes a permit (`gate::permit_with`, `ActionKind::ReconcileTask`, the
    ordinary act maximum) and, per open return, reads its running run or
    starts the next with the pending records: at most `[swarm]
-   reconcile_agent_runs` runs per return (default 2).
+   reconcile_agent_runs` runs per return (initially 2, superseded after pass two).
 3. The run is an ADR-033 task (`agent::TaskRunner`): level `hard` through
    the table of models and the usage guard (`models::table_at`,
    `usage::ingest_limits`, `usage::guard::verdict_at`, `models::choose(…,
@@ -16516,3 +16516,8 @@ missing`), and it had been made a reason to refuse its start.
 - The macOS build fix `5684a81` (`memory_files.rs`: the platform's raw
   mode type) is on the branch.
 
+## After pass two
+
+- Reconciliation starts no agent sessions by default. Set
+  `[swarm] reconcile_agent_runs` explicitly to allow them. The instance
+  check prints the effective limit.

@@ -1120,6 +1120,15 @@ pub fn add_copy_state(report: &mut Report, workspace_root: &Path) {
     report.warnings.extend(row.warning);
 }
 
+fn add_reconciliation_state(report: &mut Report, cfg: &crate::config::SwarmConfig) {
+    report.states.push(StateRow {
+        name: "Swarm reconciliation agent runs",
+        waiting: false,
+        detail: format!("reconcile_agent_runs = {}", cfg.reconcile_agent_runs),
+    });
+}
+
+
 /// The folders under the OS user's home that the live instance or another
 /// tool keeps and a test instance must never use (review of the first real
 /// run, M4): the live instance's configuration and secrets, its default
@@ -1463,6 +1472,7 @@ pub fn check() -> Result<Report> {
         // Rule A (operator decision of 2026-11-23): this node's confirmed
         // copy, and whether any node may serve.
         add_copy_state(&mut report, &inputs.workspace_root);
+        add_reconciliation_state(&mut report, &settings.swarm);
         let node = crate::swarm::whatsapp_node(&inputs.workspace_root, &settings.swarm);
         report.paths.push(PathRule {
             name: "Swarm WhatsApp schema Node.js",
@@ -1741,6 +1751,17 @@ pub(crate) mod tests {
 
     /// F-S after the third upgrade: every `generations` subcommand but the
     /// install reads the settings leniently (the supervisor's commands).
+    #[test]
+    fn reconciliation_agent_runs_are_opt_in_and_visible() {
+        for (toml, expected) in [("[swarm]", 0), ("[swarm]\nreconcile_agent_runs = 3", 3)] {
+            let settings: crate::config::SwarmConfig = toml::from_str(toml.trim_start_matches("[swarm]")).unwrap();
+            assert_eq!(settings.reconcile_agent_runs, expected);
+            let mut result = report(&Inputs::default());
+            add_reconciliation_state(&mut result, &settings);
+            assert!(result.states.iter().any(|row| row.detail == format!("reconcile_agent_runs = {expected}")));
+        }
+    }
+
     #[test]
     fn fs_only_the_supervisors_commands_read_the_settings_leniently() {
         let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();

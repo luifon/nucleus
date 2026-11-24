@@ -3393,7 +3393,7 @@ fn d_swarm_reconcile_rate() -> u32 {
     5
 }
 fn d_swarm_reconcile_agent_runs() -> u32 {
-    2
+    0
 }
 fn d_swarm_held_every() -> String {
     "30s".into()
