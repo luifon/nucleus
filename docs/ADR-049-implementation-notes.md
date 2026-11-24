@@ -16572,3 +16572,6 @@ missing`), and it had been made a reason to refuse its start.
 - M1. With the swarm enabled, genesis verifies the answer on the
   sleep-counting clock and requires a real missing-copy report for every
   listed peer. A placeholder leaves that peer's copy status unknown.
+- M4. A signed view that names nobody still exposes control-job and
+  WhatsApp failures. Those alerts are filtered for a node only while
+  the answer names another node.

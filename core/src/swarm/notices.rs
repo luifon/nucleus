@@ -808,7 +808,7 @@ pub fn problems(
             if p.kind == AlertKind::WhatsApp && role_problem.is_some() {
                 return false;
             }
-            a.primary.as_deref() == Some(name.as_str())
+            a.primary.as_deref().is_none_or(|primary| primary == name)
                 || !matches!(p.kind, AlertKind::Ticks | AlertKind::WhatsApp)
         };
         for p in o.problems.iter().filter(relevant) {
@@ -1254,6 +1254,10 @@ mod tests {
         let notices = problems(&local, &answer, clock.wall_ms(), "", &ReturnWaits::new()).unwrap();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].text.contains("check its local jobs"));
+        answer.primary = None;
+        let notices = problems(&local, &answer, clock.wall_ms(), "", &ReturnWaits::new()).unwrap();
+        assert!(notices.iter().any(|p| p.text.contains("check its control jobs")));
+        assert!(notices.iter().any(|p| p.text.contains("check its WhatsApp connection")));
     }
 
     #[tokio::test]
