@@ -130,3 +130,50 @@ test("a failed weekly login retries sooner than an authenticated login", {timeou
     w.close();
   }
 });
+
+test("the role watchdog abandons a hung first clock and polls fresh state again", {timeout:1500}, async()=>{
+  const w=roleWorld();const warnings:string[]=[];let ready=0;
+  let finish!: (value:Awaited<ReturnType<ClockSource>>)=>void;
+  let first=true;
+  const clock:ClockSource=()=>first?(first=false,new Promise(resolve=>{finish=resolve;})):w.clock();
+  const resident=new RoleResident(w.ws,{primary:async()=>w.start("primary"),receiveOnly:async()=>null,linked:()=>true,
+    ready:()=>ready++,log:message=>warnings.push(message)},clock,w.timers,w.wall);
+  try {
+    const stuck=resident.tick();await w.advance(21_000);await stuck;
+    assert.match(warnings[0],/abandoned tick 1 after 21000 ms/);
+    w.name("node-a");await resident.tick();assert.equal(ready,1);
+    finish(await w.clock());await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ready,1,"a late clock cannot resume the abandoned tick");
+    await resident.tick();
+    assert.equal(warnings.filter(line=>line.includes("role named; primary")).length,1,"unchanged state is logged once");
+  }finally{await resident.stop();w.close();}
+});
+
+test("the role watchdog closes a device returned after its tick was abandoned", {timeout:1500}, async()=>{
+  const w=roleWorld();w.name("node-b");let finish!:(value:DeviceRun)=>void;
+  const resident=new RoleResident(w.ws,{primary:async()=>w.start("primary"),receiveOnly:()=>new Promise(resolve=>{finish=resolve;}),linked:()=>true},w.clock,w.timers,w.wall);
+  try {
+    const stuck=resident.tick();await new Promise(resolve=>setImmediate(resolve));
+    await w.advance(21_000);await stuck;
+    w.name("node-a");await resident.tick();assert.equal(resident.mode,"primary");
+    finish(w.start("late-worker"));await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(w.events.slice(-2),["connect:late-worker","disconnect:late-worker"]);
+    assert.equal(resident.mode,"primary");
+  }finally{await resident.stop();w.close();}
+});
+
+for(const initial of ["missing-answer","other","expired","missing-directory"]){
+  test(`a resident wakes after an atomic answer replacement from ${initial}`, {timeout:1500}, async()=>{
+    const w=roleWorld();let ready=0;
+    const resident=new RoleResident(w.ws,{primary:async()=>w.start("primary"),receiveOnly:async()=>null,linked:()=>true,ready:()=>ready++},w.clock,w.timers,w.wall);
+    try {
+      if(initial==="other")w.name("node-b");
+      if(initial==="expired"){w.name("node-a",1000);await w.advance(2000);}
+      if(initial==="missing-directory")fs.rmSync(path.join(w.ws,"memory/swarm"),{recursive:true});
+      await resident.tick();assert.equal(ready,0);
+      fs.mkdirSync(path.join(w.ws,"memory/swarm"),{recursive:true});w.name("node-a");
+      const answer=path.join(w.ws,ANSWER_FILE);fs.renameSync(answer,`${answer}.new`);fs.renameSync(`${answer}.new`,answer);
+      await resident.tick();assert.equal(ready,1);
+    }finally{await resident.stop();w.close();}
+  });
+}

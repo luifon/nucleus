@@ -30,6 +30,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { workspaceChildEnv } from "./workspace_env.js";
 import { tryDeviceGuard } from "./device_guard.js";
 
 export const ANSWER_FILE = "memory/swarm/answer.json";
@@ -66,7 +67,7 @@ export function binaryClock(nucleusBin: string, ws?: string): ClockSource {
   return () =>
     new Promise((resolve) => {
       const args = ws ? ["swarm", "clock", "--workspace", ws] : ["swarm", "clock"];
-      execFile(nucleusBin, args, { timeout: 5_000, encoding: "utf8" }, (err, stdout) => {
+      execFile(nucleusBin, args, { timeout: 5_000, killSignal: "SIGKILL", encoding: "utf8", env: ws ? workspaceChildEnv(ws) : process.env }, (err, stdout) => {
         if (err) return resolve({ nowMs: 0, bootId: null, settingsOk: ws ? false : undefined });
         try {
           const v = JSON.parse(stdout) as { boot_id?: unknown; now_ms?: unknown; settings_ok?: unknown };

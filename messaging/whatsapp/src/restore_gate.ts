@@ -1,6 +1,7 @@
 // The restore/install gate and the takeover writer checks.
 // Obsolete deployment markers refuse start by presence alone (ADR-049 S8).
 
+import { workspaceChildEnv } from "./workspace_env.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -79,7 +80,7 @@ export function swarmRefusal(workspaceRoot: string, dbPath: string): string | nu
   try {
     execFileSync(bin, ["swarm", "writes", path.basename(dbPath)], {
       cwd: workspaceRoot,
-      env: { ...process.env, NUCLEUS_WORKSPACE_ROOT: workspaceRoot },
+      env: { ...workspaceChildEnv(workspaceRoot), NUCLEUS_WORKSPACE_ROOT: workspaceRoot },
       stdio: ["ignore", "ignore", "pipe"],
       timeout: 15_000,
     });
@@ -138,7 +139,7 @@ function recordMark(workspaceRoot: string, term: unknown): string | null {
   try {
     execFileSync(bin, ["swarm", "mark"], {
       cwd: workspaceRoot,
-      env: { ...process.env, NUCLEUS_WORKSPACE_ROOT: workspaceRoot },
+      env: { ...workspaceChildEnv(workspaceRoot), NUCLEUS_WORKSPACE_ROOT: workspaceRoot },
       stdio: ["ignore", "ignore", "pipe"],
       timeout: 15_000,
     });

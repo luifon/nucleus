@@ -28,6 +28,7 @@ import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction
 import { INTAKE_HANDLED, ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance, requireInstanceCheck, whatsappAuthDir } from "./instance.js";
+import { workspaceChildEnv } from "./workspace_env.js";
 import { botTransport } from "./file_transport.js";
 import { FakeTransport } from "./fake_transport.js";
 import { WhatsAppBeat } from "./swarm_beat.js";
@@ -822,6 +823,7 @@ function runNucleus(config: Config, args: string[]): void {
   try {
     const child = spawn(config.nucleusBin, args, {
       cwd: config.workspaceRoot,
+      env: workspaceChildEnv(config.workspaceRoot),
       detached: true,
       stdio: "ignore",
     });

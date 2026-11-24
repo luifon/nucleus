@@ -26,6 +26,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { workspaceChildEnv } from "./workspace_env.js";
 import { spawnSync } from "node:child_process";
 import { parse as parseTomlStrict } from "smol-toml";
 
@@ -349,7 +350,7 @@ export function runInstanceCheck(nucleusBin: string | null, workspaceRoot: strin
   if (!nucleusBin) {
     return { ok: false, output: "the nucleus binary is not built (target/release/nucleus); the check cannot run" };
   }
-  const r = spawnSync(nucleusBin, ["instance", "check"], { cwd: workspaceRoot, encoding: "utf8", timeout: 60_000 });
+  const r = spawnSync(nucleusBin, ["instance", "check"], { cwd: workspaceRoot, env:workspaceChildEnv(workspaceRoot), encoding: "utf8", timeout: 60_000 });
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}`;
   return { ok: r.status === 0 && !r.error, output };
 }

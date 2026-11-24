@@ -25,5 +25,6 @@ export async function waitForPrimary(config:Config,owner:DeviceGuard,log:StopLog
   },clock);
   exitCleanlyOnStop(async()=>{try{await resident.stop();}finally{owner.release();}},log,resident.settings.whatsappStopTimeoutMs);
   process.once("exit",()=>owner.release());
-  await resident.tick();resident.start();await firstPrimary;return resident;
+  log.warn({},"whatsapp: waiting for primary role before opening shared stores");
+  resident.start();await firstPrimary;return resident;
 }

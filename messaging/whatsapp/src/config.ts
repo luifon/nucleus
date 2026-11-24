@@ -1,5 +1,6 @@
 import { DEFAULT_BREAKER } from "./breaker.js";
 import fs from "node:fs";
+import { importWorkspaceEnv } from "./workspace_env.js";
 import path from "node:path";
 import { resolvePersona } from "./persona.js";
 import { textsFrom } from "./texts.js";
@@ -118,7 +119,7 @@ function loadDotEnv(workspaceRoot: string): void {
         value = value.slice(1, -1);
       }
     }
-    if (process.env[key] === undefined) process.env[key] = value;
+    importWorkspaceEnv(workspaceRoot,key,value);
   }
 }
 

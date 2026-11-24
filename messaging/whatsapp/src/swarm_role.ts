@@ -43,6 +43,8 @@ export class RoleResident {
   private cancelWeekly:(()=>void)|null=null;
   private cancelPoll:(()=>void)|null=null;
   private busy=false;
+  private abandoned=0;
+  private state:string|null=null;
   private stopped=false;
   private generation=0;
   private nextWeekly:number|null=null;
@@ -63,14 +65,29 @@ export class RoleResident {
     this.cancelPoll=this.timers.repeat(interval,()=>{void this.tick().catch(error=>this.devices.log?.(String(error)));});
     void this.tick().catch(error=>this.devices.log?.(String(error)));
   }
+  private report(state:string):void {
+    if(this.state===state)return;this.state=state;
+    this.devices.log?.(`role wait: ${state}`);
+  }
+  private async end(running:DeviceRun|null):Promise<void> {
+    if(!running)return;
+    let cancel=()=>{};
+    try {
+      await Promise.race([running.end(),new Promise<void>(resolve=>{
+        cancel=this.timers.after(this.settings.whatsappStopTimeoutMs,()=>{
+          this.devices.log?.("role wait: device stop exceeded its timeout");resolve();
+        });
+      })]);
+    }finally{cancel();}
+  }
   private clearLease():void {this.cancelLease?.();this.cancelLease=null;this.lease?.release();this.lease=null;}
   private async stopPrimary():Promise<void> {
     this.generation++;this.clearLease();const running=this.primary;this.primary=null;
-    if(running)await running.end();
+    await this.end(running);
   }
   private async stopWeekly():Promise<void> {
     this.generation++;this.cancelWeekly?.();this.cancelWeekly=null;const running=this.weekly;this.weekly=null;
-    if(running)await running.end();
+    await this.end(running);
   }
   private rememberWeekly(authenticated: boolean): void {
     const at = this.wallNow();
@@ -90,41 +107,67 @@ export class RoleResident {
   }
   async tick():Promise<void> {
     if(this.busy||this.stopped)return;this.busy=true;
+    // One deadline covers the whole tick, including the very first clock
+    // read. A failed dependency must not leave the busy latch held forever.
+    const bound=15_000+this.settings.whatsappKeepaliveForMs+this.settings.whatsappStopTimeoutMs;
+    let expired=false;let cancel=()=>{};let pendingPermit:Permit|null=null;
+    let clockProblem="";
+    const clock:ClockSource=async()=>{
+      const reading=await this.clock();
+      clockProblem=reading.settingsOk===false?"; clock settings refused":!reading.bootId?"; clock unavailable":"";
+      return reading;
+    };
+    const deadline=new Promise<never>((_,reject)=>{
+      cancel=this.timers.after(bound,()=>{
+        expired=true;this.generation++;this.clearLease();this.abandoned++;
+        this.devices.log?.(`role wait: abandoned tick ${this.abandoned} after ${bound} ms`);
+        reject(new Error("role tick deadline"));
+      });
+    });
+    const wait=<T>(pending:Promise<T>,late?:(value:T)=>void):Promise<T>=>{
+      // Reclaim a grant/device produced by an abandoned operation. Its
+      // continuation never gets to install a lease or signal readiness.
+      void pending.then(value=>{if(expired)late?.(value);},()=>{});
+      return Promise.race([pending,deadline]);
+    };
     try {
-      const started=this.timers.now();const role=await connectionRole(this.ws,this.clock);
+      const started=this.timers.now();const role=await wait(connectionRole(this.ws,clock));
       if(this.stopped)return;
       if(role==="off"||role==="named") {
         const window=Math.min(this.settings.roleWatchEveryMs,this.settings.actMaxMs);
-        const next=await permit(this.ws,this.clock,window,null);
+        const next=await wait(permit(this.ws,clock,window,null),value=>{if(value.granted)value.release();});
+        if(next.granted)pendingPermit=next;
         let remaining=window-(this.timers.now()-started);
-        if(!next.granted||remaining<=0){if(next.granted)next.release();await this.stopPrimary();await this.stopWeekly();return;}
-        await this.stopWeekly();remaining=window-(this.timers.now()-started);
-        if(remaining<=0){next.release();await this.stopPrimary();return;}
-        this.clearLease();this.lease=next;
+        if(!next.granted||remaining<=0){this.report(`role ${role}; permit waiting`);if(next.granted)next.release();await wait(this.stopPrimary());await wait(this.stopWeekly());return;}
+        await wait(this.stopWeekly());remaining=window-(this.timers.now()-started);
+        if(remaining<=0){next.release();await wait(this.stopPrimary());return;}
+        this.clearLease();this.lease=next;pendingPermit=null;
         if(next.deadlineMs!==null)this.cancelLease=this.timers.after(remaining,()=>{void this.stopPrimary().catch(error=>this.devices.log?.(String(error)));});
         if(this.primary&&!this.primary.alive())this.primary=null;
         if(!this.primary&&(role==="off"||this.devices.linked())) {
-          const generation=this.generation;const running=await this.devices.primary();
-          if(generation!==this.generation||this.stopped){await running?.end();}else {this.primary=running;if(running)this.devices.ready?.();}
+          const generation=this.generation;const running=await wait(this.devices.primary(),value=>{void this.end(value).catch(error=>this.devices.log?.(String(error)));});
+          if(generation!==this.generation||this.stopped){await wait(this.end(running));}else {this.primary=running;if(running)this.devices.ready?.();}
         }
+        this.report(`role ${role}; ${this.mode}`);
         return;
       }
-      await this.stopPrimary();
-      if(role!=="worker"||!this.devices.linked()){await this.stopWeekly();return;}
-      if(this.weekly&&!this.weekly.alive())await this.stopWeekly();
+      this.report(`role ${role}${clockProblem}`);
+      await wait(this.stopPrimary());
+      if(role!=="worker"||!this.devices.linked()){await wait(this.stopWeekly());return;}
+      if(this.weekly&&!this.weekly.alive())await wait(this.stopWeekly());
       if(this.weekly)return;
       const now=this.wallNow();
       if (this.nextWeekly !== null && now < this.nextWeekly) return;
       const generation = this.generation;
       let running: DeviceRun | null;
       try {
-        running = await this.devices.receiveOnly();
+        running = await wait(this.devices.receiveOnly(),value=>{void this.end(value).catch(error=>this.devices.log?.(String(error)));});
       } catch (error) {
         if (generation === this.generation && !this.stopped) this.rememberWeekly(false);
         throw error;
       }
       if (generation !== this.generation || this.stopped) {
-        await running?.end();
+        await wait(this.end(running));
         return;
       }
       this.weekly = running;
@@ -138,7 +181,12 @@ export class RoleResident {
       void (running.authenticated ?? Promise.resolve(true)).then(authenticated => {
         if (this.weekly === running || generation === this.generation) this.rememberWeekly(authenticated);
       }).catch(error => this.devices.log?.(String(error)));
-    } finally{this.busy=false;}
+    } catch(error) {
+      if(!expired)throw error;
+      // Clear owned state immediately; cleanup has its own bounded wait.
+      void this.stopPrimary().catch(error=>this.devices.log?.(String(error)));
+      void this.stopWeekly().catch(error=>this.devices.log?.(String(error)));
+    } finally{cancel();pendingPermit?.release();this.busy=false;}
   }
   async stop():Promise<void> {
     this.stopped=true;this.cancelPoll?.();this.cancelPoll=null;
