@@ -444,9 +444,10 @@ async fn a_clone_request_only_with_the_kept_candidate_passed() {
     assert!(p.handle_with(&key, me, Some(4242), &req(body(&sha)), open(&cand)).await.is_err(), "two links");
     std::fs::remove_file(ws.join("link.db")).unwrap();
     // Another owner (the broker answers only the workspace uid's files).
-    let p501 = BrokerPolicy { client_uid: 501, ..policy(None) };
-    let p501 = BrokerPolicy { ledger: Arc::new(SqliteLedger { path: ws.join("memory/tasks.db") }), ..p501 };
-    assert!(p501.handle_with(&key, 501, Some(4242), &req(body(&sha)), open(&cand)).await.is_err(), "not the workspace user's file");
+    let other_uid = me.checked_add(1).unwrap_or(0);
+    let other = BrokerPolicy { client_uid: other_uid, ..policy(None) };
+    let other = BrokerPolicy { ledger: Arc::new(SqliteLedger { path: ws.join("memory/tasks.db") }), ..other };
+    assert!(other.handle_with(&key, other_uid, Some(4242), &req(body(&sha)), open(&cand)).await.is_err(), "not the workspace user's file");
     // Changed content.
     std::fs::write(&cand, vec![8u8; 4096]).unwrap();
     assert!(p.handle_with(&key, me, Some(4242), &req(body(&sha)), open(&cand)).await.is_err(), "the candidate changed");

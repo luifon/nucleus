@@ -16627,3 +16627,24 @@ missing`), and it had been made a reason to refuse its start.
   Verified by the complete workspace run: the isolated session tests,
   including `a_tmux_server_started_without_user_gets_it`, pass with the
   selected scratch root.
+
+- The signer candidate ownership fixture
+  (`node::signer::role_proof_tests::a_clone_request_only_with_the_kept_candidate_passed`)
+  treated UID 501 as a different owner. On a macOS account with that UID
+  the supposedly foreign file was its own and the rejection assertion
+  failed. The fixture now derives a different UID from the current one;
+  the broker policy and Linux behaviour are unchanged.
+  The full workspace run reproduced it at the foreign-owner assertion;
+  the corrected signer role-proof module and the two conditional macOS
+  checks pass (12 tests, zero failures). The APFS non-UTF-8 on-disk
+  subcase explicitly reports EILSEQ; the process-environment sweep runs.
+
+Verification results: the complete offline Rust workspace run reported
+2956 passed, one fixture failure above, 29 ignored; the corrected signer
+module and the two conditional macOS checks then passed (12/0/0). Bot
+414 passed, 0 failed, 6 skipped; dashboard web 314/0/0; `npm run check:api`
+passed with no drift. All eleven shell scripts passed (191 shell cases,
+including the wrapper around 50 Python unit tests). Nine Linux-only
+netwatch installer cases were excluded. The local verification report
+lists every ignored test, platform exclusion and optional fixture skip
+with its reason. No design question caused a failure.
