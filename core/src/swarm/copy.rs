@@ -417,7 +417,8 @@ pub(super) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto:
         let Ok(names) = tables.query_map([], |row| row.get::<_, String>(0)) else {
             return false;
         };
-        names.filter_map(Result::ok).any(|name| {
+        let mut names = names.filter_map(Result::ok);
+        names.any(|name| {
             let name = name.replace('"', "\"\"");
             conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM \"{name}\" LIMIT 1)"), [], |row| row.get::<_, bool>(0)).unwrap_or(false)
         })

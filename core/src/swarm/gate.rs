@@ -613,6 +613,7 @@ fn permit_keyed(ws: &Path, kind: ActionKind, max: Option<Duration>, key: Option<
 
 pub fn bootstrap_deadline_ms(ws: &Path) -> Option<u64> {
     let local = Local::load(ws).ok()?;
+    super::promise::check(ws, &swarm_proto::clock::SystemClock).ok()?;
     super::copy::bootstrap_until(ws, &local, &swarm_proto::clock::SystemClock).map(|d| d.as_millis() as u64)
 }
 
@@ -717,7 +718,9 @@ fn decide(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, long_key
         max: action.max,
         long: long_key.filter(|_| long).map(|k| super::long_act::path(ws, k)),
     };
-    if super::copy::bootstrap_until(ws, local, clock).is_some_and(|until| needed < until.saturating_sub(clock.now())) {
+    if !matches!(action.kind, ActionKind::CloneTransfer | ActionKind::ForwardedCommand | ActionKind::ReconcileTask)
+        && super::copy::bootstrap_until(ws, local, clock).is_some_and(|until| needed < until.saturating_sub(clock.now()))
+    {
         return Ok(grant(0));
     }
     match role_for_display(ws, local, clock) {
