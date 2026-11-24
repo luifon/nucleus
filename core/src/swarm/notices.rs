@@ -1294,7 +1294,9 @@ mod tests {
             missing: vec!["reminders.db".into()],
         });
         let copy_notices = |a: &wire::Answer, at| {
-            problems(&local, a, at, "", &ReturnWaits::new()).unwrap().into_iter()
+            let mut fresh = a.clone();
+            fresh.as_of_wall = at;
+            problems(&local, &fresh, at, "", &ReturnWaits::new()).unwrap().into_iter()
                 .filter(|p| p.kind == "copy-problem").collect::<Vec<_>>()
         };
         assert!(copy_notices(&answer, now + 1_799_999).is_empty());
