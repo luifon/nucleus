@@ -1836,6 +1836,25 @@ mod clone_failing_tests {
     use super::*;
     use swarm_proto::clock::Clock;
     use super::super::clone::Outcome;
+    #[test]
+    fn a_database_without_a_receipt_is_reported_even_while_other_clones_succeed() {
+        let (ws, _, local, clock, _) = super::tests::setup();
+        let start = clock.wall_ms();
+        let peers = ["node-b".to_owned()];
+        let round = [
+            Outcome::Failed { peer: peers[0].clone(), db: "chat.db", why: "the peer recorded no receipt for this transfer".into() },
+            Outcome::Sent { peer: peers[0].clone(), db: "reminders.db", term: 1 },
+        ];
+        for now in [start, start + 600_000] {
+            super::super::clone_health::record_cycle(ws.path(), &round, now, &peers).unwrap();
+        }
+        assert!(clone_problems(ws.path(), &local, start + 599_999, "").is_empty());
+        let problems = clone_problems(ws.path(), &local, start + 600_000, "");
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].text.contains("chat.db"));
+        assert!(problems[0].text.contains("receipt does not confirm"));
+    }
+
     #[tokio::test]
     async fn f2_a_clone_failing_past_the_bound_is_one_line_and_one_notice() {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -2023,3 +2042,4 @@ mod supervisor_tests {
         .unwrap();
     }
 }
+

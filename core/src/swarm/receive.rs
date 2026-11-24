@@ -276,6 +276,12 @@ pub async fn receive(ws: &Path, local: &Local, clock: &dyn Clock, inc: &Incoming
             }
             out.flush()?;
         }
+        // rsync preserves the destination's journal mode. The sender
+        // hashes a rollback-journal candidate, so use the same mode in
+        // the private seed. A live replica or its WAL stays untouched.
+        if super::state::in_wal_mode(&staging) {
+            super::clone::fold_log(&staging).await?;
+        }
         stops.at(super::state::Step::Staged)?;
         side.run(db, &staging, inc.limit).await?;
         stops.at(super::state::Step::Transferred)?;
@@ -862,9 +868,11 @@ mod tests {
         use std::str::FromStr;
         let mut c = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display())).unwrap().create_if_missing(true).connect().await.unwrap();
         sqlx::query("CREATE TABLE IF NOT EXISTS t (x INTEGER, pad TEXT)").execute(&mut c).await.unwrap();
+        let mut txn = c.begin().await.unwrap();
         for i in 0..rows {
-            sqlx::query("INSERT INTO t VALUES (?1, ?2)").bind(i).bind("p".repeat(200)).execute(&mut c).await.unwrap();
+            sqlx::query("INSERT INTO t VALUES (?1, ?2)").bind(i).bind("p".repeat(200)).execute(&mut *txn).await.unwrap();
         }
+        txn.commit().await.unwrap();
         c.close().await.unwrap();
     }
 
@@ -1395,6 +1403,48 @@ mod tests {
                 }
                 Ok(())
             }
+        }
+        for wal_state in ["absent", "empty", "nonempty", "pinned"] {
+            let w = Worker::new().await;
+            let replica = w.replica();
+            let origin = w.ws().join("origin.db");
+            make_db(&origin, 42).await;
+            let sha = content_sha256(&origin).unwrap();
+            let conn = rusqlite::Connection::open(&replica).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES (999999, NULL);").unwrap();
+            if matches!(wal_state, "absent" | "empty") {
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            }
+            let hold = match wal_state {
+                "absent" => { drop(conn); None }
+                "nonempty" => {
+                    // Preserve exactly what an abrupt exit leaves behind:
+                    // the pre-checkpoint database and its committed WAL.
+                    let wal = replica.with_extension("db-wal");
+                    let database = std::fs::read(&replica).unwrap();
+                    let log = std::fs::read(&wal).unwrap();
+                    assert!(!log.is_empty());
+                    drop(conn);
+                    std::fs::write(&replica, database).unwrap();
+                    std::fs::write(wal, log).unwrap();
+                    None
+                }
+                "pinned" => {
+                    conn.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+                    Some(conn)
+                }
+                _ => Some(conn),
+            };
+            let side = Real { tool: tool.clone(), origin, kill_after: None };
+            if hold.is_some() {
+                // A live connection prevents switching the replica out of WAL.
+                // The staged clone itself should still pass the candidate hash.
+                let err = w.receive(&side, &sha).await.unwrap_err();
+                assert!(err.to_string().contains("still in write-ahead-log mode"), "{wal_state}: {err:#}");
+                drop(hold);
+            }
+            w.receive(&side, &sha).await.unwrap_or_else(|e| panic!("{wal_state}: {e:#}"));
+            assert_eq!(rows(&replica).await, 42);
         }
         tokio::time::timeout(Duration::from_secs(120), async {
             let w = Worker::new().await;

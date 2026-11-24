@@ -16528,3 +16528,12 @@ missing`), and it had been made a reason to refuse its start.
 - The two-node property gives each independent 30-step seeded scenario its
   own deadline and reports the offending seed. Slower seeds cannot spend
   another scenario's budget.
+- A clone seed copied from a former primary can retain WAL mode even
+  when its log is empty or absent. The receiver converts that private
+  staging copy to rollback-journal mode before rsync, matching the sender's
+  candidate. A replica with WAL contents starts with an empty staging file.
+  An open replica that cannot switch out of WAL is kept until a round can
+  install safely. After upgrade the next successful round clears the
+  missing receipt and the replica's clone gate. A continuing failure reaches
+  the clone-failing notice after `clone_failing_after` (10 minutes by
+  default), even if the other databases are successfully cloned.

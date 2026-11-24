@@ -362,7 +362,7 @@ fn remove_db_files(p: &Path) {
 
 /// Fold a candidate's log into it, so its file alone is what the peer
 /// receives (its content hash covers everything).
-async fn fold_log(candidate: &Path) -> Result<()> {
+pub(super) async fn fold_log(candidate: &Path) -> Result<()> {
     use sqlx::{ConnectOptions, Connection};
     use std::str::FromStr;
     let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{}", candidate.display()))?

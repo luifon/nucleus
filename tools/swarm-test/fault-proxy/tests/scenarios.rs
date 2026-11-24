@@ -231,7 +231,7 @@ async fn rows(path: &Path) -> i64 {
 /// A replica side that receives the database over TCP through a fault
 /// proxy. With the real tool (`NUCLEUS_TEST_SQLITE3_RSYNC`): the origin
 /// side runs `sqlite3_rsync <origin> peer:<staging> --ssh <script>`, whose
-/// transport script connects to the proxy with nc, and the replica side
+/// transport script relays stdio to the proxy, and the replica side
 /// `sqlite3_rsync --replica` serves the connection. Without it: the origin
 /// file's bytes are streamed through the proxy into the staging file.
 struct OverProxy {
@@ -251,7 +251,29 @@ impl nucleus_core::swarm::receive::ReplicaSide for OverProxy {
             match &self.tool {
                 Some(tool) => {
                     let script = self.script_dir.join("transport.sh");
-                    std::fs::write(&script, format!("#!/bin/sh\nexec /usr/bin/nc 127.0.0.1 {}\n", self.proxy.port()))?;
+                    // Exit at replica EOF so the origin sees EOF on its
+                    // input. Netcat can keep stdout open waiting for the
+                    // origin's stdin, which the origin closes only on EOF.
+                    std::fs::write(&script, format!(r#"#!/usr/bin/env python3
+import os
+import socket
+import sys
+import threading
+
+with socket.create_connection(("127.0.0.1", {})) as stream:
+    def send():
+        try:
+            while chunk := os.read(0, 65536):
+                stream.sendall(chunk)
+            stream.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=send, daemon=True).start()
+    while chunk := stream.recv(65536):
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+"#, self.proxy.port()))?;
                     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
                     let mut origin = tokio::process::Command::new(tool)
                         .arg(&self.origin)
