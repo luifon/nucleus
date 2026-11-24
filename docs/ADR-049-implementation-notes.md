@@ -16586,11 +16586,16 @@ missing`), and it had been made a reason to refuse its start.
   The primary shows and delivers the problem after
   `first_copy_notice_after` (30 minutes by default), with the missing
   databases. A damaged record is reported immediately with repair steps.
-- M6. A fresh, signed single-node answer naming nobody permits the
-  sole listed origin with existing rows and no copy record to continue
-  during bootstrap. `instance check` refuses the swarm configuration.
-  The reporter keeps requesting signed answers, reports missing under
-  Rule A, and logs and queues the command to fix it. Rust ticks and
-  writers check the answer and local record. The bot obtains the same
-  bounded deadline from `nucleus swarm clock`. A listed peer rules out
-  this fallback because it could become a writer independently.
+- M6. A fresh, signed answer naming nobody permits an origin with
+  existing rows, no role history and no copy record to continue if
+  every peer reports missing or has never reported in that view.
+  A peer that last reported a confirmed copy still counts if silent.
+  A confirmed holder or lack of a fresh answer disables the fallback.
+  If the decider is unreachable before enablement, keep the swarm
+  disabled and run genesis on the origin before attempting the move.
+  `instance check` refuses the configuration when bootstrap applies.
+  The reporter keeps requesting signed answers and reports missing
+  under Rule A. Rust ticks and writers check the answer and local
+  record. The bot obtains the bounded deadline from
+  `nucleus swarm clock` and consults `nucleus swarm writes` for
+  writes when the published role names nobody.

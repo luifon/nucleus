@@ -315,7 +315,7 @@ fn genesis_refuses_an_expired_answer() {
 }
 
 #[test]
-fn mistaken_enablement_keeps_only_the_single_listed_origin_serving() {
+fn mistaken_enablement_keeps_the_origin_serving_only_without_a_known_holder() {
     let kd = key();
     let a = node("node-a", &kd, true);
     let b = node("node-b", &kd, true);
@@ -332,6 +332,12 @@ fn mistaken_enablement_keeps_only_the_single_listed_origin_serving() {
     assert!(crate::swarm::role::shared_writes_with(ws, &l).is_ok());
 
     let both = [("node-a", &a.key), ("node-b", &b.key)];
+    for peer in [report("node-b", 9, false, Some(CopyState::Missing)), report("node-b", 0, false, None)] {
+        store(ws, &kd, "node-a", None, 2, &both, vec![peer]);
+        assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_ok());
+    }
+    std::fs::remove_file(ws.join(crate::swarm::ANSWER_FILE)).unwrap();
+    assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_err());
     store(ws, &kd, "node-a", Some("node-b"), 2, &both, vec![report("node-b", 9, true, Some(CopyState::Confirmed))]);
     assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_err());
     assert!(crate::swarm::role::shared_writes_with(ws, &l).is_err());

@@ -401,7 +401,8 @@ pub(super) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto:
     let stored = role::load(ws).ok().flatten()?;
     let (answer, until) = super::gate::evaluate(&stored, local, clock).ok()?;
     if until <= clock.now() || answer.primary.is_some()
-        || answer.nodes.len() != 1 || answer.nodes[0].name != local.node || stored.named_term.is_some()
+        || !answer.nodes.iter().any(|peer| peer.name == local.node)
+        || !known_holders(&answer, &local.node, false).is_empty() || stored.named_term.is_some()
     {
         return None;
     }

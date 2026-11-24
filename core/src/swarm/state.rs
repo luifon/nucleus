@@ -187,6 +187,9 @@ pub fn admit_write(ws: &Path) -> std::result::Result<(), NotPrimary> {
         Ok(Some(l)) => l,
         Err(e) => return Err(np(format!("the [swarm] settings cannot be read: {e:#}"))),
     };
+    if super::copy::bootstrap_until(ws, &local, &swarm_proto::clock::SystemClock).is_some() {
+        return Ok(());
+    }
     role::shared_writes_with(ws, &local)?;
     let term = role::load(ws).ok().flatten().and_then(|s| answer_term(&local, &s)).ok_or_else(|| np("the stored answer cannot be read".into()))?;
     // The mark is read from its file at every call (a cleared mark is

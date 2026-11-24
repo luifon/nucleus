@@ -818,7 +818,7 @@ pub fn problems(
                     let missing = p.missing.iter().filter(|db| super::shared::shared_names().any(|name| name == db.as_str())).map(String::as_str).collect::<Vec<_>>().join(", ");
                     format!("{name} has waited {} for its first complete clone. Missing verified databases: {missing}. Check the primary's clones and take-over manifest.", cfg.first_copy_notice_after)
                 };
-                add_pending(&mut out, format!("swarm:copy-problem:{name}:{}:{}", p.damaged, p.since_wall), name, "copy-problem", text);
+                add_pending(&mut out, format!("swarm:copy-problem:{name}:{}:{}", p.damaged, p.since_wall), name, "copy-problem", Ok(text));
             }
         }
         let relevant = |p: &&wire::Problem| {
@@ -918,7 +918,7 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     }
     let mut local_role = Vec::new();
     if super::gate::bootstrap_deadline_ms(ws).is_some() {
-        add_pending(&mut local_role, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", super::copy::BEFORE_GENESIS.into());
+        add_pending(&mut local_role, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", Ok(super::copy::BEFORE_GENESIS.into()));
     }
     if let Some(problem) = whatsapp_role_problem(ws) {
         add_whatsapp_role_problem(&mut local_role, &local.node, problem, "/swarm");
@@ -952,7 +952,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
     if super::copy::bootstrap_until(ws, local, clock).is_some() {
-        add_pending(&mut due, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", super::copy::BEFORE_GENESIS.into());
+        add_pending(&mut due, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", Ok(super::copy::BEFORE_GENESIS.into()));
     }
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
     own_supervisor_problems(ws, local, &link, clock.wall_ms(), &mut due);

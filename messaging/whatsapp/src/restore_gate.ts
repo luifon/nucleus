@@ -122,6 +122,7 @@ function readRole(workspaceRoot: string, name: string): string | null {
   if (!Array.isArray(w.shared)) return "the role file has no shared list";
   if (!w.shared.includes(name)) return null;
   if (w.writable === true) return recordMark(workspaceRoot, w.term);
+  if (w.primary === null) return swarmRefusal(workspaceRoot, path.join(workspaceRoot, "memory", name));
   return `this node is a worker; the primary is ${typeof w.primary === "string" ? w.primary : "nobody"} (term ${String(w.term ?? "?")}): shared databases are read-only here`;
 }
 
