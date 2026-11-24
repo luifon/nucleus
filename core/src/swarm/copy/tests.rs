@@ -289,12 +289,29 @@ fn genesis_is_refused_on_a_second_node_known_from_the_deciders_answer() {
     // A of an older build (no field): the decider treats it as eligible.
     store(b.ws.path(), &kd, "node-b", None, 7, &nodes, vec![report("node-a", 9, false, None)]);
     assert!(genesis(b.ws.path(), &l).is_err());
-    // A reports missing, or only the decider's placeholder: allowed.
+    // A real missing report allows genesis.
     store(b.ws.path(), &kd, "node-b", None, 7, &nodes, vec![report("node-a", 9, true, Some(CopyState::Missing))]);
     assert!(genesis(b.ws.path(), &l).is_ok());
     std::fs::remove_file(b.ws.path().join(COPY_FILE)).unwrap();
     store(b.ws.path(), &kd, "node-b", None, 7, &nodes, vec![report("node-a", 0, false, None)]);
-    assert!(genesis(b.ws.path(), &l).is_ok());
+    assert!(genesis(b.ws.path(), &l).unwrap_err().to_string().contains("no report confirms"));
+}
+
+#[test]
+fn genesis_refuses_an_expired_answer() {
+    let kd = key();
+    let n = node("node-a", &kd, true);
+    let ws = n.ws.path();
+    shared_db(ws, "reminders.db");
+    store(ws, &kd, "node-a", None, 1, &[("node-a", &n.key)], vec![]);
+    let mut stored = role::load(ws).unwrap().unwrap();
+    stored.sent_at_boot_ms = 0;
+    let answer = role::verified(&local(ws), &stored).unwrap();
+    let mut expired = answer;
+    expired.validity_ms = 0;
+    stored.answer = wire::seal(&kd, &expired);
+    role::write_private(&ws.join(crate::swarm::ANSWER_FILE), &serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert!(genesis(ws, &local(ws)).unwrap_err().to_string().contains("expired"));
 }
 
 #[test]

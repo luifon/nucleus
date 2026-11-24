@@ -16569,3 +16569,6 @@ missing`), and it had been made a reason to refuse its start.
 - H1. Superseded closures remain local. A resend after a serving-term
   change can reopen the return even after the publisher has run. The
   regression exercises an incoming record the primary has never held.
+- M1. With the swarm enabled, genesis verifies the answer on the
+  sleep-counting clock and requires a real missing-copy report for every
+  listed peer. A placeholder leaves that peer's copy status unknown.

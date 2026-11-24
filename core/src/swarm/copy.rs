@@ -342,6 +342,27 @@ pub fn known_holders(a: &Answer, me: &str, working_only: bool) -> Vec<String> {
         .collect()
 }
 
+fn genesis_answer(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Clock) -> Result<Answer> {
+    let retry = "Wait for fresh reports from every listed peer, then retry 'nucleus swarm genesis' on the node that holds the original data.";
+    let stored = role::load(ws).ok().flatten()
+        .ok_or_else(|| anyhow::anyhow!("genesis refused: no usable answer from the decider. {retry}"))?;
+    let (answer, until) = super::gate::evaluate(&stored, local, clock)
+        .map_err(|why| anyhow::anyhow!("genesis refused: {}. {retry}", why.text()))?;
+    if clock.now() >= until {
+        bail!("genesis refused: the decider's answer expired. {retry}");
+    }
+    let holders = known_holders(&answer, &local.node, false);
+    if !holders.is_empty() {
+        bail!("genesis refused: {} has a copy of the data. Bring that node back if it is down.", holders.join(", "));
+    }
+    for peer in answer.nodes.iter().filter(|n| n.name != local.node) {
+        if !answer.observations.iter().any(|o| o.report.node == peer.name && o.report.seq > 0 && o.report.state.copy_missing()) {
+            bail!("genesis refused: no report confirms that {} lacks a copy. {retry}", peer.name);
+        }
+    }
+    Ok(answer)
+}
+
 /// `nucleus swarm genesis`: declare this node's data the installation's
 /// origin (the caller checked that it is the operator's terminal).
 pub fn genesis(ws: &Path, local: &Local) -> Result<CopyRecord> {
@@ -359,21 +380,8 @@ pub fn genesis(ws: &Path, local: &Local) -> Result<CopyRecord> {
     if dbs.is_empty() {
         bail!("this node holds no shared database under memory/: it has no data to be the origin; genesis is refused");
     }
-    let answer = role::load(ws).ok().flatten().and_then(|s| role::verified(local, &s).ok());
-    match &answer {
-        Some(a) => {
-            let others = known_holders(a, &local.node, false);
-            if !others.is_empty() {
-                bail!(
-                    "the decider's last answer shows {} with a copy of the data; genesis is refused (bring that node back; only if its data is lost for good, remove it from the decider's list first)",
-                    others.join(", ")
-                );
-            }
-        }
-        None if local.cfg.enabled => bail!(
-            "[swarm] is on and this node has no usable answer from the decider, so it cannot see whether another node already has a copy; genesis is refused. Wait until 'nucleus swarm status' shows an answer, or run it with [swarm] off before enabling the swarm"
-        ),
-        None => {}
+    if local.cfg.enabled {
+        genesis_answer(ws, local, &swarm_proto::clock::SystemClock)?;
     }
     let rec = CopyRecord {
         format: FORMAT,
