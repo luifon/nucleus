@@ -558,10 +558,20 @@ pub fn nobody_line(a: &Answer, me: &str, mine: &State) -> Option<String> {
     if !any_missing || !known_holders(a, me, true).is_empty() {
         return None;
     }
-    Some(
-        "no node may serve: the nodes that report have never received a confirmed copy of the data, and the node that has one does not work. Bring that node back; only if its data is lost for good, remove it from the decider's list and run 'nucleus swarm genesis' on the node whose data should be the origin"
-            .to_string(),
-    )
+    let holders = known_holders(a, me, false);
+    if !holders.is_empty() {
+        return Some(format!("no node may serve. Check the nodes with confirmed copies: {}", holders.join(", ")));
+    }
+    let all_report_missing = a.nodes.iter().all(|n| n.name == me || a.observations.iter().any(|o| {
+        o.report.node == n.name && o.report.seq > 0 && o.report.state.copy_missing()
+    }));
+    let explanation = if !mine.eligible() && all_report_missing {
+        "if the installation was never started or the copy records were lost, run 'nucleus swarm genesis' on the node that holds the original data"
+    } else {
+        "wait for the other listed nodes to report their copy status"
+    };
+    Some(format!("no node may serve. {explanation}"))
+
 }
 
 #[cfg(test)]

@@ -464,7 +464,7 @@ fn the_status_lines_name_the_state_and_the_fix() {
     store(b.ws.path(), &kd, "node-b", None, 3, &nodes, vec![report("node-a", 5, false, Some(CopyState::Confirmed)), report("node-b", 5, false, Some(CopyState::Missing))]);
     let ans = role::verified(&local(b.ws.path()), &role::load(b.ws.path()).unwrap().unwrap()).unwrap();
     let line = nobody_line(&ans, "node-b", &State::Missing).unwrap();
-    assert!(line.contains("no node may serve") && line.contains("genesis"), "{line}");
+    assert!(line.contains("no node may serve") && line.contains("node-a") && !line.contains("genesis"), "{line}");
     // A primary is named: no such line.
     store(b.ws.path(), &kd, "node-b", Some("node-a"), 3, &nodes, vec![report("node-a", 5, true, Some(CopyState::Confirmed))]);
     let ans = role::verified(&local(b.ws.path()), &role::load(b.ws.path()).unwrap().unwrap()).unwrap();

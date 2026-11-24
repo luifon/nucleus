@@ -989,5 +989,4 @@ pub const NO_REPORTS_NOTICE: &str = "Nucleus: the decider receives no report fro
 /// Rule A (operator decision of 2026-11-23): the no-primary push when the
 /// nodes that report have never received a confirmed copy, so none may
 /// serve.
-pub const NO_COPY_NOTICE: &str = "Nucleus: no node serves. The nodes that report have never received a confirmed copy of Nucleus's data, so none may be named primary; the node that has a copy does not report. Bring that node back. Only if its data is lost for good: remove it from the decider's list and run 'nucleus swarm genesis' on the node whose data should be the origin. Open this dashboard to check the nodes.";
 pub const NO_WORKING_REPORTS_NOTICE: &str = "Nucleus: no node reports working to the decider. If Nucleus still answers on WhatsApp, a node is serving and only the decider connection is affected. Open this dashboard to check the nodes.";

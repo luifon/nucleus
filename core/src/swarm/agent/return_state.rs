@@ -262,7 +262,7 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                 .bind(json).bind(state).bind(at).bind(reason).bind(action).bind(new_id).bind(by)
                 .execute(&mut *txn).await?;
         }
-        archive_removed(&mut txn, &answer, ws).await?;
+        archive_removed(&mut txn, &answer, ws, &super::superseded::reason_for_term(serving), now_ms()).await?;
         sqlx::query("INSERT INTO return_projection VALUES (1, ?1)
             ON CONFLICT(singleton) DO UPDATE SET term=excluded.term")
             .bind(serving).execute(&mut *txn).await?;
@@ -275,7 +275,7 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
 }
 
 /// Archive projected returns whose authors have been removed from the signed list.
-pub(super) async fn archive_removed(txn: &mut sqlx::SqliteConnection, answer: &swarm_proto::wire::Answer, ws: &Path) -> Result<()> {
+pub(super) async fn archive_removed(txn: &mut sqlx::SqliteConnection, answer: &swarm_proto::wire::Answer, ws: &Path, reason: &str, now: i64) -> Result<super::superseded::Closed> {
     let open: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, node FROM returns WHERE term IS NOT NULL AND closed_at IS NULL AND active_here = 1",
     ).fetch_all(&mut *txn).await?;
@@ -287,13 +287,12 @@ pub(super) async fn archive_removed(txn: &mut sqlx::SqliteConnection, answer: &s
         sqlx::query("UPDATE returns SET active_here = 0 WHERE id = ?1")
             .bind(id).execute(&mut *txn).await?;
     }
-    let reason = super::superseded::reason_for_term(answer.term.try_into()?);
-    super::superseded::close_inactive(txn, ws, &answer.to, &reason, now_ms()).await?;
+    let closed = super::superseded::close_inactive(txn, ws, &answer.to, reason, now).await?;
     for id in removed {
         sqlx::query("UPDATE returns SET closed_reason = 'return author removed from the decider list' WHERE id = ?1")
             .bind(id).execute(&mut *txn).await?;
     }
-    Ok(())
+    Ok(closed)
 }
 
 #[cfg(test)]
