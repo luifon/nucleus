@@ -16575,3 +16575,6 @@ missing`), and it had been made a reason to refuse its start.
 - M4. A signed view that names nobody still exposes control-job and
   WhatsApp failures. Those alerts are filtered for a node only while
   the answer names another node.
+- M3. The decider push names a silent confirmed holder or the cause
+  reported by an ineligible holder. It directs the operator to genesis
+  on the origin only when every listed node recently reported missing.

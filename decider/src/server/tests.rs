@@ -1673,8 +1673,21 @@ async fn the_no_primary_push_names_a_missing_copy_once() {
         crate::push::tick_with(&d, deliver).await.unwrap();
         crate::push::tick_with(&d, deliver).await.unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert_eq!(texts.lock().unwrap()[0], wire::NO_COPY_NOTICE);
-        assert!(wire::NO_COPY_NOTICE.contains("confirmed copy") && wire::NO_COPY_NOTICE.contains("genesis"));
+        let text = texts.lock().unwrap()[0].clone();
+        assert!(text.contains("node-a has a copy and is down"), "{text}");
+        assert!(!text.contains("genesis"), "{text}");
+        let mut guard = d.inner.lock().unwrap();
+        let state = guard.state.as_mut().unwrap();
+        let a = state.observations.iter_mut().find(|o| o.report.node == "node-a").unwrap();
+        a.received_wall = f.clock.wall_ms();
+        a.report.state.working = false;
+        a.report.state.why = vec![wire::Reason::DiskLow];
+        let text = crate::push::no_primary_text(state, f.clock.wall_ms(), Duration::from_secs(600));
+        assert!(text.contains("node-a has a copy and reports disk space low"), "{text}");
+        assert!(!text.contains("genesis"), "{text}");
+        state.observations.iter_mut().find(|o| o.report.node == "node-a").unwrap().report.state.copy = Some(wire::CopyState::Missing);
+        let text = crate::push::no_primary_text(state, f.clock.wall_ms(), Duration::from_secs(600));
+        assert!(text.contains("run 'nucleus swarm genesis' on the node that holds the original data"), "{text}");
     })
     .await
     .unwrap();

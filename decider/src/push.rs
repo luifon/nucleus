@@ -478,7 +478,7 @@ where
         if claim.rows_affected() == 0 {
             continue;
         }
-        let result = sender(q.clone(), text.into(), now).await;
+        let result = sender(q.clone(), text.clone(), now).await;
         if result.as_ref().err().map(String::as_str) == Some("push-gone") {
             sqlx::query("DELETE FROM subscriptions WHERE endpoint=?")
                 .bind(&q.subscription.endpoint)
@@ -507,23 +507,50 @@ where
     db.close().await;
     Ok(())
 }
-/// The no-primary push's text: no recent report; recent reports, none
-/// working; or (rule A, operator decision of 2026-11-23) a recent report
-/// that says its node has never received a confirmed copy, which names
-/// that cause and the fix.
-pub(crate) fn no_primary_text(state: &StateFile, now: i64, no_primary_after: Duration) -> &'static str {
-    let recent: Vec<&Observation> = state
-        .observations
-        .iter()
-        .filter(|o| now.saturating_sub(o.received_wall) < no_primary_after.as_millis() as i64)
-        .collect();
-    if recent.iter().any(|o| o.report.state.copy_missing()) {
-        swarm_proto::wire::NO_COPY_NOTICE
-    } else if !recent.is_empty() {
-        swarm_proto::wire::NO_WORKING_REPORTS_NOTICE
-    } else {
-        swarm_proto::wire::NO_REPORTS_NOTICE
+/// Use real reports from listed nodes to explain why the swarm cannot serve.
+pub(crate) fn no_primary_text(state: &StateFile, now: i64, no_primary_after: Duration) -> String {
+    use swarm_proto::wire::Reason;
+    let reports: Vec<_> = state.observations.iter().filter(|o| {
+        o.report.seq > 0 && state.list.iter().any(|n| n.name == o.report.node)
+    }).collect();
+    let recent: Vec<_> = reports.iter().copied().filter(|o| {
+        now.saturating_sub(o.received_wall) < no_primary_after.as_millis() as i64
+    }).collect();
+    if !recent.iter().any(|o| o.report.state.copy_missing()) {
+        return if recent.is_empty() {
+            swarm_proto::wire::NO_REPORTS_NOTICE
+        } else {
+            swarm_proto::wire::NO_WORKING_REPORTS_NOTICE
+        }.into();
     }
+    let holders: Vec<_> = reports.iter().copied().filter(|o| !o.report.state.copy_missing()).collect();
+    let mut details = Vec::new();
+    for holder in holders {
+        let name = &holder.report.node;
+        if !recent.iter().any(|o| o.report.node == *name) {
+            details.push(format!("{name} has a copy and is down. Bring it back."));
+        } else {
+            let reasons: Vec<_> = holder.report.state.why.iter().map(|why| match why {
+                Reason::NoInternet => "internet unavailable",
+                Reason::DiskLow => "disk space low",
+                Reason::JobsNotRunning => "local jobs stopped",
+                Reason::TicksNotRunning => "control jobs stopped",
+                Reason::WhatsAppDown => "WhatsApp disconnected",
+                Reason::NoWhatsAppDevice => "WhatsApp device unlinked",
+                Reason::Reconciling => "return reconciliation in progress",
+            }).collect();
+            let cause = if reasons.is_empty() { "currently ineligible".to_string() } else { reasons.join(", ") };
+            details.push(format!("{name} has a copy and reports {cause}. Check that node."));
+        }
+    }
+    if details.is_empty() {
+        if state.list.iter().all(|n| recent.iter().any(|o| o.report.node == n.name && o.report.state.copy_missing())) {
+            details.push("Every listed node reports no confirmed copy. If the installation was never started or all copy records were lost, run 'nucleus swarm genesis' on the node that holds the original data.".into());
+        } else {
+            details.push("The reporting nodes lack a confirmed copy and other nodes have unknown copy status. Bring the other nodes back so their copies can be checked.".into());
+        }
+    }
+    format!("Nucleus: no node serves. {} Open this dashboard to check the nodes.", details.join(" "))
 }
 
 async fn send(
