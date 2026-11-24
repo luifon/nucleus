@@ -481,7 +481,7 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
             // A node's own problem; the decider has no kind for it.
-            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" | "copy-problem" => continue,
+            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" | "copy-problem" | "before-genesis" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -917,6 +917,9 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
         return Ok(vec![]);
     }
     let mut local_role = Vec::new();
+    if super::gate::bootstrap_deadline_ms(ws).is_some() {
+        add_pending(&mut local_role, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", super::copy::BEFORE_GENESIS.into());
+    }
     if let Some(problem) = whatsapp_role_problem(ws) {
         add_whatsapp_role_problem(&mut local_role, &local.node, problem, "/swarm");
     }
@@ -948,6 +951,9 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let link = dashboard_link(ws).unwrap_or_default();
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
+    if super::copy::bootstrap_until(ws, local, clock).is_some() {
+        add_pending(&mut due, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", super::copy::BEFORE_GENESIS.into());
+    }
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
     own_supervisor_problems(ws, local, &link, clock.wall_ms(), &mut due);
     if let Some(problem) = whatsapp_role_problem(ws) {

@@ -206,6 +206,9 @@ pub fn shared_writes(ws: &Path) -> std::result::Result<(), NotPrimary> {
 
 /// [`shared_writes`] with given settings (`[swarm]` on).
 pub fn shared_writes_with(ws: &Path, local: &Local) -> std::result::Result<(), NotPrimary> {
+    if super::copy::bootstrap_until(ws, local, &swarm_proto::clock::SystemClock).is_some() {
+        return Ok(());
+    }
     let no = |why: &str| NotPrimary { primary: None, why: why.to_string() };
     let stored = match load(ws) {
         Ok(Some(s)) => s,

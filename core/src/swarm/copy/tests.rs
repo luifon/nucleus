@@ -315,6 +315,29 @@ fn genesis_refuses_an_expired_answer() {
 }
 
 #[test]
+fn mistaken_enablement_keeps_only_the_single_listed_origin_serving() {
+    let kd = key();
+    let a = node("node-a", &kd, true);
+    let b = node("node-b", &kd, true);
+    let ws = a.ws.path();
+    let l = local(ws);
+    shared_db(ws, "reminders.db");
+    rusqlite::Connection::open(ws.join("memory/reminders.db")).unwrap().execute("INSERT INTO t VALUES (1)", []).unwrap();
+    store(ws, &kd, "node-a", None, 1, &[("node-a", &a.key)], vec![]);
+    let probe = crate::swarm::gate::Action {
+        kind: crate::swarm::gate::ActionKind::StatusProbe,
+        max: std::time::Duration::ZERO,
+    };
+    assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_ok());
+    assert!(crate::swarm::role::shared_writes_with(ws, &l).is_ok());
+
+    let both = [("node-a", &a.key), ("node-b", &b.key)];
+    store(ws, &kd, "node-a", Some("node-b"), 2, &both, vec![report("node-b", 9, true, Some(CopyState::Confirmed))]);
+    assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_err());
+    assert!(crate::swarm::role::shared_writes_with(ws, &l).is_err());
+}
+
+#[test]
 fn genesis_needs_the_deciders_answer_while_the_swarm_is_on() {
     let kd = key();
     let on = node("node-a", &kd, true);

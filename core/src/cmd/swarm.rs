@@ -199,6 +199,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         let mut v = serde_json::json!({ "boot_id": c.boot_id(), "now_ms": c.now().as_millis() as u64 });
         if let Some(ws) = workspace {
             v["settings_ok"] = serde_json::Value::Bool(crate::swarm::gate::settings_ok(ws));
+            if let Some(until) = crate::swarm::gate::bootstrap_deadline_ms(ws) {
+                v["bootstrap_until_ms"] = until.into();
+            }
         }
         println!("{v}");
         return Ok(());

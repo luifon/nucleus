@@ -611,6 +611,11 @@ fn permit_keyed(ws: &Path, kind: ActionKind, max: Option<Duration>, key: Option<
     decide(&ws, &local, &swarm_proto::clock::SystemClock, &Action { kind, max }, key)
 }
 
+pub fn bootstrap_deadline_ms(ws: &Path) -> Option<u64> {
+    let local = Local::load(ws).ok()?;
+    super::copy::bootstrap_until(ws, &local, &swarm_proto::clock::SystemClock).map(|d| d.as_millis() as u64)
+}
+
 /// Whether the swarm settings of the instance of `ws` give permits at all:
 /// off, or on and accepted by the loader's checks (L-1).
 pub fn settings_ok(ws: &Path) -> bool {
@@ -712,6 +717,9 @@ fn decide(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, long_key
         max: action.max,
         long: long_key.filter(|_| long).map(|k| super::long_act::path(ws, k)),
     };
+    if super::copy::bootstrap_until(ws, local, clock).is_some_and(|until| needed < until.saturating_sub(clock.now())) {
+        return Ok(grant(0));
+    }
     match role_for_display(ws, local, clock) {
         Role::Primary { term, remaining } => {
             // n + d + m < until.

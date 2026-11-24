@@ -57,6 +57,7 @@ export interface ClockReading {
   /** L-1: the Rust loader's checks of the workspace's swarm settings
    *  (absent: not asked). */
   settingsOk?: boolean;
+  bootstrapUntilMs?: number;
   /** Local, bounded diagnostic; never a decider response or secret value. */
   problem?: string;
 }
@@ -92,7 +93,7 @@ export function binaryClock(nucleusBin: string, ws?: string): ClockSource {
           const cause=clockCause(`${stdout}\n${stderr}`);
           return resolve(failed(cause??(err.killed?"clock subprocess exceeded its 5 s timeout":`clock subprocess failed (${err.code??err.signal??"unknown status"})`)));
         }
-        let v:{boot_id?:unknown;now_ms?:unknown;settings_ok?:unknown};
+        let v:{boot_id?:unknown;now_ms?:unknown;settings_ok?:unknown;bootstrap_until_ms?:unknown};
         try {v=JSON.parse(stdout);}catch{return resolve(failed("clock subprocess returned invalid JSON"));}
         if(typeof v?.now_ms!=="number"||!Number.isFinite(v.now_ms)||v.now_ms<0||typeof v.boot_id!=="string"||!v.boot_id) {
           return resolve(failed("clock subprocess returned no valid clock or boot identity"));
@@ -101,7 +102,7 @@ export function binaryClock(nucleusBin: string, ws?: string): ClockSource {
           void clockSettingsProblem(nucleusBin,ws,stderr).then(problem=>resolve(failed(problem)),()=>resolve(failed("clock settings diagnosis failed; run nucleus instance check")));
           return;
         }
-        resolve({nowMs:v.now_ms,bootId:v.boot_id,settingsOk:ws?true:undefined});
+        resolve({nowMs:v.now_ms,bootId:v.boot_id,settingsOk:ws?true:undefined,bootstrapUntilMs:typeof v.bootstrap_until_ms==="number"?v.bootstrap_until_ms:undefined});
       });
     });
 }
@@ -347,6 +348,7 @@ export async function connectionRole(ws: string, clock: ClockSource): Promise<"o
   if (!settings.enabled) return "off";
   const now = await clock();
   if (now.settingsOk === false) return "unknown";
+  if (now.bootstrapUntilMs !== undefined && now.nowMs < now.bootstrapUntilMs) return "named";
   const stored = loadAnswer(ws);
   if (stored === "none" || stored === "bad") return "unknown";
   const evaluated = evaluate(stored, settings, now);
@@ -478,6 +480,16 @@ export async function permit(ws: string, clock: ClockSource, maxMs: number, long
   const first = await clock();
   // L-1: settings the Rust loader refuses give no permit here either.
   if (first.settingsOk === false) return refused("settings");
+  if (first.bootstrapUntilMs !== undefined && maxMs <= s.actMaxMs
+      && first.nowMs + maxMs + s.sendMarginMs < first.bootstrapUntilMs) {
+    const second = await clock();
+    if (second.settingsOk !== false && second.bootId !== null && second.bootId === first.bootId
+        && second.nowMs >= first.nowMs && second.bootstrapUntilMs !== undefined
+        && second.nowMs + maxMs + s.sendMarginMs < second.bootstrapUntilMs) {
+      return { granted: true, maxMs, deadlineMs: second.nowMs + maxMs, release: noRelease };
+    }
+    return refused("settings");
+  }
   const d = decideWith(ws, s, first, maxMs, longKey);
   if (!d.granted) return d;
   // L-1: a second reading after the decision: the decision holds only if

@@ -570,6 +570,9 @@ pub async fn run(ws: &Path) -> Result<()> {
         Ok(None) => {}
         Err(e) => eprintln!("swarm report: warning: the confirmed-copy migration failed: {e:#}"),
     }
+    if super::gate::bootstrap_deadline_ms(ws).is_some() {
+        eprintln!("swarm report: {}", super::copy::BEFORE_GENESIS);
+    }
     let copy = super::copy::state(ws, &local.node);
     if !copy.eligible() {
         eprintln!("swarm report: {}", super::copy::status_line(&copy));

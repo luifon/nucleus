@@ -655,7 +655,7 @@ impl Report {
     /// False when the process mixes kinds of roots, or in a test instance
     /// with an action ON or a path refused.
     pub fn passes(&self) -> bool {
-        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js").all(|p| p.ok)
+        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js" || p.name == "Swarm genesis").all(|p| p.ok)
             && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
@@ -1115,6 +1115,9 @@ fn broker_side(mut r: Report) -> Report {
 /// and starts as any other node: it is not eligible to be named (its
 /// reports say `working = false`, `copy = missing`), never refused.
 pub fn add_copy_state(report: &mut Report, workspace_root: &Path) {
+    if crate::swarm::gate::bootstrap_deadline_ms(workspace_root).is_some() {
+        report.paths.push(PathRule { name: "Swarm genesis", ok: false, detail: crate::swarm::copy::BEFORE_GENESIS.into() });
+    }
     let row = crate::swarm::copy::instance_row(workspace_root);
     report.states.push(StateRow { name: "Swarm confirmed copy", waiting: !row.eligible, detail: row.detail });
     report.warnings.extend(row.warning);

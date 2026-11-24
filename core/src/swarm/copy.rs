@@ -392,6 +392,38 @@ fn genesis_answer(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Cloc
     Ok(answer)
 }
 
+pub const BEFORE_GENESIS: &str = "swarm enabled before genesis: run 'nucleus swarm genesis' on this node";
+
+pub(super) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Clock) -> Option<std::time::Duration> {
+    if !local.cfg.enabled || state(ws, &local.node) != State::Missing {
+        return None;
+    }
+    let stored = role::load(ws).ok().flatten()?;
+    let (answer, until) = super::gate::evaluate(&stored, local, clock).ok()?;
+    if until <= clock.now() || answer.primary.is_some()
+        || answer.nodes.len() != 1 || answer.nodes[0].name != local.node || stored.named_term.is_some()
+    {
+        return None;
+    }
+    let holds_data = local_dbs(ws).iter().any(|db| {
+        let path = ws.join("memory").join(db);
+        let Ok(conn) = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return false;
+        };
+        let Ok(mut tables) = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'swarm_%'") else {
+            return false;
+        };
+        let Ok(names) = tables.query_map([], |row| row.get::<_, String>(0)) else {
+            return false;
+        };
+        names.filter_map(Result::ok).any(|name| {
+            let name = name.replace('"', "\"\"");
+            conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM \"{name}\" LIMIT 1)"), [], |row| row.get::<_, bool>(0)).unwrap_or(false)
+        })
+    });
+    holds_data.then_some(until)
+}
+
 /// `nucleus swarm genesis`: declare this node's data the installation's
 /// origin (the caller checked that it is the operator's terminal).
 pub fn genesis(ws: &Path, local: &Local) -> Result<CopyRecord> {

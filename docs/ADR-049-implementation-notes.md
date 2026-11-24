@@ -16586,3 +16586,11 @@ missing`), and it had been made a reason to refuse its start.
   The primary shows and delivers the problem after
   `first_copy_notice_after` (30 minutes by default), with the missing
   databases. A damaged record is reported immediately with repair steps.
+- M6. A fresh, signed single-node answer naming nobody permits the
+  sole listed origin with existing rows and no copy record to continue
+  during bootstrap. `instance check` refuses the swarm configuration.
+  The reporter keeps requesting signed answers, reports missing under
+  Rule A, and logs and queues the command to fix it. Rust ticks and
+  writers check the answer and local record. The bot obtains the same
+  bounded deadline from `nucleus swarm clock`. A listed peer rules out
+  this fallback because it could become a writer independently.
