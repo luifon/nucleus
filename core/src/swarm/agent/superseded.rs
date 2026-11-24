@@ -540,6 +540,9 @@ pub async fn close_at_start(ws: &Path) -> Result<Closed> {
         use sqlx::Connection as _;
         let mut conn = pool.acquire().await?;
         let mut txn = conn.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(answer) = super::return_state::serving_answer(ws) {
+            super::return_state::archive_removed(&mut txn, &answer, ws).await?;
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let closed = close_inactive(&mut txn, ws, &local.node, AT_START, now).await?;
         // The owed notices of the build before this one (a JSON file that a

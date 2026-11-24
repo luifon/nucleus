@@ -16599,3 +16599,16 @@ missing`), and it had been made a reason to refuse its start.
   record. The bot obtains the bounded deadline from
   `nucleus swarm clock` and consults `nucleus swarm writes` for
   writes when the published role names nobody.
+- L1. Startup repairs open projections for removed nodes, even when
+  the stored projection already matches the serving term. Their
+  undecided records go into the dated archive and one notice.
+- L2. Mixed builds can disagree on the return end-reasons table.
+  Upgrade both nodes before testing returns across them.
+- L3. Persistent projection failures remain logged. A dedicated notice
+  needs an episode that survives restart and can clear on a successful rebuild.
+- L6. Rule B uses direct clone history with the current primary.
+  A possible base shared only through a third node does not qualify.
+- L7. Old receive rows can include comparison copies. Existing upgrade
+  handling uses them as historical evidence and leaves the rows intact.
+- L8. Broader child environment refresh needs provenance for each
+  imported setting and is outside the URL-specific fix.

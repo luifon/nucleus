@@ -154,12 +154,18 @@ async fn return_of(pool: &sqlx::SqlitePool, node: &str, term: Option<u64>) -> Re
     if let Some(t) = term {
         let t = i64::try_from(t)?;
         let id = stable_return_id(node, t);
+        use sqlx::Connection as _;
+        let mut conn = pool.acquire().await?;
+        let mut txn = conn.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO returns (id, node, opened_at, term)
                       SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM returns WHERE node = ?2 AND term = ?4)")
-            .bind(id).bind(node).bind(now_ms()).bind(t).execute(pool).await?;
-        return Ok(sqlx::query_scalar("UPDATE returns SET closed_at = NULL, active_here = 1, closed_reason = NULL, end_published = 0
+            .bind(id).bind(node).bind(now_ms()).bind(t).execute(&mut *txn).await?;
+        let ret = sqlx::query_scalar("UPDATE returns SET closed_at = NULL, active_here = 1, closed_reason = NULL, end_published = 0
                     WHERE id = (SELECT id FROM returns WHERE node = ?1 AND term = ?2 ORDER BY id LIMIT 1) RETURNING id")
-            .bind(node).bind(t).fetch_one(pool).await?);
+            .bind(node).bind(t).fetch_one(&mut *txn).await?;
+        superseded::reopened(&mut txn, ret).await?;
+        txn.commit().await?;
+        return Ok(ret);
     }
     if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM returns WHERE node = ?1 AND term IS NULL AND closed_at IS NULL ORDER BY id DESC LIMIT 1")
         .bind(node)
@@ -250,7 +256,7 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
         if let Some(term) = rec.return_term {
             return_state::refresh(ws, &pool).await?;
             let terminal: bool = sqlx::query_scalar("SELECT EXISTS (
-                SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_at IS NOT NULL AND end_published = 1)")
+                SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_at IS NOT NULL AND closed_reason NOT LIKE 'superseded:%' AND end_published = 1)")
                 .bind(from).bind(i64::try_from(term)?).fetch_one(&pool).await?;
             if terminal {
                 return Ok(match &earlier {
@@ -265,15 +271,10 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
             let old: Option<(i64, i64)> = sqlx::query_as("SELECT r.active_here, r.id FROM returns r
                 JOIN held_records h ON h.return_id = r.id WHERE h.id = ?1")
                 .bind(&rec.id).fetch_optional(&pool).await?;
-            let old_return = old.map(|(_, id)| id);
             let old = old.map(|(active, _)| active);
             if old == Some(0) {
                 // M6: the closed return is reopened by its record: the notice
                 // of its closing is no longer owed.
-                if let Some(id) = old_return {
-                    let mut conn = pool.acquire().await?;
-                    superseded::reopened(&mut conn, id).await?;
-                }
                 let ret = return_of(&pool, from, rec.return_term).await?;
                 let (state, action, new_id, by) = match earlier.as_ref() {
                     Some((action, new_id, by)) => (DECIDED, Some(action), new_id.as_deref(), Some(by)),

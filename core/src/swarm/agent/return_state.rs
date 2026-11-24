@@ -13,7 +13,7 @@ const HOLDS: &str = "swarm_return_holds";
 const ENDS: &str = "swarm_return_ends";
 const END_REASONS: &str = "swarm_return_end_reasons";
 
-fn serving_answer(ws: &Path) -> Option<swarm_proto::wire::Answer> {
+pub(super) fn serving_answer(ws: &Path) -> Option<swarm_proto::wire::Answer> {
     let local = role::Local::load(ws).ok()?;
     let stored = role::load(ws).ok()??;
     let answer = role::verified(&local, &stored).ok()?;
@@ -147,6 +147,10 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                         .fetch_all(&pool).await?
                 };
             for (node, term, at, reason) in rows {
+                // Older builds published these local interruptions as ends.
+                if reason.as_deref().is_some_and(|reason| reason.starts_with("superseded:")) {
+                    continue;
+                }
                 let entry = ended.entry((node, term)).or_insert((at, None));
                 if at > entry.0 || (at == entry.0 && entry.1.is_none()) {
                     *entry = (at, reason);
@@ -224,7 +228,7 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                 continue;
             }
             let known_terminal: bool = sqlx::query_scalar("SELECT EXISTS(
-                SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_reason IS NOT NULL AND closed_at IS NOT NULL)")
+                SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_reason NOT LIKE 'superseded:%' AND closed_at IS NOT NULL)")
                 .bind(&node).bind(term).fetch_one(&mut *txn).await?;
             if known_terminal && !explicit_undo {
                 continue;
@@ -258,20 +262,37 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
                 .bind(json).bind(state).bind(at).bind(reason).bind(action).bind(new_id).bind(by)
                 .execute(&mut *txn).await?;
         }
-        // F-7b: a return that stays inactive was interrupted by this term;
-        // it is closed here, in the same transaction (`super::superseded`).
-        let node = role::Local::load(ws).map(|l| l.node)?;
-        let now = now_ms();
-        let closed = super::superseded::close_inactive(&mut txn, ws, &node, &super::superseded::reason_for_term(serving), now).await?;
+        archive_removed(&mut txn, &answer, ws).await?;
         sqlx::query("INSERT INTO return_projection VALUES (1, ?1)
             ON CONFLICT(singleton) DO UPDATE SET term=excluded.term")
             .bind(serving).execute(&mut *txn).await?;
         // M3: the notices the closing owes were written in this transaction.
         txn.commit().await?;
-        let _ = closed;
         return Ok(());
     }
     txn.commit().await?;
+    Ok(())
+}
+
+/// Archive projected returns whose authors have been removed from the signed list.
+pub(super) async fn archive_removed(txn: &mut sqlx::SqliteConnection, answer: &swarm_proto::wire::Answer, ws: &Path) -> Result<()> {
+    let open: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, node FROM returns WHERE term IS NOT NULL AND closed_at IS NULL AND active_here = 1",
+    ).fetch_all(&mut *txn).await?;
+    let removed: Vec<i64> = open.into_iter()
+        .filter(|(_, node)| *node != answer.to && !answer.nodes.iter().any(|peer| peer.name == *node))
+        .map(|(id, _)| id)
+        .collect();
+    for id in &removed {
+        sqlx::query("UPDATE returns SET active_here = 0 WHERE id = ?1")
+            .bind(id).execute(&mut *txn).await?;
+    }
+    let reason = super::superseded::reason_for_term(answer.term.try_into()?);
+    super::superseded::close_inactive(txn, ws, &answer.to, &reason, now_ms()).await?;
+    for id in removed {
+        sqlx::query("UPDATE returns SET closed_reason = 'return author removed from the decider list' WHERE id = ?1")
+            .bind(id).execute(&mut *txn).await?;
+    }
     Ok(())
 }
 
@@ -292,7 +313,7 @@ mod tests {
         crate::db::open(&source_db).await.unwrap().close().await;
         let source_store = crate::swarm::store::open(source.path()).await.unwrap();
         sqlx::query("INSERT INTO returns (id, node, term, opened_at, closed_at, closed_reason, active_here)
-                    VALUES (5, 'node-b', 3, 1, 123, 'superseded: interrupted', 0)")
+                    VALUES (5, 'node-b', 3, 1, 123, 'closed as stale by operator', 0)")
             .execute(&source_store).await.unwrap();
         publish_closed(source.path(), &source_store).await.unwrap();
         source_store.close().await;
@@ -318,7 +339,7 @@ mod tests {
         refresh(target.path(), &store).await.unwrap();
         let result: (Option<i64>, Option<String>, i64) = sqlx::query_as("SELECT closed_at, closed_reason, active_here FROM returns WHERE id = 5")
             .fetch_one(&store).await.unwrap();
-        assert_eq!(result, (Some(123), Some("superseded: interrupted".into()), 0));
+        assert_eq!(result, (Some(123), Some("closed as stale by operator".into()), 0));
         assert!(super::super::open_records(target.path()).await.unwrap().is_empty());
         assert!(crate::swarm::notices::return_waits(target.path()).await.unwrap().is_empty());
         assert!(super::super::superseded::owed(target.path()).await.unwrap().is_empty());

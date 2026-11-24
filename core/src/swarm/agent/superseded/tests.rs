@@ -90,6 +90,26 @@ async fn f7b_a_return_interrupted_by_a_takeover_is_closed_and_nothing_stays_open
     assert!(super::owed(ws).await.unwrap().is_empty(), "the reopened return's closing notice is dropped");
 }
 
+#[tokio::test]
+async fn startup_archives_a_removed_nodes_legacy_open_projection() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path();
+    std::fs::create_dir_all(ws.join("memory/swarm")).unwrap();
+    set_gate(ws, PRIMARY, "");
+    let pool = crate::swarm::store::open(ws).await.unwrap();
+    let removed = open_return(&pool, "node-removed", 0, &[("removed-row", "operator")]).await;
+    sqlx::query("UPDATE returns SET active_here = 1, closed_reason = 'superseded: earlier closing' WHERE id = ?1")
+        .bind(removed).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO return_projection VALUES (1, 1)").execute(&pool).await.unwrap();
+    super::close_at_start(ws).await.unwrap();
+    let reason: String = sqlx::query_scalar("SELECT closed_reason FROM returns WHERE id = ?1 AND closed_at IS NOT NULL")
+        .bind(removed).fetch_one(&pool).await.unwrap();
+    assert_eq!(reason, "return author removed from the decider list");
+    let owed = owed(ws).await.unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].kept, 1);
+}
+
 /// Rows an earlier build left open and inactive (the test instances' four)
 /// are closed at the reporter's start; a closing with nothing another node
 /// wrote keeps no file and owes no notice.
