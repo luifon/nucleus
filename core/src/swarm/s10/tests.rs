@@ -1243,18 +1243,32 @@ async fn property_run(seed: u64, ops: usize) {
     }
 }
 
+/// Every seed gets its own deadline and diagnosis.
+async fn run_seeds<F>(cases: u64, limit: Duration, mut run: impl FnMut(u64) -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    for seed in 1..=cases {
+        tokio::time::timeout(limit, run(seed))
+            .await
+            .unwrap_or_else(|_| panic!("time limit for seed {seed}"));
+    }
+}
+
+#[tokio::test]
+async fn one_property_seed_cannot_spend_another_seeds_budget() {
+    let per_seed = Duration::from_secs(1);
+    // Every seed yields and uses less than half its own allowance, while
+    // together they exceed a single deadline. A suite-wide timer is wrong.
+    run_seeds(4, per_seed, |_| tokio::time::sleep(Duration::from_millis(300))).await;
+}
+
 /// The property over seeded random runs: 25 runs of 30 steps; with
 /// `NUCLEUS_PROPERTY_CASES=<n>` that many (the larger run).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_property_over_random_cut_offs_and_returns() {
     let cases: u64 = std::env::var("NUCLEUS_PROPERTY_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
-    tokio::time::timeout(Duration::from_secs(60 + cases * 6), async {
-        for seed in 1..=cases {
-            property_run(seed, 30).await;
-        }
-    })
-    .await
-    .expect("time limit");
+    run_seeds(cases, Duration::from_secs(60), |seed| property_run(seed, 30)).await;
 }
 
 #[path = "second_fix_tests.rs"]

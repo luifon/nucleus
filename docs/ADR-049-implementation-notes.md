@@ -16525,3 +16525,6 @@ missing`), and it had been made a reason to refuse its start.
   current answer naming it primary, with the existing promotion grace.
   The notice producer also ignores those two alerts for workers, including
   alerts held from older reports. The jobs beat still checks every node.
+- The two-node property gives each independent 30-step seeded scenario its
+  own deadline and reports the offending seed. Slower seeds cannot spend
+  another scenario's budget.
