@@ -16617,3 +16617,13 @@ missing`), and it had been made a reason to refuse its start.
   imported setting and is outside the URL-specific fix.
 - L5. macOS signer setup refuses an existing account when its group is
   missing or has a different ID. The retry preserves the account's UID.
+
+## macOS verification at ac80f357
+
+- The isolated Rust tmux harness now honours `TMUX_TMPDIR` before using
+  its short `/tmp` default (`core/src/claude_session.rs`). A suite with
+  an explicitly assigned scratch folder otherwise still wrote outside it;
+  the default keeps the previous socket-length fix on macOS and Linux.
+  Verified by the complete workspace run: the isolated session tests,
+  including `a_tmux_server_started_without_user_gets_it`, pass with the
+  selected scratch root.
