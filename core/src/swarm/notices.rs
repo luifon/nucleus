@@ -1283,6 +1283,33 @@ mod tests {
         assert!(notices.iter().any(|p| p.text.contains("check its WhatsApp connection")));
     }
 
+    #[test]
+    fn a_missing_copy_has_a_deadline_and_a_damaged_record_is_immediate() {
+        let (_, _, local, clock, mut answer) = setup();
+        let now = clock.wall_ms();
+        answer.observations[0].report.state.copy = Some(wire::CopyState::Missing);
+        answer.observations[0].report.operator.copy_problem = Some(wire::CopyProblem {
+            since_wall: now,
+            damaged: false,
+            missing: vec!["reminders.db".into()],
+        });
+        let copy_notices = |a: &wire::Answer, at| {
+            problems(&local, a, at, "", &ReturnWaits::new()).unwrap().into_iter()
+                .filter(|p| p.kind == "copy-problem").collect::<Vec<_>>()
+        };
+        assert!(copy_notices(&answer, now + 1_799_999).is_empty());
+        let due = copy_notices(&answer, now + 1_800_000);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].text.contains("reminders.db"));
+        answer.observations[0].report.operator.copy_problem.as_mut().unwrap().damaged = true;
+        let due = copy_notices(&answer, now);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].text.contains("repair memory/swarm/copy.json"));
+        answer.observations[0].report.operator.copy_problem = None;
+        answer.observations[0].report.state.copy = Some(wire::CopyState::Confirmed);
+        assert!(copy_notices(&answer, now + 1_800_000).is_empty());
+    }
+
     #[tokio::test]
     async fn the_real_decider_groups_an_action_and_its_nodes_later_down_notice() {
         tokio::time::timeout(Duration::from_secs(20),async {

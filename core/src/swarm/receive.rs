@@ -1033,6 +1033,23 @@ mod tests {
         .expect("time limit");
     }
 
+    #[tokio::test]
+    async fn a_persistent_wal_reader_does_not_block_clone_install() {
+        let w = Worker::new().await;
+        let replica = w.replica();
+        let source = w.ws().join("origin.db");
+        make_db(&source, 42).await;
+        let sha = content_sha256(&source).unwrap();
+        let writer = rusqlite::Connection::open(&replica).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let reader = rusqlite::Connection::open(&replica).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+        w.receive(&Fake { source, cut: None, fail: false }, &sha).await.unwrap();
+        assert_eq!(rows(&replica).await, 42);
+        reader.execute_batch("SELECT * FROM t; COMMIT").unwrap();
+        drop(writer);
+    }
+
     /// Plant an old replica of 310 rows: 10 in the file and 300 only in a
     /// non-empty write-ahead log beside it.
     async fn plant_logged_replica(replica: &Path) {
