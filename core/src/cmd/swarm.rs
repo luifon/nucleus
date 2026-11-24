@@ -398,7 +398,8 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
         Err(e) => return format!("swarm: the settings cannot be read ({e:#})\n"),
     };
     if !local.cfg.enabled {
-        return "swarm: off ([swarm] enabled = false); this node acts as primary, as before the takeover half\n".into();
+        let copy = crate::swarm::copy::status_line(&crate::swarm::copy::state(ws, &local.node));
+        return format!("swarm: off ([swarm] enabled = false); this node acts as primary, as before the takeover half\n{copy}\n");
     }
     out.push_str(&format!("node: {} ({} instance)\n", local.node, local.instance.label()));
     let stored = role::load(ws).ok().flatten();
@@ -451,7 +452,10 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
     let copy = crate::swarm::copy::state(ws, &local.node);
     out.push_str(&crate::swarm::copy::status_line(&copy));
     out.push('\n');
-    if let Some(line) = stored.as_ref().and_then(|s| role::verified(&local, s).ok()).and_then(|a| crate::swarm::copy::nobody_line(&a, &local.node, &copy)) {
+    if crate::swarm::copy::bootstrap_until(ws, &local, clock).is_some() {
+        out.push_str(crate::swarm::copy::BEFORE_GENESIS);
+        out.push('\n');
+    } else if let Some(line) = stored.as_ref().and_then(|s| role::verified(&local, s).ok()).and_then(|a| crate::swarm::copy::nobody_line(&a, &local.node, &copy)) {
         out.push_str(&line);
         out.push('\n');
     }

@@ -39,6 +39,7 @@ async fn f7b_a_return_interrupted_by_a_takeover_is_closed_and_nothing_stays_open
     let ws = d.path();
     std::fs::create_dir_all(ws.join("memory/swarm")).unwrap();
     set_gate(ws, PRIMARY, "");
+    crate::db::open(&ws.join("memory/reminders.db")).await.unwrap().close().await;
     let pool = crate::swarm::store::open(ws).await.unwrap();
     let other = open_return(&pool, "node-b", 0, &[("b1", "operator"), ("b2", "pending"), ("b3", "applied")]).await;
     let own = open_return(&pool, "node-a", 0, &[("a1", "operator")]).await;

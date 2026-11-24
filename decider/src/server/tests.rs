@@ -1627,6 +1627,11 @@ fn a_node_that_never_received_a_confirmed_copy_is_never_named() {
         assert!(seen.report.state.copy_missing(), "the field travels to the other nodes");
         f.clock.advance(5 * S);
     }
+    f.a.copy.set(Some(wire::CopyState::Missing));
+    let ans = f.answer(&d.report(&f.a.report(&f.clock, false)).unwrap());
+    assert_eq!(ans.primary, None);
+    assert!(ans.observations.iter().all(|o| o.report.seq > 0 && o.report.state.copy_missing()));
+    // The origin runs genesis and reports the newly confirmed copy.
     f.a.copy.set(Some(wire::CopyState::Confirmed));
     let ans = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
     assert_eq!((ans.primary.as_deref(), ans.term), (Some("node-a"), 1));

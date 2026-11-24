@@ -16586,7 +16586,7 @@ missing`), and it had been made a reason to refuse its start.
   The primary shows and delivers the problem after
   `first_copy_notice_after` (30 minutes by default), with the missing
   databases. A damaged record is reported immediately with repair steps.
-- M6. A fresh, signed answer naming nobody permits an origin with
+- M6. A fresh, signed answer naming nobody permits the first listed node with
   existing rows, no role history and no copy record to continue if
   every peer reports missing or has never reported in that view.
   A peer that last reported a confirmed copy still counts if silent.

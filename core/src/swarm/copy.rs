@@ -385,7 +385,11 @@ fn genesis_answer(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Cloc
         bail!("genesis refused: {} has a copy of the data. Bring that node back if it is down.", holders.join(", "));
     }
     for peer in answer.nodes.iter().filter(|n| n.name != local.node) {
-        if !answer.observations.iter().any(|o| o.report.node == peer.name && o.report.seq > 0 && o.report.state.copy_missing()) {
+        if !answer.observations.iter().any(|o| {
+            o.report.node == peer.name && o.report.seq > 0 && o.report.state.copy_missing()
+                && !o.report.operator.copy_problem.as_ref().is_some_and(|p| p.damaged)
+                && u64::try_from(answer.as_of_wall.saturating_sub(o.received_wall)).is_ok_and(|age| age < answer.validity_ms)
+        }) {
             bail!("genesis refused: no report confirms that {} lacks a copy. {retry}", peer.name);
         }
     }
@@ -394,14 +398,14 @@ fn genesis_answer(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Cloc
 
 pub const BEFORE_GENESIS: &str = "swarm enabled before genesis: run 'nucleus swarm genesis' on this node";
 
-pub(super) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Clock) -> Option<std::time::Duration> {
+pub(crate) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Clock) -> Option<std::time::Duration> {
     if !local.cfg.enabled || state(ws, &local.node) != State::Missing {
         return None;
     }
     let stored = role::load(ws).ok().flatten()?;
     let (answer, until) = super::gate::evaluate(&stored, local, clock).ok()?;
     if until <= clock.now() || answer.primary.is_some()
-        || !answer.nodes.iter().any(|peer| peer.name == local.node)
+        || answer.nodes.first().is_none_or(|origin| origin.name != local.node)
         || !known_holders(&answer, &local.node, false).is_empty() || stored.named_term.is_some()
     {
         return None;
@@ -571,7 +575,6 @@ pub fn nobody_line(a: &Answer, me: &str, mine: &State) -> Option<String> {
         "wait for the other listed nodes to report their copy status"
     };
     Some(format!("no node may serve. {explanation}"))
-
 }
 
 #[cfg(test)]
