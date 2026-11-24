@@ -209,13 +209,40 @@ pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
 }
 
 async fn connect_read_only(path: &Path, query_only: bool) -> Result<SqlitePool> {
+    // swarm.db is a local WAL journal even on a worker. SQLite may
+    // need to recreate its missing WAL sidecars for the first reader.
+    // Shared replicas keep the SQLite read-only open flag.
+    let local_wal = path.ends_with(crate::swarm::store::DB_PATH)
+        && crate::swarm::state::in_wal_mode(path);
     let mut opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
-        .read_only(true)
+        .read_only(!local_wal)
         .busy_timeout(std::time::Duration::from_secs(5));
-    if query_only {
+    if query_only || local_wal {
         opts = opts.pragma("query_only", "ON");
     }
     let pool = gated(path, false)?.connect_with(opts).await?;
     Ok(pool)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_swarm_wal_reader_is_query_only_and_never_creates_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::swarm::store::DB_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(open_read_only(&path).await.is_err());
+        assert!(!path.exists());
+        let writer = open(&path).await.unwrap();
+        sqlx::query("CREATE TABLE test_wal_reader (id INTEGER)").execute(&writer).await.unwrap();
+        writer.close().await;
+        assert!(crate::swarm::state::in_wal_mode(&path));
+        let reader = open_read_only(&path).await.unwrap();
+        let query_only: i64 = sqlx::query_scalar("PRAGMA query_only").fetch_one(&reader).await.unwrap();
+        assert_eq!(query_only, 1);
+        assert!(sqlx::query("INSERT INTO test_wal_reader VALUES (1)").execute(&reader).await.is_err());
+    }
+}

@@ -304,6 +304,14 @@ crate::migrate::Migration {
 },
 ];
 
+/// A same-user reader of the existing local journal. WAL may need SQLite
+/// to initialise sidecars, but this connection never issues data writes.
+pub(super) fn read_local(path: &Path) -> Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
 /// Record the receiver's signed result for one transfer (the latest per
 /// sender, database and hash); receipts older than a day are removed.
 pub async fn record_receipt(ws: &Path, sender: &str, db: &str, sha256: &str, nonce: &str, signed: &str) -> Result<()> {

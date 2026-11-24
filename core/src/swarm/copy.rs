@@ -160,7 +160,7 @@ pub fn received_from(ws: &Path, primary: &str) -> Result<BTreeSet<String>> {
     if !path.exists() {
         return Ok(BTreeSet::new());
     }
-    let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = super::store::read_local(&path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let has: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'clones')", [], |r| r.get(0))?;
     if !has {
@@ -277,7 +277,7 @@ pub fn role_evidence(ws: &Path, local: &Local) -> Option<String> {
     }
     let db = ws.join(super::store::DB_PATH);
     if db.exists() {
-        let promoted = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok().and_then(|c| {
+        let promoted = super::store::read_local(&db).ok().and_then(|c| {
             c.query_row("SELECT MAX(term) FROM switch_history WHERE kind = 'promote'", [], |r| r.get::<_, Option<i64>>(0)).ok().flatten()
         });
         if let Some(t) = promoted {

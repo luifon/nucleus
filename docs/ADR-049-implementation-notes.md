@@ -16555,3 +16555,11 @@ missing`), and it had been made a reason to refuse its start.
   marked state directory is in place before account creation. On macOS
   retries finish partial account setup with the same reserved group ID.
   The fake-command harness interrupts each root step on both platforms.
+- `memory/swarm.db` is the machine's local WAL journal. Cloned shared
+  databases are installed in rollback-journal mode, and the shared readers
+  use SQLite's read-only flag. The local journal's SQLx readers and
+  synchronous copy checks use a query-only connection that can initialize
+  the WAL sidecars. For a manual inspection with a system SQLite that
+  refuses a read-only WAL open, open the existing file normally and set
+  `PRAGMA query_only=ON` before reading. An active WAL and its sidecars
+  should stay together.
