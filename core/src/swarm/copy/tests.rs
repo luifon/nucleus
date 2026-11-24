@@ -323,7 +323,7 @@ fn mistaken_enablement_keeps_the_origin_serving_only_without_a_known_holder() {
     let l = local(ws);
     shared_db(ws, "reminders.db");
     rusqlite::Connection::open(ws.join("memory/reminders.db")).unwrap().execute("INSERT INTO t VALUES (1)", []).unwrap();
-    store(ws, &kd, "node-a", None, 1, &[("node-a", &a.key)], vec![]);
+    store(ws, &kd, "node-a", None, 0, &[("node-a", &a.key)], vec![]);
     let probe = crate::swarm::gate::Action {
         kind: crate::swarm::gate::ActionKind::StatusProbe,
         max: std::time::Duration::ZERO,
@@ -333,14 +333,21 @@ fn mistaken_enablement_keeps_the_origin_serving_only_without_a_known_holder() {
 
     let both = [("node-a", &a.key), ("node-b", &b.key)];
     for peer in [report("node-b", 9, false, Some(CopyState::Missing)), report("node-b", 0, false, None)] {
-        store(ws, &kd, "node-a", None, 2, &both, vec![peer]);
+        store(ws, &kd, "node-a", None, 0, &both, vec![peer]);
         assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_ok());
     }
+    store(ws, &kd, "node-a", None, 1, &both, vec![]);
+    assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_err());
     std::fs::remove_file(ws.join(crate::swarm::ANSWER_FILE)).unwrap();
     assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_err());
     store(ws, &kd, "node-a", Some("node-b"), 2, &both, vec![report("node-b", 9, true, Some(CopyState::Confirmed))]);
     assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_err());
     assert!(crate::swarm::role::shared_writes_with(ws, &l).is_err());
+    store(ws, &kd, "node-a", None, 0, &both, vec![report("node-b", 9, false, Some(CopyState::Missing))]);
+    assert!(before_genesis(ws, &l, &SystemClock));
+    genesis(ws, &l).unwrap();
+    assert!(!before_genesis(ws, &l, &SystemClock));
+    assert!(crate::swarm::gate::permit_with(ws, &l, &SystemClock, &probe).is_ok(), "genesis does not leave a gap until the first nomination");
 }
 
 #[test]

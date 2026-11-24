@@ -452,7 +452,7 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
     let copy = crate::swarm::copy::state(ws, &local.node);
     out.push_str(&crate::swarm::copy::status_line(&copy));
     out.push('\n');
-    if crate::swarm::copy::bootstrap_until(ws, &local, clock).is_some() {
+    if crate::swarm::copy::before_genesis(ws, &local, clock) {
         out.push_str(crate::swarm::copy::BEFORE_GENESIS);
         out.push('\n');
     } else if let Some(line) = stored.as_ref().and_then(|s| role::verified(&local, s).ok()).and_then(|a| crate::swarm::copy::nobody_line(&a, &local.node, &copy)) {

@@ -16588,7 +16588,10 @@ missing`), and it had been made a reason to refuse its start.
   databases. A damaged record is reported immediately with repair steps.
 - M6. A fresh, signed answer naming nobody permits the first listed node with
   existing rows, no role history and no copy record to continue if
-  every peer reports missing or has never reported in that view.
+  every peer reports missing or has never reported in that view. The
+  fallback applies in term zero, before the first nomination. Genesis
+  clears the warning immediately and the origin can keep serving while
+  it waits for its first nomination.
   A peer that last reported a confirmed copy still counts if silent.
   A confirmed holder or lack of a fresh answer disables the fallback.
   If the decider is unreachable before enablement, keep the swarm

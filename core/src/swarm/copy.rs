@@ -399,12 +399,16 @@ fn genesis_answer(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Cloc
 pub const BEFORE_GENESIS: &str = "swarm enabled before genesis: run 'nucleus swarm genesis' on this node";
 
 pub(crate) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Clock) -> Option<std::time::Duration> {
-    if !local.cfg.enabled || state(ws, &local.node) != State::Missing {
+    if !local.cfg.enabled {
         return None;
+    }
+    match state(ws, &local.node) {
+        State::Missing | State::Confirmed(CopyRecord { kind: Kind::Genesis, .. }) => {}
+        _ => return None,
     }
     let stored = role::load(ws).ok().flatten()?;
     let (answer, until) = super::gate::evaluate(&stored, local, clock).ok()?;
-    if until <= clock.now() || answer.primary.is_some()
+    if until <= clock.now() || answer.term != 0 || answer.primary.is_some()
         || answer.nodes.first().is_none_or(|origin| origin.name != local.node)
         || !known_holders(&answer, &local.node, false).is_empty() || stored.named_term.is_some()
     {
@@ -428,6 +432,10 @@ pub(crate) fn bootstrap_until(ws: &Path, local: &Local, clock: &dyn swarm_proto:
         })
     });
     holds_data.then_some(until)
+}
+
+pub(crate) fn before_genesis(ws: &Path, local: &Local, clock: &dyn swarm_proto::clock::Clock) -> bool {
+    state(ws, &local.node) == State::Missing && bootstrap_until(ws, local, clock).is_some()
 }
 
 /// `nucleus swarm genesis`: declare this node's data the installation's

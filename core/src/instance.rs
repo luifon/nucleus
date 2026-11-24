@@ -1115,7 +1115,9 @@ fn broker_side(mut r: Report) -> Report {
 /// and starts as any other node: it is not eligible to be named (its
 /// reports say `working = false`, `copy = missing`), never refused.
 pub fn add_copy_state(report: &mut Report, workspace_root: &Path) {
-    if crate::swarm::gate::bootstrap_deadline_ms(workspace_root).is_some() {
+    if crate::swarm::role::Local::load(workspace_root).is_ok_and(|local| {
+        crate::swarm::copy::before_genesis(workspace_root, &local, &swarm_proto::clock::SystemClock)
+    }) {
         report.paths.push(PathRule { name: "Swarm genesis", ok: false, detail: crate::swarm::copy::BEFORE_GENESIS.into() });
     }
     let row = crate::swarm::copy::instance_row(workspace_root);

@@ -917,7 +917,7 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
         return Ok(vec![]);
     }
     let mut local_role = Vec::new();
-    if super::gate::bootstrap_deadline_ms(ws).is_some() {
+    if super::copy::before_genesis(ws, &local, &swarm_proto::clock::SystemClock) {
         add_pending(&mut local_role, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", Ok(super::copy::BEFORE_GENESIS.into()));
     }
     if let Some(problem) = whatsapp_role_problem(ws) {
@@ -951,7 +951,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let link = dashboard_link(ws).unwrap_or_default();
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
-    if super::copy::bootstrap_until(ws, local, clock).is_some() {
+    if super::copy::before_genesis(ws, local, clock) {
         add_pending(&mut due, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", Ok(super::copy::BEFORE_GENESIS.into()));
     }
     due.extend(clone_problems(ws, local, clock.wall_ms(), &link));
