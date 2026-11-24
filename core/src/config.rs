@@ -3140,6 +3140,8 @@ pub struct SwarmConfig {
     pub supervisor_notice_after: String,
     #[serde(default = "d_swarm_notice_after")]
     pub first_down_notice_after: String,
+    #[serde(default = "d_swarm_outage_notice_after")]
+    pub first_copy_notice_after: String,
     #[serde(default)]
     pub texts: crate::swarm::notices::Texts,
     #[serde(default = "d_swarm_tailnet_status_timeout")]
@@ -3477,6 +3479,7 @@ impl SwarmConfig {
         parse_duration(&self.supervisor_notice_after).context("supervisor_notice_after")?;
         parse_duration(&self.clone_failing_after).context("clone_failing_after")?;
         parse_duration(&self.first_down_notice_after)?;
+        parse_duration(&self.first_copy_notice_after).context("first_copy_notice_after")?;
         parse_duration(&self.tailnet_status_timeout)?;
         Ok(SwarmTiming {
             report_every: parse_duration(&self.report_every).context("report_every")?,

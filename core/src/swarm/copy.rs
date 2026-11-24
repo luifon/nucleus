@@ -325,6 +325,35 @@ pub fn migrate(ws: &Path, local: &Local) -> Result<Option<String>> {
     Ok(line)
 }
 
+/// Keep the deadline across reporter restarts while the copy is absent.
+pub(super) fn problem(ws: &Path, local: &Local, primary: Option<&str>, now: i64) -> Option<wire::CopyProblem> {
+    let path = ws.join("memory/swarm/copy-problem.json");
+    let damaged = match state(ws, &local.node) {
+        State::Confirmed(_) => {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        State::Unreadable(_) => true,
+        State::Missing => false,
+    };
+    let old = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<wire::CopyProblem>(&bytes).ok());
+    let since_wall = old.as_ref().filter(|p| p.damaged == damaged).map_or(now, |p| p.since_wall);
+    let received = primary.and_then(|p| received_from(ws, p).ok()).unwrap_or_default();
+    let missing = super::shared::shared_names()
+        .filter(|db| !received.contains(*db))
+        .map(str::to_string)
+        .collect();
+    let problem = wire::CopyProblem { since_wall, damaged, missing };
+    if old.as_ref() != Some(&problem) {
+        if let Ok(bytes) = serde_json::to_vec(&problem) {
+            if let Err(error) = role::write_private(&path, &bytes) {
+                tracing::warn!(%error, "could not persist copy problem deadline");
+            }
+        }
+    }
+    Some(problem)
+}
+
 /// Whether the other nodes' reports in `a` make one of them known to have
 /// a copy: it reports `confirmed`, or it reports without the field (an
 /// older build, which the decider treats as eligible). The decider's

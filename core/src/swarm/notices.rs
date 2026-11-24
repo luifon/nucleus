@@ -295,6 +295,11 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
         return_started_wall: returning.map(|r| r.at_wall),
         supervisor: supervisor_status(ws, local, state),
         whatsapp_role_problem: whatsapp_role_problem(ws),
+        copy_problem: super::copy::problem(
+            ws, local,
+            role::load(ws).ok().flatten().and_then(|s| role::verified(local, &s).ok()).and_then(|a| a.primary).as_deref(),
+            chrono::Utc::now().timestamp_millis(),
+        ),
         // M4: the notices this node owes for closed interrupted returns;
         // the primary sends them for it.
         superseded: input_or_default("superseded", super::agent::superseded::owed(ws).await).into_iter().take(8).collect(),
@@ -476,7 +481,7 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
             // A node's own problem; the decider has no kind for it.
-            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" => continue,
+            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" | "copy-problem" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -803,6 +808,18 @@ pub fn problems(
         let role_problem = o.report.operator.whatsapp_role_problem;
         if let Some(p) = role_problem.filter(|_| name.as_str() != local.node.as_str()) {
             add_whatsapp_role_problem(&mut out, name, p, link);
+        }
+        if let Some(p) = &o.report.operator.copy_problem {
+            let bound = crate::config::parse_duration(&cfg.first_copy_notice_after)?;
+            if p.damaged || now.saturating_sub(p.since_wall) >= bound.as_millis() as i64 {
+                let text = if p.damaged {
+                    format!("{name} needs you to repair memory/swarm/copy.json. Check 'nucleus swarm status' on that node for the validation error. Restore the valid record for that node, or move the damaged record aside so it can receive a complete clone from the primary.")
+                } else {
+                    let missing = p.missing.iter().filter(|db| super::shared::shared_names().any(|name| name == db.as_str())).map(String::as_str).collect::<Vec<_>>().join(", ");
+                    format!("{name} has waited {} for its first complete clone. Missing verified databases: {missing}. Check the primary's clones and take-over manifest.", cfg.first_copy_notice_after)
+                };
+                add_pending(&mut out, format!("swarm:copy-problem:{name}:{}:{}", p.damaged, p.since_wall), name, "copy-problem", text);
+            }
         }
         let relevant = |p: &&wire::Problem| {
             if p.kind == AlertKind::WhatsApp && role_problem.is_some() {

@@ -16582,3 +16582,7 @@ missing`), and it had been made a reason to refuse its start.
   replica even if a connection pins it in WAL mode. A nonempty old WAL
   must checkpoint before the rename. Seed conversion failure starts
   the transfer with an empty seed.
+- M2. A first-copy episode keeps its start across reporter restarts.
+  The primary shows and delivers the problem after
+  `first_copy_notice_after` (30 minutes by default), with the missing
+  databases. A damaged record is reported immediately with repair steps.

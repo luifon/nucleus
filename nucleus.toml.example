@@ -829,6 +829,7 @@ return_notice_after = "1h"
 # the reason above.)
 # supervisor_notice_after = "168h"
 first_down_notice_after = "1h"
+first_copy_notice_after = "30m"
 # Durations: <n>s, <n>m or <n>h.
 report_every = "5s"
 # Validity that must remain beyond an action's time limit for a permit.

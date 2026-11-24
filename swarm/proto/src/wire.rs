@@ -822,6 +822,8 @@ pub struct OperatorStatus {
     pub supervisor: Option<SupervisorProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whatsapp_role_problem: Option<WhatsAppRoleProblem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_problem: Option<CopyProblem>,
     /// M4 (review after the acceptance): the notices this node owes for
     /// returns it closed because a later serving term interrupted them. A
     /// worker has no permit to send, so the primary sends them for it, keyed
@@ -830,6 +832,13 @@ pub struct OperatorStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<SupersededOwed>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyProblem {
+    pub since_wall: i64,
+    pub damaged: bool,
+    pub missing: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhatsAppRoleProblem {
     pub since_wall: i64,
