@@ -506,6 +506,8 @@ async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::N
 /// whether every shared database of the primary was received; the
 /// primary's manifest is asked at most once a minute.
 async fn copy_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient], log: &mut StepLog, last: &mut Option<std::time::Instant>) {
+    let bootstrap_problem = super::copy::before_genesis(ws, local, &swarm_proto::clock::SystemClock);
+    log.write("swarm enablement", if bootstrap_problem { Err(super::copy::BEFORE_GENESIS.into()) } else { Ok(()) });
     if super::copy::state(ws, &local.node) != super::copy::State::Missing {
         return;
     }
