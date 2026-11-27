@@ -28,6 +28,36 @@ pub mod schema;
 pub mod selftest;
 pub mod snapshot;
 pub mod store;
+
+/// Unit tests only: wait until a file the test just wrote can be executed.
+/// A child that a concurrent test forks while the file is open for writing
+/// holds a copy of that descriptor until it execs, and an exec meanwhile
+/// fails with ETXTBSY ("text file busy"): the suite then fails by chance
+/// when it runs in parallel. A read lease is granted only while no
+/// descriptor anywhere has the file open for writing, so it is the check
+/// without running the file; once granted no such copy is left (no new one
+/// can arise after the test closed its own).
+#[cfg(test)]
+pub(crate) fn settle_written(p: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let f = std::fs::File::open(p).unwrap();
+        loop {
+            // SAFETY: fcntl on a descriptor owned by `f`.
+            if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
+                // SAFETY: as above.
+                unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{} stays open for writing", p.display());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = p;
+}
 pub mod supervisor;
 pub mod txn;
 pub mod window;
@@ -860,6 +890,7 @@ mod fs_tests {
         std::fs::create_dir_all(gen_bin.parent().unwrap()).unwrap();
         std::fs::write(&gen_bin, format!("#!/bin/sh\n[ \"$1 $2\" = \"generations protocol\" ] && echo {}\n", store::PROTOCOL)).unwrap();
         std::fs::set_permissions(&gen_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::settle_written(&gen_bin);
         let rec = store::GenerationRecord {
             format: store::FORMAT,
             number: 7,

@@ -427,6 +427,7 @@ exit 0
         std::fs::write(&p, script).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::create_dir_all(dir.join("state")).unwrap();
+        crate::settle_written(&p);
         p
     }
 

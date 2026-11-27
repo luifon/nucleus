@@ -16828,3 +16828,21 @@ key and state, binaries, Caddyfile, certificate folder, `authorized_keys`,
 inbox, result folder and the unit files after every apply, and the result,
 `cert.pem` and `key.pem` after a delivery. With the old `result()` the test
 reports `nucleus-decider-certin cannot read …/result/result (root:root 640)`.
+
+### The generations tests that failed only in parallel
+
+The lock test passed alone and failed in the complete suite. Its folder
+and lock were already its own temporary folder; the cause is the fork
+window of other tests: a child that a concurrent test forks keeps a copy of
+every descriptor of the test process until it execs. A lock another test
+has just released then still answers "held" for a moment (flock belongs to
+the open file description), and a script a test has just written cannot
+be executed for a moment (ETXTBSY: the copy is open for writing). 100 runs
+of the crate's unit tests failed 9 to 12 times, in five different tests.
+Two fixes in the test build only: `FileLock::try_acquire` reports a lock as
+held at once only when a `FileLock` of this test process holds that path
+(a registry under `cfg(test)`), and otherwise waits for the stray copy,
+at most 5 s; and every test that writes an executable waits for
+`settle_written`, which takes a read lease (granted only while no
+descriptor anywhere has the file open for writing) without running the
+file. After them: 150 runs, no failure.

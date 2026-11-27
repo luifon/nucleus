@@ -420,6 +420,41 @@ pub fn replace_by_rename(src: &Path, dest: &Path, before_rename: impl FnOnce(&Pa
 /// so a crashed holder never leaves a stale lock).
 pub struct FileLock {
     _file: File,
+    #[cfg(test)]
+    _held: test_locks::Held,
+}
+
+/// Unit tests only: which lock files a `FileLock` of this test process
+/// holds. Tests run in parallel threads of one process, and a child that one
+/// test forks keeps a copy of every descriptor until it execs, also of a lock
+/// another test has just released; flock then still answers "held" for a
+/// moment. `try_acquire` reports a lock as held at once only when a
+/// `FileLock` of this process holds that path; otherwise it is such a copy
+/// (or another process) and it waits for it, bounded, so that no test fails
+/// by chance when the suite runs in parallel.
+#[cfg(test)]
+mod test_locks {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    pub struct Held(PathBuf);
+    impl Held {
+        pub fn new(p: &Path) -> Held {
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push(p.to_path_buf());
+            Held(p.to_path_buf())
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let mut v = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = v.iter().position(|p| *p == self.0) {
+                v.remove(i);
+            }
+        }
+    }
+    pub fn held_here(p: &Path) -> bool {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == p)
+    }
 }
 
 impl FileLock {
@@ -430,21 +465,38 @@ impl FileLock {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
         }
-        Ok(Self { _file: file })
+        Ok(Self::held(file, path))
+    }
+
+    fn held(file: File, _path: &Path) -> Self {
+        Self {
+            _file: file,
+            #[cfg(test)]
+            _held: test_locks::Held::new(_path),
+        }
     }
 
     /// `None` when another process holds it.
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
         let file = open_lock(path)?;
-        // SAFETY: as above.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Ok(None);
+        #[cfg(test)]
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // SAFETY: as above.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Some(Self::held(file, path)));
             }
-            return Err(e).with_context(|| format!("locking {}", path.display()));
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+            #[cfg(test)]
+            if !test_locks::held_here(path) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            return Ok(None);
         }
-        Ok(Some(Self { _file: file }))
     }
 }
 

@@ -725,6 +725,7 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::settle_written(&p);
         p
     }
 
@@ -795,6 +796,8 @@ echo finished > finished"#);
         std::fs::copy("/bin/sleep", &bin).unwrap();
         let other = t.path().join("other");
         std::fs::copy("/bin/sleep", &other).unwrap();
+        crate::settle_written(&bin);
+        crate::settle_written(&other);
         let mut child = Command::new(&bin).arg("30").spawn().unwrap();
         let mut not_it = Command::new(&other).arg("30").spawn().unwrap();
         let pid = child.id() as i64;
