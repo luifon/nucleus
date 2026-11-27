@@ -17055,3 +17055,17 @@ what was done.
   022` at the top; commands as another user run through `setsid --wait
   setpriv … </dev/null | cat` (no root terminal reaches them, no TIOCSTI),
   never `runuser`; the probes use `.no_proxy()`.
+
+### The operator's verification steps
+
+The review's install checklist is in `tools/deploy/README.md`, "The
+decider", "Verification after an install": sixteen steps, each with the
+exact command (who can read the result, which variable names the two job
+users' processes have, root-owned inputs, listeners, sshd's effective
+settings and a refused shell and forward, six rapid deliveries leaving the
+path unit active, the served serial after a forced renewal, the firewall in
+front, `systemd-analyze security`, the token absent from the journal, the
+root-owned state folder, leftovers of the old installer, the timers, a test
+instance's free ports). The README also says to work from a root-owned
+clone and shows the updated commands (`--front-port`, `--caddy-sha256`,
+the status file's new path).

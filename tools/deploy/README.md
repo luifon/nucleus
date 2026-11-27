@@ -65,34 +65,53 @@ own user and unit) on its own port, and its certificate is issued on
 another machine of the operator that already holds the DNS provider's token
 (the token never reaches the public server). Design, threat notes and the
 needs-you line: `docs/ADR-049-implementation-notes.md`, "The decider's
-installation". Both scripts print their plan by default; `--apply` runs it
-as root, and can be run again after a failure at any step.
+installation" and "After the review of the decider's installation". Both
+scripts print their plan by default; `--apply` runs it as root, and can be
+run again after a failure at any step.
 
 Record outside the repository (in the operator's private notes): the
 decider's name (`<name>`, the host of `NUCLEUS_DECIDER_URL`), the front's
 port (`<port>`), the public server and its SSH address and port, the
 machine that runs the certificate job, and the path of its token file.
 
+**Work from a root-owned copy.** Root runs these scripts, their helpers
+and the binaries they are given, so each script refuses to run as root
+unless all of them, and every folder above them, are owned by root and not
+writable by group or others. Never run them from the workspace user's
+checkout (on the token machine that user runs the bots' and pipeline's
+sessions). On each machine, as root:
+
+    git clone <the repository URL> /root/nucleus-deploy
+    cd /root/nucleus-deploy && git checkout <the reviewed commit> && git log -1
+
+and copy the binaries there root-owned, for example
+`install -o root -g root -m 0755 <built nucleus-decider> /root/nucleus-deploy/bin/nucleus-decider`.
+Check a Caddy binary against its published checksum and give that hash
+with `--caddy-sha256 <hex>`: the scripts check it on every run.
+
 ### First install
 
-On the public server, as root, from a copy of this repository, with the
-`nucleus-decider` release binary and a Caddy binary copied there (any
-build: the front needs no DNS module; the script downloads nothing):
+On the public server, as root, in `/root/nucleus-deploy`, with the
+`nucleus-decider` release binary and a Caddy binary there (any build: the
+front needs no DNS module; the script downloads nothing):
 
 1. `tools/deploy/setup-decider.sh --print-config-template > /root/decider.toml`,
    then fill in the nodes' names and keys (`nucleus swarm pubkey` on each
    node) and check the timing values.
-2. `tools/deploy/setup-decider.sh --config /root/decider.toml --binary <path>/nucleus-decider --caddy <path>/caddy --name <name> --port <port>`
+2. `tools/deploy/setup-decider.sh --config /root/decider.toml --binary <path>/nucleus-decider --caddy <path>/caddy [--caddy-sha256 <hex>] --name <name> --port <port>`
    (the plan), then the same with `--apply`. It prints the decider's public
-   key, the nodes' settings, the firewall command (or run it with
-   `--apply-firewall`) and how to read this server's SSH host key.
+   key, the nodes' settings, the one firewall rule (or adds it with
+   `--apply-firewall`: ufw or firewalld, never a reload) and how to read
+   this server's SSH host key.
 3. `cat /etc/ssh/ssh_host_ed25519_key.pub` (copy it to the other machine).
 
-On the machine with the token, as root, from a checkout:
+On the machine with the token, as root, in its own `/root/nucleus-deploy`:
 
-4. `tools/deploy/setup-decider-cert.sh --name <name> --ssh-host <public server> [--ssh-port <ssh port>] --host-key <copied .pub> --caddy <caddy with the DNS module> --token-file <its environment file>`,
-   then the same with `--apply`. It prints the delivery key's public half
-   (`/var/lib/nucleus-decider-cert/ssh/id_ed25519.pub`).
+4. `tools/deploy/setup-decider-cert.sh --name <name> --front-port <port> --ssh-host <public server> [--ssh-port <ssh port>] --host-key <copied .pub> --caddy <caddy with the DNS module> [--caddy-sha256 <hex>] --token-file <its environment file>`,
+   then the same with `--apply`. Caddy 2.8 or later. It copies the one
+   token value into `/etc/nucleus-decider-cert/dns-token` (root, 0600) and
+   prints the delivery key's public half
+   (`/var/lib/nucleus-decider-cert/push/id_ed25519.pub`).
 
 Back on the public server:
 
@@ -103,8 +122,8 @@ On the machine with the token:
 
 6. `journalctl -u nucleus-decider-cert.service` until the certificate is
    obtained, then `systemctl start nucleus-decider-cert-push.service` and
-   `cat /var/lib/nucleus-decider-cert/status.json` (result `delivered`).
-   The front starts with the first installed certificate.
+   `cat /var/lib/nucleus-decider-cert/status/status.json` (result
+   `delivered`). The front starts with the first installed certificate.
 
 On every node:
 
@@ -114,8 +133,81 @@ On every node:
 
 A test decider beside the live one: the same steps with
 `NUCLEUS_LAUNCHD_PREFIX=<test prefix>` in the environment (or the
-checkout's `.env`), `--nucleus-bin <nucleus>` for the names, another port,
-and `instance = "test"`; every name, folder and unit is the prefix's own.
+checkout's `.env`), `--nucleus-bin <root-owned nucleus>` for the names,
+another port and another `listen` port (the live ones are refused), and
+`instance = "test"`; every name, folder and unit is the prefix's own.
+
+### Verification after an install
+
+Run these once after the first install (and after a rebuild of either
+machine). Placeholders: `<name>`, `<port>`, `<ssh port>`; the account names
+are the live instance's.
+
+1. **The result reaches the receiver.** On the public server after the
+   first delivery:
+   `stat -c '%U:%G %a' /var/lib/nucleus-decider-certin/result/result`
+   shows `root:nucleus-decider-certin 640`; on the token machine
+   `cat /var/lib/nucleus-decider-cert/status/status.json` shows
+   `"result":"delivered"` and a non-zero `not_after_wall`.
+2. **The token is in no environment.** On the token machine:
+   `for p in $(pgrep -u nucleus-decider-cert) $(pgrep -u nucleus-decider-certpush); do tr '\0' '\n' < /proc/$p/environ | cut -d= -f1; done | sort -u`
+   lists variable names only and none of the token file's;
+   `stat -c '%U:%G %a' /etc/nucleus-decider-cert/dns-token` shows
+   `root:root 600`; `systemctl show -p LoadCredential nucleus-decider-cert.service`
+   names it.
+3. **Root-owned inputs.** `stat -c '%U %a %n' /root/nucleus-deploy /root/nucleus-deploy/tools/deploy/*.sh <the binaries given> <the token file>`
+   shows `root` and no group or other write; `namei -l <each path>` shows the
+   same for every folder above.
+4. **Listeners.** `ss -ltnp` before and after on the public server: the main
+   web server still owns 80 and 443 with an unchanged PID
+   (`ps -o pid,lstart -p <its pid>`); the front listens only on `<port>`, the
+   decider only on loopback; on the token machine
+   `ss -ltnp | grep -i caddy` shows nothing for the certificate Caddy.
+5. `sysctl net.ipv4.ip_unprivileged_port_start` is 1024 or higher.
+6. **Loopback services.** `ss -ltnp | grep -E '127\.0\.0\.1|\[::1\]'` on both
+   machines: a loopback service the new accounts could reach (for example
+   another web server's admin API on `localhost:2019`) is moved to a Unix
+   socket.
+7. **sshd.** `sshd -T -C user=nucleus-decider-certin,host=x,addr=203.0.113.1 | grep -Ei 'forcecommand|permittty|allowtcpforwarding|allowusers|allowgroups'`
+   shows nothing that overrides the forced command; from the token machine
+   `setpriv --reuid=nucleus-decider-certpush --regid=nucleus-decider-certpush --clear-groups -- ssh -F /dev/null -i /var/lib/nucleus-decider-cert/push/id_ed25519 -o UserKnownHostsFile=/etc/nucleus-decider-cert/known_hosts -p <ssh port> nucleus-decider-certin@<public server> id </dev/null`
+   answers `refused …` (no shell), and the same with `-N -L 1:127.0.0.1:7390`
+   is refused. When the token machine's address is stable, add
+   `from="<its address>"` before `restrict` in
+   `/var/lib/nucleus-decider-certin/.ssh/authorized_keys`.
+8. **Rapid deliveries.** Six times within 10 s
+   `systemctl start nucleus-decider-cert-push.service` on the token machine
+   (the later ones report `wait`), then on the public server
+   `systemctl is-active nucleus-decider-certin.path` says `active`.
+9. **Reload.** After `tools/deploy/setup-decider-cert.sh --force-renewal --apply`
+   and a push:
+   `openssl s_client -connect <name>:<port> -servername <name> </dev/null 2>/dev/null | openssl x509 -noout -serial -enddate`
+   shows the new serial; `journalctl --user -u nucleus-swarm-report --since -10min`
+   on a node shows no failed report and no change of role.
+10. **Firewall.** `ufw status numbered`, `firewall-cmd --list-all`,
+    `nft list ruleset | head` and the cloud provider's security group: find
+    which one is in front and that only TCP `<port>` was added.
+11. `systemd-analyze security nucleus-decider.service nucleus-decider-tls.service nucleus-decider-certin.service`
+    on the public server and
+    `systemd-analyze security nucleus-decider-cert.service nucleus-decider-cert-push.service`
+    on the token machine.
+12. **DNS-01.** `journalctl -u nucleus-decider-cert.service | grep -i 'certificate obtained'`
+    shows the certificate and `journalctl -u nucleus-decider-cert.service | grep -c "$(cat /etc/nucleus-decider-cert/dns-token)"`
+    prints `0`; `dig +short TXT _acme-challenge.<name>` is empty again after
+    the issuance; `nc -vz 1.1.1.1 53` works from that network.
+13. **Root folders.** `stat -c '%U:%G %a %n' /var/lib/nucleus-decider-cert /var/lib/nucleus-decider-cert/*`
+    shows the state folder `root:root 755`, `caddy` the issuer's 700, `push`
+    the pusher's 700, `out` `root:nucleus-decider-certpush 750`, `status` the
+    pusher's 755.
+14. **Old install leftovers.** `ls -l /usr/local/bin/nucleus-decider` (remove
+    it), and `systemctl cat nucleus-decider.service` shows the new unit.
+15. **Timers.** `systemctl list-timers 'nucleus-decider-*'` shows the push
+    timer (hourly) on the token machine and the installer timer on the
+    public server; reboot the token machine once and check that
+    `status.json` is fresh within the hour.
+16. **Test instance.** If one is installed beside the live one,
+    `ss -ltn | grep -E ':(<its port>|<its listen port>) '` before the install
+    shows nothing, and its ports differ from the live instance's.
 
 ### Renewal test
 
@@ -124,9 +216,10 @@ On the machine with the token: `tools/deploy/setup-decider-cert.sh
 Caddy, moves its certificates aside and starts it, so it obtains a new
 certificate. Then `systemctl start nucleus-decider-cert-push.service`, check
 `status.json` (a new `not_after_wall`) and the row of `nucleus instance
-check` on a node. A renewal that fails for long is one needs-you line on
-the node of that machine, 14 days before the delivered certificate ends
-(Caddy renews 30 days before).
+check` on a node. A certificate that the decider's front serves with 14
+days or less left is one needs-you line on every node (each reads the
+certificate its own connections are served), whatever the certificate
+machine reports.
 
 ### Restore
 
@@ -138,8 +231,8 @@ the first-install steps 2 and 5, stop the decider
 a new key (every node's `decider_key` changes) and `nucleus-decider init
 --term-floor <n>` as `tools/decider/README.md` says. The server's SSH host
 key changes with a rebuild: run step 4 again with the new `--host-key`.
-Then deliver the certificate again: `rm
-/var/lib/nucleus-decider-cert/status.json && systemctl start
+The push compares what the front serves with its certificate every hour
+and delivers again on its own; to do it at once, `systemctl start
 nucleus-decider-cert-push.service` on the machine with the token.
 
 ### Removal
@@ -147,6 +240,8 @@ nucleus-decider-cert-push.service` on the machine with the token.
 On the public server `tools/deploy/setup-decider.sh --remove` (plan, then
 `--apply`) stops and removes the units, the front, the receiver and the
 program; it keeps the decider's settings, key and state and its account,
-and prints how to remove them and the firewall rule. On the machine with
-the token `tools/deploy/setup-decider-cert.sh --remove` removes the job,
-its data and its account.
+and prints how to remove them, the firewall rule, an `AllowUsers` entry
+and an earlier installer's binary. A removal while a delivery runs reports
+the account still in use: run it again. On the machine with the token
+`tools/deploy/setup-decider-cert.sh --remove` removes the job, its data and
+both its accounts.
