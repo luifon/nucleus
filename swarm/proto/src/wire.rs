@@ -824,6 +824,13 @@ pub struct OperatorStatus {
     pub whatsapp_role_problem: Option<WhatsAppRoleProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_problem: Option<CopyProblem>,
+    /// The decider's certificate, as delivered by the certificate job on
+    /// this node's machine (`tools/deploy/setup-decider-cert.sh`), when it
+    /// has [`DECIDER_CERT_WARN_DAYS`] days or less left: its renewal or
+    /// delivery has failed. Absent otherwise, and in reports of older builds
+    /// (an older reader ignores it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider_certificate: Option<DeciderCertificate>,
     /// M4 (review after the acceptance): the notices this node owes for
     /// returns it closed because a later serving term interrupted them. A
     /// worker has no permit to send, so the primary sends them for it, keyed
@@ -831,6 +838,15 @@ pub struct OperatorStatus {
     /// it sent. Absent in reports of older builds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<SupersededOwed>,
+}
+/// Days before the end of the decider's certificate at which a node whose
+/// machine renews it reports it (one needs-you line and one notice).
+pub const DECIDER_CERT_WARN_DAYS: i64 = 14;
+/// The decider's certificate that a node's machine renews and delivers:
+/// the end of the delivered certificate's validity (Unix milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeciderCertificate {
+    pub not_after_wall: i64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyProblem {

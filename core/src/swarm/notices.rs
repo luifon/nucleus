@@ -24,6 +24,10 @@ pub struct Texts {
     pub action: String,
     pub first_down: String,
     pub decider_outage: String,
+    /// The decider's certificate that this node's machine renews ends within
+    /// `wire::DECIDER_CERT_WARN_DAYS` (`{when}`: "ends in N day(s)" or "has
+    /// expired").
+    pub decider_certificate: String,
 }
 impl Default for Texts {
     fn default() -> Self {
@@ -36,12 +40,14 @@ impl Default for Texts {
             decider_outage:
                 "The decider cannot be reached from any node; Nucleus continues on {node}. {link}"
                     .into(),
+            decider_certificate: DECIDER_CERT_TEXT.into(),
         }
     }
 }
 pub const BLOCKED_TEXT: &str = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}";
 pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}";
 pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone of {dbs} from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
+pub const DECIDER_CERT_TEXT: &str = "Nucleus needs you: the decider's certificate, which {node} renews and delivers, {when}; its renewal or delivery has failed. Check the certificate job's log on {node} (tools/deploy/README.md, The decider). {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
@@ -300,10 +306,74 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
             role::load(ws).ok().flatten().and_then(|s| role::verified(local, &s).ok()).and_then(|a| a.primary).as_deref(),
             chrono::Utc::now().timestamp_millis(),
         ),
+        decider_certificate: own_decider_cert(ws, chrono::Utc::now().timestamp_millis()),
         // M4: the notices this node owes for closed interrupted returns;
         // the primary sends them for it.
         superseded: input_or_default("superseded", super::agent::superseded::owed(ws).await).into_iter().take(8).collect(),
     })
+}
+
+/// The status file of the decider's certificate job on this machine
+/// (`instance_names::Names::decider_cert_status`, by this instance's
+/// prefix); none for a prefix the names rule refuses.
+pub fn decider_cert_status_path(ws: &Path) -> Option<std::path::PathBuf> {
+    use crate::instance_names as n;
+    // The tests never read a machine's real status file.
+    if cfg!(test) {
+        return Some(ws.join("decider-cert-status.json"));
+    }
+    let prefix = crate::instance::instance_prefix(ws).filter(|p| p != n::DEFAULT_PREFIX);
+    if prefix.as_deref().is_some_and(|p| n::pattern_problem(p).is_some()) {
+        return None;
+    }
+    Some(n::names_for(prefix.as_deref(), n::Os::Linux).decider_cert_status.into())
+}
+
+fn own_decider_cert(ws: &Path, now: i64) -> Option<wire::DeciderCertificate> {
+    decider_cert_problem(&decider_cert_status_path(ws)?, now)
+}
+
+/// The decider's certificate problem of this machine: the certificate the
+/// job last delivered ends within `wire::DECIDER_CERT_WARN_DAYS` (a failed
+/// renewal or delivery). No status file (the job does not run here) or an
+/// unreadable one gives none: `nucleus instance check` reads the served
+/// certificate itself.
+pub fn decider_cert_problem(path: &Path, now: i64) -> Option<wire::DeciderCertificate> {
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct Status {
+        format: u32,
+        not_after_wall: i64,
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let status: Status = serde_json::from_slice(&bytes).ok()?;
+    (status.format == 1
+        && status.not_after_wall > 0
+        && status.not_after_wall <= now.saturating_add(wire::DECIDER_CERT_WARN_DAYS * 86_400_000))
+    .then_some(wire::DeciderCertificate { not_after_wall: status.not_after_wall })
+}
+
+/// One problem per delivered certificate (its end): a renewed certificate
+/// ends it, a later failing one is a new problem.
+fn add_decider_cert(out: &mut Vec<Pending>, node: &str, c: wire::DeciderCertificate, now: i64, template: &str, link: &str) {
+    if !node_ok(node) || c.not_after_wall <= 0 {
+        return;
+    }
+    let key = format!("swarm:decider-cert:{node}:{}", c.not_after_wall);
+    if out.iter().any(|p| p.key == key) {
+        return;
+    }
+    let when = if c.not_after_wall <= now {
+        "has expired".to_string()
+    } else {
+        let days = (c.not_after_wall - now) / 86_400_000;
+        if days == 1 { "ends in 1 day".to_string() } else { format!("ends in {days} days") }
+    };
+    add_pending(out, key, node, "decider-cert", render_vars(template, node, &[("{when}", &when)], link));
 }
 
 fn whatsapp_role_problem(ws: &Path) -> Option<wire::WhatsAppRoleProblem> {
@@ -481,7 +551,7 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
             "first-down" => wire::NoticeKind::FirstDown,
             "decider-outage" => wire::NoticeKind::DeciderOutage,
             // A node's own problem; the decider has no kind for it.
-            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" | "copy-problem" | "before-genesis" => continue,
+            "clone-failing" | "supervisor" | "superseded" | "whatsapp-role" | "copy-problem" | "before-genesis" | "decider-cert" => continue,
             _ => bail!("swarm-notice-kind-unknown"),
         };
         out.push(wire::SentNotice { kind, at_wall });
@@ -809,6 +879,12 @@ pub fn problems(
         if let Some(p) = role_problem.filter(|_| name.as_str() != local.node.as_str()) {
             add_whatsapp_role_problem(&mut out, name, p, link);
         }
+        // The decider's certificate of another node's machine; this node's
+        // own comes from its status file (`pending_at`, `step`), also while
+        // the decider cannot be reached.
+        if let Some(c) = o.report.operator.decider_certificate.filter(|_| name.as_str() != local.node.as_str()) {
+            add_decider_cert(&mut out, name, c, now, &cfg.texts.decider_certificate, link);
+        }
         if let Some(p) = &o.report.operator.copy_problem {
             let bound = crate::config::parse_duration(&cfg.first_copy_notice_after)?;
             if p.damaged || now.saturating_sub(p.since_wall) >= bound.as_millis() as i64 {
@@ -923,6 +999,9 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
     if let Some(problem) = whatsapp_role_problem(ws) {
         add_whatsapp_role_problem(&mut local_role, &local.node, problem, "/swarm");
     }
+    if let Some(c) = own_decider_cert(ws, now) {
+        add_decider_cert(&mut local_role, &local.node, c, now, &local.cfg.texts.decider_certificate, "/swarm");
+    }
     let Some(stored) = role::load(ws).map_err(anyhow::Error::msg)? else {
         return Ok(local_role);
     };
@@ -958,6 +1037,9 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     own_supervisor_problems(ws, local, &link, clock.wall_ms(), &mut due);
     if let Some(problem) = whatsapp_role_problem(ws) {
         add_whatsapp_role_problem(&mut due, &local.node, problem, &link);
+    }
+    if let Some(c) = own_decider_cert(ws, clock.wall_ms()) {
+        add_decider_cert(&mut due, &local.node, c, clock.wall_ms(), &local.cfg.texts.decider_certificate, &link);
     }
     superseded_problems(ws, local, Some(&a), &link, &mut due).await;
     // M3/M4: an owed notice of a closed return is removed only once the
@@ -2205,5 +2287,99 @@ mod whatsapp_role_problem_tests {
         db.close().await;
         std::fs::write(&file, r#"{"format":1,"cause":null,"at_wall":124}"#).unwrap();
         assert!(pending_at(root.path(), clock.wall_ms()).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod decider_cert_tests {
+    use super::*;
+    const DAY: i64 = 86_400_000;
+
+    fn status(ws: &Path, not_after: i64) {
+        std::fs::write(
+            ws.join("decider-cert-status.json"),
+            format!(r#"{{"format":1,"name":"decider.example.com","not_after_wall":{not_after},"checked_wall":1,"result":"renew-failed"}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_status_file_gives_a_problem_only_within_fourteen_days() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("decider-cert-status.json");
+        let now = 1_800_000_000_000;
+        assert_eq!(decider_cert_problem(&p, now), None, "no job on this machine");
+        status(d.path(), now + 15 * DAY);
+        assert_eq!(decider_cert_problem(&p, now), None, "15 days left");
+        status(d.path(), now + 14 * DAY);
+        assert_eq!(decider_cert_problem(&p, now), Some(wire::DeciderCertificate { not_after_wall: now + 14 * DAY }));
+        status(d.path(), now - DAY);
+        assert!(decider_cert_problem(&p, now).is_some(), "expired");
+        std::fs::write(&p, r#"{"format":2,"not_after_wall":1}"#).unwrap();
+        assert_eq!(decider_cert_problem(&p, now), None, "an unknown format");
+        std::fs::write(&p, "x".repeat(5000)).unwrap();
+        assert_eq!(decider_cert_problem(&p, now), None, "too large");
+    }
+
+    /// One needs-you line and one notice per delivered certificate, from
+    /// the local status file before any answer (the decider unreachable),
+    /// and from another node's report on the primary.
+    #[tokio::test]
+    async fn a_failed_renewal_is_one_line_and_one_notice() {
+        let (root, key, local, clock, mut answer) = super::tests::setup();
+        answer.observations.clear();
+        let now = clock.wall_ms();
+        status(root.path(), now + 10 * DAY);
+        let pending = pending_at(root.path(), now).await.unwrap();
+        assert_eq!(pending.len(), 1, "the local list without a decider answer: {pending:?}");
+        assert_eq!(pending[0].kind, "decider-cert");
+        assert_eq!(pending[0].key, format!("swarm:decider-cert:node-a:{}", now + 10 * DAY));
+        assert!(pending[0].text.contains("ends in 10 days"), "{}", pending[0].text);
+        // The needs-you list (its swarm source reads the same list now).
+        let real_now = chrono::Utc::now().timestamp_millis();
+        status(root.path(), real_now + 5 * DAY + 3_600_000);
+        let source = crate::needs_you::sources::SwarmProblems { workspace_root: root.path().to_path_buf() };
+        let lines = crate::needs_you::Source::pending(&source).await.unwrap();
+        assert_eq!(lines.len(), 1, "one needs-you line");
+        match &lines[0].pending {
+            crate::needs_you::Pending::Swarm { state } => assert!(state.contains("ends in 5 days"), "{state}"),
+            other => panic!("{other:?}"),
+        }
+        // The report carries it (to the primary, through the decider).
+        let status_now = local_status(root.path(), &local, &wire::NodeState { working: true, may_be_primary: true, why: vec![], copy: None }).await.unwrap();
+        assert_eq!(status_now.decider_certificate, Some(wire::DeciderCertificate { not_after_wall: real_now + 5 * DAY + 3_600_000 }));
+        status(root.path(), now + 10 * DAY);
+        super::tests::store(root.path(), &key, &clock, &answer);
+        for _ in 0..3 {
+            step(root.path(), &local, &clock).await.unwrap();
+        }
+        let db = crate::whatsapp_queue::open(root.path()).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_queue WHERE dedup_key = ?1")
+            .bind(&pending[0].key).fetch_one(&db).await.unwrap();
+        assert_eq!(count, 1, "one notice");
+        db.close().await;
+        // Renewed and delivered: the problem ends.
+        status(root.path(), now + 80 * DAY);
+        assert!(pending_at(root.path(), now).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_nodes_report_is_a_line_on_the_primary_and_its_own_is_not_counted_twice() {
+        let (_root, _key, local, clock, mut a) = super::tests::setup();
+        let now = clock.wall_ms();
+        let mut other = a.observations[0].clone();
+        other.report.node = "node-b".into();
+        other.problems.clear();
+        other.down_since_wall = None;
+        other.report.operator.return_id = None;
+        other.report.operator.decider_certificate = Some(wire::DeciderCertificate { not_after_wall: now - 1 });
+        a.nodes.push(wire::NodeKey { name: "node-b".into(), public_key: a.nodes[0].public_key.clone() });
+        a.observations[0].report.operator.decider_certificate = Some(wire::DeciderCertificate { not_after_wall: now + DAY });
+        a.observations.push(other);
+        let out = problems(&local, &a, now, "https://dash.example.test/swarm", &ReturnWaits::new()).unwrap();
+        let certs: Vec<_> = out.iter().filter(|p| p.kind == "decider-cert").collect();
+        assert_eq!(certs.len(), 1, "{certs:?}");
+        assert_eq!(certs[0].node, "node-b");
+        assert!(certs[0].text.contains("has expired") && certs[0].text.ends_with("https://dash.example.test/swarm"), "{}", certs[0].text);
     }
 }
