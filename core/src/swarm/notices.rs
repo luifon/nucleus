@@ -47,7 +47,7 @@ impl Default for Texts {
 pub const BLOCKED_TEXT: &str = "Nucleus needs you: {node}'s return waits for {count} decision(s) of yours ('nucleus swarm return list' shows them). {link}";
 pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has not finished after {bound}; it waits for {cause}, not for a decision of yours. {link}";
 pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone of {dbs} from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
-pub const DECIDER_CERT_TEXT: &str = "Nucleus needs you: the decider's certificate, which {node} renews and delivers, {when}; its renewal or delivery has failed. Check the certificate job's log on {node} (tools/deploy/README.md, The decider). {link}";
+pub const DECIDER_CERT_TEXT: &str = "Nucleus needs you: the decider's certificate {when} (seen by {node}); its renewal or delivery has failed. Check the certificate job on the machine that renews it (tools/deploy/README.md, The decider). {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
@@ -329,8 +329,65 @@ pub fn decider_cert_status_path(ws: &Path) -> Option<std::path::PathBuf> {
     Some(n::names_for(prefix.as_deref(), n::Os::Linux).decider_cert_status.into())
 }
 
+/// This node's decider certificate problem (review M5): the certificate
+/// the decider's front presented on this node's own connections
+/// (`decider_tls::SERVED_FILE`, written by the reporter from every report's
+/// connection and a daily bounded probe) decides whenever it ends within
+/// `wire::DECIDER_CERT_WARN_DAYS`, whatever the certificate machine says;
+/// otherwise the certificate job's status file on this machine counts
+/// while no served certificate was seen in the last two days.
 fn own_decider_cert(ws: &Path, now: i64) -> Option<wire::DeciderCertificate> {
+    let served = super::decider_tls::served(ws);
+    if let Some(s) = served.filter(|s| within_warning(s.not_after_wall, now)) {
+        return Some(wire::DeciderCertificate { not_after_wall: s.not_after_wall });
+    }
+    if served.is_some_and(|s| now.saturating_sub(s.seen_wall) < 2 * 86_400_000) {
+        return None;
+    }
     decider_cert_problem(&decider_cert_status_path(ws)?, now)
+}
+
+fn within_warning(not_after_wall: i64, now: i64) -> bool {
+    not_after_wall > 0 && not_after_wall <= now.saturating_add(wire::DECIDER_CERT_WARN_DAYS * 86_400_000)
+}
+
+/// A small file another user writes (review M4): opened without following
+/// a link and without blocking (a FIFO answers at once), accepted only as a
+/// regular file of at most `max` bytes that its group and others cannot
+/// write, owned by root or by the owner of its folder; read on its own
+/// thread within `limit` (a hung file system gives no answer, never a
+/// stalled caller).
+pub fn read_small_file(path: &Path, max: u64, limit: std::time::Duration) -> Option<Vec<u8>> {
+    let p = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("small-file-read".into())
+        .spawn(move || {
+            let _ = tx.send(read_small_file_now(&p, max));
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok().flatten()
+}
+
+fn read_small_file_now(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.mode() & 0o022 != 0 || meta.len() > max {
+        return None;
+    }
+    let folder_owner = std::fs::symlink_metadata(path.parent()?).ok()?.uid();
+    if meta.uid() != 0 && meta.uid() != folder_owner {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
 /// The decider's certificate problem of this machine: the certificate the
@@ -339,31 +396,29 @@ fn own_decider_cert(ws: &Path, now: i64) -> Option<wire::DeciderCertificate> {
 /// unreadable one gives none: `nucleus instance check` reads the served
 /// certificate itself.
 pub fn decider_cert_problem(path: &Path, now: i64) -> Option<wire::DeciderCertificate> {
-    use std::io::Read;
     #[derive(Deserialize)]
     struct Status {
         format: u32,
         not_after_wall: i64,
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(4097).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 4096 {
-        return None;
-    }
+    let bytes = read_small_file(path, 4096, std::time::Duration::from_secs(2))?;
     let status: Status = serde_json::from_slice(&bytes).ok()?;
-    (status.format == 1
-        && status.not_after_wall > 0
-        && status.not_after_wall <= now.saturating_add(wire::DECIDER_CERT_WARN_DAYS * 86_400_000))
-    .then_some(wire::DeciderCertificate { not_after_wall: status.not_after_wall })
+    (status.format == 1 && within_warning(status.not_after_wall, now))
+        .then_some(wire::DeciderCertificate { not_after_wall: status.not_after_wall })
 }
 
-/// One problem per delivered certificate (its end): a renewed certificate
-/// ends it, a later failing one is a new problem.
+const DECIDER_CERT_BUCKET: i64 = 30 * 86_400_000;
+
+/// One problem per certificate, whichever node reports it (review L4):
+/// the key is the 30-day period of its end, and only ends from 30 days ago
+/// to the warning bound count, so whoever writes a status file can raise at
+/// most a few distinct notices, never one per value. A renewed certificate
+/// ends the problem; a later failing one is a new problem.
 fn add_decider_cert(out: &mut Vec<Pending>, node: &str, c: wire::DeciderCertificate, now: i64, template: &str, link: &str) {
-    if !node_ok(node) || c.not_after_wall <= 0 {
+    if !node_ok(node) || !within_warning(c.not_after_wall, now) || c.not_after_wall < now.saturating_sub(DECIDER_CERT_BUCKET) {
         return;
     }
-    let key = format!("swarm:decider-cert:{node}:{}", c.not_after_wall);
+    let key = format!("swarm:decider-cert:{}", c.not_after_wall.div_euclid(DECIDER_CERT_BUCKET));
     if out.iter().any(|p| p.key == key) {
         return;
     }
@@ -2333,7 +2388,7 @@ mod decider_cert_tests {
         let pending = pending_at(root.path(), now).await.unwrap();
         assert_eq!(pending.len(), 1, "the local list without a decider answer: {pending:?}");
         assert_eq!(pending[0].kind, "decider-cert");
-        assert_eq!(pending[0].key, format!("swarm:decider-cert:node-a:{}", now + 10 * DAY));
+        assert_eq!(pending[0].key, format!("swarm:decider-cert:{}", (now + 10 * DAY).div_euclid(30 * DAY)));
         assert!(pending[0].text.contains("ends in 10 days"), "{}", pending[0].text);
         // The needs-you list (its swarm source reads the same list now).
         let real_now = chrono::Utc::now().timestamp_millis();
@@ -2361,6 +2416,79 @@ mod decider_cert_tests {
         // Renewed and delivered: the problem ends.
         status(root.path(), now + 80 * DAY);
         assert!(pending_at(root.path(), now).await.unwrap().is_empty());
+    }
+
+    /// Review M4: a FIFO, a link or a file others can write is no status
+    /// (and never a stalled reader).
+    #[test]
+    fn a_fifo_a_link_or_a_writable_status_file_is_refused_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("decider-cert-status.json");
+        let now = 1_800_000_000_000;
+        let fifo = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path in a fresh temporary folder.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let started = std::time::Instant::now();
+        assert_eq!(decider_cert_problem(&p, now), None, "a FIFO");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "the FIFO stalled the reader");
+        std::fs::remove_file(&p).unwrap();
+        let real = d.path().join("real.json");
+        std::fs::write(&real, format!(r#"{{"format":1,"not_after_wall":{}}}"#, now + DAY)).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(decider_cert_problem(&real, now).is_some(), "the regular file itself");
+        std::os::unix::fs::symlink(&real, &p).unwrap();
+        assert_eq!(decider_cert_problem(&p, now), None, "a link");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(decider_cert_problem(&real, now), None, "writable by others");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(decider_cert_problem(&real, now), None, "writable by its group");
+    }
+
+    fn served(ws: &Path, not_after: i64, seen: i64) {
+        let f = ws.join(super::super::decider_tls::SERVED_FILE);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, format!(r#"{{"format":1,"not_after_wall":{not_after},"seen_wall":{seen}}}"#)).unwrap();
+    }
+
+    /// Review M5: what the decider's front really serves decides, whatever
+    /// the certificate machine's status file says.
+    #[tokio::test]
+    async fn the_served_certificate_decides_whatever_the_status_file_says() {
+        let (root, _key, _local, clock, _answer) = super::tests::setup();
+        let now = clock.wall_ms();
+        // The status file says renewed and delivered; the front serves one
+        // that ends in 9 days (a rebuilt server, an old certificate).
+        status(root.path(), now + 80 * DAY);
+        served(root.path(), now + 9 * DAY, now - 60_000);
+        let p = pending_at(root.path(), now).await.unwrap();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.contains("ends in 9 days"), "{}", p[0].text);
+        // A node without any status file (not the certificate machine).
+        std::fs::remove_file(root.path().join("decider-cert-status.json")).unwrap();
+        assert_eq!(pending_at(root.path(), now).await.unwrap().len(), 1, "every node raises it");
+        // A fresh served certificate with time left: no line, even with a
+        // failing status file.
+        status(root.path(), now + 3 * DAY);
+        served(root.path(), now + 60 * DAY, now - 60_000);
+        assert!(pending_at(root.path(), now).await.unwrap().is_empty());
+        // Nothing seen for days: the status file counts again.
+        served(root.path(), now + 60 * DAY, now - 3 * DAY);
+        assert_eq!(pending_at(root.path(), now).await.unwrap().len(), 1);
+    }
+
+    /// Review L4: distinct values a status file writer chooses give one
+    /// problem per 30-day period, and ends long past give none.
+    #[test]
+    fn distinct_ends_do_not_flood_notices() {
+        let mut out = Vec::new();
+        let now = 1_800_000_000_000;
+        for i in 0..50 {
+            let c = wire::DeciderCertificate { not_after_wall: now - 40 * DAY + i * DAY / 2 };
+            add_decider_cert(&mut out, "node-a", c, now, DECIDER_CERT_TEXT, "/swarm");
+            add_decider_cert(&mut out, "node-b", c, now, DECIDER_CERT_TEXT, "/swarm");
+        }
+        assert!(out.len() <= 2, "{}", out.len());
     }
 
     #[test]

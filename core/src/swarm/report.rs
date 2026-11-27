@@ -107,12 +107,20 @@ pub trait Transport: Send + Sync {
 pub struct Http {
     client: reqwest::Client,
     url: String,
+    /// Review M5: where the certificate the decider's front presents on
+    /// each report's connection is recorded (`decider_tls::SERVED_FILE`).
+    served: Option<std::path::PathBuf>,
 }
 
 impl Http {
     pub fn new(url: &str, timeout: Duration) -> Result<Http> {
-        let client = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).no_proxy().build()?;
-        Ok(Http { client, url: format!("{}/v1/report", url.trim_end_matches('/')) })
+        let client = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).no_proxy().tls_info(true).build()?;
+        Ok(Http { client, url: format!("{}/v1/report", url.trim_end_matches('/')), served: None })
+    }
+    /// Record the served certificate of every report's connection in `ws`.
+    pub fn recording_served(mut self, ws: &Path) -> Http {
+        self.served = Some(ws.to_path_buf());
+        self
     }
 }
 
@@ -120,6 +128,9 @@ impl Http {
 impl Transport for Http {
     async fn send(&self, report: &Signed) -> Result<Signed, String> {
         let res = self.client.post(&self.url).json(report).send().await.map_err(|_| "decider-unreachable".to_string())?;
+        if let (Some(ws), Some(der)) = (&self.served, super::decider_tls::peer_der(&res)) {
+            super::decider_tls::record_served(ws, &der, swarm_proto::clock::wall_ms());
+        }
         if !res.status().is_success() {
             return Err(format!("decider-refused-{}", res.status().as_u16()));
         }
@@ -588,7 +599,7 @@ pub async fn run(ws: &Path) -> Result<()> {
             eprintln!("swarm report: warning: {}", super::supervisor_check::line(&local.node, &p.cause));
         }
     }
-    let transport = Http::new(&url, t.request_timeout)?;
+    let transport = Http::new(&url, t.request_timeout)?.recording_served(ws);
     let clock = swarm_proto::clock::SystemClock;
     // The peers for the outage path (S2b): without node clients no peer
     // answers, so no outage permit is ever held (the strict case).
@@ -629,6 +640,10 @@ pub async fn run(ws: &Path) -> Result<()> {
             supervisor_step = Some(tokio::task::spawn_blocking(move || super::supervisor_check::refresh(&w, swarm_proto::clock::wall_ms())));
         }
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
+        // Review M5: once a day, when no report's connection showed the
+        // decider's certificate (it no longer verifies), one bounded probe
+        // reads its end.
+        super::decider_tls::check_served_daily(ws, &url, t.request_timeout, swarm_proto::clock::wall_ms()).await;
         match r.round(net).await {
             Ok(Round::Stored { .. }) => {
                 log.write("the report", Ok(()));

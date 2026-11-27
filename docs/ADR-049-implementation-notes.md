@@ -16906,3 +16906,43 @@ the instruction to remove and install again. The status file moves to
 
 The push also compares what the decider's front serves with the local
 certificate (part of M5, below) and runs hourly.
+
+### M4, M5, L4: the node reads what is served, safely
+
+**M4.** `status.json` belongs to the pusher. `notices::read_small_file`
+opens it with `O_NOFOLLOW | O_NONBLOCK` (a link is refused, a FIFO answers
+at once), accepts only a regular file of at most 4096 bytes that group and
+others cannot write and that root or the owner of its folder owns, and
+reads it on its own thread within 2 s, so a hung file system cannot stall
+the reporter's worker. Tests: a FIFO (refused in under a second), a link, a
+file writable by others or by its group.
+
+**M5.** Every node now learns the certificate's end from the certificate
+the decider's front presents on its own connections: the reporter's HTTP
+client keeps the TLS information, and each report's response records the
+peer certificate's end in `memory/swarm/decider-cert-served.json`
+(`decider_tls::record_served`, rewritten at most hourly when unchanged).
+When no report's connection can show it (a certificate that no longer
+verifies), a daily probe bounded by the request timeout reads it with a
+client that accepts any certificate and sends only `GET /v1/health`
+(`check_served_daily`). Under 14 days the served end gives the one
+needs-you line and notice on every node, whatever the certificate machine
+says; the certificate machine's status file counts only while no served
+certificate was seen for two days. The text no longer says which node
+renews (`{node}` is the node that saw it). On the certificate machine the
+push compares the served leaf (`openssl s_client`, 20 s) with its own and
+delivers when they differ or the served one cannot be read, so a rebuilt
+public server or a machine back after a long absence is served again; the
+timer runs hourly. Tests: a served certificate of 9 days with a status file
+of 80 days gives the line (also on a node without any status file); a fresh
+served certificate with time left gives none even with a failing status
+file; the daily probe records a certificate its CA does not verify; the
+push delivers again to a front that serves nothing.
+
+**L4.** One problem per certificate for the whole swarm: the key is
+`swarm:decider-cert:<30-day period of the end>`, and only ends from 30 days
+ago up to the warning bound count. Whoever writes a status file can raise
+at most a few notices, not one per value (test: 100 values, at most 2).
+
+**L11 (probe).** The instance-check probe and the daily probe use
+`.no_proxy()`.

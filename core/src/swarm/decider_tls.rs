@@ -18,9 +18,74 @@ pub struct Probe {
     /// Whole days until the served certificate ends (negative after), when
     /// the certificate could be read.
     pub days_left: Option<i64>,
+    /// The served leaf certificate (DER), when it could be read.
+    pub served_der: Option<Vec<u8>>,
 }
 
 const DAY_MS: i64 = 86_400_000;
+
+/// The certificate the decider's front presented to this node (review M5),
+/// in `memory/`: written by the reporter from the connection of its reports
+/// and from a daily probe (`check_served_daily`), read by
+/// `swarm::notices`. Every node raises the line under the warning bound from
+/// what it is really served, whatever the certificate machine reports.
+pub const SERVED_FILE: &str = "memory/swarm/decider-cert-served.json";
+
+/// What `SERVED_FILE` holds: the end of the served certificate and when it
+/// was seen (Unix ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Served {
+    pub not_after_wall: i64,
+    pub seen_wall: i64,
+}
+
+/// Record a certificate seen on a connection to the decider (DER of the
+/// peer's leaf). Unchanged ends are rewritten at most once an hour.
+pub fn record_served(ws: &std::path::Path, der: &[u8], now_ms: i64) {
+    let Some(not_after_wall) = der_not_after(der) else { return };
+    if served(ws).is_some_and(|s| s.not_after_wall == not_after_wall && now_ms.saturating_sub(s.seen_wall) < 3_600_000) {
+        return;
+    }
+    let v = serde_json::json!({ "format": 1, "not_after_wall": not_after_wall, "seen_wall": now_ms });
+    let path = ws.join(SERVED_FILE);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = super::role::write_private(&path, v.to_string().as_bytes());
+}
+
+/// The recorded served certificate, if any (read as the status file is:
+/// no link, no FIFO, small, bounded in time).
+pub fn served(ws: &std::path::Path) -> Option<Served> {
+    #[derive(serde::Deserialize)]
+    struct F {
+        format: u32,
+        not_after_wall: i64,
+        seen_wall: i64,
+    }
+    let b = super::notices::read_small_file(&ws.join(SERVED_FILE), 4096, Duration::from_secs(2))?;
+    let f: F = serde_json::from_slice(&b).ok()?;
+    (f.format == 1 && f.not_after_wall > 0).then_some(Served { not_after_wall: f.not_after_wall, seen_wall: f.seen_wall })
+}
+
+/// The peer certificate of a response's connection, DER.
+pub fn peer_der(r: &reqwest::Response) -> Option<Vec<u8>> {
+    r.extensions().get::<reqwest::tls::TlsInfo>().and_then(|t| t.peer_certificate()).map(<[u8]>::to_vec)
+}
+
+/// The daily check of the served certificate (review M5), for the case the
+/// reports cannot read it (the certificate no longer verifies: no report
+/// connection completes): one probe, bounded by `timeout`, when nothing was
+/// recorded for a day. Only for an https URL.
+pub async fn check_served_daily(ws: &std::path::Path, url: &str, timeout: Duration, now_ms: i64) {
+    if !url.trim().starts_with("https://") || served(ws).is_some_and(|s| now_ms.saturating_sub(s.seen_wall) < DAY_MS) {
+        return;
+    }
+    let p = tokio::time::timeout(timeout * 2 + Duration::from_secs(1), probe(url, None, timeout, now_ms)).await;
+    if let Ok(Probe { served_der: Some(der), .. }) = p {
+        record_served(ws, &der, now_ms);
+    }
+}
 
 /// Probe `url` (the decider's base URL): its `/v1/health` route with the
 /// system's trust roots (and `extra_root`, for tests). When the certificate
@@ -30,7 +95,8 @@ pub async fn probe(url: &str, extra_root: Option<reqwest::Certificate>, timeout:
     let health = format!("{}/v1/health", url.trim().trim_end_matches('/'));
     let https = url.trim().starts_with("https://");
     let client = |accept_any: bool| {
-        let mut b = reqwest::Client::builder().timeout(timeout).tls_info(true).redirect(reqwest::redirect::Policy::none());
+        // No proxy (review L11): the probe goes straight to the decider.
+        let mut b = reqwest::Client::builder().timeout(timeout).tls_info(true).no_proxy().redirect(reqwest::redirect::Policy::none());
         if let Some(c) = extra_root.clone() {
             b = b.add_root_certificate(c);
         }
@@ -39,31 +105,28 @@ pub async fn probe(url: &str, extra_root: Option<reqwest::Certificate>, timeout:
         }
         b.build()
     };
-    let days = |r: &reqwest::Response| {
-        r.extensions()
-            .get::<reqwest::tls::TlsInfo>()
-            .and_then(|t| t.peer_certificate())
-            .and_then(der_not_after)
-            .map(|end| (end - now_ms).div_euclid(DAY_MS))
-    };
+    let days = |der: &Option<Vec<u8>>| der.as_deref().and_then(der_not_after).map(|end| (end - now_ms).div_euclid(DAY_MS));
     let first = match client(false) {
         Ok(c) => c.get(&health).send().await,
-        Err(e) => return Probe { reachable: Err(format!("no HTTP client: {e}")), days_left: None },
+        Err(e) => return Probe { reachable: Err(format!("no HTTP client: {e}")), days_left: None, served_der: None },
     };
     match first {
-        Ok(r) if r.status().is_success() => Probe { reachable: Ok(()), days_left: days(&r) },
-        Ok(r) => Probe { reachable: Err(format!("the health route answered {}", r.status())), days_left: days(&r) },
+        Ok(r) => {
+            let der = peer_der(&r);
+            let reachable = if r.status().is_success() { Ok(()) } else { Err(format!("the health route answered {}", r.status())) };
+            Probe { reachable, days_left: days(&der), served_der: der }
+        }
         Err(e) => {
             let why = format!("{}", error_chain(&e));
-            let mut days_left = None;
+            let mut der = None;
             if https {
                 if let Ok(c) = client(true) {
                     if let Ok(r) = c.get(&health).send().await {
-                        days_left = days(&r);
+                        der = peer_der(&r);
                     }
                 }
             }
-            Probe { reachable: Err(why), days_left }
+            Probe { reachable: Err(why), days_left: days(&der), served_der: der }
         }
     }
 }
@@ -298,6 +361,29 @@ mod tests {
         assert!(r.detail.contains("NOT reachable"), "{}", r.detail);
     }
 
+    /// Review M5: the daily check records the served certificate's end even
+    /// when it does not verify (no report's connection can then see it).
+    #[tokio::test]
+    async fn the_daily_check_records_what_the_front_serves() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let (_ca, leaf, key) = certs(now + 5 * DAY_MS);
+        let port = serve(&leaf, &key).await;
+        let ws = tempfile::tempdir().unwrap();
+        let url = format!("https://localhost:{port}");
+        check_served_daily(ws.path(), &url, Duration::from_secs(5), now).await;
+        let s = served(ws.path()).expect("recorded");
+        assert_eq!(date(s.not_after_wall), date(now + 5 * DAY_MS));
+        assert_eq!(s.seen_wall, now);
+        // Seen within the day: no second probe (the record is unchanged).
+        check_served_daily(ws.path(), &url, Duration::from_secs(5), now + 3_600_000).await;
+        assert_eq!(served(ws.path()).unwrap().seen_wall, now);
+        // Not https: never probed.
+        let other = tempfile::tempdir().unwrap();
+        check_served_daily(other.path(), "http://127.0.0.1:1", Duration::from_secs(1), now).await;
+        assert!(served(other.path()).is_none());
+    }
+
     #[tokio::test]
     async fn a_certificate_with_time_left_is_no_warning() {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
@@ -314,7 +400,7 @@ mod tests {
     #[test]
     fn no_row_when_the_swarm_is_off() {
         let mut report = crate::instance::Report { test: false, actions: vec![], paths: vec![], states: vec![], warnings: vec![] };
-        let p = Probe { reachable: Ok(()), days_left: Some(3) };
+        let p = Probe { reachable: Ok(()), days_left: Some(3), served_der: None };
         push_row(&mut report, false, &Ok("https://decider.example.com:8443".into()), Some(&p));
         assert!(report.states.is_empty() && report.warnings.is_empty());
         push_row(&mut report, true, &Ok("https://decider.example.com:8443".into()), Some(&p));
@@ -328,11 +414,11 @@ mod tests {
         let (r, w) = row(&Err("NUCLEUS_DECIDER_URL is not set".into()), None);
         assert!(r.waiting && r.detail.contains("NUCLEUS_DECIDER_URL"));
         assert_eq!(w, None);
-        let p = Probe { reachable: Ok(()), days_left: None };
+        let p = Probe { reachable: Ok(()), days_left: None, served_der: None };
         let (r, w) = row(&Ok("http://127.0.0.1:7390".into()), Some(&p));
         assert_eq!(r.detail, "not https (a test decider only), reachable");
         assert_eq!(w, None);
-        let p = Probe { reachable: Err("connection refused".into()), days_left: Some(-2) };
+        let p = Probe { reachable: Err("connection refused".into()), days_left: Some(-2), served_der: None };
         let (r, w) = row(&Ok("https://decider.example.com:8443".into()), Some(&p));
         assert!(r.detail.contains("EXPIRED") && r.waiting);
         assert!(w.unwrap().contains("has expired"));
