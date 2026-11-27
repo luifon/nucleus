@@ -1,0 +1,51 @@
+# The decider (ADR-049 §2.2) as a systemd system unit on the public server,
+# installed by tools/deploy/setup-decider.sh, which substitutes the
+# placeholders with this instance's names (`nucleus instance names`):
+#   __DEC_USER__   the decider's system user (nucleus-decider)
+#   __DEC_LIB__    its root-owned program folder (/usr/local/lib/nucleus-decider)
+#   __DEC_ETC__    its root-owned settings folder (/etc/nucleus-decider)
+#   __DEC_STATE__  its state folder, the only one it writes (/var/lib/nucleus-decider)
+# It listens on a loopback address only (the settings' `listen`); its own TLS
+# front (__DEC_USER__-tls.service) terminates HTTPS on the operator's port.
+
+[Unit]
+Description=Nucleus decider (ADR-049)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__DEC_USER__
+Group=__DEC_USER__
+WorkingDirectory=__DEC_STATE__
+ExecStart=__DEC_LIB__/nucleus-decider serve --config __DEC_ETC__/decider.toml
+Restart=on-failure
+RestartSec=2
+# The state file is written with a flush before every answer; give a stop
+# time to finish one.
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=__DEC_STATE__
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

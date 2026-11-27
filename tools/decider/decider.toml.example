@@ -1,6 +1,10 @@
 # The decider's settings (ADR-049 §2.2, package S1). On the public machine the
-# real file is /etc/nucleus-decider/decider.toml, owned by root and readable
-# by the decider's user (tools/decider/install.sh). Names and keys below are
+# real file is /etc/<base>/decider.toml (nucleus-decider for the live
+# instance), owned by root and readable by the decider's user; it is
+# installed by tools/deploy/setup-decider.sh. Print this template for an
+# instance with `tools/deploy/setup-decider.sh --print-config-template`,
+# which fills __DEC_STATE__ (the decider's state folder, /var/lib/<base>)
+# and the instance kind. Replace the node names and keys below, which are
 # invented placeholders.
 
 # "test" for the test swarm's decider, "live" for the live one. Answers are
@@ -8,13 +12,15 @@
 # decider refuses that node's reports.
 instance = "test"
 
-# A live decider listens on loopback only, behind the reverse proxy that
-# terminates HTTPS. A test decider may listen on a private address.
+# The decider listens on loopback only, behind its own TLS front (which
+# setup-decider.sh points at this address). A test decider run by hand may
+# listen on a private address; installed, it listens on loopback too.
 listen = "127.0.0.1:7390"
 
-state_file = "/var/lib/nucleus-decider/state.json"
+# Both files must be in __DEC_STATE__, the only folder the decider writes.
+state_file = "__DEC_STATE__/state.json"
 # Created by `nucleus-decider keygen` as the decider's user, mode 0600.
-key_file = "/var/lib/nucleus-decider/decider.key"
+key_file = "__DEC_STATE__/decider.key"
 
 # The ordered list of nodes that can be primary (§2.1: "The operator keeps
 # one ordered list"), first is preferred. A change takes effect only after the
@@ -42,7 +48,7 @@ grace = "2s"
 # out. Read but not used before S13.
 no_primary_after = "10m"
 
-# Request limits.
+# Request limits. The TLS front limits request bodies to max_body_bytes too.
 # A signed request whose wall-clock time differs from the decider's by more
 # than this is refused (replay window).
 replay_window = "60s"

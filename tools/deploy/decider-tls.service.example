@@ -1,0 +1,59 @@
+# The decider's own TLS front on the public server: a second web server
+# process (Caddy, given by path to tools/deploy/setup-decider.sh, which
+# copies it root-owned into __TLS_LIB__) under its own system user. It
+# listens only on the operator's port, serves the one certificate the
+# certificate job delivers, and forwards to the decider's loopback port. It
+# shares nothing with the server's other web server: no port, no
+# configuration, no data folder, no admin endpoint (its admin endpoint is a
+# Unix socket in its own runtime folder, used only by `systemctl reload`).
+# Placeholders (substituted by the script):
+#   __TLS_USER__ __TLS_LIB__ __TLS_ETC__ __TLS_STATE_NAME__ __TLS_RUN_NAME__
+
+[Unit]
+Description=Nucleus decider TLS front (ADR-049)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=__TLS_USER__
+Group=__TLS_USER__
+Environment=HOME=/var/lib/__TLS_STATE_NAME__
+Environment=XDG_DATA_HOME=/var/lib/__TLS_STATE_NAME__
+Environment=XDG_CONFIG_HOME=/var/lib/__TLS_STATE_NAME__
+ExecStart=__TLS_LIB__/caddy run --config __TLS_ETC__/Caddyfile --adapter caddyfile
+# --force: the same configuration with a new certificate file is reloaded.
+ExecReload=__TLS_LIB__/caddy reload --config __TLS_ETC__/Caddyfile --adapter caddyfile --address unix//run/__TLS_RUN_NAME__/admin.sock --force
+StateDirectory=__TLS_STATE_NAME__
+StateDirectoryMode=0700
+RuntimeDirectory=__TLS_RUN_NAME__
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+LimitNOFILE=8192
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/__TLS_STATE_NAME__ /run/__TLS_RUN_NAME__
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# The port is 1024 or above (the script refuses lower ones): no capability.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

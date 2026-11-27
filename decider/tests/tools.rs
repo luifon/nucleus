@@ -44,58 +44,53 @@ fn the_decider_does_not_depend_on_nucleus_core() {
     }
 }
 
-/// The install script is never run by a test with --apply; its dry run
-/// prints every step and changes nothing.
-#[test]
-fn the_install_script_dry_run_prints_the_steps() {
-    let d = tempfile::tempdir().unwrap();
-    let bin = d.path().join("nucleus-decider");
-    std::fs::write(&bin, "binary").unwrap();
-    let out = std::process::Command::new("bash")
-        .arg(tools().join("install.sh"))
-        .args(["--binary", bin.to_str().unwrap(), "--config"])
-        .arg(tools().join("decider.toml.example"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let text = String::from_utf8_lossy(&out.stdout);
-    for want in [
-        "would run: useradd --system",
-        "would run: install -o root -g root -m 0755",
-        "/etc/nucleus-decider/decider.toml",
-        "would run: install -d -o nucleus-decider -g nucleus-decider -m 0700 /var/lib/nucleus-decider",
-        "keygen --config",
-        "init --config",
-        "/etc/systemd/system/nucleus-decider.service",
-        "would run: systemctl enable --now nucleus-decider",
-        "does not change the proxy",
-    ] {
-        assert!(text.contains(want), "missing {want:?} in:\n{text}");
-    }
-    assert!(!text.contains("+ "), "nothing ran");
-    // --apply without root is refused before any step.
-    // SAFETY: getuid has no preconditions.
-    if unsafe { libc_getuid() } != 0 {
-        let out = std::process::Command::new("bash")
-            .arg(tools().join("install.sh"))
-            .args(["--apply", "--binary", bin.to_str().unwrap(), "--config"])
-            .arg(tools().join("decider.toml.example"))
-            .output()
-            .unwrap();
-        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("needs root"));
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("+ "));
-    }
+fn deploy() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/deploy")
 }
 
-extern "C" {
-    #[link_name = "getuid"]
-    fn libc_getuid() -> u32;
-}
-
+/// The unit tools/deploy/setup-decider.sh installs: its own user, only its
+/// state folder writable, hardened.
 #[test]
 fn the_unit_runs_as_its_own_user_on_loopback() {
-    let unit = std::fs::read_to_string(tools().join("nucleus-decider.service.example")).unwrap();
-    for want in ["User=nucleus-decider", "ReadWritePaths=/var/lib/nucleus-decider", "NoNewPrivileges=yes", "ExecStart=/usr/local/bin/nucleus-decider serve"] {
+    let unit = std::fs::read_to_string(deploy().join("decider.service.example")).unwrap();
+    for want in [
+        "User=__DEC_USER__",
+        "ReadWritePaths=__DEC_STATE__",
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "ProtectSystem=strict",
+        "Restart=on-failure",
+        "ExecStart=__DEC_LIB__/nucleus-decider serve --config __DEC_ETC__/decider.toml",
+    ] {
         assert!(unit.contains(want), "{want}");
     }
+}
+
+/// The TLS front forwards exactly the decider's routes: every route of the
+/// router is in the front's configuration, and the front names no other.
+#[test]
+fn the_front_allows_exactly_the_deciders_routes() {
+    let server = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs")).unwrap();
+    let routes: Vec<&str> = server
+        .split(".route(\"")
+        .skip(1)
+        .map(|r| r.split('"').next().unwrap())
+        .collect();
+    assert_eq!(routes.len(), 4, "{routes:?}");
+    let front = std::fs::read_to_string(deploy().join("decider-tls.Caddyfile.example")).unwrap();
+    let named: Vec<&str> = front
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("path "))
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    let mut a = routes.clone();
+    let mut b = named.clone();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    for no in ["auto_https off", "admin unix/", "max_size __MAX_BODY__"] {
+        assert!(front.contains(no), "{no}");
+    }
+    assert!(!front.lines().any(|l| l.trim_start().starts_with("log")), "no access log");
 }

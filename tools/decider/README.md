@@ -11,10 +11,16 @@ notes ("Package S1: the decider").
 
 - `decider.toml.example`: the settings (instance kind, listen address, the
   ordered list with each node's public key, the timing values, the request
-  limits). The real file is `/etc/nucleus-decider/decider.toml`.
-- `nucleus-decider.service.example`: the systemd system unit, run as the
-  `nucleus-decider` user, writable only `/var/lib/nucleus-decider`.
-- `install.sh`: prints the install steps (`--apply` runs them as root).
+  limits). The real file is `/etc/nucleus-decider/decider.toml`
+  (`/etc/<prefix>-decider/` for a test instance);
+  `tools/deploy/setup-decider.sh --print-config-template` prints it with this
+  instance's paths.
+
+The installation on the public server (the decider's own user and hardened
+unit, its own TLS front on the operator's port, the receiver of its
+certificate) and the certificate job on the machine with the DNS token are
+`tools/deploy/setup-decider.sh` and `tools/deploy/setup-decider-cert.sh`;
+`tools/deploy/README.md`, "The decider", gives the order of the steps.
 
 ## What it holds
 
@@ -26,13 +32,16 @@ number, the history of changes). Reports are kept in memory only. Logs (the
 journal): one line per change of what it names, one line per refused
 request with its reason word; no addresses and no request bodies.
 
-## The reverse proxy
+## The TLS front
 
-Turn the proxy's access log off for the decider's hostname: it would record
-the nodes' public addresses and report times, which the decider itself does
-not keep. Set a request rate limit on the proxy for that hostname too (the
-decider limits each node after the signature check; a flood of unsigned
-requests is the proxy's to limit).
+The decider has its own TLS front (a second Caddy process, never the
+server's own web server). It has no access log: it would record the nodes'
+public addresses and report times, which the decider itself does not keep.
+It forwards only the decider's routes, with the decider's body limit. Caddy
+has no request rate limit of its own: the decider limits each node after
+the signature check; a flood of unsigned requests is the firewall's to
+limit (allow the front's port only from where the nodes connect, when that
+is known).
 
 ## Commands
 
@@ -57,5 +66,6 @@ answer with a lower term than it has seen.
 ## A test decider
 
 For a test swarm: `instance = "test"`, its own key and port, started by
-hand (`nucleus-decider serve --config <test file>`) or in-process by the
-tests. Nothing in this folder is installed by any Nucleus command.
+hand (`nucleus-decider serve --config <test file>`), in-process by the
+tests, or installed beside the live one with a test prefix
+(`NUCLEUS_LAUNCHD_PREFIX`, `tools/deploy/setup-decider.sh`).

@@ -1,0 +1,59 @@
+# The decider's TLS front (ADR-049; tools/deploy/setup-decider.sh renders
+# this file into __TLS_ETC__/Caddyfile). Placeholders:
+#   __NAME__          the decider's public name (the nodes' NUCLEUS_DECIDER_URL host)
+#   __PORT__          the operator's port (not 80 or 443: those belong to the
+#                     server's own web server, which this front never touches)
+#   __CERT__ __KEY__  the delivered certificate and key (root-owned, readable
+#                     by this front's user only)
+#   __UPSTREAM__      the decider's loopback address (its settings' `listen`)
+#   __MAX_BODY__      the largest request body (the decider's max_body_bytes)
+#   __ADMIN__         this front's admin socket (its own runtime folder)
+{
+	# Only a Unix socket in the front's own runtime folder; no TCP admin port.
+	admin unix/__ADMIN__
+	# No automatic certificates and no listener on 80 or 443: the
+	# certificate is delivered from another machine (setup-decider-cert.sh).
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 10s
+			write 30s
+			idle 2m
+		}
+		max_header_size 16KB
+	}
+}
+
+https://__NAME__:__PORT__ {
+	tls __CERT__ __KEY__
+
+	# No access log (no `log` directive): it would record the nodes' public
+	# addresses and report times, which the decider itself does not keep
+	# (tools/decider/README.md). Caddy's own log never holds request bodies.
+
+	request_body {
+		max_size __MAX_BODY__
+	}
+
+	# Only what the decider's routes need (decider/src/server.rs).
+	@signed {
+		method POST
+		path /v1/report /v1/history /v1/push-subscription
+	}
+	@health {
+		method GET HEAD
+		path /v1/health
+	}
+	handle @signed {
+		reverse_proxy __UPSTREAM__
+	}
+	handle @health {
+		reverse_proxy __UPSTREAM__
+	}
+	handle {
+		respond 404
+	}
+}

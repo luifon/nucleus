@@ -1,0 +1,14 @@
+# Watches the inbox of the decider's certificate receiver (the forced
+# command of the delivery key, run as __IN_USER__) and starts the root
+# installer (__IN_UNIT__.service) when a certificate arrives. Installed by
+# tools/deploy/setup-decider.sh.
+
+[Unit]
+Description=Nucleus decider certificate inbox (ADR-049)
+
+[Path]
+PathChanged=__IN_HOME__/inbox/bundle.pem
+Unit=__IN_UNIT__.service
+
+[Install]
+WantedBy=multi-user.target

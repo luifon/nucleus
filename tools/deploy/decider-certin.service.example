@@ -1,0 +1,18 @@
+# Installs a delivered certificate for the decider's TLS front, as root:
+# validates the inbox's bundle again (it never trusts the receiving user),
+# writes the certificate and key under __TLS_ETC__/tls (root-owned, readable
+# by __TLS_USER__ only) by rename, reloads only __TLS_UNIT__ (or starts it,
+# the first time), puts the previous pair back when the reload fails, and
+# writes the result for the receiver. Started by __IN_UNIT__.path.
+
+[Unit]
+Description=Nucleus decider certificate installer (ADR-049)
+
+[Service]
+Type=oneshot
+ExecStart=__DEC_LIB__/decider-cert-in install --inbox __IN_HOME__/inbox --result __IN_HOME__/result --tls-dir __TLS_ETC__/tls --group __TLS_USER__ --name __NAME__ --unit __TLS_UNIT__
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
