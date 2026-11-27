@@ -69,13 +69,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             // A refused nucleus.toml (a broken rule of the table of models,
             // ADR-049 C2, or any other setting) is a finding of the check:
             // printed with its rule's text, exit 1.
-            let report = match crate::instance::check() {
+            let mut report = match crate::instance::check() {
                 Ok(r) => r,
                 Err(e) => {
                     println!("{}", settings_refused(&e));
                     std::process::exit(1);
                 }
             };
+            // The decider's URL, reachability and certificate (only with
+            // the swarm on; a network probe, so not part of the start gate).
+            crate::swarm::decider_tls::add_to(&mut report).await;
             print!("{}", report.render());
             if !report.passes() {
                 std::process::exit(1);

@@ -81,4 +81,5 @@ mod s11_tests;
 mod s9_tests;
 
 pub mod notices;
+pub mod decider_tls;
 pub mod push;
