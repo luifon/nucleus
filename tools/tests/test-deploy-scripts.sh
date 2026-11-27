@@ -1172,6 +1172,9 @@ check_live_decider() {
   assert_contains "$unit" "ReadWritePaths=/var/lib/nucleus-decider"
   assert_not_contains "$unit" "nucleus-instance"
   assert_contains "$(cat "$BOX/sys/etc/systemd/system/nucleus-decider-certin.service" 2>/dev/null)" "--name decider.example.com --unit nucleus-decider-tls.service"
+  # The root installer may write only the front's certificate folder and the result.
+  assert_contains "$(cat "$BOX/sys/etc/systemd/system/nucleus-decider-certin.service" 2>/dev/null)" "ReadWritePaths=/etc/nucleus-decider-tls/tls /var/lib/nucleus-decider-certin/result"
+  assert_contains "$(cat "$BOX/sys/etc/systemd/system/nucleus-decider-certin.service" 2>/dev/null)" "ProtectSystem=strict"
 }
 test_case "decider setup --apply can be repeated after a failure at every step (live names)"
 new_box; decider_fakes; decider_config /var/lib/nucleus-decider

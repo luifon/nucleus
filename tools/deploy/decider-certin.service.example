@@ -15,4 +15,6 @@ UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
-ProtectSystem=full
+# Writable: only the front's certificate folder and the result folder.
+ProtectSystem=strict
+ReadWritePaths=__TLS_ETC__/tls __IN_HOME__/result

@@ -140,6 +140,7 @@ pub const SITES: &[Site] = &[
     s("core/src/swarm/forward.rs", "Command::new(exe)", 1, OWN_BINARY),
     s("core/src/swarm/report.rs", "TcpStream::connect(", 1, Reason("(a) the reporter's internet probe, part of its report")),
     s("core/src/swarm/report.rs", "reqwest::Client::builder(", 1, Reason("(a) the reporter's request to the decider")),
+    s("core/src/swarm/decider_tls.rs", "reqwest::Client::builder(", 1, Reason("(a) nucleus instance check's GET of the decider's health route, which sends no state")),
     s("core/src/tasks.rs", "Command::new(\"ps\")", 1, PS),
     s("core/src/tasks.rs", "Command::new(\"tmux\")", 2, TMUX),
     s("core/src/tasks.rs", "Command::new(&args[0])", 1, Local("systemd-run --user --scope: the task worker's transient scope in this user's own service manager, which then executes this Nucleus binary (first-run review M3)")),
