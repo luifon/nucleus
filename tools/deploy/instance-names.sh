@@ -11,7 +11,7 @@
 #   INSTANCE_DEFAULT  1 for the default prefix, else empty
 #   NAME_BASE UNIT_PREFIX NODE_LIB NODE_ETC NODE_USER_UNIT NODE_LABEL
 #   SIGNER_USER SIGNER_LIB SIGNER_ETC SIGNER_STATE SIGNER_SOCKET SIGNER_KEY
-#   SIGNER_UNIT SIGNER_LABEL
+#   SIGNER_UNIT SIGNER_LABEL DECIDER_BASE DECIDER_UNIT DECIDER_CERT_STATUS
 # and returns 1, with the reason on stderr, when the names are refused (a
 # test instance with a missing or invalid prefix, or names that exist on the
 # machine without its install marker). It never falls back to the live names
@@ -39,6 +39,8 @@ _instance_live_defaults() {  # <os>
     SIGNER_SOCKET=/run/nucleus-signer/signer.sock SIGNER_UNIT=/etc/systemd/system/nucleus-signer.service
   fi
   SIGNER_KEY="$SIGNER_STATE/node-key.pk8"
+  DECIDER_BASE=nucleus-decider DECIDER_UNIT=nucleus-decider
+  DECIDER_CERT_STATUS=/var/lib/nucleus-decider-cert/status.json
 }
 
 instance_names() {  # <root> [os]
@@ -81,11 +83,12 @@ instance_names() {  # <root> [os]
       NODE_LIB) NODE_LIB="$v" ;; NODE_ETC) NODE_ETC="$v" ;; NODE_USER_UNIT) NODE_USER_UNIT="$v" ;; NODE_LABEL) NODE_LABEL="$v" ;;
       SIGNER_USER) SIGNER_USER="$v" ;; SIGNER_LIB) SIGNER_LIB="$v" ;; SIGNER_ETC) SIGNER_ETC="$v" ;; SIGNER_STATE) SIGNER_STATE="$v" ;;
       SIGNER_SOCKET) SIGNER_SOCKET="$v" ;; SIGNER_KEY) SIGNER_KEY="$v" ;; SIGNER_UNIT) SIGNER_UNIT="$v" ;; SIGNER_LABEL) SIGNER_LABEL="$v" ;;
+      DECIDER_BASE) DECIDER_BASE="$v" ;; DECIDER_UNIT) DECIDER_UNIT="$v" ;; DECIDER_CERT_STATUS) DECIDER_CERT_STATUS="$v" ;;
       *) echo "instance names: unknown key $k" >&2; return 1 ;;
     esac
     keys=$((keys + 1))
   done <<< "$out"
-  [ "$keys" = 16 ] || { echo "instance names: incomplete answer ($keys of 16 names)" >&2; return 1; }
+  [ "$keys" = 19 ] || { echo "instance names: incomplete answer ($keys of 19 names)" >&2; return 1; }
   case "$INSTANCE_KIND" in test|live) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
   if [ "$INSTANCE_PREFIX" = dev.nucleus ]; then INSTANCE_DEFAULT=1; else INSTANCE_DEFAULT=""; fi
   return 0

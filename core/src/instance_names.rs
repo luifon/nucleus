@@ -81,6 +81,18 @@ pub struct Names {
     /// The systemd system unit (Linux) or the LaunchDaemon plist path (macOS).
     pub signer_unit: String,
     pub signer_label: String,
+    /// The decider's folder base on the public machine (`nucleus-decider`,
+    /// else `<prefix>-decider`): `/usr/local/lib/<base>`, `/etc/<base>`,
+    /// `/var/lib/<base>`; its TLS front, receiver and certificate job add a
+    /// fixed suffix (`tools/deploy/setup-decider.sh`).
+    pub decider_base: String,
+    /// The decider's account and unit base (`nucleus-decider`, else the
+    /// unit prefix with `-decider`).
+    pub decider_unit: String,
+    /// The status file the decider's certificate job writes on the machine
+    /// that issues the certificate, read by that node's reporter
+    /// (`swarm::notices`).
+    pub decider_cert_status: String,
 }
 
 impl Names {
@@ -105,6 +117,9 @@ impl Names {
             ("SIGNER_KEY", &self.signer_key),
             ("SIGNER_UNIT", &self.signer_unit),
             ("SIGNER_LABEL", &self.signer_label),
+            ("DECIDER_BASE", &self.decider_base),
+            ("DECIDER_UNIT", &self.decider_unit),
+            ("DECIDER_CERT_STATUS", &self.decider_cert_status),
         ];
         rows.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
     }
@@ -123,6 +138,8 @@ impl Names {
             ("label", &self.signer_label),
             ("label", &self.node_label),
             ("unit", &self.node_user_unit),
+            ("folder", &self.decider_base),
+            ("user", &self.decider_unit),
         ]
     }
 }
@@ -157,7 +174,11 @@ pub fn names_for(prefix: Option<&str>, os: Os) -> Names {
             format!("/Library/LaunchDaemons/{prefix}.signer.plist"),
         ),
     };
+    let decider_base = format!("{base}-decider");
     Names {
+        decider_cert_status: format!("/var/lib/{decider_base}-cert/status.json"),
+        decider_unit: format!("{unit}-decider"),
+        decider_base,
         name_base: base,
         unit_prefix: unit.clone(),
         node_lib: format!("/usr/local/lib/{node}"),
@@ -413,6 +434,20 @@ mod tests {
         assert_eq!(m.signer_socket, "/var/db/nucleus-signer-run/signer.sock");
         assert_eq!(m.signer_unit, "/Library/LaunchDaemons/dev.nucleus.signer.plist");
         assert_eq!(m.signer_label, "dev.nucleus.signer");
+    }
+
+    /// The decider's installation (tools/deploy/setup-decider.sh): the live
+    /// names, and a test prefix's own.
+    #[test]
+    fn the_decider_names_of_the_live_and_a_test_instance() {
+        let l = names_for(None, Os::Linux);
+        assert_eq!((l.decider_base.as_str(), l.decider_unit.as_str()), ("nucleus-decider", "nucleus-decider"));
+        assert_eq!(l.decider_cert_status, "/var/lib/nucleus-decider-cert/status.json");
+        let t = names_for(Some("test.copy"), Os::Linux);
+        assert_eq!((t.decider_base.as_str(), t.decider_unit.as_str()), ("test.copy-decider", "test-copy-decider"));
+        assert_eq!(t.decider_cert_status, "/var/lib/test.copy-decider-cert/status.json");
+        assert!(t.shell_lines("test").contains("DECIDER_UNIT=test-copy-decider\n"));
+        assert_eq!(t.shell_lines("test").lines().count(), 19, "tools/deploy/instance-names.sh reads 19 keys");
     }
 
     #[test]
