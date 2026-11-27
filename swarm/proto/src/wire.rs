@@ -824,11 +824,13 @@ pub struct OperatorStatus {
     pub whatsapp_role_problem: Option<WhatsAppRoleProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_problem: Option<CopyProblem>,
-    /// The decider's certificate, as delivered by the certificate job on
-    /// this node's machine (`tools/deploy/setup-decider-cert.sh`), when it
-    /// has [`DECIDER_CERT_WARN_DAYS`] days or less left: its renewal or
-    /// delivery has failed. Absent otherwise, and in reports of older builds
-    /// (an older reader ignores it).
+    /// The decider's certificate, when it has [`DECIDER_CERT_WARN_DAYS`]
+    /// days or less left: as the decider's front served it on this node's
+    /// own connections, or (when none was seen lately) as delivered by the
+    /// certificate job on this node's machine
+    /// (`tools/deploy/setup-decider-cert.sh`). Its renewal or delivery has
+    /// failed. Absent otherwise, and in reports of older builds (an older
+    /// reader ignores it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decider_certificate: Option<DeciderCertificate>,
     /// M4 (review after the acceptance): the notices this node owes for

@@ -620,6 +620,7 @@ pub async fn run(ws: &Path) -> Result<()> {
     let mut supervisor_seen: Option<super::supervisor_check::SupervisorProblem> = super::supervisor_check::current(ws);
     let mut log = StepLog::default();
     let mut last_manifest: Option<std::time::Instant> = None;
+    let mut served_check: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         let started = std::time::Instant::now();
         // F-S: when nucleus.toml or the supervisor binary changed, the
@@ -642,8 +643,13 @@ pub async fn run(ws: &Path) -> Result<()> {
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
         // Review M5: once a day, when no report's connection showed the
         // decider's certificate (it no longer verifies), one bounded probe
-        // reads its end.
-        super::decider_tls::check_served_daily(ws, &url, t.request_timeout, swarm_proto::clock::wall_ms()).await;
+        // reads its end, in its own task (never in the report's way).
+        if served_check.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            let (w, u, limit) = (ws.to_path_buf(), url.clone(), t.request_timeout);
+            served_check = Some(tokio::spawn(async move {
+                super::decider_tls::check_served_daily(&w, &u, limit, swarm_proto::clock::wall_ms()).await;
+            }));
+        }
         match r.round(net).await {
             Ok(Round::Stored { .. }) => {
                 log.write("the report", Ok(()));
