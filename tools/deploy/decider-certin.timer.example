@@ -1,0 +1,14 @@
+# Starts the decider's certificate installer every five minutes as well
+# (review M2): it takes a delivery the path unit did not start it for, and
+# resets and starts a failed path unit, so the receiver recovers by itself.
+
+[Unit]
+Description=Nucleus decider certificate installer timer (ADR-049)
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+Unit=__IN_UNIT__.service
+
+[Install]
+WantedBy=timers.target

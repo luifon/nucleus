@@ -13,6 +13,10 @@
 Description=Nucleus decider TLS front (ADR-049)
 After=network-online.target
 Wants=network-online.target
+# Not started before the first delivery (review L6): at boot without a
+# certificate the unit is skipped, not restarted in a loop.
+ConditionPathExists=__TLS_ETC__/tls/cert.pem
+ConditionPathExists=__TLS_ETC__/tls/key.pem
 
 [Service]
 Type=notify
@@ -50,6 +54,9 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectProc=invisible
+ProcSubset=pid
 SystemCallArchitectures=native
 # The port is 1024 or above (the script refuses lower ones): no capability.
 CapabilityBoundingSet=

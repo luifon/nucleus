@@ -59,7 +59,8 @@ fn the_unit_runs_as_its_own_user_on_loopback() {
         "NoNewPrivileges=yes",
         "PrivateTmp=yes",
         "ProtectSystem=strict",
-        "Restart=on-failure",
+        "Restart=always",
+        "ProtectProc=invisible",
         "ExecStart=__DEC_LIB__/nucleus-decider serve --config __DEC_ETC__/decider.toml",
     ] {
         assert!(unit.contains(want), "{want}");

@@ -1,20 +1,48 @@
 # Installs a delivered certificate for the decider's TLS front, as root:
-# validates the inbox's bundle again (it never trusts the receiving user),
-# writes the certificate and key under __TLS_ETC__/tls (root-owned, readable
-# by __TLS_USER__ only) by rename, reloads only __TLS_UNIT__ (or starts it,
-# the first time), puts the previous pair back when the reload fails, and
-# writes the result for the receiver. Started by __IN_UNIT__.path.
+# moves the inbox's delivery into its own folder (__IN_HOME__/stage), accepts
+# only a regular file of __IN_USER__ (never a link, FIFO or device), validates
+# it again (it never trusts the receiving user), writes the certificate and
+# key under __TLS_ETC__/tls (root-owned, readable by __TLS_USER__ only) by
+# rename, reloads only __TLS_UNIT__ (or starts it, the first time), puts the
+# previous pair back when the reload fails, and writes the result for the
+# receiver. Started by __IN_UNIT__.path and __IN_UNIT__.timer.
 
 [Unit]
 Description=Nucleus decider certificate installer (ADR-049)
+# No start limit (review M2): a flood ends in "wait" at the receiver, never
+# in a unit that stays failed.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-ExecStart=__DEC_LIB__/decider-cert-in install --inbox __IN_HOME__/inbox --result __IN_HOME__/result --result-group __IN_USER__ --tls-dir __TLS_ETC__/tls --group __TLS_USER__ --name __NAME__ --unit __TLS_UNIT__
+ExecStart=__DEC_LIB__/decider-cert-in install --inbox __IN_HOME__/inbox --stage __IN_HOME__/stage --from-user __IN_USER__ --result __IN_HOME__/result --result-group __IN_USER__ --tls-dir __TLS_ETC__/tls --group __TLS_USER__ --name __NAME__ --unit __TLS_UNIT__ --path-unit __IN_UNIT__.path
+TimeoutStartSec=120
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
 ProtectHome=yes
-# Writable: only the front's certificate folder and the result folder.
+# Writable: only the front's certificate folder, the result folder, the
+# inbox (to move the delivery out) and the stage.
 ProtectSystem=strict
-ReadWritePaths=__TLS_ETC__/tls __IN_HOME__/result
+ReadWritePaths=__TLS_ETC__/tls __IN_HOME__/result __IN_HOME__/inbox __IN_HOME__/stage
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# systemctl reaches the service manager over a Unix socket.
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Root writes files of other groups (CAP_CHOWN) and moves the delivery out
+# of the receiving user's inbox (CAP_DAC_OVERRIDE); nothing else.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER

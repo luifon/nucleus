@@ -16946,3 +16946,112 @@ at most a few notices, not one per value (test: 100 values, at most 2).
 
 **L11 (probe).** The instance-check probe and the daily probe use
 `.no_proxy()`.
+
+### H3: root runs only what root owns
+
+Both setup scripts refuse to run as root (`--apply`, or a dry run as root,
+which also runs the nucleus binary for the names) unless their own file and
+`instance-names.sh`, and the folders above them up to `/`, are owned by
+root and not writable by group or others (checked inline before
+`instance-names.sh` is sourced). Then `trusted_path` checks the same for
+every file they execute, copy or trust as root: the helper scripts and
+templates, the nucleus binary `instance_names` runs, the decider binary,
+the web server binaries, the settings file, the delivery key and the token
+file; a world-writable folder above is accepted only with the sticky bit,
+and the resolved path is the one used afterwards. The units name only the
+root-owned installed copies (`/usr/local/lib/<base>…`); the tests check
+that no unit names a path of the checkout or the inputs. The README says to
+work from a root-owned clone. The tests stand in for root with
+`NUCLEUS_FAKE_ROOT_UID` (only with the fake system root) and check a
+group-writable script, helper, template folder, binary, settings file and a
+foreign owner.
+
+### M1, M2: the inbox
+
+**M1.** A delivery is one file: the request number on its first line, then
+the bundle, put in place by one rename (no `request` file to pair). The
+root installer first moves the inbox's `bundle.pem` into
+`/var/lib/<base>-certin/stage` (root, 0700) with `mv -T`, which never
+follows a link; from there the receiving user cannot rename or replace it.
+It then checks the entry with `stat` (no link followed): only a regular file
+owned by the receiving user with one link and at most 64 KiB plus the
+header; a link, FIFO or device is refused at once without being opened (a
+hard link to another user's file fails the owner or link-count check). It
+opens the entry on a descriptor, compares that descriptor's device and
+inode with the checked entry, and reads it through it. The installer unit
+has `TimeoutStartSec=120`. Tests: a link to the front's key, a FIFO (refused
+in under 5 s), a file of another uid, an oversized file; none gives a
+result or changes the installed pair, and nothing is left in the inbox or
+the stage.
+
+**M2.** The receiver takes one delivery at a time (`flock -n` on a lock in
+its inbox) and none within 10 s of the previous one (`--min-interval`);
+both answer `not-installed wait` at once, and the pusher records `wait` and
+exits 0 (the next hourly run delivers). The path unit watches with
+`PathExists`, and the installer moves the delivery out first, so a delivery
+that arrives while it runs starts it again; the installer also takes up to
+five deliveries per run. The installer has no start limit
+(`StartLimitIntervalSec=0`); the path unit has an explicit trigger limit
+(50 per 10 s). Should that be hit anyway (the receiving user creating
+files in a loop), the installer's timer (every 5 minutes) starts the
+installer, which resets and starts a failed path unit; the setup script
+runs `systemctl reset-failed` on it too. Tests: a held lock and a recent
+delivery both answer `wait`; a failed path unit is reset and started.
+
+### M6: the firewall
+
+No reload of any firewall. With ufw: `ufw allow <port>/tcp` (one rule,
+added to the running firewall and the saved rules). With firewalld:
+`firewall-cmd --add-port=<port>/tcp` and `firewall-cmd --permanent
+--add-port=<port>/tcp` (running and saved, without `--reload`, which would
+drop other services' runtime rules and, on older versions with Docker,
+Docker's chains). Anything else (plain nftables or iptables, a cloud
+security group) is printed as the one rule to add by hand. The output says
+what was done.
+
+### Low items
+
+- **L1** fixed: the receiver reads its input within 30 s (`timeout 30`).
+  Left: `from="<machine>"` on the delivery key, since the certificate
+  machine's address is not stable; the README's checklist names it.
+- **L2** fixed: a certificate that ends before the installed one is refused
+  (`older-than-installed`); to go back on purpose the operator removes the
+  installed pair first. Test: the older pair is refused and the newer stays.
+- **L3** fixed: the installer unit has the capability bounding set
+  `CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER`, `PrivateNetwork`, only `AF_UNIX`,
+  the kernel protections, `@system-service` and `MemoryDenyWriteExecute`;
+  `openssl verify -purpose sslserver`; a test with a certificate not yet
+  valid (refused).
+- **L4** fixed (above).
+- **L5** left: the bound stays 14 days as the coordinator ruled. With
+  45-day certificates (announced for 2028) Caddy renews at about 15 days
+  left, so the line then comes one day after a renewal first fails; the
+  served-certificate source (M5) keeps the line correct, only the margin
+  shrinks. The notes' "Caddy renews 30 days before" holds for 90-day
+  certificates.
+- **L6** fixed: the front unit has `ConditionPathExists=` on its
+  certificate and key, so before the first delivery it is skipped, not
+  restarted in a loop.
+- **L7** fixed: the front's Caddyfile is checked (`caddy adapt`) as the
+  temporary file, before it is installed (test: the order of the steps).
+- **L8** fixed in part: a test instance whose `--port` or `listen` port is
+  the live decider's (its `decider.toml` and front Caddyfile) is refused.
+  Left: a check that the port is free (`ss -ltn`): on a re-run the port is
+  this instance's own front, so the script cannot tell; the checklist has
+  the command.
+- **L9** fixed: the push's SSH uses `-F /dev/null`; the export takes only the
+  configured CA's folder.
+- **L10** fixed: a `userdel` that fails during the removal (a delivery still
+  running) is reported and the removal goes on (exit 1, run it again); the
+  output names an `AllowUsers`/`AllowGroups` entry and the earlier
+  installer's `/usr/local/bin/nucleus-decider`; the decider unit is
+  `Restart=always` again (as the old installer's), so a clean exit does not
+  leave the swarm without its decider.
+- **L11** fixed: `ProtectProc=invisible` (and `ProcSubset=pid` where nothing
+  needs `/proc/sys`) on every unit; `MemoryDenyWriteExecute` on the front;
+  the certificate Caddy has `ProtectClock`, `ProtectKernelLogs`,
+  `RestrictSUIDSGID`, `RestrictRealtime`, `SystemCallArchitectures`; the
+  push unit has `PrivateDevices`; both root scripts set `PATH` and `umask
+  022` at the top; commands as another user run through `setsid --wait
+  setpriv … </dev/null | cat` (no root terminal reaches them, no TIOCSTI),
+  never `runuser`; the probes use `.no_proxy()`.
