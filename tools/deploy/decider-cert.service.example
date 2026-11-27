@@ -1,0 +1,43 @@
+# The decider's certificate on the machine that holds the DNS provider's
+# token (ADR-049; tools/deploy/setup-decider-cert.sh): a separate Caddy
+# process under its own user that only obtains and renews one certificate by
+# the DNS-01 challenge. Its configuration (__CERT_ETC__/caddy.json) has only
+# the tls app and no admin endpoint: no listener of any kind, so it never
+# meets the machine's own web server. The token comes from the machine's
+# existing root-owned environment file through EnvironmentFile (systemd reads
+# it as root; it is never copied or put on a command line).
+
+[Unit]
+Description=Nucleus decider certificate (ADR-049)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=__CERT_USER__
+Group=__CERT_USER__
+EnvironmentFile=__TOKEN_FILE__
+Environment=HOME=__CERT_STATE__
+Environment=XDG_DATA_HOME=__CERT_STATE__/caddy
+Environment=XDG_CONFIG_HOME=__CERT_STATE__/caddy
+ExecStart=__CADDY__ run --config __CERT_ETC__/caddy.json
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=__CERT_STATE__/caddy
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

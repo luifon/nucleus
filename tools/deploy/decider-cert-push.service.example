@@ -1,0 +1,21 @@
+# Delivers the decider's certificate to the public server and writes the
+# status file the node's reporter reads (ADR-049;
+# tools/deploy/setup-decider-cert.sh, tools/deploy/decider-cert-push.sh).
+# Started by __CERT_UNIT__-push.timer.
+
+[Unit]
+Description=Nucleus decider certificate delivery (ADR-049)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__CERT_USER__
+Group=__CERT_USER__
+ExecStart=__CERT_LIB__/decider-cert-push --data __CERT_STATE__/caddy --name __NAME__ --target __IN_USER__@__SSH_HOST__ --port __SSH_PORT__ --key __CERT_STATE__/ssh/id_ed25519 --known-hosts __CERT_ETC__/known_hosts --status __CERT_STATE__/status.json
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=__CERT_STATE__

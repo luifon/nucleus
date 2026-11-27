@@ -1,0 +1,14 @@
+# Every six hours (and after a missed run): deliver the decider's
+# certificate when it changed, refresh the status file.
+
+[Unit]
+Description=Nucleus decider certificate delivery timer (ADR-049)
+
+[Timer]
+OnCalendar=*-*-* 00/6:23:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=__CERT_UNIT__-push.service
+
+[Install]
+WantedBy=timers.target
