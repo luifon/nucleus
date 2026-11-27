@@ -16648,3 +16648,147 @@ including the wrapper around 50 Python unit tests). Nine Linux-only
 netwatch installer cases were excluded. The local verification report
 lists every ignored test, platform exclusion and optional fixture skip
 with its reason. No design question caused a failure.
+
+## The decider's installation
+
+Until this package the decider ran only by hand from a folder on a test
+machine; `tools/decider/install.sh` printed a few steps and touched the
+reverse proxy of the public machine by instruction only. It is replaced by
+two root scripts in `tools/deploy/`, written like the signer's
+(`setup-signer-user.sh`): a dry run by default that prints every command,
+`--apply` to run them, the names from `nucleus instance names`, markers
+first for a test prefix, and every step repeatable after a failure at any
+step (`tools/tests/test-deploy-scripts.sh` fails each step in turn and runs
+the script again). The operator's setup is stated generically: the
+decider's name, port, machines and paths are recorded outside the
+repository (`tools/deploy/README.md`, "The decider").
+
+### The layout
+
+| Machine | What | Script |
+| --- | --- | --- |
+| public server | the decider: its own system user, root-owned binary in `/usr/local/lib/<base>`, root-owned settings in `/etc/<base>`, key and state in `/var/lib/<base>` (its user, 0700), a hardened unit on a loopback address | `setup-decider.sh` |
+| public server | its own TLS front: a second Caddy process under its own user and unit, on the operator's port only, serving one delivered certificate | `setup-decider.sh` |
+| public server | the certificate receiver: a user whose one key runs a forced command, an inbox, a root path unit that installs and reloads only the front | `setup-decider.sh` |
+| the machine with the DNS token | the certificate job: its own user, a separate Caddy process that only manages one certificate by DNS-01 (no listener at all), a timer that delivers it over SSH and writes a status file | `setup-decider-cert.sh` |
+
+`<base>` is `nucleus-decider` for the live instance and
+`<prefix>-decider` for a test prefix (`instance_names::Names::decider_base`,
+`decider_unit`); the front, the receiver and the job add the fixed suffixes
+`-tls`, `-certin` and `-cert`. A test decider and the live one therefore
+coexist on one machine.
+
+**One script for the decider, its front and its receiver.** They are one
+installation with one set of names: the front forwards to the port the
+decider's settings name, and the receiver reloads exactly that front. One
+dry run shows the whole public side; one marker set covers it. The
+certificate job is a second script because it runs on another machine as
+root there.
+
+**The front is not the server's web server.** The public server's own web
+server owns ports 80 and 443 and is never touched, reloaded or shared. The
+front listens only on the operator's port (1024 or above, never 80 or
+443; the script refuses them), has `auto_https off` (no automatic
+certificate, no redirect listener), an admin endpoint only on a Unix socket
+in its own runtime folder, `POST` to `/v1/report`, `/v1/history`,
+`/v1/push-subscription` and `GET`/`HEAD` to `/v1/health` (the decider's
+routes, `decider/src/server.rs`), anything else 404, a body limit equal to
+the decider's `max_body_bytes`, no access log (as `tools/decider/README.md`
+asks: it would record the nodes' addresses), and Caddy's own log, which
+never holds request bodies. The binary is given by path; the script
+downloads nothing and refuses a missing one. The firewall rule for the
+port is printed, and applied only with `--apply-firewall`.
+
+**The DNS token stays where it is.** The certificate is issued on another
+machine of the operator that already holds the DNS provider's token, with
+the Caddy build that machine already has with its DNS provider module (the
+repository's existing pattern, `tools/caddy/`: `dns <provider>
+{env.<VAR>}`; the script's defaults are that pattern's provider and
+variable). The job's Caddy is a separate process: its own user, its own
+JSON configuration (only the `tls` app with `automate` for the one name,
+DNS-01 only, `admin` off: no listener of any kind), its own data folder. It
+reads the token through `EnvironmentFile=` of its unit from the
+root-owned file the operator names: systemd reads it as root; the token is
+never copied, printed or passed on a command line. That machine's own web
+server is not touched.
+
+**Delivery.** A timer runs the push as the job's user every six hours:
+when the managed certificate differs from the last one delivered (or with
+`--force`), it sends the chain and the key on standard input over SSH with
+a dedicated Ed25519 key pair, to the receiving user on the public server
+with the server's host key pinned (`StrictHostKeyChecking=yes`, its own
+known-hosts file). That key's `authorized_keys` line is
+`restrict,command="<base lib>/decider-cert-in receive …"`: no shell, no
+pty, no port, agent or X11 forwarding; the client's command is ignored.
+The forced command validates (the certificate parses, matches the key,
+names the configured host, is not expired, and chains to the server's
+trust store; one key, no passphrase, at most 64 KiB), puts the bundle into
+its inbox by rename with a new request number and waits for the result
+of that request (a result of an earlier attempt with the same bundle is
+never taken for it: the test harness found that case). A root path unit validates it
+again, installs `cert.pem` and `key.pem` by rename in `/etc/<base>-tls/tls`
+(root, group the front's user, 0640: readable by the front's user only),
+reloads only the front (starts it the first time), puts the previous pair
+back when the reload fails, and writes the result the receiver reports.
+
+**The status file and the needs-you line.** The push writes
+`/var/lib/<base>-cert/status.json` (0644): the name, the end of the
+certificate last confirmed installed, the times and the last result word.
+That machine is a node (the operator's other machine with the token is the
+homelab); its reporter reads the file (`swarm::notices::decider_cert_problem`):
+14 days or less before that end, the report carries
+`decider_certificate` (an optional field, ignored by an older reader), the
+primary turns it into one notice and one needs-you line (`swarm:decider-cert:<node>:<end>`,
+one per delivered certificate), and the node's own needs-you list has the
+line from the local file. Caddy renews 30 days before the end, so the line
+means about 16 days of failed renewals or deliveries.
+
+**When the swarm is degraded.** While the decider cannot be reached the
+report path stops, but the node whose machine renews the certificate puts
+the line into its own needs-you list from its local file (its dashboard),
+and, when it holds a send permit (it is the primary, or continues on its
+peers' promises), sends the notice itself. On a worker the notice waits
+until the primary has its report again. A certificate that actually expires
+makes the decider unreachable for every node: then the continuing primary's
+"The decider cannot be reached from any node" notice (S2b) goes out after
+thirty minutes, and `nucleus instance check` on any node shows the
+decider row with the served certificate's days (a warning under 14 days).
+
+### What an attacker gets
+
+- **The public server**: the decider's signing key (as §2.2 says: it can
+  name two primaries or none, and send a push with any text), its state and
+  push store, and one certificate and key for one name. Not the DNS token,
+  not the delivery key's private half, no node's key, no operator data. It
+  cannot get a new certificate for any name.
+- **The delivery key** (the job's private key on the other machine): it
+  can only make the receiver install a certificate and key that pass the
+  validation, for the configured name, unexpired and chained to a trusted
+  root. Without the DNS token it has no such certificate except the ones
+  already delivered, so it can at most put back an older, still valid one,
+  or send something that is refused. No shell, no forwarding, nothing
+  readable on the public server.
+- **The job's machine** already holds the DNS token; this package adds the
+  delivery key and the issued certificate there.
+
+### Changes
+
+- `core/src/instance_names.rs`: `decider_base`, `decider_unit`,
+  `decider_cert_status` (`nucleus instance names` prints 19 names).
+- `swarm/proto`: `OperatorStatus::decider_certificate`,
+  `DECIDER_CERT_WARN_DAYS`; `core/src/swarm/notices.rs`: the status file,
+  the notice and line, `[swarm.texts] decider_certificate`.
+- `core/src/swarm/decider_tls.rs`: the `nucleus instance check` row "Swarm
+  decider" (https, reachable, the served certificate's days left; a warning
+  under 14 days; no row with the swarm off).
+- `tools/deploy/setup-decider.sh`, `setup-decider-cert.sh`,
+  `decider-cert-in.sh`, `decider-cert-push.sh` and their `.example`
+  templates; `tools/decider/install.sh` and its unit are removed
+  (`decider/tests/tools.rs` now checks the new unit, and that the front
+  allows exactly the routes of the decider's router).
+- Tests: `tools/tests/test-deploy-scripts.sh` (dry runs, refusals, a test
+  prefix beside the live names, `--apply` failed at every step in turn
+  and run again for both scripts, the token never copied, and the
+  certificate's way through push, receiver and installer with real
+  certificates); Rust tests for the names, the status file, the line and
+  notice, and the instance-check row against a local TLS server.
