@@ -16792,3 +16792,39 @@ decider row with the served certificate's days (a warning under 14 days).
   certificate's way through push, receiver and installer with real
   certificates); Rust tests for the names, the status file, the line and
   notice, and the instance-check row against a local TLS server.
+
+## After the review of the decider's installation
+
+The review (3 high, 8 medium, 11 low) read the scripts that run as root;
+the coordinator ruled every High and Medium to be fixed by cause, each with
+a test that fails without the fix. One entry per finding or small group.
+
+### H1: the receiver can read the installer's result; the harness sees owners
+
+The root installer wrote the result file by redirection, so it was
+`root:root 0640` and the receiving user could never read it: every real
+delivery was reported failed, `not_after_wall` stayed 0 and the 14-day line
+could never fire. The result is now written to the installer's private
+scratch folder and installed with `install -o root -g <receiving user>
+-m 0640` before the rename (`--result-group`, set by the unit); the kept
+previous pair is a second hard link (`ln -f`), so it keeps its owner,
+group and mode.
+
+The class could hide because the fake step runner dropped `-o/-g/-m` and
+ran everything as one uid. The harness now records owners: the fakes
+`install`, `chown`, `chgrp`, `chmod` and `setfacl` (in `$BOX/rootbin`)
+apply the mode for real and record owner and group by inode for the run;
+`fake-as <user> <tree> -- <command>` runs a step as if by that user and
+afterwards gives every new file the recorded owner, or else that user (a
+redirection, `mkdir`, a key generator: what a real creation by that user
+gives), while a renamed or linked file keeps its own. Every step of the
+setup scripts runs under it (root, or the user of `runuser`/`setpriv`),
+and the end-to-end test runs the receiver as the receiving user and the
+installer as root. `can <user> read|change <path>` decides from the
+records and the real modes, folders above included; `assert_access`
+checks, for each file that crosses a user boundary, exactly which users
+can read it and which can change it: on the public server the settings,
+key and state, binaries, Caddyfile, certificate folder, `authorized_keys`,
+inbox, result folder and the unit files after every apply, and the result,
+`cert.pem` and `key.pem` after a delivery. With the old `result()` the test
+reports `nucleus-decider-certin cannot read …/result/result (root:root 640)`.

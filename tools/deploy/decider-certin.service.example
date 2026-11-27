@@ -10,7 +10,7 @@ Description=Nucleus decider certificate installer (ADR-049)
 
 [Service]
 Type=oneshot
-ExecStart=__DEC_LIB__/decider-cert-in install --inbox __IN_HOME__/inbox --result __IN_HOME__/result --tls-dir __TLS_ETC__/tls --group __TLS_USER__ --name __NAME__ --unit __TLS_UNIT__
+ExecStart=__DEC_LIB__/decider-cert-in install --inbox __IN_HOME__/inbox --result __IN_HOME__/result --result-group __IN_USER__ --tls-dir __TLS_ETC__/tls --group __TLS_USER__ --name __NAME__ --unit __TLS_UNIT__
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

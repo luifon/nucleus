@@ -11,12 +11,14 @@
 #       one line: `installed <sha256> <not-after epoch>` (exit 0), or
 #       `refused <word>` / `not-installed <word>` (exit 1). Any command the
 #       client asked for is ignored (SSH_ORIGINAL_COMMAND is never read).
-#   decider-cert-in install --inbox <dir> --result <dir> --tls-dir <dir> --group <group> --name <host> --unit <unit> [--ca-file <pem>]
+#   decider-cert-in install --inbox <dir> --result <dir> --result-group <group> --tls-dir <dir> --group <group> --name <host> --unit <unit> [--ca-file <pem>]
 #       Run as root by the inbox's path unit. Validates the bundle again,
 #       writes cert.pem and key.pem into --tls-dir (mode 0640, group
 #       --group: readable by the TLS front's user only) by rename, keeps the
 #       previous pair as *.prev, reloads only --unit (starts it when it is
-#       not running) and puts the previous pair back when that fails.
+#       not running) and puts the previous pair back when that fails. The
+#       result file is root-owned, group --result-group (the receiving
+#       user's), mode 0640: the receiver reads it, and cannot write it.
 #   decider-cert-in check --name <host> [--ca-file <pem>] < bundle
 #       Only the validation; prints the not-after time (epoch).
 #
@@ -32,7 +34,7 @@ MAX_BYTES=65536
 die() { echo "$1 $2"; exit 1; }
 
 mode="${1:-}"; shift || true
-INBOX="" RESULT="" NAME="" WAIT=60 CA_FILE="" TLS_DIR="" GROUP="" UNIT=""
+INBOX="" RESULT="" NAME="" WAIT=60 CA_FILE="" TLS_DIR="" GROUP="" UNIT="" RGROUP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --inbox) INBOX="${2:?}"; shift ;;
@@ -42,6 +44,7 @@ while [ $# -gt 0 ]; do
     --ca-file) CA_FILE="${2:?}"; shift ;;
     --tls-dir) TLS_DIR="${2:?}"; shift ;;
     --group) GROUP="${2:?}"; shift ;;
+    --result-group) RGROUP="${2:?}"; shift ;;
     --unit) UNIT="${2:?}"; shift ;;
     *) die refused usage ;;
   esac
@@ -113,7 +116,7 @@ case "$mode" in
     done
     ;;
   install)
-    [ -n "$INBOX" ] && [ -n "$RESULT" ] && [ -n "$TLS_DIR" ] && [ -n "$GROUP" ] && [ -n "$UNIT" ] || die refused usage
+    [ -n "$INBOX" ] && [ -n "$RESULT" ] && [ -n "$RGROUP" ] && [ -n "$TLS_DIR" ] && [ -n "$GROUP" ] && [ -n "$UNIT" ] || die refused usage
     src="$INBOX/bundle.pem"
     # The inbox belongs to the receiving user: a link or a special file is
     # never read.
@@ -126,8 +129,10 @@ case "$mode" in
       [ -n "$nonce" ] || nonce=none
     fi
     result() {  # <word> <detail>: "<word> <sha256> <request> <detail>"
-      printf '%s %s %s %s\n' "$1" "$sum" "$nonce" "$2" > "$RESULT/.result.new"
-      chmod 0640 "$RESULT/.result.new"
+      # Root creates it, so its owner and group are set explicitly: the
+      # receiving user reads it through the group (review H1).
+      printf '%s %s %s %s\n' "$1" "$sum" "$nonce" "$2" > "$WORK/result"
+      install -o root -g "$RGROUP" -m 0640 "$WORK/result" "$RESULT/.result.new"
       mv -f "$RESULT/.result.new" "$RESULT/result"
     }
     if ! end="$(validate "$WORK/bundle.pem")"; then
@@ -140,12 +145,13 @@ case "$mode" in
     fi
     had_prev=0
     if [ -f "$TLS_DIR/cert.pem" ] && [ -f "$TLS_DIR/key.pem" ]; then
-      cp -p "$TLS_DIR/cert.pem" "$TLS_DIR/cert.pem.prev"
-      cp -p "$TLS_DIR/key.pem" "$TLS_DIR/key.pem.prev"
+      # A second name for the installed files (same owner, group and mode).
+      ln -f "$TLS_DIR/cert.pem" "$TLS_DIR/cert.pem.prev"
+      ln -f "$TLS_DIR/key.pem" "$TLS_DIR/key.pem.prev"
       had_prev=1
     fi
     put() {  # <source> <name>
-      install -m 0640 -g "$GROUP" "$1" "$TLS_DIR/.$2.new"
+      install -o root -g "$GROUP" -m 0640 "$1" "$TLS_DIR/.$2.new"
       mv -f "$TLS_DIR/.$2.new" "$TLS_DIR/$2"
     }
     put "$WORK/key.pem" key.pem

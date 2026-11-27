@@ -1017,6 +1017,7 @@ EOF
 [ "$1" = passwd ] && [ -f "$FAKE_STATE/account.$2" ] && { echo "$2:x:999:999::/:/bin/false"; exit 0; }
 exit 2
 EOF
+  ownership_fakes
   cat > "$B/step-runner" <<'EOF'
 #!/usr/bin/env bash
 # The fake root: one call per step of the script.
@@ -1028,28 +1029,189 @@ if [ "$n" = "${FAKE_FAIL_AT:-0}" ]; then echo "injected failure at step $n" >&2;
 map() { case "$1" in "${BOX_ROOT:?}"/*) printf '%s' "$1" ;; /*) printf '%s%s' "${NUCLEUS_FAKE_SYSROOT:?}" "$1" ;; *) printf '%s' "$1" ;; esac; }
 mapped() { local a; for a in "$@"; do printf '%s\0' "$(map "$a")"; done; }
 cmd="$1"; shift
+# Every step that can create or change a file runs under fake-as: what it
+# creates belongs to the step's user (root, or the user it runs as), unless
+# the ownership fakes (install -o/-g, chown, chgrp, setfacl) recorded
+# otherwise (the tests' `can` and `assert_access`).
+as() { local u="$1"; shift; mapfile -d '' a < <(mapped "$@"); exec "${FAKE_ROOTBIN:?}/fake-as" "$u" "$NUCLEUS_FAKE_SYSROOT" -- "${a[@]}"; }
 case "$cmd" in
   useradd) eval "last=\${$#}"; touch "$FAKE_STATE/account.$last" ;;
   userdel) rm -f "${FAKE_STATE:?}/account.$1" ;;
   usermod|systemctl|ufw|firewall-cmd) echo "$cmd $*" >> "$FAKE_LOG/system.log" ;;
-  install)
-    args=() dir=0
-    while [ $# -gt 0 ]; do case "$1" in -o|-g|-m) shift 2 ;; -d) dir=1; shift ;; *) args+=("$1"); shift ;; esac; done
-    if [ "$dir" = 1 ]; then mkdir -p "$(map "${args[0]}")"; else d="$(map "${args[1]}")"; mkdir -p "${d%/*}"; cp "$(map "${args[0]}")" "$d"; fi ;;
-  runuser) shift 2; [ "$1" = -- ] && shift; mapfile -d '' a < <(mapped "$@"); exec "${a[@]}" ;;
-  sh|rm|mv|cat) mapfile -d '' a < <(mapped "$@"); exec "$cmd" "${a[@]}" ;;
-  /*) mapfile -d '' a < <(mapped "$cmd" "$@"); exec "${a[@]}" ;;
+  install|chown|chgrp|chmod|setfacl) as root "$FAKE_ROOTBIN/$cmd" "$@" ;;
+  runuser) u="$2"; shift 2; [ "$1" = -- ] && shift; as "$u" "$@" ;;
+  sh|rm|mv|cat|ln) as root "$cmd" "$@" ;;
+  /*) as root "$cmd" "$@" ;;
   *) echo "unexpected root command $cmd" >&2; exit 99 ;;
 esac
 EOF
   chmod +x "$BOX/fake-decider" "$BOX/fake-caddy" "$B/getent" "$B/step-runner"
+}
+# ── owners, groups and modes across user boundaries ───────────────────────
+# The tests run as one user, so a real root step's owner and group cannot be
+# set. The ownership fakes in $BOX/rootbin (install, chown, chgrp, chmod,
+# setfacl) apply the mode for real and record owner and group; fake-as runs a
+# command as if by a given user and attributes what it created to that user
+# (a redirection, mkdir, cp, a key generator …) unless a fake recorded
+# otherwise. `can` then answers whether a user can read or change a path
+# (folders above it included) from those records and the real modes: the
+# review's H1 (a result file root:root 0640 that the receiving user cannot
+# read) is a failing assertion here.
+ownership_fakes() {
+  FAKE_ROOTBIN="$BOX/rootbin"; mkdir -p "$FAKE_ROOTBIN"
+  cat > "$FAKE_ROOTBIN/own-lib.sh" <<'EOF'
+own_run_record() {  # <path> <owner|-> <group|->
+  [ -n "${FAKE_RUN_RECORDS:-}" ] || { echo "an ownership fake ran outside fake-as" >&2; exit 97; }
+  printf '%s\t%s\t%s\n' "$(stat -c %i -- "$1")" "$2" "$3" >> "$FAKE_RUN_RECORDS"
+}
+EOF
+  cat > "$FAKE_ROOTBIN/install" <<'EOF'
+#!/usr/bin/env bash
+# Fake install: the real one with the mode; owner and group recorded (the
+# defaults are the running user's, as for a real install).
+. "$(dirname "$0")/own-lib.sh"
+o="$FAKE_AS_USER" g="$FAKE_AS_USER" m="" dir=0 args=()
+while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift 2 ;; -g) g="$2"; shift 2 ;; -m) m="$2"; shift 2 ;; -d) dir=1; shift ;; --) shift; args+=("$@"); break ;; *) args+=("$1"); shift ;; esac; done
+mo=(); [ -z "$m" ] || mo=(-m "$m")
+if [ "$dir" = 1 ]; then
+  /usr/bin/install -d "${mo[@]}" "${args[@]}" || exit
+  for a in "${args[@]}"; do own_run_record "$a" "$o" "$g"; done
+else
+  src="${args[0]}" dst="${args[${#args[@]}-1]}"
+  [ -d "$dst" ] && dst="$dst/${src##*/}"
+  mkdir -p "${dst%/*}"
+  /usr/bin/install "${mo[@]}" "$src" "$dst" || exit
+  own_run_record "$dst" "$o" "$g"
+fi
+EOF
+  cat > "$FAKE_ROOTBIN/chown" <<'EOF'
+#!/usr/bin/env bash
+. "$(dirname "$0")/own-lib.sh"
+[ "$1" = -h ] && shift
+spec="$1"; shift; o="${spec%%:*}" g=-; case "$spec" in *:*) g="${spec#*:}" ;; esac
+for p in "$@"; do own_run_record "$p" "$o" "$g"; done
+EOF
+  cat > "$FAKE_ROOTBIN/chgrp" <<'EOF'
+#!/usr/bin/env bash
+. "$(dirname "$0")/own-lib.sh"
+[ "$1" = -h ] && shift
+g="$1"; shift
+for p in "$@"; do own_run_record "$p" - "$g"; done
+EOF
+  cat > "$FAKE_ROOTBIN/chmod" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/chmod "$@"
+EOF
+  cat > "$FAKE_ROOTBIN/setfacl" <<'EOF'
+#!/usr/bin/env bash
+# Only `setfacl -m u:<user>:<perms> <path>…`.
+[ "$1" = -m ] || { echo "fake setfacl: only -m" >&2; exit 2; }
+e="$2"; shift 2
+case "$e" in u:*:*) ;; *) echo "fake setfacl: only u:<user>:<perms>" >&2; exit 2 ;; esac
+for p in "$@"; do printf '%s\t+acl\t%s\n' "$(stat -c %i -- "$p")" "${e#u:}" >> "${FAKE_RUN_RECORDS:?}"; done
+EOF
+  cat > "$FAKE_ROOTBIN/fake-as" <<'EOF'
+#!/usr/bin/env bash
+# fake-as <user> <tree> -- <command…>
+set -u
+user="$1" tree="$2"; shift 2; [ "${1:-}" = -- ] && shift
+owners="${FAKE_STATE:?}/owners" acls="$FAKE_STATE/acls"
+before="$(mktemp)"; find "$tree" -printf '%i\t%p\n' 2>/dev/null > "$before"
+FAKE_RUN_RECORDS="$(mktemp)"; export FAKE_AS_USER="$user" FAKE_RUN_RECORDS
+PATH="$(dirname "$0"):$PATH" "$@"; rc=$?
+touch "$owners" "$acls"
+after="$(mktemp)"; find "$tree" -printf '%i\t%p\n' 2>/dev/null > "$after"
+# One pass: a path that is the same file as before keeps its record unless
+# a fake recorded a change; a new name of a file that existed (mv, ln)
+# keeps that file's owner; anything else was created now, by <user>.
+awk -F'\t' -v OFS='\t' -v user="$user" -v own_out="$owners.add" -v acl_out="$acls.add" '
+  FILENAME == ARGV[1] { own[$1] = $2 "\t" $3; next }
+  FILENAME == ARGV[2] { bp[$2] = $1; if (!($1 in bi)) bi[$1] = $2; next }
+  FILENAME == ARGV[3] { if ($2 == "+acl") acl[$1] = acl[$1] "\034" $3; else { ro[$1] = $2; rg[$1] = $3 }; next }
+  {
+    ino = $1; p = $2; new = 1
+    if ((p in bp) && bp[p] == ino) { base = (p in own) ? own[p] : "root\troot"; new = 0 }
+    else if (ino in bi) { q = bi[ino]; base = (q in own) ? own[q] : "root\troot" }
+    else base = user "\t" user
+    split(base, b, "\t")
+    if (ino in ro) { o = ro[ino]; g = rg[ino]; if (o == "-") o = b[1]; if (g == "-") g = b[2]; print p, o, g > own_out }
+    else if (new) print p, b[1], b[2] > own_out
+    if (ino in acl) { n = split(acl[ino], a, "\034"); for (i = 2; i <= n; i++) print p, a[i] > acl_out }
+  }' "$owners" "$before" "$FAKE_RUN_RECORDS" "$after"
+[ ! -f "$owners.add" ] || { cat "$owners.add" >> "$owners"; rm -f "${owners:?}.add"; }
+[ ! -f "$acls.add" ] || { cat "$acls.add" >> "$acls"; rm -f "${acls:?}.add"; }
+rm -f "${after:?}"
+rm -f "${before:?}" "${FAKE_RUN_RECORDS:?}"
+exit "$rc"
+EOF
+  chmod +x "$FAKE_ROOTBIN"/*
+}
+# own_set <path> <owner> <group>: a folder the test makes as an install would.
+own_set() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$S/owners"; }
+# The records and the real modes, read once per check (no process per path).
+declare -A OWN=() MODE=() ACL=()
+access_snapshot() {
+  local p o g m e
+  OWN=() MODE=() ACL=()
+  if [ -f "$S/owners" ]; then while IFS=$'\t' read -r p o g; do OWN["$p"]="$o	$g"; done < "$S/owners"; fi
+  if [ -f "$S/acls" ]; then while IFS=$'\t' read -r p e; do ACL["$p|${e%%:*}"]="${e#*:}"; done < "$S/acls"; fi
+  while IFS=$'\t' read -r p m; do MODE["$p"]="$m"; done < <(find "$BOX/sys" "$BOX/srv" "$BOX/job" -printf '%p\t%m\n' 2>/dev/null)
+}
+own_get() { [ -n "${OWN[$1]+x}" ] && printf '%s' "${OWN[$1]}" || printf 'root\troot'; }
+may() {  # <user> <r|w|x> <path>: one permission check (the primary group has the user's name)
+  local u="$1" want="$2" p="$3" rec o g mode bits acl
+  [ -n "${MODE[$p]+x}" ] || return 1
+  [ "$u" = root ] && return 0
+  rec="${OWN[$p]:-root	root}"; o="${rec%%	*}" g="${rec#*	}"
+  mode=$((8#${MODE[$p]}))
+  if [ "$u" = "$o" ]; then bits=$(((mode >> 6) & 7)); elif [ "$u" = "$g" ]; then bits=$(((mode >> 3) & 7)); else bits=$((mode & 7)); fi
+  acl="${ACL[$p|$u]:-}"
+  if [ -n "$acl" ] && [ "$u" != "$o" ]; then
+    bits=0
+    case "$acl" in *r*) bits=$((bits | 4)) ;; esac
+    case "$acl" in *w*) bits=$((bits | 2)) ;; esac
+    case "$acl" in *x*) bits=$((bits | 1)) ;; esac
+  fi
+  case "$want" in r) [ $((bits & 4)) != 0 ] ;; w) [ $((bits & 2)) != 0 ] ;; x) [ $((bits & 1)) != 0 ] ;; esac
+}
+# can <user> <read|change> <path>: read: every folder above it up to the
+# fake root searchable and the path readable; change: the path writable, or
+# its entry replaceable (its folder writable, searchable, not sticky).
+can() {
+  local u="$1" how="$2" p="$3" d
+  d="${p%/*}"
+  while [ "$d" != "$BOX/sys" ] && [ "$d" != "$BOX/srv" ] && [ "$d" != "$BOX/job" ] && [ "$d" != "$BOX" ] && [ -n "$d" ]; do
+    may "$u" x "$d" || return 1
+    d="${d%/*}"
+  done
+  case "$how" in
+    read) may "$u" r "$p" ;;
+    change)
+      may "$u" w "$p" && return 0
+      d="${p%/*}"
+      [ $((8#${MODE[$d]:-755} & 01000)) = 0 ] && may "$u" w "$d" && may "$u" x "$d" ;;
+  esac
+}
+# assert_access <read|change> <path> <users allowed…>: each user of $USERS
+# can exactly when listed (root always can). Call access_snapshot first.
+assert_access() {
+  local how="$1" p="$2" u allowed; shift 2
+  [ -n "${MODE[$p]+x}" ] || { fail_test "no $p (to check who can $how it)"; return; }
+  for u in $USERS; do
+    allowed=0; case " $* " in *" $u "*) allowed=1 ;; esac
+    if can "$u" "$how" "$p"; then
+      [ "$allowed" = 1 ] || fail_test "$u can $how $p ($(own_get "$p" | tr '\t' :) ${MODE[$p]})"
+    else
+      [ "$allowed" = 0 ] || fail_test "$u cannot $how $p ($(own_get "$p" | tr '\t' :) ${MODE[$p]})"
+    fi
+  done
 }
 decider_config() {  # <state folder> [instance kind] → $BOX/decider.toml
   sed -e "s|__DEC_STATE__|$1|g" -e "s|^instance = \"test\"|instance = \"${2:-live}\"|" "$REAL_REPO/tools/decider/decider.toml.example" > "$BOX/decider.toml"
   [ -f "$BOX/delivery.pub" ] || ssh-keygen -q -t ed25519 -N '' -C job -f "$BOX/delivery" </dev/null
 }
 DEC_ARGS() { echo "--config $BOX/decider.toml --binary $BOX/fake-decider --caddy $BOX/fake-caddy --name decider.example.com --port 8443"; }
-ROOTENV() { echo "NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0 NUCLEUS_TEST_STEP_RUNNER=$B/step-runner BOX_ROOT=$BOX FAKE_FAIL_AT=${1:-0}"; }
+ROOTENV() { echo "NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0 NUCLEUS_TEST_STEP_RUNNER=$B/step-runner BOX_ROOT=$BOX FAKE_ROOTBIN=$BOX/rootbin FAKE_FAIL_AT=${1:-0}"; }
 # shellcheck disable=SC2046
 
 test_case "decider setup: a dry run prints every step and changes nothing"
@@ -1129,7 +1291,7 @@ decider_apply_loop() {  # <label> <script> <check function> [args…]: fail ever
   local label="$1" script="$2" check="$3"; shift 3
   local fail_at=0 total=0
   while :; do
-    rm -rf "${BOX:?}/sys"; rm -f "${S:?}"/account.* "${S:?}/steps" "${L:?}/steps.log"; mkdir -p "$BOX/sys"
+    rm -rf "${BOX:?}/sys"; rm -f "${S:?}"/account.* "${S:?}/steps" "${S:?}/owners" "${S:?}/acls" "${L:?}/steps.log"; mkdir -p "$BOX/sys"
     EXTRA_ENV="$(ROOTENV "$fail_at")" run "$script" "$@" --apply
     if [ "$fail_at" = 0 ]; then
       assert_eq "$RC" 0 "$label baseline: $OUT"
@@ -1175,6 +1337,33 @@ check_live_decider() {
   # The root installer may write only the front's certificate folder and the result.
   assert_contains "$(cat "$BOX/sys/etc/systemd/system/nucleus-decider-certin.service" 2>/dev/null)" "ReadWritePaths=/etc/nucleus-decider-tls/tls /var/lib/nucleus-decider-certin/result"
   assert_contains "$(cat "$BOX/sys/etc/systemd/system/nucleus-decider-certin.service" 2>/dev/null)" "ProtectSystem=strict"
+  public_server_access nucleus-decider nucleus-decider
+}
+# Every file of the public side that one user writes and another reads
+# (review H1): who can read it and who can change it.
+public_server_access() {  # <base> <user>
+  local sr="$BOX/sys" b="$1" u="$2" f
+  USERS="$u $u-tls $u-certin someone-else"
+  local all="$USERS"
+  access_snapshot
+  assert_access read "$sr/etc/$b/decider.toml" "$u"
+  assert_access change "$sr/etc/$b/decider.toml"
+  assert_access read "$sr/var/lib/$b/decider.key" "$u"
+  assert_access read "$sr/var/lib/$b/state.json" "$u"
+  for f in "/usr/local/lib/$b/nucleus-decider" "/usr/local/lib/$b/decider-cert-in" "/usr/local/lib/$b-tls/caddy" \
+           "/etc/systemd/system/$u.service" "/etc/systemd/system/$u-tls.service" "/etc/systemd/system/$u-certin.path" \
+           "/etc/systemd/system/$u-certin.service" "/var/lib/$b-certin/.ssh/authorized_keys"; do
+    assert_access read "$sr$f" $all
+    assert_access change "$sr$f"
+  done
+  assert_access read "$sr/etc/$b-tls/Caddyfile" "$u-tls"
+  assert_access change "$sr/etc/$b-tls/Caddyfile"
+  assert_access read "$sr/etc/$b-tls/tls" "$u-tls"
+  assert_access change "$sr/etc/$b-tls/tls"
+  assert_access read "$sr/var/lib/$b-certin/inbox" "$u-certin"
+  assert_access change "$sr/var/lib/$b-certin/inbox" "$u-certin"
+  assert_access read "$sr/var/lib/$b-certin/result" "$u-certin"
+  assert_access change "$sr/var/lib/$b-certin/result"
 }
 test_case "decider setup --apply can be repeated after a failure at every step (live names)"
 new_box; decider_fakes; decider_config /var/lib/nucleus-decider
@@ -1195,6 +1384,7 @@ check_test_decider() {
   done
   assert_contains "$(cat "$BOX/sys/etc/systemd/system/test-copy-decider-tls.service" 2>/dev/null)" "# nucleus-instance: test.copy"
   [ ! -e "$BOX/sys/var/lib/nucleus-decider" ] || fail_test "the live state folder was written"
+  public_server_access test.copy-decider test-copy-decider
 }
 test_case "decider setup --apply of a test prefix: markers first, repeatable after every step, beside the live names"
 new_box; decider_fakes
@@ -1329,9 +1519,15 @@ OUT="$(head -c 70000 /dev/zero | cert_in check --name decider.example.com)"; ass
 OUT="$(cert_in check --name 'a b' < "$P/good.bundle")"; assert_eq "$OUT" "refused usage"
 
 test_case "decider certificate: delivery, group-only read, reload of the front only, the previous pair back on a failed reload"
-new_box; make_certs
-P="$BOX/pki" IN="$BOX/in" TLSD="$BOX/tls" CD="$BOX/caddy/certificates/acme/decider.example.com"
-mkdir -p "$IN/inbox" "$IN/result" "$TLSD" "$CD"
+new_box; make_certs; ownership_fakes
+P="$BOX/pki" IN="$BOX/srv/certin" TLSD="$BOX/srv/tls" CD="$BOX/caddy/certificates/acme/decider.example.com"
+mkdir -p "$BOX/srv" "$CD"
+# The public server's folders as setup-decider.sh makes them.
+FAKE_STATE="$S" "$FAKE_ROOTBIN/fake-as" root "$BOX/srv" -- sh -eu -c '
+  install -d -o root -g root -m 0755 "$1"
+  install -d -o nucleus-decider-certin -g nucleus-decider-certin -m 0700 "$1/inbox"
+  install -d -o root -g nucleus-decider-certin -m 0750 "$1/result"
+  install -d -o root -g nucleus-decider-tls -m 0750 "$2"' layout "$IN" "$TLSD"
 cat "$P/good.crt" "$P/ca.pem" > "$CD/decider.example.com.crt"; cp "$P/good.key" "$CD/decider.example.com.key"
 cat > "$B/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -1349,10 +1545,12 @@ cat > "$B/ssh" <<EOF
 echo "ssh \$*" >> "\$FAKE_LOG/ssh.log"
 [ "\${FAKE_SSH:-ok}" = ok ] || { echo "ssh: connect to host: Connection refused" >&2; exit 255; }
 cat > "$BOX/sent.pem"
-bash "$R/tools/deploy/decider-cert-in.sh" receive --inbox "$IN/inbox" --result "$IN/result" --name decider.example.com --wait 5 --ca-file "$P/ca.pem" < "$BOX/sent.pem" > "$BOX/recv.out" &
+# The receiver as the receiving user (what it creates is its own), the
+# installer as root.
+FAKE_STATE="\$FAKE_STATE" "$FAKE_ROOTBIN/fake-as" nucleus-decider-certin "$IN/inbox" -- bash "$R/tools/deploy/decider-cert-in.sh" receive --inbox "$IN/inbox" --result "$IN/result" --name decider.example.com --wait 5 --ca-file "$P/ca.pem" < "$BOX/sent.pem" > "$BOX/recv.out" &
 r=\$!
 sleep 0.3
-bash "$R/tools/deploy/decider-cert-in.sh" install --inbox "$IN/inbox" --result "$IN/result" --tls-dir "$TLSD" --group "\$(id -gn)" --name decider.example.com --unit test-front.service --ca-file "$P/ca.pem" >> "\$FAKE_LOG/install.log" 2>&1
+FAKE_STATE="\$FAKE_STATE" "$FAKE_ROOTBIN/fake-as" root "$BOX/srv" -- bash "$R/tools/deploy/decider-cert-in.sh" install --inbox "$IN/inbox" --result "$IN/result" --result-group nucleus-decider-certin --tls-dir "$TLSD" --group nucleus-decider-tls --name decider.example.com --unit test-front.service --ca-file "$P/ca.pem" >> "\$FAKE_LOG/install.log" 2>&1
 wait \$r; rc=\$?
 cat "$BOX/recv.out"; exit \$rc
 EOF
@@ -1368,6 +1566,16 @@ end_ms="$(not_after)"
 assert_eq "$end_ms" "$(( $(date -u -d "$(openssl x509 -in "$P/good.crt" -noout -enddate | sed 's/notAfter=//')" +%s) * 1000 ))" "the delivered certificate's end"
 assert_eq "$(stat -c '%a' "$BOX/status.json")" 644
 assert_eq "$(stat -c '%a' "$TLSD/key.pem")" 640
+# Review H1: the result crosses from root to the receiving user, the pair
+# from root to the front's user only.
+USERS="nucleus-decider-certin nucleus-decider-tls nucleus-decider someone-else"
+access_snapshot
+assert_access read "$IN/result/result" nucleus-decider-certin
+assert_access change "$IN/result/result"
+for f in cert.pem key.pem; do
+  assert_access read "$TLSD/$f" nucleus-decider-tls
+  assert_access change "$TLSD/$f"
+done
 assert_eq "$(openssl x509 -in "$TLSD/cert.pem" -noout -fingerprint)" "$(openssl x509 -in "$P/good.crt" -noout -fingerprint)"
 assert_contains "$(logf systemctl)" "systemctl start test-front.service"
 assert_contains "$(logf ssh)" "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$BOX/kh"
@@ -1395,7 +1603,7 @@ assert_contains "$(logf systemctl)" "systemctl reload test-front.service"
 assert_eq "$(openssl x509 -in "$TLSD/cert.pem" -noout -fingerprint)" "$(openssl x509 -in "$P/good2.crt" -noout -fingerprint)"
 # The inbox belongs to the receiving user: a link there is never read.
 rm -f "${IN:?}/inbox/bundle.pem"; ln -s /etc/hostname "$IN/inbox/bundle.pem"
-bash "$R/tools/deploy/decider-cert-in.sh" install --inbox "$IN/inbox" --result "$IN/result" --tls-dir "$TLSD" --group "$(id -gn)" --name decider.example.com --unit test-front.service
+FAKE_STATE="$S" "$FAKE_ROOTBIN/fake-as" root "$BOX/srv" -- bash "$R/tools/deploy/decider-cert-in.sh" install --inbox "$IN/inbox" --result "$IN/result" --result-group nucleus-decider-certin --tls-dir "$TLSD" --group nucleus-decider-tls --name decider.example.com --unit test-front.service
 assert_eq "$?" 0 "a link in the inbox is ignored"
 rm -rf "${BOX:?}/caddy/certificates"
 push
