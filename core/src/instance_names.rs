@@ -176,7 +176,7 @@ pub fn names_for(prefix: Option<&str>, os: Os) -> Names {
     };
     let decider_base = format!("{base}-decider");
     Names {
-        decider_cert_status: format!("/var/lib/{decider_base}-cert/status.json"),
+        decider_cert_status: format!("/var/lib/{decider_base}-cert/status/status.json"),
         decider_unit: format!("{unit}-decider"),
         decider_base,
         name_base: base,
@@ -442,10 +442,10 @@ mod tests {
     fn the_decider_names_of_the_live_and_a_test_instance() {
         let l = names_for(None, Os::Linux);
         assert_eq!((l.decider_base.as_str(), l.decider_unit.as_str()), ("nucleus-decider", "nucleus-decider"));
-        assert_eq!(l.decider_cert_status, "/var/lib/nucleus-decider-cert/status.json");
+        assert_eq!(l.decider_cert_status, "/var/lib/nucleus-decider-cert/status/status.json");
         let t = names_for(Some("test.copy"), Os::Linux);
         assert_eq!((t.decider_base.as_str(), t.decider_unit.as_str()), ("test.copy-decider", "test-copy-decider"));
-        assert_eq!(t.decider_cert_status, "/var/lib/test.copy-decider-cert/status.json");
+        assert_eq!(t.decider_cert_status, "/var/lib/test.copy-decider-cert/status/status.json");
         assert!(t.shell_lines("test").contains("DECIDER_UNIT=test-copy-decider\n"));
         assert_eq!(t.shell_lines("test").lines().count(), 19, "tools/deploy/instance-names.sh reads 19 keys");
     }

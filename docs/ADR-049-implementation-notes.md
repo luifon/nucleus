@@ -16846,3 +16846,63 @@ at most 5 s; and every test that writes an executable waits for
 `settle_written`, which takes a read lease (granted only while no
 descriptor anywhere has the file open for writing) without running the
 file. After them: 150 runs, no failure.
+
+### H2, M3, M7, M8: the certificate machine
+
+**Two users (H2).** The issuer `<user>-cert` runs only its Caddy and holds
+the token; the pusher `<user>-certpush` runs the push (bash, openssl, the SSH
+client that talks to the public server) and owns the delivery key. Before
+every push a root step of the push unit (`ExecStartPre=+… export`) reads
+the finished certificate and key from the issuer's data folder **as the
+issuer** (`setpriv`, `timeout 10`, at most 64 KiB: a link or FIFO planted
+there reads only what the issuer could read anyway, and a FIFO ends at the
+time limit) and installs them into `/var/lib/<base>-cert/out` (root, group
+the pusher, 0640). The pusher can read that folder and its own, nothing of
+the issuer's (`caddy/` is the issuer's, 0700). The export takes only the
+configured CA's folder (`certificates/<CA host>-<CA path>/<name>/`,
+certmagic's issuer key), so a staging certificate is never sent (L9).
+
+**The token never enters an environment (H2).** The setup script parses
+the one line of `--token-var` from the operator's root-owned file (never
+sourcing it; the value only on the parser's standard output, written by
+the shell's own `printf`) into `/etc/<base>-cert/dns-token` (root:root
+0600, only that value, by rename). The issuer's unit loads it with
+`LoadCredential=dns-token:…` and the configuration reads it with Caddy's
+`{file./run/credentials/<unit>.service/dns-token}` placeholder. Verified on
+this machine's Caddy 2.11.4 (the package's own binary and the build with
+the DNS module): `caddy validate` with the file present passes; with the
+file missing the module reports the empty token ("API token '' appears
+invalid"), so the value comes from the file at provision. The script
+requires Caddy 2.8 or later (`caddy version`) and systemd's credentials
+(247 or later). **Who can read the token after this:** root (the file and
+the unit's credentials folder) and the issuer's Caddy process, the only
+process of the issuer's uid; `ProtectProc=invisible` and `ProcSubset=pid`
+hide other processes from both units. It is in no process's environment
+and on no command line; the tests check it is in exactly one installed
+file and in no log.
+
+**The token file is parsed, never sourced (M3).** The configuration check
+now runs the root-owned Caddy copy on a temporary copy of the
+configuration whose credential path is replaced by a placeholder token in
+a throwaway folder: the token file is not needed. A token file writable by
+its group is refused (`& 020`), as one readable or writable by others; a
+value that is not one plain token (letters, digits, `._~+/=-`, optionally
+quoted) is refused rather than guessed. The test puts `X=a touch …` and
+`Y=$(touch …)` lines in the file: nothing runs.
+
+**The Caddy binary (M7).** It must be root-owned and not writable by group
+or others along its whole path (`trusted_path`); with `--caddy-sha256` its
+hash must match, checked on every run before anything is installed; the
+script copies it root-owned to `/usr/local/lib/<base>-cert/caddy` and the
+unit runs that copy.
+
+**No root steps under a user's folder (M8).** `/var/lib/<base>-cert` is
+root's (0755); `caddy/` (issuer, 0700), `push/` (pusher, 0700), `out/`
+(root:pusher 0750) and `status/` (pusher, 0755; `status.json` 0644, read
+by the node) are its sub-folders, so neither user can replace an entry root
+creates. A state folder of the earlier layout (user-owned) is refused with
+the instruction to remove and install again. The status file moves to
+`/var/lib/<base>-cert/status/status.json` (`instance_names`).
+
+The push also compares what the decider's front serves with the local
+certificate (part of M5, below) and runs hourly.

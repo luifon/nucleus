@@ -40,7 +40,7 @@ _instance_live_defaults() {  # <os>
   fi
   SIGNER_KEY="$SIGNER_STATE/node-key.pk8"
   DECIDER_BASE=nucleus-decider DECIDER_UNIT=nucleus-decider
-  DECIDER_CERT_STATUS=/var/lib/nucleus-decider-cert/status.json
+  DECIDER_CERT_STATUS=/var/lib/nucleus-decider-cert/status/status.json
 }
 
 instance_names() {  # <root> [os]
@@ -220,3 +220,37 @@ instance_claude_home() {
   [ "$ws_kind" = test ] && INSTANCE_CLAUDE_HOME="$ws/claude-config"
   return 0
 }
+
+# A file root runs, copies or trusts (review H3, M7): prints its resolved
+# path (use that path, not the given one), or refuses with the reason. The
+# file and every folder above it up to / must be owned by root and not
+# writable by group or others; a world-writable folder above is accepted
+# only with the sticky bit (/tmp: nobody can replace another user's entry).
+# With an ACL the group bits are its mask, which bounds every named entry.
+# The tests (NUCLEUS_FAKE_SYSROOT) name the uid that stands for root in
+# NUCLEUS_FAKE_ROOT_UID; root itself is always accepted.
+#   trusted_path <path> <what it is>
+trusted_path() {
+  local p="$1" what="$2" real d o m fake=""
+  [ -z "${NUCLEUS_FAKE_SYSROOT:-}" ] || fake="${NUCLEUS_FAKE_ROOT_UID:-}"
+  real="$(readlink -f -- "$p" 2>/dev/null)" && [ -e "$real" ] \
+    || { echo "refused: $what $p does not exist" >&2; return 1; }
+  d="$real"
+  while :; do
+    o="$(stat -c %u -- "$d")" m="$(stat -c %a -- "$d")"
+    if [ "$o" != 0 ] && [ "$o" != "$fake" ]; then
+      echo "refused: $what $p: $d is owned by uid $o, not by root. Root runs it: use a root-owned copy (tools/deploy/README.md, The decider)" >&2
+      return 1
+    fi
+    if [ $((8#$m & 022)) != 0 ] && ! { [ "$d" != "$real" ] && [ $((8#$m & 01000)) != 0 ]; }; then
+      echo "refused: $what $p: $d is writable by its group or by others (mode $m). Root runs it: use a root-owned copy (tools/deploy/README.md, The decider)" >&2
+      return 1
+    fi
+    [ "$d" != / ] || break
+    d="$(dirname "$d")"
+  done
+  printf '%s' "$real"
+}
+
+# The SHA-256 of a file, for a pinned binary (--caddy-sha256).
+sha256_of() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 -- "$1" | cut -d' ' -f1; }

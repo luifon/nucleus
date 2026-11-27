@@ -17,7 +17,7 @@
                   "http": { "disabled": true },
                   "tls-alpn": { "disabled": true },
                   "dns": {
-                    "provider": { "name": "__PROVIDER__", "api_token": "{env.__TOKEN_VAR__}" },
+                    "provider": { "name": "__PROVIDER__", "api_token": "{file.__CREDENTIAL__}" },
                     "resolvers": ["1.1.1.1"]
                   }
                 }

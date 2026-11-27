@@ -1,12 +1,14 @@
-# Every six hours (and after a missed run): deliver the decider's
-# certificate when it changed, refresh the status file.
+# Every hour (and after a missed run): compare the certificate the decider's
+# front serves with the one this machine holds, deliver when they differ,
+# refresh the status file (review M5: a rebuilt public server, or a machine
+# back after a long absence, is served again within the hour).
 
 [Unit]
 Description=Nucleus decider certificate delivery timer (ADR-049)
 
 [Timer]
-OnCalendar=*-*-* 00/6:23:00
-RandomizedDelaySec=10m
+OnCalendar=hourly
+RandomizedDelaySec=5m
 Persistent=true
 Unit=__CERT_UNIT__-push.service
 
