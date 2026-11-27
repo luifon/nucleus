@@ -3,8 +3,9 @@
 # check.sh, tools/launchd/install.sh, tools/restart-bots.sh,
 # tools/caddy/install.sh
 # and dns-point.sh, tools/cloudflared/remove-route.sh,
-# tools/deploy/setup-signer-user.sh, install-node-binary.sh and
-# tools/syncthing/setup.sh.
+# tools/deploy/setup-signer-user.sh, install-node-binary.sh,
+# setup-decider.sh, setup-decider-cert.sh, decider-cert-in.sh,
+# decider-cert-push.sh and tools/syncthing/setup.sh.
 #
 # Every script runs from a copy of the repository in a temporary directory,
 # with a fake HOME and fakes for systemctl, loginctl, launchctl, curl, sudo,
@@ -30,7 +31,7 @@ new_box() {
   trap 'rm -rf "$BOX"' EXIT
   R="$BOX/repo"; H="$BOX/home"; B="$BOX/bin"; L="$BOX/log"; S="$BOX/state"
   mkdir -p "$R/tools" "$H" "$B" "$L" "$S"
-  for d in systemd launchd caddy cloudflared deploy syncthing; do
+  for d in systemd launchd caddy cloudflared deploy syncthing decider; do
     cp -R "$REAL_REPO/tools/$d" "$R/tools/$d"
   done
   cp "$REAL_REPO/tools/jobs.toml" "$R/tools/jobs.toml"
@@ -981,5 +982,420 @@ FAKE_DISABLED="dev.nucleus.discord" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools
 assert_eq "$RC" 0
 assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
 assert_contains "$OUT" "DRY   dev.nucleus.whatsapp — would bootout"
+
+# ── the decider's installation (tools/deploy/setup-decider*.sh) ────────────
+# The scripts run as root on their machines. In the tests every root step
+# goes through a fake step runner (NUCLEUS_TEST_STEP_RUNNER, honoured only
+# with NUCLEUS_FAKE_SYSROOT) that counts the steps, fails the chosen one, and
+# applies each step's effect under the box's system root.
+decider_fakes() {
+  cat > "$BOX/fake-decider" <<'EOF'
+#!/usr/bin/env bash
+# Fake nucleus-decider: check/keygen/init/pubkey on the settings' files under
+# the fake system root; keygen and init refuse an existing file (as the real one).
+cmd="$1" cfg="$3"
+val() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" "$cfg" | head -1; }
+case "$cmd" in
+  check) grep -q '^instance = "\(test\|live\)"' "$cfg" || { echo "bad settings" >&2; exit 1; }; echo "instance ok; 2 nodes" ;;
+  keygen) k="${NUCLEUS_FAKE_SYSROOT:?}$(val key_file)"; [ ! -e "$k" ] || { echo "exists" >&2; exit 1; }; echo key > "$k"; echo FAKEDECIDERPUB= ;;
+  init) f="${NUCLEUS_FAKE_SYSROOT:?}$(val state_file)"; [ ! -e "$f" ] || { echo "exists" >&2; exit 1; }; echo '{}' > "$f"; echo "state file written" ;;
+  pubkey) echo FAKEDECIDERPUB= ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat > "$BOX/fake-caddy" <<'EOF'
+#!/usr/bin/env bash
+echo "caddy $*" >> "$FAKE_LOG/caddy.log"
+case "$1" in
+  list-modules) printf 'http.handlers.reverse_proxy\n%s\n' "${FAKE_CADDY_MODULE-dns.providers.cloudflare}" ;;
+  adapt|validate) [ -f "$3" ] || exit 1; echo '{}' ;;
+esac
+exit 0
+EOF
+  cat > "$B/getent" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = passwd ] && [ -f "$FAKE_STATE/account.$2" ] && { echo "$2:x:999:999::/:/bin/false"; exit 0; }
+exit 2
+EOF
+  cat > "$B/step-runner" <<'EOF'
+#!/usr/bin/env bash
+# The fake root: one call per step of the script.
+set -eu
+n=$(( $(cat "$FAKE_STATE/steps" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$FAKE_STATE/steps"
+echo "$*" >> "$FAKE_LOG/steps.log"
+if [ "$n" = "${FAKE_FAIL_AT:-0}" ]; then echo "injected failure at step $n" >&2; exit 98; fi
+map() { case "$1" in "${BOX_ROOT:?}"/*) printf '%s' "$1" ;; /*) printf '%s%s' "${NUCLEUS_FAKE_SYSROOT:?}" "$1" ;; *) printf '%s' "$1" ;; esac; }
+mapped() { local a; for a in "$@"; do printf '%s\0' "$(map "$a")"; done; }
+cmd="$1"; shift
+case "$cmd" in
+  useradd) eval "last=\${$#}"; touch "$FAKE_STATE/account.$last" ;;
+  userdel) rm -f "${FAKE_STATE:?}/account.$1" ;;
+  usermod|systemctl|ufw|firewall-cmd) echo "$cmd $*" >> "$FAKE_LOG/system.log" ;;
+  install)
+    args=() dir=0
+    while [ $# -gt 0 ]; do case "$1" in -o|-g|-m) shift 2 ;; -d) dir=1; shift ;; *) args+=("$1"); shift ;; esac; done
+    if [ "$dir" = 1 ]; then mkdir -p "$(map "${args[0]}")"; else d="$(map "${args[1]}")"; mkdir -p "${d%/*}"; cp "$(map "${args[0]}")" "$d"; fi ;;
+  runuser) shift 2; [ "$1" = -- ] && shift; mapfile -d '' a < <(mapped "$@"); exec "${a[@]}" ;;
+  sh|rm|mv|cat) mapfile -d '' a < <(mapped "$@"); exec "$cmd" "${a[@]}" ;;
+  /*) mapfile -d '' a < <(mapped "$cmd" "$@"); exec "${a[@]}" ;;
+  *) echo "unexpected root command $cmd" >&2; exit 99 ;;
+esac
+EOF
+  chmod +x "$BOX/fake-decider" "$BOX/fake-caddy" "$B/getent" "$B/step-runner"
+}
+decider_config() {  # <state folder> [instance kind] → $BOX/decider.toml
+  sed -e "s|__DEC_STATE__|$1|g" -e "s|^instance = \"test\"|instance = \"${2:-live}\"|" "$REAL_REPO/tools/decider/decider.toml.example" > "$BOX/decider.toml"
+  [ -f "$BOX/delivery.pub" ] || ssh-keygen -q -t ed25519 -N '' -C job -f "$BOX/delivery" </dev/null
+}
+DEC_ARGS() { echo "--config $BOX/decider.toml --binary $BOX/fake-decider --caddy $BOX/fake-caddy --name decider.example.com --port 8443"; }
+ROOTENV() { echo "NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0 NUCLEUS_TEST_STEP_RUNNER=$B/step-runner BOX_ROOT=$BOX FAKE_FAIL_AT=${1:-0}"; }
+# shellcheck disable=SC2046
+
+test_case "decider setup: a dry run prints every step and changes nothing"
+new_box; decider_fakes; decider_config /var/lib/nucleus-decider
+run tools/deploy/setup-decider.sh $(DEC_ARGS) --delivery-key "$BOX/delivery.pub"
+assert_eq "$RC" 0 "$OUT"
+for want in "+ useradd --system --user-group --no-create-home --home-dir /var/lib/nucleus-decider --shell /usr/sbin/nologin nucleus-decider" \
+  "+ install -o root -g root -m 0755 $BOX/fake-decider /usr/local/lib/nucleus-decider/nucleus-decider" \
+  "+ install -o root -g nucleus-decider -m 0640 $BOX/decider.toml /etc/nucleus-decider/decider.toml" \
+  "+ install -d -o nucleus-decider -g nucleus-decider -m 0700 /var/lib/nucleus-decider" \
+  "+ runuser -u nucleus-decider -- /usr/local/lib/nucleus-decider/nucleus-decider check --config /etc/nucleus-decider/decider.toml" \
+  "keygen --config /etc/nucleus-decider/decider.toml" "init --config /etc/nucleus-decider/decider.toml" \
+  "+ install -o root -g root -m 0755 $BOX/fake-caddy /usr/local/lib/nucleus-decider-tls/caddy" \
+  "+ install -d -o root -g nucleus-decider-tls -m 0750 /etc/nucleus-decider-tls/tls" \
+  "--shell /bin/sh nucleus-decider-certin" "+ usermod -p * nucleus-decider-certin" \
+  "/var/lib/nucleus-decider-certin/.ssh/authorized_keys" "/etc/systemd/system/nucleus-decider.service" \
+  "/etc/systemd/system/nucleus-decider-tls.service" "/etc/systemd/system/nucleus-decider-certin.path" \
+  "+ systemctl restart nucleus-decider.service" "NUCLEUS_DECIDER_URL=https://decider.example.com:8443" \
+  "open TCP 8443" "dry run: nothing changed"; do
+  assert_contains "$OUT" "$want"
+done
+assert_not_contains "$OUT" ".nucleus-instance" "the live instance gets no markers"
+assert_not_contains "$OUT" ":443"
+[ -z "$(find "$BOX/sys" -mindepth 1 2>/dev/null)" ] || fail_test "the dry run wrote under the system root"
+[ ! -e "$L/steps.log" ] || fail_test "the dry run ran a step"
+run tools/deploy/setup-decider.sh $(DEC_ARGS) --apply
+assert_eq "$RC" 1 "--apply as a user"
+assert_contains "$OUT" "--apply needs root"
+
+test_case "decider setup refuses a missing front binary, ports 80 and 443, a public listen and files outside the state folder"
+new_box; decider_fakes; decider_config /var/lib/nucleus-decider
+run tools/deploy/setup-decider.sh --config "$BOX/decider.toml" --binary "$BOX/fake-decider" --caddy "$BOX/no-caddy" --name decider.example.com --port 8443
+assert_eq "$RC" 2; assert_contains "$OUT" "This script downloads nothing"
+for p in 80 443 1023 70000 7390 x; do
+  run tools/deploy/setup-decider.sh --config "$BOX/decider.toml" --binary "$BOX/fake-decider" --caddy "$BOX/fake-caddy" --name decider.example.com --port "$p"
+  assert_eq "$RC" 2 "port $p: $OUT"
+done
+run tools/deploy/setup-decider.sh --config "$BOX/decider.toml" --binary "$BOX/fake-decider" --caddy "$BOX/fake-caddy" --name decider --port 8443
+assert_eq "$RC" 2 "a short name"
+sed -i 's|^listen = .*|listen = "192.0.2.10:7390"|' "$BOX/decider.toml"
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "loopback"
+decider_config /var/lib/elsewhere
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "must be in /var/lib/nucleus-decider"
+decider_config /var/lib/nucleus-decider test
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "this is the live instance"
+decider_config /var/lib/nucleus-decider
+printf 'command="x" ssh-ed25519 AAAA\n' > "$BOX/bad.pub"
+run tools/deploy/setup-decider.sh $(DEC_ARGS) --delivery-key "$BOX/bad.pub"; assert_eq "$RC" 2 "a key with options"
+
+test_case "decider setup: the settings template and a test prefix's own names"
+new_box; decider_fakes
+run tools/deploy/setup-decider.sh --print-config-template
+assert_eq "$RC" 0
+assert_contains "$OUT" 'state_file = "/var/lib/nucleus-decider/state.json"'
+assert_contains "$OUT" 'instance = "live"'
+printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+run tools/deploy/setup-decider.sh --print-config-template
+assert_contains "$OUT" 'key_file = "/var/lib/test.copy-decider/decider.key"'
+assert_contains "$OUT" 'instance = "test"'
+decider_config /var/lib/test.copy-decider test
+run tools/deploy/setup-decider.sh $(DEC_ARGS)
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "prepare-decider-dir /var/lib/test.copy-decider .nucleus-instance test.copy"
+assert_contains "$OUT" "useradd --system --user-group --no-create-home --home-dir /var/lib/test.copy-decider --shell /usr/sbin/nologin test-copy-decider"
+assert_contains "$OUT" "/etc/systemd/system/test-copy-decider-tls.service"
+for live in /usr/local/lib/nucleus-decider /etc/nucleus-decider /var/lib/nucleus-decider " nucleus-decider.service"; do assert_not_contains "$OUT" "$live"; done
+# A folder of this prefix without its marker is another install's: refused.
+mkdir -p "$BOX/sys/etc/test.copy-decider"
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "was not created for the prefix test.copy"
+rmdir "$BOX/sys/etc/test.copy-decider"; ln -s "$BOX" "$BOX/sys/etc/test.copy-decider"
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "symbolic link"
+rm "$BOX/sys/etc/test.copy-decider"
+touch "$S/account.test-copy-decider"
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "the account test-copy-decider exists"
+
+decider_apply_loop() {  # <label> <script> <check function> [args…]: fail every step in turn, then run again
+  local label="$1" script="$2" check="$3"; shift 3
+  local fail_at=0 total=0
+  while :; do
+    rm -rf "${BOX:?}/sys"; rm -f "${S:?}"/account.* "${S:?}/steps" "${L:?}/steps.log"; mkdir -p "$BOX/sys"
+    EXTRA_ENV="$(ROOTENV "$fail_at")" run "$script" "$@" --apply
+    if [ "$fail_at" = 0 ]; then
+      assert_eq "$RC" 0 "$label baseline: $OUT"
+      total="$(cat "$S/steps")"
+    else
+      assert_eq "$RC" 98 "$label interrupted at step $fail_at: $OUT"
+      EXTRA_ENV="$(ROOTENV 0)" run "$script" "$@" --apply
+      assert_eq "$RC" 0 "$label retry after step $fail_at ($(sed -n "${fail_at}p" "$L/steps.log")): $OUT"
+    fi
+    "$check" "$fail_at"
+    [ "$CURRENT_FAILED" = 0 ] || { echo "    (at step $fail_at: $(sed -n "${fail_at}p" "$L/steps.log"))"; break; }
+    [ "$fail_at" -lt "$total" ] || break
+    fail_at=$((fail_at + 1))
+  done
+  [ "$total" -gt 15 ] || fail_test "$label: only $total steps were counted"
+}
+decider_installed() {  # <base> <user>
+  local sr="$BOX/sys" b="$1" u="$2" f d a
+  for f in "/usr/local/lib/$b/nucleus-decider" "/usr/local/lib/$b/decider-cert-in" "/etc/$b/decider.toml" "/var/lib/$b/decider.key" "/var/lib/$b/state.json" \
+           "/usr/local/lib/$b-tls/caddy" "/etc/$b-tls/Caddyfile" "/var/lib/$b-certin/.ssh/authorized_keys" \
+           "/etc/systemd/system/$u.service" "/etc/systemd/system/$u-tls.service" "/etc/systemd/system/$u-certin.path" "/etc/systemd/system/$u-certin.service"; do
+    [ -f "$sr$f" ] || fail_test "missing $f"
+  done
+  for d in "/var/lib/$b-certin/inbox" "/var/lib/$b-certin/result" "/etc/$b-tls/tls" "/var/lib/$b-tls"; do [ -d "$sr$d" ] || fail_test "missing $d"; done
+  for a in "$u" "$u-tls" "$u-certin"; do [ -f "$S/account.$a" ] || fail_test "no account $a"; done
+}
+check_live_decider() {
+  decider_installed nucleus-decider nucleus-decider
+  local cf unit; cf="$(cat "$BOX/sys/etc/nucleus-decider-tls/Caddyfile" 2>/dev/null)"
+  assert_contains "$cf" "https://decider.example.com:8443 {"
+  assert_contains "$cf" "reverse_proxy 127.0.0.1:7390"
+  assert_contains "$cf" "auto_https off"
+  assert_contains "$cf" "max_size 8192"
+  assert_contains "$cf" "admin unix//run/nucleus-decider-tls/admin.sock"
+  assert_not_contains "$cf" "__"
+  assert_contains "$(cat "$BOX/sys/var/lib/nucleus-decider-certin/.ssh/authorized_keys" 2>/dev/null)" \
+    'restrict,command="/usr/local/lib/nucleus-decider/decider-cert-in receive --inbox /var/lib/nucleus-decider-certin/inbox --result /var/lib/nucleus-decider-certin/result --name decider.example.com" ssh-ed25519 '
+  unit="$(cat "$BOX/sys/etc/systemd/system/nucleus-decider.service" 2>/dev/null)"
+  assert_contains "$unit" "ExecStart=/usr/local/lib/nucleus-decider/nucleus-decider serve --config /etc/nucleus-decider/decider.toml"
+  assert_contains "$unit" "ReadWritePaths=/var/lib/nucleus-decider"
+  assert_not_contains "$unit" "nucleus-instance"
+  assert_contains "$(cat "$BOX/sys/etc/systemd/system/nucleus-decider-certin.service" 2>/dev/null)" "--name decider.example.com --unit nucleus-decider-tls.service"
+}
+test_case "decider setup --apply can be repeated after a failure at every step (live names)"
+new_box; decider_fakes; decider_config /var/lib/nucleus-decider
+decider_apply_loop live tools/deploy/setup-decider.sh check_live_decider $(DEC_ARGS) --delivery-key "$BOX/delivery.pub"
+# Once more on the installed state: the key and the state are kept.
+EXTRA_ENV="$(ROOTENV 0)" run tools/deploy/setup-decider.sh $(DEC_ARGS) --apply
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "key exists: /var/lib/nucleus-decider/decider.key (never replaced)"
+assert_contains "$OUT" "state file exists: /var/lib/nucleus-decider/state.json (never replaced)"
+assert_contains "$OUT" "FAKEDECIDERPUB="
+
+check_test_decider() {
+  local d
+  decider_installed test.copy-decider test-copy-decider
+  for d in /var/lib/test.copy-decider /etc/test.copy-decider /usr/local/lib/test.copy-decider /etc/test.copy-decider-tls \
+           /usr/local/lib/test.copy-decider-tls /var/lib/test.copy-decider-tls /var/lib/test.copy-decider-certin; do
+    assert_eq "$(cat "$BOX/sys$d/.nucleus-instance" 2>/dev/null)" test.copy "marker of $d"
+  done
+  assert_contains "$(cat "$BOX/sys/etc/systemd/system/test-copy-decider-tls.service" 2>/dev/null)" "# nucleus-instance: test.copy"
+  [ ! -e "$BOX/sys/var/lib/nucleus-decider" ] || fail_test "the live state folder was written"
+}
+test_case "decider setup --apply of a test prefix: markers first, repeatable after every step, beside the live names"
+new_box; decider_fakes
+printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+decider_config /var/lib/test.copy-decider test
+sed -i 's|^listen = .*|listen = "127.0.0.1:7391"|' "$BOX/decider.toml"
+decider_apply_loop test tools/deploy/setup-decider.sh check_test_decider $(DEC_ARGS) --delivery-key "$BOX/delivery.pub"
+
+test_case "decider setup: the firewall rule only with --apply-firewall, and the removal keeps the key"
+new_box; decider_fakes; decider_config /var/lib/nucleus-decider
+printf '#!/bin/sh\nexit 0\n' > "$B/ufw"; chmod +x "$B/ufw"
+run tools/deploy/setup-decider.sh $(DEC_ARGS)
+assert_contains "$OUT" "  ufw allow 8443/tcp"; assert_not_contains "$OUT" "+ ufw"
+run tools/deploy/setup-decider.sh $(DEC_ARGS) --apply-firewall
+assert_contains "$OUT" "+ ufw allow 8443/tcp"
+run tools/deploy/setup-decider.sh --remove
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "+ systemctl disable --now nucleus-decider-certin.path"
+assert_contains "$OUT" "+ rm -rf /var/lib/nucleus-decider-certin"
+assert_contains "$OUT" "kept: /etc/nucleus-decider (settings), /var/lib/nucleus-decider"
+printf '%s\n' "$OUT" | grep -qx '+ rm -rf /var/lib/nucleus-decider' && fail_test "the removal deletes the decider's key"
+printf '%s\n' "$OUT" | grep -qx '+ userdel nucleus-decider' && fail_test "the removal deletes the decider's account"
+
+# ── the certificate job (setup-decider-cert.sh) ─────────────────────────────
+cert_inputs() {
+  printf 'OTHER=1\nCF_API_TOKEN=tok-secret-value-123\n' > "$BOX/dns.env"; chmod 0600 "$BOX/dns.env"
+  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfThePublicServerForTestsOnly01 root@server\n' > "$BOX/host.pub"
+}
+CERT_ARGS() { echo "--name decider.example.com --ssh-host 192.0.2.10 --ssh-port 2222 --host-key $BOX/host.pub --caddy $BOX/fake-caddy --token-file $BOX/dns.env"; }
+
+test_case "decider certificate job: a dry run prints every step, never the token"
+new_box; decider_fakes; cert_inputs
+run tools/deploy/setup-decider-cert.sh $(CERT_ARGS)
+assert_eq "$RC" 0 "$OUT"
+for want in "useradd --system --user-group --no-create-home --home-dir /var/lib/nucleus-decider-cert --shell /usr/sbin/nologin nucleus-decider-cert" \
+  "/usr/local/lib/nucleus-decider-cert/decider-cert-push" "/etc/nucleus-decider-cert/caddy.json" "/etc/nucleus-decider-cert/known_hosts" \
+  "ssh-keygen -q -t ed25519" "validate $BOX/dns.env $BOX/fake-caddy /etc/nucleus-decider-cert/caddy.json" \
+  "/etc/systemd/system/nucleus-decider-cert.service" "/etc/systemd/system/nucleus-decider-cert-push.timer" \
+  "+ systemctl enable nucleus-decider-cert.service nucleus-decider-cert-push.timer" "nucleus-decider-certin@192.0.2.10 port 2222" \
+  "dry run: nothing changed"; do
+  assert_contains "$OUT" "$want"
+done
+assert_not_contains "$OUT" "tok-secret-value-123"
+[ -z "$(find "$BOX/sys" -mindepth 1 2>/dev/null)" ] || fail_test "the dry run wrote under the system root"
+
+test_case "decider certificate job refuses a Caddy without the DNS module, a readable token file and a missing variable"
+new_box; decider_fakes; cert_inputs
+EXTRA_ENV="FAKE_CADDY_MODULE=" run tools/deploy/setup-decider-cert.sh $(CERT_ARGS)
+assert_eq "$RC" 2; assert_contains "$OUT" "no dns.providers.cloudflare module"
+chmod 0644 "$BOX/dns.env"
+run tools/deploy/setup-decider-cert.sh $(CERT_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "readable or writable by others"
+printf 'OTHER=1\n' > "$BOX/dns.env"; chmod 0600 "$BOX/dns.env"
+run tools/deploy/setup-decider-cert.sh $(CERT_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "has no CF_API_TOKEN"
+cert_inputs; : > "$BOX/host.pub"
+run tools/deploy/setup-decider-cert.sh $(CERT_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "holds no SSH host public key"
+cert_inputs
+run tools/deploy/setup-decider-cert.sh $(CERT_ARGS) --dns-provider 'x;y'; assert_eq "$RC" 2
+
+check_cert_job() {
+  local sr="$BOX/sys" f j u p
+  for f in /usr/local/lib/nucleus-decider-cert/decider-cert-push /etc/nucleus-decider-cert/caddy.json /etc/nucleus-decider-cert/known_hosts \
+           /var/lib/nucleus-decider-cert/ssh/id_ed25519 /var/lib/nucleus-decider-cert/ssh/id_ed25519.pub \
+           /etc/systemd/system/nucleus-decider-cert.service /etc/systemd/system/nucleus-decider-cert-push.service /etc/systemd/system/nucleus-decider-cert-push.timer; do
+    [ -f "$sr$f" ] || fail_test "missing $f"
+  done
+  [ -f "$S/account.nucleus-decider-cert" ] || fail_test "no account"
+  j="$(cat "$sr/etc/nucleus-decider-cert/caddy.json" 2>/dev/null)"
+  assert_contains "$j" '"automate": ["decider.example.com"]'
+  assert_contains "$j" '"api_token": "{env.CF_API_TOKEN}"'
+  assert_contains "$j" '"admin": { "disabled": true'
+  assert_not_contains "$j" '"email"'
+  printf '%s' "$j" | python3 -c 'import json,sys; json.load(sys.stdin)' || fail_test "caddy.json is not JSON"
+  u="$(cat "$sr/etc/systemd/system/nucleus-decider-cert.service" 2>/dev/null)"
+  assert_contains "$u" "EnvironmentFile=$BOX/dns.env"
+  assert_contains "$u" "ExecStart=$BOX/fake-caddy run --config /etc/nucleus-decider-cert/caddy.json"
+  p="$(cat "$sr/etc/systemd/system/nucleus-decider-cert-push.service" 2>/dev/null)"
+  assert_contains "$p" "--target nucleus-decider-certin@192.0.2.10 --port 2222"
+  assert_contains "$p" "--status /var/lib/nucleus-decider-cert/status.json"
+  assert_contains "$(cat "$sr/etc/nucleus-decider-cert/known_hosts" 2>/dev/null)" "[192.0.2.10]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfThePublicServerForTestsOnly01"
+  if grep -rq "tok-secret-value-123" "$sr" "$L" 2>/dev/null; then fail_test "the token was copied or logged"; fi
+}
+test_case "decider certificate job --apply can be repeated after a failure at every step; the token is never copied"
+new_box; decider_fakes; cert_inputs
+decider_apply_loop cert tools/deploy/setup-decider-cert.sh check_cert_job $(CERT_ARGS)
+assert_not_contains "$OUT" "tok-secret-value-123"
+assert_contains "$OUT" "ssh-ed25519 "
+EXTRA_ENV="$(ROOTENV 0)" run tools/deploy/setup-decider-cert.sh $(CERT_ARGS) --apply
+assert_contains "$OUT" "delivery key exists: /var/lib/nucleus-decider-cert/ssh/id_ed25519 (never replaced)"
+
+test_case "decider certificate job: the renewal test and the removal"
+new_box; decider_fakes; cert_inputs
+run tools/deploy/setup-decider-cert.sh --force-renewal
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "+ systemctl stop nucleus-decider-cert.service"
+assert_contains "$OUT" "+ mv /var/lib/nucleus-decider-cert/caddy/certificates /var/lib/nucleus-decider-cert/caddy/certificates.replaced-"
+assert_contains "$OUT" "systemctl start nucleus-decider-cert-push.service"
+run tools/deploy/setup-decider-cert.sh --remove
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "+ systemctl disable --now nucleus-decider-cert-push.timer"
+assert_contains "$OUT" "+ userdel nucleus-decider-cert"
+
+# ── the certificate's way: push → forced command → root installer ──────────
+make_certs() {  # → $BOX/pki: a test CA and bundles (good, wrong name, key mismatch, expired)
+  local p="$BOX/pki"; mkdir -p "$p"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$p/ca.key" -out "$p/ca.pem" -subj /CN=Test-CA -days 30 2>/dev/null
+  leaf() {  # <name> <host> [extra x509 args]
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$p/$1.key" -out "$p/$1.csr" -subj "/CN=$2" 2>/dev/null
+    printf 'subjectAltName=DNS:%s\n' "$2" > "$p/$1.ext"
+    openssl x509 -req -in "$p/$1.csr" -CA "$p/ca.pem" -CAkey "$p/ca.key" -CAcreateserial -out "$p/$1.crt" -extfile "$p/$1.ext" "${@:3}" 2>/dev/null
+    cat "$p/$1.crt" "$p/ca.pem" "$p/$1.key" > "$p/$1.bundle"
+  }
+  leaf good decider.example.com -days 20
+  leaf other other.example.com -days 20
+  leaf old decider.example.com -not_before 20200101000000Z -not_after 20200201000000Z
+  leaf good2 decider.example.com -days 25
+  cat "$p/good.crt" "$p/other.key" > "$p/mismatch.bundle"
+}
+cert_in() { bash "$R/tools/deploy/decider-cert-in.sh" "$@"; }
+
+test_case "decider certificate receiver: the validation refuses what the front must not serve"
+new_box; make_certs
+P="$BOX/pki"
+OUT="$(cert_in check --name decider.example.com --ca-file "$P/ca.pem" < "$P/good.bundle")"; assert_eq "$?" 0 "$OUT"
+assert_matches "$OUT" '^[0-9]{10}$'
+for c in "other.bundle:wrong-name" "mismatch.bundle:key-mismatch" "old.bundle:expired"; do
+  OUT="$(cert_in check --name decider.example.com --ca-file "$P/ca.pem" < "$P/${c%%:*}")"; RC=$?
+  assert_eq "$RC" 1 "${c%%:*}"; assert_eq "$OUT" "refused ${c#*:}"
+done
+OUT="$(cert_in check --name decider.example.com < "$P/good.bundle")"; assert_eq "$OUT" "refused untrusted-chain" "the system store does not know the test CA"
+OUT="$(cat "$P/good.bundle" "$P/other.key" | cert_in check --name decider.example.com --ca-file "$P/ca.pem")"; assert_eq "$OUT" "refused key-count"
+OUT="$(head -c 70000 /dev/zero | cert_in check --name decider.example.com)"; assert_eq "$OUT" "refused too-large"
+OUT="$(cert_in check --name 'a b' < "$P/good.bundle")"; assert_eq "$OUT" "refused usage"
+
+test_case "decider certificate: delivery, group-only read, reload of the front only, the previous pair back on a failed reload"
+new_box; make_certs
+P="$BOX/pki" IN="$BOX/in" TLSD="$BOX/tls" CD="$BOX/caddy/certificates/acme/decider.example.com"
+mkdir -p "$IN/inbox" "$IN/result" "$TLSD" "$CD"
+cat "$P/good.crt" "$P/ca.pem" > "$CD/decider.example.com.crt"; cp "$P/good.key" "$CD/decider.example.com.key"
+cat > "$B/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$FAKE_LOG/systemctl.log"
+case "$1" in
+  is-active) [ -f "$FAKE_STATE/front-active" ] ;;
+  start) : > "$FAKE_STATE/front-active" ;;
+  reload) [ "${FAKE_RELOAD_FAIL:-0}" = 0 ] ;;
+esac
+EOF
+# The fake ssh is the public server: the forced command (the receiver) and,
+# as the path unit would, the root installer.
+cat > "$B/ssh" <<EOF
+#!/usr/bin/env bash
+echo "ssh \$*" >> "\$FAKE_LOG/ssh.log"
+[ "\${FAKE_SSH:-ok}" = ok ] || { echo "ssh: connect to host: Connection refused" >&2; exit 255; }
+cat > "$BOX/sent.pem"
+bash "$R/tools/deploy/decider-cert-in.sh" receive --inbox "$IN/inbox" --result "$IN/result" --name decider.example.com --wait 5 --ca-file "$P/ca.pem" < "$BOX/sent.pem" > "$BOX/recv.out" &
+r=\$!
+sleep 0.3
+bash "$R/tools/deploy/decider-cert-in.sh" install --inbox "$IN/inbox" --result "$IN/result" --tls-dir "$TLSD" --group "\$(id -gn)" --name decider.example.com --unit test-front.service --ca-file "$P/ca.pem" >> "\$FAKE_LOG/install.log" 2>&1
+wait \$r; rc=\$?
+cat "$BOX/recv.out"; exit \$rc
+EOF
+chmod +x "$B/systemctl" "$B/ssh"
+push() { OUT="$(env -i HOME="$H" PATH="$B:/usr/bin:/bin" TMPDIR="$BOX" FAKE_LOG="$L" FAKE_STATE="$S" FAKE_SSH="${FAKE_SSH:-ok}" FAKE_RELOAD_FAIL="${FAKE_RELOAD_FAIL:-0}" \
+  bash "$R/tools/deploy/decider-cert-push.sh" --data "$BOX/caddy" --name decider.example.com --target nucleus-decider-certin@192.0.2.10 --port 2222 \
+  --key "$BOX/key" --known-hosts "$BOX/kh" --status "$BOX/status.json" "$@" 2>&1)"; RC=$?; }
+not_after() { sed -n 's/.*"not_after_wall":\([0-9]*\).*/\1/p' "$BOX/status.json"; }
+push
+assert_eq "$RC" 0 "$OUT"; assert_contains "$OUT" "delivered: the public server installed the certificate"
+assert_contains "$(cat "$BOX/status.json")" '"result":"delivered"'; assert_contains "$(cat "$BOX/status.json")" '"format":1'
+end_ms="$(not_after)"
+assert_eq "$end_ms" "$(( $(date -u -d "$(openssl x509 -in "$P/good.crt" -noout -enddate | sed 's/notAfter=//')" +%s) * 1000 ))" "the delivered certificate's end"
+assert_eq "$(stat -c '%a' "$BOX/status.json")" 644
+assert_eq "$(stat -c '%a' "$TLSD/key.pem")" 640
+assert_eq "$(openssl x509 -in "$TLSD/cert.pem" -noout -fingerprint)" "$(openssl x509 -in "$P/good.crt" -noout -fingerprint)"
+assert_contains "$(logf systemctl)" "systemctl start test-front.service"
+assert_contains "$(logf ssh)" "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$BOX/kh"
+assert_contains "$(logf ssh)" "nucleus-decider-certin@192.0.2.10"
+push
+assert_eq "$RC" 0; assert_contains "$OUT" "is current"; assert_contains "$(cat "$BOX/status.json")" '"result":"unchanged"'
+assert_eq "$(grep -c . "$L/ssh.log")" 1 "no second delivery of the same pair"
+push --force
+assert_eq "$RC" 0 "$OUT"; assert_eq "$(grep -c . "$L/ssh.log")" 2 "--force delivers again"
+assert_not_contains "$(logf systemctl)" "reload" "the same pair again: nothing reloaded"
+# A failed reload puts the previous pair back and is reported.
+cp "$TLSD/cert.pem" "$BOX/before.pem"
+cat "$P/good2.crt" "$P/ca.pem" > "$CD/decider.example.com.crt"; cp "$P/good2.key" "$CD/decider.example.com.key"
+FAKE_RELOAD_FAIL=1 push
+assert_eq "$RC" 1 "$OUT"; assert_contains "$OUT" "delivery failed"; assert_contains "$OUT" "not-installed reload-failed"
+assert_eq "$(cat "$TLSD/cert.pem")" "$(cat "$BOX/before.pem")" "the previous certificate is back"
+assert_contains "$(cat "$BOX/status.json")" '"result":"delivery-failed"'
+assert_eq "$(not_after)" "$end_ms" "the end of the certificate still installed"
+FAKE_SSH=down push
+assert_eq "$RC" 1; assert_contains "$OUT" "Connection refused"
+assert_eq "$(not_after)" "$end_ms"
+push
+assert_eq "$RC" 0 "$OUT (the same bundle again after a failed install)"; assert_contains "$(cat "$BOX/status.json")" '"result":"delivered"'
+assert_contains "$(logf systemctl)" "systemctl reload test-front.service"
+assert_eq "$(openssl x509 -in "$TLSD/cert.pem" -noout -fingerprint)" "$(openssl x509 -in "$P/good2.crt" -noout -fingerprint)"
+# The inbox belongs to the receiving user: a link there is never read.
+rm -f "${IN:?}/inbox/bundle.pem"; ln -s /etc/hostname "$IN/inbox/bundle.pem"
+bash "$R/tools/deploy/decider-cert-in.sh" install --inbox "$IN/inbox" --result "$IN/result" --tls-dir "$TLSD" --group "$(id -gn)" --name decider.example.com --unit test-front.service
+assert_eq "$?" 0 "a link in the inbox is ignored"
+rm -rf "${BOX:?}/caddy/certificates"
+push
+assert_eq "$RC" 1; assert_contains "$(cat "$BOX/status.json")" '"result":"no-certificate"'
 
 finish
