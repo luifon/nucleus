@@ -30,6 +30,19 @@ dms_always_respond = true
 # Path to your Obsidian vault. Tilde-expanded at load.
 vault_path = "~/Documents/Obsidian"
 
+# Ordered Home tiles. Omit an entry to hide it, or use widgets = [] for no
+# tiles. Omit filters to show all. See ADR-051 for the filters by widget.
+[home]
+widgets = [
+    { id = "attention" },
+    { id = "calendars" },
+    { id = "study-progress" },
+    { id = "areas" },
+    { id = "projects" },
+    { id = "recent-notes" },
+    { id = "wellbeing" },
+]
+
 [news]
 # Informational — the real schedule is the plist's StartCalendarInterval
 # (09:00 + 19:00 local, ADR-031).

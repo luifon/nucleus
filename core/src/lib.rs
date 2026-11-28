@@ -19,6 +19,7 @@
 
 pub mod agent_msg;
 pub mod attention;
+pub mod home;
 pub mod agents;
 pub mod caller;
 pub mod chore_state;

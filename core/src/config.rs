@@ -30,6 +30,7 @@ pub struct Settings {
     pub backup: BackupConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
+    pub home: crate::home::HomeConfig,
     pub ports: PortsConfig,
 }
 
@@ -1526,6 +1527,8 @@ struct TomlConfig {
     tasks: TasksConfig,
     #[serde(default)]
     work: WorkConfig,
+    #[serde(default)]
+    home: crate::home::HomeConfig,
     ports: PortsConfig,
 }
 
@@ -1588,6 +1591,7 @@ impl Settings {
             .merge(figment::providers::Toml::file("nucleus.toml"))
             .extract()
             .context("loading nucleus.toml")?;
+        toml.home.validate()?;
 
         let identity = Identity {
             user_name: env_required("NUCLEUS_USER_NAME")?,
@@ -1640,6 +1644,7 @@ impl Settings {
             backup,
             tasks: toml.tasks,
             work: toml.work,
+            home: toml.home,
             ports: toml.ports,
         })
     }

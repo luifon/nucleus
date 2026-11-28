@@ -7,8 +7,9 @@ do immediately. Agents ask when ownership or the need to track it is unclear.
 Completion and cancellation preserve the record. Categories are controlled by
 the operator and can be added by an agent after approval.
 
-The `nucleus needs-me` command owns writes to `memory/attention.db`. Clients
-use the same interface to list, file, reschedule, snooze and resolve tasks.
+The `nucleus_core::attention` module owns all access to `memory/attention.db`.
+The `nucleus needs-me` CLI and dashboard API call that module to list, file,
+reschedule, snooze and resolve tasks.
 A planned date, a deadline, and a snooze are independent. The dashboard shows
 global urgent and overdue counts across category filters. A deadline within
 24 hours or an explicit flag makes an open item urgent. A date with no time
@@ -34,3 +35,40 @@ Calendar events and operator tasks remain separate. Existing service
 sessions retain their current behavior during the first source cutover.
 Cross-device delivery, outbound notifications and message-derived intake
 are subsequent work.
+
+## Home surfaces
+
+The dashboard at `/` presents the same sources as the local vault Home.
+System health tiles live at `/status`. The dashboard API and `nucleus home`
+call the same Rust readers. Calendar and study processing still run in
+their existing local source programs. The vault reader applies the
+dashboard's vault exclusions before returning note titles, links, or
+ratings. Calendar periods, timed deadlines and the end of a date-only
+deadline use `NUCLEUS_TZ` (then `TZ`, with UTC as the default).
+
+| Widget ID | Local vault Home inventory | Shared read |
+| --- | --- | --- |
+| `attention` | Attention, by-date groups and history show task, category, planned day and deadline. Counts are global. Category checkboxes filter the list. Task details show the description and source, edit planned day, deadline, snooze and explicit urgency, mark done, reopen and show the audit trail. The dashboard also files and cancels tasks. | The plugin calls `nucleus needs-me list --history`, `edit` and `history`. `nucleus home attention` and `GET /api/home/attention` share the queue, group order, history order and urgency calculation over that same listing. Writes and event history use the existing ledger functions. |
+| `calendars` | A week or six-week month grid marks event calendars. Previous, next, today, date selection and calendar filtering control the selected day's agenda. An event opens its time range, calendar and location. | The plugin opens a local calendar reader app with start and end timestamps and an output file. `nucleus home calendar DATE --period week\|month` and `GET /api/home/calendar` call that same reader and assign events to days. |
+| `study-progress` | Overall and current-class progress show percentages, watched and remaining hours, estimates and snapshot age. The overview link opens a vault note. | The plugin invokes a private study reader over its cached state. `nucleus home study` and `GET /api/home/study` invoke the same configured reader. The overview comes from the vault feed. |
+| `projects` | Projects active in the last 14 days show a hub link and the most recent vault edit or mapped repository commit as evidence. | The plugin reads vault folder and note metadata and the latest commit of each mapped repository. `nucleus home vault` and `GET /api/home/vault` read both sources. |
+| `areas` | Area folders are listed alphabetically. A matching hub opens in the vault. | The plugin reads area folders and their direct Markdown children. Both views can use the vault feed's `areas` field. |
+| `recent-notes` | The 18 most recently modified eligible notes show their titles and parent folders. Each note opens in the vault. | The plugin reads vault Markdown metadata and modification times. Both views can use the vault feed's `recent` field. |
+| `wellbeing` | The last 30 days of check-ins show mental, physical and spiritual ratings from 1 to 5. Selecting a plotted date reveals its scores. A link opens the check-in overview. | The plugin reads values from date-named notes' frontmatter. Both views can use the vault feed's `wellbeing`, `wellbeing_start` and `wellbeing_note` fields. |
+
+The toolbar has a Home note link when the note exists, a refresh control and
+the current date. Attention, calendar and study data also refresh once a
+minute while the page is visible. Each edit supplies the version shown when
+its editor opened. A stale edit returns HTTP 409 and the widget reloads the
+listing while surfacing the conflict beside the task.
+
+The ordered `[home].widgets` array belongs in the untracked `nucleus.toml`.
+Missing configuration shows Attention. An explicit empty array hides all
+widgets. Widget IDs are validated at startup. `system-lines` is reserved.
+A widget's optional `filters` array matches category names for Attention
+(initial selection), calendar names for Calendars, class names for Study
+(overall progress is always shown), folder names for Projects and Areas,
+top-level bucket names for Recent Notes, and `mental`, `physical` or
+`spiritual` for Wellbeing. Private source paths and repository mappings
+and color overrides come from the `NUCLEUS_HOME_*` variables documented in
+`.env.example`.

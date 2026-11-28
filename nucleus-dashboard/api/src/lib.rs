@@ -170,6 +170,26 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     });
     app = app.nest("/vault/api", handlers::vault::router(vault_state));
 
+    let ledger = if settings.home.has(nucleus_core::home::WidgetId::Attention) {
+        match nucleus_core::attention::open(&workspace_root).await {
+            Ok(ledger) => Some(ledger),
+            Err(error) => {
+                tracing::warn!("failed to open Home attention ledger: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let home_state = Arc::new(handlers::home::HomeState {
+        config: settings.home.clone(),
+        sources: nucleus_core::home::Sources::from_env()?,
+        workspace: workspace_root.clone(),
+        vault: vault_root.clone(),
+        ledger,
+    });
+    app = app.nest("/api/home", handlers::home::router(home_state));
+
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
     let chat_pool_for_dash = match db::open(&workspace_root.join("memory/chat.db")).await {
         Ok(p) => Some(p),

@@ -1,56 +1,62 @@
-import { RefreshCw } from "lucide-react";
-import PageShell from "@/components/PageShell";
-import HealthTile from "@/components/dashboard/HealthTile";
-import GlancesTile from "@/components/dashboard/GlancesTile";
-import DockerTile from "@/components/dashboard/DockerTile";
-import TunnelTile from "@/components/dashboard/TunnelTile";
-import AgentsHealthTile from "@/components/dashboard/AgentsHealthTile";
-import { usePolling } from "@/lib/hooks";
-import {
-  getDashboardHealth,
-  getDashboardGlances,
-  getDashboardDocker,
-  getDashboardTunnel,
-  listAgents,
-} from "@/lib/api";
+import { useState, type ComponentType } from "react";
+import AttentionWidget from "@/components/home/AttentionWidget";
+import CalendarWidget from "@/components/home/CalendarWidget";
+import { AreasWidget, ProjectsWidget, RecentWidget, StudyWidget, WellbeingWidget } from "@/components/home/ReferenceWidgets";
+import { displayDate, NoteLink, SourceError } from "@/components/home/shared";
+import { getHomeLayout, getHomeVault } from "@/lib/api/home";
+import { useFetch, type FetchState } from "@/lib/hooks";
+import type { HomeLayout } from "@/lib/api/generated/HomeLayout";
+import type { VaultHome } from "@/lib/api/generated/VaultHome";
+import type { WidgetId } from "@/lib/api/generated/WidgetId";
+import "./home.css";
+
+type WidgetProps = {
+  filters: string[];
+  colors: Record<string, string | undefined>;
+  timezone: string;
+  refresh: number;
+  vault: FetchState<VaultHome>;
+};
+
+const widgets = {
+  attention: AttentionWidget,
+  calendars: CalendarWidget,
+  "study-progress": StudyWidget,
+  projects: ProjectsWidget,
+  areas: AreasWidget,
+  "recent-notes": RecentWidget,
+  wellbeing: WellbeingWidget,
+} satisfies Record<Exclude<WidgetId, "system-lines">, ComponentType<WidgetProps>>;
 
 export default function HomePage() {
-  const health = usePolling(getDashboardHealth, 30_000);
-  const glances = usePolling(getDashboardGlances, 30_000);
-  const docker = usePolling(getDashboardDocker, 15_000);
-  const tunnel = usePolling(getDashboardTunnel, 30_000);
-  const agents = usePolling(listAgents, 20_000);
+  const layout = useFetch(getHomeLayout);
+  if (layout.data) return <Home layout={layout.data} />;
+  return <div className="home-page">
+    <SourceError error={layout.error} />
+    {layout.loading ? <p className="home-muted">Loading home…</p> : <button onClick={layout.refetch}>Retry</button>}
+  </div>;
+}
 
-  const refresh = () => {
-    health.refetch();
-    glances.refetch();
-    docker.refetch();
-    tunnel.refetch();
-    agents.refetch();
-  };
-
-  return (
-    <PageShell
-      title="dashboard"
-      actions={
-        <button
-          onClick={refresh}
-          className="flex items-center gap-1.5 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-2.5 py-1 text-xs text-[var(--color-nucleus-faint)] hover:text-[var(--color-nucleus-accent)]"
-        >
-          <RefreshCw size={12} strokeWidth={1.75} />
-          refresh
-        </button>
-      }
-    >
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-        <HealthTile data={health.data} />
-        <AgentsHealthTile data={agents.data} />
-        <DockerTile data={docker.data} />
-        <TunnelTile data={tunnel.data} />
-        <div className="md:col-span-2 xl:col-span-3">
-          <GlancesTile data={glances.data} />
-        </div>
-      </div>
-    </PageShell>
-  );
+function Home({ layout }: { layout: HomeLayout }) {
+  const [refresh, setRefresh] = useState(0);
+  const vault = useFetch(getHomeVault, [refresh]);
+  const now = new Date().toISOString();
+  return <div className="home-page">
+    <div className="home-toolbar home-controls">
+      {vault.data?.home_note && <NoteLink note={vault.data.home_note} vault={vault.data.vault_name} label="Home note" />}
+      <button onClick={() => setRefresh((count) => count + 1)}>Refresh</button>
+      <time className="home-push" dateTime={now}>
+        {displayDate(now, layout.timezone, { weekday: "long", month: "long", day: "numeric" })}
+      </time>
+    </div>
+    {layout.widgets.length === 0 && <p className="home-muted">No Home widgets configured.</p>}
+    <div className="home-grid">
+      {layout.widgets.map(({ id, filters }) => {
+        if (id === "system-lines") return null; // Reserved by the startup registry.
+        const Widget = widgets[id];
+        const colors = id === "calendars" ? layout.calendar_colors : layout.attention_colors;
+        return <Widget key={id} filters={filters} colors={colors} timezone={layout.timezone} vault={vault} refresh={refresh} />;
+      })}
+    </div>
+  </div>;
 }
