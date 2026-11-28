@@ -166,7 +166,7 @@ fn rec(id: &str, op: Op, key: i64, after: Option<Map<String, Value>>) -> ChangeR
         origin: None,
         refs: Vec::new(),
         here: None,
-        return_term: None,
+        return_term: None, return_generation: 0,
         no_base: false,
         object_member: false,
     }
@@ -558,7 +558,7 @@ async fn the_rules_that_replace_the_agent() {
             origin: None,
             refs: Vec::new(),
             here: None,
-            return_term: None,
+            return_term: None, return_generation: 0,
             no_base: false,
             object_member: false,
         };
@@ -666,7 +666,7 @@ fn work_rec(id: &str, table: &str, op: Op, key: Value, after: Value, refs: Vec<c
         origin,
         refs,
         here: None,
-        return_term: Some(9),
+        return_term: Some(9), return_generation: 0,
         no_base: false,
         object_member: false,
     }
@@ -776,8 +776,8 @@ async fn h1_a_run_only_on_the_returning_node_is_added_whole_and_blocked() {
                 swarm.close().await;
             }
         }
-        let completion = changes::Completion { return_term: 9, retries_exhausted: false, databases: changes::completion_digests(records) };
-        let incorrect = changes::Completion { return_term: 9, retries_exhausted: false, databases: Default::default() };
+        let completion = changes::Completion { return_term: 9, generation: 0, retries_exhausted: false, databases: changes::completion_digests(records) };
+        let incorrect = changes::Completion { return_term: 9, generation: 0, retries_exhausted: false, databases: Default::default() };
         assert!(changes::serve_completion(ws, "mac", incorrect).await.unwrap_err().1.contains("return-completion-mismatch"));
         let work = crate::work::store::open(ws).await.unwrap();
         assert!(crate::work::store::run(&work, 8).await.is_err());
@@ -1157,7 +1157,7 @@ async fn resume_transfer(ws: &Path, local: &Local, records: &[ChangeRecord]) {
     pool.close().await;
     agent::step(ws, local, &Fake::default()).await.unwrap();
     let completion = changes::Completion {
-        return_term: 9,
+        return_term: 9, generation: 0,
         retries_exhausted: false,
         databases: changes::completion_digests(records.iter().map(|r| (r.db.clone(), r.id.clone()))),
     };
@@ -1326,7 +1326,7 @@ async fn matching_completion_is_refused_while_a_record_is_held() {
     rec.operator_only = true;
     assert_eq!(agent::hold(ws, "mac", &rec).await.unwrap(), agent::Held::Waiting);
     let completion = changes::Completion {
-        return_term: 9,
+        return_term: 9, generation: 0,
         retries_exhausted: false,
         databases: changes::completion_digests([(head.db, head.id)]),
     };
@@ -1351,7 +1351,7 @@ async fn a_missing_document_part_has_a_return_item() {
     }), vec![]);
     transfer_row(ws, &local, &rec).await;
     let completion = changes::Completion {
-        return_term: 9,
+        return_term: 9, generation: 0,
         retries_exhausted: false,
         databases: changes::completion_digests([(rec.db.clone(), rec.id.clone())]),
     };
@@ -1437,7 +1437,7 @@ async fn a_promoted_node_reads_shared_holds_and_their_end() {
     agent::decide(new.path(), &record.id, Action::KeepPrimary).await.unwrap();
     changes::serve(new.path(), "mac", record.clone()).await.unwrap();
     let completion = changes::Completion {
-        return_term: 9,
+        return_term: 9, generation: 0,
         retries_exhausted: false,
         databases: changes::completion_digests([(record.db.clone(), record.id.clone())]),
     };
@@ -1489,7 +1489,7 @@ async fn redeciding_an_acknowledged_return_after_undo_closes_it_again() {
     agent::decide(ws, &id, Action::ApplyUpdate).await.unwrap();
     changes::serve(ws, "mac", record.clone()).await.unwrap();
     changes::serve_completion(ws, "mac", changes::Completion {
-        return_term: 9,
+        return_term: 9, generation: 0,
         retries_exhausted: false,
         databases: changes::completion_digests([(record.db, id.clone())]),
     }).await.unwrap();

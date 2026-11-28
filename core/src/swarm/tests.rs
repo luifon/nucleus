@@ -445,12 +445,12 @@ async fn dark_wakes_do_not_renew_an_answer() {
     let f = fx();
     let d = fake(&f);
     let mut r = reporter(&f, &d);
-    let awake = report::mac_full_wake("Current System Capabilities are: CPU Graphics Audio Network");
-    let dark = report::mac_full_wake("Current System Capabilities are: CPU Network");
+    let awake = report::mac_power("Current System Capabilities are: CPU Graphics Audio Network", true) != report::Power::Dark;
+    let dark = report::mac_power("Current System Capabilities are: CPU Network", true) != report::Power::Dark;
     assert!(awake);
     assert!(!dark);
-    assert!(!report::mac_full_wake("Current System Capabilities are: None"));
-    assert!(!report::mac_full_wake("missing capability output"));
+    assert_eq!(report::mac_power("Current System Capabilities are: CPU Network", false), report::Power::Awake);
+    assert_eq!(report::mac_power("missing capability output", true), report::Power::Unknown);
     assert!(matches!(r.round_with_power(true, async { awake }).await.unwrap(), Round::Stored { .. }));
     let first = role::load(f.ws.path()).unwrap().unwrap();
     for _ in 0..6 {
@@ -460,6 +460,8 @@ async fn dark_wakes_do_not_renew_an_answer() {
     assert_eq!(role::load(f.ws.path()).unwrap().unwrap().sent_at_boot_ms, first.sent_at_boot_ms);
     assert!(matches!(r.round_with_power(true, async { awake }).await.unwrap(), Round::Stored { .. }));
     assert!(role::load(f.ws.path()).unwrap().unwrap().sent_at_boot_ms > first.sent_at_boot_ms);
+    let unknown = report::mac_power("missing capability output", true);
+    assert!(matches!(r.round_with_power(true, async { unknown != report::Power::Dark }).await.unwrap(), Round::Stored { .. }));
 }
 
 #[tokio::test]
@@ -2391,4 +2393,21 @@ fn a_real_child_binds_the_gate_to_its_executable_at_startup() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && stdout.contains("test result: ok. 1 passed"), "{mode}: {stdout}");
     }
+}
+
+#[tokio::test]
+async fn mac_power_needs_positive_recent_resume_and_handles_probe_faults() {
+    use report::{Power, Resume, mac_power, probe_power};
+    let mut resume = Resume::default();
+    let sec = std::time::Duration::from_secs;
+    assert!(!resume.recent(sec(100), sec(100)));
+    assert!(resume.recent(sec(200), sec(101)));
+    assert_eq!(mac_power("Current System Capabilities are: CPU Network", true), Power::Dark);
+    assert_eq!(mac_power("Current System Capabilities are: CPU Graphics", true), Power::Awake);
+    assert!(!resume.recent(sec(230), sec(131)));
+    assert_eq!(mac_power("Current System Capabilities are: CPU Network", false), Power::Awake);
+    assert_eq!(probe_power(tokio::process::Command::new("/no-such-power-probe"), sec(1), true).await, Power::Unknown);
+    let mut slow = tokio::process::Command::new("sleep");
+    slow.arg("5");
+    assert_eq!(probe_power(slow, std::time::Duration::from_millis(10), true).await, Power::Unknown);
 }

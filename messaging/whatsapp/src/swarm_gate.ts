@@ -211,6 +211,8 @@ export interface Permit {
   /** The sleep-counting clock's reading the act must end before (null only
    *  with `[swarm]` off). */
   deadlineMs: number | null;
+  /** Authority left at the clock sample used to issue the permit. */
+  authorityRemainingMs?: number;
   /** Remove a long act's request (call when the act ended). */
   release(): void;
 }
@@ -444,18 +446,19 @@ export function decideWith(ws: string, s: SwarmSettings, clock: ClockReading, ma
   const pr = checkPromise(ws, s, clock);
   if (pr) return refused(pr);
   const needed = maxMs + s.sendMarginMs;
-  const grant = (): Permit => {
+  const grant = (authorityRemainingMs: number): Permit => {
     const file = long && longKey !== null ? longActPath(ws, longKey) : null;
     return {
       granted: true,
       maxMs,
       deadlineMs: clock.nowMs + maxMs,
+      authorityRemainingMs: authorityRemainingMs - s.sendMarginMs,
       release: file ? () => fs.rmSync(file, { force: true }) : noRelease,
     };
   };
   const r = role(ws, s, clock);
   if (r.primary) {
-    if (needed < r.remainingMs) return grant();
+    if (needed < r.remainingMs) return grant(r.remainingMs);
     if (long && longKey !== null) {
       try {
         requestLong(ws, longKey, maxMs + longOverhead, clock);
@@ -469,7 +472,7 @@ export function decideWith(ws: string, s: SwarmSettings, clock: ClockReading, ma
   const e = outageEnd(ws, s, clock);
   if (typeof e === "string") return refused(r.why);
   if (long) return refused("long-act-waits-for-decider");
-  return needed < e - clock.nowMs ? grant() : refused("too-short");
+  return needed < e - clock.nowMs ? grant(e - clock.nowMs) : refused("too-short");
 }
 
 /** The permit for an act of `maxMs` (a long act: with `longKey`). */
@@ -486,7 +489,7 @@ export async function permit(ws: string, clock: ClockSource, maxMs: number, long
     if (second.settingsOk !== false && second.bootId !== null && second.bootId === first.bootId
         && second.nowMs >= first.nowMs && second.bootstrapUntilMs !== undefined
         && second.nowMs + maxMs + s.sendMarginMs < second.bootstrapUntilMs) {
-      return { granted: true, maxMs, deadlineMs: second.nowMs + maxMs, release: noRelease };
+      return { granted: true, maxMs, deadlineMs: second.nowMs + maxMs, authorityRemainingMs: second.bootstrapUntilMs - second.nowMs - s.sendMarginMs, release: noRelease };
     }
     return refused("settings");
   }

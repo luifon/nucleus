@@ -40,7 +40,7 @@ pub(super) async fn publish_hold(
     status: &str,
     why: Option<&str>,
 ) -> Result<()> {
-    let Some(term) = record.return_term else { return Ok(()) };
+    let Some(term) = record.return_scope()? else { return Ok(()) };
     let path = ws.join("memory").join(&record.db);
     if shared::shared_name(&record.db).is_none() || !path.exists() {
         return Ok(());
@@ -57,7 +57,7 @@ pub(super) async fn publish_hold(
              at_wall=CASE WHEN excluded.reason = 'undone' THEN excluded.at_wall ELSE {HOLDS}.at_wall END
          WHERE excluded.status != 'pending'
            AND ({HOLDS}.status != 'applied' OR excluded.status = 'applied' OR excluded.reason = 'undone')"))
-        .bind(node).bind(term as i64).bind(&record.id).bind(serde_json::to_string(record)?)
+        .bind(node).bind(term).bind(&record.id).bind(serde_json::to_string(record)?)
         .bind(status).bind(why).bind(now_ms()).execute(&pool).await?;
     pool.close().await;
     Ok(())
@@ -102,7 +102,8 @@ pub(super) async fn publish_closed(ws: &Path, store: &SqlitePool) -> Result<()> 
     let closed: Vec<(i64, String, i64, i64, String)> = sqlx::query_as(
         "SELECT id, node, term, closed_at, closed_reason FROM returns
          WHERE term IS NOT NULL AND closed_at IS NOT NULL AND closed_reason IS NOT NULL
-           AND closed_reason NOT LIKE 'superseded:%' AND end_published = 0 ORDER BY id",
+           AND closed_reason NOT LIKE 'superseded:%' AND closed_reason <> 'return finished in a later report'
+           AND end_published = 0 ORDER BY id",
     ).fetch_all(store).await?;
     for (id, node, term, at, reason) in closed {
         publish_end(ws, &node, term, at, &reason).await?;
@@ -115,6 +116,25 @@ pub(super) async fn publish_closed(ws: &Path, store: &SqlitePool) -> Result<()> 
 async fn table_present(pool: &SqlitePool, table: &str) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)")
         .bind(table).fetch_one(pool).await?)
+}
+
+/// A telemetry-only closure may have skipped the local projection.
+pub(super) async fn unresolved_holds(ws: &Path, node: &str, scope: i64) -> Result<Vec<(String, String, String, i64)>> {
+    let mut records = Vec::new();
+    for db in shared::shared_names() {
+        let path = ws.join("memory").join(db);
+        if !path.try_exists()? {
+            continue;
+        }
+        let pool = crate::db::open_read_only(&path).await?;
+        if table_present(&pool, HOLDS).await? {
+            records.extend(sqlx::query_as(&format!(
+                "SELECT id, status, record, at_wall FROM {HOLDS} WHERE node = ? AND term = ? AND status <> 'applied'"
+            )).bind(node).bind(scope).fetch_all(&pool).await?);
+        }
+        pool.close().await;
+    }
+    Ok(records)
 }
 
 /// Only the serving node projects its current return data. It rebuilds
@@ -201,7 +221,7 @@ pub(in crate::swarm) async fn refresh(ws: &Path, local_store: &SqlitePool) -> Re
             let reported_finished = answer.observations.iter().any(|observation| {
                 observation.report.node == node
                     && observation.received_wall >= at
-                    && i64::try_from(observation.report.term_seen).is_ok_and(|term_seen| term_seen > term)
+                    && observation.report.term_seen > super::changes::scope_term(term)
                     && !observation.report.operator.return_unknown
                     && observation.report.operator.return_id.is_none()
                     && observation.report.reconciling.is_none()

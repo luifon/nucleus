@@ -30,6 +30,7 @@ export const SOCKET_METHODS: Record<string, { class: "gated" | "read" | "local";
   end: { class: "local", why: "closes this process's connection" },
   terminate: { class: "local", why: "cuts this process's transport after end, so a role deadline never waits for a peer's close handshake; it never unlinks the device" },
   on: { class: "local", why: "registers a handler; it sends nothing" },
+  prependOnceListener: { class: "local", why: "installs the primary stream deadline before the library handles the open event" },
   eventNames: { class: "local", why: "lists local protocol handlers for the silent worker connection" },
   removeAllListeners: { class: "local", why: "disables decoded protocol handlers before a worker authenticates" },
   destroy: { class: "local", why: "disables the entire application event buffer and every application handler of a worker connection" },
@@ -165,6 +166,39 @@ export async function openSocket(options:SocketOptions,gate:Gate,maxMs:number,ru
 export function openScriptSocket(options:SocketOptions,ws:string,bin:string|null):Promise<WASocket> {
   const settings=readSettings(ws);
   return openSocket(options,(max,key)=>permit(ws,binaryClock(bin??"nucleus",ws),max,key),Math.min(settings?.whatsappConnectTimeoutMs??30_000,settings?.actMaxMs??40_000));
+}
+
+/** Guard the pinned client's WebSocket. Baileys captures its own send
+ * method when creating the socket, so the check must live below it. */
+export function guardTransport(sock: WASocket, active: () => boolean): void {
+  type Stream = import("node:net").Socket;
+  type WebSocket = {
+    send(data: string | Uint8Array, callback?: (error?: Error) => void): void;
+    _socket?: Stream;
+  };
+  const { socket } = sock.ws as unknown as { socket?: WebSocket };
+  if (!socket) throw new Error("the primary transport is unavailable");
+  const expired = () => new Error("connection closed: the transport permit expired");
+  const send = socket.send.bind(socket);
+  socket.send = (data, callback) => {
+    if (active()) send(data, callback);
+    else callback?.(expired());
+  };
+  // A frame accepted by WebSocket can still be waiting on compression.
+  // Check again when it reaches the stream, before Node queues the write.
+  const guardStream = () => {
+    const stream = socket._socket;
+    if (!stream) return;
+    const write = stream.write.bind(stream);
+    stream.write = ((...args: Parameters<Stream["write"]>) => {
+      if (active()) return write(...args);
+      const callback = args.find(arg => typeof arg === "function");
+      callback?.(expired());
+      return false;
+    }) as Stream["write"];
+  };
+  if (socket._socket) guardStream();
+  else sock.ws.prependOnceListener("open", guardStream);
 }
 
 type BaseSocket=ReturnType<typeof makeSocket>;

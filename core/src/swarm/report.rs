@@ -180,7 +180,7 @@ pub enum Round {
     Stored { primary: Option<String>, term: u64 },
     /// No answer was stored; the code-owned word says why.
     Failed(String),
-    /// A full wake could not be established, so no report was sent.
+    /// The power probe confirmed a dark wake, so no report was sent.
     Sleeping,
 }
 
@@ -389,27 +389,93 @@ pub fn free_bytes(ws: &Path) -> Option<u64> {
     Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
-// Apple's pmset reads System Capabilities from IOPMrootDomain. Screen
-// blanking does not change those capabilities. PowerManagement treats CPU
-// without Graphics or Audio as a dark wake.
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn mac_full_wake(output: &str) -> bool {
-    output.lines().find_map(|line| {
-        let capabilities = line.strip_prefix("Current System Capabilities are: ")?;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Power {
+    Awake,
+    Dark,
+    Unknown,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn mac_power(output: &str, recently_resumed: bool) -> Power {
+    for line in output.lines() {
+        let Some(capabilities) = line.strip_prefix("Current System Capabilities are: ") else { continue };
         let has = |capability| capabilities.split_whitespace().any(|word| word == capability);
-        Some(has("CPU") && (has("Graphics") || has("Audio")))
-    }).unwrap_or(false)
+        if capabilities == "None" {
+            return Power::Awake;
+        }
+        if has("CPU") && capabilities.split_whitespace().all(|word|
+            matches!(word, "CPU" | "Graphics" | "Audio" | "Network" | "Disk")
+        ) {
+            return if recently_resumed && !has("Graphics") && !has("Audio") {
+                Power::Dark
+            } else {
+                Power::Awake
+            };
+        }
+    }
+    Power::Unknown
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(super) struct Resume {
+    gap: Option<Duration>,
+    observed_at: Option<Duration>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Resume {
+    pub(super) fn recent(&mut self, boot: Duration, awake: Duration) -> bool {
+        let gap = boot.saturating_sub(awake);
+        // Allow 100 ms for clock sampling jitter. A 30-second observation
+        // window covers a short maintenance wake without mistaking a
+        // sustained CPU-only awake session for sleep.
+        if self.gap.is_some_and(|previous| gap > previous + Duration::from_millis(100)) {
+            self.observed_at = Some(awake);
+        }
+        self.gap = Some(gap);
+        self.observed_at.is_some_and(|at| awake.saturating_sub(at) < Duration::from_secs(30))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) async fn probe_power(mut command: tokio::process::Command, timeout: Duration, recent: bool) -> Power {
+    command.kill_on_drop(true);
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => mac_power(&String::from_utf8_lossy(&output.stdout), recent),
+        _ => Power::Unknown,
+    }
 }
 
 async fn full_wake() -> bool {
     #[cfg(target_os = "macos")]
     {
+        static RESUME: std::sync::Mutex<Resume> = std::sync::Mutex::new(Resume { gap: None, observed_at: None });
+        static DIAGNOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let recent = if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) } == 0 {
+            RESUME.lock().unwrap_or_else(|p| p.into_inner()).recent(
+                swarm_proto::clock::boot_now(),
+                Duration::new(time.tv_sec as u64, time.tv_nsec as u32),
+            )
+        } else {
+            false
+        };
         let mut pmset = tokio::process::Command::new("/usr/bin/pmset");
-        pmset.args(["-g", "systemstate"]).kill_on_drop(true);
-        matches!(
-            tokio::time::timeout(Duration::from_secs(1), pmset.output()).await,
-            Ok(Ok(output)) if output.status.success() && mac_full_wake(&String::from_utf8_lossy(&output.stdout))
-        )
+        pmset.args(["-g", "systemstate"]);
+        let power = probe_power(pmset, Duration::from_secs(1), recent).await;
+        if power == Power::Awake {
+            RESUME.lock().unwrap_or_else(|p| p.into_inner()).observed_at = None;
+        }
+        if power == Power::Unknown && !DIAGNOSED.swap(true, Relaxed) {
+            tracing::warn!("swarm report: system power probe unavailable; reporting continues");
+        } else if power != Power::Unknown {
+            DIAGNOSED.store(false, Relaxed);
+        }
+        power != Power::Dark
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -535,11 +601,6 @@ impl StepLog {
 /// One step of a return (package S10), after an answer: at most a few
 /// seconds of records, so the reporter's rounds go on.
 async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient], log: &mut StepLog) {
-    if let Err(error) = super::changes::send_discards(ws, local, clients).await {
-        log.write("the return discard", Err(format!("{error:#}")));
-    } else {
-        log.write("the return discard", Ok(()));
-    }
     if matches!(super::state::returning(ws), Ok(None)) {
         return;
     }
@@ -662,6 +723,7 @@ pub async fn run(ws: &Path) -> Result<()> {
     let mut last_round: Option<std::time::Instant> = None;
     // Package S7: a sequence a crash left unfinished is completed at start.
     super::switch::kick(ws, &local);
+    let mut discard_step: Option<tokio::task::JoinHandle<super::changes::DiscardRetry>> = None;
     let mut notice_step: Option<tokio::task::JoinHandle<()>> = None;
     let mut supervisor_step: Option<tokio::task::JoinHandle<Option<super::supervisor_check::SupervisorProblem>>> = None;
     let mut supervisor_seen: Option<super::supervisor_check::SupervisorProblem> = super::supervisor_check::current(ws);
@@ -705,6 +767,19 @@ pub async fn run(ws: &Path) -> Result<()> {
                 // (its own task; the demotion's wait never holds a report).
                 super::switch::kick(ws, &local);
                 // Package S10: the return check after every answer.
+                if local.instance == swarm_proto::wire::InstanceKind::Test
+                    && discard_step.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
+                {
+                    let mut retry = match discard_step.take() {
+                        Some(previous) => previous.await.unwrap_or_default(),
+                        None => super::changes::DiscardRetry::default(),
+                    };
+                    let (ws, local, clients) = (ws.to_path_buf(), local.clone(), peers.clients.clone());
+                    discard_step = Some(tokio::spawn(async move {
+                        let _ = retry.step(&ws, &local, &clients).await;
+                        retry
+                    }));
+                }
                 return_step(ws, &local, &peers.clients, &mut log).await;
                 // Rule A: the record of the first complete copy.
                 copy_step(ws, &local, &peers.clients, &mut log, &mut last_manifest).await;

@@ -1,4 +1,5 @@
 import { connectsOnThisNode } from "./swarm_role.js";
+import type { RoleResident } from "./swarm_role.js";
 import { waitForPrimary } from "./resident_runtime.js";
 import { markDeviceUnlinked, tryDeviceGuard } from "./device_guard.js";
 import { IncomingBatches, acceptIncomingBatch, backlogAdmitted } from "./backlog.js";
@@ -448,6 +449,7 @@ async function main() {
   if(!botOwner)throw Error("this node's WhatsApp bot is already running");
   process.once("exit",()=>botOwner.release());
   const clock=binaryClock(config.nucleusBin??"nucleus",workspaceRoot);
+  let lifetime: RoleResident | null = null;
   if(roleSettings.enabled){
     let ending:Promise<void>|null=null;
     const stopRuntime=():Promise<void>=>{
@@ -457,7 +459,7 @@ async function main() {
       const previous=liveSock;liveSock=null;
       ending=wa.disconnectSocket(previous).then(()=>closeChatWindows(roleSettings.whatsappStopTimeoutMs)).finally(()=>process.exit(0));return ending;
     };
-    const lifetime=await waitForPrimary(config,botOwner,log,stopRuntime,scriptedDevice);
+    lifetime=await waitForPrimary(config,botOwner,log,stopRuntime,scriptedDevice);
     if(roleStopping||!await connectsOnThisNode(workspaceRoot,clock)){await lifetime.stop();return;}
   }
   const deviceOwner=tryDeviceGuard(workspaceRoot,"device");
@@ -750,7 +752,7 @@ async function main() {
         return m;
       });
     },
-    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent, fake:transport.fake }),
+    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent, fake:transport.fake, resident:lifetime }),
   },scriptedDevice??undefined);
   // A test instance's file transport counts as an up connection.
   if (transport.mode === "file") whatsappBeat.up();
@@ -814,6 +816,7 @@ interface Bot {
   /** Sent-message content for Baileys' getMessage (retry requests). */
   sent: SentMessageStore;
   fake?:FakeTransport;
+  resident: RoleResident | null;
 }
 
 /** Run a `nucleus` subcommand detached, best-effort (no-op when the binary
@@ -935,6 +938,10 @@ async function connect(bot: Bot): Promise<void> {
     ...(readSettings(config.workspaceRoot)?.enabled?{connectTimeoutMs:readSettings(config.workspaceRoot)!.whatsappConnectTimeoutMs}:{}),
   },(maxMs,key)=>swarmPermit(config.workspaceRoot,roleClock,maxMs,key),readSettings(config.workspaceRoot)?.whatsappConnectTimeoutMs??30_000);
 
+  }
+  if (bot.resident && !bot.fake) {
+    const resident = bot.resident;
+    wa.guardTransport(sock, () => resident.allowsTransport());
   }
   wa.onEvent(sock,"creds.update", saveCreds);
   liveSock = sock;

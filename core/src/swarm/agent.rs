@@ -150,9 +150,8 @@ pub(crate) fn stable_return_id(node: &str, term: i64) -> i64 {
 /// The return of `node` that began in `term` (one row for the return's whole
 /// life, reopened when a record arrives after it closed); with no term (an
 /// older sender), the open return or a new one.
-async fn return_of(pool: &sqlx::SqlitePool, node: &str, term: Option<u64>) -> Result<i64> {
+async fn return_of(pool: &sqlx::SqlitePool, node: &str, term: Option<i64>) -> Result<i64> {
     if let Some(t) = term {
-        let t = i64::try_from(t)?;
         let id = stable_return_id(node, t);
         use sqlx::Connection as _;
         let mut conn = pool.acquire().await?;
@@ -254,11 +253,11 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
     let earlier = stored_decision(ws, &rec.db, &rec.id).await;
     let pool = super::store::open(ws).await?;
     let r = async {
-        if let Some(term) = rec.return_term {
+        if let Some(term) = rec.return_scope()? {
             return_state::refresh(ws, &pool).await?;
             let terminal: bool = sqlx::query_scalar("SELECT EXISTS (
                 SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_at IS NOT NULL AND closed_reason NOT LIKE 'superseded:%' AND end_published = 1)")
-                .bind(from).bind(i64::try_from(term)?).fetch_one(&pool).await?;
+                .bind(from).bind(term).fetch_one(&pool).await?;
             if terminal {
                 return Ok(match &earlier {
                     Some((action, new_id, _)) if action != Action::KeepPrimary.word() => Held::Applied {
@@ -276,7 +275,7 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
             if old == Some(0) {
                 // M6: the closed return is reopened by its record: the notice
                 // of its closing is no longer owed.
-                let ret = return_of(&pool, from, rec.return_term).await?;
+                let ret = return_of(&pool, from, rec.return_scope()?).await?;
                 let (state, action, new_id, by) = match earlier.as_ref() {
                     Some((action, new_id, by)) => (DECIDED, Some(action), new_id.as_deref(), Some(by)),
                     None => (if urgent { OPERATOR } else { PENDING }, None, None, None),
@@ -291,7 +290,7 @@ pub async fn hold(ws: &Path, from: &str, rec: &ChangeRecord) -> Result<Held> {
             sqlx::query_as("SELECT state, action, new_id FROM held_records WHERE id = ?1").bind(&rec.id).fetch_optional(&pool).await?;
         Ok(match row {
             None => {
-                let ret = return_of(&pool, from, rec.return_term).await?;
+                let ret = return_of(&pool, from, rec.return_scope()?).await?;
                 let (state, action, new_id, by) = match &earlier {
                     // Applied by an earlier primary when the decision is
                     // there; `decided` is settled by the next step (M2).
@@ -508,6 +507,7 @@ pub async fn options_explained(ws: &Path, rec: &ChangeRecord, agent: bool) -> Re
             refs: if what == "forward" { rec.refs.clone() } else { Vec::new() },
             here: None,
             return_term: rec.return_term,
+            return_generation: rec.return_generation,
             no_base: false,
             object_member: false,
         };
@@ -1396,7 +1396,8 @@ pub async fn complete_return(ws: &Path, node: &str, term: i64) -> Result<()> {
     let pool = super::store::open(ws).await?;
     let result = sqlx::query(
         "UPDATE returns SET closed_at = COALESCE(closed_at, ?3), acknowledged = 1, completion_problem = NULL,
-          closed_reason = COALESCE(closed_reason, 'completed')
+          closed_reason = CASE WHEN closed_reason = 'return finished in a later report'
+            THEN 'completed' ELSE COALESCE(closed_reason, 'completed') END
           WHERE node = ?1 AND term = ?2
             AND (active_here = 0 OR NOT EXISTS (SELECT 1 FROM held_records WHERE return_id = returns.id AND state <> 'applied'))",
     ).bind(node).bind(term).bind(now_ms()).execute(&pool).await?;
@@ -1416,7 +1417,7 @@ pub async fn complete_return(ws: &Path, node: &str, term: i64) -> Result<()> {
 pub async fn record_completion_problem(ws: &Path, node: &str, term: i64) -> Result<()> {
     let store = super::store::open(ws).await?;
     return_state::refresh(ws, &store).await?;
-    let id = return_of(&store, node, Some(u64::try_from(term)?)).await?;
+    let id = return_of(&store, node, Some(term)).await?;
     sqlx::query("UPDATE returns SET completion_problem = 'the serving node still lacks confirmation after comparing the return again' WHERE id = ?1")
         .bind(id).execute(&store).await?;
     Ok(())
@@ -1668,7 +1669,7 @@ pub async fn object_rule(ws: &Path, pool: &sqlx::SqlitePool, ret: i64, node: &st
                 let applied_here = parent_added_from(pool, ret, &r.target_db, &r.target_table, n, key, node).await?;
                 let applied_before = match rec.return_term {
                     Some(term) if !applied_here && n.starts_with(&format!("{node}@")) => {
-                        cloned_object_parent(ws, r, n, key, node, term).await?
+                        cloned_object_parent(ws, r, n, key, node, term, rec.return_generation).await?
                     }
                     _ => false,
                 };
@@ -1763,7 +1764,7 @@ async fn parent_kept_from(pool: &sqlx::SqlitePool, ret: i64, reference: &changes
 
 /// A returning node may have closed its parent's record before failover.
 /// Both the origin and the decision must identify this return.
-async fn cloned_object_parent(ws: &Path, reference: &changes::RefVal, origin: &str, key: &Value, node: &str, term: u64) -> Result<bool> {
+async fn cloned_object_parent(ws: &Path, reference: &changes::RefVal, origin: &str, key: &Value, node: &str, term: u64, generation: u32) -> Result<bool> {
     let pool = crate::db::open_read_only(&ws.join("memory").join(&reference.target_db)).await?;
     let origins = rules::ORIGINS_TABLE;
     let tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name IN (?1, ?2)")
@@ -1778,9 +1779,10 @@ async fn cloned_object_parent(ws: &Path, reference: &changes::RefVal, origin: &s
               JOIN json_each(o.origin_key) k
              WHERE o.tbl = ?1 AND o.origin_node = ?2 AND json_quote(k.value) = ?3
                AND d.node = ?4 AND json_extract(d.forward, '$.return_term') = ?5
+               AND COALESCE(json_extract(d.forward, '$.return_generation'), 0) = ?6
                AND d.action = 'insert-as-new')"
     )).bind(&reference.target_table).bind(origin).bind(key.to_string())
-      .bind(node).bind(i64::try_from(term)?).fetch_one(&pool).await?)
+      .bind(node).bind(i64::try_from(term)?).bind(generation).fetch_one(&pool).await?)
 }
 
 /// Decide held record `id` with `action` (the options are computed again
@@ -2124,7 +2126,7 @@ async fn f_o_insert_as_new_is_not_offered_when_a_unique_key_is_taken() {
             origin: None,
             refs: Vec::new(),
             here: None,
-            return_term: None,
+            return_term: None, return_generation: 0,
             no_base: false,
             object_member: false,
         }
@@ -2167,7 +2169,7 @@ async fn f6_the_list_says_why_insert_as_new_is_not_offered() {
         })).unwrap();
         ChangeRecord { transfer: None, id: "r1".into(), db: "whatsapp.db".into(), table: "outbound_queue".into(), op: Op::Insert, key, before: None,
             after: Some(after), for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None,
-            return_term: None, no_base: false, object_member: false }
+            return_term: None, return_generation: 0, no_base: false, object_member: false }
     };
     // A free id, a taken unique key.
     let (plans, why) = options_explained(ws, &rec(5, "k1"), false).await.unwrap();

@@ -39,6 +39,7 @@ export class RoleResident {
   private primary:DeviceRun|null=null;
   private weekly:DeviceRun|null=null;
   private lease:Permit|null=null;
+  private transportDeadline: { monotonic: number; wall: number } | null = null;
   private cancelLease:(()=>void)|null=null;
   private cancelWeekly:(()=>void)|null=null;
   private cancelPoll:(()=>void)|null=null;
@@ -108,7 +109,15 @@ export class RoleResident {
       })]);
     }finally{cancel();}
   }
-  private clearLease():void {this.cancelLease?.();this.cancelLease=null;this.lease?.release();this.lease=null;}
+  /** Checked at the transport boundary even when the role poll is stalled. */
+  allowsTransport(): boolean {
+    if (this.stopped || !this.lease) return false;
+    const deadline = this.transportDeadline;
+    if (!deadline || (this.timers.now() < deadline.monotonic && this.wallNow() < deadline.wall)) return true;
+    void this.stopPrimary().catch(error => this.devices.log?.(String(error)));
+    return false;
+  }
+  private clearLease():void {this.cancelLease?.();this.cancelLease=null;this.lease?.release();this.lease=null;this.transportDeadline=null;}
   private async stopPrimary():Promise<void> {
     this.generation++;this.clearLease();const running=this.primary;this.primary=null;
     await this.end(running);
@@ -134,6 +143,7 @@ export class RoleResident {
     this.nextWeekly = next;
   }
   async tick():Promise<void> {
+    if (this.lease) this.allowsTransport();
     if(this.busy||this.stopped)return;this.busy=true;
     // One deadline covers the whole tick, including the very first clock
     // read. A failed dependency must not leave the busy latch held forever.
@@ -160,7 +170,7 @@ export class RoleResident {
       return Promise.race([pending,deadline]);
     };
     try {
-      const started=this.timers.now();const role=await wait(connectionRole(this.ws,clock));
+      const started=this.timers.now(), startedWall=this.wallNow();const role=await wait(connectionRole(this.ws,clock));
       if(this.stopped)return;
       if(!clockRead)this.clockHealth(role==="unknown"?"the [swarm] settings cannot be read":null);
       if(role==="off"||role==="named") {
@@ -173,26 +183,27 @@ export class RoleResident {
         if(remaining<=0){next.release();await wait(this.stopPrimary());return;}
         this.clearLease();this.lease=next;pendingPermit=null;
         if (next.deadlineMs !== null) {
+          const authority = next.authorityRemainingMs ?? window;
+          this.transportDeadline = { monotonic: started + authority, wall: startedWall + authority };
+          if (!this.allowsTransport()) return;
           const armedAt = this.timers.now();
           const armedWall = this.wallNow();
+          const stop = () => {
+            if (this.lease === next) void this.stopPrimary().catch(error => this.devices.log?.(String(error)));
+          };
           this.cancelLease = this.timers.after(remaining, () => {
-            const stop = () => {
-              void this.stopPrimary().catch(error => this.devices.log?.(String(error)));
-            };
+            if (this.lease !== next || !this.allowsTransport()) return;
             const elapsed = this.timers.now() - armedAt;
             const wallElapsed = this.wallNow() - armedWall;
-            // Some libuv versions include sleep in timer time. In either
-            // case, recheck the signed answer after a delayed wake.
             if (elapsed - remaining <= 1_000 && wallElapsed - elapsed <= 1_000) {
               stop();
               return;
             }
-            // The interval may already have started a fresh poll. Let
-            // that poll renew the lease, with a short bound if it stalls.
-            this.cancelLease = this.timers.after(window, stop);
+            const untilExpiry = Math.min(started + authority - this.timers.now(), startedWall + authority - this.wallNow());
+            this.cancelLease = this.timers.after(Math.min(window, untilExpiry), stop);
             if (!this.busy) void this.tick().catch(error => {
               this.devices.log?.(String(error));
-              if (this.lease === next) stop();
+              stop();
             });
           });
         }

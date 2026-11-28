@@ -34,6 +34,8 @@ test("with swarm off the connection hook preserves the previous behavior",{timeo
 import { generateKeyPairSync, sign } from "node:crypto";
 import { RoleResident, type RoleScheduler, type DeviceRun } from "./swarm_role.js";
 import { connectionRole } from "./swarm_gate.js";
+import { guardTransport } from "./wa_socket.js";
+import type { WASocket } from "@whiskeysockets/baileys";
 
 function roleWorld() {
   const ws=fs.mkdtempSync(path.join(os.tmpdir(),"wa-resident-"));
@@ -220,3 +222,35 @@ test(`a short suspend with scheduler counting sleep=${countsSleep} preserves the
   } finally {await resident.stop();w.close();}
 });
 }
+
+
+test("an expired transport blocks an outstanding frame while the wake refresh hangs", async () => {
+  const w = roleWorld(); w.name("node-a");
+  let hang = false;
+  let socketOpen = false;
+  let frames = 0;
+  const resident = new RoleResident(w.ws, {
+    primary: async () => {
+      socketOpen = true;
+      return { alive: () => socketOpen, end: async () => { socketOpen = false; } };
+    },
+    receiveOnly: async () => null,
+    linked: () => true,
+  }, () => hang ? new Promise(() => {}) : w.clock(), w.timers, w.wall);
+  try {
+    await resident.tick();
+    const stream = { write: () => { if (socketOpen) frames++; return true; } };
+    let resumeSend!: () => void;
+    const admitted = new Promise<void>(resolve => { resumeSend = resolve; }).then(() => stream.write());
+    const socket = { send: () => {}, _socket: stream };
+    guardTransport({ ws: { socket } } as unknown as WASocket, () => resident.allowsTransport());
+    hang = true;
+    void resident.tick();
+    await w.advance(180_000, 179_990);
+    resumeSend();
+    assert.equal(await admitted, false);
+    assert.equal(frames, 0);
+    assert.equal(resident.mode, "disconnected");
+    assert.equal(socketOpen, false);
+  } finally { await resident.stop(); w.close(); }
+});

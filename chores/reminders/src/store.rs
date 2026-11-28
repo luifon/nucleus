@@ -1677,7 +1677,7 @@ mod seed_tests {
         let channel = row("reminder_channels", vec![("reminder_id".into(), serde_json::json!(cr)), ("channel".into(), serde_json::json!(cc))]).await;
         let record = |id: &str, table: &str, key: serde_json::Map<String, serde_json::Value>, after: serde_json::Map<String, serde_json::Value>| ChangeRecord {
             transfer: None, id: id.into(), db: "reminders.db".into(), table: table.into(), op: Op::Insert, key, before: None, after: Some(after),
-            for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false, object_member: false,
+            for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, return_generation: 0, no_base: false, object_member: false,
         };
         for (n, exact) in [(1u32, false), (2, true)] {
             let d = tempfile::tempdir().unwrap();
@@ -2061,7 +2061,7 @@ mod s10_tests {
             origin: None,
             refs: Vec::new(),
             here: None,
-            return_term: None,
+            return_term: None, return_generation: 0,
             no_base: false,
             object_member: false,
         }
@@ -2159,7 +2159,7 @@ mod s10_fix_tests {
             origin: None,
             refs: Vec::new(),
             here: Some("node-q@0".into()),
-            return_term: None,
+            return_term: None, return_generation: 0,
             no_base: false,
             object_member: false,
         }

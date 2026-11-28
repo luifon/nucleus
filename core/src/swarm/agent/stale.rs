@@ -89,7 +89,7 @@ pub async fn list(ws: &Path, pool: &SqlitePool) -> Result<Vec<StaleReturn>> {
             });
             left.then_some(Cause::NoTerm)
         } else {
-            let t = term.unwrap_or_default();
+            let t = super::changes::scope_term(term.unwrap_or_default()) as i64;
             let superseded = answer.as_ref().is_some_and(|a| {
                 a.observations.iter().any(|o| {
                     o.report.node == node
@@ -197,28 +197,37 @@ pub(in crate::swarm) async fn discard(ws: &Path, pool: &SqlitePool, node: &str, 
     let at = now.timestamp_millis();
     let mut txn = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("INSERT INTO returns (id, node, opened_at, term)
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING")
+                 SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM returns WHERE node = ?2 AND term = ?4)
+                 ON CONFLICT DO NOTHING")
         .bind(id).bind(node).bind(at).bind(term).execute(&mut *txn).await?;
-    let (closed, superseded): (Option<i64>, bool) = sqlx::query_as(
-        "SELECT closed_at, COALESCE(closed_reason LIKE 'superseded:%', 0)
-         FROM returns WHERE id = ?1 AND node = ?2 AND term = ?3",
-    ).bind(id).bind(node).bind(term).fetch_one(&mut *txn).await?;
-    // A term change can locally archive the return before the request
-    // arrives. Its authenticated discard still closes it for every node.
-    if closed.is_none() || superseded {
-        let busy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM held_records WHERE return_id = ?1 AND state IN ('decided', 'in_run'))",
-        ).bind(id).fetch_one(&mut *txn).await?;
-        if busy {
-            bail!("the return has a decision in progress");
+    let canonical: i64 = sqlx::query_scalar(
+        "SELECT id FROM returns WHERE node = ?1 AND term = ?2 ORDER BY id LIMIT 1",
+    ).bind(node).bind(term).fetch_one(&mut *txn).await?;
+    let (discarded, busy): (bool, bool) = sqlx::query_as(
+        "SELECT NOT EXISTS(SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_reason IS NOT ?3),
+                EXISTS(SELECT 1 FROM held_records h JOIN returns r ON r.id = h.return_id
+                    WHERE r.node = ?1 AND r.term = ?2 AND h.state IN ('decided', 'in_run'))",
+    ).bind(node).bind(term).bind(DISCARDED).fetch_one(&mut *txn).await?;
+    if busy {
+        bail!("the return has a decision in progress");
+    }
+    if !discarded {
+        for (record_id, status, json, held_at) in super::return_state::unresolved_holds(ws, node, term).await? {
+            let record: ChangeRecord = serde_json::from_str(&json)?;
+            sqlx::query("INSERT INTO held_records (id,return_id,node,db,tbl,op,record,state,at_wall)
+                VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+                .bind(record_id).bind(canonical).bind(node).bind(&record.db).bind(&record.table)
+                .bind(record.op.word()).bind(json).bind(status).bind(held_at).execute(&mut *txn).await?;
         }
         let records: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id, state, record FROM held_records WHERE return_id = ?1 AND (state <> 'applied' OR error LIKE 'superseded:%') ORDER BY at_wall, id",
-        ).bind(id).fetch_all(&mut *txn).await?;
+            "SELECT h.id, h.state, h.record FROM held_records h JOIN returns r ON r.id = h.return_id
+             WHERE r.node = ?1 AND r.term = ?2 AND (h.state <> 'applied' OR h.error LIKE 'superseded:%')
+             ORDER BY h.at_wall, h.id",
+        ).bind(node).bind(term).fetch_all(&mut *txn).await?;
         if !records.is_empty() {
             let file = ws.join(STALE_DIR).join(format!("discard-{id}.json"));
             let doc = serde_json::json!({
-                "return": id, "node": node, "term": term, "cause": DISCARDED, "closed_at": now.to_rfc3339(),
+                "return": id, "node": node, "term": super::changes::scope_term(term), "cause": DISCARDED, "closed_at": now.to_rfc3339(),
                 "records": records.iter().map(|(id, state, record)| serde_json::json!({
                     "id": id, "state": state,
                     "record": serde_json::from_str::<serde_json::Value>(record)
@@ -228,13 +237,15 @@ pub(in crate::swarm) async fn discard(ws: &Path, pool: &SqlitePool, node: &str, 
             role::write_private(&file, &serde_json::to_vec_pretty(&doc)?)?;
         }
         sqlx::query("UPDATE held_records SET state = 'applied', action = 'keep-primary', decided_by = 'code',
-                      decided_at = ?2, applied_at = ?2, error = ?3 WHERE return_id = ?1 AND (state <> 'applied' OR error LIKE 'superseded:%')")
-            .bind(id).bind(at).bind(DISCARDED).execute(&mut *txn).await?;
-        sqlx::query("UPDATE returns SET closed_at = ?2, acknowledged = 1, active_here = 0,
-                      completion_problem = NULL, closed_reason = ?3 WHERE id = ?1")
-            .bind(id).bind(at).bind(DISCARDED).execute(&mut *txn).await?;
-        sqlx::query("DELETE FROM superseded_notices WHERE return_id = ?1")
-            .bind(id).execute(&mut *txn).await?;
+                      decided_at = ?3, applied_at = ?3, error = ?4
+                      WHERE return_id IN (SELECT id FROM returns WHERE node = ?1 AND term = ?2)
+                        AND (state <> 'applied' OR error LIKE 'superseded:%')")
+            .bind(node).bind(term).bind(at).bind(DISCARDED).execute(&mut *txn).await?;
+        sqlx::query("UPDATE returns SET closed_at = ?3, acknowledged = 1, active_here = 0,
+                      completion_problem = NULL, closed_reason = ?4, end_published = 0 WHERE node = ?1 AND term = ?2")
+            .bind(node).bind(term).bind(at).bind(DISCARDED).execute(&mut *txn).await?;
+        sqlx::query("DELETE FROM superseded_notices WHERE return_id IN (SELECT id FROM returns WHERE node = ?1 AND term = ?2)")
+            .bind(node).bind(term).execute(&mut *txn).await?;
     }
     txn.commit().await?;
     super::return_state::publish_closed(ws, pool).await
@@ -251,7 +262,7 @@ mod tests {
             transfer: None, id: id.into(), db: "reminders.db".into(), table: "reminders".into(), op: Op::Insert, key, before: None,
             after: Some(serde_json::from_value(serde_json::json!({"id": 7, "body": "written on the returning node"})).unwrap()),
             for_agent: false, operator_only: true, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None,
-            return_term: None, no_base: false, object_member: false,
+            return_term: None, return_generation: 0, no_base: false, object_member: false,
         })
         .unwrap()
     }

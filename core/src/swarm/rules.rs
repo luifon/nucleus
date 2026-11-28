@@ -451,7 +451,7 @@ const DECISIONS: &str = "a suggestion waiting for the operator: one only the ret
 /// Every table of every shared database with its rule.
 pub const RULES: &[TableRule] = &[
     r("attention.db", "categories", Rule::BothKept, "category names are stable, case-insensitive identifiers"),
-    r("attention.db", "attention_items", Rule::Versioned(&["source", "source_key"]), "a newer item's version wins, and the primary's item wins a tie"),
+    r("attention.db", "attention_items", Rule::Versioned(&["source", "source_key"]), "edits merge against their before-image, with the later conflicting value kept; identical source keys share one item"),
     r("attention.db", "attention_events", Rule::BothKept, "history is append-only on each node"),
     // reminders.db
     r("reminders.db", "reminders", Rule::LaterState(Order::Reminder), "a fired or cancelled reminder stays so; a new reminder is added (a new id if the primary used its id)"),

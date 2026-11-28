@@ -394,10 +394,14 @@ pub fn workers(ws: &Path, local: &super::role::Local, configured: &[String]) -> 
 
 /// At promotion (package S7 calls it): copy every replica to
 /// `memory/swarm/base/<db>`, the file this node took over with.
+#[cfg(test)]
 pub fn copy_base(ws: &Path) -> Result<Vec<&'static str>> {
-    let dir = ws.join(BASE_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let staging = tempfile::tempdir_in(&dir)?;
+    copy_base_into(ws, &ws.join(BASE_DIR))
+}
+
+pub(super) fn copy_base_into(ws: &Path, dir: &Path) -> Result<Vec<&'static str>> {
+    std::fs::create_dir_all(dir)?;
+    let staging = tempfile::tempdir_in(dir)?;
     let mut done = Vec::new();
     for db in super::shared::shared_names() {
         let replica = ws.join("memory").join(db);
@@ -430,8 +434,11 @@ pub fn copy_base(ws: &Path) -> Result<Vec<&'static str>> {
         done.push(db);
     }
     for db in &done {
-        std::fs::rename(staging.path().join(db), dir.join(db))?;
+        let file = staging.path().join(db);
+        std::fs::File::open(&file)?.sync_all()?;
+        std::fs::rename(file, dir.join(db))?;
     }
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(done)
 }
 

@@ -57,6 +57,13 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
                 "ALTER TABLE attention_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
             ),
         },
+        crate::migrate::Migration {
+            version: 3,
+            name: "per-field attention edit times",
+            step: crate::migrate::Step::Sql(
+                "ALTER TABLE attention_items ADD COLUMN field_times TEXT NOT NULL DEFAULT '{}'",
+            ),
+        },
     ],
 };
 
@@ -82,6 +89,8 @@ pub struct Item {
     pub blocked_by: Option<String>,
     #[serde(skip_serializing)]
     pub source_record: Option<String>,
+    #[serde(skip_serializing)]
+    field_times: String,
 }
 
 #[derive(Serialize)]
@@ -219,6 +228,14 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<Value> {
     }))
 }
 
+async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT name FROM categories WHERE name = ?")
+        .bind(name)
+        .fetch_one(conn)
+        .await
+        .context("category not found")
+}
+
 pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
     required(&input.title, "title", 300)?;
     required(&input.source, "source", 120)?;
@@ -230,12 +247,13 @@ pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = timestamp();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let category = canonical_category(&mut tx, &input.category).await?;
     let item = sqlx::query_as::<_, Item>(
         "INSERT INTO attention_items
          (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at)
          VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?)
          ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
-        .bind(&id).bind(input.category).bind(input.title.trim())
+        .bind(&id).bind(category).bind(input.title.trim())
         .bind(input.description).bind(&input.source).bind(&input.source_key)
         .bind(input.source_url).bind(if input.urgent == Some(true) {"urgent"} else {"normal"})
         .bind(due_at).bind(planned_at).bind(&now).bind(&now).fetch_optional(&mut *tx).await?;
@@ -306,13 +324,26 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
         );
         date(proposed.as_str())
     }
+    let due_at = changed_date("due_at", fields, &input.due_at, &previous.due_at)?;
+    let planned_at = changed_date("planned_at", fields, &input.planned_at, &previous.planned_at)?;
+    let deferred_until = changed_date("deferred_until", fields, &input.deferred_until, &previous.deferred_until)?;
+    let mut times: serde_json::Map<String, Value> = serde_json::from_str(&previous.field_times)?;
+    for (column, old, new) in [
+        ("status", Some(previous.status.as_str()), Some(status)),
+        ("priority", Some(previous.priority.as_str()), Some(priority)),
+        ("due_at", previous.due_at.as_deref(), due_at),
+        ("planned_at", previous.planned_at.as_deref(), planned_at),
+        ("deferred_until", previous.deferred_until.as_deref(), deferred_until),
+    ] {
+        if old != new {
+            times.insert(column.into(), Value::from(now.clone()));
+        }
+    }
     let item = sqlx::query_as(
-        "UPDATE attention_items SET status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=?,version=version+1 WHERE id=? RETURNING *")
-        .bind(status).bind(priority)
-        .bind(changed_date("due_at", fields, &input.due_at, &previous.due_at)?)
-        .bind(changed_date("planned_at", fields, &input.planned_at, &previous.planned_at)?)
-        .bind(changed_date("deferred_until", fields, &input.deferred_until, &previous.deferred_until)?)
-        .bind(completed_at).bind(&now).bind(id).fetch_one(&mut *tx).await?;
+        "UPDATE attention_items SET status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=?,field_times=?,version=version+1 WHERE id=? RETURNING *")
+        .bind(status).bind(priority).bind(due_at).bind(planned_at).bind(deferred_until)
+        .bind(completed_at).bind(&now).bind(Value::Object(times).to_string())
+        .bind(id).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO attention_events VALUES (?,?, 'updated',?, ?)")
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(id)
@@ -333,6 +364,7 @@ fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
 pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
     required(&input.source, "source", 120)?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let category = canonical_category(&mut tx, &input.category).await?;
     let mut task_ids = std::collections::HashSet::new();
     let mut event_ids = std::collections::HashSet::new();
     for row in &input.tasks {
@@ -348,7 +380,7 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
             ON CONFLICT(source,source_key) DO NOTHING",
         )
         .bind(&id)
-        .bind(&input.category)
+        .bind(&category)
         .bind(text(row, "title")?)
         .bind(row["description"].as_str())
         .bind(&input.source)
@@ -412,6 +444,56 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
     Ok(serde_json::json!({"tasks":task_ids.len(),"events":event_ids.len()}))
 }
 
+
+pub(crate) fn merge_edit(
+    before: &serde_json::Map<String, Value>,
+    current: &serde_json::Map<String, Value>,
+    returning: &serde_json::Map<String, Value>,
+    version: i64,
+) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    type Row = serde_json::Map<String, Value>;
+    let times = |row: &Row| row.get("field_times").and_then(Value::as_str)
+        .and_then(|json| serde_json::from_str::<Row>(json).ok()).unwrap_or_default();
+    let mut current_times = times(current);
+    let return_times = times(returning);
+    let mut merged = current.clone();
+    let mut replaced = Row::new();
+    for field in ["status", "priority", "due_at", "planned_at", "deferred_until"] {
+        let Some(incoming) = returning.get(field) else { continue };
+        let saved = current.get(field);
+        if Some(incoming) == before.get(field) || Some(incoming) == saved {
+            continue;
+        }
+        let incoming_at = return_times.get(field).or_else(|| returning.get("updated_at"));
+        if saved != before.get(field) {
+            let saved_at = current_times.get(field).or_else(|| current.get("updated_at"));
+            let parsed = |value: Option<&Value>| value.and_then(Value::as_str)
+                .and_then(|date| DateTime::parse_from_rfc3339(date).ok());
+            let incoming_later = parsed(incoming_at) > parsed(saved_at);
+            let (kept, displaced) = if incoming_later { (Some(incoming), saved) } else { (saved, Some(incoming)) };
+            replaced.insert(field.into(), serde_json::json!({"kept": kept, "replaced": displaced}));
+            if !incoming_later {
+                continue;
+            }
+        }
+        merged.insert(field.into(), incoming.clone());
+        if field == "status" {
+            // Completion time follows the accepted status, as in a local edit.
+            let completed_at = returning.get("completed_at").cloned().unwrap_or(Value::Null);
+            merged.insert("completed_at".into(), completed_at);
+        }
+        if let Some(at) = incoming_at {
+            current_times.insert(field.into(), at.clone());
+        }
+    }
+    if &merged != current {
+        let current_version = current.get("version").and_then(Value::as_i64).unwrap_or(0);
+        merged.insert("version".into(), Value::from(current_version.max(version).saturating_add(1)));
+        merged.insert("updated_at".into(), Value::from(timestamp()));
+        merged.insert("field_times".into(), Value::Object(current_times).to_string().into());
+    }
+    (merged, replaced)
+}
 
 pub(crate) async fn apply_change(
     workspace: &Path,

@@ -11,7 +11,7 @@ fn record(id: &str, term: Option<u64>) -> super::super::ChangeRecord {
         transfer: None, id: id.into(), db: "reminders.db".into(), table: "reminders".into(), op: Op::Insert, key, before: None,
         after: Some(serde_json::from_value(serde_json::json!({"id": 7, "body": "written on the returning node"})).unwrap()),
         for_agent: false, operator_only: true, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None,
-        return_term: term, no_base: false, object_member: false,
+        return_term: term, return_generation: 0, no_base: false, object_member: false,
     }
 }
 

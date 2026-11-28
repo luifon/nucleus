@@ -297,7 +297,13 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
         tailnet_key_expiry_wall: expiry,
         return_id: returning
             .as_ref()
-            .map(|r| format!("{}-{}", r.since_term, r.at_wall)),
+            .map(|r| {
+                if r.generation == 0 {
+                    format!("{}-{}", r.since_term, r.at_wall)
+                } else {
+                    format!("{}-{}-{}", r.since_term, r.at_wall, r.generation)
+                }
+            }),
         return_started_wall: returning.map(|r| r.at_wall),
         supervisor: supervisor_status(ws, local, state),
         whatsapp_role_problem: whatsapp_role_problem(ws),
@@ -827,7 +833,7 @@ pub async fn return_waits(ws: &Path) -> Result<ReturnWaits> {
     db.close().await;
     let mut out = ReturnWaits::new();
     for (node, term, operator, oldest, code) in rows {
-        let Ok(term) = u64::try_from(term) else { continue };
+        let term = super::changes::scope_term(term);
         let w = out.entry((node, term)).or_default();
         w.operator += operator.max(0) as u64;
         w.operator_oldest = match (w.operator_oldest, oldest) {

@@ -106,6 +106,8 @@ pub fn role_lock(ws: &Path) -> Result<RoleLock> {
 /// would: no cleanup runs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// The promotion generation is synced, before its manifest is committed.
+    PromotionStaged,
     /// [`store_answer`]: the returning state is written, the answer not yet.
     ReturningStored,
     /// [`store_answer`]: the answer is written, the role file not yet.
@@ -217,11 +219,27 @@ pub fn admit_write(ws: &Path) -> std::result::Result<(), NotPrimary> {
 pub struct Returning {
     /// The term of the answer that started it.
     pub since_term: u64,
+    #[serde(default)]
+    pub generation: u32,
     /// The primary that answer names.
     pub primary: Option<String>,
     /// The terms in which this node wrote as primary.
     pub wrote_terms: Vec<u64>,
     pub at_wall: i64,
+}
+
+const RETURN_GENERATION_FILE: &str = "memory/swarm/return-generation.json";
+
+fn remember_return_generation(ws: &Path, local: &Local, returning: &Returning) -> Result<()> {
+    if local.instance == swarm_proto::wire::InstanceKind::Test {
+        let path = ws.join(RETURN_GENERATION_FILE);
+        let known: Option<(u64, u32)> = read_json(&path)?;
+        let current = (returning.since_term, returning.generation);
+        if known.is_none_or(|known| known < current) {
+            role::write_private(&path, &serde_json::to_vec(&current)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// The returning state; an unreadable file is an error (callers refuse).
@@ -304,28 +322,62 @@ pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn 
     }
     // A withdrawal replaces the stored answer, but the promotion manifest
     // survives it. A same-term answer cannot establish a new common base.
-    let recorded = std::fs::read(ws.join(super::changes::TAKE_OVER_FILE)).ok()
-        .and_then(|raw| serde_json::from_slice::<super::changes::TakeOverManifest>(&raw).ok())
-        .is_some_and(|manifest| manifest.term == incoming_term);
+    let previous = std::fs::read(ws.join(super::changes::TAKE_OVER_FILE)).ok()
+        .and_then(|raw| serde_json::from_slice::<super::changes::TakeOverManifest>(&raw).ok());
+    let recorded = previous.as_ref().is_some_and(|manifest|
+        manifest.term == incoming_term && (manifest.finalized || !manifest.hashes.is_empty()));
     if names_me(s) && !already_named && !recorded {
-        // Invalidate earlier evidence before any promotion work (F5). If a
-        // full disk prevents this write, the route's term check still gives
-        // explicit unknown evidence for the serving term.
-        let unknown=super::changes::promotion_manifest(ws,incoming_term,&[]);
-        if let Err(e)=super::changes::save_promotion(ws,&unknown) {tracing::warn!(err=%e,"swarm: promotion evidence is unknown");}
-        match super::clone::copy_base(ws) {
-            Ok(dbs)=>{
-                let manifest=super::changes::promotion_manifest(ws,incoming_term,&dbs);
-                if let Err(e)=super::changes::save_promotion(ws,&manifest) {tracing::warn!(err=%e,"swarm: promotion evidence remains unknown");}
-            },
-            Err(e)=>tracing::warn!(err=%e,"swarm: the promotion copy is unknown for this term"),
+        let root = ws.join(super::clone::BASE_DIR);
+        let generation = uuid::Uuid::new_v4();
+        let dir = root.join(generation.to_string());
+        let manifest = match super::clone::copy_base_into(ws, &dir) {
+            Ok(dbs) => {
+                std::fs::File::open(&root)?.sync_all()?;
+                stop.at(Step::PromotionStaged)?;
+                super::changes::promotion_manifest_at(ws, incoming_term, &dbs, Some(generation))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "swarm: the promotion copy is unknown for this term");
+                super::changes::promotion_manifest(ws, incoming_term, &[])
+            }
+        };
+        super::changes::save_promotion(ws, &manifest)?;
+        // Readers only select the published generation. Remove abandoned
+        // staging directories and older generations after the commit.
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().and_then(|name| uuid::Uuid::parse_str(name).ok())
+                    .is_some_and(|id| Some(id) != manifest.generation)
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
         }
     }
     if let Err(np) = role::writes_with_stored(local, s) {
         let w = wrote(ws)?;
         if !w.terms.is_empty() && returning(ws)?.is_none() {
+            let since_term = answer_term(local, s).unwrap_or(s.highest_term);
+            let generation = if local.instance == swarm_proto::wire::InstanceKind::Test {
+                let path = ws.join(RETURN_GENERATION_FILE);
+                let newest: Option<(u64, u32)> = read_json(&path)?;
+                let generation = match newest {
+                    Some((term, previous)) if term == since_term =>
+                        previous.checked_add(1).context("return generation exhausted")?,
+                    _ if ws.join(super::changes::DISCARDS).join(format!("{}.json",
+                        super::changes::Discard::new(&local.node, since_term)?.return_id)).is_file() => 1,
+                    _ => 0,
+                };
+                super::changes::return_scope(since_term, generation)?;
+                role::write_private(&path, &serde_json::to_vec(&(since_term, generation))?)?;
+                generation
+            } else {
+                0
+            };
             let r = Returning {
-                since_term: answer_term(local, s).unwrap_or(s.highest_term),
+                since_term,
+                generation,
                 primary: np.primary,
                 wrote_terms: w.terms,
                 at_wall: chrono::Utc::now().timestamp_millis(),
@@ -387,6 +439,9 @@ pub fn leave_wal(ws: &Path) -> Vec<&'static str> {
 /// holds the role lock: the returning state and the write marks cleared
 /// (the receiver accepts clones again), the role file rewritten.
 pub fn end_return_locked(ws: &Path, local: &Local) -> Result<()> {
+    if let Some(returning) = returning(ws)? {
+        remember_return_generation(ws, local, &returning)?;
+    }
     let still_primary=role::load(ws).ok().flatten().and_then(|s|role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str()));
     let files=if still_primary {vec![RETURNING_FILE]} else {vec![RETURNING_FILE,WROTE_FILE]};
     for f in files {
@@ -425,15 +480,37 @@ pub fn discard_local(ws: &Path, local: &Local) -> Result<()> {
     }
     let _lock = role_lock(ws)?;
     if let Some(returning) = returning(ws)? {
-        let discard = super::changes::Discard::new(&local.node, returning.since_term)?;
+        remember_return_generation(ws, local, &returning)?;
+        let discard = super::changes::Discard::for_generation(&local.node, returning.since_term, returning.generation)?;
         let dir = ws.join(super::changes::DISCARDS);
         std::fs::create_dir_all(&dir)?;
         role::write_private(&dir.join(format!("{}.json", discard.return_id)), &serde_json::to_vec(&discard)?)?;
     }
+    clear_discard_locked(ws, local)
+}
+
+pub(super) fn resume_discard_locked(ws: &Path, local: &Local, discard: &super::changes::Discard) -> Result<()> {
+    let _lock = role_lock(ws)?;
+    if returning(ws)?.is_some_and(|state| state.since_term == discard.return_term && state.generation == discard.generation) {
+        clear_discard_locked(ws, local)?;
+    }
+    Ok(())
+}
+
+fn clear_discard_locked(ws: &Path, local: &Local) -> Result<()> {
+    if let Some(returning) = returning(ws)? {
+        remember_return_generation(ws, local, &returning)?;
+        super::changes::abandon_end_for_promotion_locked(ws)?;
+        super::changes::clear_discarded_comparison(ws)?;
+    }
     // The uncertain mark (a comparison without a certain base) belongs to
     // the return discarded here: left behind, it made the next return
     // uncertain.
-    for f in [RETURNING_FILE, WROTE_FILE, super::changes::UNCERTAIN_FILE, super::changes::RETURN_SENT_FILE] {
+    for f in [
+        WROTE_FILE, super::changes::UNCERTAIN_FILE, super::changes::RETURN_SENT_FILE,
+        super::changes::COMPLETION_RETRY_FILE, "memory/swarm/return-context.json",
+        "memory/swarm/return-context-v2.json", RETURNING_FILE,
+    ] {
         match std::fs::remove_file(ws.join(f)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

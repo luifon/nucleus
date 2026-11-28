@@ -59,7 +59,7 @@ pub const COMPLETE_ROUTE: &str = "/v1/swarm/return-complete";
 
 const COMPLETION_MISMATCH: &str = "return-completion-mismatch";
 const COMPLETION_REBASE_LIMIT: u32 = 3;
-const COMPLETION_RETRY_FILE: &str = "memory/swarm/return-completion-retry.json";
+pub(super) const COMPLETION_RETRY_FILE: &str = "memory/swarm/return-completion-retry.json";
 
 #[derive(Default, Serialize, Deserialize)]
 struct CompletionRetry {
@@ -88,6 +88,8 @@ fn completion_mismatch(error: &anyhow::Error) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Completion {
     pub return_term: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u32,
     pub databases: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retries_exhausted: bool,
@@ -98,6 +100,8 @@ pub struct Completion {
 pub struct Discard {
     pub return_id: i64,
     pub return_term: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u32,
 }
 
 #[derive(Deserialize)]
@@ -110,9 +114,36 @@ pub enum CompletionRequest {
 pub(super) const DISCARDS: &str = "memory/swarm/return-discards";
 pub(super) const DISCARDED: &str = "discarded by returning test node";
 
+fn is_zero(generation: &u32) -> bool { *generation == 0 }
+
+/// Legacy returns use the nonnegative election term. Repeated test returns
+/// use the negative half of the existing journal key space, preserving
+/// the actual election term on the wire and across cloned databases.
+pub(super) fn return_scope(term: u64, generation: u32) -> Result<i64> {
+    if generation == 0 {
+        return Ok(i64::try_from(term)?);
+    }
+    anyhow::ensure!(term <= i32::MAX as u64, "return term exceeds the scoped journal range");
+    Ok(((term << 32) | u64::from(generation) | (1 << 63)) as i64)
+}
+
+pub(super) fn scope_term(scope: i64) -> u64 {
+    if scope < 0 { ((scope as u64) >> 32) & 0x7fff_ffff } else { scope as u64 }
+}
+
 impl Discard {
     pub(super) fn new(node: &str, return_term: u64) -> Result<Self> {
-        Ok(Self { return_id: super::agent::stable_return_id(node, i64::try_from(return_term)?), return_term })
+        Self::for_generation(node, return_term, 0)
+    }
+
+    pub(super) fn for_generation(node: &str, return_term: u64, generation: u32) -> Result<Self> {
+        let scope = return_scope(return_term, generation)?;
+        Ok(Self { return_id: super::agent::stable_return_id(node, scope), return_term, generation })
+    }
+
+    fn validate(&self, node: &str) -> Result<()> {
+        anyhow::ensure!(self == &Self::for_generation(node, self.return_term, self.generation)?, "the recorded discard names a different return");
+        Ok(())
     }
 
     // Bind the acknowledgement to a discard, even when a normal
@@ -122,38 +153,58 @@ impl Discard {
     }
 }
 
-pub(super) async fn send_discards(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient]) -> Result<()> {
-    if local.instance != swarm_proto::wire::InstanceKind::Test || !ws.join(DISCARDS).is_dir() {
-        return Ok(());
-    }
-    let stored = super::role::load(ws).map_err(anyhow::Error::msg)?.context("no stored answer")?;
-    let answer = super::role::verified(local, &stored).map_err(|error| anyhow::anyhow!(error.why))?;
-    let Some(primary) = answer.primary.filter(|primary| primary != &local.node) else { return Ok(()) };
-    let client = clients.iter().find(|client| client.node() == primary).context("the primary is not in [nodes] peers")?;
-    let peer = answer.nodes.iter().find(|peer| peer.name == primary).context("the primary has no signing key")?;
-    let timeout = local.cfg.timing()?.request_timeout;
-    for entry in std::fs::read_dir(ws.join(DISCARDS))? {
-        let path = entry?.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
+#[derive(Default)]
+pub(super) struct DiscardRetry {
+    failed: std::collections::BTreeMap<PathBuf, (u32, tokio::time::Instant)>,
+}
+
+impl DiscardRetry {
+    pub(super) async fn step(&mut self, ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient]) -> Result<()> {
+        if local.instance != swarm_proto::wire::InstanceKind::Test || !ws.join(DISCARDS).is_dir() {
+            return Ok(());
         }
-        let discard: Discard = serde_json::from_slice(&std::fs::read(&path)?)?;
-        anyhow::ensure!(discard == Discard::new(&local.node, discard.return_term)?, "the recorded discard names a different return");
-        if super::state::returning(ws)?.is_some_and(|state| state.since_term == discard.return_term) {
-            super::state::discard_local(ws, local)?;
+        let stored = super::role::load(ws).map_err(anyhow::Error::msg)?.context("no stored answer")?;
+        let answer = super::role::verified(local, &stored).map_err(|error| anyhow::anyhow!(error.why))?;
+        let Some(primary) = answer.primary.as_ref().filter(|primary| *primary != &local.node) else { return Ok(()) };
+        let paths = std::fs::read_dir(ws.join(DISCARDS))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+            .collect::<std::collections::BTreeSet<_>>();
+        self.failed.retain(|path, _| paths.contains(path));
+        let now = tokio::time::Instant::now();
+        for path in paths.into_iter().filter(|path| self.failed.get(path).is_none_or(|(_, at)| *at <= now))
+            .take(4).collect::<Vec<_>>() {
+            let result = async {
+                let discard: Discard = serde_json::from_slice(&std::fs::read(&path)?)?;
+                discard.validate(&local.node)?;
+                super::state::resume_discard_locked(ws, local, &discard)?;
+                let client = clients.iter().find(|client| client.node() == primary).context("the primary is not in [nodes] peers")?;
+                let peer = answer.nodes.iter().find(|peer| &peer.name == primary).context("the primary has no signing key")?;
+                let signed = tokio::time::timeout(local.cfg.timing()?.request_timeout, client.swarm_return_discard(&discard))
+                    .await.context("the return discard request timed out")??;
+                let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&peer.public_key, local.instance, &signed)
+                    .map_err(|error| anyhow::anyhow!("the discard acknowledgement does not verify: {error}"))?;
+                anyhow::ensure!(
+                    ack.primary_term == answer.term && &ack.node == primary && ack.to == local.node
+                        && ack.return_term == discard.return_term && ack.completion == discard.acknowledgement(),
+                    "the acknowledgement names a different discard"
+                );
+                std::fs::remove_file(&path)?;
+                Ok::<_, anyhow::Error>(())
+            }.await;
+            match result {
+                Ok(()) => { self.failed.remove(&path); }
+                Err(error) => {
+                    let attempts = self.failed.get(&path).map_or(1, |(attempts, _)| attempts.saturating_add(1));
+                    if attempts == 3 {
+                        tracing::warn!(%error, "swarm report: a test return discard is stuck; retries continue");
+                    }
+                    self.failed.insert(path, (attempts, tokio::time::Instant::now() + Duration::from_secs(1 << attempts.min(8))));
+                }
+            }
         }
-        let signed = tokio::time::timeout(timeout, client.swarm_return_discard(&discard))
-            .await.context("the return discard request timed out")??;
-        let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&peer.public_key, local.instance, &signed)
-            .map_err(|error| anyhow::anyhow!("the discard acknowledgement does not verify: {error}"))?;
-        anyhow::ensure!(
-            ack.primary_term == answer.term && ack.node == primary && ack.to == local.node
-                && ack.return_term == discard.return_term && ack.completion == discard.acknowledgement(),
-            "the acknowledgement names a different discard"
-        );
-        std::fs::remove_file(path)?;
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) const RECEIPTS: &str = "swarm_return_receipts";
@@ -171,18 +222,21 @@ pub(super) fn completion_digests(rows: impl IntoIterator<Item = (String, String)
 }
 
 async fn receipt(ws: &Path, from: &str, rec: &ChangeRecord, primary_term: u64) -> Result<()> {
-    let Some(term) = rec.return_term else { return Ok(()) };
+    let Some(term) = rec.return_scope()? else { return Ok(()) };
     let pool = crate::db::open(&ws.join("memory").join(&rec.db)).await?;
     sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {RECEIPTS} (
          node TEXT NOT NULL, term INTEGER NOT NULL, record TEXT NOT NULL,
          PRIMARY KEY (node, term, record))")).execute(&pool).await?;
     sqlx::query(&format!("INSERT OR IGNORE INTO {RECEIPTS} VALUES (?1, ?2, ?3)"))
-        .bind(from).bind(i64::try_from(term)?).bind(format!("{primary_term}:{}", rec.id)).execute(&pool).await?;
+        .bind(from).bind(term).bind(format!("{primary_term}:{}", rec.id)).execute(&pool).await?;
     Ok(())
 }
 
 pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> std::result::Result<swarm_proto::wire::Signed, (u16, String)> {
     let (local, permit) = authorize_completion(ws, from)?;
+    if completion.generation != 0 && (local.instance != swarm_proto::wire::InstanceKind::Test || completion.return_term > permit.term()) {
+        return Err((403, "invalid return generation".into()));
+    }
     tokio::time::timeout(permit.max(), verify_and_finish_completion(ws, from, completion, local, permit.term()))
         .await.map_err(|_| (503, "the return completion exceeded its time limit".into()))?
 }
@@ -234,10 +288,10 @@ pub async fn serve_discard(ws: &Path, from: &str, discard: Discard) -> std::resu
         return Err((403, "return discards are for test instances only".into()));
     }
     let (local, permit) = authorize_completion(ws, from)?;
-    if discard.return_term > permit.term() || Discard::new(from, discard.return_term).ok().as_ref() != Some(&discard) {
+    if discard.return_term > permit.term() || discard.validate(from).is_err() {
         return Err((403, "the authenticated node does not own this return id and term".into()));
     }
-    let term = i64::try_from(discard.return_term).map_err(|_| (400, "invalid return term".into()))?;
+    let term = return_scope(discard.return_term, discard.generation).map_err(|_| (400, "invalid return term".into()))?;
     let _lock = test_return_lock(ws, from, term)?;
     let journal = super::store::open(ws).await.map_err(|error| (500, error.to_string()))?;
     tokio::time::timeout(permit.max(), async {
@@ -257,6 +311,14 @@ pub async fn serve_discard(ws: &Path, from: &str, discard: Discard) -> std::resu
     }))
 }
 
+fn completion_ack(completion: &Completion) -> std::collections::BTreeMap<String, String> {
+    let mut result = completion.databases.clone();
+    if completion.generation != 0 {
+        result.insert("generation".into(), completion.generation.to_string());
+    }
+    result
+}
+
 async fn verify_and_finish_completion(
     ws: &Path,
     from: &str,
@@ -264,7 +326,7 @@ async fn verify_and_finish_completion(
     local: Local,
     primary_term: u64,
 ) -> std::result::Result<swarm_proto::wire::Signed, (u16, String)> {
-    let term = i64::try_from(completion.return_term).map_err(|_| (400, "invalid return term".into()))?;
+    let term = return_scope(completion.return_term, completion.generation).map_err(|_| (400, "invalid return term".into()))?;
     for db in completion.databases.keys() {
         if super::shared::shared_name(db).is_none() {
             return Err((400, "unknown shared database".into()));
@@ -306,7 +368,7 @@ async fn verify_and_finish_completion(
         to: from.to_string(),
         instance_kind: local.instance,
         return_term: completion.return_term,
-        completion: completion.databases,
+        completion: completion_ack(&completion),
     }))
 }
 
@@ -322,30 +384,50 @@ pub const UNCERTAIN_FILE: &str = "memory/swarm/uncertain.json";
 /// and time), so a file left by an earlier return never counts.
 pub const RETURN_SENT_FILE: &str = "memory/swarm/return-sent.json";
 
-/// The promotion manifest is also its journal: unknown is flushed before
-/// snapshotting starts; a finished snapshot replaces it before role admission.
+/// The manifest commits a completed generation before role admission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TakeOverManifest {
     pub term: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub finalized: bool,
     pub hashes: std::collections::BTreeMap<String,String>,
     #[serde(default)]
     pub databases: std::collections::BTreeMap<String,swarm_proto::wire::TakeOverDatabase>,
 }
 
 pub fn promotion_manifest(ws: &Path, term:u64, copied:&[&str]) -> TakeOverManifest {
+    promotion_manifest_at(ws, term, copied, None)
+}
+
+pub(super) fn promotion_manifest_at(ws: &Path, term: u64, copied: &[&str], generation: Option<uuid::Uuid>) -> TakeOverManifest {
     use swarm_proto::wire::TakeOverDatabase as D;
+    let dir = ws.join(super::clone::BASE_DIR);
+    let dir = generation.map_or(dir.clone(), |id| dir.join(id.to_string()));
     let mut databases=std::collections::BTreeMap::new();
     let mut hashes=std::collections::BTreeMap::new();
     for db in super::shared::shared_names() {
-        let state=if !ws.join("memory").join(db).exists() {D::Absent}
-        else if copied.contains(&db) {
-            match super::receive::content_sha256(&ws.join(super::clone::BASE_DIR).join(db)) {
+        let state = if copied.contains(&db) {
+            match super::receive::content_sha256(&dir.join(db)) {
                 Ok(sha256)=>{hashes.insert(db.to_string(),sha256.clone());D::Hash{sha256}},Err(_)=>D::Unknown,
             }
-        } else {D::Unknown};
+        } else if matches!(ws.join("memory").join(db).try_exists(), Ok(false)) {
+            D::Absent
+        } else {
+            D::Unknown
+        };
         databases.insert(db.to_string(),state);
     }
-    TakeOverManifest{term,hashes,databases}
+    TakeOverManifest { term, hashes, databases, generation, finalized: true }
+}
+
+pub(super) fn promotion_base(ws: &Path) -> PathBuf {
+    let dir = ws.join(super::clone::BASE_DIR);
+    std::fs::read(ws.join(TAKE_OVER_FILE)).ok()
+        .and_then(|raw| serde_json::from_slice::<TakeOverManifest>(&raw).ok())
+        .and_then(|manifest| manifest.generation)
+        .map_or(dir.clone(), |id| dir.join(id.to_string()))
 }
 
 pub fn save_promotion(ws:&Path, manifest:&TakeOverManifest)->Result<()> {
@@ -392,6 +474,24 @@ async fn finish_completion(ws: &Path, journal: &sqlx::SqlitePool, node: &str, te
     super::agent::complete_return(ws, node, term).await?;
     sqlx::query("DELETE FROM return_completions WHERE node = ?1 AND term = ?2")
         .bind(node).bind(term).execute(journal).await?;
+    Ok(())
+}
+
+pub(super) fn clear_discarded_comparison(ws: &Path) -> Result<()> {
+    for folder in [RETURN_BASE_DIR, COMPARE_DIR, NEED_COPY_DIR] {
+        match std::fs::remove_dir_all(ws.join(folder)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if ws.join(super::store::DB_PATH).try_exists()? {
+        let mut connection = super::switch::synchronous_store(ws)?;
+        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute("DELETE FROM change_records", [])?;
+        transaction.execute("DELETE FROM return_dbs", [])?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -610,6 +710,8 @@ pub struct ChangeRecord {
     /// return's whole life.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_term: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub return_generation: u32,
     /// Fix round of S11: the record was made with no certain base (H4 of
     /// S10): no rule, object rule or agent adds it by itself; it waits for
     /// the operator when it is an object's row.
@@ -654,6 +756,10 @@ pub enum Ident {
 }
 
 impl ChangeRecord {
+    pub(super) fn return_scope(&self) -> Result<Option<i64>> {
+        self.return_term.map(|term| return_scope(term, self.return_generation)).transpose()
+    }
+
     fn from_diff(db: &str, d: &compare::Diff) -> ChangeRecord {
         let text = serde_json::to_string(&(db, &d.table, d.op, &d.key, &d.after)).unwrap_or_default();
         let id: String = Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();
@@ -673,6 +779,7 @@ impl ChangeRecord {
             refs: Vec::new(),
             here: None,
             return_term: None,
+            return_generation: 0,
             no_base: false,
             object_member: false,
         }
@@ -702,7 +809,7 @@ pub enum Base {
 /// on); else the primary's copy; else none.
 pub fn base_for(ws: &Path, primary: &str, db: &str) -> Base {
     let kept = ws.join(super::clone::SENT_DIR).join(primary).join(db);
-    let promo = ws.join(super::clone::BASE_DIR).join(db);
+    let promo = promotion_base(ws).join(db);
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     match (mtime(&kept), mtime(&promo)) {
         (Some(k), Some(p)) if p > k => Base::Promotion(promo),
@@ -774,7 +881,7 @@ pub fn base_by_hash(ws: &Path, db: &str, take_over: Option<&str>) -> Result<Base
         return Ok(Base::Kept(frozen));
     }
     if let Some(h) = take_over {
-        let mut files: Vec<PathBuf> = vec![ws.join(super::clone::BASE_DIR).join(db)];
+        let mut files: Vec<PathBuf> = vec![promotion_base(ws).join(db)];
         if let Ok(rd) = std::fs::read_dir(ws.join(super::clone::SENT_DIR)) {
             for peer in rd.flatten() {
                 files.push(peer.path().join(db));
@@ -921,6 +1028,16 @@ impl Idents<'_> {
             let ids = reference_ids(r.form, raw);
             let mut idents = Vec::new();
             for v in ids {
+                let mut v = v;
+                if r.target_db == "attention.db" && r.target_table == "categories" {
+                    if let Some(conn) = self.conn(super::base_schema::current(self.ws, r.target_db)).await {
+                        if let Some(row) = compare::row_by(conn, r.target_table, "name", &v).await {
+                            if let Some(canonical) = row.get("name") {
+                                v = canonical.clone();
+                            }
+                        }
+                    }
+                }
                 let ident=self.ident(r.target_db,r.target_table,v.clone()).await;
                 if matches!(&ident,Ident::Node{..}) && rules::rule_of(r.target_db,r.target_table).is_some_and(|t|!t.rule.sends()) {
                     if let Some(pk)=self.pk(r.target_db,r.target_table).await {
@@ -1030,6 +1147,7 @@ async fn task_belongs_to_run(db: &Path, diff: &compare::Diff) -> Result<bool> {
 /// returning ends its return (H3). `take_over`: the hashes of the files the
 /// current primary took over with (H4). `me`: this node's name.
 pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let generation = super::state::returning(ws)?.map_or(0, |state| state.generation);
     let me_id = identity(ws, me);
     let me = me_id.as_str();
     let pool = super::store::open(ws).await?;
@@ -1138,6 +1256,10 @@ pub async fn compute(ws: &Path, me: &str, take_over: &std::collections::BTreeMap
             if state == OPEN {
                 idents.annotate(&mut rec).await;
                 if rec.operator_only { rule=Rule::Agent; }
+            }
+            if generation != 0 {
+                rec.id = Sha256::digest(format!("{}:{generation}", rec.id))
+                    .iter().take(16).map(|byte| format!("{byte:02x}")).collect();
             }
             sqlx::query(
                 "INSERT INTO change_records (id, db, tbl, op, record, rule, state, reason, at_wall, ord)
@@ -1325,7 +1447,7 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
             outdated
         };
         if !outdated {
-            return Ok(if finish(ws,local,stop,None).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
+            return Ok(if finish(ws,local,stop,None,&returning).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
         }
     }
     let context = ws.join("memory/swarm/return-context-v2.json");
@@ -1413,6 +1535,7 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
     for text in open {
         let mut rec: ChangeRecord = serde_json::from_str(&text)?;
         rec.return_term = Some(returning.since_term);
+        rec.return_generation = returning.generation;
         if sent > 0 {
             tokio::time::sleep(Duration::from_millis(1000 / rate as u64)).await;
         }
@@ -1483,6 +1606,7 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         pool.close().await;
         let completion = Completion {
             return_term: returning.since_term,
+            generation: returning.generation,
             databases: completion_digests(records),
             retries_exhausted: retry.rounds >= COMPLETION_REBASE_LIMIT,
         };
@@ -1505,10 +1629,10 @@ pub(crate) async fn step_with_end_stops(ws: &Path, local: &Local, sender: &dyn S
         let key = a.nodes.iter().find(|n| n.name == primary).map(|n| n.public_key.clone()).unwrap_or_default();
         let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&key, local.instance, &signed)
             .map_err(|e| anyhow::anyhow!("the return acknowledgement does not verify: {e}"))?;
-        if ack.primary_term != a.term || ack.node != primary || ack.to != local.node || ack.return_term != completion.return_term || ack.completion != completion.databases {
+        if ack.primary_term != a.term || ack.node != primary || ack.to != local.node || ack.return_term != completion.return_term || ack.completion != completion_ack(&completion) {
             anyhow::bail!("the acknowledgement names a different return");
         }
-        return Ok(if finish(ws,local,stop,Some((&primary,a.term))).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
+        return Ok(if finish(ws,local,stop,Some((&primary,a.term)),&returning).await? {Stepped::Ended} else {Stepped::Superseded{closed:0}});
     }
     pool.close().await;
     Ok(Stepped::Sent { sent, left })
@@ -1729,13 +1853,13 @@ fn value_text(v: &Value) -> String {
 /// The end of the return, under the role lock: old files snapshotted,
 /// the returning state and the marks cleared, the moved databases listed as
 /// waiting for their next clone.
-async fn finish(ws: &Path, local: &Local, stop: &(dyn Fn(EndStep) -> Result<()> + Send + Sync), acknowledged: Option<(&str,u64)>) -> Result<bool> {
+async fn finish(ws: &Path, local: &Local, stop: &(dyn Fn(EndStep) -> Result<()> + Send + Sync), acknowledged: Option<(&str,u64)>, returning: &super::state::Returning) -> Result<bool> {
     let pool = super::store::open(ws).await?;
     pool.close().await;
-    finish_locked(ws, local, stop, acknowledged)
+    finish_locked(ws, local, stop, acknowledged, returning)
 }
 
-fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>, acknowledged: Option<(&str,u64)>) -> Result<bool> {
+fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>, acknowledged: Option<(&str,u64)>, returning: &super::state::Returning) -> Result<bool> {
     // Fix round of S10, M4: the last step is journalled. Before the first
     // rename, under the role lock, the journal names the folder and every
     // database to move, and the awaiting list gets them (merged, never
@@ -1743,6 +1867,9 @@ fn finish_locked(ws: &Path, local: &Local, stop: &dyn Fn(EndStep) -> Result<()>,
     // from the journal; "may be primary" waits for every listed database's
     // verified clone.
     let _lock = super::state::role_lock(ws)?;
+    if super::state::returning(ws)?.as_ref() != Some(returning) {
+        return Ok(false);
+    }
     if super::role::load(ws).ok().flatten().and_then(|s|super::role::verified(local,&s).ok()).is_some_and(|a|a.primary.as_deref()==Some(local.node.as_str())) {
         abandon_end_for_promotion_locked(ws)?;
         return Ok(false);
@@ -2009,7 +2136,10 @@ pub fn take_over_answer(ws: &Path, to: &str) -> std::result::Result<swarm_proto:
     let stored=super::role::load(ws).ok().flatten().ok_or((409,"no stored answer".into()))?;
     let answer=super::role::verified(&local,&stored).map_err(|e|(409,e.why))?;
     if answer.primary.as_deref()!=Some(local.node.as_str()) || permit.term()!=answer.term {return Err((409,"this node has not stored its promotion".into()));}
-    let unknown=promotion_manifest(ws,answer.term,&[]);
+    let mut unknown = promotion_manifest(ws, answer.term, &[]);
+    for state in unknown.databases.values_mut() {
+        *state = swarm_proto::wire::TakeOverDatabase::Unknown;
+    }
     let manifest=std::fs::read(ws.join(TAKE_OVER_FILE)).ok().and_then(|b|serde_json::from_slice::<TakeOverManifest>(&b).ok()).filter(|m|m.term==answer.term).unwrap_or(unknown);
     let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(|e| (500, format!("the reporter key: {e}")))?;
     let t = swarm_proto::wire::TakeOver { node:local.node.clone(),to:to.into(),instance_kind:local.instance,term:manifest.term,hashes:manifest.hashes,databases:manifest.databases };
@@ -2093,8 +2223,13 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     let Some(table_rule) = rules::rule_of(&rec.db, &rec.table).map(|r| r.rule).filter(|r| r.sends()) else {
         return Err((403, format!("{}:{} takes no records (its rule does not send)", rec.db, rec.table)));
     };
+    if rec.return_generation != 0
+        && (local.instance != swarm_proto::wire::InstanceKind::Test || rec.return_term.is_none_or(|term| term > a.term))
+    {
+        return Err((403, "invalid return generation".into()));
+    }
     let _return_lock = if local.instance == swarm_proto::wire::InstanceKind::Test {
-        if let Some(term) = rec.return_term.and_then(|term| i64::try_from(term).ok()) {
+        if let Some(term) = rec.return_scope().map_err(|error| (400, error.to_string()))? {
             let lock = test_return_lock(ws, from, term)?;
             let pool = super::store::open(ws).await.map_err(|error| (500, error.to_string()))?;
             let discarded: bool = sqlx::query_scalar(
@@ -2334,6 +2469,24 @@ pub async fn apply_with_floor(
                     row.get(&column.0).cloned().map(|value| (column.0.clone(), value))
                 }).collect();
                 matched_key = Some(key.clone());
+                if rec.table == "attention_items" && rec.op == Op::Update {
+                    let before = rec.before.as_ref().ok_or("an attention edit needs its before-image")?;
+                    let (merged, replaced) = crate::attention::merge_edit(before, &row, &after, version);
+                    if merged != row {
+                        validate(&merged)?;
+                        update_row(&mut conn, &rec.table, &merged, &names, &key.clone().into_iter().collect::<Vec<_>>())
+                            .await.map_err(err)?;
+                    }
+                    if !replaced.is_empty() {
+                        sqlx::query("INSERT INTO attention_events VALUES (?, ?, 'replaced_by_return', ?, ?)")
+                            .bind(format!("return:{}", rec.id))
+                            .bind(key.get("id").and_then(Value::as_str))
+                            .bind(chrono::Utc::now().to_rfc3339())
+                            .bind(Value::Object(replaced).to_string())
+                            .execute(&mut *conn).await.map_err(err)?;
+                    }
+                    return Ok(if merged == row { Applied::Already } else { Applied::Applied });
+                }
                 if row.get("version").and_then(Value::as_i64).is_some_and(|current| version > current) {
                     update_row(&mut conn, &rec.table, &after, &names, &key.into_iter().collect::<Vec<_>>())
                         .await.map_err(err)?;
@@ -2580,7 +2733,7 @@ pub async fn apply_with_floor(
                     return Err("invalid object transfer head".into());
                 }
                 let id = rec.key.get("id").ok_or("missing transfer head id")?;
-                let term = i64::try_from(transfer.term).map_err(|e| e.to_string())?;
+                let term = return_scope(transfer.term, rec.return_generation).map_err(|e| e.to_string())?;
                 sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {TRANSFERS} (
                     head {} PRIMARY KEY, node TEXT NOT NULL, term INTEGER NOT NULL,
                     record TEXT NOT NULL UNIQUE, completed_at INTEGER)",

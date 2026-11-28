@@ -170,7 +170,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
     let k: Map<String, Value> = serde_json::from_value(key).unwrap();
     let a: Option<Map<String, Value>> = after.map(|v| serde_json::from_value(v).unwrap());
     let id: String = format!("{:032x}", rand_u128());
-    ChangeRecord { id, transfer: None, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, no_base: false, object_member: false }
+    ChangeRecord { id, transfer: None, db: db.into(), table: table.into(), op, key: k, before: None, after: a, for_agent: false, operator_only: false, dependencies: Vec::new(), origin: None, refs: Vec::new(), here: None, return_term: None, return_generation: 0, no_base: false, object_member: false }
 }
 
 fn rand_u128() -> u128 {
@@ -293,9 +293,9 @@ async fn the_promotion_copies_the_replicas() {
     sql(&w.path().join("memory/tasks.db"), &["CREATE TABLE x (a INTEGER)"]).await;
     let local = Local::load(w.path()).unwrap();
     state::store_answer(w.path(), &local, &answer_now(w.path(), &kd, "node-w", Some("node-p"), 3, &[("node-w", &kw)])).unwrap();
-    assert!(!w.path().join(super::clone::BASE_DIR).join("tasks.db").exists());
+    assert!(!changes::promotion_base(w.path()).join("tasks.db").exists());
     state::store_answer(w.path(), &local, &answer_now(w.path(), &kd, "node-w", Some("node-w"), 4, &[("node-w", &kw)])).unwrap();
-    assert!(w.path().join(super::clone::BASE_DIR).join("tasks.db").exists(), "copied at the promotion");
+    assert!(changes::promotion_base(w.path()).join("tasks.db").exists(), "copied at the promotion");
 }
 
 #[tokio::test]
@@ -316,7 +316,7 @@ async fn reinstatement_preserves_the_promotion_base_with_an_open_wal() {
     store(Some("node-q"));
     let manifest_path = serving.join(changes::TAKE_OVER_FILE);
     let manifest = std::fs::read(&manifest_path).unwrap();
-    let base = serving.join(super::clone::BASE_DIR).join("tasks.db");
+    let base = changes::promotion_base(serving).join("tasks.db");
     let hash = super::receive::content_sha256(&base).unwrap();
     assert_eq!(scalar(&base, "PRAGMA user_version").await, 1, "the active WAL was included");
     std::fs::copy(&base, returning.join(super::clone::SENT_DIR).join("node-q/tasks.db")).unwrap();
@@ -366,14 +366,36 @@ async fn only_the_test_return_owner_can_discard_and_replay_its_archived_return()
     let outbox = p.join(changes::DISCARDS).join(format!("{}.json", discard.return_id));
     assert_eq!(serde_json::from_slice::<changes::Discard>(&std::fs::read(outbox).unwrap()).unwrap(), discard);
 
-    let store = super::store::open(q).await.unwrap();
-    sqlx::query("INSERT INTO returns (id,node,term,opened_at,completion_problem) VALUES (?,'node-p',4,1,'fixture')")
-        .bind(discard.return_id).execute(&store).await.unwrap();
-    for (id, status) in [("pending", "operator"), ("done", "applied")] {
-        sqlx::query("INSERT INTO held_records (id,return_id,node,db,tbl,op,record,state,at_wall)
-                     VALUES (?,?,'node-p','tasks.db','tasks','insert','{}',?,1)")
-            .bind(id).bind(discard.return_id).bind(status).execute(&store).await.unwrap();
+    schema_into(q, "tasks.db").await;
+    let mut hold = rec("tasks.db", "tasks", Op::Insert, json!({"id": 90}), Some(json!({"id": 90})));
+    hold.return_term = Some(4);
+    hold.for_agent = true;
+    hold.operator_only = true;
+    let mut replicated = hold.clone();
+    replicated.id = format!("{:032x}", rand_u128());
+    replicated.key.insert("id".into(), Value::from(91));
+    replicated.after.as_mut().unwrap().insert("id".into(), Value::from(91));
+    let mut later_return = hold.clone();
+    later_return.id = format!("{:032x}", rand_u128());
+    later_return.return_generation = 1;
+    for record in [&hold, &replicated, &later_return] {
+        let signed = changes::serve(q, "node-p", record.clone()).await.unwrap();
+        let outcome: wire::ChangeAnswer = wire::open(&kq.public_key_b64(), InstanceKind::Test, &signed).unwrap();
+        assert_eq!(outcome.outcome, "held");
     }
+    let store = super::store::open(q).await.unwrap();
+    sqlx::query("UPDATE returns SET completion_problem = 'fixture' WHERE id=?")
+        .bind(discard.return_id).execute(&store).await.unwrap();
+    sqlx::query("INSERT INTO held_records (id,return_id,node,db,tbl,op,record,state,at_wall)
+                 VALUES ('done',?,'node-p','tasks.db','tasks','insert','{}','applied',1)")
+        .bind(discard.return_id).execute(&store).await.unwrap();
+    // Model an upgraded projection with a legacy row beside the shadow
+    // row and a hold that still exists only in the replicated journal.
+    sqlx::query("INSERT INTO returns (id,node,term,opened_at,closed_at,closed_reason,acknowledged)
+                 VALUES (1,'node-p',4,1,2,'return finished in a later report',1)")
+        .execute(&store).await.unwrap();
+    sqlx::query("UPDATE held_records SET return_id=1 WHERE id=?").bind(&hold.id).execute(&store).await.unwrap();
+    sqlx::query("DELETE FROM held_records WHERE id=?").bind(&replicated.id).execute(&store).await.unwrap();
     let wrong = changes::Discard { return_term: 3, ..discard.clone() };
     assert_eq!(changes::serve_discard(q, "node-p", wrong).await.unwrap_err().0, 403);
     assert_eq!(changes::serve_discard(q, "node-r", discard.clone()).await.unwrap_err().0, 403);
@@ -383,11 +405,17 @@ async fn only_the_test_return_owner_can_discard_and_replay_its_archived_return()
     let closed: (String, i64, Option<String>) = sqlx::query_as("SELECT closed_reason,active_here,completion_problem FROM returns WHERE id=?")
         .bind(discard.return_id).fetch_one(&store).await.unwrap();
     assert_eq!(closed, (changes::DISCARDED.into(), 0, None));
+    let legacy_reason: String = sqlx::query_scalar("SELECT closed_reason FROM returns WHERE id=1").fetch_one(&store).await.unwrap();
+    assert_eq!(legacy_reason, changes::DISCARDED);
+    let active: Vec<String> = sqlx::query_scalar("SELECT id FROM held_records WHERE state = 'operator'")
+        .fetch_all(&store).await.unwrap();
+    assert_eq!(active, [later_return.id]);
     let archive = q.join(super::agent::stale::STALE_DIR).join(format!("discard-{}.json", discard.return_id));
     let bytes = std::fs::read(&archive).unwrap();
     let contents: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(contents["records"].as_array().unwrap().len(), 1);
-    assert_eq!(contents["records"][0]["id"], "pending");
+    let ids: std::collections::BTreeSet<_> = contents["records"].as_array().unwrap().iter()
+        .map(|record| record["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [hold.id.as_str(), replicated.id.as_str()].into_iter().collect());
     let applied: Option<String> = sqlx::query_scalar("SELECT action FROM held_records WHERE id='done'").fetch_one(&store).await.unwrap();
     assert_eq!(applied, None);
     assert!(super::agent::stale::list(q, &store).await.unwrap().is_empty());
@@ -585,7 +613,7 @@ async fn the_attention_ledger_is_readable_on_a_worker_and_after_takeover() {
 }
 
 #[tokio::test]
-async fn a_returning_attention_edit_keeps_the_newer_primary_item_and_appends_its_event() {
+async fn attention_return_merges_independent_edits_and_records_the_replaced_value() {
     let pair = Pair::new(50).await;
     let p = pair.p.path();
     let q = pair.q.path();
@@ -598,16 +626,20 @@ async fn a_returning_attention_edit_keeps_the_newer_primary_item_and_appends_its
     std::fs::copy(&primary_path, &kept).unwrap();
     std::fs::copy(&primary_path, p.join("memory/attention.db")).unwrap();
     record_take_over(q);
+    let primary = crate::attention::open(q).await.unwrap();
+    let earlier = edit_attention_item(&primary, &item, "in_progress").await;
+    primary.close().await;
 
     role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-p"), 3, &pair.nodes())).unwrap();
     let old = crate::attention::open(p).await.unwrap();
-    edit_attention_item(&old, &item, "waiting").await;
+    let fields = json!({"expected_updated_at":item.updated_at, "status":"waiting", "urgent":true, "due_at":"2020-01-01"});
+    crate::attention::edit(&old, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap();
     old.close().await;
     pair.name_q(4);
 
     let primary = crate::attention::open(q).await.unwrap();
-    let second = edit_attention_item(&primary, &item, "in_progress").await;
-    edit_attention_item(&primary, &second, "completed").await;
+    let fields = json!({"expected_updated_at":earlier.updated_at, "planned_at":"2030-01-01"});
+    crate::attention::edit(&primary, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap();
     primary.close().await;
 
     let sender = direct(&pair);
@@ -620,8 +652,16 @@ async fn a_returning_attention_edit_keeps_the_newer_primary_item_and_appends_its
     }
     assert!(ended);
     let primary = crate::attention::open(q).await.unwrap();
-    assert_eq!(crate::attention::listing(&primary, true).await.unwrap().items[0].status, "completed");
-    assert_eq!(crate::attention::history(&primary, &item.id).await.unwrap()["events"].as_array().unwrap().len(), 4);
+    let items = crate::attention::listing(&primary, false).await.unwrap().items;
+    assert_eq!(items[0].status, "waiting");
+    assert_eq!(items[0].priority, "urgent");
+    assert_eq!(items[0].due_at.as_deref(), Some("2020-01-01"));
+    assert_eq!(items[0].planned_at.as_deref(), Some("2030-01-01"));
+    let history = crate::attention::history(&primary, &item.id).await.unwrap();
+    let events = history["events"].as_array().unwrap();
+    assert_eq!(events.len(), 5);
+    let replacement = events.iter().find(|event| event["event_type"] == "replaced_by_return").unwrap();
+    assert_eq!(replacement["detail"]["status"], json!({"kept":"waiting","replaced":"in_progress"}));
     assert_eq!(scalar(&q.join("memory/swarm.db"), "SELECT COUNT(*) FROM held_records").await, 0);
 }
 
@@ -738,7 +778,7 @@ async fn the_primary_changes_during_the_return() {
             if changes::wants_copy(p, "tasks.db") {
                 let copies = p.join(changes::COMPARE_DIR);
                 std::fs::create_dir_all(&copies).unwrap();
-                std::fs::copy(r.path().join(super::clone::BASE_DIR).join("tasks.db"), copies.join("tasks.db")).unwrap();
+                std::fs::copy(changes::promotion_base(r.path()).join("tasks.db"), copies.join("tasks.db")).unwrap();
             }
             // The local copy lacks a hash-proven base. The operator
             // inserts just the two rows still absent on R.
@@ -1508,4 +1548,139 @@ async fn a_signed_acknowledgement_for_another_term_cannot_end_a_return() {
     let error = changes::step(ws, &pair.p_local(), &sender, 100).await.unwrap_err();
     assert!(error.to_string().contains("acknowledgement names a different return"), "{error:#}");
     assert!(state::returning(ws).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_staged_promotion_restarts_before_admission() {
+    struct Stop;
+    impl state::Stops for Stop {
+        fn at(&self, step: state::Step) -> anyhow::Result<()> {
+            if step == state::Step::PromotionStaged {
+                return Err(state::Crash(step).into());
+            }
+            Ok(())
+        }
+    }
+    let pair = Pair::new(50).await;
+    let q = pair.q.path();
+    let local = Local::load(q).unwrap();
+    let previous = std::fs::read(q.join(changes::TAKE_OVER_FILE)).unwrap();
+    let next = answer_now(q, &pair.kd, "node-q", Some("node-q"), 5, &pair.nodes());
+    let error = state::store_answer_with(q, &local, &next, &Stop).unwrap_err();
+    assert!(state::is_crash(&error));
+    assert_eq!(role::load(q).unwrap().unwrap().highest_term, 4);
+    assert_eq!(std::fs::read(q.join(changes::TAKE_OVER_FILE)).unwrap(), previous);
+    state::store_answer(q, &local, &next).unwrap();
+    let signed = changes::take_over_answer(q, "node-p").unwrap();
+    let snapshot: wire::TakeOver = wire::open(&pair.kq.public_key_b64(), local.instance, &signed).unwrap();
+    assert_eq!(snapshot.term, 5);
+    assert_eq!(snapshot.hashes["tasks.db"],
+        super::receive::content_sha256(&changes::promotion_base(q).join("tasks.db")).unwrap());
+}
+
+#[tokio::test]
+async fn an_old_discard_cannot_clear_a_second_return_in_the_same_term() {
+    let (kd, _) = key();
+    let (w, kw) = node_ws("node-w", &kd, 50);
+    let ws = w.path();
+    let config = ws.join("nucleus.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{text}\n[instance]\ntest = true\n")).unwrap();
+    let local = Local::load(ws).unwrap();
+    let store = |name| {
+        let mut stored = answer_now(ws, &kd, "node-w", name, 4, &[("node-w", &kw)]);
+        let mut answer: Answer = wire::open(&kd.public_key_b64(), InstanceKind::Live, &stored.answer).unwrap();
+        answer.instance_kind = InstanceKind::Test;
+        stored.answer = wire::seal(&kd, &answer);
+        state::store_answer(ws, &local, &stored).unwrap();
+    };
+    let withdraw = || {
+        store(Some("node-w"));
+        std::fs::write(ws.join(state::WROTE_FILE), br#"{"terms":[4]}"#).unwrap();
+        store(None);
+        state::returning(ws).unwrap().unwrap()
+    };
+    let first = withdraw();
+    state::discard_local(ws, &local).unwrap();
+    let stale = changes::Discard::for_generation(&local.node, first.since_term, first.generation).unwrap();
+    let second = withdraw();
+    assert_eq!(first.since_term, second.since_term);
+    assert_ne!(first.generation, second.generation);
+    state::resume_discard_locked(ws, &local, &stale).unwrap();
+    assert_eq!(state::returning(ws).unwrap(), Some(second));
+}
+
+#[tokio::test]
+async fn attention_returns_canonicalize_existing_category_references_and_reuse_source_keys() {
+    let pair = Pair::new(50).await;
+    let p = pair.p.path();
+    let q = pair.q.path();
+    let primary = crate::attention::open(q).await.unwrap();
+    crate::attention::add_category(&primary, "General").await.unwrap();
+    primary.close().await;
+    let file = q.join("memory/attention.db");
+    fold(&file).await;
+    // Both branches start with the category only. The returning branch
+    // also introduces a category and a legacy case-variant reference.
+    std::fs::copy(&file, p.join("memory/attention.db")).unwrap();
+    std::fs::copy(&file, p.join(super::clone::SENT_DIR).join("node-q/attention.db")).unwrap();
+    record_take_over(q);
+    role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-p"), 3, &pair.nodes())).unwrap();
+    let old = crate::attention::open(p).await.unwrap();
+    let shadow = file_attention_item(&old).await;
+    crate::attention::add_category(&old, "Follow Up").await.unwrap();
+    let item = crate::attention::add(&old, serde_json::from_value(json!({
+        "category":"follow up", "title":"Another action", "source":"fixture"
+    })).unwrap()).await.unwrap();
+    assert_eq!(item.category, "Follow Up");
+    sqlx::query("UPDATE attention_items SET category='FOLLOW UP' WHERE id=?").bind(&item.id).execute(&old).await.unwrap();
+    old.close().await;
+    pair.name_q(4);
+    let primary = crate::attention::open(q).await.unwrap();
+    let survivor = file_attention_item(&primary).await;
+    primary.close().await;
+    assert_ne!(shadow.id, survivor.id);
+    let sender = direct(&pair);
+    let mut ended = false;
+    for _ in 0..5 {
+        if changes::step(p, &pair.p_local(), &sender, 100).await.unwrap() == Stepped::Ended {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended);
+    let primary = crate::attention::open(q).await.unwrap();
+    let items = crate::attention::listing(&primary, true).await.unwrap().items;
+    assert_eq!(items.len(), 2);
+    assert!(!items.iter().any(|row| row.id == shadow.id));
+    assert!(items.iter().any(|row| row.id == item.id && row.category == "Follow Up"));
+    assert_eq!(crate::attention::history(&primary, &survivor.id).await.unwrap()["events"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_malformed_discard_does_not_block_recovery_of_another_entry() {
+    let (kd, _) = key();
+    let (w, kw) = node_ws("node-w", &kd, 50);
+    let ws = w.path();
+    let config = ws.join("nucleus.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{text}\n[instance]\ntest = true\n")).unwrap();
+    let local = Local::load(ws).unwrap();
+    let mut stored = answer_now(ws, &kd, "node-w", Some("node-q"), 5, &[("node-w", &kw)]);
+    let mut answer: Answer = wire::open(&kd.public_key_b64(), InstanceKind::Live, &stored.answer).unwrap();
+    answer.instance_kind = InstanceKind::Test;
+    stored.answer = wire::seal(&kd, &answer);
+    role::store(ws, &stored).unwrap();
+    std::fs::write(ws.join(state::RETURNING_FILE), br#"{"since_term":4,"primary":"node-q","wrote_terms":[3],"at_wall":1}"#).unwrap();
+    let outbox = ws.join(changes::DISCARDS);
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::write(outbox.join("0.json"), b"malformed").unwrap();
+    let discard = changes::Discard::new(&local.node, 4).unwrap();
+    let valid = outbox.join(format!("{}.json", discard.return_id));
+    std::fs::write(&valid, serde_json::to_vec(&discard).unwrap()).unwrap();
+    let mut retry = changes::DiscardRetry::default();
+    retry.step(ws, &local, &[]).await.unwrap();
+    assert!(state::returning(ws).unwrap().is_none(), "recovered the later entry");
+    assert!(valid.is_file(), "a pending remote acknowledgement is retained");
+    assert!(outbox.join("0.json").is_file(), "the broken entry is retained");
 }

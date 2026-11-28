@@ -17157,3 +17157,71 @@ two insertions used different IDs for the same source record.
 | attention.db | `categories` | both kept |
 | attention.db | `attention_items` | higher version, by source, source_key |
 | attention.db | `attention_events` | both kept |
+
+## Independent review of the November 28 cuts
+
+The reporter suppresses renewal only when pmset reports CPU without
+Graphics or Audio and the sleep-counting clock has advanced relative to
+the awake clock. A gap increase above 100 ms filters out sampling jitter.
+The 30-second window covers a short maintenance wake and bounds the time
+a continuously awake display-off session can resemble a dark wake. A
+full wake clears the window. Without an observed suspend, CPU-only
+capabilities keep reporting. A one-second probe deadline, a failed
+command, and unknown output all leave reporting active with one local
+diagnostic per fault episode.
+
+A promotion now syncs the database backups and their generation directory
+before publishing the term's manifest. The manifest switches readers to
+that generation in one rename. An interrupted staging attempt retains
+the previous manifest and is retried before admitting the new term. A
+completed unknown snapshot is recorded explicitly. A missing manifest
+or unsuccessful existence check supplies unknown evidence.
+
+Attention edits compare each editable field with its before-image.
+Independent edits survive together. When both nodes change a field,
+the later field timestamp wins and a `replaced_by_return` history event
+holds both values. Older rows fall back to their item timestamp.
+Items filed independently with the same source key attach both histories
+to the primary's item. Categories are stored by their canonical spelling
+and existing case-variant references resolve against their category row.
+
+A repeated test return can reuse the election term but gets its own
+durable generation. Legacy returns retain generation zero. Local cleanup
+checks both values under the role lock. The primary scopes records,
+receipts and acknowledgements to the exact return. Cancellation settles
+duplicate legacy board rows in one transaction and recovers replicated
+unresolved holds even after a telemetry-only closure. An independent
+retry task attempts at most four discards per pass, backs off each
+failed entry and logs a stuck entry locally after its third failure.
+
+The WhatsApp resident bounds the transport by the signed authority
+remaining at the last successful permit check. The watchdog and the
+library's frame send both check that deadline without waiting for a fresh
+role read. The resident compares both scheduler and wall elapsed time
+against the captured deadline so a scheduler that pauses during sleep
+still detects ordinary suspend. A short wake inside valid authority
+keeps the connection when the resumed check succeeds.
+
+### Mac dock verification
+
+1. While awake, record `/usr/bin/pmset -g systemstate` with the display
+   lit, with it asleep, and docked with the lid closed and the Mac still
+   awake. Compare the capability words, and verify reports and permit
+   renewals continue in all three states.
+2. On the docked test instance log an actual dark wake and full wake.
+   Sample with `while :; do date -u; /usr/bin/pmset -g systemstate; sleep 1; done`
+   and correlate with `/usr/bin/pmset -g log | tail -100` and the reporter
+   and decider logs. Verify maintenance wakes inside the observation
+   window skip renewal, the decider can name the eligible peer after its
+   configured silence and handover hold, and a full wake reports again.
+   Check `nucleus swarm status` on both nodes for the role and term.
+3. With a fresh permit, suspend briefly and fully wake before it expires.
+   Compare the resident PID before and after with
+   `pgrep -f 'messaging/whatsapp/src/index.ts'` and confirm it keeps the
+   same WhatsApp connection.
+4. In the docked test instance, hold an admitted test send pending,
+   suspend past signed validity, then wake while the role refresh is
+   stalled. Verify the old connection closes before the queued frame can
+   leave, the old node relinquishes the role, and the peer can take over.
+   Correlate the device, queue, reporter and decider timestamps to check
+   actual transport timing.

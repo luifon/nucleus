@@ -162,6 +162,40 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         let (o, _) = run(&ws, 3, Command::EventsEmit, &["--source", "homelab", "--id", "e1", "--title", "disk", "--body", "-"], Some("disk at 91%"), terminal()).await;
         assert_eq!(o.code, 0, "{o:?}");
         assert_eq!(count(&ws.join("memory/work.db"), "SELECT COUNT(*) FROM events WHERE body = 'disk at 91%'").await, 1);
+        // Exercise the production forwarded child with keyless attention
+        // JSON. A retry of the request must preserve its single result.
+        let (o, _) = run(&ws, 14, Command::AttentionCategoryAdd, &["General"], None, terminal()).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        let filing = r#"{"category":"General","title":"Forwarded action","source":"fixture"}"#;
+        let (o, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), terminal()).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        assert!(!repeated);
+        let item: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(item["title"], "Forwarded action");
+        let (retry, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), terminal()).await;
+        assert!(repeated && retry == o);
+        let ledger = ws.join("memory/attention.db");
+        assert_eq!(count(&ledger, "SELECT COUNT(*) FROM attention_items WHERE title='Forwarded action'").await, 1);
+        assert_eq!(count(&ledger, "SELECT COUNT(*) FROM attention_events").await, 1);
+
+        let worker = primary();
+        let worker = worker.path().canonicalize().unwrap();
+        std::fs::remove_file(worker.join("memory/swarm/answer.json")).unwrap();
+        let mut cli = std::process::Command::new(common::installed_program(&worker));
+        cli.current_dir(&worker).env("NUCLEUS_WORKSPACE_ROOT", &worker)
+            .env("NUCLEUS_TIER2_DIR", worker.join("memory/tier2"))
+            .args(["needs-me", "add"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cli.spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(filing.as_bytes()).unwrap();
+        let failed = child.wait_with_output().unwrap();
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        let diagnostic = String::from_utf8(failed.stderr).unwrap();
+        assert!(diagnostic.contains("forward-no-primary") && diagnostic.contains("nothing was queued"), "{diagnostic}");
+        assert!(!worker.join("memory/attention.db").exists());
         // tasks: a worker task's statement is refused before it runs (Rule
         // 13, review F7); an operator session's cancel of an unknown task
         // runs there and gets the tasks CLI's own answer.
