@@ -15,6 +15,8 @@ type WidgetProps = {
   colors: Record<string, string | undefined>;
   timezone: string;
   refresh: number;
+  studyTitle: string;
+  studyLinkLabel: string;
   vault: FetchState<VaultHome>;
 };
 
@@ -27,6 +29,9 @@ const widgets = {
   "recent-notes": RecentWidget,
   wellbeing: WellbeingWidget,
 } satisfies Record<Exclude<WidgetId, "system-lines">, ComponentType<WidgetProps>>;
+
+// The default arrangement shares the study column and aligns both rows at wide widths.
+const referenceOrder: WidgetId[] = ["attention", "calendars", "study-progress", "areas", "projects", "recent-notes", "wellbeing"];
 
 export default function HomePage() {
   const layout = useFetch(getHomeLayout);
@@ -41,6 +46,15 @@ function Home({ layout }: { layout: HomeLayout }) {
   const [refresh, setRefresh] = useState(0);
   const vault = useFetch(getHomeVault, [refresh]);
   const now = new Date().toISOString();
+  const referenceLayout = layout.widgets.length === referenceOrder.length
+    && layout.widgets.every(({ id }, index) => id === referenceOrder[index]);
+  const tiles = layout.widgets.map(({ id, filters }) => {
+    if (id === "system-lines") return null; // Reserved by the startup registry.
+    const Widget = widgets[id];
+    const colors = id === "calendars" ? layout.calendar_colors : layout.attention_colors;
+    return <Widget key={id} filters={filters} colors={colors} timezone={layout.timezone} vault={vault}
+      refresh={refresh} studyTitle={layout.study_title} studyLinkLabel={layout.study_link_label} />;
+  });
   return <div className="home-page">
     <div className="home-toolbar home-controls">
       {vault.data?.home_note && <NoteLink note={vault.data.home_note} vault={vault.data.vault_name} label="Home note" />}
@@ -50,13 +64,12 @@ function Home({ layout }: { layout: HomeLayout }) {
       </time>
     </div>
     {layout.widgets.length === 0 && <p className="home-muted">No Home widgets configured.</p>}
-    <div className="home-grid">
-      {layout.widgets.map(({ id, filters }) => {
-        if (id === "system-lines") return null; // Reserved by the startup registry.
-        const Widget = widgets[id];
-        const colors = id === "calendars" ? layout.calendar_colors : layout.attention_colors;
-        return <Widget key={id} filters={filters} colors={colors} timezone={layout.timezone} vault={vault} refresh={refresh} />;
-      })}
+    <div className={referenceLayout ? "home-grid home-reference-layout" : "home-grid"}>
+      {referenceLayout ? <>
+        {tiles[0]}{tiles[1]}
+        <div className="home-study-column home-scroll">{tiles[2]}{tiles[3]}</div>
+        {tiles.slice(4)}
+      </> : tiles}
     </div>
   </div>;
 }

@@ -72,3 +72,4 @@ top-level bucket names for Recent Notes, and `mental`, `physical` or
 `spiritual` for Wellbeing. Private source paths and repository mappings
 and color overrides come from the `NUCLEUS_HOME_*` variables documented in
 `.env.example`.
+The study tile title and overview link text can also be set there.

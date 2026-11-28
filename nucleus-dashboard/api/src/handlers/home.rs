@@ -28,6 +28,8 @@ struct HomeLayout {
     timezone: String,
     attention_colors: std::collections::BTreeMap<String, String>,
     calendar_colors: std::collections::BTreeMap<String, String>,
+    study_title: String,
+    study_link_label: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -114,6 +116,18 @@ async fn layout(State(state): State<Arc<HomeState>>) -> Json<HomeLayout> {
         timezone: nucleus_tz().to_string(),
         attention_colors: state.sources.attention_colors.clone(),
         calendar_colors: state.sources.calendar_colors.clone(),
+        study_title: state
+            .sources
+            .study_title
+            .as_deref()
+            .unwrap_or("Study progress")
+            .to_owned(),
+        study_link_label: state
+            .sources
+            .study_link_label
+            .as_deref()
+            .unwrap_or("Open study overview")
+            .to_owned(),
     })
 }
 
@@ -255,6 +269,7 @@ mod tests {
         }));
         let (_, layout) = request(&app, "/layout", None).await;
         assert_eq!(layout["widgets"][0]["id"], "attention");
+        assert_eq!(layout["study_title"], "Study progress");
         let file_body = json!({
             "request_id": uuid::Uuid::new_v4(), "title": "Review sample",
             "category": "Example", "due_at": "2000-01-01", "urgent": false
@@ -325,11 +340,18 @@ mod tests {
                     filters: vec!["0-Inbox".to_owned()],
                 }],
             },
-            sources: home::Sources::default(),
+            sources: home::Sources {
+                study_title: Some("Course tracker".into()),
+                study_link_label: Some("Open course notes".into()),
+                ..Default::default()
+            },
             workspace: root.path().to_owned(),
             vault: root.path().to_owned(),
             ledger: None,
         }));
+        let (_, layout) = request(&app, "/layout", None).await;
+        assert_eq!(layout["study_title"], "Course tracker");
+        assert_eq!(layout["study_link_label"], "Open course notes");
         let (status, data) = request(&app, "/vault", None).await;
         assert_eq!(status, StatusCode::OK, "{data}");
         assert_eq!(

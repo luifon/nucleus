@@ -7,12 +7,15 @@ export function color(name: string) {
   return palette[Array.from(name).reduce((sum, char) => sum + (char.codePointAt(0) ?? 0), 0) % palette.length];
 }
 
-export function Tile({ title, accent, kind, actions, children }: {
-  title: string; accent: string; kind?: string; actions?: ReactNode; children: ReactNode;
+export function Tile({ title, accent, kind, actions, bodyProps, scrollBody, children }: {
+  title: string; accent: string; kind?: string; actions?: ReactNode;
+  scrollBody?: boolean;
+  bodyProps?: { tabIndex?: number; "aria-label"?: string };
+  children: ReactNode;
 }) {
   return <section className={`home-tile ${kind ?? ""}`} style={{ "--home-accent": accent } as CSSProperties} aria-label={title}>
     <header><h2>{title}</h2>{actions}</header>
-    <div className="home-tile-body">{children}</div>
+    <div className={scrollBody ? "home-tile-body home-scroll" : "home-tile-body"} {...bodyProps}>{children}</div>
   </section>;
 }
 

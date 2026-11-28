@@ -78,8 +78,8 @@ export default function AttentionWidget({ filters, colors, timezone, refresh }: 
                     {mode === "History" && <small>{item.status.replaceAll("_", " ")}</small>}
                   </td>
                   <td style={{ color: colors[item.category] ?? color(item.category) }}>{item.category}</td>
-                  <td><TaskDate value={item.planned_at} label="Do on" timezone={timezone} /></td>
-                  <td><TaskDate value={item.due_at} label="Deadline" timezone={timezone} />
+                  <td className="home-task-date"><TaskDate value={item.planned_at} label="Do on" timezone={timezone} /></td>
+                  <td className="home-task-date"><TaskDate value={item.due_at} label="Deadline" timezone={timezone} />
                     {mode !== "History" && level !== "normal" && <small className={`home-${level}`}>{level === "overdue" ? "Overdue" : "Urgent"}</small>}
                   </td>
                 </tr>
@@ -99,7 +99,7 @@ export default function AttentionWidget({ filters, colors, timezone, refresh }: 
 }
 
 function TaskDate({ value, label, timezone }: { value: string | null; label: string; timezone: string }) {
-  return value ? <time dateTime={value}><span className="home-date-label">{label} </span>{displayDate(value, timezone)}</time> : <span aria-label={`No ${label.toLowerCase()}`}>—</span>;
+  return value ? <time dateTime={value}><span className="home-date-label">{label} </span>{displayDate(value, timezone)}</time> : <span className="home-task-no-date" aria-label={`No ${label.toLowerCase()}`}>—</span>;
 }
 
 function FileTask({ categories, onClose, onSave }: { categories: string[]; onClose: () => void; onSave: () => void }) {

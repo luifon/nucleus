@@ -8,12 +8,14 @@ import { displayDate, NoteLink, palette, SourceError, Tile } from "./shared";
 type VaultWidgetProps = { vault: FetchState<VaultHome>; filters: string[]; timezone: string };
 const matches = (filters: string[], name: string) => !filters.length || filters.includes(name);
 
-export function StudyWidget({ vault, filters, timezone, refresh }: VaultWidgetProps & { refresh: number }) {
+export function StudyWidget({ vault, filters, timezone, refresh, studyTitle, studyLinkLabel }: VaultWidgetProps & {
+  refresh: number; studyTitle: string; studyLinkLabel: string;
+}) {
   const state = useFetch(getHomeStudy, [refresh]);
   usePollWhile(state.refetch, true, 60_000);
   const data = state.data;
   const hours = (seconds: number) => `${(seconds / 3600).toFixed(1)} h`;
-  return <Tile title="Study progress" accent={palette[3]} kind="home-study">
+  return <Tile title={studyTitle} accent={palette[3]} kind="home-study" scrollBody bodyProps={{ tabIndex: 0, "aria-label": "Study progress details" }}>
     <SourceError error={state.error} retained={!!data} />
     {state.loading && <p className="home-muted">Loading study progress…</p>}
     {data && <>
@@ -23,14 +25,14 @@ export function StudyWidget({ vault, filters, timezone, refresh }: VaultWidgetPr
         const percentage = item.total_seconds > 0 ? Math.round(item.completed_seconds / item.total_seconds * 100) : 0;
         return <div className="home-progress" key={`${index}:${item.name}`} style={{ color: index ? palette[2] : palette[3] }}>
           <h3>{index ? `Current class · ${item.name}` : item.name}</h3>
-          <div className="home-controls"><strong>{percentage}%</strong>
+          <div className="home-controls home-hours"><strong>{percentage}%</strong>
             <span className="home-muted home-push">{hours(item.completed_seconds)} / {hours(item.total_seconds)}</span></div>
           <progress aria-label={`${item.name} progress`} max={100} value={percentage} />
           <small>{hours(item.total_seconds - item.completed_seconds)} remaining{!item.exact && " · estimated"}</small>
         </div>;
       })}
     </>}
-    {vault.data?.study_note && <NoteLink note={vault.data.study_note} vault={vault.data.vault_name} label="Open study overview" />}
+    {vault.data?.study_note && <NoteLink note={vault.data.study_note} vault={vault.data.vault_name} label={studyLinkLabel} />}
   </Tile>;
 }
 
@@ -42,14 +44,14 @@ function VaultState({ vault }: { vault: FetchState<VaultHome> }) {
 }
 
 export function ProjectsWidget({ vault, timezone }: VaultWidgetProps) {
-  return <Tile title="Active projects" accent={palette[3]} kind="home-reference">
+  return <Tile title="Active projects" accent={palette[3]} kind="home-projects" scrollBody bodyProps={{ tabIndex: 0, "aria-label": "Active project list" }}>
     <VaultState vault={vault} />
-    {vault.data && (vault.data.projects.length ? <div className="home-scroll home-notes" tabIndex={0} aria-label="Active project list">
+    {vault.data && (vault.data.projects.length ? <>
       {vault.data.projects.map((project) => <div className="home-note-row" key={project.note.path}>
         <NoteLink note={project.note} vault={vault.data!.vault_name} />
         <small>{displayDate(project.activity, timezone)} · {project.evidence}</small>
       </div>)}
-    </div> : <p className="home-muted">No activity in the last 14 days.</p>)}
+    </> : <p className="home-muted">No activity in the last 14 days.</p>)}
   </Tile>;
 }
 
@@ -66,10 +68,10 @@ export function AreasWidget({ vault }: VaultWidgetProps) {
 }
 
 export function RecentWidget({ vault }: VaultWidgetProps) {
-  return <Tile title="Recently touched" accent={palette[5]} kind="home-reference">
+  return <Tile title="Recently touched" accent={palette[5]} kind="home-recent">
     <VaultState vault={vault} />
     {vault.data && (vault.data.recent.length ? <div className="home-scroll home-notes" tabIndex={0} aria-label="Recently touched notes">
-      {vault.data.recent.map((note) => <div className="home-note-row home-recent" key={note.path}>
+      {vault.data.recent.map((note) => <div className="home-note-row" key={note.path}>
         <NoteLink note={note} vault={vault.data!.vault_name} />
         <small>{note.path.slice(0, note.path.lastIndexOf("/"))}</small>
       </div>)}
@@ -105,10 +107,10 @@ export function WellbeingWidget({ vault, filters, timezone }: VaultWidgetProps) 
       return rating == null ? null : <g key={sample.date}>{segment}<circle cx={x(sample.date)} cy={y(rating)} r={3} fill={tint} /></g>;
     });
   }
-  return <Tile title="Wellbeing · 30 days" accent={palette[4]}>
+  return <Tile title="Wellbeing · 30 days" accent={palette[4]} kind="home-wellbeing">
     <VaultState vault={vault} />
     {point ? <>
-      <div aria-live="polite">
+      <div className="home-chart-selection" aria-live="polite">
         <p className="home-muted">{point === latest ? "Latest check-in" : "Check-in"} · {display(point.date)}</p>
         <div className="home-scores">{series.map(({ label, tint, index }) => <div key={label} style={{ color: tint }}>
           <span>{label}</span><strong>{point.ratings[index] == null ? "—" : `${point.ratings[index]} / 5`}</strong>
