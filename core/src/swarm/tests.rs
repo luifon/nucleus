@@ -441,6 +441,28 @@ fn reporter<'a>(f: &'a Fx, t: &'a FakeDecider) -> Reporter<'a> {
 }
 
 #[tokio::test]
+async fn dark_wakes_do_not_renew_an_answer() {
+    let f = fx();
+    let d = fake(&f);
+    let mut r = reporter(&f, &d);
+    let awake = report::mac_full_wake("Current System Capabilities are: CPU Graphics Audio Network");
+    let dark = report::mac_full_wake("Current System Capabilities are: CPU Network");
+    assert!(awake);
+    assert!(!dark);
+    assert!(!report::mac_full_wake("Current System Capabilities are: None"));
+    assert!(!report::mac_full_wake("missing capability output"));
+    assert!(matches!(r.round_with_power(true, async { awake }).await.unwrap(), Round::Stored { .. }));
+    let first = role::load(f.ws.path()).unwrap().unwrap();
+    for _ in 0..6 {
+        f.clock.advance(23 * S);
+        assert_eq!(r.round_with_power(true, async { dark }).await.unwrap(), Round::Sleeping);
+    }
+    assert_eq!(role::load(f.ws.path()).unwrap().unwrap().sent_at_boot_ms, first.sent_at_boot_ms);
+    assert!(matches!(r.round_with_power(true, async { awake }).await.unwrap(), Round::Stored { .. }));
+    assert!(role::load(f.ws.path()).unwrap().unwrap().sent_at_boot_ms > first.sent_at_boot_ms);
+}
+
+#[tokio::test]
 async fn expired_primary_checks_only_jobs_on_reconnect() {
     use wire::{Check, Reason};
     let f = fx();

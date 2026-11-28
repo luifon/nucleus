@@ -138,6 +138,7 @@ pub const SITES: &[Site] = &[
     s("core/src/skill_learner/auto_edit.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh on a text")),
     s("core/src/swarm/forward.rs", "Command::new(&self.exe)", 1, Local("the node daemon starts this binary's `swarm-forwarded` for a forwarded command (S4b); its acts take their own permits")),
     s("core/src/swarm/forward.rs", "Command::new(exe)", 1, OWN_BINARY),
+    s("core/src/swarm/report.rs", r#"Command::new("/usr/bin/pmset")"#, 1, Local("reads local Mac power capabilities before a report")),
     s("core/src/swarm/report.rs", "TcpStream::connect(", 1, Reason("(a) the reporter's internet probe, part of its report")),
     s("core/src/swarm/report.rs", "reqwest::Client::builder(", 1, Reason("(a) the reporter's request to the decider")),
     s("core/src/swarm/decider_tls.rs", "reqwest::Client::builder(", 1, Reason("(a) nucleus instance check's GET of the decider's health route, which sends no state")),

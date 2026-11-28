@@ -364,6 +364,7 @@ impl Sim {
         let round = r.round(true).await.map_err(|e| format!("seed {}: round: {e:#}", self.seed))?;
         match round {
             Round::Stored { .. } => outage::on_report_ok(self.nodes[i].n.ws.path()),
+            Round::Sleeping => {},
             Round::Failed(_) => {
                 if outage::on_report_failed(self.nodes[i].n.ws.path(), &local, &self.nodes[i].n.clock) {
                     self.stats.replays += peer_replay.len();

@@ -17069,3 +17069,35 @@ root-owned state folder, leftovers of the old installer, the timers, a test
 instance's free ports). The README also says to work from a root-owned
 clone and shows the updated commands (`--front-port`, `--caddy-sha256`,
 the status file's new path).
+
+## After the real cuts of 2026-11-28
+
+### D2. Suppress reports during macOS dark wakes
+
+The resident reporter checks `/usr/bin/pmset -g systemstate` immediately
+before sending. Apple reads the current capabilities from IOPMrootDomain
+and recognizes CPU-only capabilities without Graphics or Audio as dark
+wake. Missing capabilities and a failed or timed-out probe also skip a
+report. The decider can then take over on its existing report-silence
+schedule. A skipped report does not start the peer promise path.
+
+The WhatsApp role watchdog runs on a short local renewal window. Its
+timer could run before the next poll after suspend and call the normal
+shutdown, which exits with status 0. The bot now rechecks at a watchdog
+deadline delayed beyond its scheduled firing or across a gap between
+wall and scheduler time. This covers Node versions whose libuv clock
+includes sleep. The signed boot-clock permit still decides whether the
+bot may continue.
+
+Run `/usr/bin/pmset -g systemstate` in a normal Mac session and verify
+it lists CPU with Graphics or Audio, also when the display is blank.
+On the Mac test instance sample through a dock sleep/wake cycle with
+`while :; do date -u; /usr/bin/pmset -g systemstate; sleep 1; done`
+and compare the output with `/usr/bin/pmset -g log | tail -100`.
+Check the reporter and decider logs for a report gap across dark wakes
+and takeover after the configured silence interval. Run `nucleus swarm
+status` on both nodes to verify the term and role. After a short full
+wake within a fresh permit, compare the output of `pgrep -f
+'messaging/whatsapp/src/index.ts'` before and after sleep to verify the
+bot kept its PID. Then repeat with a sleep past validity and verify
+the old bot relinquishes the role.

@@ -180,6 +180,8 @@ pub enum Round {
     Stored { primary: Option<String>, term: u64 },
     /// No answer was stored; the code-owned word says why.
     Failed(String),
+    /// A full wake could not be established, so no report was sent.
+    Sleeping,
 }
 
 impl Reporter<'_> {
@@ -211,6 +213,14 @@ impl Reporter<'_> {
 
     /// One report and its answer. `internet`: the probe's result.
     pub async fn round(&mut self, internet: bool) -> Result<Round> {
+        self.round_with_power(internet, full_wake()).await
+    }
+
+    pub(super) async fn round_with_power(
+        &mut self,
+        internet: bool,
+        full_wake: impl std::future::Future<Output = bool>,
+    ) -> Result<Round> {
         let t = self.local.cfg.timing()?;
         let mut o = self.observe();
         o.internet = internet;
@@ -292,6 +302,9 @@ impl Reporter<'_> {
             reconciling,
             broker_nonce: broker_nonce.clone(),
         };
+        if !full_wake.await {
+            return Ok(Round::Sleeping);
+        }
         let boot_id = self.clock.boot_id();
         // The send time: the permit is measured from here (§6).
         let sent_at = self.clock.now();
@@ -307,6 +320,7 @@ impl Reporter<'_> {
                 rs.last_error = None;
             }
             Round::Failed(w) => rs.last_error = Some(w.clone()),
+            Round::Sleeping => unreachable!("a sleeping node did not send a report"),
         }
         save_state(&self.ws, &rs)?;
         Ok(outcome)
@@ -375,6 +389,34 @@ pub fn free_bytes(ws: &Path) -> Option<u64> {
     Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
+// Apple's pmset reads System Capabilities from IOPMrootDomain. Screen
+// blanking does not change those capabilities. PowerManagement treats CPU
+// without Graphics or Audio as a dark wake.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn mac_full_wake(output: &str) -> bool {
+    output.lines().find_map(|line| {
+        let capabilities = line.strip_prefix("Current System Capabilities are: ")?;
+        let has = |capability| capabilities.split_whitespace().any(|word| word == capability);
+        Some(has("CPU") && (has("Graphics") || has("Audio")))
+    }).unwrap_or(false)
+}
+
+async fn full_wake() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut pmset = tokio::process::Command::new("/usr/bin/pmset");
+        pmset.args(["-g", "systemstate"]).kill_on_drop(true);
+        matches!(
+            tokio::time::timeout(Duration::from_secs(1), pmset.output()).await,
+            Ok(Ok(output)) if output.status.success() && mac_full_wake(&String::from_utf8_lossy(&output.stdout))
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 /// The internet probe: a TCP connection to `host:port` within `timeout`.
 pub async fn internet(probe: &str, timeout: Duration) -> bool {
     if probe.trim().is_empty() {
@@ -435,7 +477,7 @@ pub async fn probe(ws: &Path, local: &Local) -> bool {
     };
     match tokio::time::timeout(t.promise_probe_timeout, probe).await {
         Ok(Ok(Round::Failed(w))) => w != "decider-unreachable",
-        Ok(Ok(Round::Stored { .. })) => true,
+        Ok(Ok(Round::Stored { .. } | Round::Sleeping)) => true,
         Ok(Err(_)) => true,
         Err(_) => false,
     }
@@ -676,6 +718,7 @@ pub async fn run(ws: &Path) -> Result<()> {
                     log.write("the outage round", r.map_err(|e| format!("{e:#}")));
                 }
             }
+            Ok(Round::Sleeping) => log.write("the report", Err("waiting for a full system wake".into())),
             Err(e) => log.write("the report", Err(format!("{e:#}"))),
         }
         if notice_step.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {

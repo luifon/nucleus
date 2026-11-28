@@ -172,7 +172,30 @@ export class RoleResident {
         await wait(this.stopWeekly());remaining=window-(this.timers.now()-started);
         if(remaining<=0){next.release();await wait(this.stopPrimary());return;}
         this.clearLease();this.lease=next;pendingPermit=null;
-        if(next.deadlineMs!==null)this.cancelLease=this.timers.after(remaining,()=>{void this.stopPrimary().catch(error=>this.devices.log?.(String(error)));});
+        if (next.deadlineMs !== null) {
+          const armedAt = this.timers.now();
+          const armedWall = this.wallNow();
+          this.cancelLease = this.timers.after(remaining, () => {
+            const stop = () => {
+              void this.stopPrimary().catch(error => this.devices.log?.(String(error)));
+            };
+            const elapsed = this.timers.now() - armedAt;
+            const wallElapsed = this.wallNow() - armedWall;
+            // Some libuv versions include sleep in timer time. In either
+            // case, recheck the signed answer after a delayed wake.
+            if (elapsed - remaining <= 1_000 && wallElapsed - elapsed <= 1_000) {
+              stop();
+              return;
+            }
+            // The interval may already have started a fresh poll. Let
+            // that poll renew the lease, with a short bound if it stalls.
+            this.cancelLease = this.timers.after(window, stop);
+            if (!this.busy) void this.tick().catch(error => {
+              this.devices.log?.(String(error));
+              if (this.lease === next) stop();
+            });
+          });
+        }
         if(this.primary&&!this.primary.alive())this.primary=null;
         if(!this.primary&&(role==="off"||this.devices.linked())) {
           const generation=this.generation;const running=await wait(this.devices.primary(),value=>{void this.end(value).catch(error=>this.devices.log?.(String(error)));});

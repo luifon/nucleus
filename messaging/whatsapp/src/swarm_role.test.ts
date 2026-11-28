@@ -40,15 +40,15 @@ function roleWorld() {
   const keys=generateKeyPairSync("ed25519");const pub=(keys.publicKey.export({type:"spki",format:"der"}) as Buffer).subarray(-32).toString("base64");
   fs.mkdirSync(path.join(ws,"memory/swarm"),{recursive:true});
   fs.writeFileSync(path.join(ws,"nucleus.toml"),`[swarm]\nenabled=true\ndecider_key="${pub}"\nsend_margin="1s"\nact_max="5s"\nreport_every="1s"\nrequest_timeout="1s"\nrole_watch_every="1s"\nwhatsapp_keepalive_every="4s"\nwhatsapp_keepalive_for="1s"\n[nodes]\nname="node-a"\n[instance]\ntest=true\n`);
-  let boot=1_000_000,wall=1_000_000,calls=0,next=0;const timeouts=new Map<number,{at:number,run:()=>void}>();
-  const timers:RoleScheduler={now:()=>boot,after:(ms,run)=>{const id=++next;timeouts.set(id,{at:boot+ms,run});return()=>{timeouts.delete(id);};},repeat:()=>()=>{}};
+  let boot=1_000_000,wall=1_000_000,uptime=0,calls=0,next=0;const timeouts=new Map<number,{at:number,run:()=>void}>();
+  const timers:RoleScheduler={now:()=>uptime,after:(ms,run)=>{const id=++next;timeouts.set(id,{at:uptime+ms,run});return()=>{timeouts.delete(id);};},repeat:()=>()=>{}};
   const clock:ClockSource=async()=>{calls++;return {nowMs:boot,bootId:"s9-boot",settingsOk:true};};
   function name(primary:string|null,validity=60_000) {
     const answer=JSON.stringify({to:"node-a",seq:1,instance_kind:"test",primary,term:1,validity_ms:validity,list_version:"s9",nodes:[],as_of_wall:wall});
     const sig=sign(null,Buffer.from(`nucleus-swarm-answer-test-v1\n${answer}`),keys.privateKey).toString("base64");
     fs.writeFileSync(path.join(ws,ANSWER_FILE),JSON.stringify({format:1,answer:{body:answer,sig},sent_at_boot_ms:boot,boot_id:"s9-boot",highest_term:1,sent_at_wall:wall,received_at_wall:wall}));
   }
-  async function advance(ms:number) {boot+=ms;wall+=ms;for(const [id,item] of [...timeouts])if(item.at<=boot){timeouts.delete(id);item.run();}await Promise.resolve();await Promise.resolve();}
+  async function advance(ms:number,asleep=0) {boot+=ms;wall+=ms;uptime+=ms-asleep;for(const [id,item] of [...timeouts])if(item.at<=uptime){timeouts.delete(id);item.run();}await Promise.resolve();await Promise.resolve();}
   const events:string[]=[];
   const start=(kind:string):DeviceRun=>{let alive=true;events.push(`connect:${kind}`);return {alive:()=>alive,end:async()=>{if(alive){alive=false;events.push(`disconnect:${kind}`);}}};};
   return {ws,timers,clock,name,advance,events,start,wall:()=>wall,calls:()=>calls,close:()=>fs.rmSync(ws,{recursive:true,force:true})};
@@ -200,3 +200,23 @@ test("a clock refusal is one visible local problem until it clears", {timeout:15
     assert.equal(resident.mode,"primary");
   }finally{await resident.stop();w.close();}
 });
+
+
+for (const countsSleep of [true, false]) {
+test(`a short suspend with scheduler counting sleep=${countsSleep} preserves the primary connection`, async()=>{
+  const w=roleWorld();w.name("node-a");
+  const resident=new RoleResident(w.ws,{
+    primary:async()=>w.start("primary"),receiveOnly:async()=>null,linked:()=>true,
+  },w.clock,w.timers,w.wall);
+  try {
+    await resident.tick();
+    await w.advance(14_000, countsSleep ? 0 : 13_000);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(resident.mode,"primary");
+    assert.deepEqual(w.events,["connect:primary"]);
+    await w.advance(61_000, countsSleep ? 0 : 60_000);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(resident.mode,"disconnected");
+  } finally {await resident.stop();w.close();}
+});
+}

@@ -160,6 +160,7 @@ async fn the_decider_unreachable_from_one_node() {
             match b.round().await {
                 Round::Stored { primary, .. } => b_named = primary.as_deref() == Some("node-b"),
                 Round::Failed(w) => panic!("node-b is not affected: {w}"),
+                Round::Sleeping => panic!("node-b must be awake in this scenario"),
             }
             match b.permit() {
                 Ok(_) => assert!(b_named, "node-b has a permit only when named"),
