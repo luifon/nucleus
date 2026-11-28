@@ -131,6 +131,8 @@ pub const SITES: &[Site] = &[
     s("core/src/node/identity.rs", "UnixStream::connect(", 1, Reason("(d) the tailnet daemon's local socket: a read of the local tailnet")),
     s("core/src/node/server.rs", "Command::new(\"tmux\")", 2, TMUX),
     s("core/src/node/signer.rs", "UnixStream::connect(", 1, Local("the signer broker's socket on this machine")),
+    s("core/src/node/signer_caller.rs", "Command::new(&binary)", 1, Local("the macOS signer bootstrap starts its local caller inspector under the workspace account")),
+    s("core/src/node/signer_caller.rs", "Command::new(binary)", 1, Local("the macOS signer bootstrap execs the broker under its separate account")),
     s("core/src/node/signer_role.rs", "UnixStream::connect(", 1, Local("the signer broker's socket on this machine: a report's notice (F-B)")),
     s("core/src/ntfy.rs", "reqwest::Client::new(", 1, Gated { gate: "ActionKind::NtfyPublish", limit: ".timeout(permit.max())" }),
     s("core/src/runner/opencode.rs", "Command::new(&wrapper)", 1, Gated {gate:"crate::swarm::gate::act_long(",limit:"SESSION_START_MAX"}),
