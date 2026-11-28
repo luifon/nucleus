@@ -73,6 +73,11 @@ tailnet.
   cannot read it. The broker trusts the task ledger, which that user can
   write: like ADR-033's checks, this is not isolation.
 
+For a forwarded command the signer checks the socket peer's caller
+evidence. It cannot establish that a human is present against code
+running as the same workspace UID. This limit applies to the terminal
+rules for reminder conditions and fallback commands.
+
 Orca stays only for coordinating build workers. It is not Nucleus's
 transport, for three reasons: its CLI changes between releases, it needs
 Electron and Xvfb, and its security model would become Nucleus's.

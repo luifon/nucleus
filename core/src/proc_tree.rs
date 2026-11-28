@@ -610,7 +610,7 @@ pub fn origin_of(pid: i32) -> Origin {
 
 /// The start environment of a socket peer inspected under the workspace UID.
 /// Unreadable is distinct from an environment with no session restrictions.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn peer_origin_and_env(pid: i32) -> (Origin, Option<BTreeMap<String, String>>) {
     if pid <= 1 {
         return (Origin::Unknown("the requesting process is unknown".into()), None);
@@ -631,6 +631,16 @@ pub(crate) fn peer_origin_and_env(pid: i32) -> (Origin, Option<BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_peer_distinguishes_a_live_complete_record_from_a_missing_pid() {
+        let pid = std::process::id() as i32;
+        assert!(read_snapshot(pid, true).complete);
+        assert!(peer_origin_and_env(pid).1.is_some());
+        assert!(matches!(peer_origin_and_env(i32::MAX), (Origin::Unknown(_), None)));
+        assert!(matches!(peer_origin_and_env(0), (Origin::Unknown(_), None)));
+    }
 
     #[derive(Deserialize)]
     struct Vector {

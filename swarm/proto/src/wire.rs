@@ -790,6 +790,9 @@ impl AlertKind {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperatorStatus {
+    /// Timestamp of a repeated local signer-inspector loss episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_inspector_episode: Option<i64>,
     /// Unknown is not a clear condition. Other independent kinds still report.
     #[serde(default)]
     pub unknown_alerts: Vec<AlertKind>,

@@ -482,6 +482,33 @@ run tools/cloudflared/remove-route.sh --config "$H/config.yml" --host nucleus.ex
 assert_contains "$OUT" "nothing to remove"
 
 # ── signer user ────────────────────────────────────────────────────────────
+test_case "the workspace descriptor helper refuses linked and non-regular settings"
+new_box
+helper="$R/tools/deploy/signer-files.py"
+uid="$(id -u)"
+printf 'fixture settings\n' > "$R/nucleus.toml"
+assert_eq "$(/usr/bin/python3 -I "$helper" read "$R" "$uid" nucleus.toml)" "fixture settings"
+ln -s "$R/nucleus.toml" "$R/.env"
+/usr/bin/python3 -I "$helper" read "$R" "$uid" .env > "$BOX/read" 2>/dev/null
+assert_eq "$?" 1
+assert_eq "$(cat "$BOX/read")" ""
+rm "$R/.env"
+ln "$R/nucleus.toml" "$R/.env"
+/usr/bin/python3 -I "$helper" read "$R" "$uid" .env >/dev/null 2>&1
+assert_eq "$?" 1
+rm "$R/.env"
+mkfifo "$R/.env"
+/usr/bin/python3 -I "$helper" read "$R" "$uid" .env >/dev/null 2>&1
+assert_eq "$?" 1
+ln -s "$R" "$BOX/linked-workspace"
+/usr/bin/python3 -I "$helper" read "$BOX/linked-workspace" "$uid" nucleus.toml >/dev/null 2>&1
+assert_eq "$?" 1
+
+test_case "the Mac root refresh has a nonprivileged usage path"
+run tools/deploy/refresh-macos-test-node.sh --help
+assert_eq "$RC" 0
+assert_contains "$OUT" "BINARY_SHA256 ARCHIVE ARCHIVE_SHA256"
+
 test_case "signer setup is a dry run by default and names its own user, never the workspace user"
 new_box
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
@@ -492,7 +519,7 @@ assert_contains "$OUT" "nucleus-signer.service"
 assert_contains "$OUT" "signer_client_uid = $(id -u)"
 assert_eq "$(logf sudo)" "" "nothing ran"
 # Review M7: a minimal .env for the signer, never a copy of the workspace's.
-assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)"
+assert_contains "$OUT" "NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ"
 assert_not_contains "$OUT" "$R/.env /etc/nucleus-signer/.env"
 for os in Linux Darwin; do
   EXTRA_ENV="NUCLEUS_FAKE_OS=$os" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --user "$(id -un)"
@@ -507,16 +534,11 @@ case "$OUT" in
   *"user _nucleussigner exists"*) ;;
   *) assert_contains "$OUT" "+ sudo dscl . -create /Users/_nucleussigner UniqueID" ;;
 esac
-assert_contains "$OUT" "+ sudo chmod +a user:_nucleussigner allow read $R/memory/tasks.db"
-# F-C: new files in memory/ take the signer's group (BSD: always the
-# folder's group), so tasks.db-wal and -shm, which SQLite creates later with
-# the database's mode, stay readable for the broker.
-assert_contains "$OUT" "+ sudo chgrp _nucleussigner $R/memory"
-assert_contains "$OUT" "+ sudo chmod g+r $R/memory/tasks.db"
+assert_contains "$OUT" "signer-files.py access $R $(id -u)"
 assert_contains "$OUT" "/Library/LaunchDaemons/dev.nucleus.signer.plist"
 assert_contains "$OUT" 'signer_socket = "/var/db/nucleus-signer-run/signer.sock"'
 assert_contains "$OUT" "signer_client_uid = $(id -u)"
-assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)"
+assert_contains "$OUT" "NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ"
 assert_not_contains "$OUT" "useradd"
 assert_eq "$(logf sudo)" "" "nothing ran"
 
@@ -579,16 +601,8 @@ assert_contains "$OUT" "dry run: nothing changed"
 assert_contains "$OUT" "run as:           root"
 assert_contains "$OUT" "workspace user:   $me (uid $(id -u))"
 assert_contains "$OUT" "+ install -o root -g root -m 0755 $TRUE_BIN /usr/local/lib/nucleus-signer/nucleus"
-assert_contains "$OUT" "+ setfacl -m u:nucleus-signer:r $R/memory/tasks.db"
-# F-C: the -wal and -shm SQLite creates later keep the broker's access by
-# cause: memory/ is set-group-ID with the signer's group (new files take
-# it) and SQLite creates them with tasks.db's mode (0640); no default ACL
-# (it would replace the umask of every new file in memory/).
-assert_contains "$OUT" "+ chgrp nucleus-signer $R/memory"
-assert_contains "$OUT" "+ chmod g+s $R/memory"
-assert_contains "$OUT" "+ chmod g+r $R/memory/tasks.db"
-assert_not_contains "$OUT" "setfacl -d"
-assert_contains "$OUT" "+ install -o root -g nucleus-signer -m 0640 /dev/null /etc/nucleus-signer/.env && … | tee /etc/nucleus-signer/.env"
+assert_contains "$OUT" "signer-files.py access $R $(id -u)"
+assert_contains "$OUT" "signer-files.py install $R $(id -u) .env /etc/nucleus-signer nucleus-signer NUCLEUS_USER_NAME"
 assert_contains "$OUT" "runuser -u nucleus-signer -- sh -c"
 assert_contains "$OUT" "  systemctl enable --now nucleus-signer.service"
 assert_contains "$OUT" "signer_tasks_db = \"$R/memory/tasks.db\""
@@ -608,26 +622,27 @@ me="$(id -un)"; grp="$(id -gn)"
 printf 'NUCLEUS_WORKSPACE_ROOT=%s\n' "$R" > "$R/.env"; : > "$R/nucleus.toml"
 run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
 assert_eq "$RC" 0
-assert_contains "$OUT" "+ sudo install -o root -g $grp -m 0640 $R/.env /etc/nucleus-node/.env"
+assert_contains "$OUT" "+ sudo /usr/bin/python3 -I $R/tools/deploy/signer-files.py install $R $(id -u) .env /etc/nucleus-node $grp"
 EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
 assert_eq "$RC" 2 "root without --workspace-user is refused"
 assert_contains "$OUT" "--workspace-user <name>"
 EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN --workspace-user "$me" --workspace-root "$R"
 assert_eq "$RC" 0
 assert_contains "$OUT" "dry run"
-assert_contains "$OUT" "+ install -o root -g $grp -m 0640 $R/.env /etc/nucleus-node/.env"
+assert_contains "$OUT" "+ /usr/bin/python3 -I $R/tools/deploy/signer-files.py install $R $(id -u) .env /etc/nucleus-node $grp"
 assert_not_contains "$OUT" "sudo"
-# --apply as root runs each step directly (a fake install here).
+# Simulate the binary moves. The actual descriptor helper refuses the
+# absent root-owned destination, which this fixture cannot create.
 printf '#!/usr/bin/env bash\necho "install $*" >> "$FAKE_LOG/install.log"\n' > "$B/install"; chmod +x "$B/install"
 printf '#!/usr/bin/env bash\necho "mv $*" >> "$FAKE_LOG/install.log"\n' > "$B/mv"; chmod +x "$B/mv"
 EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN --workspace-user "$me" --workspace-root "$R" --apply
-assert_eq "$RC" 0
+assert_eq "$RC" 1
+assert_contains "$OUT" "refused signer workspace file access"
 rootgrp=root; [ "$(uname -s)" = Darwin ] && rootgrp=wheel
 # F-P: the binary is written beside its path and renamed over it, so the
 # path always exists (a running daemon starts its children from it).
 assert_contains "$(logf install)" "install -o root -g $rootgrp -m 0755 $TRUE_BIN /usr/local/lib/nucleus-node/.nucleus.new"
 assert_contains "$(logf install)" "mv -f /usr/local/lib/nucleus-node/.nucleus.new /usr/local/lib/nucleus-node/nucleus"
-assert_contains "$(logf install)" "install -o root -g $grp -m 0640 $R/nucleus.toml /etc/nucleus-node/nucleus.toml"
 assert_eq "$(logf sudo)" ""
 
 # ── syncthing ──────────────────────────────────────────────────────────────
@@ -713,6 +728,10 @@ normalize() {
     s/( -g )\Q$ENV{G}\E(?= -m 0640 __BOX__\/repo\/\S+ \/etc\/nucleus-node\/)/${1}__GROUP__/g;
     s/(\(uid |signer_client_uid = )\Q$ENV{I}\E(?=\)|$)/${1}__UID__/g;
     s/-g (wheel|root) /-g __ROOTGRP__ /g;
+    s/(signer-files\.py (?:install|access) __BOX__\/[^ ]+ )\Q$ENV{I}\E /${1}__UID__ /g;
+    s|(\.env /etc/nucleus-node )\Q$ENV{G}\E$|${1}__GROUP__|;
+    s|(nucleus\.toml /etc/nucleus-node )\Q$ENV{G}\E$|${1}__GROUP__|;
+    s/(__UID__ )[^ ]*( (_?nucleussigner|nucleus-signer)$)/${1}__HOME__${2}/;
     $_ = "" if /(setfacl -m u:\S+:x|allow search) \// && !/__BOX__/;'
 }
 golden() {  # <name> <text>
@@ -763,7 +782,7 @@ assert_not_contains "$plist" "nucleus-node"
 printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"; : > "$R/nucleus.toml"
 run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
 assert_contains "$OUT" "/usr/local/lib/test.copy-node/nucleus"
-assert_contains "$OUT" "/etc/test.copy-node/.env"
+assert_contains "$OUT" ".env /etc/test.copy-node"
 assert_contains "$OUT" "systemctl --user restart test-copy-node.service"
 assert_not_contains "$OUT" "nucleus-node"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
@@ -773,7 +792,7 @@ assert_contains "$OUT" 'signer_socket = "/run/test.copy-signer/signer.sock"'
 assert_contains "$OUT" 'key_file = "/var/lib/test.copy-signer/node-key.pk8"'
 assert_contains "$OUT" "/etc/systemd/system/test-copy-signer.service"
 assert_contains "$OUT" "systemctl enable --now test-copy-signer.service"
-assert_contains "$OUT" "NUCLEUS_TZ NUCLEUS_LAUNCHD_PREFIX)"
+assert_contains "$OUT" "NUCLEUS_TZ NUCLEUS_LAUNCHD_PREFIX"
 for live in /run/nucleus-signer /etc/nucleus-signer /var/lib/nucleus-signer /usr/local/lib/nucleus-signer "system/nucleus-signer.service"; do
   assert_not_contains "$OUT" "$live"
 done
@@ -936,6 +955,13 @@ case "$1" in
       arg=("$@")
       cp "${arg[${#arg[@]}-2]}" "$dest"
     fi
+    ;;
+  /usr/bin/python3)
+    case "$4" in
+      install) "$1" "$2" "$3" read "$5" "$6" "$7" > "$NUCLEUS_FAKE_SYSROOT$8/$7" ;;
+      access) : ;;
+      *) exit 99 ;;
+    esac
     ;;
   tee) cat > "$NUCLEUS_FAKE_SYSROOT$2" ;;
   mv) mv "$2" "$NUCLEUS_FAKE_SYSROOT$3" "$NUCLEUS_FAKE_SYSROOT$4" ;;

@@ -425,7 +425,7 @@ pub fn statement_matches_origin(origin: &crate::proc_tree::Origin, stated: &Forw
 
 /// A verified caller may state stricter session or hop limits. It cannot
 /// conceal a session, omit a hop the inspector observed, or change its role.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn statement_matches_caller(observed: Option<&ForwardedCaller>, stated: &ForwardedCaller) -> std::result::Result<(), String> {
     if observed.is_some_and(|caller| {
         not_forwarded_role(&caller.role).is_none()

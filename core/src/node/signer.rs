@@ -107,7 +107,7 @@ fn sign_now(key: &Signer, req: &SignRequest) -> Signed {
     Signed { ts, signature: key.sign(&canonical), nonce }
 }
 
-const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The time a request line has to arrive whole (review L1), inside
 /// [`BROKER_TIMEOUT`] so the answer can still be written.
 const READ_LIMIT: Duration = Duration::from_secs(5);
@@ -542,7 +542,7 @@ pub struct TaskFacts {
 #[async_trait]
 pub trait TaskLedger: Send + Sync {
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>>;
-    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller) -> Result<()> {
+    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller, _peer: Option<&PeerIdentity>) -> Result<()> {
         let origin = tokio::task::spawn_blocking(move || crate::proc_tree::origin_of(pid)).await?;
         crate::swarm::forward::statement_matches_origin(&origin, stated).map_err(anyhow::Error::msg)
     }
@@ -571,20 +571,49 @@ pub struct SqliteLedger {
 static CALLER_INSPECTOR: std::sync::OnceLock<super::signer_caller::Inspector> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "macos")]
-pub fn install_caller_inspector(workspace: PathBuf, client_uid: u32) -> Result<()> {
-    if let Some(inspector) = super::signer_caller::Inspector::from_launchd(workspace, client_uid)? {
+pub async fn install_caller_inspector(workspace: PathBuf, client_uid: u32) -> Result<()> {
+    if let Some(inspector) = super::signer_caller::Inspector::from_launchd(workspace, client_uid).await? {
         CALLER_INSPECTOR.set(inspector).map_err(|_| anyhow::anyhow!("the signer caller inspector is already installed"))?;
     }
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub async fn caller_inspector_lost() -> anyhow::Error {
+    match CALLER_INSPECTOR.get() {
+        Some(inspector) => inspector.lost().await.into(),
+        None => std::future::pending().await,
+    }
+}
+
 #[async_trait]
 impl TaskLedger for SqliteLedger {
     #[cfg(target_os = "macos")]
-    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller) -> Result<()> {
+    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller, peer: Option<&PeerIdentity>) -> Result<()> {
         let inspector = CALLER_INSPECTOR.get().context("no caller inspector is attached; reload the installed macOS signer LaunchDaemon")?;
-        let observed = tokio::task::spawn_blocking(move || inspector.inspect(pid)).await??;
+        let token = peer.and_then(|p| p.token).filter(|p| p.pid == pid).context("the requesting process's audit token could not be verified")?;
+        let observed = inspector.inspect(token).await?;
         crate::swarm::forward::statement_matches_caller(observed.as_ref(), stated).map_err(anyhow::Error::msg)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller, peer: Option<&PeerIdentity>) -> Result<()> {
+        let peer = peer.context("the requesting process has no peer identity")?;
+        peer.check_alive()?;
+        let workspace = self.path.parent().and_then(Path::parent).context("cannot locate the workspace from signer_tasks_db")?;
+        let (origin, env) = tokio::task::spawn_blocking(move || crate::proc_tree::peer_origin_and_env(pid)).await?;
+        let result = if env.is_some() {
+            let observed = crate::caller::forward_evidence(workspace, &origin, env.as_ref()).await;
+            crate::swarm::forward::statement_matches_caller(observed.as_ref(), stated)
+        } else {
+            // The existing separate-user service cannot always read /proc
+            // environments. Preserve its tree check and disallow an agent
+            // identity it could not have independently observed.
+            anyhow::ensure!(stated.agent.is_none(), "the requesting process's agent could not be verified");
+            crate::swarm::forward::statement_matches_origin(&origin, stated)
+        };
+        peer.check_alive()?;
+        result.map_err(anyhow::Error::msg)
     }
 
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>> {
@@ -947,6 +976,10 @@ impl BrokerPolicy {
     /// [`Self::handle`] with the descriptor passed with the request, if any
     /// (a data clone's candidate).
     pub async fn handle_with(&self, key: &Signer, uid: u32, pid: Option<i32>, req: &SignRequest, passed: Option<std::fs::File>) -> Result<Signed> {
+        self.handle_peer(key, uid, pid, req, passed, None).await
+    }
+
+    async fn handle_peer(&self, key: &Signer, uid: u32, pid: Option<i32>, req: &SignRequest, passed: Option<std::fs::File>, peer: Option<&PeerIdentity>) -> Result<Signed> {
         if uid != self.client_uid {
             bail!("uid {uid} may not ask for signatures");
         }
@@ -1014,7 +1047,7 @@ impl BrokerPolicy {
         // caller its process's tree shows.
         if matches!(r, Route::SwarmForward) {
             let fr: crate::swarm::forward::Request = serde_json::from_str(&req.body).context("the forwarded command is not one")?;
-            self.ledger.verify_forward_caller(pid, &fr.caller).await?;
+            self.ledger.verify_forward_caller(pid, &fr.caller, peer).await?;
         }
         // ADR-049 S5 fix round M2, F-B: a clone request only for the
         // candidate the sender job keeps, verified through the descriptor
@@ -1045,6 +1078,89 @@ impl BrokerPolicy {
         }
         Ok(sign_now(key, req))
     }
+}
+
+/// Kernel identity bound to the connecting process rather than its PID slot.
+pub struct PeerIdentity {
+    #[cfg(target_os = "macos")]
+    token: Option<super::signer_caller::PeerToken>,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+}
+
+impl PeerIdentity {
+    fn of(socket: &tokio::net::UnixStream) -> Self {
+        #[cfg(target_os = "linux")]
+        let pidfd = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let mut fd = -1i32;
+            let mut len = std::mem::size_of_val(&fd) as libc::socklen_t;
+            let result = unsafe {
+                libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERPIDFD, (&mut fd as *mut i32).cast(), &mut len)
+            };
+            (result == 0 && fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+        };
+        let _ = socket;
+        Self {
+            #[cfg(target_os = "macos")]
+            token: super::signer_caller::PeerToken::of(socket),
+            #[cfg(target_os = "linux")]
+            pidfd,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_alive(&self) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = self.pidfd.as_ref().context("the kernel did not provide SO_PEERPIDFD for this forward")?;
+        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        anyhow::ensure!(unsafe { libc::poll(&mut poll, 1, 0) } == 0, "the requesting process exited or could not be verified");
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn linux_socket_binds_the_pidfd_to_the_connecting_process() {
+    let (first, second) = tokio::net::UnixStream::pair().unwrap();
+    assert_eq!(first.peer_cred().unwrap().pid(), Some(std::process::id() as i32));
+    PeerIdentity::of(&second).check_alive().unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn linux_forward_compares_the_hop_and_agent_when_observed() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path();
+    std::fs::write(path.join("nucleus.toml"), "[instance]\ntest=true\n").unwrap();
+    let session = "11111111-1111-4111-8111-111111111111";
+    let transcript = crate::claude_session::transcript_path_for(path, session);
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(transcript, r#"{"type":"user","message":{"content":"[agent-msg from:fixture at:t hop:2]"}}"#).unwrap();
+    let mut process = std::process::Command::new("sleep")
+        .arg("20")
+        .env(crate::caller::ENV_CLAUDE_SESSION, session)
+        .spawn().unwrap();
+    let pid = process.id() as i32;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+    assert!(fd >= 0);
+    let peer = PeerIdentity { pidfd: Some(unsafe { OwnedFd::from_raw_fd(fd) }) };
+    let (origin, env) = crate::proc_tree::peer_origin_and_env(pid);
+    let evidence = crate::caller::forward_evidence(path, &origin, env.as_ref()).await.unwrap();
+    let ledger = SqliteLedger { path: path.join("memory/tasks.db") };
+    let same = ledger.verify_forward_caller(pid, &evidence, Some(&peer)).await;
+    let drop_hop = crate::caller::ForwardedCaller { inbound_hop: 0, ..evidence.clone() };
+    let lower = ledger.verify_forward_caller(pid, &drop_hop, Some(&peer)).await;
+    let add_agent = crate::caller::ForwardedCaller { agent: Some("fixture".into()), ..evidence.clone() };
+    let forged = ledger.verify_forward_caller(pid, &add_agent, Some(&peer)).await;
+    process.kill().unwrap();
+    process.wait().unwrap();
+    assert_eq!(evidence.inbound_hop, 2);
+    assert!(same.is_ok());
+    assert!(lower.is_err());
+    assert!(forged.is_err());
+    assert!(peer.check_alive().is_err());
 }
 
 /// The peer's process id: from the socket's credentials, or on macOS from
@@ -1109,6 +1225,7 @@ struct OldNoticeLine {
 }
 
 async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
+    let peer = PeerIdentity::of(&s);
     let (uid, pid) = match s.peer_cred() {
         Ok(c) => (c.uid(), peer_pid(&s, &c)),
         Err(e) => {
@@ -1156,7 +1273,7 @@ async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
         Reply { signed: None, error: Some(e.into()), nonce: None }
     } else { match serde_json::from_str::<SignRequest>(line.trim()).context("not a signature request") {
         Err(e) => Reply { signed: None, error: Some(format!("{e:#}")), nonce: None },
-        Ok(req) => match policy.handle_with(key, uid, pid, &req, passed).await {
+        Ok(req) => match policy.handle_peer(key, uid, pid, &req, passed, Some(&peer)).await {
             Ok(signed) => {
                 tracing::info!(uid, pid, target = %req.target, method = %req.method, path = %req.path, task = ?req.task_id, "signer: signed");
                 Reply { signed: Some(signed), error: None, nonce: None }

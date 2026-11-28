@@ -75,6 +75,8 @@ certificate ("Nucleus Code Signing") in the login keychain.
 `tools/build.sh` builds and then signs with it under the fixed identifier
 `dev.nucleus`. Because the stored requirement keys on the certificate and the
 identifier rather than on file contents, the grant survives rebuilds.
+The signature uses hardened runtime without `get-task-allow`. The
+certificate and identifier stay the same when enabling hardened runtime.
 
 `tools/build.sh` replaces `cargo build --release` as the way to build.
 

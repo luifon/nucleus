@@ -43,6 +43,20 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+/// Evidence observed by the signer, independently of the caller's statement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn forward_evidence(workspace: &Path, origin: &Origin, env: Option<&std::collections::BTreeMap<String, String>>) -> Option<ForwardedCaller> {
+    let env = env?;
+    if !matches!(origin, Origin::Terminal | Origin::OperatorSession { .. } | Origin::Detached)
+        || env.get(proc_tree::ENV_SESSION).is_some_and(|kind| !kind.trim().is_empty())
+    {
+        return None;
+    }
+    let value = |key| env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+    let caller = caller_for_environment(workspace, origin, value(ENV_CLAUDE_SESSION), value(ENV_TASK_WORKER)).await;
+    ForwardedCaller::of(&caller, "")
+}
+
 /// Set by the WhatsApp bot for its DM chat sessions (a random token).
 pub const ENV_TASK_SCOPE: &str = "NUCLEUS_TASK_SCOPE";
 /// Set by the task worker for its session (the task id).

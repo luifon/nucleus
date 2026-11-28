@@ -83,8 +83,9 @@ it:
   `[nodes] key_file` only if that user owns it with mode 0600;
   `nucleus node keygen` is run as that user;
 - it listens on `[nodes] signer_socket` and answers only processes of the
-  workspace uid (peer credentials; the pid from `SO_PEERCRED`, on macOS
-  `LOCAL_PEERPID`); the client refuses a broker that runs as its own uid;
+  workspace UID. A forwarded command binds the inspected process to the
+  socket's audit token and PID version on macOS, or to `SO_PEERPIDFD` on
+  Linux. The client refuses a broker that runs as its own UID;
 - it signs only this control plane's caller name, configured peers, and
   the routes the task worker uses (capabilities, health, start, submit,
   transcript with a numeric offset, close; never `ask`), with its own time
@@ -102,10 +103,23 @@ or read or type into another task's session. **Residual:** the broker
 trusts tasks.db, which the workspace user can write; code of that user that
 forges a running task row with its own pid gets a session started for the
 forged task (ADR-033 records the same limit: "do not work around these
-checks"; it is not isolation). Not built here: the broker's service
-templates (a system launchd daemon with `UserName` on the Mac, a system
-unit with `User=` on Linux) and the OS user itself; until the operator sets
-them up, `signer_socket` is unset and no node is called (fail closed).
+checks"; it is not isolation).
+
+On macOS a hardened LaunchDaemon bootstrap starts the caller inspector
+as the workspace user and runs the signer under its separate account.
+The private inspector verifies the peer's process tree and session
+restrictions for forwards. This check cannot prove operator presence
+against code already running under the workspace UID. As recorded in
+ADR-033, such code can appear to be the terminal when it creates separate
+process ancestry and a controlling terminal. That limit also applies to
+forwarding reminder conditions and fallback commands. An OS identity
+boundary for sessions or an explicit operator-presence check remains an
+operator decision.
+
+Linux checks the observed session, hop and agent when the signer can read
+the workspace process's environment. With a separate UID and inaccessible
+process data it retains the existing origin check and refuses a claimed
+agent identity. Neither check proves operator presence.
 
 Keys: nodes hold only public keys. The daemon binds only a Tailscale address
 (100.64.0.0/10 or fd7a:115c:a1e0::/48); a wildcard, LAN or loopback bind is

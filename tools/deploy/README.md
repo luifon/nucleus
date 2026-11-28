@@ -24,10 +24,63 @@ account and signing key. The inspector runs as the workspace user because
 macOS restricts process arguments and controlling-terminal data across
 users.
 
+On macOS, build with `tools/build.sh` to sign with hardened runtime.
+The bootstrap requires that flag and rejects `get-task-allow`. The
+signer and node installers use Python 3 to copy owner-checked workspace
+settings from no-follow descriptors. The signer installer uses the same
+checks before updating workspace ACLs or modes. Linux also needs
+`setfacl` and a kernel with `SO_PEERPIDFD` for forwarding.
+
 Run `./tools/launchd/install.sh node` as the workspace user after a node
 binary refresh. The user agent is booted out and bootstrapped against the
 new binary. Replacing an executable can invalidate launchd's cached code
 identity until the job is unloaded.
+
+### Verify the installed macOS signer
+
+Use a dedicated test instance. Stage the generation and deploy archive
+first, then run the committed `tools/deploy/refresh-macos-test-node.sh`
+from an operator-verified root-owned copy. Compare its SHA-256 with
+`git show <commit>:tools/deploy/refresh-macos-test-node.sh` before
+execution and supply the independently checked binary and archive hashes.
+
+1. Find the signer PID in `launchctl print system/<prefix>.signer` and
+   its inspector child with `pgrep -P <signer-pid> -f node-signer-inspect`.
+   Check both with `ps -o pid,ppid,uid,ruid,svuid,gid,rgid,svgid,command -p <signer-pid> -p <inspector-pid>`.
+   The signer owns the signer credentials and the inspector owns the
+   workspace credentials. Neither should retain root credentials.
+   Use `KERN_PROC_PID`'s `kp_eproc.e_ucred` group list to verify that
+   neither process retains supplementary groups. The inspector's parent
+   is the signer. With `lsof -p <pid>`,
+   check the inspector has only the private socket and its duplicate,
+   standard output and error on `/dev/null`, and any ordinary runtime
+   descriptors. Neither process needs an inherited workspace-file
+   descriptor. Only the signer retains the service log descriptors.
+2. Inspect the daemon executable with `codesign -d --verbose=4` and
+   `codesign -d --entitlements :-`. Confirm the runtime bit and absence
+   of `get-task-allow`. A debugger attach to the inspector from the
+   workspace account should fail. Check that the installed generation
+   still satisfies the previous designated requirement and that
+   FDA-dependent jobs run from the generation path.
+3. On the test instance, suspend the inspector with
+   `kill -STOP <inspector-pid>` from the workspace account. A forward
+   must time out without a signature. Resume it with
+   `kill -CONT <inspector-pid>` and verify the next benign forward.
+   Terminate the test inspector and check that the signer logs its loss,
+   exits 76, and launchd replaces both PIDs. A second loss within five
+   minutes should yield one signer-inspector notice through the existing
+   swarm notice queue. Additional losses keep the same episode until
+   an hour passes without another loss.
+4. With the test node a worker, check a benign ledger forward from a
+   terminal, an operator-started Claude session, and a detached
+   launchd job. The corresponding roles are operator, operator in a
+   session, and detached. Bot chat and task-worker forwards should be
+   refused. A turn reacting to an agent message cannot state a lower
+   hop. A permitted ledger forward preserves that hop and the primary
+   still refuses a task start from the reacting turn.
+5. Record the ADR-033 same-UID limit in the test results. The signer
+   does not establish physical operator presence, including for
+   reminder conditions and fallback commands.
 
 ## Jobs
 

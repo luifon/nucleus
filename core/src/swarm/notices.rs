@@ -285,6 +285,7 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
         }
     }
     Ok(OperatorStatus {
+        signer_inspector_episode: own_inspector_episode(ws, chrono::Utc::now().timestamp_millis()),
         unknown_alerts,
         return_unknown,
         sent_notices: input_or_default("sent-notices", sent_notices(ws).await),
@@ -890,6 +891,9 @@ pub fn problems(
         if !a.nodes.iter().any(|n| &n.name == name) || !node_ok(name) {
             continue;
         }
+        if name != &local.node {
+            inspector_problem(&mut out, name, o.report.operator.signer_inspector_episode.filter(|at| *at <= now), link);
+        }
         if let (Some(id), Some(since)) = (&o.report.operator.return_id, o.return_since_wall) {
             let wait = return_term(id)
                 .and_then(|term| waits.get(&(name.clone(), term)))
@@ -1045,6 +1049,23 @@ pub fn clone_problems(ws: &Path, local: &Local, now: i64, link: &str) -> Vec<Pen
     out
 }
 
+fn own_inspector_episode(ws: &Path, now: i64) -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        let (nodes, _) = crate::config::load_vault_sync(ws).ok()?;
+        let socket = crate::config::expand_home(nodes.signer_socket.as_deref()?);
+        return crate::node::signer_caller::active_episode(&socket, now);
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (ws, now); None }
+}
+
+fn inspector_problem(out: &mut Vec<Pending>, name: &str, episode: Option<i64>, link: &str) {
+    let Some(episode) = episode.filter(|at| *at > 0) else { return };
+    add_pending(out, format!("swarm:signer-inspector:{name}:{episode}"), name, "signer-inspector",
+        Ok(format!("Nucleus needs you: {name}'s signer caller inspector stopped repeatedly. Check its signer service log. {link}")));
+}
+
 pub async fn pending(ws: &Path) -> Result<Vec<Pending>> {
     pending_at(ws, chrono::Utc::now().timestamp_millis()).await
 }
@@ -1054,6 +1075,7 @@ async fn pending_at(ws: &Path, now: i64) -> Result<Vec<Pending>> {
         return Ok(vec![]);
     }
     let mut local_role = Vec::new();
+    inspector_problem(&mut local_role, &local.node, own_inspector_episode(ws, now), "/swarm");
     if super::copy::before_genesis(ws, &local, &swarm_proto::clock::SystemClock) {
         add_pending(&mut local_role, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", Ok(super::copy::BEFORE_GENESIS.into()));
     }
@@ -1091,6 +1113,7 @@ pub async fn step(ws: &Path, local: &Local, clock: &dyn Clock) -> Result<()> {
     let link = dashboard_link(ws).unwrap_or_default();
     let waits = input_or_default("blocked", return_waits(ws).await);
     let mut due = problems(local, &a, clock.wall_ms(), &link, &waits)?;
+    inspector_problem(&mut due, &local.node, own_inspector_episode(ws, clock.wall_ms()), &link);
     if super::copy::before_genesis(ws, local, clock) {
         add_pending(&mut due, format!("swarm:before-genesis:{}", local.node), &local.node, "before-genesis", Ok(super::copy::BEFORE_GENESIS.into()));
     }
@@ -1283,6 +1306,17 @@ mod tests {
         keys::SigningKey,
         wire::*,
     };
+
+    #[test]
+    fn inspector_losses_reuse_one_key_in_the_notice_queue() {
+        let mut first = vec![];
+        let mut later = vec![];
+        inspector_problem(&mut first, "node-a", Some(123), "/swarm");
+        inspector_problem(&mut later, "node-a", Some(123), "/swarm");
+        assert_eq!(first[0].key, "swarm:signer-inspector:node-a:123");
+        assert_eq!(first[0].key, later[0].key);
+        assert!(first[0].text.contains("caller inspector stopped repeatedly"));
+    }
     pub(super) fn setup() -> (tempfile::TempDir, SigningKey, Local, FakeClock, Answer) {
         let ws = tempfile::tempdir().unwrap();
         let key = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();

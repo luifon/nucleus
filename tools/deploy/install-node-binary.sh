@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -d "$ROOT" ] || { echo "the workspace root $ROOT does not exist" >&2; exit 2; }
-ROOT="$(cd "$ROOT" && pwd)"
+ROOT="$(cd "$ROOT" && pwd -P)"
 BINARY="${BINARY:-$ROOT/target/release/nucleus}"
 if [ "${NUCLEUS_FAKE_UID:-$(id -u)}" = 0 ]; then
   [ -n "$WS_USER_ARG" ] || { echo "run as root, name the workspace user: --workspace-user <name> --workspace-root <checkout> (or run this as the workspace user, with sudo)" >&2; exit 2; }
@@ -82,7 +82,7 @@ echo "node binary install — workspace user $WS_USER (group $GROUP), workspace 
 
 if [ "$APPLY" = 1 ]; then
   [ -x "$BINARY" ] || { echo "$BINARY is missing; build it first" >&2; exit 1; }
-  grep -q '^NUCLEUS_WORKSPACE_ROOT=' "$ROOT/.env" || { echo "$ROOT/.env does not set NUCLEUS_WORKSPACE_ROOT" >&2; exit 1; }
+  /usr/bin/python3 -I "$SCRIPT_DIR/signer-files.py" read "$ROOT" "$(id -u "$WS_USER")" .env | grep '^NUCLEUS_WORKSPACE_ROOT=' >/dev/null || { echo "$ROOT/.env does not set NUCLEUS_WORKSPACE_ROOT" >&2; exit 1; }
 fi
 root_step install -d -o root -g "$ROOTGRP" -m 0755 "$LIBDIR"
 # F-P: a new file beside the path, then a rename over it, so the path
@@ -91,8 +91,9 @@ root_step install -d -o root -g "$ROOTGRP" -m 0755 "$LIBDIR"
 root_step install -o root -g "$ROOTGRP" -m 0755 "$BINARY" "$LIBDIR/.nucleus.new"
 root_step mv -f "$LIBDIR/.nucleus.new" "$LIBDIR/nucleus"
 root_step install -d -o root -g "$ROOTGRP" -m 0755 "$ETC"
-root_step install -o root -g "$GROUP" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
-root_step install -o root -g "$GROUP" -m 0640 "$ROOT/.env" "$ETC/.env"
+for file in nucleus.toml .env; do
+  root_step /usr/bin/python3 -I "$SCRIPT_DIR/signer-files.py" install "$ROOT" "$(id -u "$WS_USER")" "$file" "$ETC" "$GROUP"
+done
 if [ -z "$INSTANCE_DEFAULT" ]; then
   marker="$(mktemp)"; trap 'rm -f "$marker"' EXIT; printf '%s\n' "$INSTANCE_PREFIX" > "$marker"; chmod 0644 "$marker"
   root_step install -o root -g "$ROOTGRP" -m 0644 "$marker" "$LIBDIR/$INSTANCE_MARKER"

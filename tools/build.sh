@@ -168,7 +168,7 @@ chmod 755 "$NEW"
 
 # --force because the linker already ad-hoc signed it; we replace that.
 if [ "$OS" != Linux ]; then
-  codesign --force --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
+  codesign --force --options runtime --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
 fi
 verify "$NEW"
 NEW_SHA="$(sha256_of "$NEW")"

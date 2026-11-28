@@ -3,7 +3,7 @@ node binary install — workspace user __USER__ (group __GROUP__), workspace __B
 + sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-node/.nucleus.new
 + sudo mv -f /usr/local/lib/nucleus-node/.nucleus.new /usr/local/lib/nucleus-node/nucleus
 + sudo install -d -o root -g __ROOTGRP__ -m 0755 /etc/nucleus-node
-+ sudo install -o root -g __GROUP__ -m 0640 __BOX__/repo/nucleus.toml /etc/nucleus-node/nucleus.toml
-+ sudo install -o root -g __GROUP__ -m 0640 __BOX__/repo/.env /etc/nucleus-node/.env
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py install __BOX__/repo __UID__ nucleus.toml /etc/nucleus-node __GROUP__
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py install __BOX__/repo __UID__ .env /etc/nucleus-node __GROUP__
 then, as __USER__: restart the node job (systemctl --user restart nucleus-node.service, or ./tools/launchd/install.sh node)
 dry run: nothing changed

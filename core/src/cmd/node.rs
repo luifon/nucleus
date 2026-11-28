@@ -136,8 +136,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                      user could read its key; run it as its own OS user"
                 );
             }
+            let path = crate::config::expand_home(socket);
             #[cfg(target_os = "macos")]
-            signer::install_caller_inspector(settings.workspace_root()?, client_uid)?;
+            if let Err(error) = signer::install_caller_inspector(settings.workspace_root()?, client_uid).await {
+                if error.is::<crate::node::signer_caller::Disconnected>() {
+                    crate::node::signer_caller::exit_after_loss(&path, &error);
+                }
+                return Err(error);
+            }
             let key = Arc::new(Signer::load(&cfg.key_path())?);
             let policy = Arc::new(signer::BrokerPolicy {
                 client_uid,
@@ -158,9 +164,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     Arc::new(swarm_proto::clock::SystemClock),
                 )?,
             });
-            let path = crate::config::expand_home(socket);
             let listener = signer::bind(&path)?;
             tracing::info!(socket = %path.display(), client_uid, "node signer broker listening");
+            #[cfg(target_os = "macos")]
+            return tokio::select! {
+                biased;
+                error = signer::caller_inspector_lost() => crate::node::signer_caller::exit_after_loss(&path, &error),
+                r = signer::serve(listener, key, policy) => r,
+                _ = shutdown_signal() => Ok(()),
+            };
+            #[cfg(not(target_os = "macos"))]
             tokio::select! {
                 r = signer::serve(listener, key, policy) => r,
                 _ = shutdown_signal() => Ok(()),

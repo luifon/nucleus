@@ -12,21 +12,11 @@ signer broker setup (Darwin) — dry run: nothing is changed
 + sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-signer/.nucleus.new
 + sudo mv -f /usr/local/lib/nucleus-signer/.nucleus.new /usr/local/lib/nucleus-signer/nucleus
 + sudo install -d -o root -g _nucleussigner -m 0750 /usr/local/etc/nucleus-signer
-+ sudo install -o root -g _nucleussigner -m 0640 __BOX__/repo/nucleus.toml /usr/local/etc/nucleus-signer/nucleus.toml
-+ sudo install -o root -g _nucleussigner -m 0640 /dev/null /usr/local/etc/nucleus-signer/.env && … | sudo tee /usr/local/etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py install __BOX__/repo __UID__ nucleus.toml /usr/local/etc/nucleus-signer _nucleussigner
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py install __BOX__/repo __UID__ .env /usr/local/etc/nucleus-signer _nucleussigner NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ
 + sudo install -d -o _nucleussigner -g _nucleussigner -m 0700 /var/db/nucleus-signer
 + sudo install -d -o _nucleussigner -g _nucleussigner -m 0755 /var/db/nucleus-signer-run
-+ sudo chmod +a user:_nucleussigner allow search __BOX__/repo/memory
-+ sudo chmod +a user:_nucleussigner allow search __BOX__/repo
-+ sudo chmod +a user:_nucleussigner allow search __BOX__
-+ sudo chmod +a user:_nucleussigner allow read __BOX__/repo/memory/tasks.db
-+ sudo chmod +a user:_nucleussigner allow read __BOX__/repo/memory/tasks.db-wal
-+ sudo chmod +a user:_nucleussigner allow read __BOX__/repo/memory/tasks.db-shm
-+ sudo chgrp _nucleussigner __BOX__/repo/memory
-+ sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db
-+ sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db-wal
-+ sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db-shm
-+ sudo chmod g+r __BOX__/repo/memory/tasks.db
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py access __BOX__/repo __UID__ __HOME__ _nucleussigner
 would install /Library/LaunchDaemons/dev.nucleus.signer.plist and, once it has a signing key, boot out any loaded system/dev.nucleus.signer, wait for it to unload, bootstrap and verify it runs
 
 Set in the workspace's nucleus.toml ([nodes]), then run this script again

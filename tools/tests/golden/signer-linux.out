@@ -13,21 +13,10 @@ signer broker setup (Linux) — dry run: nothing is changed
 + sudo install -d -o root -g __ROOTGRP__ -m 0755 /usr/local/lib/nucleus-signer
 + sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-signer/nucleus
 + sudo install -d -o root -g nucleus-signer -m 0750 /etc/nucleus-signer
-+ sudo install -o root -g nucleus-signer -m 0640 __BOX__/repo/nucleus.toml /etc/nucleus-signer/nucleus.toml
-+ sudo install -o root -g nucleus-signer -m 0640 /dev/null /etc/nucleus-signer/.env && … | sudo tee /etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py install __BOX__/repo __UID__ nucleus.toml /etc/nucleus-signer nucleus-signer
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py install __BOX__/repo __UID__ .env /etc/nucleus-signer nucleus-signer NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ
 + sudo install -d -o nucleus-signer -g nucleus-signer -m 0700 /var/lib/nucleus-signer
-+ sudo setfacl -m u:nucleus-signer:x __BOX__/repo/memory
-+ sudo setfacl -m u:nucleus-signer:x __BOX__/repo
-+ sudo setfacl -m u:nucleus-signer:x __BOX__
-+ sudo setfacl -m u:nucleus-signer:r __BOX__/repo/memory/tasks.db
-+ sudo setfacl -m u:nucleus-signer:r __BOX__/repo/memory/tasks.db-wal
-+ sudo setfacl -m u:nucleus-signer:r __BOX__/repo/memory/tasks.db-shm
-+ sudo chgrp nucleus-signer __BOX__/repo/memory
-+ sudo chmod g+s __BOX__/repo/memory
-+ sudo chgrp nucleus-signer __BOX__/repo/memory/tasks.db
-+ sudo chgrp nucleus-signer __BOX__/repo/memory/tasks.db-wal
-+ sudo chgrp nucleus-signer __BOX__/repo/memory/tasks.db-shm
-+ sudo chmod g+r __BOX__/repo/memory/tasks.db
++ sudo /usr/bin/python3 -I __BOX__/repo/tools/deploy/signer-files.py access __BOX__/repo __UID__ __HOME__ nucleus-signer
 + sudo install -o root -g __ROOTGRP__ -m 0644 __BOX__/repo/tools/deploy/nucleus-signer.service.example /etc/systemd/system/nucleus-signer.service
 + sudo sed -i s|__SIGNER_USER__|nucleus-signer|g /etc/systemd/system/nucleus-signer.service
 + sudo systemctl daemon-reload

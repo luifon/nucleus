@@ -108,7 +108,7 @@ else
   SUDO=sudo
 fi
 [ -d "$ROOT" ] || { echo "the workspace root $ROOT does not exist" >&2; exit 2; }
-ROOT="$(cd "$ROOT" && pwd)"
+ROOT="$(cd "$ROOT" && pwd -P)"
 # The workspace user's home: where the ACL walk up from memory/ stops.
 WS_HOME="$( (getent passwd "$WS_USER" 2>/dev/null || true) | cut -d: -f6)"
 if [ -z "$WS_HOME" ] && command -v dscl >/dev/null 2>&1; then
@@ -145,6 +145,7 @@ STATE="$SIGNER_STATE"
 SOCKET="$SIGNER_SOCKET"
 KEY="$SIGNER_KEY"
 TASKS_DB="$ROOT/memory/tasks.db"
+WORKSPACE_FILES="$SCRIPT_DIR/signer-files.py"
 
 # The service manifest (systemd unit or LaunchDaemon plist) as installed.
 # Rendered by this script, never by a shell program built from the names:
@@ -205,27 +206,13 @@ reload_signer() {
 
 # The signer's .env holds only what `nucleus node signer` needs to load its
 # settings (review M7), never a copy of the workspace's .env with every
-# token in it. Written through a pipe, so no copy lands anywhere else.
+# token in it. The descriptor helper filters it into the sealed directory.
 SIGNER_ENV_KEYS="NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ"
 # A test instance's signer checks its own prefix (ADR-049).
 [ -n "$INSTANCE_DEFAULT" ] || SIGNER_ENV_KEYS="$SIGNER_ENV_KEYS NUCLEUS_LAUNCHD_PREFIX"
-signer_env() {
-  local k line
-  for k in $SIGNER_ENV_KEYS; do
-    line="$(grep -E "^(export )?$k=" "$ROOT/.env" 2>/dev/null | tail -1 || true)"
-    [ -n "$line" ] && printf '%s\n' "${line#export }"
-  done
-  return 0
-}
-install_signer_env() {  # <group>
-  # BSD install (macOS) refuses /dev/stdin as a source ("Inappropriate file
-  # type or format"), so the file is created empty with its owner and mode and
-  # then filled through tee: still no copy anywhere else, on both systems.
-  printf '+ %sinstall -o root -g %s -m 0640 /dev/null %s && … | %stee %s   (only: %s)\n' "${SUDO:+sudo }" "$1" "$ETC/.env" "${SUDO:+sudo }" "$ETC/.env" "$SIGNER_ENV_KEYS"
-  if [ "$APPLY" = 1 ]; then
-    ${SUDO:+sudo} install -o root -g "$1" -m 0640 /dev/null "$ETC/.env"
-    signer_env | ${SUDO:+sudo} tee "$ETC/.env" >/dev/null
-  fi
+install_signer_settings() {
+  root_step /usr/bin/python3 -I "$WORKSPACE_FILES" install "$ROOT" "$WS_UID" nucleus.toml "$ETC" "$USER_NAME"
+  root_step /usr/bin/python3 -I "$WORKSPACE_FILES" install "$ROOT" "$WS_UID" .env "$ETC" "$USER_NAME" $SIGNER_ENV_KEYS
 }
 
 # P2-02: every destination, before any root step: no symbolic link on the
@@ -284,38 +271,10 @@ prepare_signer_dir() {
   ' prepare-signer-dir "$1" "$INSTANCE_MARKER" "$INSTANCE_PREFIX"
 }
 
-# The ACL steps give the signer user what it needs to open tasks.db read-only:
-# search (x) on each directory down to memory/, read on the database files.
-acl_dirs() {
-  local d="$ROOT/memory"
-  while [ "$d" != "/" ] && [ -n "$d" ]; do
-    echo "$d"
-    [ -n "$WS_HOME" ] && [ "$d" = "$WS_HOME" ] && break
-    d="$(dirname "$d")"
-  done
-}
-
-# F-C: tasks.db-wal and -shm are created again by SQLite whenever a writer
-# opens the database after the last one closed, so an ACL entry on them is
-# lost. SQLite creates them with the database file's mode (verified on
-# Linux with SQLite 3.53: a 0640 database gives 0640 -wal/-shm), and a new
-# file takes the group of its folder when the folder is set-group-ID (Linux)
-# or always (macOS). So memory/ gets the signer's group (and on Linux the
-# set-group-ID bit) and tasks.db group read: the -wal and -shm made later
-# are readable by the signer's group, and nothing else changes. Other new
-# files in memory/ get the signer's group too, but keep the mode their
-# creator asks for under its umask (no default ACL, which would replace the
-# umask of every new file). After a restore of tasks.db (a new file) run
-# this script again with --apply.
-#   signer_group_access <"g+s" on Linux, "" on macOS>
+# Work on checked descriptors held by the helper. SQLite recreates sidecars
+# with the ledger file group and mode, so access survives a checkpoint.
 signer_group_access() {
-  local f
-  root_step chgrp "$USER_NAME" "$ROOT/memory"
-  [ -z "$1" ] || root_step chmod "$1" "$ROOT/memory"
-  for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
-    if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chgrp "$USER_NAME" "$f"; fi
-  done
-  if [ -e "$TASKS_DB" ] || [ "$APPLY" = 0 ]; then root_step chmod g+r "$TASKS_DB"; fi
+  root_step /usr/bin/python3 -I "$WORKSPACE_FILES" access "$ROOT" "$WS_UID" "$WS_HOME" "$USER_NAME"
 }
 
 prepare_signer_dir "$STATE"
@@ -334,14 +293,9 @@ if [ "$OS" = Linux ]; then
   root_step install -o root -g root -m 0755 "$BINARY" "$LIBDIR/nucleus"
   prepare_signer_dir "$ETC"
   root_step install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
-  root_step install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
-  install_signer_env "$USER_NAME"
+  install_signer_settings
   root_step install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$STATE"
-  for d in $(acl_dirs); do root_step setfacl -m "u:$USER_NAME:x" "$d"; done
-  for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
-    if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step setfacl -m "u:$USER_NAME:r" "$f"; fi
-  done
-  signer_group_access "g+s"
+  signer_group_access
   UNIT="$(basename "$SIGNER_UNIT")"
   if [ -n "$INSTANCE_DEFAULT" ]; then
     root_step install -o root -g root -m 0644 "$SCRIPT_DIR/nucleus-signer.service.example" "/etc/systemd/system/$UNIT"
@@ -386,15 +340,10 @@ else
   root_step mv -f "$LIBDIR/.nucleus.new" "$LIBDIR/nucleus"
   prepare_signer_dir "$ETC"
   root_step install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
-  root_step install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
-  install_signer_env "$USER_NAME"
+  install_signer_settings
   root_step install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$STATE"
   root_step install -d -o "$USER_NAME" -g "$USER_NAME" -m 0755 "$(dirname "$SOCKET")"
-  for d in $(acl_dirs); do root_step chmod +a "user:$USER_NAME allow search" "$d"; done
-  for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
-    if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chmod +a "user:$USER_NAME allow read" "$f"; fi
-  done
-  signer_group_access ""
+  signer_group_access
   MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
   if [ "$APPLY" = 0 ]; then
     echo "would install $SIGNER_UNIT and, once it has a signing key, boot out any loaded system/$SIGNER_LABEL, wait for it to unload, bootstrap and verify it runs"
