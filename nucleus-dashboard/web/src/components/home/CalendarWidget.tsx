@@ -68,7 +68,7 @@ export default function CalendarWidget({ filters, colors, timezone, refresh }: {
       <button onClick={() => goTo(today())}>Today</button>
     </div>
     <div className="home-calendar-grid">
-      {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => <span key={name}>{name}</span>)}
+      {["M", "T", "W", "T", "F", "S", "S"].map((name, index) => <span key={index} className="home-muted">{name}</span>)}
       {feed?.days.map((entry) => {
         const calendars = new Set(entry.events.map((index) => feed.events[index]).filter(visible).map(({ calendar }) => calendar));
         const label = displayDate(entry.date, timezone, { weekday: "long", month: "long", day: "numeric" });
@@ -92,8 +92,8 @@ export default function CalendarWidget({ filters, colors, timezone, refresh }: {
           <button className="home-text-button" aria-expanded={eventIndex === index}
             onClick={() => setEventIndex(eventIndex === index ? null : index)}>
             <span style={{ color: tint }}>{event.allDay ? "All day" : time(event.start)}</span>
-            <span>{event.title}</span>
-            <small style={{ color: tint }} title={event.calendar}>{event.calendar}</small>
+            <span className="home-event-name">{event.title}</span>
+            <small className="home-event-source" style={{ color: tint }} title={event.calendar}>{event.calendar}</small>
           </button>
           {eventIndex === index && <div className="home-event-detail">
             <span>{event.allDay ? "All day" : `${displayDate(event.start, timezone)} ${time(event.start)} – ${displayDate(event.end, timezone)} ${time(event.end)}`}</span>

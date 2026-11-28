@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_yaml::Value;
 use std::path::Path;
 use ts_rs::TS;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Serialize, TS)]
 #[ts(export)]
@@ -117,7 +118,7 @@ fn folder_names(walk: &scan::Walk, bucket: &str, exclusions: &Exclusions) -> Vec
     let mut names: Vec<_> = entries
         .into_iter()
         .filter_map(|(name, info)| {
-            let name = name.into_string().ok()?;
+            let name = name.to_str()?.nfc().collect::<String>();
             (info.kind == fsx::Kind::Dir
                 && !name.starts_with('.')
                 && !exclusions.path_excluded(&format!("{bucket}/{name}")))
@@ -243,7 +244,11 @@ fn read_vault(
         .collect();
     for widget in &config.widgets {
         let includes = |name: &str| {
-            widget.filters.is_empty() || widget.filters.iter().any(|value| value == name)
+            widget.filters.is_empty()
+                || widget
+                    .filters
+                    .iter()
+                    .any(|value| value.nfc().eq(name.chars()))
         };
         match widget.id {
             WidgetId::Projects => {
@@ -274,10 +279,16 @@ fn read_vault(
                             public_metadata(&walk, &exclusions, file).map(|fm| (file, fm))
                         })
                         .unwrap_or((hub, frontmatter.clone()));
-                    let Some(activity) = DateTime::from_timestamp(latest.mtime, 0) else {
+                    let Some(activity) = DateTime::from_timestamp_millis(
+                        (latest.mtime_ns.div_euclid(1_000_000)) as i64,
+                    ) else {
                         continue;
                     };
-                    if let Some(repo) = sources.project_repos.get(&name) {
+                    if let Some((_, repo)) = sources
+                        .project_repos
+                        .iter()
+                        .find(|(key, _)| key.nfc().eq(name.chars()))
+                    {
                         let repo = crate::config::expand_home(&repo.to_string_lossy());
                         if repo.join(".git").exists() {
                             repos.push((hub.rel.clone(), repo));
@@ -393,4 +404,108 @@ fn read_vault(
         }
     }
     Ok((data, repos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::HomeWidget;
+
+    #[tokio::test]
+    async fn area_links_resolve_when_the_folder_name_is_decomposed() {
+        let vault = tempfile::tempdir().unwrap();
+        let folder = vault.path().join("4-Areas/Cafe\u{301}");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("overview.md"), "An example area.").unwrap();
+        let today = NaiveDate::from_ymd_opt(2030, 1, 4).unwrap();
+        let data = vault_home(
+            vault.path(),
+            vault.path(),
+            &Sources::default(),
+            &HomeConfig {
+                widgets: vec![HomeWidget {
+                    id: WidgetId::Areas,
+                    filters: vec!["Cafe\u{301}".into()],
+                }],
+            },
+            today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+            today,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data.areas.len(), 1);
+        assert_eq!(
+            data.areas[0].note.as_ref().unwrap().path,
+            "4-Areas/Café/overview.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_evidence_uses_the_newer_of_the_commit_and_note() {
+        use std::{
+            fs::{File, FileTimes},
+            time::{Duration, SystemTime},
+        };
+        let vault = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let project = vault.path().join("3-Projects/Sample");
+        std::fs::create_dir_all(&project).unwrap();
+        let hub = File::create(project.join("index.md")).unwrap();
+        let update_mtime = |offset_ms| {
+            let date = DateTime::parse_from_rfc3339("2030-01-03T12:00:00Z").unwrap();
+            let millis = (date.timestamp_millis() + offset_ms) as u64;
+            hub.set_times(
+                FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(millis)),
+            )
+            .unwrap();
+        };
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(repo.path())
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Example",
+                    "-c",
+                    "user.email=example",
+                ])
+                .env("GIT_AUTHOR_DATE", "2030-01-03T12:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2030-01-03T12:00:00Z")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "Sample change"]);
+        let sources = Sources {
+            project_repos: [("Sample".into(), repo.path().to_owned())].into(),
+            ..Default::default()
+        };
+        let config = HomeConfig {
+            widgets: vec![HomeWidget {
+                id: WidgetId::Projects,
+                filters: vec![],
+            }],
+        };
+        let today = NaiveDate::from_ymd_opt(2030, 1, 4).unwrap();
+        let now = today.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        let read = || vault_home(vault.path(), vault.path(), &sources, &config, now, today);
+        update_mtime(-1);
+        assert_eq!(
+            read().await.unwrap().projects[0].evidence,
+            "Repo · Sample change"
+        );
+        update_mtime(1);
+        assert_eq!(read().await.unwrap().projects[0].evidence, "Vault · index");
+    }
 }

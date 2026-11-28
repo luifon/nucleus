@@ -88,6 +88,8 @@ pub struct Sources {
     pub study_reader: Option<PathBuf>,
     pub study_state: Option<PathBuf>,
     pub study_note: Option<String>,
+    pub study_title: Option<String>,
+    pub study_link_label: Option<String>,
     pub wellbeing_dir: Option<String>,
     pub wellbeing_note: Option<String>,
     pub project_repos: BTreeMap<String, PathBuf>,
@@ -116,6 +118,8 @@ impl Sources {
             study_state: setting("NUCLEUS_HOME_STUDY_STATE")
                 .map(|value| crate::config::expand_home(&value)),
             study_note: setting("NUCLEUS_HOME_STUDY_NOTE"),
+            study_title: setting("NUCLEUS_HOME_STUDY_TITLE"),
+            study_link_label: setting("NUCLEUS_HOME_STUDY_LINK_LABEL"),
             wellbeing_dir: setting("NUCLEUS_HOME_WELLBEING_DIR"),
             wellbeing_note: setting("NUCLEUS_HOME_WELLBEING_NOTE"),
             project_repos: json_setting("NUCLEUS_HOME_PROJECT_REPOS")?,
