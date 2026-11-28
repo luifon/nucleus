@@ -1023,7 +1023,13 @@ new_box
 for os in Linux Darwin; do
   EXTRA_ENV="NUCLEUS_FAKE_OS=$os" run tools/deploy/setup-signer-user.sh --print-manifest --user __SIGNER__
   assert_eq "$RC" 0
-  case "$os" in Linux) g=signer.service ;; *) g=signer.plist ;; esac
+  case "$os" in
+    Linux) g=signer.service ;;
+    Darwin)
+      g=signer.plist
+      OUT="$(printf '%s\n' "$OUT" | awk -v user="$(id -un)" '$0 == "        <string>" user "</string>" { $0="        <string>__WORKSPACE_USER__</string>" } { print }')"
+      ;;
+  esac
   [ "$OUT" = "$(cat "$GOLDEN/$g")" ] || fail_test "$os manifest differs from $g: $(diff <(cat "$GOLDEN/$g") <(printf '%s\n' "$OUT") | head -5)"
 done
 
@@ -1064,6 +1070,14 @@ assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
 assert_contains "$OUT" "DRY   dev.nucleus.whatsapp — would bootout"
 
 # ── the decider's installation (tools/deploy/setup-decider*.sh) ────────────
+# These cases exercise Linux file ownership and GNU command options on the
+# host, even though their systemd and privileged calls are simulated.
+if [ "$(uname -s)" != Linux ]; then
+  echo "Skipping Linux-only decider installer and certificate cases"
+  finish
+  exit "$?"
+fi
+
 # The scripts run as root on their machines. In the tests every root step
 # goes through a fake step runner (NUCLEUS_TEST_STEP_RUNNER, honoured only
 # with NUCLEUS_FAKE_SYSROOT) that counts the steps, fails the chosen one, and
