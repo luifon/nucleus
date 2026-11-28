@@ -1,7 +1,7 @@
 //! Shared read models for the operator's Home views.
 mod calendar;
 mod queue;
-pub use queue::{attention_home, AttentionHome};
+pub use queue::{attention_home, project_history, AttentionHome};
 mod vault;
 
 pub use calendar::{calendar, Calendar, CalendarPeriod};
@@ -93,22 +93,39 @@ pub struct Sources {
     pub wellbeing_dir: Option<String>,
     pub wellbeing_note: Option<String>,
     pub project_repos: BTreeMap<String, PathBuf>,
+    pub warnings: Vec<WidgetId>,
 }
 
 impl Sources {
-    pub fn from_env() -> Result<Self> {
-        fn setting(key: &str) -> Option<String> {
-            std::env::var(key).ok().filter(|s| !s.trim().is_empty())
+    pub fn from_env() -> Self {
+        Self::from_settings(|key| std::env::var(key).ok())
+    }
+
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+        let setting = |key| get(key).filter(|value| !value.trim().is_empty());
+        fn json_setting<T: serde::de::DeserializeOwned + Default>(
+            value: Option<String>,
+            key: &'static str,
+            widget: WidgetId,
+            warnings: &mut Vec<WidgetId>,
+        ) -> T {
+            let Some(value) = value else {
+                return T::default();
+            };
+            match serde_json::from_str(&value) {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        setting = key,
+                        "invalid optional Home setting; using defaults"
+                    );
+                    warnings.push(widget);
+                    T::default()
+                }
+            }
         }
-        fn json_setting<T: serde::de::DeserializeOwned + Default>(key: &str) -> Result<T> {
-            Ok(setting(key)
-                .map(|value| {
-                    serde_json::from_str(&value).with_context(|| format!("invalid {key} JSON"))
-                })
-                .transpose()?
-                .unwrap_or_default())
-        }
-        Ok(Self {
+        let mut warnings = Vec::new();
+        Self {
             calendar_app: setting("NUCLEUS_HOME_CALENDAR_APP")
                 .map(|value| crate::config::expand_home(&value)),
             study_runtime: setting("NUCLEUS_HOME_STUDY_RUNTIME")
@@ -122,10 +139,26 @@ impl Sources {
             study_link_label: setting("NUCLEUS_HOME_STUDY_LINK_LABEL"),
             wellbeing_dir: setting("NUCLEUS_HOME_WELLBEING_DIR"),
             wellbeing_note: setting("NUCLEUS_HOME_WELLBEING_NOTE"),
-            project_repos: json_setting("NUCLEUS_HOME_PROJECT_REPOS")?,
-            attention_colors: json_setting("NUCLEUS_HOME_ATTENTION_COLORS")?,
-            calendar_colors: json_setting("NUCLEUS_HOME_CALENDAR_COLORS")?,
-        })
+            project_repos: json_setting(
+                setting("NUCLEUS_HOME_PROJECT_REPOS"),
+                "NUCLEUS_HOME_PROJECT_REPOS",
+                WidgetId::Projects,
+                &mut warnings,
+            ),
+            attention_colors: json_setting(
+                setting("NUCLEUS_HOME_ATTENTION_COLORS"),
+                "NUCLEUS_HOME_ATTENTION_COLORS",
+                WidgetId::Attention,
+                &mut warnings,
+            ),
+            calendar_colors: json_setting(
+                setting("NUCLEUS_HOME_CALENDAR_COLORS"),
+                "NUCLEUS_HOME_CALENDAR_COLORS",
+                WidgetId::Calendars,
+                &mut warnings,
+            ),
+            warnings,
+        }
     }
 }
 
@@ -173,14 +206,23 @@ pub(super) async fn command_output(
     command: &mut tokio::process::Command,
     seconds: u64,
 ) -> Result<Vec<u8>> {
+    let (status, bytes) = command_status(command, std::time::Duration::from_secs(seconds)).await?;
+    ensure!(status.success(), "source command failed ({status})");
+    Ok(bytes)
+}
+
+pub(super) async fn command_status(
+    command: &mut tokio::process::Command,
+    duration: std::time::Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
-    tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
-        let mut child = command
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = tokio::time::timeout(duration, async {
         let mut out = Vec::new();
         child
             .stdout
@@ -193,16 +235,32 @@ pub(super) async fn command_output(
             out.len() as u64 <= MAX_FEED_BYTES,
             "source output is too large"
         );
-        ensure!(child.wait().await?.success(), "source command failed");
-        Ok(out)
+        Ok((child.wait().await?, out))
     })
-    .await
-    .context("source command timed out")?
+    .await;
+    if let Ok(Ok(result)) = result {
+        return Ok(result);
+    }
+    child.kill().await.context("reaping source command")?;
+    result.context("source command timed out")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_optional_settings_default_only_the_affected_widgets() {
+        let sources = Sources::from_settings(|key| match key {
+            "NUCLEUS_HOME_CALENDAR_COLORS" => Some("{broken".into()),
+            "NUCLEUS_HOME_PROJECT_REPOS" => Some("[]".into()),
+            "NUCLEUS_HOME_ATTENTION_COLORS" => Some(r##"{"Example":"#fff"}"##.into()),
+            _ => None,
+        });
+        assert_eq!(sources.warnings, [WidgetId::Projects, WidgetId::Calendars]);
+        assert!(sources.calendar_colors.is_empty() && sources.project_repos.is_empty());
+        assert_eq!(sources.attention_colors["Example"], "#fff");
+    }
 
     #[test]
     fn widget_registry_keeps_order_and_filters() {

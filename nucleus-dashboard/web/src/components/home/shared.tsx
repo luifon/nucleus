@@ -35,18 +35,37 @@ export function FolderLink({ folder, vault, label }: { folder: string; vault: st
 }
 
 const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
+const timestamp = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+function parseDisplayDate(value: string) {
+  const isDay = dateOnly.test(value);
+  if (!isDay && !timestamp.test(value)) return null;
+  const day = new Date(`${value.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== value.slice(0, 10)) return null;
+  const instant = isDay ? day : new Date(value);
+  return Number.isNaN(instant.getTime()) ? null : instant;
+}
+
 const shortDate = { month: "short", day: "numeric" } as const;
+
+export function SettingWarning({ active }: { active?: boolean }) {
+  return active ? <p className="home-warning" role="status">A Home setting is invalid. Using defaults.</p> : null;
+}
 
 export function displayDate(value: string, timezone: string, options: Intl.DateTimeFormatOptions = shortDate) {
   const isDay = dateOnly.test(value);
-  return new Intl.DateTimeFormat(undefined, { ...options, timeZone: isDay ? "UTC" : timezone })
-    .format(new Date(isDay ? `${value}T00:00:00Z` : value));
+  const instant = parseDisplayDate(value);
+  if (!instant) return "Date unavailable";
+  return new Intl.DateTimeFormat(undefined, { ...options, timeZone: isDay ? "UTC" : timezone }).format(instant);
 }
 
 export function dateInput(value: string, timezone: string) {
-  if (dateOnly.test(value)) return value;
+  const isDay = dateOnly.test(value);
+  const instant = parseDisplayDate(value);
+  if (!instant) return "";
+  if (isDay) return value;
   const parts = new Intl.DateTimeFormat("en", {
     timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
-  }).formatToParts(new Date(value));
+  }).formatToParts(instant);
   return ["year", "month", "day"].map((key) => parts.find((part) => part.type === key)?.value).join("-");
 }

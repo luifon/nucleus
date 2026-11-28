@@ -43,14 +43,14 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
             ))?
         }
         Command::Calendar { date, period } => serde_json::to_value(
-            home::calendar(&home::Sources::from_env()?, date, period, zone).await?,
+            home::calendar(&home::Sources::from_env(), date, period, zone).await?,
         )?,
-        Command::Study => serde_json::to_value(home::study(&home::Sources::from_env()?).await?)?,
+        Command::Study => serde_json::to_value(home::study(&home::Sources::from_env()).await?)?,
         Command::Vault => serde_json::to_value(
             home::vault_home(
                 &settings.obsidian.vault_dir(),
                 &workspace,
-                &home::Sources::from_env()?,
+                &home::Sources::from_env(),
                 &settings.home,
                 now,
                 now.with_timezone(&zone).date_naive(),

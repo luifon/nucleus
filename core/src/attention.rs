@@ -1,6 +1,6 @@
 //! Operator actions surfaced by the vault home and other local clients.
-use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, NaiveDate, Utc};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, SqlitePool};
@@ -147,15 +147,49 @@ fn required(value: &str, field: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn date(value: Option<&str>) -> Result<Option<&str>> {
-    if let Some(value) = value {
-        ensure!(
-            DateTime::parse_from_rfc3339(value).is_ok()
-                || NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok(),
-            "use YYYY-MM-DD or an RFC 3339 timestamp"
-        );
+/// Parse the ledger's civil dates and instants. Imported timestamps can also
+/// be offset-less local date-times from older stores.
+#[derive(Clone, Copy)]
+pub(crate) enum AttentionDate {
+    Day(NaiveDate),
+    Instant(DateTime<Utc>),
+    Local(NaiveDateTime),
+}
+
+impl AttentionDate {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if let Ok(date) = DateTime::parse_from_rfc3339(value) {
+            return Some(Self::Instant(date.to_utc()));
+        }
+        for format in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+            if let Ok(date) = DateTime::parse_from_str(value, format) {
+                return Some(Self::Instant(date.to_utc()));
+            }
+        }
+        if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+            return Some(Self::Day(date));
+        }
+        [
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M",
+        ]
+        .into_iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map(Self::Local)
     }
-    Ok(value)
+}
+
+fn date(value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(|value| match AttentionDate::parse(value) {
+            Some(AttentionDate::Day(day)) => Ok(day.to_string()),
+            Some(AttentionDate::Instant(instant)) => Ok(instant.to_rfc3339()),
+            _ => bail!("use YYYY-MM-DD or an RFC 3339 timestamp"),
+        })
+        .transpose()
 }
 
 pub async fn add_category(db: &SqlitePool, name: &str) -> Result<()> {
@@ -227,7 +261,10 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
         .into_iter()
         .map(|(id, event_type, occurred_at, detail)| {
             Ok(AttentionEvent {
-                id, event_type, occurred_at, detail: serde_json::from_str(&detail)?,
+                id,
+                event_type,
+                occurred_at,
+                detail: serde_json::from_str(&detail)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -245,6 +282,11 @@ pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
     }
     let due_at = date(input.due_at.as_deref())?;
     let planned_at = date(input.planned_at.as_deref())?;
+    let urgent = input.urgent == Some(true);
+    let filing = serde_json::json!({
+        "title": input.title.trim(), "category": input.category, "description": input.description,
+        "source_url": input.source_url, "due_at": due_at, "planned_at": planned_at, "urgent": urgent,
+    });
     let id = uuid::Uuid::new_v4().to_string();
     let now = timestamp();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
@@ -253,26 +295,54 @@ pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
          (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at)
          VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?)
          ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
-        .bind(&id).bind(input.category).bind(input.title.trim())
-        .bind(input.description).bind(&input.source).bind(&input.source_key)
-        .bind(input.source_url).bind(if input.urgent == Some(true) {"urgent"} else {"normal"})
-        .bind(due_at).bind(planned_at).bind(&now).bind(&now).fetch_optional(&mut *tx).await?;
+        .bind(&id).bind(&input.category).bind(input.title.trim())
+        .bind(&input.description).bind(&input.source).bind(&input.source_key)
+        .bind(&input.source_url).bind(if urgent {"urgent"} else {"normal"})
+        .bind(&due_at).bind(&planned_at).bind(&now).bind(&now).fetch_optional(&mut *tx).await?;
     let item = match item {
         Some(item) => {
-            sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, '{}')")
+            sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, ?)")
                 .bind(uuid::Uuid::new_v4().to_string())
                 .bind(&id)
                 .bind(&now)
+                .bind(serde_json::json!({"filing": filing}).to_string())
                 .execute(&mut *tx)
                 .await?;
             item
         }
         None => {
-            sqlx::query_as("SELECT * FROM attention_items WHERE source=? AND source_key=?")
-                .bind(input.source)
-                .bind(input.source_key)
-                .fetch_one(&mut *tx)
-                .await?
+            let prior: Item =
+                sqlx::query_as("SELECT * FROM attention_items WHERE source=? AND source_key=?")
+                    .bind(&input.source)
+                    .bind(&input.source_key)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let detail: Option<String> = sqlx::query_scalar(
+                "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1"
+            ).bind(&prior.id).fetch_optional(&mut *tx).await?;
+            let detail: Value = detail
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
+            let matches = match detail.get("filing") {
+                Some(original) => original == &filing,
+                // Older rows have no original filing receipt. Compare values
+                // still present on the row and refuse an ambiguous mismatch.
+                None => {
+                    prior.title == input.title.trim()
+                        && prior.category == input.category
+                        && prior.description == input.description
+                        && prior.source_url == input.source_url
+                        && date(prior.due_at.as_deref()).ok().as_ref() == Some(&due_at)
+                        && date(prior.planned_at.as_deref()).ok().as_ref() == Some(&planned_at)
+                        && (prior.priority == "urgent") == urgent
+                }
+            };
+            if !matches {
+                return Err(FilingConflict.into());
+            }
+            prior
         }
     };
     tx.commit().await?;
@@ -282,6 +352,10 @@ pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
 #[derive(Debug, thiserror::Error)]
 #[error("task changed; reload it before editing")]
 pub struct Conflict;
+
+#[derive(Debug, thiserror::Error)]
+#[error("This request already filed a task with different details. Close and reopen the form to file a separate task.")]
+pub struct FilingConflict;
 
 pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Result<Item> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
@@ -312,14 +386,14 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
         Some(false) if previous.priority == "urgent" => "normal",
         _ => &previous.priority,
     };
-    fn changed_date<'a>(
+    fn changed_date(
         key: &str,
         fields: &Value,
-        proposed: &'a Option<String>,
-        old: &'a Option<String>,
-    ) -> Result<Option<&'a str>> {
+        proposed: &Option<String>,
+        old: &Option<String>,
+    ) -> Result<Option<String>> {
         if fields.get(key).is_none() {
-            return Ok(old.as_deref());
+            return Ok(old.clone());
         }
         date(proposed.as_deref())
     }
@@ -427,4 +501,21 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
     }
     tx.commit().await?;
     Ok(serde_json::json!({"tasks":task_ids.len(),"events":event_ids.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_canonical_for_new_writes() {
+        assert_eq!(
+            date(Some("2025-1-2")).unwrap().as_deref(),
+            Some("2025-01-02")
+        );
+        assert_eq!(
+            date(Some("2025-01-02T02:00:00+02:00")).unwrap().as_deref(),
+            Some("2025-01-02T00:00:00+00:00")
+        );
+    }
 }

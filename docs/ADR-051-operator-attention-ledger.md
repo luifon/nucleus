@@ -12,10 +12,13 @@ The `nucleus needs-me` CLI and dashboard API call that module to list, file,
 reschedule, snooze and resolve tasks.
 A planned date, a deadline, and a snooze are independent. The dashboard shows
 global urgent and overdue counts across category filters. A deadline within
-24 hours or an explicit flag makes an open item urgent. A date with no time
+24 hours or an explicit flag makes an open item urgent. An explicitly urgent
+item can count toward both totals. A date with no time
 expires at the end of that local day.
 
-Callers can pass a stable source and source key for retry-safe filing.
+Callers can pass a stable source and source key for retry-safe filing. The
+creation event records the original payload so identical retries can return
+the same task after edits. A reused key with different details is rejected.
 An update includes the last observed version so two clients cannot silently
 overwrite each other. Each write and its history entry commit together.
 Normal listings contain operator-owned unresolved records. History also
@@ -61,8 +64,9 @@ deadline use `NUCLEUS_TZ` (then `TZ`, with UTC as the default).
 The toolbar has a Home note link when the note exists, a refresh control and
 the current date. Attention, calendar and study data also refresh once a
 minute while the page is visible. Each edit supplies the version shown when
-its editor opened. A stale edit returns HTTP 409 and the widget reloads the
-listing while surfacing the conflict beside the task.
+its editor opened. Polling keeps an open draft mounted and marks it stale
+when the version changes. A stale edit returns HTTP 409 and refreshes the
+listing while keeping the draft. Home responses set `Cache-Control: no-store`.
 
 The ordered `[home].widgets` array belongs in the untracked `nucleus.toml`.
 Missing configuration shows Attention. An explicit empty array hides all
@@ -74,4 +78,6 @@ top-level bucket names for Recent Notes, and `mental`, `physical` or
 `spiritual` for Wellbeing. Private source paths and repository mappings
 and color overrides come from the `NUCLEUS_HOME_*` variables documented in
 `.env.example`.
-The study tile title and overview link text can also be set there.
+The study tile title and overview link text can also be set there. An invalid
+optional JSON setting logs its name and uses the default, with a small
+notice on the affected widget.

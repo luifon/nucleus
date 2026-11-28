@@ -3,7 +3,7 @@ import { getHomeStudy } from "@/lib/api/home";
 import type { VaultHome } from "@/lib/api/generated/VaultHome";
 import type { WellbeingPoint } from "@/lib/api/generated/WellbeingPoint";
 import { useFetch, usePollWhile, type FetchState } from "@/lib/hooks";
-import { displayDate, FolderLink, NoteLink, palette, SourceError, Tile } from "./shared";
+import { displayDate, FolderLink, NoteLink, palette, SettingWarning, SourceError, Tile } from "./shared";
 
 type VaultWidgetProps = { vault: FetchState<VaultHome>; filters: string[]; timezone: string };
 const matches = (filters: string[], name: string) => !filters.length || filters.includes(name);
@@ -43,8 +43,9 @@ function VaultState({ vault }: { vault: FetchState<VaultHome> }) {
   </>;
 }
 
-export function ProjectsWidget({ vault, timezone }: VaultWidgetProps) {
+export function ProjectsWidget({ vault, timezone, settingsWarning }: VaultWidgetProps & { settingsWarning?: boolean }) {
   return <Tile title="Active projects" accent={palette[3]} kind="home-projects" scrollBody bodyProps={{ tabIndex: 0, "aria-label": "Active project list" }}>
+    <SettingWarning active={settingsWarning} />
     <VaultState vault={vault} />
     {vault.data && (vault.data.projects.length ? <>
       {vault.data.projects.map((project) => <div className="home-note-row" key={project.note.path}>

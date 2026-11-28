@@ -1,6 +1,6 @@
 use super::{HomeConfig, Sources, WidgetId};
 use crate::vault::{access, exclude::Exclusions, fsx, note, scan};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
 use serde::Serialize;
 use serde_yaml::Value;
@@ -149,24 +149,13 @@ pub async fn vault_home(
         .collect::<std::collections::HashMap<_, _>>();
     for project in &mut data.projects {
         if let Some(repo) = repos.remove(&project.note.path) {
-            let mut command = tokio::process::Command::new("/usr/bin/git");
-            command
-                .arg("-C")
-                .arg(repo)
-                .args(["log", "-1", "--format=%ct%n%s"]);
-            if let Ok(bytes) = super::command_output(&mut command, 10).await {
-                let text = String::from_utf8_lossy(&bytes);
-                if let Some((seconds, summary)) = text.trim().split_once('\n') {
-                    if let Some(at) = seconds
-                        .parse()
-                        .ok()
-                        .and_then(|s| DateTime::from_timestamp(s, 0))
-                    {
-                        if at > project.activity {
-                            project.activity = at;
-                            project.evidence = format!("Repo · {summary}");
-                        }
-                    }
+            if let Some((at, summary)) = latest_commit(&repo)
+                .await
+                .context("refreshing project repository activity")?
+            {
+                if at > project.activity {
+                    project.activity = at;
+                    project.evidence = format!("Repo · {summary}");
                 }
             }
         }
@@ -176,6 +165,34 @@ pub async fn vault_home(
     data.projects
         .sort_by_key(|project| std::cmp::Reverse(project.activity));
     Ok(data)
+}
+
+async fn latest_commit(repo: &Path) -> Result<Option<(DateTime<Utc>, String)>> {
+    async fn git(repo: &Path, args: &[&str]) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+        let mut cmd = tokio::process::Command::new("/usr/bin/git");
+        cmd.arg("--git-dir").arg(repo.join(".git")).args(args);
+        super::command_status(&mut cmd, std::time::Duration::from_secs(10)).await
+    }
+    // An explicit git directory handles worktree gitfiles and refuses to
+    // discover an enclosing checkout if this mapping has lost its repository.
+    let (status, bytes) = git(repo, &["log", "-1", "--format=%ct%n%s", "HEAD", "--"]).await?;
+    if !status.success() {
+        let (symbolic, head) = git(repo, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+        if symbolic.success() {
+            let head = std::str::from_utf8(&head)?.trim();
+            let (reference, _) = git(repo, &["show-ref", "--exists", head]).await?;
+            if reference.code() == Some(2) {
+                return Ok(None);
+            }
+        }
+        anyhow::bail!("project repository could not read its head commit");
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    let seconds = lines.next().context("missing commit timestamp")?;
+    let summary = lines.next().unwrap_or_default();
+    let at = DateTime::from_timestamp(seconds.parse()?, 0).context("invalid commit timestamp")?;
+    Ok(Some((at, summary.to_owned())))
 }
 
 type ProjectRepos = Vec<(String, std::path::PathBuf)>;
@@ -292,9 +309,7 @@ fn read_vault(
                         .find(|(key, _)| key.nfc().eq(name.chars()))
                     {
                         let repo = crate::config::expand_home(&repo.to_string_lossy());
-                        if repo.join(".git").exists() {
-                            repos.push((hub.rel.clone(), repo));
-                        }
+                        repos.push((hub.rel.clone(), repo));
                     }
                     data.projects.push(HomeProject {
                         note: HomeNote {
@@ -498,6 +513,7 @@ mod tests {
             );
         };
         git(&["init"]);
+        assert!(latest_commit(repo.path()).await.unwrap().is_none());
         git(&["commit", "--allow-empty", "-m", "Sample change"]);
         let sources = Sources {
             project_repos: [("Sample".into(), repo.path().to_owned())].into(),
@@ -519,5 +535,18 @@ mod tests {
         );
         update_mtime(1);
         assert_eq!(read().await.unwrap().projects[0].evidence, "Vault · index");
+        let inner = repo.path().join("mapped");
+        std::fs::create_dir(&inner).unwrap();
+        let sources = Sources {
+            project_repos: [("Sample".into(), inner)].into(),
+            ..Default::default()
+        };
+        let error = vault_home(vault.path(), vault.path(), &sources, &config, now, today)
+            .await
+            .err()
+            .expect("a broken mapping must fail the refresh");
+        assert!(error
+            .to_string()
+            .contains("refreshing project repository activity"));
     }
 }
