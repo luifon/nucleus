@@ -538,13 +538,15 @@ mod tests {
         )
         .await
         .unwrap();
-        seed.close().await;
         std::fs::create_dir_all(worker_path.join("memory")).unwrap();
-        std::fs::copy(
-            replica_seed.join(attention::SCHEMA.db),
-            worker_path.join(attention::SCHEMA.db),
-        )
-        .unwrap();
+        // Snapshot the committed fixture, including pages still in its WAL.
+        let replica_db = worker_path.join(attention::SCHEMA.db);
+        sqlx::query("VACUUM INTO ?1")
+            .bind(replica_db.to_str().unwrap())
+            .execute(&seed)
+            .await
+            .unwrap();
+        seed.close().await;
         let key = swarm_proto::keys::SigningKey::from_pkcs8(
             &swarm_proto::keys::SigningKey::generate().unwrap(),
         )
