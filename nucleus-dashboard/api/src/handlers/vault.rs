@@ -770,6 +770,55 @@ mod tests {
         assert_eq!(names, vec!["0-Inbox", "3-Projects", "4-Areas", "6-Slipbox"]);
     }
 
+    #[tokio::test]
+    async fn excluded_area_shortcut_never_exposes_its_notes() {
+        use super::super::home as home_api;
+        use nucleus_core::home::{HomeConfig, HomeWidget, Sources, WidgetId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (vault_app, root, ws) = app(tmp.path());
+        let folder = "4-Areas/Example-Credentials";
+        let note = format!("{folder}/README.md");
+        let marker = "hiddenmarker";
+        write(&root, &note, "---\ntitle: Example hidden hub\n---\nhiddenmarker");
+        write(&root, &format!("{folder}/nested/hidden-ledger.md"), marker);
+
+        let home_app = home_api::router(Arc::new(home_api::HomeState {
+            config: HomeConfig {
+                widgets: [WidgetId::Areas, WidgetId::RecentNotes, WidgetId::StudyProgress]
+                    .into_iter()
+                    .map(|id| HomeWidget { id, filters: vec![] })
+                    .collect(),
+            },
+            sources: Sources { study_note: Some(note.clone()), ..Sources::default() },
+            workspace: ws,
+            vault: root,
+            ledger: None,
+        }));
+        let (status, home) = get_json(&home_app, "/vault").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(home["areas"].as_array().unwrap().contains(&serde_json::json!({
+            "title": "Example Credentials", "note": null, "folder": folder,
+        })));
+        assert!(home["study_note"].is_null());
+        let text = home.to_string();
+        for forbidden in ["README.md", "hidden-ledger.md", "Example hidden hub", marker] {
+            assert!(!text.contains(forbidden), "{forbidden} in Home response");
+        }
+
+        let (status, _, text) = get_raw(&vault_app, &format!("/file?path={note}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!text.contains(marker) && !text.contains("README.md"));
+        let (status, recent) = get_json(&vault_app, "/recent").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!recent.to_string().contains(folder));
+        let (status, scoped_recent) = get_json(&vault_app, &format!("/recent?bucket={folder}")).await;
+        assert_eq!((status, scoped_recent), (StatusCode::OK, serde_json::json!([])));
+        let (status, search) = get_json(&vault_app, &format!("/search?q={marker}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(search["hits"], serde_json::json!([]));
+    }
+
     /// M: `/recent?bucket=` cannot leave the vault or open an excluded folder.
     #[tokio::test]
     async fn recent_bucket_is_confined() {

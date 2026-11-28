@@ -3,7 +3,7 @@ import { getHomeStudy } from "@/lib/api/home";
 import type { VaultHome } from "@/lib/api/generated/VaultHome";
 import type { WellbeingPoint } from "@/lib/api/generated/WellbeingPoint";
 import { useFetch, usePollWhile, type FetchState } from "@/lib/hooks";
-import { displayDate, NoteLink, palette, SourceError, Tile } from "./shared";
+import { displayDate, FolderLink, NoteLink, palette, SourceError, Tile } from "./shared";
 
 type VaultWidgetProps = { vault: FetchState<VaultHome>; filters: string[]; timezone: string };
 const matches = (filters: string[], name: string) => !filters.length || filters.includes(name);
@@ -59,9 +59,12 @@ export function AreasWidget({ vault }: VaultWidgetProps) {
   return <Tile title="Areas" accent={palette[2]} kind="home-areas">
     <VaultState vault={vault} />
     <div className="home-controls">
-      {vault.data?.areas.map((area) => area.note
-        ? <NoteLink key={area.title} note={area.note} vault={vault.data!.vault_name} />
-        : <span key={area.title}>{area.title}</span>)}
+      {vault.data?.areas.map((area) => {
+        const vaultName = vault.data!.vault_name;
+        if (area.folder) return <FolderLink key={area.folder} folder={area.folder} vault={vaultName} label={area.title} />;
+        if (area.note) return <NoteLink key={area.note.path} note={area.note} vault={vaultName} />;
+        return <span key={area.title}>{area.title}</span>;
+      })}
       {vault.data && !vault.data.areas.length && <p className="home-muted">No areas in this view.</p>}
     </div>
   </Tile>;

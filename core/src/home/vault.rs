@@ -29,6 +29,8 @@ pub struct HomeProject {
 pub struct HomeArea {
     pub title: String,
     pub note: Option<HomeNote>,
+    /// Folder-only shortcut for an area whose notes are excluded.
+    pub folder: Option<String>,
 }
 
 #[derive(Serialize, TS)]
@@ -111,7 +113,7 @@ fn direct_hub<'a>(
     })
 }
 
-fn folder_names(walk: &scan::Walk, bucket: &str, exclusions: &Exclusions) -> Vec<String> {
+fn folder_names(walk: &scan::Walk, bucket: &str) -> Vec<String> {
     let Ok(entries) = walk.root.open_dir(Path::new(bucket)).and_then(fsx::list) else {
         return Vec::new();
     };
@@ -119,10 +121,7 @@ fn folder_names(walk: &scan::Walk, bucket: &str, exclusions: &Exclusions) -> Vec
         .into_iter()
         .filter_map(|(name, info)| {
             let name = name.to_str()?.nfc().collect::<String>();
-            (info.kind == fsx::Kind::Dir
-                && !name.starts_with('.')
-                && !exclusions.path_excluded(&format!("{bucket}/{name}")))
-            .then_some(name)
+            (info.kind == fsx::Kind::Dir && !name.starts_with('.')).then_some(name)
         })
         .collect();
     names.sort_by_cached_key(|name| name.to_lowercase());
@@ -252,11 +251,14 @@ fn read_vault(
         };
         match widget.id {
             WidgetId::Projects => {
-                for name in folder_names(&walk, "3-Projects", &exclusions)
+                for name in folder_names(&walk, "3-Projects")
                     .into_iter()
                     .filter(|name| includes(name))
                 {
                     let folder = format!("3-Projects/{name}");
+                    if exclusions.path_excluded(&folder) {
+                        continue;
+                    }
                     let prefix = format!("{folder}/");
                     let project_files: Vec<_> = files
                         .iter()
@@ -312,11 +314,20 @@ fn read_vault(
                 }
             }
             WidgetId::Areas => {
-                for name in folder_names(&walk, "4-Areas", &exclusions)
+                for name in folder_names(&walk, "4-Areas")
                     .into_iter()
                     .filter(|name| includes(name))
                 {
                     let folder = format!("4-Areas/{name}");
+                    let label = name.replace('-', " ");
+                    if exclusions.path_excluded(&folder) {
+                        data.areas.push(HomeArea {
+                            title: label,
+                            note: None,
+                            folder: Some(folder),
+                        });
+                        continue;
+                    }
                     let hub = direct_hub(
                         &files,
                         &folder,
@@ -330,8 +341,9 @@ fn read_vault(
                         })
                     });
                     data.areas.push(HomeArea {
-                        title: name.replace('-', " "),
+                        title: label,
                         note: hub,
+                        folder: None,
                     });
                 }
             }

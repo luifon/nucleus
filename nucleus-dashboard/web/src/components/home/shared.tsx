@@ -29,6 +29,11 @@ export function NoteLink({ note, vault, label }: { note: HomeNote; vault: string
   return <a className="home-link" href={`obsidian://open?${url}`}>{label ?? note.title}</a>;
 }
 
+export function FolderLink({ folder, vault, label }: { folder: string; vault: string; label: string }) {
+  const query = `path:${JSON.stringify(`${folder}/`)}`;
+  return <a className="home-link" href={`obsidian://search?vault=${encodeURIComponent(vault)}&query=${encodeURIComponent(query)}`}>{label}</a>;
+}
+
 const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
 const shortDate = { month: "short", day: "numeric" } as const;
 
