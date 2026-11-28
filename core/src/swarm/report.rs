@@ -535,6 +535,11 @@ impl StepLog {
 /// One step of a return (package S10), after an answer: at most a few
 /// seconds of records, so the reporter's rounds go on.
 async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient], log: &mut StepLog) {
+    if let Err(error) = super::changes::send_discards(ws, local, clients).await {
+        log.write("the return discard", Err(format!("{error:#}")));
+    } else {
+        log.write("the return discard", Ok(()));
+    }
     if matches!(super::state::returning(ws), Ok(None)) {
         return;
     }

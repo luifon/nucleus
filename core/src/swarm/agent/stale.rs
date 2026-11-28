@@ -190,6 +190,56 @@ pub async fn close(ws: &Path, id: i64) -> Result<std::path::PathBuf> {
     r
 }
 
+/// Archive the unapplied records of a test node's authenticated discard.
+pub(in crate::swarm) async fn discard(ws: &Path, pool: &SqlitePool, node: &str, id: i64, term: i64) -> Result<()> {
+    use crate::swarm::changes::DISCARDED;
+    let now = chrono::Utc::now();
+    let at = now.timestamp_millis();
+    let mut txn = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("INSERT INTO returns (id, node, opened_at, term)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING")
+        .bind(id).bind(node).bind(at).bind(term).execute(&mut *txn).await?;
+    let (closed, superseded): (Option<i64>, bool) = sqlx::query_as(
+        "SELECT closed_at, COALESCE(closed_reason LIKE 'superseded:%', 0)
+         FROM returns WHERE id = ?1 AND node = ?2 AND term = ?3",
+    ).bind(id).bind(node).bind(term).fetch_one(&mut *txn).await?;
+    // A term change can locally archive the return before the request
+    // arrives. Its authenticated discard still closes it for every node.
+    if closed.is_none() || superseded {
+        let busy: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM held_records WHERE return_id = ?1 AND state IN ('decided', 'in_run'))",
+        ).bind(id).fetch_one(&mut *txn).await?;
+        if busy {
+            bail!("the return has a decision in progress");
+        }
+        let records: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, state, record FROM held_records WHERE return_id = ?1 AND (state <> 'applied' OR error LIKE 'superseded:%') ORDER BY at_wall, id",
+        ).bind(id).fetch_all(&mut *txn).await?;
+        if !records.is_empty() {
+            let file = ws.join(STALE_DIR).join(format!("discard-{id}.json"));
+            let doc = serde_json::json!({
+                "return": id, "node": node, "term": term, "cause": DISCARDED, "closed_at": now.to_rfc3339(),
+                "records": records.iter().map(|(id, state, record)| serde_json::json!({
+                    "id": id, "state": state,
+                    "record": serde_json::from_str::<serde_json::Value>(record)
+                        .unwrap_or_else(|_| serde_json::Value::String(record.clone())),
+                })).collect::<Vec<_>>(),
+            });
+            role::write_private(&file, &serde_json::to_vec_pretty(&doc)?)?;
+        }
+        sqlx::query("UPDATE held_records SET state = 'applied', action = 'keep-primary', decided_by = 'code',
+                      decided_at = ?2, applied_at = ?2, error = ?3 WHERE return_id = ?1 AND (state <> 'applied' OR error LIKE 'superseded:%')")
+            .bind(id).bind(at).bind(DISCARDED).execute(&mut *txn).await?;
+        sqlx::query("UPDATE returns SET closed_at = ?2, acknowledged = 1, active_here = 0,
+                      completion_problem = NULL, closed_reason = ?3 WHERE id = ?1")
+            .bind(id).bind(at).bind(DISCARDED).execute(&mut *txn).await?;
+        sqlx::query("DELETE FROM superseded_notices WHERE return_id = ?1")
+            .bind(id).execute(&mut *txn).await?;
+    }
+    txn.commit().await?;
+    super::return_state::publish_closed(ws, pool).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

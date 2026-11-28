@@ -295,14 +295,24 @@ pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn 
     // over with (`memory/swarm/take-over.json`), which a returning node asks
     // for to choose its base. A return in progress keeps its own frozen base
     // (`swarm::changes`), so the copy is made also while returning.
-    let incoming_term=answer_term(local,s).unwrap_or(s.highest_term);
-    if names_me(s) && !role::load(ws).ok().flatten().as_ref().is_some_and(|old|names_me(old) && answer_term(local,old)==Some(incoming_term)) {
+    let incoming_term = answer_term(local, s).unwrap_or(s.highest_term);
+    let already_named = role::load(ws).ok().flatten().is_some_and(|old|
+        names_me(&old) && answer_term(local, &old) == Some(incoming_term)
+    );
+    if names_me(s) && !already_named {
+        super::changes::abandon_end_for_promotion_locked(ws)?;
+    }
+    // A withdrawal replaces the stored answer, but the promotion manifest
+    // survives it. A same-term answer cannot establish a new common base.
+    let recorded = std::fs::read(ws.join(super::changes::TAKE_OVER_FILE)).ok()
+        .and_then(|raw| serde_json::from_slice::<super::changes::TakeOverManifest>(&raw).ok())
+        .is_some_and(|manifest| manifest.term == incoming_term);
+    if names_me(s) && !already_named && !recorded {
         // Invalidate earlier evidence before any promotion work (F5). If a
         // full disk prevents this write, the route's term check still gives
         // explicit unknown evidence for the serving term.
         let unknown=super::changes::promotion_manifest(ws,incoming_term,&[]);
         if let Err(e)=super::changes::save_promotion(ws,&unknown) {tracing::warn!(err=%e,"swarm: promotion evidence is unknown");}
-        super::changes::abandon_end_for_promotion_locked(ws)?;
         match super::clone::copy_base(ws) {
             Ok(dbs)=>{
                 let manifest=super::changes::promotion_manifest(ws,incoming_term,&dbs);
@@ -414,6 +424,12 @@ pub fn discard_local(ws: &Path, local: &Local) -> Result<()> {
         );
     }
     let _lock = role_lock(ws)?;
+    if let Some(returning) = returning(ws)? {
+        let discard = super::changes::Discard::new(&local.node, returning.since_term)?;
+        let dir = ws.join(super::changes::DISCARDS);
+        std::fs::create_dir_all(&dir)?;
+        role::write_private(&dir.join(format!("{}.json", discard.return_id)), &serde_json::to_vec(&discard)?)?;
+    }
     // The uncertain mark (a comparison without a certain base) belongs to
     // the return discarded here: left behind, it made the next return
     // uncertain.

@@ -681,11 +681,17 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
         return Ok(());
     }
     if matches!(route, Route::SwarmReturnComplete) {
-        let r: crate::swarm::changes::Completion = serde_json::from_str(&req.body).context("invalid return completion")?;
-        if req.task_id.is_some() || r.databases.iter().any(|(db, hash)| {
-            crate::swarm::shared::shared_name(db).is_none() || !crate::swarm::receive::valid_sha256(hash)
-        }) {
+        use crate::swarm::changes::CompletionRequest;
+        let request: CompletionRequest = serde_json::from_str(&req.body).context("invalid return completion")?;
+        if req.task_id.is_some() {
             bail!("invalid return completion");
+        }
+        if let CompletionRequest::Complete(completion) = request {
+            if completion.databases.iter().any(|(db, hash)| {
+                crate::swarm::shared::shared_name(db).is_none() || !crate::swarm::receive::valid_sha256(hash)
+            }) {
+                bail!("invalid return completion");
+            }
         }
         return Ok(());
     }

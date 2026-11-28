@@ -397,17 +397,40 @@ pub fn workers(ws: &Path, local: &super::role::Local, configured: &[String]) -> 
 pub fn copy_base(ws: &Path) -> Result<Vec<&'static str>> {
     let dir = ws.join(BASE_DIR);
     std::fs::create_dir_all(&dir)?;
+    let staging = tempfile::tempdir_in(&dir)?;
     let mut done = Vec::new();
     for db in super::shared::shared_names() {
         let replica = ws.join("memory").join(db);
-        if replica.exists() {
-            // A live log is not a complete one-file promotion snapshot.
-            if std::fs::metadata(format!("{}-wal",replica.display())).is_ok_and(|m|m.len()>0) {bail!("the promotion snapshot of {db} has an active log");}
-            let tmp = dir.join(format!(".{db}.tmp"));
-            std::fs::copy(&replica, &tmp)?;
-            std::fs::rename(&tmp, dir.join(db))?;
-            done.push(db);
+        if !replica.try_exists()? {
+            continue;
         }
+        let snapshot = || -> Result<()> {
+            let source = rusqlite::Connection::open_with_flags(&replica, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            source.execute_batch("BEGIN")?;
+            let schema_version: i32 = source.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            let path = staging.path().join(db);
+            super::role::write_private(&path, b"")?;
+            let mut destination = rusqlite::Connection::open(path)?;
+            // Keep page layout so an unchanged replica can still match the
+            // sender's content hash. SQLite includes committed WAL pages.
+            let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
+            anyhow::ensure!(
+                matches!(backup.step(-1)?, rusqlite::backup::StepResult::Done),
+                "the database is busy during promotion"
+            );
+            drop(backup);
+            // The backup API increments the destination schema cookie.
+            // This is a new file, so preserve the source cookie for hashing.
+            destination.pragma_update(None, "schema_version", schema_version)?;
+            let mode: String = destination.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+            anyhow::ensure!(mode.eq_ignore_ascii_case("delete"), "the snapshot cannot enter rollback-journal mode");
+            Ok(())
+        };
+        snapshot().with_context(|| format!("snapshotting {db} at promotion"))?;
+        done.push(db);
+    }
+    for db in &done {
+        std::fs::rename(staging.path().join(db), dir.join(db))?;
     }
     Ok(done)
 }
@@ -886,10 +909,16 @@ mod tests {
     fn the_base_copy_at_promotion() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
-        std::fs::write(d.path().join("memory/work.db"), b"work").unwrap();
+        let source = rusqlite::Connection::open(d.path().join("memory/work.db")).unwrap();
+        source.execute_batch("CREATE TABLE sample (id INTEGER PRIMARY KEY); CREATE INDEX sample_id ON sample(id); INSERT INTO sample VALUES (1);").unwrap();
         std::fs::write(d.path().join("memory/approvals.db"), b"mine").unwrap();
         assert_eq!(copy_base(d.path()).unwrap(), vec!["work.db"]);
-        assert_eq!(std::fs::read(d.path().join(BASE_DIR).join("work.db")).unwrap(), b"work");
+        let snapshot = rusqlite::Connection::open(d.path().join(BASE_DIR).join("work.db")).unwrap();
+        assert_eq!(snapshot.query_row("SELECT id FROM sample", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(
+            super::super::receive::content_sha256(&d.path().join(BASE_DIR).join("work.db")).unwrap(),
+            super::super::receive::content_sha256(&d.path().join("memory/work.db")).unwrap(),
+        );
         assert!(!d.path().join(BASE_DIR).join("approvals.db").exists());
     }
 

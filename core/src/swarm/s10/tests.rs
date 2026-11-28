@@ -298,6 +298,103 @@ async fn the_promotion_copies_the_replicas() {
     assert!(w.path().join(super::clone::BASE_DIR).join("tasks.db").exists(), "copied at the promotion");
 }
 
+#[tokio::test]
+async fn reinstatement_preserves_the_promotion_base_with_an_open_wal() {
+    let pair = Pair::new(50).await;
+    let serving = pair.q.path();
+    let returning = pair.p.path();
+    let local = Local::load(serving).unwrap();
+    let db = serving.join("memory/tasks.db");
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;").unwrap();
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN; SELECT * FROM tasks;").unwrap();
+    let store = |primary| state::store_answer(
+        serving, &local, &answer_now(serving, &pair.kd, "node-q", primary, 5, &pair.nodes()),
+    ).unwrap();
+
+    store(Some("node-q"));
+    let manifest_path = serving.join(changes::TAKE_OVER_FILE);
+    let manifest = std::fs::read(&manifest_path).unwrap();
+    let base = serving.join(super::clone::BASE_DIR).join("tasks.db");
+    let hash = super::receive::content_sha256(&base).unwrap();
+    assert_eq!(scalar(&base, "PRAGMA user_version").await, 1, "the active WAL was included");
+    std::fs::copy(&base, returning.join(super::clone::SENT_DIR).join("node-q/tasks.db")).unwrap();
+
+    writer.execute("UPDATE tasks SET status = 'done'", []).unwrap();
+    store(None);
+    store(Some("node-q"));
+    assert_eq!(std::fs::read(manifest_path).unwrap(), manifest);
+    assert_eq!(super::receive::content_sha256(&base).unwrap(), hash);
+
+    role::store(returning, &answer_now(returning, &pair.kd, "node-p", Some("node-q"), 5, &pair.nodes())).unwrap();
+    let sender = direct(&pair);
+    let step = changes::step(returning, &pair.p_local(), &sender, 100).await.unwrap();
+    assert_eq!(step, Stepped::Ended);
+    assert!(sender.sent.lock().unwrap().is_empty());
+    assert!(!returning.join(changes::UNCERTAIN_FILE).exists());
+    assert_eq!(scalar(&serving.join("memory/swarm.db"), "SELECT COUNT(*) FROM held_records").await, 0);
+}
+
+#[tokio::test]
+async fn only_the_test_return_owner_can_discard_and_replay_its_archived_return() {
+    let (kd, _) = key();
+    let (p, kp) = node_ws("node-p", &kd, 5);
+    let (q, kq) = node_ws("node-q", &kd, 5);
+    let (_other, ko) = node_ws("node-r", &kd, 5);
+    let nodes = [("node-p", &kp), ("node-q", &kq), ("node-r", &ko)];
+    let p = p.path();
+    let q = q.path();
+    let discard = changes::Discard::new("node-p", 4).unwrap();
+    assert_eq!(changes::serve_discard(q, "node-p", discard.clone()).await.unwrap_err().0, 403);
+    assert!(state::discard_local(p, &Local::load(p).unwrap()).is_err());
+    for (ws, node) in [(p, "node-p"), (q, "node-q")] {
+        let config = ws.join("nucleus.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(config, format!("{text}\n[instance]\ntest = true\n")).unwrap();
+        let mut stored = answer_now(ws, &kd, node, Some("node-q"), 5, &nodes);
+        let mut answer: Answer = wire::open(&kd.public_key_b64(), InstanceKind::Live, &stored.answer).unwrap();
+        answer.instance_kind = InstanceKind::Test;
+        stored.answer = wire::seal(&kd, &answer);
+        role::store(ws, &stored).unwrap();
+    }
+    std::fs::write(p.join(state::RETURNING_FILE), br#"{"since_term":4,"primary":"node-q","wrote_terms":[3],"at_wall":1}"#).unwrap();
+    let local = Local::load(p).unwrap();
+    state::discard_local(p, &local).unwrap();
+    state::discard_local(p, &local).unwrap();
+    assert!(state::returning(p).unwrap().is_none());
+    let outbox = p.join(changes::DISCARDS).join(format!("{}.json", discard.return_id));
+    assert_eq!(serde_json::from_slice::<changes::Discard>(&std::fs::read(outbox).unwrap()).unwrap(), discard);
+
+    let store = super::store::open(q).await.unwrap();
+    sqlx::query("INSERT INTO returns (id,node,term,opened_at,completion_problem) VALUES (?,'node-p',4,1,'fixture')")
+        .bind(discard.return_id).execute(&store).await.unwrap();
+    for (id, status) in [("pending", "operator"), ("done", "applied")] {
+        sqlx::query("INSERT INTO held_records (id,return_id,node,db,tbl,op,record,state,at_wall)
+                     VALUES (?,?,'node-p','tasks.db','tasks','insert','{}',?,1)")
+            .bind(id).bind(discard.return_id).bind(status).execute(&store).await.unwrap();
+    }
+    let wrong = changes::Discard { return_term: 3, ..discard.clone() };
+    assert_eq!(changes::serve_discard(q, "node-p", wrong).await.unwrap_err().0, 403);
+    assert_eq!(changes::serve_discard(q, "node-r", discard.clone()).await.unwrap_err().0, 403);
+    let signed = changes::serve_discard(q, "node-p", discard.clone()).await.unwrap();
+    let ack: wire::ReturnAck = wire::open(&kq.public_key_b64(), InstanceKind::Test, &signed).unwrap();
+    assert_eq!((ack.to.as_str(), ack.return_term), ("node-p", 4));
+    let closed: (String, i64, Option<String>) = sqlx::query_as("SELECT closed_reason,active_here,completion_problem FROM returns WHERE id=?")
+        .bind(discard.return_id).fetch_one(&store).await.unwrap();
+    assert_eq!(closed, (changes::DISCARDED.into(), 0, None));
+    let archive = q.join(super::agent::stale::STALE_DIR).join(format!("discard-{}.json", discard.return_id));
+    let bytes = std::fs::read(&archive).unwrap();
+    let contents: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(contents["records"].as_array().unwrap().len(), 1);
+    assert_eq!(contents["records"][0]["id"], "pending");
+    let applied: Option<String> = sqlx::query_scalar("SELECT action FROM held_records WHERE id='done'").fetch_one(&store).await.unwrap();
+    assert_eq!(applied, None);
+    assert!(super::agent::stale::list(q, &store).await.unwrap().is_empty());
+    assert_eq!(signed, changes::serve_discard(q, "node-p", discard).await.unwrap());
+    assert_eq!(bytes, std::fs::read(archive).unwrap());
+}
+
 // ── the records over an in-process primary ───────────────────────────────
 
 /// A primary `node-q` and a returning `node-p` whose base is its kept file

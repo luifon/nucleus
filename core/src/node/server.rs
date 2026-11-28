@@ -1393,9 +1393,14 @@ async fn swarm_take_over(State(state): State<Arc<NodeState>>, axum::Extension(Ca
 async fn swarm_return_complete(
     State(state): State<Arc<NodeState>>,
     axum::Extension(CallerName(caller)): axum::Extension<CallerName>,
-    Json(completion): Json<crate::swarm::changes::Completion>,
+    Json(request): Json<crate::swarm::changes::CompletionRequest>,
 ) -> Response {
-    match crate::swarm::changes::serve_completion(&state.workspace_root, &caller, completion).await {
+    use crate::swarm::changes::{self, CompletionRequest};
+    let result = match request {
+        CompletionRequest::Complete(completion) => changes::serve_completion(&state.workspace_root, &caller, completion).await,
+        CompletionRequest::Discard(discard) => changes::serve_discard(&state.workspace_root, &caller, discard).await,
+    };
+    match result {
         Ok(signed) => Json(serde_json::json!({ "signed": signed })).into_response(),
         Err((code, why)) => err(StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN), why),
     }

@@ -17109,3 +17109,34 @@ installer files are present. It also lists the node and signer installers
 that must refresh the sealed URL before the node job starts. Certificate
 push is a bounded, idempotent oneshot on an hourly timer. Disable its
 systemd start rate limit so an operator's manual retry can proceed.
+
+### D1. Keep the promotion snapshot through a same-term withdrawal
+
+A withdrawn answer replaced the local answer that named the primary.
+Reinstatement therefore entered the promotion branch again. That branch
+wrote an unknown manifest before copying databases, then could stop at
+an open WAL after replacing some earlier files. The next return could
+lose the common hash for those databases even though both nodes had
+cloned in that term.
+
+The promotion manifest now identifies a term that has already taken its
+snapshot. Real promotions snapshot SQLite databases through the backup
+API, including committed WAL pages, and stage the complete set before
+publishing files. The snapshot retains SQLite page layout and the schema
+cookie so a replica with the same content can still match by hash.
+
+A return with no certain hash compares against the primary's copy. Equal
+rows produce no records. Rule B closes a return with no evidence of a
+common base after every comparison is available. The existing F8 rule
+requires review of differing rows when there is partial evidence, such
+as a confirmed clone with the primary.
+
+On test instances, `swarm discard-local` now records the exact return ID
+and term before clearing the local marks. The reporter retries delivery
+to the current primary on the authenticated node route until it receives
+a matching signed acknowledgement. The primary checks the owner and term,
+archives any unapplied records in `memory/swarm/stale-returns/`, and closes
+the return with a distinct reason. Previously applied records stay in
+place. A replay returns the same acknowledgement in the same serving term
+and never reopens the return. The live path is unchanged. Only a completed
+return clears the live node's returning state.

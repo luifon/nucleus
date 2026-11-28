@@ -161,8 +161,9 @@ async fn return_of(pool: &sqlx::SqlitePool, node: &str, term: Option<u64>) -> Re
                       SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM returns WHERE node = ?2 AND term = ?4)")
             .bind(id).bind(node).bind(now_ms()).bind(t).execute(&mut *txn).await?;
         let ret = sqlx::query_scalar("UPDATE returns SET closed_at = NULL, active_here = 1, closed_reason = NULL, end_published = 0
-                    WHERE id = (SELECT id FROM returns WHERE node = ?1 AND term = ?2 ORDER BY id LIMIT 1) RETURNING id")
-            .bind(node).bind(t).fetch_one(&mut *txn).await?;
+                    WHERE id = (SELECT id FROM returns WHERE node = ?1 AND term = ?2 ORDER BY id LIMIT 1)
+                      AND closed_reason IS NOT ?3 RETURNING id")
+            .bind(node).bind(t).bind(super::changes::DISCARDED).fetch_one(&mut *txn).await?;
         superseded::reopened(&mut txn, ret).await?;
         txn.commit().await?;
         return Ok(ret);

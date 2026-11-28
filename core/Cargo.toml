@@ -21,7 +21,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 sqlx = { workspace = true }
 # Same libsqlite3-sys as SQLx. Role transitions do their locked steps synchronously.
-rusqlite = "0.32"
+rusqlite = { version = "0.32", features = ["backup"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }

@@ -343,11 +343,19 @@ impl NodeClient {
     }
 
     pub async fn swarm_return_complete(&self, completion: &crate::swarm::changes::Completion) -> Result<crate::swarm::wire::Signed> {
+        self.swarm_return_request(serde_json::to_value(completion)?).await
+    }
+
+    pub async fn swarm_return_discard(&self, discard: &crate::swarm::changes::Discard) -> Result<crate::swarm::wire::Signed> {
+        self.swarm_return_request(serde_json::to_value(discard)?).await
+    }
+
+    async fn swarm_return_request(&self, body: serde_json::Value) -> Result<crate::swarm::wire::Signed> {
         #[derive(serde::Deserialize)]
         struct Back {
             signed: crate::swarm::wire::Signed,
         }
-        let back: Option<Back> = self.call(reqwest::Method::POST, crate::swarm::changes::COMPLETE_ROUTE, Some(serde_json::to_value(completion)?), Duration::from_secs(30)).await?;
+        let back: Option<Back> = self.call(reqwest::Method::POST, crate::swarm::changes::COMPLETE_ROUTE, Some(body), Duration::from_secs(30)).await?;
         back.map(|b| b.signed).with_context(|| format!("node {} answered no return acknowledgement", self.peer.name))
     }
 

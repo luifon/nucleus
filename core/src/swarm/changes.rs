@@ -93,6 +93,69 @@ pub struct Completion {
     pub retries_exhausted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discard {
+    pub return_id: i64,
+    pub return_term: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum CompletionRequest {
+    Complete(Completion),
+    Discard(Discard),
+}
+
+pub(super) const DISCARDS: &str = "memory/swarm/return-discards";
+pub(super) const DISCARDED: &str = "discarded by returning test node";
+
+impl Discard {
+    pub(super) fn new(node: &str, return_term: u64) -> Result<Self> {
+        Ok(Self { return_id: super::agent::stable_return_id(node, i64::try_from(return_term)?), return_term })
+    }
+
+    // Bind the acknowledgement to a discard, even when a normal
+    // completion of the same return would have an empty receipt digest.
+    fn acknowledgement(&self) -> std::collections::BTreeMap<String, String> {
+        [("discard".into(), self.return_id.to_string())].into()
+    }
+}
+
+pub(super) async fn send_discards(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient]) -> Result<()> {
+    if local.instance != swarm_proto::wire::InstanceKind::Test || !ws.join(DISCARDS).is_dir() {
+        return Ok(());
+    }
+    let stored = super::role::load(ws).map_err(anyhow::Error::msg)?.context("no stored answer")?;
+    let answer = super::role::verified(local, &stored).map_err(|error| anyhow::anyhow!(error.why))?;
+    let Some(primary) = answer.primary.filter(|primary| primary != &local.node) else { return Ok(()) };
+    let client = clients.iter().find(|client| client.node() == primary).context("the primary is not in [nodes] peers")?;
+    let peer = answer.nodes.iter().find(|peer| peer.name == primary).context("the primary has no signing key")?;
+    let timeout = local.cfg.timing()?.request_timeout;
+    for entry in std::fs::read_dir(ws.join(DISCARDS))? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let discard: Discard = serde_json::from_slice(&std::fs::read(&path)?)?;
+        anyhow::ensure!(discard == Discard::new(&local.node, discard.return_term)?, "the recorded discard names a different return");
+        if super::state::returning(ws)?.is_some_and(|state| state.since_term == discard.return_term) {
+            super::state::discard_local(ws, local)?;
+        }
+        let signed = tokio::time::timeout(timeout, client.swarm_return_discard(&discard))
+            .await.context("the return discard request timed out")??;
+        let ack: swarm_proto::wire::ReturnAck = swarm_proto::wire::open(&peer.public_key, local.instance, &signed)
+            .map_err(|error| anyhow::anyhow!("the discard acknowledgement does not verify: {error}"))?;
+        anyhow::ensure!(
+            ack.primary_term == answer.term && ack.node == primary && ack.to == local.node
+                && ack.return_term == discard.return_term && ack.completion == discard.acknowledgement(),
+            "the acknowledgement names a different discard"
+        );
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub(super) const RECEIPTS: &str = "swarm_return_receipts";
 
 pub(super) fn completion_digests(rows: impl IntoIterator<Item = (String, String)>) -> std::collections::BTreeMap<String, String> {
@@ -119,6 +182,12 @@ async fn receipt(ws: &Path, from: &str, rec: &ChangeRecord, primary_term: u64) -
 }
 
 pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> std::result::Result<swarm_proto::wire::Signed, (u16, String)> {
+    let (local, permit) = authorize_completion(ws, from)?;
+    tokio::time::timeout(permit.max(), verify_and_finish_completion(ws, from, completion, local, permit.term()))
+        .await.map_err(|_| (503, "the return completion exceeded its time limit".into()))?
+}
+
+fn authorize_completion(ws: &Path, from: &str) -> std::result::Result<(Local, super::gate::Permit), (u16, String)> {
     let local = Local::load(ws).map_err(|e| (403, e.to_string()))?;
     if !local.cfg.enabled {
         return Err((403, "swarm-off".into()));
@@ -140,8 +209,52 @@ pub async fn serve_completion(ws: &Path, from: &str, completion: Completion) -> 
     if permit.term() != a.term {
         return Err((409, "the primary term changed while authorizing completion".into()));
     }
-    tokio::time::timeout(permit.max(), verify_and_finish_completion(ws, from, completion, local, permit.term()))
-        .await.map_err(|_| (503, "the return completion exceeded its time limit".into()))?
+    Ok((local, permit))
+}
+
+// On test instances the discard and records of the same return cannot
+// change the primary concurrently. The descriptor also covers other daemon
+// processes and releases on timeout or process death.
+fn test_return_lock(ws: &Path, node: &str, term: i64) -> std::result::Result<std::fs::File, (u16, String)> {
+    use rustix::fs::{flock, FlockOperation};
+    let id = super::agent::stable_return_id(node, term);
+    let dir = ws.join("memory/swarm/return-locks");
+    let internal = |error: std::io::Error| (500, error.to_string());
+    std::fs::create_dir_all(&dir).map_err(internal)?;
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .open(dir.join(id.to_string())).map_err(internal)?;
+    flock(&file, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|error| (503, format!("the return is busy: {error}")))?;
+    Ok(file)
+}
+
+pub async fn serve_discard(ws: &Path, from: &str, discard: Discard) -> std::result::Result<swarm_proto::wire::Signed, (u16, String)> {
+    let local = Local::load(ws).map_err(|error| (403, error.to_string()))?;
+    if local.instance != swarm_proto::wire::InstanceKind::Test {
+        return Err((403, "return discards are for test instances only".into()));
+    }
+    let (local, permit) = authorize_completion(ws, from)?;
+    if discard.return_term > permit.term() || Discard::new(from, discard.return_term).ok().as_ref() != Some(&discard) {
+        return Err((403, "the authenticated node does not own this return id and term".into()));
+    }
+    let term = i64::try_from(discard.return_term).map_err(|_| (400, "invalid return term".into()))?;
+    let _lock = test_return_lock(ws, from, term)?;
+    let journal = super::store::open(ws).await.map_err(|error| (500, error.to_string()))?;
+    tokio::time::timeout(permit.max(), async {
+        super::agent::refresh_returns(ws, &journal).await?;
+        super::agent::stale::discard(ws, &journal, from, discard.return_id, term).await
+    }).await.map_err(|_| (503, "the return discard exceeded its time limit".into()))?
+        .map_err(|error| (409, error.to_string()))?;
+    let key = swarm_proto::keys::SigningKey::load(&crate::config::expand_home(&local.cfg.key_file))
+        .map_err(|error| (500, error.to_string()))?;
+    Ok(swarm_proto::wire::seal(&key, &swarm_proto::wire::ReturnAck {
+        primary_term: permit.term(),
+        to: from.to_owned(),
+        instance_kind: local.instance,
+        return_term: discard.return_term,
+        completion: discard.acknowledgement(),
+        node: local.node,
+    }))
 }
 
 async fn verify_and_finish_completion(
@@ -1978,6 +2091,23 @@ pub async fn serve(ws: &Path, from: &str, mut rec: ChangeRecord) -> std::result:
     }
     let Some(table_rule) = rules::rule_of(&rec.db, &rec.table).map(|r| r.rule).filter(|r| r.sends()) else {
         return Err((403, format!("{}:{} takes no records (its rule does not send)", rec.db, rec.table)));
+    };
+    let _return_lock = if local.instance == swarm_proto::wire::InstanceKind::Test {
+        if let Some(term) = rec.return_term.and_then(|term| i64::try_from(term).ok()) {
+            let lock = test_return_lock(ws, from, term)?;
+            let pool = super::store::open(ws).await.map_err(|error| (500, error.to_string()))?;
+            let discarded: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM returns WHERE node = ?1 AND term = ?2 AND closed_reason = ?3)",
+            ).bind(from).bind(term).bind(DISCARDED).fetch_one(&pool).await.map_err(|error| (500, error.to_string()))?;
+            if discarded {
+                return Err((409, "the returning node discarded this return".into()));
+            }
+            Some(lock)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let rule = table_rule.for_op(rec.op);
     validate_group(&rec,0,&mut 0).map_err(|why|(403,why))?;
