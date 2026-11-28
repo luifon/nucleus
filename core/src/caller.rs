@@ -515,25 +515,26 @@ mod tests {
         let ws = dir.path();
         // The operator, unless the environment's session id says otherwise
         // (restrictive only).
-        assert_eq!(role_for(ws, &op, Some("sess-other")).await, Role::Operator);
-        assert_eq!(role_for(ws, &op, Some("sess-chat")).await, Role::UnscopedChat);
-        assert_eq!(role_for(ws, &op, Some("sess-worker")).await, Role::Worker { task_id: None });
+        assert_eq!(role_for(ws, &op, Some("sess-other"), None).await, Role::Operator);
+        assert_eq!(role_for(ws, &op, Some("sess-chat"), None).await, Role::UnscopedChat);
+        assert_eq!(role_for(ws, &op, Some("sess-worker"), None).await, Role::Worker { task_id: None });
+        assert_eq!(role_for(ws, &op, None, Some("task")).await, Role::Worker { task_id: Some("task".into()) });
         // Process-tree origins: the scope comes from the claude start
         // environment and must be recorded.
         assert_eq!(
-            role_for(ws, &nucleus("chat", Some("tok"), None), None).await,
+            role_for(ws, &nucleus("chat", Some("tok"), None), None, None).await,
             Role::Chat { origin: "whatsapp-dm".into(), chat: "5511999999999@s.whatsapp.net".into() }
         );
-        assert_eq!(role_for(ws, &nucleus("chat", Some("forged"), None), None).await, Role::UnscopedChat);
-        assert_eq!(role_for(ws, &nucleus("chat", None, None), None).await, Role::UnscopedChat);
+        assert_eq!(role_for(ws, &nucleus("chat", Some("forged"), None), None, None).await, Role::UnscopedChat);
+        assert_eq!(role_for(ws, &nucleus("chat", None, None), None, None).await, Role::UnscopedChat);
         assert_eq!(
-            role_for(ws, &nucleus("worker", None, Some("ab12")), None).await,
+            role_for(ws, &nucleus("worker", None, Some("ab12")), None, None).await,
             Role::Worker { task_id: Some("ab12".into()) }
         );
         // A Nucleus session never falls back to the operator.
-        assert_eq!(role_for(ws, &nucleus("agent", Some("tok"), None), None).await, Role::Session { kind: "agent".into() });
-        assert_eq!(role_for(ws, &Origin::Detached, None).await, Role::Detached);
-        assert!(matches!(role_for(ws, &Origin::Unknown("x".into()), None).await, Role::Unknown(_)));
+        assert_eq!(role_for(ws, &nucleus("agent", Some("tok"), None), None, None).await, Role::Session { kind: "agent".into() });
+        assert_eq!(role_for(ws, &Origin::Detached, None, None).await, Role::Detached);
+        assert!(matches!(role_for(ws, &Origin::Unknown("x".into()), None, None).await, Role::Unknown(_)));
         assert_eq!(
             scope_chat(dir.path(), "tok").await.as_deref(),
             Some("5511999999999@s.whatsapp.net")

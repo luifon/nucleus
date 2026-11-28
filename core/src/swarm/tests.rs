@@ -1420,6 +1420,8 @@ mod s4b {
         let args = ["list".into()];
         let run = || forward::decide(ws.path(), "needs-me", &args, Some(crate::cmd::attention::command_tree()));
         assert!(matches!(run().await.unwrap(), forward::Start::AttentionUnavailable(line) if line.contains("no clone of it has completed yet")));
+        let exit = forward::at_start(ws.path(), "needs-me", &args, Some(crate::cmd::attention::command_tree())).await.unwrap();
+        assert_eq!(exit, Some(75));
         assert!(!ws.path().join(crate::attention::DB).exists());
         tokio::fs::write(ws.path().join(crate::attention::DB), b"replica").await.unwrap();
         assert!(matches!(run().await.unwrap(), forward::Start::Replica(_)));
