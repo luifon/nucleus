@@ -166,17 +166,38 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         // JSON. A retry of the request must preserve its single result.
         let (o, _) = run(&ws, 14, Command::AttentionCategoryAdd, &["General"], None, terminal()).await;
         assert_eq!(o.code, 0, "{o:?}");
-        let filing = r#"{"category":"General","title":"Forwarded action","source":"fixture"}"#;
-        let (o, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), terminal()).await;
+        let filing = r#"{"category":"General","title":"Forwarded action","source":"fixture","due_at":"2029-01-01"}"#;
+        let (o, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), caller(StatedRole::Detached, false)).await;
         assert_eq!(o.code, 0, "{o:?}");
         assert!(!repeated);
         let item: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
         assert_eq!(item["title"], "Forwarded action");
-        let (retry, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), terminal()).await;
+        let (retry, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), caller(StatedRole::Detached, false)).await;
         assert!(repeated && retry == o);
         let ledger = ws.join("memory/attention.db");
         assert_eq!(count(&ledger, "SELECT COUNT(*) FROM attention_items WHERE title='Forwarded action'").await, 1);
         assert_eq!(count(&ledger, "SELECT COUNT(*) FROM attention_events").await, 1);
+
+        // A detached dashboard uses these same arguments and sends the
+        // raw JSON patch so explicit nulls survive the forwarded command.
+        let edit = serde_json::json!({
+            "expected_updated_at": item["updated_at"],
+            "planned_at": "2030-1-2",
+            "due_at": null,
+            "status": "completed",
+        })
+        .to_string();
+        let args = ["--", item["id"].as_str().unwrap()];
+        let (o, _) = run(&ws, 16, Command::AttentionEdit, &args, Some(&edit), caller(StatedRole::Detached, false)).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        let edited: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(edited["planned_at"], "2030-01-02");
+        assert_eq!(edited["status"], "completed");
+        assert!(edited["due_at"].is_null());
+        let (o, _) = run(&ws, 17, Command::AttentionEdit, &args, Some(&edit), caller(StatedRole::Detached, false)).await;
+        assert_ne!(o.code, 0, "{o:?}");
+        assert!(o.stderr.lines().any(|line| line == "Error: task changed; reload it before editing"), "{o:?}");
+        assert_eq!(count(&ledger, "SELECT COUNT(*) FROM attention_events").await, 2);
 
         let worker = primary();
         let worker = worker.path().canonicalize().unwrap();

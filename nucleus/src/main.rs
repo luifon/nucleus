@@ -52,6 +52,7 @@ Operator tools:
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   needs-you <sub>       what waits on you (list|preview)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
+  home <sub>           shared Home widget feeds (attention|calendar|study|vault)
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   events <sub>          report and list pipeline events (emit|list)
   approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
@@ -269,6 +270,7 @@ async fn run_main() -> Result<()> {
     if status_line || matches!(
         name.as_str(),
         "tasks"
+            | "home"
             | "needs-me"
             | "session-send"
             | "session-search"
@@ -331,6 +333,7 @@ async fn run_main() -> Result<()> {
         "session-send" => nucleus_core::cmd::session_send::run(sub).await,
         "skills" => nucleus_core::cmd::skills::run(sub).await,
         "usage" => nucleus_core::cmd::usage::run(sub).await,
+        "home" => nucleus_core::cmd::home::run(sub).await,
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,

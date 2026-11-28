@@ -89,7 +89,9 @@ pub fn parse_rel(input: &str) -> Result<(PathBuf, String), AccessError> {
 /// component answers as a missing note; an entry that is not a regular
 /// file as not a note.
 fn open_error(e: std::io::Error, not_regular: AccessError) -> AccessError {
-    if fsx::is_symlink_refusal(&e) {
+    if e.raw_os_error() == Some(libc::EMLINK) {
+        AccessError::Excluded
+    } else if fsx::is_symlink_refusal(&e) {
         AccessError::NotFound
     } else if e.kind() == std::io::ErrorKind::InvalidInput {
         not_regular

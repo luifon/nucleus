@@ -118,6 +118,19 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.add(method, path, Class::Act, "", on(method.filter(), h))
     }
 
+    /// An unlocked action whose handler forwards writes on a worker.
+    pub fn forwarded_act<H, T>(mut self, method: Method, path: &str, h: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        let handler = on(method.filter(), h)
+            .route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require));
+        record(Entry { path: format!("{}{path}", self.prefix), method, class: Class::Act, reason: "" });
+        self.router = self.router.route(path, handler);
+        self
+    }
+
     /// A route that returns private or operational content.
     pub fn read<H, T>(self, method: Method, path: &str, h: H) -> Self
     where

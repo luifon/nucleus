@@ -228,6 +228,14 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     });
     app = app.nest(handlers::vault::PREFIX, handlers::vault::router(vault_state, operator_gate.clone()));
 
+    let home_state = Arc::new(handlers::home::HomeState {
+        config: settings.home.clone(),
+        sources: nucleus_core::home::Sources::from_env(),
+        workspace: workspace_root.clone(),
+        vault: vault_root.clone(),
+    });
+    app = app.merge(handlers::home::mounted(home_state, operator_gate.clone()));
+
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
     let chat_pool_for_dash = match db::open(&workspace_root.join("memory/chat.db")).await {
         Ok(p) => Some(p),

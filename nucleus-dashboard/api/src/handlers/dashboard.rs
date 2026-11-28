@@ -1,4 +1,4 @@
-//! Dashboard widgets for the `/` landing. Glance-and-route hub: small
+//! Dashboard widgets for the `/status` page. Glance-and-route hub: small
 //! health overview + activity glances + docker + tunnel probe.
 //!
 //! Deliberately does NOT include a unified agents-health surface — that

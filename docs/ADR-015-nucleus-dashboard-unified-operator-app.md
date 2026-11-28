@@ -137,7 +137,7 @@ revert.
 
 | Surface | Status today | Role in nucleus-dashboard |
 |---|---|---|
-| Dashboard tiles | `dashboard/` crate | `/` — landing page, same widgets, redesigned in unified vocabulary |
+| Dashboard tiles | `dashboard/` crate | `/status` — system status tiles |
 | Chat | `chat/` crate | `/chat` — same Claude session shape, ready for canvas (ADR-012) |
 | News public | `news/api/` crate | `/news/api/*` — same public read-only API contract; whitelisted from Tailscale gating |
 | News admin | none today (toml-only) | `/news` — sources, scoring config viewer, recent fetch runs |
@@ -273,7 +273,8 @@ Single origin (`$NUCLEUS_PUBLIC_URL`), path-scoped:
 
 | Path prefix | Auth posture (post-ADR-011) | Source |
 |---|---|---|
-| `/` | operator-only (Tailscale) | Dashboard landing |
+| `/` | operator-only (Tailscale) | Home widgets (ADR-051) |
+| `/status` | operator-only (Tailscale) | System status tiles |
 | `/chat`, `/chat/api`, `/chat/ws` | operator-only | Chat (lifts from `chat/` crate) |
 | `/sessions`, `/sessions/api` | operator-only | New |
 | `/skills`, `/skills/api` | operator-only | New |

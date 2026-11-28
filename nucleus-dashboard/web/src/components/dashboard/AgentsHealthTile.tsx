@@ -3,7 +3,7 @@ import { Boxes, ArrowRight } from "lucide-react";
 import Tile from "@/components/Tile";
 import { type AgentView } from "@/lib/api";
 
-// Unified agent-health tile on the / landing (ADR-016). Summarizes every
+// Unified agent-health tile on /status (ADR-016). Summarizes every
 // enabled registry agent by status, computed server-side from one
 // /agents/api/list call. Links to the full /agents surface.
 

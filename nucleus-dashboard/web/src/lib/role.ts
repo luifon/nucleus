@@ -1,7 +1,6 @@
 // ADR-049 S7 (ruling D-S7.1): the dashboard runs on every node. On a worker
-// it is read-only: the page shows a banner that names the primary and links
-// to its dashboard, and every action is refused here before a request is
-// sent (the server refuses it too, with the same text).
+// its local data is read-only. Home attention writes may be forwarded to
+// the primary. The server refuses other actions on workers.
 
 import type { NodeRoleView } from "./api/generated/NodeRoleView";
 
@@ -43,5 +42,6 @@ export function workerRefusal(path: string, method: string): string | null {
   const r = current;
   if (!r || r.role !== "worker" || method.toUpperCase() === "GET") return null;
   if (GATE_OWN.some((p) => path === p || path.startsWith(p))) return null;
+  if (method.toUpperCase() === "POST" && /^\/api\/home\/attention(?:\/[^/]+)?$/.test(path)) return null;
   return workerRefusalText(r);
 }

@@ -15,3 +15,5 @@ pub mod usage;
 pub mod tasks;
 pub mod vault;
 pub mod swarm;
+
+pub mod home;

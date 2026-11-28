@@ -53,7 +53,7 @@ export type WriteOptions = {
  *  (`lib/gate.ts`) and, after the unlock, the request is sent once more.
  *  Returns the last response, ok or not; the caller reads it. */
 export async function send(path: string, init: RequestInit, opts: WriteOptions = {}): Promise<Response> {
-  // ADR-049 S7: on a worker an action is refused here, before a request.
+  // ADR-049 S7: refuse actions that require the primary before sending.
   const refused = workerRefusal(path, init.method ?? "GET");
   if (refused) {
     return new Response(JSON.stringify({ error: refused, worker: true }), { status: 409, headers: { "Content-Type": "application/json" } });

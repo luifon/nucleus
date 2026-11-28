@@ -38,6 +38,7 @@ pub struct Settings {
     pub checked_output: CheckedOutputConfig,
     pub agents: AgentsConfig,
     pub needs_you: NeedsYouConfig,
+    pub home: crate::home::HomeConfig,
     pub ports: PortsConfig,
     /// ADR-047 nodes; off by default.
     pub nodes: NodesConfig,
@@ -3748,6 +3749,8 @@ struct TomlConfig {
     agents: AgentsConfig,
     #[serde(default)]
     needs_you: NeedsYouConfig,
+    #[serde(default)]
+    home: crate::home::HomeConfig,
     ports: PortsConfig,
     #[serde(default)]
     nodes: NodesConfig,
@@ -3844,6 +3847,7 @@ impl Settings {
                 Vec::new(),
             ),
         };
+        toml.home.validate()?;
 
         let identity = Identity {
             user_name: env_required("NUCLEUS_USER_NAME")?,
@@ -3947,6 +3951,7 @@ impl Settings {
             checked_output: toml.checked_output,
             agents: toml.agents,
             needs_you: toml.needs_you,
+            home: toml.home,
             ports: toml.ports,
             nodes: crate::config::NodesConfig { test_instance: toml.instance.test, ..toml.nodes },
             vault_sync: toml.vault_sync,

@@ -97,8 +97,8 @@ impl Exclusions {
         Ok(Self { globs, content, content_regex: content_regex.to_string(), has_extra: !extra.is_empty(), fingerprint })
     }
 
-    /// True when a vault-relative path (forward slashes) is excluded by a
-    /// glob. Directories are tested with the same function, so a walk can
+    /// True when a vault-relative path (forward slashes) or an ancestor
+    /// directory is excluded by a glob. Directories are tested with the same function, so a walk can
     /// skip a whole excluded folder.
     ///
     /// The path is compared in its [`fold`]ed form, so a name written with
@@ -645,6 +645,7 @@ impl Glob {
             rel.split('/').any(|c| self.re.is_match(c))
         } else {
             self.re.is_match(rel)
+                || rel.match_indices('/').any(|(end, _)| self.re.is_match(&rel[..end]))
         }
     }
 }

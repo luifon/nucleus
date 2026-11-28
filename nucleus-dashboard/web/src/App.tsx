@@ -21,6 +21,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
 import NewsPage from "./pages/NewsPage";
 import SkillsPage from "./pages/SkillsPage";
@@ -63,8 +64,11 @@ export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily", "manage", "obse
 
 // ADR-015 — sidebar route inventory, in sidebar order within each group.
 // Icons mirror the Iconize convention from ADR-014.
+const HOME_PATH = "/";
+const STATUS_PATH = "/status";
+
 export const ROUTES: RouteEntry[] = [
-  { path: "/",          label: "dashboard", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
+  { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
   { path: "/needs-you", label: "needs you", icon: BellDot,         group: "daily",         impl: "scaffolded" },
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/work",      label: "work",      icon: Inbox,           group: "daily",         impl: "scaffolded" },
@@ -75,6 +79,7 @@ export const ROUTES: RouteEntry[] = [
   { path: "/skills",    label: "skills",    icon: Sparkles,        group: "manage",        impl: "scaffolded" },
   { path: "/vault",     label: "vault",     icon: Database,        group: "manage",        impl: "scaffolded" },
   { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
+  { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
   { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
   { path: "/swarm", label: "swarm", icon: Boxes, group: "observability", impl: "scaffolded" },
@@ -146,7 +151,8 @@ export default function App() {
               auto-resets the boundary; sidebar/topbar stay alive. */}
           <ErrorBoundary key={location.pathname}>
             <Routes>
-              <Route path="/" element={<HomePage />} />
+              <Route path={HOME_PATH} element={<HomePage />} />
+              <Route path={STATUS_PATH} element={<StatusPage />} />
               <Route path="/news" element={<NewsPage />} />
               <Route path="/skills" element={<SkillsPage />} />
               <Route path="/diary" element={<DiaryPage />} />
@@ -254,7 +260,7 @@ function SidebarSection({
           <li key={r.path}>
             <NavLink
               to={r.path}
-              end={r.path === "/" || r.path === "/swarm"}
+              end={r.path === HOME_PATH || r.path === "/swarm"}
               onClick={onNavigate}
               className={({ isActive }) =>
                 [
@@ -286,7 +292,7 @@ function SidebarSection({
 
 function TopBar({ onMenuToggle, navOpen, waiting }: { onMenuToggle: () => void; navOpen: boolean; waiting: number }) {
   const location = useLocation();
-  const current = ROUTES.filter((r) => (r.path === "/" ? location.pathname === "/" : location.pathname.startsWith(r.path))).sort((a,b)=>b.path.length-a.path.length)[0];
+  const current = ROUTES.filter((r) => (r.path === HOME_PATH ? location.pathname === HOME_PATH : location.pathname.startsWith(r.path))).sort((a,b)=>b.path.length-a.path.length)[0];
   const Icon = current?.icon ?? LayoutDashboard;
 
   return (
@@ -309,7 +315,7 @@ function TopBar({ onMenuToggle, navOpen, waiting }: { onMenuToggle: () => void; 
         </span>
         <span className="flex min-w-0 items-center gap-1.5 text-[var(--color-nucleus-text)]">
           <Icon size={14} strokeWidth={1.75} className="shrink-0" />
-          <span className="truncate">{current?.label ?? "dashboard"}</span>
+          <span className="truncate">{current?.label ?? "home"}</span>
         </span>
       </div>
 

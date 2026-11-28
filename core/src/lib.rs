@@ -21,6 +21,7 @@
 pub mod agent_msg;
 pub mod approvals;
 pub mod attention;
+pub mod home;
 pub mod agents;
 pub mod authz_epoch;
 pub mod backup_offsite;

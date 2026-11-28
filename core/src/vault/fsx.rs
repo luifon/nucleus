@@ -26,6 +26,7 @@ pub struct Ident {
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
+    pub links: u64,
     /// Modification time in nanoseconds since the epoch.
     pub mtime_ns: i128,
     /// Status-change time in nanoseconds since the epoch. Changes on every
@@ -64,6 +65,7 @@ impl Ident {
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
             size: st.st_size as u64,
+            links: st.st_nlink as u64,
             mtime_ns: st.st_mtime as i128 * 1_000_000_000 + st.st_mtime_nsec as i128,
             ctime_ns: st.st_ctime as i128 * 1_000_000_000 + st.st_ctime_nsec as i128,
             birthtime,
@@ -147,7 +149,8 @@ impl Root {
 
 /// Open the regular file `name` in `dir` without following a symlink.
 /// `O_NONBLOCK` keeps a FIFO from blocking the open; the `fstat` check then
-/// refuses it.
+/// refuses it. A file linked from multiple names is also refused because
+/// the other names may be outside the allowed paths.
 pub fn open_file_at(dir: impl AsFd, name: &OsStr) -> std::io::Result<(std::fs::File, Ident)> {
     let fd = rustix::fs::openat(
         dir,
@@ -158,6 +161,11 @@ pub fn open_file_at(dir: impl AsFd, name: &OsStr) -> std::io::Result<(std::fs::F
     let id = Ident::of(&fd)?;
     if id.kind != Kind::File {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    match id.links {
+        0 => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+        1 => {}
+        _ => return Err(std::io::Error::from_raw_os_error(libc::EMLINK)),
     }
     Ok((std::fs::File::from(fd), id))
 }

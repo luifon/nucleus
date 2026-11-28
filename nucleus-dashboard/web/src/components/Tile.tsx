@@ -1,7 +1,7 @@
 import { type ComponentType, type ReactNode } from "react";
 import StatusPill, { type StatusKind } from "./StatusPill";
 
-// Reusable tile — used by the dashboard tiles on `/`. Keep this generic;
+// Reusable tile — used by the dashboard tiles on `/status`. Keep this generic;
 // surface-specific content goes in `children`.
 export default function Tile({
   Icon,

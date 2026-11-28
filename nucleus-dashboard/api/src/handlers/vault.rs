@@ -934,6 +934,113 @@ mod tests {
         assert_eq!(names, vec!["0-Inbox", "3-Projects", "4-Areas", "6-Slipbox"]);
     }
 
+    #[tokio::test]
+    async fn excluded_area_shortcut_never_exposes_its_notes() {
+        use super::super::home as home_api;
+        use nucleus_core::home::{HomeConfig, HomeWidget, Sources, WidgetId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (vault_app, root, ws) = app(tmp.path());
+        let folder = "4-Areas/Example-Credentials";
+        let note = format!("{folder}/README.md");
+        let marker = "orchidmarker";
+        write(&root, &note, "---\ntitle: Example hidden hub\n---\norchidmarker");
+        write(&root, &format!("{folder}/nested/hidden-ledger.md"), marker);
+
+        let home_app = home_api::router(Arc::new(home_api::HomeState {
+            config: HomeConfig {
+                widgets: [WidgetId::Areas, WidgetId::RecentNotes, WidgetId::StudyProgress]
+                    .into_iter()
+                    .map(|id| HomeWidget { id, filters: vec![] })
+                    .collect(),
+            },
+            sources: Sources { study_note: Some(note.clone()), ..Sources::default() },
+            workspace: ws,
+            vault: root,
+        }), Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()));
+        let (status, home) = get_json(&home_app, "/vault").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(home["areas"].as_array().unwrap().contains(&serde_json::json!({
+            "title": "Example Credentials", "note": null, "folder": folder,
+        })));
+        assert!(home["study_note"].is_null());
+        let text = home.to_string();
+        for forbidden in ["README.md", "hidden-ledger.md", "Example hidden hub", marker] {
+            assert!(!text.contains(forbidden), "{forbidden} in Home response");
+        }
+
+        let (status, _, text) = get_raw(&vault_app, &format!("/file?path={note}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!text.contains(marker) && !text.contains("README.md"));
+        let (status, recent) = get_json(&vault_app, "/recent").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!recent.to_string().contains(folder));
+        let (status, scoped_recent) = get_json(&vault_app, &format!("/recent?bucket={folder}")).await;
+        assert_eq!((status, scoped_recent), (StatusCode::OK, serde_json::json!([])));
+        let (status, search) = get_json(&vault_app, &format!("/search?q={marker}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(search["hits"], serde_json::json!([]));
+    }
+
+    async fn private_home(root: &Path, ws: &Path, note: &str) -> serde_json::Value {
+        use super::super::home as home_api;
+        use nucleus_core::home::{HomeConfig, HomeWidget, Sources, WidgetId};
+        let app = home_api::mounted(Arc::new(home_api::HomeState {
+            config: HomeConfig { widgets: [WidgetId::Areas, WidgetId::RecentNotes, WidgetId::StudyProgress]
+                .into_iter().map(|id| HomeWidget { id, filters: vec![] }).collect() },
+            sources: Sources { study_note: Some(note.to_owned()), ..Sources::default() },
+            workspace: ws.to_owned(),
+            vault: root.to_owned(),
+        }), Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()));
+        let (status, home) = get_json(&app, "/api/home/vault").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(home["study_note"].is_null(), "direct Home note lookup exposed a protected path");
+        home
+    }
+
+    async fn assert_note_hidden(app: &Router, note: &str, marker: &str) {
+        let (status, _, body) = get_raw(app, &format!("/file?path={note}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains(marker));
+        let (status, recent) = get_json(app, "/recent").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!recent.to_string().contains(note));
+        let (status, search) = get_json(app, &format!("/search?q={marker}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(search["hits"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn hard_link_alias_is_hidden_by_all_vault_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, root, ws) = app(tmp.path());
+        let private = "4-Areas/Example-Credentials/sample.md";
+        let alias = "0-Inbox/ordinary.md";
+        let marker = "lilacmarker";
+        write(&root, private, marker);
+        std::fs::hard_link(root.join(private), root.join(alias)).unwrap();
+        let home = private_home(&root, &ws, alias).await;
+        assert!(!home.to_string().contains(alias));
+        assert_note_hidden(&app, alias, marker).await;
+    }
+
+    #[tokio::test]
+    async fn an_exact_directory_rule_excludes_direct_reads_and_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, root, ws) = app(tmp.path());
+        let folder = "4-Areas/Example";
+        let note = "4-Areas/Example/nested/note.md";
+        let marker = "azaleamarker";
+        write(&ws, "nucleus.toml", &format!("[vault_search]\nexclude = [\"{folder}\"]\n"));
+        write(&root, note, marker);
+        let home = private_home(&root, &ws, note).await;
+        assert!(home["areas"].as_array().unwrap().iter().any(|area| area["folder"] == folder));
+        assert!(!home.to_string().contains(note));
+        assert_note_hidden(&app, note, marker).await;
+        let (status, scoped) = get_json(&app, "/recent?bucket=4-Areas/Example/nested").await;
+        assert_eq!((status, scoped), (StatusCode::OK, serde_json::json!([])));
+    }
+
     /// M: `/recent?bucket=` cannot leave the vault or open an excluded folder.
     #[tokio::test]
     async fn recent_bucket_is_confined() {

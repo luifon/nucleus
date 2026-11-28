@@ -5,8 +5,7 @@ import { nodeRole, setNodeRole, subscribeRole, type NodeRoleView } from "@/lib/r
 /** How often the page reads this node's role. */
 const ROLE_POLL_MS = 10_000;
 
-// ADR-049 S7 (ruling D-S7.1): on a worker the dashboard is read-only; this
-// banner names the primary and links to its dashboard.
+// The banner names the primary when this dashboard is reading replicas.
 export default function RoleBanner() {
   const [role, setRole] = useState<NodeRoleView | null>(nodeRole());
   useEffect(() => subscribeRole(setRole), []);
@@ -29,18 +28,18 @@ export default function RoleBanner() {
       data-role-banner
       className="border-b border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-4 py-2 text-xs text-[var(--color-status-warn)]"
     >
-      This node is a worker: the dashboard is read-only here.{" "}
+      This node is a worker. Home sends attention changes to the primary.{" "}
       {role.primary ? (
         role.primary_url ? (
           <>
-            Act on the primary,{" "}
+            For other changes, open the primary{" "}
             <a className="underline hover:text-[var(--color-nucleus-accent)]" href={role.primary_url}>
               {role.primary}
             </a>
             .
           </>
         ) : (
-          <>Act on the primary, {role.primary}.</>
+          <>For other changes, open the primary ({role.primary}).</>
         )
       ) : (
         <>The decider names no primary now.</>

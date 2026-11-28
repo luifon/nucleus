@@ -87,7 +87,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
                 attention::edit(&db, &id, serde_json::from_value(fields.clone())?, &fields).await?,
             )?
         }
-        Command::History { id } => attention::history(&db, &id).await?,
+        Command::History { id } => serde_json::to_value(attention::history(&db, &id).await?)?,
         Command::Import => {
             attention::import(&db, serde_json::from_reader(std::io::stdin().lock())?).await?
         }

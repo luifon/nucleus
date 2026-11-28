@@ -5,6 +5,8 @@ act GET /documents/files/{file}
 act POST /agents/api/knowledge/accept
 act POST /agents/api/knowledge/accept-auto
 act POST /agents/api/knowledge/reject
+act POST /api/home/attention
+act POST /api/home/attention/{id}
 act POST /approvals/api/decide
 act POST /approvals/api/lock-devices
 act POST /approvals/api/rules/revoke
@@ -64,6 +66,12 @@ read GET /api/dashboard/docker
 read GET /api/dashboard/glances
 read GET /api/dashboard/health
 read GET /api/dashboard/tunnel
+read GET /api/home/attention
+read GET /api/home/attention/{id}/history
+read GET /api/home/calendar
+read GET /api/home/layout
+read GET /api/home/study
+read GET /api/home/vault
 read GET /api/role
 read GET /approvals/api/detail
 read GET /approvals/api/list

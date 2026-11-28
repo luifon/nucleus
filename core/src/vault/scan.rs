@@ -53,6 +53,7 @@ impl VaultFile {
     /// nanosecond mtime.
     pub fn same_file(&self, id: &Ident) -> bool {
         id.kind == Kind::File
+            && id.links == 1
             && id.dev == self.dev
             && id.ino == self.ino
             && id.size == self.size
@@ -160,7 +161,7 @@ pub fn walk(root: &Path, ex: &Exclusions) -> Result<Walk> {
                         stack.push((raw_path, rel_path));
                     }
                 }
-                Kind::File => {
+                Kind::File if id.links == 1 => {
                     if ex.path_excluded(&rel) {
                         out.excluded_raw.push(raw_path.clone());
                         out.excluded.push(rel);
@@ -205,7 +206,7 @@ fn collect_excluded(root: &Root, raw_dir: &Path, rel_dir: &Path, out: &mut Vec<S
             }
             match id.kind {
                 Kind::Dir => stack.push((raw.join(&raw_name), rel.join(&name))),
-                Kind::File => out.push(rel.join(&name).to_string_lossy().replace('\\', "/")),
+                Kind::File if id.links == 1 => out.push(rel.join(&name).to_string_lossy().replace('\\', "/")),
                 _ => {}
             }
         }

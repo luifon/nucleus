@@ -609,7 +609,7 @@ async fn the_attention_ledger_is_readable_on_a_worker_and_after_takeover() {
     state::store_answer(q, &lq, &answer_now(q, &kd, "node-q", Some("node-q"), 4, &nodes)).unwrap();
     let db = crate::attention::open(q).await.unwrap();
     assert_eq!(crate::attention::listing(&db, false).await.unwrap().items[0].id, item.id);
-    assert_eq!(crate::attention::history(&db, &item.id).await.unwrap()["events"][0]["event_type"], "created");
+    assert_eq!(crate::attention::history(&db, &item.id).await.unwrap().events[0].event_type, "created");
 }
 
 #[tokio::test]
@@ -634,6 +634,9 @@ async fn attention_return_merges_independent_edits_and_records_the_replaced_valu
     let old = crate::attention::open(p).await.unwrap();
     let fields = json!({"expected_updated_at":item.updated_at, "status":"waiting", "urgent":true, "due_at":"2020-01-01"});
     crate::attention::edit(&old, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap();
+    // An older build could store an unpadded date in the return package.
+    sqlx::query("UPDATE attention_items SET due_at = ? WHERE id = ?")
+        .bind("2020-1-1").bind(&item.id).execute(&old).await.unwrap();
     old.close().await;
     pair.name_q(4);
 
@@ -658,10 +661,10 @@ async fn attention_return_merges_independent_edits_and_records_the_replaced_valu
     assert_eq!(items[0].due_at.as_deref(), Some("2020-01-01"));
     assert_eq!(items[0].planned_at.as_deref(), Some("2030-01-01"));
     let history = crate::attention::history(&primary, &item.id).await.unwrap();
-    let events = history["events"].as_array().unwrap();
+    let events = &history.events;
     assert_eq!(events.len(), 5);
-    let replacement = events.iter().find(|event| event["event_type"] == "replaced_by_return").unwrap();
-    assert_eq!(replacement["detail"]["status"], json!({"kept":"waiting","replaced":"in_progress"}));
+    let replacement = events.iter().find(|event| event.event_type == "replaced_by_return").unwrap();
+    assert_eq!(replacement.detail["status"], json!({"kept":"waiting","replaced":"in_progress"}));
     assert_eq!(scalar(&q.join("memory/swarm.db"), "SELECT COUNT(*) FROM held_records").await, 0);
 }
 
@@ -1654,7 +1657,7 @@ async fn attention_returns_canonicalize_existing_category_references_and_reuse_s
     assert_eq!(items.len(), 2);
     assert!(!items.iter().any(|row| row.id == shadow.id));
     assert!(items.iter().any(|row| row.id == item.id && row.category == "Follow Up"));
-    assert_eq!(crate::attention::history(&primary, &survivor.id).await.unwrap()["events"].as_array().unwrap().len(), 2);
+    assert_eq!(crate::attention::history(&primary, &survivor.id).await.unwrap().events.len(), 2);
 }
 
 #[tokio::test]
