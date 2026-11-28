@@ -1,0 +1,225 @@
+import { Fragment, useState, type FormEvent } from "react";
+import { ApiError } from "@/lib/api/client";
+import { editAttention, fileAttention, getAttention, getAttentionHistory } from "@/lib/api/home";
+import type { AttentionEdit } from "@/lib/api/generated/AttentionEdit";
+import type { AttentionHistory } from "@/lib/api/generated/AttentionHistory";
+import type { AttentionItem } from "@/lib/api/generated/AttentionItem";
+import { useFetch, usePollWhile } from "@/lib/hooks";
+import { color, dateInput, displayDate, palette, SourceError, Tile } from "./shared";
+
+type Mode = "Attention" | "By date" | "History";
+type Patch = Omit<AttentionEdit, "expected_updated_at">;
+const scheduleFields = [
+  ["planned_at", "Do on"],
+  ["deferred_until", "Snooze until"],
+  ["due_at", "Deadline"],
+] as const;
+
+export default function AttentionWidget({ filters, colors, timezone, refresh }: {
+  filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number;
+}) {
+  const queue = useFetch(getAttention, [refresh]);
+  usePollWhile(queue.refetch, true, 60_000);
+  const [mode, setMode] = useState<Mode>("Attention");
+  const [categories, setCategories] = useState(new Set(filters));
+  const [draft, setDraft] = useState<AttentionItem | null>(null);
+  const [filing, setFiling] = useState(false);
+  const [conflict, setConflict] = useState<string | null>(null);
+  const data = queue.data;
+  const rows = data ? (mode === "History" ? data.rows :
+    (mode === "By date" ? data.by_date : data.attention).map((index) => data.rows[index]))
+    .filter(({ item }) => !categories.size || categories.has(item.category)) : [];
+  const conflictMessage = "This task changed while you were editing. The latest version has been requested. Reopen the task to edit again.";
+
+  return <Tile title="What Needs Me" accent={palette[0]} kind="home-queue" actions={data &&
+    <div className="home-controls home-counts">
+      <span className="home-overdue">{data.overdue} overdue</span>
+      <span className="home-urgent">{data.urgent} urgent</span>
+    </div>}>
+    <SourceError error={queue.error} retained={!!data} />
+    {conflict && !rows.some(({ item }) => item.id === conflict) && <p className="home-warning" role="alert">{conflictMessage}</p>}
+    {queue.loading && <p className="home-muted">Loading tasks…</p>}
+    {data && <>
+      <div className="home-controls">
+        {(["Attention", "By date", "History"] as const).map((option) =>
+          <button key={option} aria-pressed={mode === option} onClick={() => setMode(option)}>{option}</button>)}
+        <button className="home-push" aria-expanded={filing} onClick={() => setFiling(!filing)}>+ File task</button>
+      </div>
+      {filing && <FileTask categories={data.categories} onClose={() => setFiling(false)} onSave={queue.refetch} />}
+      <details className="home-filters">
+        <summary>{categories.size ? `Categories (${categories.size})` : "All categories"}</summary>
+        <div className="home-controls">
+          {[...new Set([...data.categories, ...categories])].map((category) =>
+            <label key={category} style={{ color: colors[category] ?? color(category) }}>
+              <input type="checkbox" checked={categories.has(category)} onChange={(event) => {
+                const next = new Set(categories);
+                if (event.target.checked) next.add(category);
+                else next.delete(category);
+                setCategories(next);
+              }} />{category}
+            </label>)}
+          {!!categories.size && <button onClick={() => setCategories(new Set())}>Clear</button>}
+        </div>
+      </details>
+      <div className="home-scroll home-task-list" tabIndex={0} aria-label="Tasks">
+        {rows.length === 0 ? <p className="home-muted">No items in this view.</p> :
+          <table aria-label="What Needs Me">
+            <thead><tr>{["Task", "Category", "Do on", "Deadline"].map((heading) => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
+            <tbody>{rows.map(({ item, level, date }, index) =>
+              <Fragment key={item.id}>
+                {mode === "By date" && (index === 0 || date !== rows[index - 1].date) &&
+                  <tr><td className="home-muted home-date-group" colSpan={4}>{date ? displayDate(date, timezone) : "Unscheduled"}</td></tr>}
+                <tr>
+                  <td className="home-task-title">
+                    <button className="home-text-button" aria-expanded={draft?.id === item.id} onClick={() => {
+                      setConflict(null);
+                      setDraft(draft?.id === item.id ? null : item);
+                    }}>{item.title}</button>
+                    {mode === "History" && <small>{item.status.replaceAll("_", " ")}</small>}
+                  </td>
+                  <td style={{ color: colors[item.category] ?? color(item.category) }}>{item.category}</td>
+                  <td><TaskDate value={item.planned_at} label="Do on" timezone={timezone} /></td>
+                  <td><TaskDate value={item.due_at} label="Deadline" timezone={timezone} />
+                    {mode !== "History" && level !== "normal" && <small className={`home-${level}`}>{level === "overdue" ? "Overdue" : "Urgent"}</small>}
+                  </td>
+                </tr>
+                {conflict === item.id && <tr><td colSpan={4}><p className="home-warning" role="alert">{conflictMessage}</p></td></tr>}
+                {draft?.id === item.id && <tr><td className="home-edit-cell" colSpan={4}>
+                  <TaskEditor item={draft} timezone={timezone} onClose={() => setDraft(null)} onSave={queue.refetch} onConflict={() => {
+                    setConflict(item.id);
+                    setDraft(null);
+                    queue.refetch();
+                  }} />
+                </td></tr>}
+              </Fragment>)}</tbody>
+          </table>}
+      </div>
+    </>}
+  </Tile>;
+}
+
+function TaskDate({ value, label, timezone }: { value: string | null; label: string; timezone: string }) {
+  return value ? <time dateTime={value}><span className="home-date-label">{label} </span>{displayDate(value, timezone)}</time> : <span aria-label={`No ${label.toLowerCase()}`}>—</span>;
+}
+
+function FileTask({ categories, onClose, onSave }: { categories: string[]; onClose: () => void; onSave: () => void }) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [requestId] = useState(() => crypto.randomUUID());
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    setBusy(true);
+    setError(null);
+    try {
+      await fileAttention({
+        request_id: requestId, title: String(fields.get("title")), category: String(fields.get("category")),
+        description: String(fields.get("description") ?? "").trim() || null,
+        planned_at: String(fields.get("planned_at") ?? "") || null,
+        due_at: String(fields.get("due_at") ?? "") || null, urgent: fields.has("urgent"),
+      });
+      onSave();
+      onClose();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+      setBusy(false);
+    }
+  }
+  return <form className="home-form" aria-label="File task" onSubmit={submit}>
+    <fieldset disabled={busy}>
+      <div className="home-form-fields">
+        <label>Task title<input autoFocus name="title" required maxLength={300} /></label>
+        <label>Category<select name="category" required defaultValue={categories.length === 1 ? categories[0] : ""}>
+          <option value="" disabled>Choose category</option>
+          {categories.map((category) => <option key={category}>{category}</option>)}
+        </select></label>
+        <label className="home-wide">Description<textarea name="description" rows={2} /></label>
+        <label>Do on<input name="planned_at" type="date" /></label>
+        <label>Deadline<input name="due_at" type="date" /></label>
+        <label className="home-check"><input name="urgent" type="checkbox" /> Explicitly urgent</label>
+      </div>
+      {!categories.length && <p className="home-muted">Add an approved category with <code>nucleus needs-me category-add</code> before filing a task.</p>}
+      <SourceError error={error} />
+      <div className="home-controls"><button type="submit" disabled={!categories.length}>File task</button><button type="button" onClick={onClose}>Close</button></div>
+    </fieldset>
+  </form>;
+}
+
+function TaskEditor({ item, timezone, onClose, onSave, onConflict }: {
+  item: AttentionItem; timezone: string; onClose: () => void; onSave: () => void; onConflict: () => void;
+}) {
+  const [error, setError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [history, setHistory] = useState<AttentionHistory | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const done = ["completed", "cancelled"].includes(item.status);
+  const originalDate = (key: typeof scheduleFields[number][0]) => {
+    const value = item[key];
+    return value ? dateInput(value, timezone) : "";
+  };
+  async function save(patch: Patch) {
+    setBusy(true);
+    setError(null);
+    try {
+      await editAttention(item.id, { expected_updated_at: item.updated_at, ...patch });
+      onSave();
+      onClose();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) onConflict();
+      else setError(error instanceof Error ? error.message : String(error));
+      setBusy(false);
+    }
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const patch: Patch = {};
+    for (const [key] of scheduleFields) {
+      const value = String(fields.get(key) ?? "");
+      if (value !== originalDate(key)) patch[key] = value || null;
+    }
+    const urgent = fields.has("urgent");
+    if (urgent !== (item.priority === "urgent")) patch.urgent = urgent;
+    if (Object.keys(patch).length) void save(patch);
+    else onClose();
+  }
+  async function showHistory() {
+    setLoadingHistory(true);
+    setHistoryError(null);
+    try { setHistory(await getAttentionHistory(item.id)); }
+    catch (error) { setHistoryError(error instanceof Error ? error.message : String(error)); }
+    finally { setLoadingHistory(false); }
+  }
+  return <form className="home-form" onSubmit={submit} aria-label={`Edit ${item.title}`}>
+    <fieldset disabled={busy}>
+      {item.description && <p className="home-description">{item.description}</p>}
+      {item.source_url && /^https?:\/\//i.test(item.source_url) &&
+        <a className="home-link" href={item.source_url} target="_blank" rel="noopener noreferrer">Open source</a>}
+      <div className="home-form-fields">
+        {scheduleFields.map(([key, label]) => <label key={key}>{label}<input type="date" name={key} defaultValue={originalDate(key)} /></label>)}
+        <label className="home-check"><input type="checkbox" name="urgent" defaultChecked={item.priority === "urgent"} /> Explicitly urgent</label>
+      </div>
+      <SourceError error={error || historyError} />
+      <div className="home-controls">
+        <button type="submit">Save schedule</button>
+        {!done && <button type="button" onClick={() => void save({ status: "completed" })}>Mark done</button>}
+        {!done && <button type="button" onClick={() => setCancelling(true)}>Cancel task</button>}
+        {done && item.owner === "operator" && <button type="button" onClick={() => void save({ status: "open" })}>Reopen</button>}
+        {!history && <button type="button" disabled={loadingHistory} onClick={() => void showHistory()}>Show history</button>}
+        <button type="button" onClick={onClose}>Close</button>
+      </div>
+      {cancelling && <div className="home-controls">
+        <span>Cancel this task?</span>
+        <button type="button" onClick={() => void save({ status: "cancelled" })}>Confirm cancellation</button>
+        <button type="button" onClick={() => setCancelling(false)}>Keep task</button>
+      </div>}
+      {history && <ol className="home-history">{history.events.map((entry) => {
+        const detail = entry.detail as { summary?: unknown; status?: unknown } | null;
+        const summary = detail?.summary ?? detail?.status;
+        return <li key={entry.id}>{displayDate(entry.occurred_at, timezone)} · {typeof summary === "string" ? summary : entry.event_type}</li>;
+      })}</ol>}
+    </fieldset>
+  </form>;
+}

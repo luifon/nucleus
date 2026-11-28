@@ -13,3 +13,4 @@ pub mod skills;
 pub mod usage;
 pub mod vault_search;
 pub mod tasks;
+pub mod home;

@@ -1,0 +1,396 @@
+use super::{HomeConfig, Sources, WidgetId};
+use crate::vault::{access, exclude::Exclusions, fsx, note, scan};
+use anyhow::Result;
+use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
+use serde::Serialize;
+use serde_yaml::Value;
+use std::path::Path;
+use ts_rs::TS;
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct HomeNote {
+    pub title: String,
+    pub path: String,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct HomeProject {
+    pub note: HomeNote,
+    #[ts(type = "string")]
+    pub activity: DateTime<Utc>,
+    pub evidence: String,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct HomeArea {
+    pub title: String,
+    pub note: Option<HomeNote>,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct WellbeingPoint {
+    pub date: String,
+    pub ratings: [Option<f64>; 3],
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct VaultHome {
+    pub vault_name: String,
+    pub home_note: Option<HomeNote>,
+    pub study_note: Option<HomeNote>,
+    pub wellbeing_note: Option<HomeNote>,
+    pub projects: Vec<HomeProject>,
+    pub areas: Vec<HomeArea>,
+    pub recent: Vec<HomeNote>,
+    pub wellbeing_start: String,
+    pub wellbeing: Vec<WellbeingPoint>,
+}
+
+fn metadata(text: &str) -> Value {
+    note::split_frontmatter(text)
+        .0
+        .and_then(|yaml| serde_yaml::from_str(yaml).ok())
+        .unwrap_or_default()
+}
+
+fn stem(path: &str) -> &str {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches(".md")
+}
+
+fn title(path: &str, frontmatter: &Value) -> String {
+    frontmatter["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| stem(path).replace(['-', '_'], " "))
+}
+
+fn public_metadata(
+    walk: &scan::Walk,
+    exclusions: &Exclusions,
+    file: &scan::VaultFile,
+) -> Option<Value> {
+    let text = walk.read_note(file).ok()??;
+    (!exclusions.content_excluded(&text)).then(|| metadata(&text))
+}
+
+fn visible_path(path: &str) -> bool {
+    path.split('/').all(|part| !part.starts_with(['_', '.']))
+}
+
+fn direct_hub<'a>(
+    files: &'a [&scan::VaultFile],
+    folder: &str,
+    names: &[&str],
+    generic: &[&str],
+) -> impl Iterator<Item = &'a scan::VaultFile> + 'a {
+    let prefix = format!("{folder}/");
+    let names = names
+        .iter()
+        .chain(generic)
+        .map(|name| name.to_lowercase())
+        .collect::<Vec<_>>();
+    names.into_iter().flat_map(move |name| {
+        let prefix = prefix.clone();
+        files.iter().copied().filter(move |file| {
+            file.rel
+                .strip_prefix(&prefix)
+                .is_some_and(|rel| !rel.contains('/'))
+                && stem(&file.rel).to_lowercase() == name
+        })
+    })
+}
+
+fn folder_names(walk: &scan::Walk, bucket: &str, exclusions: &Exclusions) -> Vec<String> {
+    let Ok(entries) = walk.root.open_dir(Path::new(bucket)).and_then(fsx::list) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .into_iter()
+        .filter_map(|(name, info)| {
+            let name = name.into_string().ok()?;
+            (info.kind == fsx::Kind::Dir
+                && !name.starts_with('.')
+                && !exclusions.path_excluded(&format!("{bucket}/{name}")))
+            .then_some(name)
+        })
+        .collect();
+    names.sort_by_cached_key(|name| name.to_lowercase());
+    names
+}
+
+pub async fn vault_home(
+    root: &Path,
+    workspace: &Path,
+    sources: &Sources,
+    config: &HomeConfig,
+    now: DateTime<Utc>,
+    today: NaiveDate,
+) -> Result<VaultHome> {
+    let root = root.to_owned();
+    let workspace = workspace.to_owned();
+    let config = config.clone();
+    let sources = sources.clone();
+    let (mut data, repos) = tokio::task::spawn_blocking(move || {
+        read_vault(&root, &workspace, &sources, &config, today)
+    })
+    .await??;
+    let mut repos = repos
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    for project in &mut data.projects {
+        if let Some(repo) = repos.remove(&project.note.path) {
+            let mut command = tokio::process::Command::new("/usr/bin/git");
+            command
+                .arg("-C")
+                .arg(repo)
+                .args(["log", "-1", "--format=%ct%n%s"]);
+            if let Ok(bytes) = super::command_output(&mut command, 10).await {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some((seconds, summary)) = text.trim().split_once('\n') {
+                    if let Some(at) = seconds
+                        .parse()
+                        .ok()
+                        .and_then(|s| DateTime::from_timestamp(s, 0))
+                    {
+                        if at > project.activity {
+                            project.activity = at;
+                            project.evidence = format!("Repo · {summary}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    data.projects
+        .retain(|project| project.activity >= now - TimeDelta::days(14));
+    data.projects
+        .sort_by_key(|project| std::cmp::Reverse(project.activity));
+    Ok(data)
+}
+
+type ProjectRepos = Vec<(String, std::path::PathBuf)>;
+
+fn read_vault(
+    root: &Path,
+    workspace: &Path,
+    sources: &Sources,
+    config: &HomeConfig,
+    today: NaiveDate,
+) -> Result<(VaultHome, ProjectRepos)> {
+    let exclusions = Exclusions::load(workspace)?;
+    let open = |path: &str| {
+        access::open_note(root, &exclusions, path)
+            .ok()
+            .map(|note| HomeNote {
+                title: title(path, &metadata(&note.text)),
+                path: path.to_owned(),
+            })
+    };
+    let start = today
+        .checked_sub_days(Days::new(29))
+        .unwrap_or(today)
+        .to_string();
+    let end = today.to_string();
+    let mut data = VaultHome {
+        vault_name: root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        home_note: open("Home.md"),
+        study_note: sources
+            .study_note
+            .as_deref()
+            .filter(|_| config.has(WidgetId::StudyProgress))
+            .and_then(open),
+        wellbeing_note: sources
+            .wellbeing_note
+            .as_deref()
+            .filter(|_| config.has(WidgetId::Wellbeing))
+            .and_then(open),
+        projects: vec![],
+        areas: vec![],
+        recent: vec![],
+        wellbeing_start: start.clone(),
+        wellbeing: vec![],
+    };
+    let mut repos = Vec::new();
+    if ![
+        WidgetId::Projects,
+        WidgetId::Areas,
+        WidgetId::RecentNotes,
+        WidgetId::Wellbeing,
+    ]
+    .into_iter()
+    .any(|id| config.has(id))
+    {
+        return Ok((data, repos));
+    }
+    let walk = scan::walk(root, &exclusions)?;
+    let files: Vec<_> = walk
+        .files
+        .iter()
+        .filter(|file| file.is_markdown())
+        .collect();
+    for widget in &config.widgets {
+        let includes = |name: &str| {
+            widget.filters.is_empty() || widget.filters.iter().any(|value| value == name)
+        };
+        match widget.id {
+            WidgetId::Projects => {
+                for name in folder_names(&walk, "3-Projects", &exclusions)
+                    .into_iter()
+                    .filter(|name| includes(name))
+                {
+                    let folder = format!("3-Projects/{name}");
+                    let prefix = format!("{folder}/");
+                    let project_files: Vec<_> = files
+                        .iter()
+                        .copied()
+                        .filter(|file| file.rel.strip_prefix(&prefix).is_some_and(visible_path))
+                        .collect();
+                    let Some((hub, frontmatter)) =
+                        direct_hub(&project_files, &folder, &[&name], &["index", "readme"])
+                            .find_map(|hub| {
+                                public_metadata(&walk, &exclusions, hub).map(|fm| (hub, fm))
+                            })
+                    else {
+                        continue;
+                    };
+                    let mut newest = project_files.clone();
+                    newest.sort_by_key(|file| std::cmp::Reverse(file.mtime_ns));
+                    let (latest, fm) = newest
+                        .into_iter()
+                        .find_map(|file| {
+                            public_metadata(&walk, &exclusions, file).map(|fm| (file, fm))
+                        })
+                        .unwrap_or((hub, frontmatter.clone()));
+                    let Some(activity) = DateTime::from_timestamp(latest.mtime, 0) else {
+                        continue;
+                    };
+                    if let Some(repo) = sources.project_repos.get(&name) {
+                        let repo = crate::config::expand_home(&repo.to_string_lossy());
+                        if repo.join(".git").exists() {
+                            repos.push((hub.rel.clone(), repo));
+                        }
+                    }
+                    data.projects.push(HomeProject {
+                        note: HomeNote {
+                            title: if ["index", "readme"]
+                                .iter()
+                                .any(|n| stem(&hub.rel).eq_ignore_ascii_case(n))
+                            {
+                                name.replace('-', " ")
+                            } else {
+                                title(&hub.rel, &frontmatter)
+                            },
+                            path: hub.rel.clone(),
+                        },
+                        activity,
+                        evidence: format!("Vault · {}", title(&latest.rel, &fm)),
+                    });
+                }
+            }
+            WidgetId::Areas => {
+                for name in folder_names(&walk, "4-Areas", &exclusions)
+                    .into_iter()
+                    .filter(|name| includes(name))
+                {
+                    let folder = format!("4-Areas/{name}");
+                    let hub = direct_hub(
+                        &files,
+                        &folder,
+                        &[&name, &format!("{name}-overview")],
+                        &["index", "readme", "overview"],
+                    )
+                    .find_map(|file| {
+                        public_metadata(&walk, &exclusions, file).map(|_| HomeNote {
+                            path: file.rel.clone(),
+                            title: name.replace('-', " "),
+                        })
+                    });
+                    data.areas.push(HomeArea {
+                        title: name.replace('-', " "),
+                        note: hub,
+                    });
+                }
+            }
+            WidgetId::RecentNotes => {
+                let mut recent: Vec<_> = files
+                    .iter()
+                    .copied()
+                    .filter(|file| {
+                        let bucket = crate::vault::bucket_of(&file.rel);
+                        matches!(bucket.as_bytes(), [b'0'..=b'6', b'-', ..])
+                            && includes(bucket)
+                            && visible_path(&file.rel)
+                            && !file.rel.split('/').any(|part| {
+                                ["documents", "companies"]
+                                    .iter()
+                                    .any(|excluded| part.eq_ignore_ascii_case(excluded))
+                            })
+                    })
+                    .collect();
+                recent.sort_by_key(|file| std::cmp::Reverse(file.mtime_ns));
+                data.recent = recent
+                    .into_iter()
+                    .filter_map(|file| {
+                        let fm = public_metadata(&walk, &exclusions, file)?;
+                        Some(HomeNote {
+                            title: title(&file.rel, &fm),
+                            path: file.rel.clone(),
+                        })
+                    })
+                    .take(18)
+                    .collect();
+            }
+            WidgetId::Wellbeing => {
+                let Some(dir) = sources.wellbeing_dir.as_deref() else {
+                    continue;
+                };
+                let prefix = format!("{}/", dir.trim_end_matches('/'));
+                for file in &files {
+                    let Some(date) = file
+                        .rel
+                        .strip_prefix(&prefix)
+                        .and_then(|path| path.strip_suffix(".md"))
+                    else {
+                        continue;
+                    };
+                    if date.len() != 10
+                        || date < start.as_str()
+                        || date > end.as_str()
+                        || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err()
+                    {
+                        continue;
+                    }
+                    let Some(fm) = public_metadata(&walk, &exclusions, file) else {
+                        continue;
+                    };
+                    let ratings = ["mental", "physical", "spiritual"].map(|name| {
+                        fm[name]
+                            .as_f64()
+                            .filter(|value| (1.0..=5.0).contains(value))
+                    });
+                    if ratings.iter().any(Option::is_some) {
+                        data.wellbeing.push(WellbeingPoint {
+                            date: date.to_owned(),
+                            ratings,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((data, repos))
+}

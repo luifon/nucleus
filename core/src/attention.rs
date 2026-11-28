@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS attention_events (
 CREATE INDEX IF NOT EXISTS attention_history ON attention_events(item_id, occurred_at);
 ";
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow, Serialize, ts_rs::TS)]
+#[ts(export, rename = "AttentionItem")]
 pub struct Item {
     pub id: String,
     pub category: String,
@@ -85,18 +86,21 @@ pub struct NewItem {
     pub urgent: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ts_rs::TS)]
+#[ts(export, rename = "AttentionEdit")]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     pub expected_updated_at: String,
     // Missing means preserve. Explicit null clears a date.
-    #[serde(default)]
-    pub planned_at: Value,
-    #[serde(default)]
-    pub deferred_until: Value,
-    #[serde(default)]
-    pub due_at: Value,
+    #[ts(optional = nullable)]
+    pub planned_at: Option<String>,
+    #[ts(optional = nullable)]
+    pub deferred_until: Option<String>,
+    #[ts(optional = nullable)]
+    pub due_at: Option<String>,
+    #[ts(optional)]
     pub status: Option<String>,
+    #[ts(optional)]
     pub urgent: Option<bool>,
 }
 
@@ -187,7 +191,25 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
     Ok(Listing { categories, items })
 }
 
-pub async fn history(db: &SqlitePool, id: &str) -> Result<Value> {
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AttentionHistory {
+    #[ts(type = "unknown")]
+    pub original: Option<Value>,
+    pub events: Vec<AttentionEvent>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct AttentionEvent {
+    pub id: String,
+    pub event_type: String,
+    pub occurred_at: String,
+    #[ts(type = "unknown")]
+    pub detail: Value,
+}
+
+pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
     let original: Option<String> =
         sqlx::query_scalar("SELECT source_record FROM attention_items WHERE id=?")
             .bind(id)
@@ -204,16 +226,15 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<Value> {
     let events = rows
         .into_iter()
         .map(|(id, event_type, occurred_at, detail)| {
-            Ok(serde_json::json!({
-                "id": id, "event_type": event_type, "occurred_at": occurred_at,
-                "detail": serde_json::from_str::<Value>(&detail)?,
-            }))
+            Ok(AttentionEvent {
+                id, event_type, occurred_at, detail: serde_json::from_str(&detail)?,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(serde_json::json!({
-        "original": original.as_deref().map(serde_json::from_str::<Value>).transpose()?,
-        "events": events,
-    }))
+    Ok(AttentionHistory {
+        original: original.as_deref().map(serde_json::from_str).transpose()?,
+        events,
+    })
 }
 
 pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
@@ -258,6 +279,10 @@ pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
     Ok(item)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("task changed; reload it before editing")]
+pub struct Conflict;
+
 pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Result<Item> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let previous: Item = sqlx::query_as("SELECT * FROM attention_items WHERE id=?")
@@ -265,10 +290,9 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
         .fetch_one(&mut *tx)
         .await
         .context("task not found")?;
-    ensure!(
-        previous.updated_at == input.expected_updated_at,
-        "task changed; reload it before editing"
-    );
+    if previous.updated_at != input.expected_updated_at {
+        return Err(Conflict.into());
+    }
     let status = input.status.as_deref().unwrap_or(&previous.status);
     ensure!(
         matches!(
@@ -291,17 +315,13 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
     fn changed_date<'a>(
         key: &str,
         fields: &Value,
-        proposed: &'a Value,
+        proposed: &'a Option<String>,
         old: &'a Option<String>,
     ) -> Result<Option<&'a str>> {
         if fields.get(key).is_none() {
             return Ok(old.as_deref());
         }
-        ensure!(
-            proposed.is_null() || proposed.is_string(),
-            "{key} must be a date or null"
-        );
-        date(proposed.as_str())
+        date(proposed.as_deref())
     }
     let item = sqlx::query_as(
         "UPDATE attention_items SET status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=? WHERE id=? RETURNING *")

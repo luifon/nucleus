@@ -1,0 +1,106 @@
+import { useRef, useState } from "react";
+import { getHomeCalendar } from "@/lib/api/home";
+import type { CalendarEvent } from "@/lib/api/generated/CalendarEvent";
+import { useFetch, usePollWhile } from "@/lib/hooks";
+import { color, dateInput, displayDate, palette, SourceError, Tile } from "./shared";
+
+function periodKey(day: string, monthly: boolean) {
+  const date = new Date(`${day}T00:00:00Z`);
+  if (monthly) date.setUTCDate(1);
+  else date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
+  return date.toISOString().slice(0, 10);
+}
+
+export default function CalendarWidget({ filters, colors, timezone, refresh }: {
+  filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number;
+}) {
+  const today = () => dateInput(new Date().toISOString(), timezone);
+  const [day, setDay] = useState(today);
+  const [monthly, setMonthly] = useState(false);
+  const [selected, setSelected] = useState("");
+  const [eventIndex, setEventIndex] = useState<number | null>(null);
+  const key = periodKey(day, monthly);
+  const cache = useRef(new Map<string, Awaited<ReturnType<typeof getHomeCalendar>>>());
+  const period = monthly ? "month" : "week";
+  const cacheKey = `${period}:${key}`;
+  const state = useFetch(async (signal) => {
+    const feed = await getHomeCalendar(key, period, signal);
+    if (!signal?.aborted) {
+      cache.current.delete(cacheKey);
+      cache.current.set(cacheKey, feed);
+      if (cache.current.size > 8) cache.current.delete(cache.current.keys().next().value!);
+    }
+    return feed;
+  }, [cacheKey, refresh]);
+  usePollWhile(state.refetch, true, 60_000);
+  const feed = cache.current.get(cacheKey);
+  const tintFor = (name: string) => colors[name] ?? color(name);
+  const choices = (feed?.calendars ?? []).filter((name) => !filters.length || filters.includes(name));
+  const visible = (event: CalendarEvent) => choices.includes(event.calendar) && (!selected || selected === event.calendar);
+  const events = feed?.days.find((entry) => entry.date === day)?.events.filter((index) => visible(feed.events[index])) ?? [];
+  const time = (date: string) => displayDate(date, timezone, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  function goTo(value: string) { setDay(value); setEventIndex(null); }
+  function move(direction: number) {
+    const date = new Date(`${day}T00:00:00Z`);
+    if (monthly) {
+      date.setUTCDate(1);
+      date.setUTCMonth(date.getUTCMonth() + direction);
+    } else date.setUTCDate(date.getUTCDate() + 7 * direction);
+    goTo(date.toISOString().slice(0, 10));
+  }
+  return <Tile title="Calendars" accent={palette[1]} kind="home-calendar" actions={
+    <div className="home-controls home-calendar-actions">
+      <select aria-label="Filter calendars" value={selected} style={selected ? { color: tintFor(selected) } : undefined} onChange={(event) => {
+        setSelected(event.target.value);
+        setEventIndex(null);
+      }}>
+        <option value="">All calendars</option>
+        {choices.map((name) => <option key={name} value={name}>{name}</option>)}
+      </select>
+      <button onClick={() => { setMonthly(!monthly); setEventIndex(null); }}>{monthly ? "Week" : "Month"}</button>
+    </div>
+  }>
+    <SourceError error={state.error} retained={!!feed} />
+    <div className="home-controls">
+      <button aria-label="Previous period" onClick={() => move(-1)}>‹</button>
+      <span>{displayDate(day, timezone, { month: "short", year: "numeric" })}</span>
+      <button aria-label="Next period" onClick={() => move(1)}>›</button>
+      <button onClick={() => goTo(today())}>Today</button>
+    </div>
+    <div className="home-calendar-grid">
+      {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => <span key={name}>{name}</span>)}
+      {feed?.days.map((entry) => {
+        const calendars = new Set(entry.events.map((index) => feed.events[index]).filter(visible).map(({ calendar }) => calendar));
+        const label = displayDate(entry.date, timezone, { weekday: "long", month: "long", day: "numeric" });
+        return <button className={monthly && entry.date.slice(0, 7) !== day.slice(0, 7) ? "home-outside-month" : ""}
+          key={entry.date} aria-pressed={day === entry.date} aria-label={calendars.size ? `${label}, has events` : label}
+          onClick={() => goTo(entry.date)}>
+          {Number(entry.date.slice(-2))}
+          <span className="home-markers" aria-hidden="true">
+            {[...calendars].map((name) => <span key={name} style={{ background: tintFor(name) }} />)}
+          </span>
+        </button>;
+      })}
+    </div>
+    <h3>{displayDate(day, timezone, { weekday: "long", day: "numeric", month: "short" })}</h3>
+    <div className="home-scroll home-agenda" tabIndex={0} aria-label="Meetings">
+      {!events.length && <p className="home-muted">{feed ? "No meetings for this day." : state.error ? "Calendar data unavailable." : "Loading calendar…"}</p>}
+      {feed && events.map((index) => {
+        const event = feed.events[index];
+        const tint = tintFor(event.calendar);
+        return <div key={index} className="home-event">
+          <button className="home-text-button" aria-expanded={eventIndex === index}
+            onClick={() => setEventIndex(eventIndex === index ? null : index)}>
+            <span style={{ color: tint }}>{event.allDay ? "All day" : time(event.start)}</span>
+            <span>{event.title}</span>
+            <small style={{ color: tint }} title={event.calendar}>{event.calendar}</small>
+          </button>
+          {eventIndex === index && <div className="home-event-detail">
+            <span>{event.allDay ? "All day" : `${displayDate(event.start, timezone)} ${time(event.start)} – ${displayDate(event.end, timezone)} ${time(event.end)}`}</span>
+            {event.location && <span>{event.location}</span>}
+          </div>}
+        </div>;
+      })}
+    </div>
+  </Tile>;
+}

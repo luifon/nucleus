@@ -1,0 +1,44 @@
+import type { CSSProperties, ReactNode } from "react";
+import type { HomeNote } from "@/lib/api/generated/HomeNote";
+
+export const palette = ["#ffca68", "#62dcff", "#c794ff", "#73e9ac", "#ff91bf", "#89aaff", "#ffad72"];
+
+export function color(name: string) {
+  return palette[Array.from(name).reduce((sum, char) => sum + (char.codePointAt(0) ?? 0), 0) % palette.length];
+}
+
+export function Tile({ title, accent, kind, actions, children }: {
+  title: string; accent: string; kind?: string; actions?: ReactNode; children: ReactNode;
+}) {
+  return <section className={`home-tile ${kind ?? ""}`} style={{ "--home-accent": accent } as CSSProperties} aria-label={title}>
+    <header><h2>{title}</h2>{actions}</header>
+    <div className="home-tile-body">{children}</div>
+  </section>;
+}
+
+export function SourceError({ error, retained }: { error: string | null; retained?: boolean }) {
+  if (!error) return null;
+  return <p className="home-warning" role="status">{error}{retained && " Showing the last successful refresh."}</p>;
+}
+
+export function NoteLink({ note, vault, label }: { note: HomeNote; vault: string; label?: string }) {
+  const url = new URLSearchParams({ vault, file: note.path.replace(/\.md$/i, "") });
+  return <a className="home-link" href={`obsidian://open?${url}`}>{label ?? note.title}</a>;
+}
+
+const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
+const shortDate = { month: "short", day: "numeric" } as const;
+
+export function displayDate(value: string, timezone: string, options: Intl.DateTimeFormatOptions = shortDate) {
+  const isDay = dateOnly.test(value);
+  return new Intl.DateTimeFormat(undefined, { ...options, timeZone: isDay ? "UTC" : timezone })
+    .format(new Date(isDay ? `${value}T00:00:00Z` : value));
+}
+
+export function dateInput(value: string, timezone: string) {
+  if (dateOnly.test(value)) return value;
+  const parts = new Intl.DateTimeFormat("en", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date(value));
+  return ["year", "month", "day"].map((key) => parts.find((part) => part.type === key)?.value).join("-");
+}
