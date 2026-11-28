@@ -43,6 +43,7 @@ pub const STORES: &[Store] = &[
     // The control plane's state: written by the control jobs, the bots and
     // the operator's commands on the primary.
     shared("memory/agent_messages.db"),
+    shared("memory/attention.db"),
     shared("memory/chat.db"),
     shared("memory/chore_state.db"),
     shared("memory/discord.db"),

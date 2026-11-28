@@ -1984,6 +1984,7 @@ async fn apply_record(ws: &Path, rec: &ChangeRecord, rule: Rule) -> std::result:
         return a.apply(ws, rec, rule).await;
     }
     match rec.db.as_str() {
+        "attention.db" => crate::attention::apply_change(ws, rec, rule).await,
         "tasks.db" => crate::tasks::apply_change(ws, rec, rule).await,
         "whatsapp.db" => crate::whatsapp_queue::apply_change(ws, rec, rule).await,
         "agent_messages.db" => crate::agent_msg::apply_change(ws, rec, rule).await,
@@ -2298,6 +2299,7 @@ pub async fn apply_with_floor(
                 || (rec.db == "whatsapp.db" && rec.table == "pending_plans"
                     && was == Some("expired") && matches!(next, Some("applied" | "partial"))))
     };
+    let mut matched_key = None;
     let mut r: std::result::Result<Applied, String> = async {
         // The existing row, by the record's key (or by every column when the
         // key is the rowid, which differs between nodes).
@@ -2312,6 +2314,38 @@ pub async fn apply_with_floor(
         if rule == Rule::Exact {
             let effective=rec.after.as_ref().map(|after| {let mut row=existing.clone().unwrap_or_default();row.extend(after.clone());row});
             floor(existing.as_ref(),effective.as_ref())?;
+        }
+        if let Rule::Versioned(columns) = rule {
+            let version = after.get("version").and_then(Value::as_i64)
+                .filter(|version| *version > 0).ok_or("invalid item version")?;
+            let natural: Option<Vec<_>> = columns.iter().map(|column| {
+                let value = after.get(*column).filter(|value| !value.is_null())?;
+                Some((column.to_string(), value.clone()))
+            }).collect();
+            let natural_match = match natural {
+                Some(key) => select_row(&mut conn, &rec.table, &key).await.map_err(err)?,
+                None => None,
+            };
+            if let Some(row) = natural_match.or(existing) {
+                if columns.iter().any(|column| row.get(*column) != after.get(*column)) {
+                    return Err("the item's source identity changed".into());
+                }
+                let key: Map<_, _> = pk.iter().filter_map(|column| {
+                    row.get(&column.0).cloned().map(|value| (column.0.clone(), value))
+                }).collect();
+                matched_key = Some(key.clone());
+                if row.get("version").and_then(Value::as_i64).is_some_and(|current| version > current) {
+                    update_row(&mut conn, &rec.table, &after, &names, &key.into_iter().collect::<Vec<_>>())
+                        .await.map_err(err)?;
+                    return Ok(Applied::Applied);
+                }
+                return Ok(Applied::Already);
+            }
+            if identity || rec.op != Op::Insert {
+                return Ok(Applied::Already);
+            }
+            insert_row(&mut conn, &rec.table, &after, &names, None).await.map_err(err)?;
+            return Ok(Applied::Applied);
         }
         // A row whose origin is this node, or one applied here before from
         // the same origin, is that row (H5): never a new row; the rule
@@ -2484,20 +2518,22 @@ pub async fn apply_with_floor(
     .await;
     // Natural-key matches also return the actual integer key and retain an
     // alias for the incoming origin, in this same transaction (F4).
-    let mut matched_key = None;
     if r.is_ok() {
         if let Rule::KeptBy(columns) = rule {
             let after = rec.after.as_ref().cloned().unwrap_or_default();
             let natural: Vec<_> = columns.iter().map(|c| (c.to_string(), after.get(*c).cloned().unwrap_or(Value::Null))).collect();
             if let Some(row) = select_row(&mut conn, &rec.table, &natural).await.map_err(err)? {
                 let key: Map<_,_> = pk.iter().filter_map(|c| row.get(&c.0).cloned().map(|v| (c.0.clone(),v))).collect();
-                if pk.len() == 1 {
-                    let column = &pk[0].0;
-                    if let (Some(old),Some(new)) = (rec.origin.as_ref().and_then(|o|o.key.get(column)).or_else(||rec.key.get(column)), key.get(column)) {
-                        if old != new { r = Ok(Applied::NewId { old:value_text(old), new:value_text(new) }); }
-                    }
-                }
                 matched_key = Some(key);
+            }
+        }
+    }
+    if let (Ok(_), Some(key), [column]) = (&r, &matched_key, pk.as_slice()) {
+        let name = &column.0;
+        let old = rec.origin.as_ref().and_then(|origin| origin.key.get(name)).or_else(|| rec.key.get(name));
+        if let (Some(old), Some(new)) = (old, key.get(name)) {
+            if old != new {
+                r = Ok(Applied::NewId { old: value_text(old), new: value_text(new) });
             }
         }
     }

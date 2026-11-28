@@ -66,6 +66,10 @@ const IN_PROGRESS: &str = "in-progress";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Command {
+    AttentionAdd,
+    AttentionEdit,
+    AttentionCategoryAdd,
+    AttentionImport,
     RemindersAdd,
     RemindersSetCondition,
     RemindersSetFallback,
@@ -106,6 +110,7 @@ impl Command {
     pub fn list_command(&self) -> &'static str {
         use Command::*;
         match self {
+            AttentionAdd | AttentionEdit | AttentionCategoryAdd | AttentionImport => "nucleus needs-me list",
             RemindersAdd | RemindersSetCondition | RemindersSetFallback | RemindersSetTitle | RemindersCancel | RemindersPause | RemindersResume => "nucleus reminders list",
             TasksStart | TasksCancel => "nucleus tasks list",
             WorkStart | WorkReply | WorkApprovePlan | WorkCancel | WorkRetry | WorkRelease => "nucleus work list",
@@ -156,6 +161,12 @@ const CHECKOUT: &str = "works on a checkout of this machine and its knowledge fi
 /// Every subcommand of every family that writes a shared database. A test
 /// walks each family's command tree and fails on a subcommand not listed.
 pub const TABLE: &[Entry] = &[
+    fwd("needs-me", &["add"], Command::AttentionAdd),
+    fwd("needs-me", &["edit"], Command::AttentionEdit),
+    fwd("needs-me", &["category-add"], Command::AttentionCategoryAdd),
+    fwd("needs-me", &["import"], Command::AttentionImport),
+    local("needs-me", &["list"]),
+    local("needs-me", &["history"]),
     fwd("reminders", &["add"], Command::RemindersAdd),
     refused(
         "reminders",
@@ -258,6 +269,7 @@ pub const TABLE: &[Entry] = &[
 /// The families of [`TABLE`], each with the shared database its reading
 /// subcommands show (named in the replica line).
 pub const FAMILIES: &[(&str, &str)] = &[
+    ("needs-me", "attention.db"),
     ("reminders", "reminders.db"),
     ("tasks", "tasks.db"),
     ("work", "work.db"),
@@ -424,7 +436,7 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
     if let Some(why) = not_forwarded_role(&caller.role) {
         return Err(why.into());
     }
-    if p.raw("workspace_root").is_some() {
+    if p.raw("workspace_root").is_some() || (e.family == "needs-me" && p.raw("workspace").is_some()) {
         return Err("--workspace-root names a folder of this machine; a forwarded command runs in the primary's workspace".into());
     }
     if p.raw("brief_file").is_some() {
@@ -462,7 +474,7 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
     if dashes > 1 {
         return Err("only one argument may read standard input".into());
     }
-    Ok(dashes == 1)
+    Ok(dashes == 1 || matches!(cmd, Command::AttentionAdd | Command::AttentionEdit | Command::AttentionImport))
 }
 
 // ── the wire ─────────────────────────────────────────────────────────────

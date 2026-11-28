@@ -11,6 +11,7 @@ mod agents_more;
 pub mod engineers;
 pub mod areas;
 pub mod broker;
+pub mod attention;
 pub mod events;
 pub mod instance;
 pub mod intake;

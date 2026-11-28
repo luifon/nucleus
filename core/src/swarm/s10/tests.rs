@@ -528,6 +528,103 @@ fn direct(pair: &Pair) -> Direct {
     Direct { primaries: vec![("node-q".into(), pair.q.path().to_path_buf())], lose: Mutex::new(0), lose_completion: Mutex::new(false), sent: Mutex::new(vec![]) }
 }
 
+async fn file_attention_item(db: &sqlx::SqlitePool) -> crate::attention::Item {
+    crate::attention::add_category(db, "General").await.unwrap();
+    let input = serde_json::from_value(json!({
+        "category":"General", "title":"Example action", "source":"fixture", "source_key":"record-1"
+    })).unwrap();
+    crate::attention::add(db, input).await.unwrap()
+}
+
+async fn edit_attention_item(db: &sqlx::SqlitePool, item: &crate::attention::Item, status: &str) -> crate::attention::Item {
+    let fields = json!({"expected_updated_at":item.updated_at, "status":status});
+    crate::attention::edit(db, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_attention_ledger_is_readable_on_a_worker_and_after_takeover() {
+    struct Transfer(PathBuf);
+    #[async_trait::async_trait]
+    impl super::receive::ReplicaSide for Transfer {
+        async fn run(&self, _db: &str, staging: &Path, _limit: Duration) -> anyhow::Result<()> {
+            std::fs::copy(&self.0, staging)?;
+            Ok(())
+        }
+    }
+    let (kd, _) = key();
+    let (p, kp) = node_ws("node-p", &kd, 5);
+    let (q, kq) = node_ws("node-q", &kd, 5);
+    let nodes = [("node-p", &kp), ("node-q", &kq)];
+    let p = p.path();
+    let q = q.path();
+    let lp = Local::load(p).unwrap();
+    let lq = Local::load(q).unwrap();
+    state::store_answer(p, &lp, &answer_now(p, &kd, "node-p", Some("node-p"), 3, &nodes)).unwrap();
+    state::store_answer(q, &lq, &answer_now(q, &kd, "node-q", Some("node-p"), 3, &nodes)).unwrap();
+
+    let db = crate::attention::open(p).await.unwrap();
+    let item = file_attention_item(&db).await;
+    db.close().await;
+    let replica = p.join("memory/attention.db");
+    super::clone::fold_log(&replica).await.unwrap();
+    let hash = super::receive::content_sha256(&replica).unwrap();
+    let incoming = super::receive::Incoming {
+        db: "attention.db", sender: "node-p", term: 3, sha256: &hash,
+        limit: Duration::from_secs(10), into_compare: false,
+    };
+    super::receive::receive(q, &lq, &SystemClock, &incoming, &Transfer(replica), &state::NoStop).await.unwrap();
+    let worker = crate::attention::open(q).await.unwrap();
+    assert_eq!(crate::attention::listing(&worker, false).await.unwrap().items[0].id, item.id);
+    assert!(crate::attention::add_category(&worker, "Worker write").await.is_err());
+    worker.close().await;
+
+    state::store_answer(q, &lq, &answer_now(q, &kd, "node-q", Some("node-q"), 4, &nodes)).unwrap();
+    let db = crate::attention::open(q).await.unwrap();
+    assert_eq!(crate::attention::listing(&db, false).await.unwrap().items[0].id, item.id);
+    assert_eq!(crate::attention::history(&db, &item.id).await.unwrap()["events"][0]["event_type"], "created");
+}
+
+#[tokio::test]
+async fn a_returning_attention_edit_keeps_the_newer_primary_item_and_appends_its_event() {
+    let pair = Pair::new(50).await;
+    let p = pair.p.path();
+    let q = pair.q.path();
+    let primary = crate::attention::open(q).await.unwrap();
+    let item = file_attention_item(&primary).await;
+    primary.close().await;
+    let primary_path = q.join("memory/attention.db");
+    super::clone::fold_log(&primary_path).await.unwrap();
+    let kept = p.join(super::clone::SENT_DIR).join("node-q/attention.db");
+    std::fs::copy(&primary_path, &kept).unwrap();
+    std::fs::copy(&primary_path, p.join("memory/attention.db")).unwrap();
+    record_take_over(q);
+
+    role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-p"), 3, &pair.nodes())).unwrap();
+    let old = crate::attention::open(p).await.unwrap();
+    edit_attention_item(&old, &item, "waiting").await;
+    old.close().await;
+    pair.name_q(4);
+
+    let primary = crate::attention::open(q).await.unwrap();
+    let second = edit_attention_item(&primary, &item, "in_progress").await;
+    edit_attention_item(&primary, &second, "completed").await;
+    primary.close().await;
+
+    let sender = direct(&pair);
+    let mut ended = false;
+    for _ in 0..5 {
+        if changes::step(p, &pair.p_local(), &sender, 100).await.unwrap() == Stepped::Ended {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended);
+    let primary = crate::attention::open(q).await.unwrap();
+    assert_eq!(crate::attention::listing(&primary, true).await.unwrap().items[0].status, "completed");
+    assert_eq!(crate::attention::history(&primary, &item.id).await.unwrap()["events"].as_array().unwrap().len(), 4);
+    assert_eq!(scalar(&q.join("memory/swarm.db"), "SELECT COUNT(*) FROM held_records").await, 0);
+}
+
 /// The finished task of the returning node is finished on the primary; a
 /// record sent again after a lost answer is applied once; a record applied
 /// twice has one effect; the return ends, the files are moved aside, the

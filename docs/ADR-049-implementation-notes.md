@@ -17140,3 +17140,20 @@ the return with a distinct reason. Previously applied records stay in
 place. A replay returns the same acknowledgement in the same serving term
 and never reopens the return. The live path is unchanged. Only a completed
 return clears the live node's returning state.
+
+### L. Replicate the operator attention ledger
+
+The ledger is a shared database. The replica serves reads and the
+standard forwarded-command route carries writes and their JSON input to
+the primary. The schema migration gives existing items version 1 and
+successful edits increment their version. Reconciliation matches items
+by source and source key when available and uses the item ID otherwise.
+The newer version wins, with the primary keeping equal versions.
+History is append-only, and its references follow item identity when
+two insertions used different IDs for the same source record.
+
+| Database | Table | Rule |
+| --- | --- | --- |
+| attention.db | `categories` | both kept |
+| attention.db | `attention_items` | higher version, by source, source_key |
+| attention.db | `attention_events` | both kept |

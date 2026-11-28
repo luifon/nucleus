@@ -52,6 +52,7 @@ Operator tools:
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   needs-you <sub>       what waits on you (list|preview)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
+  needs-me <sub>        actions that need the operator (list|add|edit|…)
   events <sub>          report and list pipeline events (emit|list)
   approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
@@ -234,7 +235,7 @@ async fn run_main() -> Result<()> {
     // writes a shared database runs on the replica (reading), is forwarded
     // to the primary (its output and exit status come back), or stays
     // refused with its reason (core/src/swarm/forward.rs, TABLE).
-    if nucleus_core::swarm::forward::is_family(&name) {
+    if name != "needs-me" && nucleus_core::swarm::forward::is_family(&name) {
         let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
         // The workspace the command itself uses; settings that cannot be
         // read leave the command to report it.
@@ -268,6 +269,7 @@ async fn run_main() -> Result<()> {
     if status_line || matches!(
         name.as_str(),
         "tasks"
+            | "needs-me"
             | "session-send"
             | "session-search"
             | "work"
@@ -329,6 +331,7 @@ async fn run_main() -> Result<()> {
         "session-send" => nucleus_core::cmd::session_send::run(sub).await,
         "skills" => nucleus_core::cmd::skills::run(sub).await,
         "usage" => nucleus_core::cmd::usage::run(sub).await,
+        "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
@@ -374,6 +377,7 @@ async fn run_main() -> Result<()> {
 fn family_tree(name: &str) -> Option<clap::Command> {
     Some(match name {
         "reminders" => reminders::command_tree(),
+        "needs-me" => nucleus_core::cmd::attention::command_tree(),
         "tasks" => nucleus_core::cmd::tasks::command_tree(),
         "work" => nucleus_core::cmd::work::command_tree(),
         "intake" => nucleus_core::cmd::intake::command_tree(),

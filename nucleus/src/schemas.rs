@@ -17,6 +17,7 @@ use nucleus_core::migrate::Schema;
 
 pub const ALL: &[&Schema] = &[
     &nucleus_core::agent_msg::SCHEMA,
+    &nucleus_core::attention::SCHEMA,
     &nucleus_core::approvals::store::SCHEMA,
     &nucleus_core::backup_offsite::SCHEMA,
     &nucleus_core::broker::alert::SCHEMA,

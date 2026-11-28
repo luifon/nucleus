@@ -34,6 +34,9 @@ pub enum Rule {
     /// The row further along a closed order of states wins (see
     /// [`Order`]); a row only the returning node has is added.
     LaterState(Order),
+    /// Keep the greater version of an item, identified by its source key
+    /// when present and its primary key otherwise. The primary wins ties.
+    Versioned(&'static [&'static str]),
     /// Two versions of one row that need a judgment: the agent of package
     /// S11 decides on the primary, then the operator.
     Agent,
@@ -53,6 +56,7 @@ impl Rule {
             Rule::KeptBy(_) => "kept-by",
             Rule::KeptElseAgent(_) => "kept-else-agent",
             Rule::LaterState(_) => "later-state",
+            Rule::Versioned(_) => "versioned",
             Rule::Agent => "agent",
             Rule::Exact => "exact",
         }
@@ -70,6 +74,7 @@ impl Rule {
             Rule::LaterState(Order::Status { states, .. }) => format!("later state ({})", states.join(" < ").replace('|', " = ")),
             Rule::LaterState(Order::Settled { open, .. }) => format!("settled state wins (open: {})", open.join(", ")),
             Rule::LaterState(Order::Reminder) => "later state (reminder)".into(),
+            Rule::Versioned(cols) => format!("higher version, by {}", cols.join(", ")),
             Rule::Agent => "agent".into(),
             Rule::Exact => "exact".into(),
         }
@@ -85,6 +90,7 @@ impl Rule {
     /// delete to the agent.
     pub fn for_op(&self, op: super::compare::Op) -> Rule {
         match (self, op) {
+            (Rule::Versioned(_), super::compare::Op::Delete) => Rule::PrimaryWins,
             (Rule::KeptElseAgent(_), super::compare::Op::Update | super::compare::Op::Delete) => Rule::Agent,
             (Rule::KeptElseAgent(cols), super::compare::Op::Insert) => Rule::KeptBy(cols),
             _ => *self,
@@ -158,6 +164,8 @@ const fn rf(db: &'static str, table: &'static str, column: &'static str, target_
 /// marks as a reference and that is in neither this list nor
 /// [`NOT_REFS`].
 pub const REFS: &[Ref] = &[
+    rf("attention.db", "attention_items", "category", "attention.db", "categories"),
+    rf("attention.db", "attention_events", "item_id", "attention.db", "attention_items"),
     rf("chat.db", "obsidian_messages", "chat_id", "chat.db", "obsidian_chats"),
     rf("documents.db", "document_parts", "doc_id", "documents.db", "documents"),
     rf("documents.db", "doc_audit", "doc_id", "documents.db", "documents"),
@@ -249,6 +257,7 @@ pub const REFS: &[Ref] = &[
 /// a row of a shared database: (column, why). A column name here covers
 /// every table that has it, unless the entry names `table.column`.
 pub const NOT_REFS: &[(&str, &str)] = &[
+    ("attention_items.source_key", "identifies an external source record"),
     ("auto_edits.review_id", "the approving review back-reference is set when its transfer commits"),
     ("session_id", "a Claude Code session or transcript id (a file of a machine), not a row"),
     ("review_session_id", "the learner's review session, not a row"),
@@ -441,6 +450,9 @@ const DECISIONS: &str = "a suggestion waiting for the operator: one only the ret
 
 /// Every table of every shared database with its rule.
 pub const RULES: &[TableRule] = &[
+    r("attention.db", "categories", Rule::BothKept, "category names are stable, case-insensitive identifiers"),
+    r("attention.db", "attention_items", Rule::Versioned(&["source", "source_key"]), "a newer item's version wins, and the primary's item wins a tie"),
+    r("attention.db", "attention_events", Rule::BothKept, "history is append-only on each node"),
     // reminders.db
     r("reminders.db", "reminders", Rule::LaterState(Order::Reminder), "a fired or cancelled reminder stays so; a new reminder is added (a new id if the primary used its id)"),
     r("reminders.db", "reminder_fires", Rule::BothKept, "the history of fires of both nodes"),

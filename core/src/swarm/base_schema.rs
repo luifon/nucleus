@@ -60,6 +60,7 @@ pub fn primary_copy(ws: &Path, db: &str) -> Option<PathBuf> {
 fn schema(db: &str) -> Option<&'static crate::migrate::Schema> {
     crate::migrate::registered_schema(db).or_else(|| {
         Some(match db {
+            "attention.db" => &crate::attention::SCHEMA,
             "tasks.db" => &crate::tasks::SCHEMA,
             "work.db" => &crate::work::store::SCHEMA,
             "intake.db" => &crate::intake::store::SCHEMA,
