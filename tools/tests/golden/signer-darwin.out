@@ -9,7 +9,8 @@ signer broker setup (Darwin) — dry run: nothing is changed
   socket:           /var/db/nucleus-signer-run/signer.sock
 
 + sudo install -d -o root -g __ROOTGRP__ -m 0755 /usr/local/lib/nucleus-signer
-+ sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-signer/nucleus
++ sudo install -o root -g __ROOTGRP__ -m 0755 __TRUE__ /usr/local/lib/nucleus-signer/.nucleus.new
++ sudo mv -f /usr/local/lib/nucleus-signer/.nucleus.new /usr/local/lib/nucleus-signer/nucleus
 + sudo install -d -o root -g _nucleussigner -m 0750 /usr/local/etc/nucleus-signer
 + sudo install -o root -g _nucleussigner -m 0640 __BOX__/repo/nucleus.toml /usr/local/etc/nucleus-signer/nucleus.toml
 + sudo install -o root -g _nucleussigner -m 0640 /dev/null /usr/local/etc/nucleus-signer/.env && … | sudo tee /usr/local/etc/nucleus-signer/.env   (only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)
@@ -26,8 +27,7 @@ signer broker setup (Darwin) — dry run: nothing is changed
 + sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db-wal
 + sudo chgrp _nucleussigner __BOX__/repo/memory/tasks.db-shm
 + sudo chmod g+r __BOX__/repo/memory/tasks.db
-+ sudo sh -c sed 's|__SIGNER_USER__|_nucleussigner|g' '__BOX__/repo/tools/deploy/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist
-+ sudo chown root:wheel /Library/LaunchDaemons/dev.nucleus.signer.plist
+would install /Library/LaunchDaemons/dev.nucleus.signer.plist and, once it has a signing key, boot out any loaded system/dev.nucleus.signer, wait for it to unload, bootstrap and verify it runs
 
 Set in the workspace's nucleus.toml ([nodes]), then run this script again
 with --apply so the signer's copy matches:
@@ -38,5 +38,5 @@ with --apply so the signer's copy matches:
 
 Then, from your terminal:
   sudo -u _nucleussigner sh -c 'cd /usr/local/etc/nucleus-signer && exec /usr/local/lib/nucleus-signer/nucleus node keygen'        # prints the public key for each node's [[nodes.callers]]
-  sudo launchctl bootstrap system /Library/LaunchDaemons/dev.nucleus.signer.plist
+  # A subsequent --apply bootstraps the signer after key generation.
 dry run: nothing changed

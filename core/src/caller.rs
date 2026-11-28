@@ -196,6 +196,11 @@ pub async fn detect(workspace_root: &Path) -> Result<Caller> {
 
 /// [`detect`] for a given origin and environment session id.
 pub(crate) async fn caller_for(workspace_root: &Path, origin: &Origin, env_session: Option<&str>) -> Caller {
+    let env_worker = env_nonempty(ENV_TASK_WORKER);
+    caller_for_environment(workspace_root, origin, env_session, env_worker.as_deref()).await
+}
+
+pub(crate) async fn caller_for_environment(workspace_root: &Path, origin: &Origin, env_session: Option<&str>, env_worker: Option<&str>) -> Caller {
     // ADR-049 S4b: a command a node daemon runs for a worker carries the
     // worker's statement in the start environment of `nucleus swarm
     // forwarded` above it: the caller is exactly that statement, never the
@@ -219,8 +224,8 @@ pub(crate) async fn caller_for(workspace_root: &Path, origin: &Origin, env_sessi
             }
             let f = s.caller;
             let mut role = f.role();
-            if env_nonempty(ENV_TASK_WORKER).is_some() {
-                role = Role::Worker { task_id: env_nonempty(ENV_TASK_WORKER) };
+            if let Some(task_id) = env_worker {
+                role = Role::Worker { task_id: Some(task_id.to_string()) };
             }
             return Caller { role, agent: f.agent.clone(), session_id: None, inbound_hop: f.inbound_hop, in_session: f.in_session, forwarded_from: Some(f.node.clone()) };
         }
@@ -244,16 +249,16 @@ pub(crate) async fn caller_for(workspace_root: &Path, origin: &Origin, env_sessi
         Origin::Nucleus(n) => n.agent.clone(),
         _ => None,
     };
-    let role = role_for(workspace_root, origin, env_session).await;
+    let role = role_for(workspace_root, origin, env_session, env_worker).await;
     let in_session = env_session.is_some() || !matches!(origin, Origin::Terminal);
     Caller { role, agent, session_id, inbound_hop, in_session, forwarded_from: None }
 }
 
-async fn role_for(workspace_root: &Path, origin: &Origin, env_session: Option<&str>) -> Role {
+async fn role_for(workspace_root: &Path, origin: &Origin, env_session: Option<&str>, env_worker: Option<&str>) -> Role {
     // Restrictive signals from the caller's own environment first: they can
     // only narrow what the tree allows.
-    if let Some(task) = env_nonempty(ENV_TASK_WORKER) {
-        return Role::Worker { task_id: Some(task) };
+    if let Some(task) = env_worker {
+        return Role::Worker { task_id: Some(task.to_string()) };
     }
     if let Some(sid) = env_session {
         if session_is_worker(workspace_root, sid).await {

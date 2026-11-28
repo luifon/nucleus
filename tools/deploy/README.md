@@ -12,6 +12,23 @@ per-machine pins, vault sync and tailnet restrictions of ADR-047 remain.
 read it before their explicit `--apply` root step. A test instance uses its
 own safe prefix and OS identity as those tools require.
 
+On macOS, the signer installer boots out the loaded LaunchDaemon, waits
+for it to unload, and bootstraps the installed plist. It checks that the
+same running PID survives consecutive checks. On a first install, create
+the signing key and set the printed `[nodes]` values before applying a
+second time to start the service. Launchd starts the root-owned binary
+with the account names sealed in the plist. The bootstrap gives the signer
+an anonymous socket to its caller inspector and drops privileges before
+either process reads workspace settings. The signer keeps its separate OS
+account and signing key. The inspector runs as the workspace user because
+macOS restricts process arguments and controlling-terminal data across
+users.
+
+Run `./tools/launchd/install.sh node` as the workspace user after a node
+binary refresh. The user agent is booted out and bootstrapped against the
+new binary. Replacing an executable can invalidate launchd's cached code
+identity until the job is unloaded.
+
 ## Jobs
 
 Edit `tools/jobs.toml`, then run `nucleus deploy units write` in this

@@ -553,6 +553,11 @@ the root-owned node and signer settings using
 before starting the node job. The job refuses to start with stale sealed
 settings.
 
+On macOS, the signer installer reloads the system LaunchDaemon after
+refreshing its files and checks that the signer stays running. After
+refreshing the node binary, run `./tools/launchd/install.sh node` as the
+workspace user to reload the node's LaunchAgent.
+
 ```bash
 # See every agent + its live state at a glance (the front door, ADR-016):
 #   open http://127.0.0.1:8092/agents   — or:  curl …/agents/api/list | jq

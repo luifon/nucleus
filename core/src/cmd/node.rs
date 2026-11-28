@@ -136,6 +136,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                      user could read its key; run it as its own OS user"
                 );
             }
+            #[cfg(target_os = "macos")]
+            signer::install_caller_inspector(settings.workspace_root()?, client_uid)?;
             let key = Arc::new(Signer::load(&cfg.key_path())?);
             let policy = Arc::new(signer::BrokerPolicy {
                 client_uid,

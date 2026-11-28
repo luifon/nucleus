@@ -133,6 +133,11 @@ if [ -z "$INSTANCE_DEFAULT" ] && [ -n "$USER_NAME" ] && [ "$USER_NAME" != "$SIGN
   echo "refused: --user $USER_NAME; the prefix $INSTANCE_PREFIX's signer user is $SIGNER_USER" >&2; exit 2
 fi
 USER_NAME="${USER_NAME:-$SIGNER_USER}"
+if [ "$NAMES_OS" = macos ]; then
+  for name in "$USER_NAME" "$WS_USER"; do
+    case "$name" in ''|*[!a-zA-Z0-9._-]*) echo "invalid macOS account name for the signer plist" >&2; exit 2 ;; esac
+  done
+fi
 LIBDIR="$SIGNER_LIB"
 ETC="$SIGNER_ETC"
 STATE="$SIGNER_STATE"
@@ -150,10 +155,10 @@ render_manifest() {
   local tmpl
   if [ "$NAMES_OS" = linux ]; then tmpl="$SCRIPT_DIR/nucleus-signer.service.example"; else tmpl="$SCRIPT_DIR/signer.plist.example"; fi
   if [ -n "$INSTANCE_DEFAULT" ]; then
-    sed -e "s|__SIGNER_USER__|$USER_NAME|g" "$tmpl"
+    sed -e "s|__SIGNER_USER__|$USER_NAME|g" -e "s|__WORKSPACE_USER__|$WS_USER|g" "$tmpl"
     return
   fi
-  sed -e "s|dev\.nucleus\.signer|$SIGNER_LABEL|g" -e "s|nucleus-signer|$NAME_BASE-signer|g" -e "s|__SIGNER_USER__|$USER_NAME|g" "$tmpl"
+  sed -e "s|dev\.nucleus\.signer|$SIGNER_LABEL|g" -e "s|nucleus-signer|$NAME_BASE-signer|g" -e "s|__SIGNER_USER__|$USER_NAME|g" -e "s|__WORKSPACE_USER__|$WS_USER|g" "$tmpl"
   if [ "$NAMES_OS" = linux ]; then echo "# nucleus-instance: $INSTANCE_PREFIX"; else echo "<!-- nucleus-instance: $INSTANCE_PREFIX -->"; fi
 }
 if [ "$PRINT_MANIFEST" = 1 ]; then render_manifest; exit 0; fi
@@ -168,6 +173,34 @@ step() {
 # A step that needs root: under sudo as the workspace user, directly as root.
 root_step() {
   if [ -n "$SUDO" ]; then step sudo "$@"; else step "$@"; fi
+}
+
+reload_signer() {
+  local service="system/$SIGNER_LABEL" attempt state pid previous=""
+  if ${SUDO:+sudo} launchctl print "$service" >/dev/null 2>&1; then
+    root_step launchctl bootout "$service" || { echo "failed to boot out $service" >&2; return 1; }
+    for ((attempt=0; attempt<10; attempt++)); do
+      ${SUDO:+sudo} launchctl print "$service" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    if ${SUDO:+sudo} launchctl print "$service" >/dev/null 2>&1; then
+      echo "$service is still loaded after bootout" >&2
+      return 1
+    fi
+  fi
+  root_step launchctl bootstrap system "$SIGNER_UNIT" || { echo "failed to bootstrap $service" >&2; return 1; }
+  for ((attempt=0; attempt<10; attempt++)); do
+    state="$(${SUDO:+sudo} launchctl print "$service" 2>&1 || true)"
+    pid="$(printf '%s\n' "$state" | awk '$1 == "state" && $3 == "running" { running=1 } $1 == "pid" && $3 ~ /^[1-9][0-9]*$/ { pid=$3 } END { if (running && pid) print pid }')"
+    if [ -n "$pid" ] && [ "$pid" = "$previous" ]; then
+      echo "$service is running (pid $pid)"
+      return 0
+    fi
+    previous="$pid"
+    sleep 1
+  done
+  printf '%s failed to stay running after bootstrap\n%s\n' "$service" "$state" >&2
+  return 1
 }
 
 # The signer's .env holds only what `nucleus node signer` needs to load its
@@ -349,7 +382,8 @@ else
   root_step dscl . -create "/Users/$USER_NAME" IsHidden 1
   prepare_signer_dir "$LIBDIR"
   root_step install -d -o root -g wheel -m 0755 "$LIBDIR"
-  root_step install -o root -g wheel -m 0755 "$BINARY" "$LIBDIR/nucleus"
+  root_step install -o root -g wheel -m 0755 "$BINARY" "$LIBDIR/.nucleus.new"
+  root_step mv -f "$LIBDIR/.nucleus.new" "$LIBDIR/nucleus"
   prepare_signer_dir "$ETC"
   root_step install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
   root_step install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
@@ -361,16 +395,19 @@ else
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chmod +a "user:$USER_NAME allow read" "$f"; fi
   done
   signer_group_access ""
-  LABEL="$SIGNER_LABEL"
-  if [ -n "$INSTANCE_DEFAULT" ]; then
-    root_step sh -c "sed 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist"
-    root_step chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
+  MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
+  if [ "$APPLY" = 0 ]; then
+    echo "would install $SIGNER_UNIT and, once it has a signing key, boot out any loaded system/$SIGNER_LABEL, wait for it to unload, bootstrap and verify it runs"
   else
-    MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
     root_step install -o root -g wheel -m 0644 "$MANIFEST" "$SIGNER_UNIT"
+    if ${SUDO:+sudo} test -f "$(sys_path "$KEY")" || ${SUDO:+sudo} launchctl print "system/$SIGNER_LABEL" >/dev/null 2>&1; then
+      reload_signer
+    else
+      echo "signer not started yet: create its key and apply again with the settings below"
+    fi
   fi
   KEYGEN="sudo -u $USER_NAME sh -c 'cd $ETC && exec $LIBDIR/nucleus node keygen'"
-  START="${SUDO:+sudo }launchctl bootstrap system /Library/LaunchDaemons/$LABEL.plist"
+  START="# A subsequent --apply bootstraps the signer after key generation."
 fi
 
 cat <<EOF

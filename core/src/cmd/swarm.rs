@@ -567,6 +567,7 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
     use crate::swarm::clone::{self, LivePermit, PermitSource, Sender, ToolTransfer};
     let mut said_idle = false;
     let mut tool: Option<crate::work::tools::Pin> = None;
+    let mut attention_ready = false;
     let mut last = std::collections::HashMap::new();
     let configured: Vec<String> = settings.nodes.peers.iter().map(|p| p.name.clone()).collect();
     loop {
@@ -596,7 +597,23 @@ async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> 
         }
         let permit = LivePermit(ws.to_path_buf());
         let now_wall = || chrono::Utc::now().timestamp_millis();
-        match (tool.clone(), permit.permit(limit)) {
+        let cloning = permit.permit(limit);
+        if cloning.is_ok() && (!attention_ready || !ws.join(crate::attention::DB).is_file()) {
+            // A ledger no one has filed to yet is part of the primary's
+            // shared inventory. Prepare it through the regular migrations.
+            match crate::attention::open(ws).await {
+                Ok(db) => {
+                    db.close().await;
+                    attention_ready = true;
+                }
+                Err(e) => {
+                    tracing::warn!(err = %format!("{e:#}"), "swarm clone: could not prepare the attention ledger");
+                    tokio::time::sleep(every).await;
+                    continue;
+                }
+            }
+        }
+        match (tool.clone(), cloning) {
             (Some(pin), Ok(_)) => {
                 let transfer = ToolTransfer { pin, ws: ws.to_path_buf(), clients: crate::node::client::clients(settings).unwrap_or_default() };
                 let mut sender = Sender { ws: ws.to_path_buf(), transfer: &transfer, permit: &permit, limit, last: std::mem::take(&mut last) };

@@ -74,6 +74,32 @@ EOF
 # for a label listed in $FAKE_LOADED; `list` shows those with a pid;
 # `print-disabled` lists the labels in $FAKE_DISABLED as disabled.
 echo "launchctl $*" >> "$FAKE_LOG/launchctl.log"
+if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
+  phase="$FAKE_STATE/reload-phase"
+  current="$(cat "$phase" 2>/dev/null || echo old)"
+  case "$1" in
+    bootout) printf '%s\n' draining > "$phase"; exit 0 ;;
+    bootstrap)
+      [ "$current" = gone ] || exit 5
+      [ "$FAKE_RELOAD_SCENARIO" != bootstrap-fails ] || exit 5
+      printf '%s\n' started > "$phase"; exit 0 ;;
+    print)
+      case "$current" in
+        draining)
+          [ "$FAKE_RELOAD_SCENARIO" = stuck ] || printf '%s\n' gone > "$phase"
+          exit 0 ;;
+        gone) exit 113 ;;
+        started)
+          if [ "$FAKE_RELOAD_SCENARIO" = exits ]; then
+            printf '\tstate = waiting\n\tlast exit code = 78\n'
+          else
+            printf '\tstate = running\n\tpid = 123\n'
+          fi
+          exit 0 ;;
+        old) exit 0 ;;
+      esac ;;
+  esac
+fi
 case "$1" in
   print) l="${2##*/}"; case " ${FAKE_LOADED:-} " in *" $l "*) exit 0 ;; *) exit 113 ;; esac ;;
   list) for l in ${FAKE_LOADED:-}; do printf '123\t0\t%s\n' "$l"; done ;;
@@ -87,8 +113,17 @@ EOF
   cat > "$B/sudo" <<'EOF'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$FAKE_LOG/sudo.log"
+if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
+  case "$1" in
+    launchctl) exec "$@" ;;
+    tee) cat; exit 0 ;;
+  esac
+fi
 exit 0
 EOF
+  if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$B/sleep"
+  fi
   cat > "$B/curl" <<'EOF'
 #!/usr/bin/env bash
 # Fake curl: logs the method, URL and body; answers GETs from $FAKE_CURL_<n>.
@@ -141,6 +176,7 @@ run() {
   OUT="$(env -i HOME="$H" PATH="$B:/usr/bin:/bin" TMPDIR="$BOX" \
     FAKE_LOG="$L" FAKE_STATE="$S" FAKE_VAULT="$H/vault" FAKE_LINGER="${FAKE_LINGER:-yes}" \
     FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_SWARM="${FAKE_SWARM:-off}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" FAKE_DISABLED="${FAKE_DISABLED:-}" \
+    FAKE_RELOAD_SCENARIO="${FAKE_RELOAD_SCENARIO:-}" \
     NUCLEUS_BIN="$B/nucleus" NUCLEUS_USER_RUNTIME_BASE="$BOX/run-user" FAKE_BUS_DIR="${FAKE_BUS_DIR:-}" \
     NUCLEUS_TEST_REAL_BIN="${NUCLEUS_TEST_REAL_BIN:-}" NUCLEUS_FAKE_SYSROOT="$BOX/sys" \
     XDG_CONFIG_HOME="$H/.config" NUCLEUS_TZ=Etc/UTC ${EXTRA_ENV:-} \
@@ -483,6 +519,48 @@ assert_contains "$OUT" "signer_client_uid = $(id -u)"
 assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)"
 assert_not_contains "$OUT" "useradd"
 assert_eq "$(logf sudo)" "" "nothing ran"
+
+for signer_reload in works stuck bootstrap-fails exits; do
+  test_case "macOS signer refresh waits for bootout and verifies bootstrap ($signer_reload)"
+  FAKE_RELOAD_SCENARIO="$signer_reload"
+  new_box
+  mkdir -p "$R/memory"
+  printf 'NUCLEUS_WORKSPACE_ROOT=%s\n' "$R" > "$R/.env"
+  : > "$R/nucleus.toml"
+  EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --apply --binary "$TRUE_BIN"
+  calls="$(logf launchctl)"
+  assert_contains "$calls" 'launchctl bootout system/dev.nucleus.signer'
+  assert_not_contains "$calls" 'kickstart'
+  case "$signer_reload" in
+    works)
+      assert_eq "$RC" 0
+      assert_contains "$OUT" 'system/dev.nucleus.signer is running (pid 123)'
+      assert_contains "$calls" "$(printf 'launchctl bootout system/dev.nucleus.signer\nlaunchctl print system/dev.nucleus.signer\nlaunchctl print system/dev.nucleus.signer')" ;;
+    stuck)
+      assert_eq "$RC" 1
+      assert_contains "$OUT" 'still loaded after bootout'
+      assert_not_contains "$calls" 'launchctl bootstrap' ;;
+    bootstrap-fails)
+      assert_eq "$RC" 1
+      assert_contains "$OUT" 'failed to bootstrap system/dev.nucleus.signer' ;;
+    exits)
+      assert_eq "$RC" 1
+      assert_contains "$OUT" 'failed to stay running after bootstrap'
+      assert_contains "$OUT" 'last exit code = 78' ;;
+  esac
+done
+unset FAKE_RELOAD_SCENARIO
+
+test_case "macOS node agent refresh waits for the loaded job to unload"
+FAKE_RELOAD_SCENARIO=works
+new_box
+run tools/launchd/install.sh node
+assert_eq "$RC" 0
+calls="$(logf launchctl)"
+service="gui/$(id -u)/dev.nucleus.node"
+assert_contains "$calls" "$(printf 'launchctl bootout %s\nlaunchctl print %s\nlaunchctl print %s' "$service" "$service" "$service")"
+assert_not_contains "$calls" kickstart
+unset FAKE_RELOAD_SCENARIO
 
 test_case "signer setup as root for a workspace user without sudo: no sudo in the plan, keygen through runuser"
 new_box
@@ -828,6 +906,7 @@ for os in Linux Darwin; do
 #!/usr/bin/env bash
 set -eu
 if [ "$1" = sh ] && [ "$2" = -c ] && [ "$4" = marker ]; then exec "$@"; fi
+if [ "$1" = test ] || { [ "$1" = launchctl ] && [ "$2" = print ]; }; then exec "$@"; fi
 counter="$FAKE_STATE/steps"
 step=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
 printf '%s\n' "$step" > "$counter"
@@ -859,6 +938,7 @@ case "$1" in
     fi
     ;;
   tee) cat > "$NUCLEUS_FAKE_SYSROOT$2" ;;
+  mv) mv "$2" "$NUCLEUS_FAKE_SYSROOT$3" "$NUCLEUS_FAKE_SYSROOT$4" ;;
   setfacl|chmod|chgrp|systemctl) ;;
   *) echo "unexpected fake root command $1" >&2; exit 99 ;;
 esac

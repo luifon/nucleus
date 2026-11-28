@@ -423,6 +423,23 @@ pub fn statement_matches_origin(origin: &crate::proc_tree::Origin, stated: &Forw
     }
 }
 
+/// A verified caller may state stricter session or hop limits. It cannot
+/// conceal a session, omit a hop the inspector observed, or change its role.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn statement_matches_caller(observed: Option<&ForwardedCaller>, stated: &ForwardedCaller) -> std::result::Result<(), String> {
+    if observed.is_some_and(|caller| {
+        not_forwarded_role(&caller.role).is_none()
+            && stated.role == caller.role
+            && (stated.in_session || !caller.in_session)
+            && stated.inbound_hop >= caller.inbound_hop
+            && stated.agent == caller.agent
+    }) {
+        Ok(())
+    } else {
+        Err(format!("the stated caller {:?} (in a session: {}) is not supported by the requesting process's caller evidence", stated.role, stated.in_session))
+    }
+}
+
 /// Check a forwarded command's arguments and caller, on the worker and
 /// again on the primary. `Ok(true)` when standard input carries data.
 pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result::Result<bool, String> {
@@ -1189,6 +1206,8 @@ pub enum Start {
     Run,
     /// Runs here on the replica; the line is printed on standard error.
     Replica(String),
+    /// The attention replica has not arrived. There is no local ledger to read.
+    AttentionUnavailable(String),
     /// Forward it.
     Forward(Box<Request>),
 }
@@ -1209,6 +1228,13 @@ pub async fn decide(ws: &Path, family: &str, args: &[String], tree: Option<clap:
     };
     let name = || std::iter::once(family.to_string()).chain(p.path.iter().cloned()).collect::<Vec<_>>().join(" ");
     match e.class {
+        Class::Local if family == "needs-me" => {
+            let line = replica_line(ws, family, primary.primary.as_deref()).await;
+            match ws.join(crate::attention::DB).try_exists() {
+                Ok(false) => Ok(Start::AttentionUnavailable(format!("{line}; the local ledger is unavailable"))),
+                _ => Ok(Start::Replica(line)),
+            }
+        }
         Class::Local => Ok(Start::Replica(replica_line(ws, family, primary.primary.as_deref()).await)),
         Class::Refused(why) => Err(ForwardError::Refused { command: name(), why: why.into() }),
         Class::Forward(cmd) => {
@@ -1356,6 +1382,10 @@ pub async fn at_start(ws: &Path, family: &str, args: &[String], tree: Option<cla
         Start::Replica(line) => {
             eprintln!("{line}");
             Ok(None)
+        }
+        Start::AttentionUnavailable(line) => {
+            eprintln!("{line}");
+            Ok(Some(75))
         }
         Start::Forward(r) => {
             let primary = named_primary(ws)?;

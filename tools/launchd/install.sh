@@ -244,13 +244,21 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
   # assertion prune_orphans makes in reverse. Pause a job by removing its
   # template or by `launchctl bootout`, not by disabling the label.
   launchctl enable "$DOMAIN/${PREFIX}.${service}" 2>/dev/null || true
-  # bootout first — bootstrap fails (EEXIST) if the service is already
-  # loaded; bootout of a not-loaded service exits nonzero (tolerated). The
-  # one-retry covers the rare race where a KeepAlive daemon hasn't fully
-  # reaped before the re-bootstrap.
-  launchctl bootout "$DOMAIN" "$dest" 2>/dev/null || true
-  launchctl bootstrap "$DOMAIN" "$dest" \
-    || { sleep 1; launchctl bootstrap "$DOMAIN" "$dest"; }
+  # Boot out the loaded job and wait for launchd to forget it before
+  # bootstrapping the new plist and its current executable signature.
+  label="$DOMAIN/${PREFIX}.${service}"
+  if launchctl print "$label" >/dev/null 2>&1; then
+    launchctl bootout "$label" || { echo "failed to boot out $label" >&2; exit 1; }
+    for ((attempt=0; attempt<10; attempt++)); do
+      launchctl print "$label" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    if launchctl print "$label" >/dev/null 2>&1; then
+      echo "$label is still loaded after bootout" >&2
+      exit 1
+    fi
+  fi
+  launchctl bootstrap "$DOMAIN" "$dest" || { echo "failed to bootstrap $label" >&2; exit 1; }
   echo "installed ${PREFIX}.${service}"
 done
 

@@ -542,6 +542,10 @@ pub struct TaskFacts {
 #[async_trait]
 pub trait TaskLedger: Send + Sync {
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>>;
+    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller) -> Result<()> {
+        let origin = tokio::task::spawn_blocking(move || crate::proc_tree::origin_of(pid)).await?;
+        crate::swarm::forward::statement_matches_origin(&origin, stated).map_err(anyhow::Error::msg)
+    }
     /// The receiver has committed the exact owned-worker result.
     async fn owned_receipt(&self, _task: &str, _peer: &str, _sha256: &str) -> Result<bool> {
         Ok(false)
@@ -563,8 +567,26 @@ pub struct SqliteLedger {
     pub path: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
+static CALLER_INSPECTOR: std::sync::OnceLock<super::signer_caller::Inspector> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub fn install_caller_inspector(workspace: PathBuf, client_uid: u32) -> Result<()> {
+    if let Some(inspector) = super::signer_caller::Inspector::from_launchd(workspace, client_uid)? {
+        CALLER_INSPECTOR.set(inspector).map_err(|_| anyhow::anyhow!("the signer caller inspector is already installed"))?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl TaskLedger for SqliteLedger {
+    #[cfg(target_os = "macos")]
+    async fn verify_forward_caller(&self, pid: i32, stated: &crate::caller::ForwardedCaller) -> Result<()> {
+        let inspector = CALLER_INSPECTOR.get().context("no caller inspector is attached; reload the installed macOS signer LaunchDaemon")?;
+        let observed = tokio::task::spawn_blocking(move || inspector.inspect(pid)).await??;
+        crate::swarm::forward::statement_matches_caller(observed.as_ref(), stated).map_err(anyhow::Error::msg)
+    }
+
     async fn task(&self, id: &str) -> Result<Option<TaskFacts>> {
         use sqlx::ConnectOptions;
         let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
@@ -992,8 +1014,7 @@ impl BrokerPolicy {
         // caller its process's tree shows.
         if matches!(r, Route::SwarmForward) {
             let fr: crate::swarm::forward::Request = serde_json::from_str(&req.body).context("the forwarded command is not one")?;
-            let origin = tokio::task::spawn_blocking(move || crate::proc_tree::origin_of(pid)).await?;
-            crate::swarm::forward::statement_matches_origin(&origin, &fr.caller).map_err(anyhow::Error::msg)?;
+            self.ledger.verify_forward_caller(pid, &fr.caller).await?;
         }
         // ADR-049 S5 fix round M2, F-B: a clone request only for the
         // candidate the sender job keeps, verified through the descriptor

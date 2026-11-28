@@ -1412,6 +1412,19 @@ mod s4b {
         ForwardedCaller { node: node.into(), role: StatedRole::Operator, in_session: false, inbound_hop: 0, agent: None }
     }
 
+    #[tokio::test]
+    async fn an_attention_read_waits_for_its_first_replica() {
+        let (key, _) = key();
+        let ws = ws_of("node-a", true, &key.public_key_b64());
+        answer_now(ws.path(), &key, "node-a", Some("node-b"), 4);
+        let args = ["list".into()];
+        let run = || forward::decide(ws.path(), "needs-me", &args, Some(crate::cmd::attention::command_tree()));
+        assert!(matches!(run().await.unwrap(), forward::Start::AttentionUnavailable(line) if line.contains("no clone of it has completed yet")));
+        assert!(!ws.path().join(crate::attention::DB).exists());
+        tokio::fs::write(ws.path().join(crate::attention::DB), b"replica").await.unwrap();
+        assert!(matches!(run().await.unwrap(), forward::Start::Replica(_)));
+    }
+
     fn request(id: &str, caller: ForwardedCaller) -> Request {
         Request {
             id: id.into(),
@@ -1946,6 +1959,29 @@ mod s4b {
         assert!(forward::statement_matches_origin(&Origin::Detached, &detached).is_ok());
         assert!(forward::statement_matches_origin(&Origin::Detached, &op).is_err(), "a detached process may not state the operator");
         assert!(forward::statement_matches_origin(&Origin::Unknown("x".into()), &op).is_err());
+    }
+
+    #[test]
+    fn inspected_forward_callers_cannot_hide_restrictions() {
+        let terminal = operator("node-a");
+        let session = ForwardedCaller { in_session: true, ..terminal.clone() };
+        let reacting = ForwardedCaller { inbound_hop: 2, ..session.clone() };
+        assert!(forward::statement_matches_caller(Some(&terminal), &terminal).is_ok());
+        assert!(forward::statement_matches_caller(Some(&terminal), &session).is_ok());
+        assert!(forward::statement_matches_caller(Some(&session), &terminal).is_err());
+        assert!(forward::statement_matches_caller(Some(&session), &session).is_ok());
+        assert!(forward::statement_matches_caller(Some(&reacting), &session).is_err());
+        assert!(forward::statement_matches_caller(Some(&reacting), &reacting).is_ok());
+        assert!(forward::statement_matches_caller(None, &terminal).is_err());
+        assert!(forward::statement_matches_caller(None, &session).is_err());
+        for role in [StatedRole::UnscopedChat, StatedRole::Worker { task_id: None }, StatedRole::Session { kind: "agent".into() }] {
+            let restricted = ForwardedCaller { role, ..session.clone() };
+            assert!(forward::statement_matches_caller(Some(&restricted), &session).is_err());
+            assert!(forward::statement_matches_caller(Some(&restricted), &restricted).is_err());
+        }
+        let detached = ForwardedCaller { role: StatedRole::Detached, ..session.clone() };
+        assert!(forward::statement_matches_caller(Some(&detached), &detached).is_ok());
+        assert!(forward::statement_matches_caller(Some(&detached), &terminal).is_err());
     }
 
     /// Every subcommand of the core families is in the table (the

@@ -2,8 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   ADR-047 signer broker on a macOS control plane, as a system LaunchDaemon
-  running as its own OS user (UserName). Installed by
-  tools/deploy/setup-signer-user.sh, which substitutes __SIGNER_USER__.
+  with a root bootstrap that starts the inspector as the workspace user
+  and execs the signer as its separate account. Installed by
+  tools/deploy/setup-signer-user.sh.
   Not in tools/launchd/: that folder holds the user agents that
   tools/launchd/install.sh installs for the workspace user.
 -->
@@ -11,13 +12,12 @@
 <dict>
     <key>Label</key>
     <string>dev.nucleus.signer</string>
-    <key>UserName</key>
-    <string>__SIGNER_USER__</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/lib/nucleus-signer/nucleus</string>
-        <string>node</string>
-        <string>signer</string>
+        <string>node-signer-bootstrap</string>
+        <string>__SIGNER_USER__</string>
+        <string>__WORKSPACE_USER__</string>
     </array>
     <key>WorkingDirectory</key>
     <string>/usr/local/etc/nucleus-signer</string>

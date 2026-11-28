@@ -39,6 +39,8 @@ pub mod placement;
 pub mod server;
 pub mod sign;
 pub mod signer;
+#[cfg(target_os = "macos")]
+pub mod signer_caller;
 pub mod signer_role;
 
 use serde::{Deserialize, Serialize};

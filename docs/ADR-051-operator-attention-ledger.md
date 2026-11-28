@@ -10,6 +10,14 @@ the operator and can be added by an agent after approval.
 The `nucleus_core::attention` module owns all access to `memory/attention.db`.
 The `nucleus needs-me` CLI and dashboard API call that module to list, file,
 reschedule, snooze and resolve tasks.
+On a swarm worker, `needs-me add` forwards filings from the operator's
+terminal, operator-started sessions and detached jobs. The broker checks
+the caller independently. Nucleus-started chat sessions and task workers
+keep the general forwarding restrictions. A session filing keeps its
+agent-message hop, so filing gives it no additional permission to send
+messages or start work. The primary prepares the ledger for replication.
+`needs-me list` on a worker awaiting its first clone reports the unavailable
+ledger and exits 75.
 A planned date, a deadline, and a snooze are independent. The dashboard shows
 global urgent and overdue counts across category filters. A deadline within
 24 hours or an explicit flag makes an open item urgent. An explicitly urgent

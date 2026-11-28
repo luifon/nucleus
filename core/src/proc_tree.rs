@@ -298,6 +298,10 @@ fn nucleus_env<'a>(vars: impl Iterator<Item = &'a str>) -> BTreeMap<String, Stri
 struct Proc {
     ppid: i32,
     tty: Option<String>,
+    #[cfg(target_os = "macos")]
+    uid: u32,
+    #[cfg(target_os = "macos")]
+    tty_known: bool,
 }
 
 /// Arguments and start environment of a process.
@@ -358,7 +362,7 @@ mod sys {
             )
         };
         let tty = (n == size && info.e_tdev != 0 && info.e_tdev != u32::MAX).then(|| info.e_tdev.to_string());
-        Some(Proc { ppid: short.ppid as i32, tty })
+        Some(Proc { ppid: short.ppid as i32, tty, uid: short.uid, tty_known: n == size })
     }
 
     pub fn all_pids() -> Option<Vec<i32>> {
@@ -523,7 +527,21 @@ pub fn snapshot() -> Snapshot {
 }
 
 fn snapshot_of(pid: i32) -> Snapshot {
+    read_snapshot(pid, false)
+}
+
+fn read_snapshot(pid: i32, _verify_peer: bool) -> Snapshot {
     let me = sys::proc(pid);
+    #[cfg(target_os = "macos")]
+    let verified_uid = if _verify_peer {
+        let uid = unsafe { libc::geteuid() };
+        if !me.as_ref().is_some_and(|p| p.uid == uid && p.tty_known) {
+            return Snapshot { complete: false, ..Default::default() };
+        }
+        Some(uid)
+    } else {
+        None
+    };
     let mut s = Snapshot { tty: me.as_ref().and_then(|p| p.tty.clone()), complete: me.is_some(), ..Default::default() };
     let mut cur = me.map(|p| p.ppid);
     let mut guard = 0;
@@ -541,7 +559,13 @@ fn snapshot_of(pid: i32) -> Snapshot {
             s.complete = false;
             break;
         };
-        s.ancestors.push(node_of(p, sys::args(p)));
+        let args = sys::args(p);
+        #[cfg(target_os = "macos")]
+        if verified_uid == Some(info.uid) && args.is_none() {
+            s.complete = false;
+            break;
+        }
+        s.ancestors.push(node_of(p, args));
         cur = Some(info.ppid);
     }
     let marked = |n: &Node| n.env.as_ref().is_some_and(|e| nonempty(e, ENV_SESSION).is_some());
@@ -552,10 +576,17 @@ fn snapshot_of(pid: i32) -> Snapshot {
         match sys::all_pids() {
             Some(pids) => {
                 for p in pids.into_iter().filter(|p| *p != pid) {
-                    if sys::proc(p).and_then(|i| i.tty).as_deref() != Some(tty.as_str()) {
+                    let Some(info) = sys::proc(p) else { continue };
+                    if info.tty.as_deref() != Some(tty.as_str()) {
                         continue;
                     }
-                    let n = node_of(p, sys::args(p));
+                    let args = sys::args(p);
+                    #[cfg(target_os = "macos")]
+                    if verified_uid == Some(info.uid) && args.is_none() {
+                        s.complete = false;
+                        break;
+                    }
+                    let n = node_of(p, args);
                     if n.claude {
                         s.tty_peers.push(n);
                     }
@@ -575,6 +606,26 @@ pub fn origin() -> Origin {
 /// The origin of another process of this user (a socket peer).
 pub fn origin_of(pid: i32) -> Origin {
     classify(&snapshot_of(pid))
+}
+
+/// The start environment of a socket peer inspected under the workspace UID.
+/// Unreadable is distinct from an environment with no session restrictions.
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_origin_and_env(pid: i32) -> (Origin, Option<BTreeMap<String, String>>) {
+    if pid <= 1 {
+        return (Origin::Unknown("the requesting process is unknown".into()), None);
+    }
+    let origin = classify(&read_snapshot(pid, true));
+    let env = sys::args(pid).and_then(|a| {
+        (!a.env.is_empty()).then(|| {
+            let mut env = nucleus_env(a.env.iter().map(String::as_str));
+            if let Some((key, value)) = a.env.iter().filter_map(|kv| kv.split_once('=')).find(|(key, _)| *key == crate::caller::ENV_CLAUDE_SESSION) {
+                env.insert(key.to_string(), value.to_string());
+            }
+            env
+        })
+    });
+    (origin, env)
 }
 
 #[cfg(test)]

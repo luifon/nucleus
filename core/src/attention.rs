@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS attention_events (
 CREATE INDEX IF NOT EXISTS attention_history ON attention_events(item_id, occurred_at);
 ";
 
-const DB: &str = "memory/attention.db";
+pub(crate) const DB: &str = "memory/attention.db";
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
     db: DB,
     migrations: &[

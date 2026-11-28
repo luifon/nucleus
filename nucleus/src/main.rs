@@ -90,6 +90,10 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = nucleus_core::node::signer_caller::early_entry() {
+        return result;
+    }
     nucleus_core::swarm::gate::bind_process();
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("approvals"))
