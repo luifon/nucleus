@@ -1,6 +1,6 @@
 use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -25,6 +25,7 @@ pub struct HomeState {
 #[ts(export)]
 struct HomeLayout {
     widgets: Vec<home::HomeWidget>,
+    warnings: Vec<home::WidgetId>,
     timezone: String,
     attention_colors: std::collections::BTreeMap<String, String>,
     calendar_colors: std::collections::BTreeMap<String, String>,
@@ -64,7 +65,7 @@ fn unavailable(error: anyhow::Error) -> HomeError {
 }
 
 fn ledger_error(error: anyhow::Error) -> HomeError {
-    if error.is::<attention::Conflict>() {
+    if error.is::<attention::Conflict>() || error.is::<attention::FilingConflict>() {
         return HomeError(StatusCode::CONFLICT, error.to_string());
     }
     if let Some(error) = error.downcast_ref::<sqlx::Error>() {
@@ -98,6 +99,10 @@ impl HomeState {
     }
 }
 
+pub fn mounted(state: Arc<HomeState>) -> Router {
+    Router::new().nest("/api/home", router(state))
+}
+
 pub fn router(state: Arc<HomeState>) -> Router {
     Router::new()
         .route("/layout", get(layout))
@@ -107,12 +112,18 @@ pub fn router(state: Arc<HomeState>) -> Router {
         .route("/calendar", get(calendar))
         .route("/study", get(study))
         .route("/vault", get(vault))
+        .fallback(|| async { HomeError(StatusCode::NOT_FOUND, "Home route not found.".into()) })
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .with_state(state)
 }
 
 async fn layout(State(state): State<Arc<HomeState>>) -> Json<HomeLayout> {
     Json(HomeLayout {
         widgets: state.config.widgets.clone(),
+        warnings: state.sources.warnings.clone(),
         timezone: nucleus_tz().to_string(),
         attention_colors: state.sources.attention_colors.clone(),
         calendar_colors: state.sources.calendar_colors.clone(),
@@ -187,11 +198,10 @@ async fn history(
     State(state): State<Arc<HomeState>>,
     Path(id): Path<String>,
 ) -> ApiResult<attention::AttentionHistory> {
-    Ok(Json(
-        attention::history(state.ledger()?, &id)
-            .await
-            .map_err(ledger_error)?,
-    ))
+    let history = attention::history(state.ledger()?, &id)
+        .await
+        .map_err(ledger_error)?;
+    Ok(Json(home::project_history(history, nucleus_tz())))
 }
 
 #[derive(Deserialize)]
@@ -256,6 +266,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mounted_home_disables_caching_on_success_and_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let app = mounted(Arc::new(HomeState {
+            config: home::HomeConfig { widgets: vec![] },
+            sources: home::Sources {
+                warnings: vec![home::WidgetId::Calendars],
+                ..Default::default()
+            },
+            workspace: root.path().to_owned(),
+            vault: root.path().to_owned(),
+            ledger: None,
+        }));
+        for (path, status) in [
+            ("/api/home/layout", StatusCode::OK),
+            ("/api/home/attention", StatusCode::SERVICE_UNAVAILABLE),
+            (
+                "/api/home/calendar?date=unknown&period=week",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/api/home/study", StatusCode::SERVICE_UNAVAILABLE),
+            ("/api/home/missing", StatusCode::NOT_FOUND),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store",
+                "{path}"
+            );
+        }
+        let (_, layout) = request(&app, "/api/home/layout", None).await;
+        assert_eq!(layout["widgets"], json!([]));
+        assert_eq!(layout["warnings"], json!(["calendars"]));
+    }
+
+    #[tokio::test]
     async fn queue_retries_filing_and_detects_stale_edits() {
         let root = tempfile::tempdir().unwrap();
         let ledger = attention::open(root.path()).await.unwrap();
@@ -285,7 +335,15 @@ mod tests {
         );
         let (status, filed) = request(&app, "/attention", Some(file_body.clone())).await;
         assert_eq!(status, StatusCode::OK, "{filed}");
-        let (retry_status, retry) = request(&app, "/attention", Some(file_body)).await;
+        let (retry_status, retry) = request(&app, "/attention", Some(file_body.clone())).await;
+        let mut revised = file_body.clone();
+        revised["title"] = json!("Revised sample title");
+        let (status, rejected) = request(&app, "/attention", Some(revised)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("different details"));
         assert_eq!(retry_status, StatusCode::OK);
         assert_eq!(retry["id"], filed["id"]);
         let id = filed["id"].as_str().unwrap();
@@ -302,6 +360,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert_eq!(saved["planned_at"], "2030-01-01");
         assert!(saved["due_at"].is_null());
+        let (status, retry_after_edit) = request(&app, "/attention", Some(file_body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(retry_after_edit["id"], id);
+        assert_eq!(retry_after_edit["status"], "completed");
         let (status, _) = request(
             &app,
             &path,

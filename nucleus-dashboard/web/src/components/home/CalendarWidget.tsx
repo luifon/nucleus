@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { getHomeCalendar } from "@/lib/api/home";
 import type { CalendarEvent } from "@/lib/api/generated/CalendarEvent";
 import { useFetch, usePollWhile } from "@/lib/hooks";
-import { color, dateInput, displayDate, palette, SourceError, Tile } from "./shared";
+import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
 
 function periodKey(day: string, monthly: boolean) {
   const date = new Date(`${day}T00:00:00Z`);
@@ -11,8 +11,8 @@ function periodKey(day: string, monthly: boolean) {
   return date.toISOString().slice(0, 10);
 }
 
-export default function CalendarWidget({ filters, colors, timezone, refresh }: {
-  filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number;
+export default function CalendarWidget({ filters, colors, timezone, refresh, settingsWarning }: {
+  filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number; settingsWarning?: boolean;
 }) {
   const today = () => dateInput(new Date().toISOString(), timezone);
   const [day, setDay] = useState(today);
@@ -60,6 +60,7 @@ export default function CalendarWidget({ filters, colors, timezone, refresh }: {
       <button onClick={() => { setMonthly(!monthly); setEventIndex(null); }}>{monthly ? "Week" : "Month"}</button>
     </div>
   }>
+    <SettingWarning active={settingsWarning} />
     <SourceError error={state.error} retained={!!feed} />
     <div className="home-controls">
       <button aria-label="Previous period" onClick={() => move(-1)}>‹</button>

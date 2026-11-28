@@ -1,7 +1,10 @@
 // The sidebar's groups and the redirect of the page's pre-rename address.
 
+import { readFileSync } from "node:fs";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, test } from "vitest";
-import { legacyWorkTarget, ROUTES, SIDEBAR_GROUPS } from "./App";
+import App, { legacyWorkTarget, ROUTES, SIDEBAR_GROUPS } from "./App";
 
 describe("sidebar", () => {
   test("three groups in order: daily, manage, observability", () => {
@@ -16,6 +19,26 @@ describe("sidebar", () => {
     expect(ROUTES.find((route) => route.label === "home")?.path).toBe("/");
     expect(ROUTES.find((route) => route.label === "status")?.path).toBe("/status");
   });
+});
+
+describe("registered screens", () => {
+  test.each([["/", "Loading home"], ["/status", ">status</h1>"]])("%s renders its own surface", (path, marker) => {
+    const rendered = renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+    expect(rendered).toContain(marker);
+  });
+});
+
+test("current status documentation points to the status route", () => {
+  for (const path of [
+    "../../api/src/handlers/dashboard.rs",
+    "./components/Tile.tsx",
+    "./components/dashboard/AgentsHealthTile.tsx",
+    "../../../docs/ADR-016-agent-registry-and-log-capture.md",
+  ]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    expect(source, path).toContain("/status");
+    expect(source, path).not.toMatch(/on the \/ landing|on `\/`|the `\/` landing/);
+  }
 });
 
 describe("old links", () => {

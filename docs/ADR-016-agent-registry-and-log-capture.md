@@ -12,8 +12,8 @@
 - [[ADR-009]] — completes that ADR's deferred "related cleanups": the
   `nucleus-jarvis` tmux identifier and the persisted "by Jerry" footer.
 - [[ADR-015]] — the dashboard's `/sessions` surface is **deleted**; `/agents`
-  is the front door, and the `/` landing gains the agents-health tile that
-  shipped deliberately empty pending this work.
+  is the front door. This rollout added the agents-health tile to the
+  former landing page. ADR-051 moved the tile to `/status`.
 
 ## Context
 
@@ -127,7 +127,7 @@ nonzero errored; in-process = hosted; on-demand = live tmux window), resolves
 the persona `display_name`, and exposes the run-log. Tiles group by `class`;
 expanding shows the run-log (transcript pointers) for tmux agents or the
 launchd log tail for launchd agents. `/cron` keeps its launchctl-eye-view;
-`/diary` keeps its own discovery; the `/` landing summarizes agents by status.
+`/diary` keeps its own discovery; `/status` summarizes agents by status.
 
 ## Future work
 

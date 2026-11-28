@@ -183,12 +183,12 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     };
     let home_state = Arc::new(handlers::home::HomeState {
         config: settings.home.clone(),
-        sources: nucleus_core::home::Sources::from_env()?,
+        sources: nucleus_core::home::Sources::from_env(),
         workspace: workspace_root.clone(),
         vault: vault_root.clone(),
         ledger,
     });
-    app = app.nest("/api/home", handlers::home::router(home_state));
+    app = app.merge(handlers::home::mounted(home_state));
 
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
     let chat_pool_for_dash = match db::open(&workspace_root.join("memory/chat.db")).await {

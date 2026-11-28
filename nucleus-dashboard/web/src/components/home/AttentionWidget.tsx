@@ -3,9 +3,10 @@ import { ApiError } from "@/lib/api/client";
 import { editAttention, fileAttention, getAttention, getAttentionHistory } from "@/lib/api/home";
 import type { AttentionEdit } from "@/lib/api/generated/AttentionEdit";
 import type { AttentionHistory } from "@/lib/api/generated/AttentionHistory";
+import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
 import type { AttentionItem } from "@/lib/api/generated/AttentionItem";
 import { useFetch, usePollWhile } from "@/lib/hooks";
-import { color, dateInput, displayDate, palette, SourceError, Tile } from "./shared";
+import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
 
 type Mode = "Attention" | "By date" | "History";
 type Patch = Omit<AttentionEdit, "expected_updated_at">;
@@ -15,29 +16,33 @@ const scheduleFields = [
   ["due_at", "Deadline"],
 ] as const;
 
-export default function AttentionWidget({ filters, colors, timezone, refresh }: {
-  filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number;
+export function keepEditedRow(rows: AttentionRow[], latest: AttentionRow[], draft: AttentionRow | null) {
+  if (!draft || rows.some(({ item }) => item.id === draft.item.id)) return rows;
+  return [...rows, latest.find(({ item }) => item.id === draft.item.id) ?? draft];
+}
+
+export default function AttentionWidget({ filters, colors, timezone, refresh, settingsWarning }: {
+  filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number; settingsWarning?: boolean;
 }) {
   const queue = useFetch(getAttention, [refresh]);
   usePollWhile(queue.refetch, true, 60_000);
   const [mode, setMode] = useState<Mode>("Attention");
   const [categories, setCategories] = useState(new Set(filters));
-  const [draft, setDraft] = useState<AttentionItem | null>(null);
+  const [draft, setDraft] = useState<AttentionRow | null>(null);
   const [filing, setFiling] = useState(false);
-  const [conflict, setConflict] = useState<string | null>(null);
   const data = queue.data;
-  const rows = data ? (mode === "History" ? data.rows :
+  const shownRows = data ? (mode === "History" ? data.rows :
     (mode === "By date" ? data.by_date : data.attention).map((index) => data.rows[index]))
     .filter(({ item }) => !categories.size || categories.has(item.category)) : [];
-  const conflictMessage = "This task changed while you were editing. The latest version has been requested. Reopen the task to edit again.";
+  const rows = keepEditedRow(shownRows, data?.rows ?? [], draft);
 
   return <Tile title="What Needs Me" accent={palette[0]} kind="home-queue" actions={data &&
     <div className="home-controls home-counts">
       <span className="home-overdue">{data.overdue} overdue</span>
       <span className="home-urgent">{data.urgent} urgent</span>
     </div>}>
+    <SettingWarning active={settingsWarning} />
     <SourceError error={queue.error} retained={!!data} />
-    {conflict && !rows.some(({ item }) => item.id === conflict) && <p className="home-warning" role="alert">{conflictMessage}</p>}
     {queue.loading && <p className="home-muted">Loading tasks…</p>}
     {data && <>
       <div className="home-controls">
@@ -65,33 +70,31 @@ export default function AttentionWidget({ filters, colors, timezone, refresh }: 
         {rows.length === 0 ? <p className="home-muted">No items in this view.</p> :
           <table aria-label="What Needs Me">
             <thead><tr>{["Task", "Category", "Do on", "Deadline"].map((heading) => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
-            <tbody>{rows.map(({ item, level, date }, index) =>
-              <Fragment key={item.id}>
-                {mode === "By date" && (index === 0 || date !== rows[index - 1].date) &&
-                  <tr><td className="home-muted home-date-group" colSpan={4}>{date ? displayDate(date, timezone) : "Unscheduled"}</td></tr>}
-                <tr>
-                  <td className="home-task-title">
-                    <button className="home-text-button" aria-expanded={draft?.id === item.id} onClick={() => {
-                      setConflict(null);
-                      setDraft(draft?.id === item.id ? null : item);
-                    }}>{item.title}</button>
-                    {mode === "History" && <small>{item.status.replaceAll("_", " ")}</small>}
-                  </td>
-                  <td style={{ color: colors[item.category] ?? color(item.category) }}>{item.category}</td>
-                  <td className="home-task-date"><TaskDate value={item.planned_at} label="Do on" timezone={timezone} /></td>
-                  <td className="home-task-date"><TaskDate value={item.due_at} label="Deadline" timezone={timezone} />
-                    {mode !== "History" && level !== "normal" && <small className={`home-${level}`}>{level === "overdue" ? "Overdue" : "Urgent"}</small>}
-                  </td>
-                </tr>
-                {conflict === item.id && <tr><td colSpan={4}><p className="home-warning" role="alert">{conflictMessage}</p></td></tr>}
-                {draft?.id === item.id && <tr><td className="home-edit-cell" colSpan={4}>
-                  <TaskEditor item={draft} timezone={timezone} onClose={() => setDraft(null)} onSave={queue.refetch} onConflict={() => {
-                    setConflict(item.id);
-                    setDraft(null);
-                    queue.refetch();
-                  }} />
-                </td></tr>}
-              </Fragment>)}</tbody>
+            <tbody>{rows.map((row, index) => {
+              const { item, level, date } = row;
+              return (
+                <Fragment key={item.id}>
+                  {mode === "By date" && (index === 0 || date !== rows[index - 1].date) &&
+                    <tr><td className="home-muted home-date-group" colSpan={4}>{date ? displayDate(date, timezone) : "Unscheduled"}</td></tr>}
+                  <tr>
+                    <td className="home-task-title">
+                      <button className="home-text-button" aria-expanded={draft?.item.id === item.id} onClick={() => {
+                        setDraft(draft?.item.id === item.id ? null : row);
+                      }}>{item.title}</button>
+                      {mode === "History" && <small>{item.status.replaceAll("_", " ")}</small>}
+                    </td>
+                    <td style={{ color: colors[item.category] ?? color(item.category) }}>{item.category}</td>
+                    <td className="home-task-date"><TaskDate value={item.planned_at} label="Do on" timezone={timezone} /></td>
+                    <td className="home-task-date"><TaskDate value={item.due_at} label="Deadline" timezone={timezone} />
+                      {mode !== "History" && level !== "normal" && <small className={`home-${level}`}>{level === "overdue" ? "Overdue" : "Urgent"}</small>}
+                    </td>
+                  </tr>
+                  {draft?.item.id === item.id && <tr><td className="home-edit-cell" colSpan={4}>
+                    <TaskEditor item={draft.item} timezone={timezone} changed={draft.item.updated_at !== item.updated_at}
+                      onClose={() => setDraft(null)} onSave={queue.refetch} onConflict={queue.refetch} />
+                  </td></tr>}
+                </Fragment>);
+            })}</tbody>
           </table>}
       </div>
     </>}
@@ -145,10 +148,11 @@ function FileTask({ categories, onClose, onSave }: { categories: string[]; onClo
   </form>;
 }
 
-function TaskEditor({ item, timezone, onClose, onSave, onConflict }: {
-  item: AttentionItem; timezone: string; onClose: () => void; onSave: () => void; onConflict: () => void;
+function TaskEditor({ item, timezone, changed, onClose, onSave, onConflict }: {
+  item: AttentionItem; timezone: string; changed: boolean; onClose: () => void; onSave: () => void; onConflict: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [history, setHistory] = useState<AttentionHistory | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -167,8 +171,10 @@ function TaskEditor({ item, timezone, onClose, onSave, onConflict }: {
       onSave();
       onClose();
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409) onConflict();
-      else setError(error instanceof Error ? error.message : String(error));
+      if (error instanceof ApiError && error.status === 409) {
+        onConflict();
+        setSaveConflict(true);
+      } else setError(error instanceof Error ? error.message : String(error));
       setBusy(false);
     }
   }
@@ -201,6 +207,7 @@ function TaskEditor({ item, timezone, onClose, onSave, onConflict }: {
         {scheduleFields.map(([key, label]) => <label key={key}>{label}<input type="date" name={key} defaultValue={originalDate(key)} /></label>)}
         <label className="home-check"><input type="checkbox" name="urgent" defaultChecked={item.priority === "urgent"} /> Explicitly urgent</label>
       </div>
+      {(changed || saveConflict) && <p className="home-warning" role="alert">This task changed while you were editing. Your draft is still here.</p>}
       <SourceError error={error || historyError} />
       <div className="home-controls">
         <button type="submit">Save schedule</button>
