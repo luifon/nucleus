@@ -18,6 +18,7 @@
 //! - [`vault`] — vault search index and vault check over the Obsidian vault (ADR-035).
 
 pub mod agent_msg;
+pub mod attention;
 pub mod agents;
 pub mod caller;
 pub mod chore_state;
