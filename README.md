@@ -546,6 +546,13 @@ nucleus/
 
 ## Operating cheatsheet
 
+After changing `NUCLEUS_DECIDER_URL` in a swarm node's `.env`, refresh
+the root-owned node and signer settings using
+`tools/deploy/install-node-binary.sh --apply` and
+`tools/deploy/setup-signer-user.sh --apply` with that instance's arguments
+before starting the node job. The job refuses to start with stale sealed
+settings.
+
 ```bash
 # See every agent + its live state at a glance (the front door, ADR-016):
 #   open http://127.0.0.1:8092/agents   — or:  curl …/agents/api/list | jq

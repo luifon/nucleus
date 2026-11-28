@@ -1585,6 +1585,7 @@ check_cert_job() {
   assert_contains "$u" "ProtectProc=invisible"
   p="$(cat "$sr/etc/systemd/system/nucleus-decider-cert-push.service" 2>/dev/null)"
   assert_contains "$p" "User=nucleus-decider-certpush"
+  assert_contains "$p" "StartLimitIntervalSec=0"
   assert_contains "$p" "ExecStartPre=+/usr/local/lib/nucleus-decider-cert/decider-cert-push export --data $st/caddy --issuer-key acme-v02.api.letsencrypt.org-directory --name decider.example.com --issuer nucleus-decider-cert --out $st/out --group nucleus-decider-certpush"
   assert_contains "$p" "--cert-dir $st/out --name decider.example.com --front-port 8443 --target nucleus-decider-certin@192.0.2.10 --port 2222"
   assert_contains "$p" "--status $st/status/status.json"

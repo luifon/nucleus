@@ -17101,3 +17101,11 @@ wake within a fresh permit, compare the output of `pgrep -f
 'messaging/whatsapp/src/index.ts'` before and after sleep to verify the
 bot kept its PID. Then repeat with a sleep past validity and verify
 the old bot relinquishes the role.
+
+### S. Deployment after a decider URL change
+
+The deployment runbook describes instance markers when only the
+installer files are present. It also lists the node and signer installers
+that must refresh the sealed URL before the node job starts. Certificate
+push is a bounded, idempotent oneshot on an hourly timer. Disable its
+systemd start rate limit so an operator's manual retry can proceed.

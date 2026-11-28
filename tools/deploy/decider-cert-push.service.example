@@ -13,6 +13,8 @@
 Description=Nucleus decider certificate delivery (ADR-049)
 After=network-online.target
 Wants=network-online.target
+# Each start is a bounded, idempotent delivery check. Permit rapid manual retries.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

@@ -129,13 +129,26 @@ On every node:
 
 7. Set `NUCLEUS_DECIDER_URL=https://<name>:<port>` and `[swarm]
    decider_key`, then `nucleus instance check`: the row "Swarm decider"
-   says https, reachable and the certificate's days left.
+   says https, reachable and the certificate's days left. After changing
+   `NUCLEUS_DECIDER_URL` in the node's `.env`, run
+   `tools/deploy/install-node-binary.sh --apply` and
+   `tools/deploy/setup-signer-user.sh --apply` with the usual instance
+   arguments before starting the node job. Both installers refresh
+   root-owned settings that include the URL. The node refuses to start
+   if the sealed settings still contain the previous URL.
 
 A test decider beside the live one: the same steps with
 `NUCLEUS_LAUNCHD_PREFIX=<test prefix>` in the environment (or the
 checkout's `.env`), `--nucleus-bin <root-owned nucleus>` for the names,
 another port and another `listen` port (the live ones are refused), and
 `instance = "test"`; every name, folder and unit is the prefix's own.
+On a host with only the deploy scripts, create a `nucleus.toml` alongside
+them with `[instance]` and `test = true` on separate lines. Put
+`NUCLEUS_LAUNCHD_PREFIX=<test prefix>` in the `.env` in the same
+directory. Pass that directory as `--workspace-root` so the installer
+reads these two files, and pass `--nucleus-bin` as above. Apply this
+configuration on both hosts when the decider front and certificate issuer
+are separate.
 
 ### Verification after an install
 
