@@ -213,8 +213,7 @@ fn router_with_forwarder(
         .read(Method::Get, "/calendar", calendar)
         .read(Method::Get, "/study", study)
         .read(Method::Get, "/vault", vault)
-        .finish()
-        .fallback(|| async { HomeError(StatusCode::NOT_FOUND, "Home route not found.".into()) })
+        .finish_with_not_found("Home route not found.")
         .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),

@@ -1,8 +1,8 @@
-//! ADR-049 S7 (ruling D-S7.1): on a worker every ACT route of the dashboard
-//! answers a code-owned refusal that names the primary and its dashboard
-//! address (from `[nodes] peers`), after the class's own check; READ routes
-//! still serve with the device cookie; on the primary no act is refused for
-//! the role. Every act route comes from `route_policy::table()`. Its own
+//! ADR-049 S7 (ruling D-S7.1): on a worker ACT routes that require the
+//! primary name that node and its dashboard after the class's own check.
+//! Home's forwarding routes still validate the request on the worker.
+//! READ routes serve with the device cookie. Every act route comes from
+//! `route_policy::table()`. Its own
 //! test binary: it sets the working folder and the environment.
 
 use std::path::Path;
@@ -56,7 +56,7 @@ async fn call(app: &axum::Router, method: Method, path: &str, cookie: &str) -> (
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn on_a_worker_every_act_route_names_the_primary() {
+async fn worker_acts_name_the_primary_or_accept_home_forwarding_requests() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
     let ws = root.join("ws");
@@ -118,7 +118,12 @@ async fn on_a_worker_every_act_route_names_the_primary() {
     assert!(body.contains("\"role\":\"worker\"") && body.contains("\"primary\":\"node-b\"") && body.contains("https://node-b.example.invalid"), "{body}");
 
     let acts: Vec<_> = table().into_iter().filter(|e| e.class == Class::Act).collect();
-    for must in ["/work/api/reply", "/documents/files/{file}", "/approvals/api/decide", "/chat/api/chats"] {
+    let home_attention = "/api/home/attention";
+    let home_edit = format!("{home_attention}/{{id}}");
+    let home_writes = [home_attention, home_edit.as_str()];
+    for must in ["/work/api/reply", "/documents/files/{file}", "/approvals/api/decide", "/chat/api/chats"]
+        .into_iter().chain(home_writes)
+    {
         assert!(acts.iter().any(|e| e.path == must), "{must} is an act route of this app");
     }
     for e in &acts {
@@ -127,6 +132,11 @@ async fn on_a_worker_every_act_route_names_the_primary() {
             // The proxy-peer check runs first (this test does not come
             // through the proxy socket).
             assert!(s == StatusCode::FORBIDDEN && body.contains("not_through_proxy"), "{} {}: {s} {body}", e.method.as_str(), e.path);
+            continue;
+        }
+        if home_writes.contains(&e.path.as_str()) {
+            // The empty fixture reaches Home's payload validation.
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{} {}: {body}", e.method.as_str(), e.path);
             continue;
         }
         assert_eq!(s, StatusCode::CONFLICT, "{} {}: {body}", e.method.as_str(), e.path);

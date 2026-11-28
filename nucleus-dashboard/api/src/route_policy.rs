@@ -179,6 +179,13 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self
     }
 
+    /// A static JSON response for unmatched paths under this router.
+    pub fn finish_with_not_found(self, message: &'static str) -> Router<S> {
+        self.router.fallback(move || async move {
+            (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": message })))
+        })
+    }
+
     /// The router (to give its state and nest at the prefix).
     pub fn finish(self) -> Router<S> {
         self.router
