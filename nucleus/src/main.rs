@@ -38,6 +38,7 @@ Operator tools:
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
+  needs-me <sub>        actions that need the operator (list|add|edit|…)
   events <sub>          report and list pipeline events (emit|list)
 
 Every command accepts --help.
@@ -73,7 +74,7 @@ async fn main() -> Result<()> {
     sub.extend(argv.into_iter().skip(1));
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills") {
+    if matches!(name.as_str(), "needs-me" | "tasks" | "session-send" | "session-search" | "work" | "events" | "skills") {
         nucleus_core::init_tracing_stderr();
     } else {
         nucleus_core::init_tracing();
@@ -106,6 +107,7 @@ async fn main() -> Result<()> {
         "session-send" => nucleus_core::cmd::session_send::run(sub).await,
         "skills" => nucleus_core::cmd::skills::run(sub).await,
         "usage" => nucleus_core::cmd::usage::run(sub).await,
+        "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
