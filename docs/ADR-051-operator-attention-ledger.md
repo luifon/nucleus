@@ -30,6 +30,94 @@ stable keys. Repeat imports of the same snapshot are harmless. A conflicting
 snapshot fails without applying changes. The source owner verifies the import
 before retiring its old writable store.
 
+## Recurring series
+
+Work that comes back on a schedule is described once as a series and
+filed as ordinary tasks at the time the operator needs to act. Recurrence is
+a property of the series, not a category: each series names the category its
+tasks belong to. `nucleus_core::attention::series` owns the series tables in
+`memory/attention.db` (migration v2 of the ledger, applied through
+`nucleus_core::migrate`); the series records hold operator-personal details and
+stay in that database, never in a committed file.
+
+A series has exactly one trigger:
+
+- **Schedule.** An RFC 5545 RRULE line (`FREQ` of `DAILY` or longer; no
+  `DTSTART`, `BYHOUR`, `BYMINUTE` or `BYSECOND`, so a rule gives at most one
+  deadline per day) evaluated in `NUCLEUS_TZ` at local noon from the
+  series' `starts_on` day. Noon is used because some zones skip midnight on
+  their DST day. Each
+  occurrence is a deadline (a date-only `due_at`). The task is filed
+  `lead_days` before that deadline (0 to 366), never on the deadline itself
+  unless the lead time is 0. Example: `FREQ=WEEKLY;BYDAY=FR` with a lead time
+  of 1 files Friday's tasks on Thursday; `FREQ=MONTHLY;BYMONTHDAY=-1` with 3
+  files the month-end task three days before the last day of the month.
+- **Reminder fire.** A reminder number. When that reminder's fire reaches the
+  operator, the series files one occurrence with no deadline. "Reaches" means
+  a skill-fire reply forwarded to at least one channel, a body delivered to a
+  channel, or the fallback content delivered after a failed session. A
+  silent reply (`HEARTBEAT_OK`) and a failed fire with no fallback file
+  nothing. The occurrence is the local day of the reminder's scheduled
+  `next_fire_at`, so a retried fire of the same slot files nothing new.
+  The worker first records the slot in `series_filings` in
+  `memory/reminders.db`, next to its delivery record; each tick then files
+  every recorded slot that is not yet filed and retries a failed ledger
+  write on the next tick. A ledger that is locked or missing at delivery
+  therefore delays the task and does not lose it.
+
+A series lists parts. Each part becomes its own task titled
+`<series title> — <part>`; a series with no parts files one task with the
+series title. A task's ledger key is `source = series`,
+`source_key = <series id>|<occurrence day>|<part>`, and the task carries
+`series_id`. The existing `(source, source_key)` uniqueness makes every
+filing safe to repeat. Filed tasks are ordinary ledger items: they are
+snoozed, rescheduled, completed and cancelled the same way, and their history
+starts with a `created` event naming the series and occurrence. A cancelled
+or completed occurrence is never filed again.
+
+The reminders tick (`reminders-tick`, every minute) runs the pending
+reminder filings and then the schedule pass after it delivers reminders, so
+a slow ledger never delays a reminder. `nucleus needs-me materialize` runs
+the schedule pass by hand; with `--workspace` the CLI loads that
+workspace's `.env` first, so `NUCLEUS_TZ` is the same as the worker's. A pass files every occurrence whose filing day has arrived
+since the series' `materialized_through` day, so occurrences missed while the
+Mac was off are filed on the next tick, at most 400 per series per pass.
+Each occurrence is its own work: an open task from last week stays open and
+becomes overdue next to this week's task. A ledger error is logged and never
+blocks reminder delivery. Each series runs in its own transaction; a
+series whose pass fails is reported (logged by the tick, listed under
+`failed` by the CLI) and the other series still file. Reading the ledger
+never files tasks.
+
+Edits (`needs-me series edit <id>` with `expected_updated_at`) apply to
+occurrences filed after the edit; filed tasks keep their titles and
+deadlines. An edit that changes the rule, the lead time or the trigger moves
+`materialized_through` back to yesterday, so deadlines from today on that
+the new settings make due are filed on the next pass (existing keys prevent
+duplicates). Setting `active` to false stops filing; setting it back to true
+moves `materialized_through` forward to yesterday, so deadlines that passed
+while the series was paused are not filed. Every series write and
+its `attention_series_events` row commit together.
+
+### Holidays
+
+A holiday never moves a date. When a series task's deadline is a holiday in
+one of the series' `holiday_calendars`, the listing adds a note such as
+`The deadline, Fri 2026-12-25, is a holiday: Christmas Day (BR, US)`. The
+dashboard and the vault Home show "Holiday" next to the deadline and the
+full note in the task details. The note is computed when the ledger is read,
+so a holiday added later also marks tasks filed earlier.
+
+Two calendars are built in and computed from their rules in
+`attention::holidays`: `BR` (national holidays, Black Consciousness Day from
+2024, and the federal optional days off of Carnival and Corpus Christi,
+labelled as such) and `US` (federal holidays plus their observed weekdays:
+Saturday to Friday, Sunday to Monday). The operator adds state, municipal or
+one-off days with `needs-me holiday add <calendar> <YYYY-MM-DD> <name>`,
+under a built-in calendar or a new one such as `BR-SP`, and lists them with
+`needs-me holiday list --calendars BR,US --from … --to …`. A reminder series
+has no deadline and takes no calendars.
+
 ## First rollout
 
 The local vault home calls the CLI on the same Mac. It reads calendar events

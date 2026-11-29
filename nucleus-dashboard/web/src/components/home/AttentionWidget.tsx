@@ -87,6 +87,7 @@ export default function AttentionWidget({ filters, colors, timezone, refresh, se
                     <td className="home-task-date"><TaskDate value={item.planned_at} label="Do on" timezone={timezone} /></td>
                     <td className="home-task-date"><TaskDate value={item.due_at} label="Deadline" timezone={timezone} />
                       {mode !== "History" && level !== "normal" && <small className={`home-${level}`}>{level === "overdue" ? "Overdue" : "Urgent"}</small>}
+                      {item.holiday && <small className="home-holiday" title={item.holiday}>Holiday</small>}
                     </td>
                   </tr>
                   {draft?.item.id === item.id && <tr><td className="home-edit-cell" colSpan={4}>
@@ -200,6 +201,7 @@ function TaskEditor({ item, timezone, changed, onClose, onSave, onConflict }: {
   }
   return <form className="home-form" onSubmit={submit} aria-label={`Edit ${item.title}`}>
     <fieldset disabled={busy}>
+      {item.holiday && <p className="home-holiday-note">{item.holiday}</p>}
       {item.description && <p className="home-description">{item.description}</p>}
       {item.source_url && /^https?:\/\//i.test(item.source_url) &&
         <a className="home-link" href={item.source_url} target="_blank" rel="noopener noreferrer">Open source</a>}

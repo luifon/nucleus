@@ -189,6 +189,24 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         name: "daily-session-to-core",
         step: nucleus_core::migrate::Step::Sql("DROP TABLE IF EXISTS reminder_daily_session"),
     },
+    // ADR-051 reminder series: a fire that reached the operator records its
+    // slot here first; the tick files the linked series in the ledger and
+    // retries until that write succeeds.
+    nucleus_core::migrate::Migration {
+        version: 9,
+        name: "series-filings",
+        step: nucleus_core::migrate::Step::Sql(
+            "CREATE TABLE IF NOT EXISTS series_filings (
+                 reminder_id  INTEGER NOT NULL,
+                 slot         TEXT    NOT NULL,
+                 recorded_at  TEXT    NOT NULL,
+                 filed_at     TEXT,
+                 attempts     INTEGER NOT NULL DEFAULT 0,
+                 last_error   TEXT,
+                 PRIMARY KEY (reminder_id, slot)
+             )",
+        ),
+    },
 ];
 
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
@@ -1453,4 +1471,50 @@ mod parse_at_tests {
         assert!(parse_at_with_now("nowish", fixed_now()).is_err());
         assert!(parse_at_with_now("tomorrow", fixed_now()).is_err());
     }
+}
+
+/// Record that the fire of `reminder_id` for `slot` (local day) reached the
+/// operator. Recording the same slot again keeps the first row.
+pub async fn record_series_filing(pool: &SqlitePool, reminder_id: i64, slot: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO series_filings(reminder_id, slot, recorded_at) VALUES (?, ?, ?)",
+    )
+    .bind(reminder_id)
+    .bind(slot)
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Recorded fires whose series are not yet filed in the ledger, oldest first.
+pub async fn pending_series_filings(pool: &SqlitePool) -> Result<Vec<(i64, String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT reminder_id, slot, attempts FROM series_filings
+         WHERE filed_at IS NULL ORDER BY recorded_at, reminder_id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn finish_series_filing(
+    pool: &SqlitePool,
+    reminder_id: i64,
+    slot: &str,
+    error: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE series_filings
+         SET attempts = attempts + 1,
+             filed_at = CASE WHEN ?3 IS NULL THEN ?4 ELSE NULL END,
+             last_error = ?3
+         WHERE reminder_id = ?1 AND slot = ?2",
+    )
+    .bind(reminder_id)
+    .bind(slot)
+    .bind(error)
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
 }

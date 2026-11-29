@@ -1,4 +1,7 @@
 //! Operator actions surfaced by the vault home and other local clients.
+pub mod holidays;
+pub mod series;
+
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -6,6 +9,7 @@ use serde_json::Value;
 use sqlx::{FromRow, SqlitePool};
 use std::path::Path;
 
+/// Ledger tables of the first rollout (migration v1).
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS categories (
     name TEXT PRIMARY KEY COLLATE NOCASE
@@ -41,6 +45,78 @@ CREATE TABLE IF NOT EXISTS attention_events (
 CREATE INDEX IF NOT EXISTS attention_history ON attention_events(item_id, occurred_at);
 ";
 
+/// Recurring series and holidays (migration v2).
+const SERIES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS attention_series (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL REFERENCES categories(name),
+    title TEXT NOT NULL,
+    description TEXT,
+    parts TEXT NOT NULL,
+    rrule TEXT,
+    reminder_id INTEGER,
+    lead_days INTEGER NOT NULL,
+    holiday_calendars TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    starts_on TEXT NOT NULL,
+    materialized_through TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((rrule IS NULL) <> (reminder_id IS NULL))
+);
+CREATE TABLE IF NOT EXISTS attention_series_events (
+    id TEXT PRIMARY KEY,
+    series_id TEXT NOT NULL REFERENCES attention_series(id),
+    event_type TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holidays (
+    calendar TEXT NOT NULL,
+    day TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (calendar, day, name)
+);
+";
+
+const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration {
+        version: 1,
+        name: "baseline",
+        step: crate::migrate::Step::Sql(SCHEMA),
+    },
+    crate::migrate::Migration {
+        version: 2,
+        name: "recurring-series",
+        step: crate::migrate::Step::Rust(series_v2),
+    },
+];
+
+/// Idempotent: a ledger opened by the build that introduced series already
+/// has these tables and the column, and two processes may run it at once.
+fn series_v2(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        sqlx::raw_sql(SERIES_SCHEMA).execute(pool).await?;
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('attention_items')")
+                .fetch_all(pool)
+                .await?;
+        if !columns.iter().any(|name| name == "series_id") {
+            if let Err(err) = sqlx::query(
+                "ALTER TABLE attention_items ADD COLUMN series_id TEXT REFERENCES attention_series(id)",
+            )
+            .execute(pool)
+            .await
+            {
+                if !err.to_string().contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 #[derive(FromRow, Serialize, ts_rs::TS)]
 #[ts(export, rename = "AttentionItem")]
 pub struct Item {
@@ -64,6 +140,12 @@ pub struct Item {
     pub blocked_by: Option<String>,
     #[serde(skip_serializing)]
     pub source_record: Option<String>,
+    /// The recurring series that filed this item.
+    pub series_id: Option<String>,
+    /// Set by the listing when the deadline is a holiday in one of the
+    /// series' calendars.
+    #[sqlx(skip)]
+    pub holiday: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -114,7 +196,10 @@ pub struct Import {
 }
 
 pub async fn open(workspace: &Path) -> Result<SqlitePool> {
-    let path = workspace.join("memory/attention.db");
+    open_at(&workspace.join("memory/attention.db")).await
+}
+
+pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
     // Task descriptions may include personal information. Set permissions
     // before SQLite opens the file and creates its sidecars.
     std::fs::create_dir_all(path.parent().context("task database parent")?)?;
@@ -125,13 +210,13 @@ pub async fn open(workspace: &Path) -> Result<SqlitePool> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(&path) {
+    match options.open(path) {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err.into()),
     }
-    let pool = crate::db::open(&path).await?;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+    let pool = crate::db::open(path).await?;
+    crate::migrate::migrate(&pool, MIGRATIONS).await?;
     Ok(pool)
 }
 
@@ -214,7 +299,16 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
     .bind(history)
     .fetch_all(db)
     .await?;
+    let calendars = series::calendars(db).await?;
     for item in &mut items {
+        if let (Some(series), Some(AttentionDate::Day(day))) = (
+            &item.series_id,
+            item.due_at.as_deref().and_then(AttentionDate::parse),
+        ) {
+            if let Some(names) = calendars.get(series).filter(|names| !names.is_empty()) {
+                item.holiday = holidays::note(db, names, day).await?;
+            }
+        }
         if let Some(record) = &item.source_record {
             let row: Value = serde_json::from_str(record)?;
             item.blocked_by = row["blocked_by_task_id"]
@@ -506,6 +600,48 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn migration_accepts_old_and_partly_upgraded_ledgers() {
+        for with_series in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("attention.db");
+            {
+                // A ledger written before versioned migrations existed.
+                let pool = crate::db::open(&path).await.unwrap();
+                sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+                if with_series {
+                    // The first series build added these without a version row.
+                    sqlx::raw_sql(SERIES_SCHEMA).execute(&pool).await.unwrap();
+                    sqlx::query("ALTER TABLE attention_items ADD COLUMN series_id TEXT")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                add_category(&pool, "Work").await.unwrap();
+                sqlx::query(
+                    "INSERT INTO attention_items(id,category,title,source,status,owner,priority,created_at,updated_at)
+                     VALUES ('old','Work','Old','fixture','open','operator','normal','2026-01-01','2026-01-01')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            let db = open_at(&path).await.unwrap();
+            let listing = listing(&db, false).await.unwrap();
+            assert_eq!(listing.items.len(), 1);
+            assert_eq!(listing.items[0].series_id, None);
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(versions, [1, 2]);
+            // Opening again runs nothing.
+            open_at(&path).await.unwrap();
+        }
+    }
 
     #[test]
     fn dates_are_canonical_for_new_writes() {

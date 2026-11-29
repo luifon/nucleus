@@ -24,3 +24,6 @@ sqlx = { workspace = true }
 serde = { workspace = true }
 futures = { workspace = true }
 ts-rs = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

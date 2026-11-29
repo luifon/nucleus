@@ -122,6 +122,7 @@
 .home-counts span { border: 1px solid var(--home-line); border-radius: 4px; padding: 2px 5px; font-size: 10px; }
 .home-page .home-overdue { color: #ff8386; }
 .home-page .home-urgent { color: var(--home-amber); }
+.home-page .home-holiday, .home-page .home-holiday-note { color: var(--home-amber); }
 .home-filters { margin: 8px 0; }
 .home-filters summary { color: var(--home-muted); font-size: 11px; }
 .home-filters .home-controls { margin-top: 6px; }

@@ -196,6 +196,8 @@ mod tests {
             updated_at: "2025-01-01T00:00:00Z".into(),
             blocked_by: None,
             source_record: None,
+            series_id: None,
+            holiday: None,
         }
     }
 
