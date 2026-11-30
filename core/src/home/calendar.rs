@@ -28,6 +28,13 @@ pub struct Calendar {
     pub days: Vec<CalendarDay>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct CalendarPerson {
+    pub name: Option<String>,
+    pub email: Option<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize, TS)]
 #[ts(export)]
 pub struct CalendarEvent {
@@ -40,6 +47,10 @@ pub struct CalendarEvent {
     #[serde(rename = "allDay")]
     pub all_day: bool,
     pub location: Option<String>,
+    /// The organizer and the other invited people, without the calendar's
+    /// own account. A reader that does not report people leaves it empty.
+    #[serde(default)]
+    pub attendees: Vec<CalendarPerson>,
 }
 
 #[derive(Clone, Serialize, TS)]
@@ -252,6 +263,25 @@ mod tests {
         );
         assert!(one.is_ok() && two.is_ok());
         assert_eq!(launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn feed_reads_invited_people_and_accepts_a_reader_without_them() {
+        let event = |extra: &str| {
+            format!(
+                r#"{{"calendars":["c"],"events":[{{"title":"t","calendar":"c","start":"2030-01-01T10:00:00Z","end":"2030-01-01T11:00:00Z","allDay":false{extra}}}]}}"#
+            )
+        };
+        let old: Feed = serde_json::from_str(&event("")).unwrap();
+        assert!(old.events[0].attendees.is_empty());
+        // Swift's encoder leaves out absent optionals.
+        let new: Feed =
+            serde_json::from_str(&event(r#","attendees":[{"name":"Example Person"},{}]"#)).unwrap();
+        assert_eq!(
+            new.events[0].attendees[0].name.as_deref(),
+            Some("Example Person")
+        );
+        assert_eq!(new.events[0].attendees[1].email, None);
     }
 
     #[cfg(target_os = "macos")]

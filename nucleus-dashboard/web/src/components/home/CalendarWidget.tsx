@@ -99,6 +99,15 @@ export default function CalendarWidget({ filters, colors, timezone, refresh, set
           {eventIndex === index && <div className="home-event-detail">
             <span>{event.allDay ? "All day" : `${displayDate(event.start, timezone)} ${time(event.start)} – ${displayDate(event.end, timezone)} ${time(event.end)}`}</span>
             {event.location && <span>{event.location}</span>}
+            {event.attendees.length > 0 && <>
+              <span>Invited</span>
+              <ul className="home-event-people">
+                {event.attendees.map((person, at) => <li key={person.email ?? at}>
+                  {person.name ?? person.email}
+                  {person.name && person.email && <small>{person.email}</small>}
+                </li>)}
+              </ul>
+            </>}
           </div>}
         </div>;
       })}
