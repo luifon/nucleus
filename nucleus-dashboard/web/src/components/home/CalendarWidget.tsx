@@ -98,7 +98,9 @@ export default function CalendarWidget({ filters, colors, timezone, refresh, set
           </button>
           {eventIndex === index && <div className="home-event-detail">
             <span>{event.allDay ? "All day" : `${displayDate(event.start, timezone)} ${time(event.start)} – ${displayDate(event.end, timezone)} ${time(event.end)}`}</span>
-            {event.location && <span>{event.location}</span>}
+            {event.link && /^https?:\/\//i.test(event.link) &&
+              <a className="home-link" href={event.link} target="_blank" rel="noopener noreferrer">Join call</a>}
+            {event.location && event.location !== event.link && <span>{event.location}</span>}
             {event.attendees.length > 0 && <>
               <span>Invited</span>
               <ul className="home-event-people">

@@ -51,6 +51,9 @@ pub struct CalendarEvent {
     /// own account. A reader that does not report people leaves it empty.
     #[serde(default)]
     pub attendees: Vec<CalendarPerson>,
+    /// The http(s) address that joins the call.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Serialize, TS)]
@@ -273,7 +276,7 @@ mod tests {
             )
         };
         let old: Feed = serde_json::from_str(&event("")).unwrap();
-        assert!(old.events[0].attendees.is_empty());
+        assert!(old.events[0].attendees.is_empty() && old.events[0].link.is_none());
         // Swift's encoder leaves out absent optionals.
         let new: Feed =
             serde_json::from_str(&event(r#","attendees":[{"name":"Example Person"},{}]"#)).unwrap();

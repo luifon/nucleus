@@ -6,4 +6,8 @@ export type CalendarEvent = { title: string, calendar: string, start: string, en
  * The organizer and the other invited people, without the calendar's
  * own account. A reader that does not report people leaves it empty.
  */
-attendees: Array<CalendarPerson>, };
+attendees: Array<CalendarPerson>,
+/**
+ * The http(s) address that joins the call.
+ */
+link: string | null, };
