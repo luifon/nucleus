@@ -136,7 +136,7 @@ their existing local source programs. The vault reader applies the
 dashboard's vault exclusions before returning note titles, note links, or
 ratings. Areas may show an excluded area's name and a folder-only link to
 the local vault app. The shortcut uses only the area directory name.
-File previews, search and recent notes still apply the exclusion floor. Calendar periods, timed deadlines and the end of a date-only
+File previews, search and recent notes still apply the exclusion floor. Recent Notes also leaves out notes under any folder named in `[home] recent_exclude_folders` (case-insensitive, any depth, empty by default). Calendar periods, timed deadlines and the end of a date-only
 deadline use `NUCLEUS_TZ` (then `TZ`, with UTC as the default).
 
 | Widget ID | Local vault Home inventory | Shared read |

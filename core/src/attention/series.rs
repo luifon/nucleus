@@ -707,12 +707,12 @@ mod tests {
     async fn month_end_series_appears_three_days_before() {
         let (_dir, db) = ledger().await;
         let mut input = schedule("FREQ=MONTHLY;BYMONTHDAY=-1", 3, &[], "2026-12-01");
-        input.title = "Monthly invoices".into();
+        input.title = "Month-end task".into();
         add(&db, input, at("2026-11-29"), ZONE).await.unwrap();
         assert!(materialize(&db, at("2026-12-27"), ZONE).await.unwrap().filed.is_empty());
         let filed = materialize(&db, at("2026-12-28"), ZONE).await.unwrap().filed;
         assert_eq!(filed.len(), 1);
-        assert_eq!(filed[0].title, "Monthly invoices");
+        assert_eq!(filed[0].title, "Month-end task");
         assert_eq!(filed[0].due_at.as_deref(), Some("2026-12-31"));
     }
 

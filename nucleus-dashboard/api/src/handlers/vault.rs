@@ -789,6 +789,7 @@ mod tests {
                     .into_iter()
                     .map(|id| HomeWidget { id, filters: vec![] })
                     .collect(),
+                recent_exclude_folders: vec![],
             },
             sources: Sources { study_note: Some(note.clone()), ..Sources::default() },
             workspace: ws,
@@ -824,7 +825,8 @@ mod tests {
         use nucleus_core::home::{HomeConfig, HomeWidget, Sources, WidgetId};
         let app = home_api::mounted(Arc::new(home_api::HomeState {
             config: HomeConfig { widgets: [WidgetId::Areas, WidgetId::RecentNotes, WidgetId::StudyProgress]
-                .into_iter().map(|id| HomeWidget { id, filters: vec![] }).collect() },
+                .into_iter().map(|id| HomeWidget { id, filters: vec![] }).collect(),
+                recent_exclude_folders: vec![] },
             sources: Sources { study_note: Some(note.to_owned()), ..Sources::default() },
             workspace: ws.to_owned(),
             vault: root.to_owned(),

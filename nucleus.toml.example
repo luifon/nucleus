@@ -42,6 +42,9 @@ widgets = [
     { id = "recent-notes" },
     { id = "wellbeing" },
 ]
+# Folder names (any depth, case-insensitive) whose notes never appear in
+# Recent Notes. Empty by default.
+# recent_exclude_folders = ["private-folder"]
 
 [news]
 # Informational — the real schedule is the plist's StartCalendarInterval

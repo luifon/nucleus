@@ -31,7 +31,7 @@ Status: proposed
 
 What waits on the operator is spread over several places in Nucleus: work
 items (ADR-036), background tasks (ADR-033), reminder failures (ADR-006),
-skill suggestions (ADR-038) and job applications. He has to check each one.
+skill suggestions (ADR-038) and operator-personal tools. He has to check each one.
 
 The surveyed products each give one place to see what waits on the user:
 a primary bot that collects it, a badge, or a morning brief. The operator
@@ -62,7 +62,7 @@ labelled as that source's text, after the secret filter and a length cap.
 - Agent track-record reviews (ADR-042): the monthly keep / split / merge /
   retire recommendations.
 - Failed reminder fires (ADR-006).
-- Job applications that need action.
+- Items from operator-personal tools that need action.
 - Unanswered questions from sessions.
 
 ### 3. Dashboard page
@@ -131,7 +131,7 @@ item's page or from this view; one confirmation unlocks that browser for
 
 - Builder, unit: one fixture per source (a work item waiting for plan
   approval, an approval request, a login step, a skill and a knowledge
-  suggestion, an agent review, a failed fire, a job application, an
+  suggestion, an agent review, a failed fire, an operator-personal tool item, an
   unanswered question) gives exactly one line with its code-written
   recommendation; a source with nothing pending gives no line; nothing
   from model text or outside text appears in a line.

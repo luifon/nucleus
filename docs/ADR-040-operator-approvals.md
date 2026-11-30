@@ -60,8 +60,8 @@ approval:
 - Sending email, through the mail connector or the local mail app.
 - Deleting or moving many mail messages at once.
 - Creating a calendar event that invites anyone other than the operator.
-- Browser form submissions: issuing or cancelling a service invoice on the
-  government portal, and submitting a job application.
+- Browser form submissions on external sites, for example a government
+  portal.
 - `git push` outside the work pipeline (ADR-036). The work pipeline's
   pushes are Nucleus code and keep their own checks.
 - Deleting files outside the session's own working folder. ADR-041 decides
