@@ -181,12 +181,13 @@
 .home-markers span { flex: 0 1 3px; min-width: 2px; border-radius: 50%; }
 .home-agenda { margin-top: 4px; scrollbar-gutter: auto; }
 .home-event + .home-event { border-top: 1px solid var(--home-line); }
-.home-event .home-text-button { display: grid; grid-template-columns: 55px minmax(0, 1fr); align-items: baseline; column-gap: 8px; row-gap: 2px; padding: 6px 0; }
+.home-event-time { white-space: nowrap; }
+.home-event .home-text-button { display: grid; grid-template-columns: 86px minmax(0, 1fr); align-items: baseline; column-gap: 8px; row-gap: 2px; padding: 6px 0; }
 .home-event-name { min-width: 0; overflow-wrap: anywhere; }
 .home-event .home-event-source { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .home-event-people { margin: 0; padding: 0; list-style: none; max-height: 160px; overflow-y: auto; overflow-wrap: anywhere; }
 .home-event-people small { margin-left: 8px; color: var(--home-muted); }
-.home-event-detail { display: grid; gap: 2px; color: var(--home-muted); padding: 0 0 6px 63px; }
+.home-event-detail { display: grid; gap: 2px; color: var(--home-muted); padding: 0 0 6px 94px; }
 
 .home-notes { max-height: clamp(122px, 20vh, 208px); }
 .home-note-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 8px; border-bottom: 1px solid var(--home-line); padding: 5px 0; }
@@ -220,8 +221,8 @@
 .home-chart-hit { fill: transparent; cursor: pointer; }
 .home-chart-hit:hover, .home-chart-hit:focus-visible { fill: #ffffff10; }
 
-@container calendar (min-width: 350px) {
-  .home-event .home-text-button { grid-template-columns: 55px minmax(0, 1fr) minmax(0, 36%); }
+@container calendar (min-width: 390px) {
+  .home-event .home-text-button { grid-template-columns: 86px minmax(0, 1fr) minmax(0, 36%); }
   .home-event .home-event-source { grid-column: 3; text-align: right; }
 }
 @container calendar (max-width: 290px) {

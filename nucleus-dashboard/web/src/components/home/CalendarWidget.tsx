@@ -92,7 +92,7 @@ export default function CalendarWidget({ filters, colors, timezone, refresh, set
         return <div key={index} className="home-event">
           <button className="home-text-button" aria-expanded={eventIndex === index}
             onClick={() => setEventIndex(eventIndex === index ? null : index)}>
-            <span style={{ color: tint }}>{event.allDay ? "All day" : time(event.start)}</span>
+            <span className="home-event-time" style={{ color: tint }}>{event.allDay ? "All day" : `${time(event.start)} - ${time(event.end)}`}</span>
             <span className="home-event-name">{event.title}</span>
             <small className="home-event-source" style={{ color: tint }} title={event.calendar}>{event.calendar}</small>
           </button>
