@@ -33,7 +33,34 @@ pub struct Calendar {
 pub struct CalendarPerson {
     pub name: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub reply: Option<Reply>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename = "CalendarReply")]
+pub enum Reply {
+    Pending,
+    Accepted,
+    Declined,
+    Tentative,
+}
+
+/// Accept an invitation: one occurrence, or the whole series.
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct CalendarAccept {
+    pub id: String,
+    #[ts(type = "string")]
+    pub start: DateTime<Utc>,
+    pub series: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct AcceptRefused(String);
 
 #[derive(Clone, Deserialize, Serialize, TS)]
 #[ts(export)]
@@ -54,6 +81,16 @@ pub struct CalendarEvent {
     /// The http(s) address that joins the call.
     #[serde(default)]
     pub link: Option<String>,
+    /// With the start, names one occurrence for an answer.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub recurring: bool,
+    /// The operator's own answer; absent when he was not invited.
+    #[serde(default)]
+    pub reply: Option<Reply>,
+    #[serde(default, rename = "canReply")]
+    pub can_reply: bool,
 }
 
 #[derive(Clone, Serialize, TS)]
@@ -163,17 +200,61 @@ pub async fn calendar(
         CalendarPeriod::Week => 7,
         CalendarPeriod::Month => 42,
     };
-    static READER: OnceLock<CalendarReader> = OnceLock::new();
     let range = Range {
         app: app.clone(),
         start,
         length,
         zone,
     };
-    READER
-        .get_or_init(CalendarReader::default)
+    reader()
         .read(range.clone(), read_feed(range))
         .await
+}
+
+fn reader() -> &'static CalendarReader {
+    static READER: OnceLock<CalendarReader> = OnceLock::new();
+    READER.get_or_init(CalendarReader::default)
+}
+
+/// Send the answer through the calendar app's own account. The spawned task
+/// keeps the helper running when the HTTP caller disconnects.
+pub async fn accept(sources: &Sources, input: CalendarAccept) -> Result<Reply> {
+    ensure!(
+        !input.id.is_empty() && input.id.len() <= 1000 && !input.id.contains('\0'),
+        "invalid event id"
+    );
+    let app = sources
+        .calendar_app
+        .clone()
+        .context("calendar reader is not configured")?;
+    let mut recent = reader().recent.clone().lock_owned().await;
+    tokio::spawn(async move {
+        let mut command = tokio::process::Command::new(program(&app).await?);
+        command
+            .arg("accept")
+            .arg(&input.id)
+            .arg(input.start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .arg(if input.series { "series" } else { "this" });
+        let result = command_output(&mut command, 45).await;
+        // The next read must not reuse a feed from before the answer.
+        recent.clear();
+        parse_answer(&result.context("running calendar reader")?)
+    })
+    .await
+    .context("joining calendar answer")?
+}
+
+fn parse_answer(bytes: &[u8]) -> Result<Reply> {
+    #[derive(Deserialize)]
+    struct Answer {
+        reply: Option<Reply>,
+        error: Option<String>,
+    }
+    let answer: Answer = serde_json::from_slice(bytes).context("invalid calendar answer")?;
+    match answer {
+        Answer { error: Some(error), .. } => Err(AcceptRefused(error).into()),
+        Answer { reply, .. } => reply.context("calendar answer has no reply"),
+    }
 }
 
 async fn read_feed(
@@ -285,6 +366,15 @@ mod tests {
             Some("Example Person")
         );
         assert_eq!(new.events[0].attendees[1].email, None);
+        assert!(!new.events[0].can_reply && new.events[0].reply.is_none());
+    }
+
+    #[test]
+    fn an_answer_is_a_reply_or_the_readers_refusal() {
+        assert_eq!(parse_answer(br#"{"reply":"accepted"}"#).unwrap(), Reply::Accepted);
+        let refused = parse_answer(br#"{"error":"not found"}"#).unwrap_err();
+        assert!(refused.is::<AcceptRefused>());
+        assert!(parse_answer(b"{}").is_err());
     }
 
     #[cfg(target_os = "macos")]
