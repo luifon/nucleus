@@ -222,7 +222,7 @@
 .home-chart-hit:hover, .home-chart-hit:focus-visible { fill: #ffffff10; }
 
 @container calendar (min-width: 390px) {
-  .home-event .home-text-button { grid-template-columns: 86px minmax(0, 1fr) minmax(0, 36%); }
+  .home-event .home-text-button { grid-template-columns: 86px minmax(0, 1fr) minmax(0, 20%); }
   .home-event .home-event-source { grid-column: 3; text-align: right; }
 }
 @container calendar (max-width: 290px) {
