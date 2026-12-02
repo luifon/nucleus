@@ -1,6 +1,7 @@
 import { useState, type ComponentType } from "react";
 import AttentionWidget from "@/components/home/AttentionWidget";
 import CalendarWidget from "@/components/home/CalendarWidget";
+import FocusTimer from "@/components/home/FocusTimer";
 import { AreasWidget, ProjectsWidget, RecentWidget, StudyWidget, WellbeingWidget } from "@/components/home/ReferenceWidgets";
 import { displayDate, NoteLink, SourceError } from "@/components/home/shared";
 import { getHomeLayout, getHomeVault } from "@/lib/api/home";
@@ -60,6 +61,7 @@ function Home({ layout }: { layout: HomeLayout }) {
     <div className="home-toolbar home-controls">
       {vault.data?.home_note && <NoteLink note={vault.data.home_note} vault={vault.data.vault_name} label="Home note" />}
       <button onClick={() => setRefresh((count) => count + 1)}>Refresh</button>
+      <FocusTimer timezone={layout.timezone} />
       <time className="home-push" dateTime={now}>
         {displayDate(now, layout.timezone, { weekday: "long", month: "long", day: "numeric" })}
       </time>

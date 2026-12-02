@@ -50,6 +50,10 @@
 .home-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .home-toolbar { gap: 7px; padding: 6px 0 13px; max-width: 1660px; margin-inline: auto; }
 .home-toolbar time { color: #62dcff; font-size: 12px; white-space: nowrap; }
+.home-focus { display: inline-flex; align-items: center; gap: 6px; padding-left: 8px; border-left: 1px solid var(--home-line); font-size: 12px; }
+.home-toolbar .home-focus-clock { color: var(--home-ink, inherit); font-variant-numeric: tabular-nums; min-width: 5ch; }
+.home-focus-focus .home-focus-phase { color: #ff8386; }
+:is(.home-focus-short, .home-focus-long) .home-focus-phase { color: #73e9ac; }
 .home-push { margin-inline-start: auto; }
 .home-grid {
   display: grid;

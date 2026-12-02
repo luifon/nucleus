@@ -149,8 +149,13 @@ deadline use `NUCLEUS_TZ` (then `TZ`, with UTC as the default).
 | `recent-notes` | The 18 most recently modified eligible notes show their titles and parent folders. Each note opens in the vault. | The plugin reads vault Markdown metadata and modification times. Both views can use the vault feed's `recent` field. |
 | `wellbeing` | The last 30 days of check-ins show mental, physical and spiritual ratings from 1 to 5. Selecting a plotted date reveals its scores. A link opens the check-in overview. | The plugin reads values from date-named notes' frontmatter. Both views can use the vault feed's `wellbeing`, `wellbeing_start` and `wellbeing_note` fields. |
 
-The toolbar has a Home note link when the note exists, a refresh control and
-the current date. Attention, calendar and study data also refresh once a
+The toolbar has a Home note link when the note exists, a refresh control, a
+focus timer and the current date. The focus timer runs 25-minute focus
+sessions, a 5-minute break after each and a 15-minute break after every
+fourth; at the end of a phase it notifies and plays a sound, and the next
+phase waits for Start. It counts the sessions finished today. Each Home keeps
+its own timer in local storage (the dashboard in the browser, the plugin in
+the vault's local storage), so a reload keeps it running. Attention, calendar and study data also refresh once a
 minute while the page is visible. Each edit supplies the version shown when
 its editor opened. Polling keeps an open draft mounted and marks it stale
 when the version changes. A stale edit returns HTTP 409 and refreshes the
