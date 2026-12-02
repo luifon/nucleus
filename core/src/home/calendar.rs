@@ -28,6 +28,25 @@ pub struct Calendar {
     pub days: Vec<CalendarDay>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct CalendarPerson {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub reply: Option<Reply>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename = "CalendarReply")]
+pub enum Reply {
+    Pending,
+    Accepted,
+    Declined,
+    Tentative,
+}
+
 #[derive(Clone, Deserialize, Serialize, TS)]
 #[ts(export)]
 pub struct CalendarEvent {
@@ -40,6 +59,16 @@ pub struct CalendarEvent {
     #[serde(rename = "allDay")]
     pub all_day: bool,
     pub location: Option<String>,
+    /// The organizer and the other invited people, without the calendar's
+    /// own account. A reader that does not report people leaves it empty.
+    #[serde(default)]
+    pub attendees: Vec<CalendarPerson>,
+    /// The http(s) address that joins the call.
+    #[serde(default)]
+    pub link: Option<String>,
+    /// The operator's own answer; absent when he was not invited.
+    #[serde(default)]
+    pub reply: Option<Reply>,
 }
 
 #[derive(Clone, Serialize, TS)]
@@ -149,17 +178,20 @@ pub async fn calendar(
         CalendarPeriod::Week => 7,
         CalendarPeriod::Month => 42,
     };
-    static READER: OnceLock<CalendarReader> = OnceLock::new();
     let range = Range {
         app: app.clone(),
         start,
         length,
         zone,
     };
-    READER
-        .get_or_init(CalendarReader::default)
+    reader()
         .read(range.clone(), read_feed(range))
         .await
+}
+
+fn reader() -> &'static CalendarReader {
+    static READER: OnceLock<CalendarReader> = OnceLock::new();
+    READER.get_or_init(CalendarReader::default)
 }
 
 async fn read_feed(
@@ -252,6 +284,26 @@ mod tests {
         );
         assert!(one.is_ok() && two.is_ok());
         assert_eq!(launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn feed_reads_invited_people_and_accepts_a_reader_without_them() {
+        let event = |extra: &str| {
+            format!(
+                r#"{{"calendars":["c"],"events":[{{"title":"t","calendar":"c","start":"2030-01-01T10:00:00Z","end":"2030-01-01T11:00:00Z","allDay":false{extra}}}]}}"#
+            )
+        };
+        let old: Feed = serde_json::from_str(&event("")).unwrap();
+        assert!(old.events[0].attendees.is_empty() && old.events[0].link.is_none());
+        // Swift's encoder leaves out absent optionals.
+        let new: Feed =
+            serde_json::from_str(&event(r#","attendees":[{"name":"Example Person"},{}]"#)).unwrap();
+        assert_eq!(
+            new.events[0].attendees[0].name.as_deref(),
+            Some("Example Person")
+        );
+        assert_eq!(new.events[0].attendees[1].email, None);
+        assert!(new.events[0].reply.is_none());
     }
 
     #[cfg(target_os = "macos")]

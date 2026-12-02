@@ -387,6 +387,10 @@ fn default_news_exclude_title_regex() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GmailConfig {
     pub metabolism_cron: String,
+    /// Accepted for compatibility with main's settings. The metabolism
+    /// session resolves its model through the model policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model: Option<String>,
     pub killlist_auto_promote_threshold: u32,
     pub calendar_default_duration_min: u32,
     /// The Gmail trash account JARVIS operates on. Sourced from
@@ -4356,6 +4360,57 @@ mod work_rename_tests {
                 assert!(c.tailscale_node.contains('.') && (c.tailscale_tag.is_some() || c.tailscale_login.is_some()));
             }
         }
+    }
+
+    #[test]
+    fn standalone_settings_accept_live_main_keys() {
+        let mut example: toml::Value =
+            toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+        let live_fields: toml::Value = toml::from_str(r#"
+            [home]
+            widgets = [{ id = "recent-notes" }]
+            recent_exclude_folders = ["Private"]
+
+            [gmail]
+            classifier_model = "example-model"
+
+            [vault_check]
+            duplicate_exempt = ["sample/archive"]
+
+            [work]
+            enabled = true
+            commit_author_name = "Example automation"
+            commit_author_email = "automation@example.com"
+
+            [work.github]
+            gh_bin = "gh"
+
+            [[work.repos]]
+            repo = "example/project"
+            test_command = "cargo test"
+
+            [swarm]
+            enabled = false
+
+            [nodes]
+            enabled = false
+        "#).unwrap();
+        for (section, value) in live_fields.as_table().unwrap() {
+            let fields = value.as_table().unwrap().clone();
+            if let Some(table) = example.get_mut(section).and_then(toml::Value::as_table_mut) {
+                table.extend(fields);
+            } else {
+                example.as_table_mut().unwrap().insert(section.clone(), value.clone());
+            }
+        }
+        let cfg: TomlConfig = example.try_into().unwrap();
+        cfg.home.validate().unwrap();
+        cfg.work.validate().unwrap();
+        assert!(!cfg.swarm.enabled && !cfg.nodes.enabled);
+        assert_eq!(cfg.home.recent_exclude_folders, ["Private"]);
+        assert_eq!(cfg.gmail.classifier_model.as_deref(), Some("example-model"));
+        assert_eq!(cfg.vault_check.duplicate_exempt, ["sample/archive"]);
+        assert_eq!(cfg.work.repos[0].test_command.as_deref(), Some("cargo test"));
     }
 
     #[test]

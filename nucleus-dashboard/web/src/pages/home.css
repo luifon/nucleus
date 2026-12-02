@@ -50,6 +50,10 @@
 .home-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .home-toolbar { gap: 7px; padding: 6px 0 13px; max-width: 1660px; margin-inline: auto; }
 .home-toolbar time { color: #62dcff; font-size: 12px; white-space: nowrap; }
+.home-focus { display: inline-flex; align-items: center; gap: 6px; padding-left: 8px; border-left: 1px solid var(--home-line); font-size: 12px; }
+.home-toolbar .home-focus-clock { color: var(--home-ink, inherit); font-variant-numeric: tabular-nums; min-width: 5ch; }
+.home-focus-focus .home-focus-phase { color: #ff8386; }
+:is(.home-focus-short, .home-focus-long) .home-focus-phase { color: #73e9ac; }
 .home-push { margin-inline-start: auto; }
 .home-grid {
   display: grid;
@@ -122,6 +126,7 @@
 .home-counts span { border: 1px solid var(--home-line); border-radius: 4px; padding: 2px 5px; font-size: 10px; }
 .home-page .home-overdue { color: #ff8386; }
 .home-page .home-urgent { color: var(--home-amber); }
+.home-page .home-holiday, .home-page .home-holiday-note { color: var(--home-amber); }
 .home-filters { margin: 8px 0; }
 .home-filters summary { color: var(--home-muted); font-size: 11px; }
 .home-filters .home-controls { margin-top: 6px; }
@@ -180,10 +185,14 @@
 .home-markers span { flex: 0 1 3px; min-width: 2px; border-radius: 50%; }
 .home-agenda { margin-top: 4px; scrollbar-gutter: auto; }
 .home-event + .home-event { border-top: 1px solid var(--home-line); }
-.home-event .home-text-button { display: grid; grid-template-columns: 55px minmax(0, 1fr); align-items: baseline; column-gap: 8px; row-gap: 2px; padding: 6px 0; }
+.home-event-time { white-space: nowrap; }
+.home-event .home-text-button { display: grid; grid-template-columns: 86px minmax(0, 1fr); align-items: baseline; column-gap: 8px; row-gap: 2px; padding: 6px 0; }
 .home-event-name { min-width: 0; overflow-wrap: anywhere; }
 .home-event .home-event-source { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
-.home-event-detail { display: grid; gap: 2px; color: var(--home-muted); padding: 0 0 6px 63px; }
+.home-event-people { margin: 0; padding: 0; list-style: none; max-height: 160px; overflow-y: auto; overflow-wrap: anywhere; }
+.home-event-name .home-unanswered { margin-left: 6px; font-size: 10px; }
+.home-event-people small { margin-left: 8px; color: var(--home-muted); }
+.home-event-detail { display: grid; gap: 2px; color: var(--home-muted); padding: 0 0 6px 94px; }
 
 .home-notes { max-height: clamp(122px, 20vh, 208px); }
 .home-note-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 8px; border-bottom: 1px solid var(--home-line); padding: 5px 0; }
@@ -217,8 +226,8 @@
 .home-chart-hit { fill: transparent; cursor: pointer; }
 .home-chart-hit:hover, .home-chart-hit:focus-visible { fill: #ffffff10; }
 
-@container calendar (min-width: 350px) {
-  .home-event .home-text-button { grid-template-columns: 55px minmax(0, 1fr) minmax(0, 36%); }
+@container calendar (min-width: 390px) {
+  .home-event .home-text-button { grid-template-columns: 86px minmax(0, 1fr) minmax(0, 20%); }
   .home-event .home-event-source { grid-column: 3; text-align: right; }
 }
 @container calendar (max-width: 290px) {

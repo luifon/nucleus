@@ -165,6 +165,10 @@ const fn rf(db: &'static str, table: &'static str, column: &'static str, target_
 /// [`NOT_REFS`].
 pub const REFS: &[Ref] = &[
     rf("attention.db", "attention_items", "category", "attention.db", "categories"),
+    rf("attention.db", "attention_items", "series_id", "attention.db", "attention_series"),
+    rf("attention.db", "attention_series", "category", "attention.db", "categories"),
+    rf("attention.db", "attention_series", "reminder_id", "reminders.db", "reminders"),
+    rf("attention.db", "attention_series_events", "series_id", "attention.db", "attention_series"),
     rf("attention.db", "attention_events", "item_id", "attention.db", "attention_items"),
     rf("chat.db", "obsidian_messages", "chat_id", "chat.db", "obsidian_chats"),
     rf("documents.db", "document_parts", "doc_id", "documents.db", "documents"),
@@ -181,6 +185,7 @@ pub const REFS: &[Ref] = &[
     rf("news.db", "opens", "item_id", "news.db", "items"),
     rf("news.db", "votes", "item_id", "news.db", "items"),
     rf("reminders.db", "reminder_channels", "reminder_id", "reminders.db", "reminders"),
+    rf("reminders.db", "series_filings", "reminder_id", "reminders.db", "reminders"),
     rf("reminders.db", "reminder_fires", "reminder_id", "reminders.db", "reminders"),
     rf("services.db", "notices", "outage_id", "services.db", "outages"),
     rf("services.db", "service_state", "outage_id", "services.db", "outages"),
@@ -453,7 +458,11 @@ pub const RULES: &[TableRule] = &[
     r("attention.db", "categories", Rule::BothKept, "category names are stable, case-insensitive identifiers"),
     r("attention.db", "attention_items", Rule::Versioned(&["source", "source_key"]), "edits merge against their before-image, with the later conflicting value kept; identical source keys share one item"),
     r("attention.db", "attention_events", Rule::BothKept, "history is append-only on each node"),
+    r("attention.db", "attention_series", Rule::KeptElseAgent(&[]), "new series are kept; conflicting series changes need review"),
+    r("attention.db", "attention_series_events", Rule::BothKept, "series history is append-only"),
+    r("attention.db", "holidays", Rule::KeptElseAgent(&[]), "new holiday notes are kept; changes or removals need review"),
     // reminders.db
+    r("reminders.db", "series_filings", Rule::KeptBy(&["reminder_id", "slot"]), "the reminder and its local date identify a filing; the primary can finish a pending filing idempotently"),
     r("reminders.db", "reminders", Rule::LaterState(Order::Reminder), "a fired or cancelled reminder stays so; a new reminder is added (a new id if the primary used its id)"),
     r("reminders.db", "reminder_fires", Rule::BothKept, "the history of fires of both nodes"),
     r("reminders.db", "reminder_channels", Rule::LaterState(Order::Status { column: "status", states: CHANNEL_STATES }), "a channel sent stays sent"),

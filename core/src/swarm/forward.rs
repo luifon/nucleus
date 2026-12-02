@@ -70,6 +70,10 @@ pub enum Command {
     AttentionEdit,
     AttentionCategoryAdd,
     AttentionImport,
+    AttentionSeriesAdd,
+    AttentionSeriesEdit,
+    AttentionHolidayAdd,
+    AttentionHolidayRemove,
     RemindersAdd,
     RemindersSetCondition,
     RemindersSetFallback,
@@ -111,6 +115,8 @@ impl Command {
         use Command::*;
         match self {
             AttentionAdd | AttentionEdit | AttentionCategoryAdd | AttentionImport => "nucleus needs-me list",
+            AttentionSeriesAdd | AttentionSeriesEdit => "nucleus needs-me series list",
+            AttentionHolidayAdd | AttentionHolidayRemove => "nucleus needs-me holiday list --from DATE --to DATE",
             RemindersAdd | RemindersSetCondition | RemindersSetFallback | RemindersSetTitle | RemindersCancel | RemindersPause | RemindersResume => "nucleus reminders list",
             TasksStart | TasksCancel => "nucleus tasks list",
             WorkStart | WorkReply | WorkApprovePlan | WorkCancel | WorkRetry | WorkRelease => "nucleus work list",
@@ -167,6 +173,13 @@ pub const TABLE: &[Entry] = &[
     fwd("needs-me", &["import"], Command::AttentionImport),
     local("needs-me", &["list"]),
     local("needs-me", &["history"]),
+    local("needs-me", &["series", "list"]),
+    local("needs-me", &["holiday", "list"]),
+    fwd("needs-me", &["series", "add"], Command::AttentionSeriesAdd),
+    fwd("needs-me", &["series", "edit"], Command::AttentionSeriesEdit),
+    fwd("needs-me", &["holiday", "add"], Command::AttentionHolidayAdd),
+    fwd("needs-me", &["holiday", "remove"], Command::AttentionHolidayRemove),
+    refused("needs-me", &["materialize"], CONTROL_JOB),
     fwd("reminders", &["add"], Command::RemindersAdd),
     refused(
         "reminders",
@@ -491,7 +504,8 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
     if dashes > 1 {
         return Err("only one argument may read standard input".into());
     }
-    Ok(dashes == 1 || matches!(cmd, Command::AttentionAdd | Command::AttentionEdit | Command::AttentionImport))
+    Ok(dashes == 1 || matches!(cmd, Command::AttentionAdd | Command::AttentionEdit | Command::AttentionImport |
+        Command::AttentionSeriesAdd | Command::AttentionSeriesEdit))
 }
 
 // ── the wire ─────────────────────────────────────────────────────────────

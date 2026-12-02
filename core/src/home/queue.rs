@@ -197,6 +197,8 @@ mod tests {
             blocked_by: None,
             source_record: None,
             field_times: "{}".into(),
+            series_id: None,
+            holiday: None,
         }
     }
 

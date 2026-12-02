@@ -57,6 +57,7 @@ getrandom = "0.2"
 async-trait = { workspace = true }
 # The skill-learner store's private copy for a dry run (`open_snapshot`).
 tempfile = "3"
+rrule = "0.14"
 # ADR-040 approvals: the bash grammar parser the delete guard (ADR-041) uses,
 # to read the commands of the Bash tool; HMAC-SHA1 for the dashboard's TOTP
 # confirmation (RFC 6238); base32 for the TOTP secret. (hmac is above.)

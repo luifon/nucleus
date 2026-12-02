@@ -4,7 +4,7 @@ mod queue;
 pub use queue::{attention_home, project_history, AttentionHome};
 mod vault;
 
-pub use calendar::{calendar, Calendar, CalendarPeriod};
+pub use calendar::{calendar, Calendar, CalendarPeriod, Reply};
 pub use vault::{vault_home, VaultHome};
 
 use anyhow::{ensure, Context, Result};
@@ -43,6 +43,9 @@ pub struct HomeWidget {
 #[serde(default, deny_unknown_fields)]
 pub struct HomeConfig {
     pub widgets: Vec<HomeWidget>,
+    /// Folder names (any depth, case-insensitive) whose notes never appear
+    /// in Recent Notes. Empty by default; set in the untracked nucleus.toml.
+    pub recent_exclude_folders: Vec<String>,
 }
 
 impl Default for HomeConfig {
@@ -52,6 +55,7 @@ impl Default for HomeConfig {
                 id: WidgetId::Attention,
                 filters: vec![],
             }],
+            recent_exclude_folders: vec![],
         }
     }
 }

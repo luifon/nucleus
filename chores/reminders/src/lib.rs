@@ -859,10 +859,9 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     needs_you::daily_tick(settings, workspace_root, &pool).await;
 
     let work = store::pending_due_with_channels(&pool, now).await?;
-    if work.is_empty() {
-        return Ok(());
+    if !work.is_empty() {
+        tracing::info!(count = work.len(), "delivering due reminders");
     }
-    tracing::info!(count = work.len(), "delivering due reminders");
     // Review S2-01r: the reminders tick is a control tick: its permit is
     // checked before each reminder, and the tick ends when it does not
     // cover one more (the reminders stay due).
@@ -1092,6 +1091,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         body: reply,
                         ..reminder.clone()
                     };
+                    let mut delivered = false;
                     for ch in &channels {
                         // Best-effort forward; if a channel rejects we
                         // still mark the channel sent (the fire itself
@@ -1153,6 +1153,10 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                             },
                         )
                         .await?;
+                        delivered |= forward_err.is_none();
+                    }
+                    if delivered {
+                        record_series_filing(&pool, &reminder).await;
                     }
                     let _ = store::clear_failure_streak(&pool, reminder.id).await;
                     let _ = diary::record_observation(
@@ -1311,6 +1315,11 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                                 store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
                                 continue;
                             }
+                            // Fallback content is the reminder's content, so
+                            // the operator was asked; file its series.
+                            if fallback.is_some() && sent.is_ok() {
+                                record_series_filing(&pool, &reminder).await;
+                            }
                             alerted = true;
                         }
                         if standing {
@@ -1358,6 +1367,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                             msg = %msg_id,
                             "fired"
                         );
+                        record_series_filing(&pool, &reminder).await;
                         let _ = diary::record_observation(
                             workspace_root,
                             AGENT_NAME,
@@ -1407,7 +1417,107 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
             tracing::warn!(id = reminder.id, err = %e, "advance_after_fire failed");
         }
     }
+
+    // ADR-051 recurring series, after delivery so a slow ledger never
+    // delays a reminder. Ledger errors are logged; pending filings stay in
+    // reminders.db and are retried on the next tick.
+    if let Err(why) = tick.covers_unit() {
+        tracing::info!("reminders tick: recurring series wait: {}", why.text());
+        return Ok(());
+    }
+    file_pending_series(&pool, workspace_root).await;
+    if let Err(e) = materialize_series(workspace_root, Utc::now()).await {
+        tracing::warn!(err = %format!("{e:#}"), "recurring series pass failed");
+    }
     Ok(())
+}
+
+/// File the ADR-051 schedule series whose filing day has arrived.
+async fn materialize_series(workspace_root: &Path, now: DateTime<Utc>) -> Result<()> {
+    let db = nucleus_core::attention::open(workspace_root).await?;
+    let zone = nucleus_core::claude_session::nucleus_tz();
+    let pass = nucleus_core::attention::series::materialize(&db, now, zone).await?;
+    if !pass.filed.is_empty() {
+        tracing::info!(count = pass.filed.len(), "recurring series filed tasks");
+    }
+    for failed in pass.failed {
+        tracing::warn!(series = %failed.series, err = %failed.error, "recurring series failed");
+    }
+    Ok(())
+}
+
+/// The local day of the slot this fire serves: the scheduled time when the
+/// row has one, else the fire time. A retry of the same slot gives the same
+/// day, so the ledger files the occurrence once.
+fn fire_slot(next_fire_at: Option<&str>, fired_at: DateTime<Utc>, zone: chrono_tz::Tz) -> chrono::NaiveDate {
+    next_fire_at
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.to_utc())
+        .unwrap_or(fired_at)
+        .with_timezone(&zone)
+        .date_naive()
+}
+
+/// A fire of `reminder` reached the operator: record its slot so the tick
+/// files the reminder's ADR-051 series. The record lives in reminders.db,
+/// next to the delivery record, so a ledger failure cannot lose it.
+async fn record_series_filing(pool: &sqlx::SqlitePool, reminder: &store::Reminder) {
+    let slot = fire_slot(
+        reminder.next_fire_at.as_deref(),
+        Utc::now(),
+        nucleus_core::claude_session::nucleus_tz(),
+    );
+    if let Err(e) = store::record_series_filing(pool, reminder.id, &slot.to_string()).await {
+        tracing::warn!(id = reminder.id, err = %format!("{e:#}"), "recording the series filing failed");
+    }
+}
+
+/// File the ledger tasks of every recorded fire not filed yet. A failure
+/// stays pending and is retried on the next tick; it is logged on the
+/// 1st, 2nd, 4th, 8th… failed attempt.
+async fn file_pending_series(pool: &sqlx::SqlitePool, workspace_root: &Path) {
+    let pending = match store::pending_series_filings(pool).await {
+        Ok(rows) if rows.is_empty() => return,
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(err = %format!("{e:#}"), "reading pending series filings failed");
+            return;
+        }
+    };
+    let db = match nucleus_core::attention::open(workspace_root).await {
+        Ok(db) => Some(db),
+        Err(e) => {
+            tracing::warn!(err = %format!("{e:#}"), "opening the attention ledger failed");
+            None
+        }
+    };
+    for (reminder_id, slot, attempts) in pending {
+        let result = match (&db, chrono::NaiveDate::parse_from_str(&slot, "%Y-%m-%d")) {
+            (None, _) => Err(anyhow!("attention ledger unavailable")),
+            (_, Err(e)) => Err(anyhow!("stored slot {slot:?} is not a date: {e}")),
+            (Some(db), Ok(day)) => {
+                nucleus_core::attention::series::reminder_fired(db, reminder_id, day).await
+            }
+        };
+        let error = match &result {
+            Ok(filed) => {
+                if !filed.is_empty() {
+                    tracing::info!(id = reminder_id, count = filed.len(), %slot, "reminder fire filed series tasks");
+                }
+                None
+            }
+            Err(e) => {
+                let attempt = attempts + 1;
+                if attempt & (attempt - 1) == 0 {
+                    tracing::warn!(id = reminder_id, %slot, attempt, err = %format!("{e:#}"), "filing the reminder's series failed; will retry");
+                }
+                Some(format!("{e:#}"))
+            }
+        };
+        if let Err(e) = store::finish_series_filing(pool, reminder_id, &slot, error.as_deref()).await {
+            tracing::warn!(id = reminder_id, err = %format!("{e:#}"), "updating the series filing failed");
+        }
+    }
 }
 
 /// Spawn a one-shot Claude session, send the reminder's stored
@@ -2459,6 +2569,60 @@ mod agent_fire_tests {
         ] {
             assert!(super::agent_fire_caller(&c).is_err(), "{:?}", c.role);
         }
+    }
+}
+
+#[cfg(test)]
+mod series_filing_tests {
+    use super::{file_pending_series, store};
+    use nucleus_core::attention::{self, series};
+
+    #[tokio::test]
+    async fn a_recorded_fire_is_filed_once_after_the_ledger_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let pool = store::open(&root.join("memory/reminders.db")).await.unwrap();
+        store::record_series_filing(&pool, 46, "2026-12-01").await.unwrap();
+        store::record_series_filing(&pool, 46, "2026-12-01").await.unwrap();
+
+        // A directory where the ledger file belongs: every open fails.
+        std::fs::create_dir(root.join("memory/attention.db")).unwrap();
+        file_pending_series(&pool, root).await;
+        assert_eq!(store::pending_series_filings(&pool).await.unwrap(), [(46, "2026-12-01".to_owned(), 1)]);
+
+        std::fs::remove_dir(root.join("memory/attention.db")).unwrap();
+        let db = attention::open(root).await.unwrap();
+        attention::add_category(&db, "Work").await.unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "category": "Work", "title": "Monthly statements", "reminder_id": 46
+        }))
+        .unwrap();
+        series::add(&db, input, chrono::Utc::now(), chrono_tz::America::Sao_Paulo).await.unwrap();
+
+        file_pending_series(&pool, root).await;
+        assert!(store::pending_series_filings(&pool).await.unwrap().is_empty());
+        file_pending_series(&pool, root).await;
+        let items = attention::listing(&db, false).await.unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Monthly statements");
+    }
+}
+
+#[cfg(test)]
+mod fire_slot_tests {
+    use super::fire_slot;
+
+    #[test]
+    fn slot_is_the_local_day_of_the_scheduled_time() {
+        let zone = chrono_tz::America::Sao_Paulo;
+        // 09:00 local on Dec 1 is 12:00 UTC; a retry two days later keeps the slot.
+        let late = "2026-12-03T15:00:00Z".parse().unwrap();
+        assert_eq!(fire_slot(Some("2026-12-01T12:00:00Z"), late, zone).to_string(), "2026-12-01");
+        // 01:00 UTC on Dec 1 is still Nov 30 in the local zone.
+        assert_eq!(fire_slot(Some("2026-12-01T01:00:00Z"), late, zone).to_string(), "2026-11-30");
+        // No stored slot: the fire time's local day.
+        assert_eq!(fire_slot(None, late, zone).to_string(), "2026-12-03");
     }
 }
 

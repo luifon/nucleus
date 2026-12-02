@@ -172,12 +172,34 @@ fn gated(path: &Path, writes_shared: bool) -> Result<SqlitePoolOptions> {
 /// ([`admit_as`]), a shared database opens read-only (and query-only):
 /// reads work, every write fails, and `migrate::migrate` skips its steps.
 pub async fn open(path: &Path) -> Result<SqlitePool> {
+    open_with_permissions(path, false).await
+}
+
+pub(crate) async fn open_private(path: &Path) -> Result<SqlitePool> {
+    open_with_permissions(path, true).await
+}
+
+async fn open_with_permissions(path: &Path, private: bool) -> Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if let Admitted::ReadOnly(np) = admit_as(path, Mode::Write).await? {
         tracing::debug!(db = %path.display(), why = %np, "db: a shared database opens read-only on this node");
         return connect_read_only(path, true).await;
+    }
+    if private {
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o600);
+        }
+        match file.open(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     let shared = crate::swarm::shared::is_shared(path);
     let mut opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?

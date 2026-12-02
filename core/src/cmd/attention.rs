@@ -1,4 +1,4 @@
-use crate::attention;
+use crate::attention::{self, holidays, series};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::Value;
@@ -31,6 +31,55 @@ enum Command {
     History { id: String },
     /// Import a complete source snapshot from JSON on stdin.
     Import,
+    /// Recurring series that file tasks ahead of their deadlines.
+    Series {
+        #[command(subcommand)]
+        command: SeriesCommand,
+    },
+    /// File every scheduled occurrence that is due now. The reminders tick
+    /// runs this every minute.
+    Materialize,
+    /// Holiday calendars used for deadline notes.
+    Holiday {
+        #[command(subcommand)]
+        command: HolidayCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SeriesCommand {
+    List,
+    /// Add a series from a JSON object on stdin.
+    Add,
+    /// Update a series from a JSON object on stdin (include expected_updated_at).
+    Edit {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum HolidayCommand {
+    /// Holidays of the given calendars in a date range.
+    List {
+        #[arg(long, value_delimiter = ',', default_value = "BR,US")]
+        calendars: Vec<String>,
+        #[arg(long)]
+        from: chrono::NaiveDate,
+        #[arg(long)]
+        to: chrono::NaiveDate,
+    },
+    /// Add a holiday to a calendar (built-in or new, e.g. BR-SP).
+    Add {
+        calendar: String,
+        day: chrono::NaiveDate,
+        name: String,
+    },
+    /// Remove a holiday the operator added.
+    Remove {
+        calendar: String,
+        day: chrono::NaiveDate,
+        name: String,
+    },
 }
 
 pub fn command_tree() -> clap::Command {
@@ -47,6 +96,52 @@ impl Command {
             Self::Edit { id } => vec!["edit".into(), "--".into(), id.clone()],
             Self::History { id } => vec!["history".into(), "--".into(), id.clone()],
             Self::Import => vec!["import".into()],
+            Self::Series { command } => match command {
+                SeriesCommand::List => vec!["series".into(), "list".into()],
+                SeriesCommand::Add => vec!["series".into(), "add".into()],
+                SeriesCommand::Edit { id } => {
+                    vec!["series".into(), "edit".into(), "--".into(), id.clone()]
+                }
+            },
+            Self::Materialize => vec!["materialize".into()],
+            Self::Holiday { command } => match command {
+                HolidayCommand::List {
+                    calendars,
+                    from,
+                    to,
+                } => vec![
+                    "holiday".into(),
+                    "list".into(),
+                    "--calendars".into(),
+                    calendars.join(","),
+                    "--from".into(),
+                    from.to_string(),
+                    "--to".into(),
+                    to.to_string(),
+                ],
+                HolidayCommand::Add {
+                    calendar,
+                    day,
+                    name,
+                }
+                | HolidayCommand::Remove {
+                    calendar,
+                    day,
+                    name,
+                } => vec![
+                    "holiday".into(),
+                    if matches!(command, HolidayCommand::Add { .. }) {
+                        "add"
+                    } else {
+                        "remove"
+                    }
+                    .into(),
+                    "--".into(),
+                    calendar.clone(),
+                    day.to_string(),
+                    name.clone(),
+                ],
+            },
         }
     }
 }
@@ -59,14 +154,20 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
                 path.is_absolute() && path.join("nucleus.toml.example").is_file(),
                 "--workspace must name the absolute path to a Nucleus checkout"
             );
+            // The default branch loads `.env` through Settings::load; load
+            // the named workspace's `.env` so NUCLEUS_TZ resolves the same
+            // way. Variables already set keep their values.
+            let _ = dotenvy::from_path(path.join(".env"));
             path
         }
         None => crate::config::Settings::load()?.workspace_root()?,
     };
     let args = cli.command.forward_args();
-    if let Some(code) = crate::swarm::forward::at_start(
-        &workspace, "needs-me", &args, Some(command_tree()),
-    ).await.map_err(anyhow::Error::new)? {
+    if let Some(code) =
+        crate::swarm::forward::at_start(&workspace, "needs-me", &args, Some(command_tree()))
+            .await
+            .map_err(anyhow::Error::new)?
+    {
         std::process::exit(code);
     }
     let db = attention::open(&workspace)
@@ -91,11 +192,65 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
         Command::Import => {
             attention::import(&db, serde_json::from_reader(std::io::stdin().lock())?).await?
         }
+        Command::Series { command } => {
+            let zone = crate::claude_session::nucleus_tz();
+            match command {
+                SeriesCommand::List => serde_json::to_value(series::list(&db).await?)?,
+                SeriesCommand::Add => serde_json::to_value(
+                    series::add(
+                        &db,
+                        serde_json::from_reader(std::io::stdin().lock())?,
+                        chrono::Utc::now(),
+                        zone,
+                    )
+                    .await?,
+                )?,
+                SeriesCommand::Edit { id } => {
+                    let fields: Value = serde_json::from_reader(std::io::stdin().lock())?;
+                    serde_json::to_value(
+                        series::edit(
+                            &db,
+                            &id,
+                            serde_json::from_value(fields.clone())?,
+                            &fields,
+                            chrono::Utc::now(),
+                            zone,
+                        )
+                        .await?,
+                    )?
+                }
+            }
+        }
+        Command::Materialize => serde_json::to_value(
+            series::materialize(&db, chrono::Utc::now(), crate::claude_session::nucleus_tz())
+                .await?,
+        )?,
+        Command::Holiday { command } => match command {
+            HolidayCommand::List {
+                calendars,
+                from,
+                to,
+            } => serde_json::to_value(holidays::between(&db, &calendars, from, to).await?)?,
+            HolidayCommand::Add {
+                calendar,
+                day,
+                name,
+            } => {
+                holidays::add(&db, &calendar, day, &name).await?;
+                serde_json::json!({"calendar": calendar, "day": day, "name": name})
+            }
+            HolidayCommand::Remove {
+                calendar,
+                day,
+                name,
+            } => {
+                serde_json::json!({"removed": holidays::remove(&db, &calendar, day, &name).await?})
+            }
+        },
     };
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -114,20 +269,40 @@ mod tests {
         };
         for (command, stdin) in [
             (Command::Add, true),
-            (Command::Edit { id: "fixture".into() }, true),
+            (
+                Command::Edit {
+                    id: "fixture".into(),
+                },
+                true,
+            ),
             (Command::Import, true),
-            (Command::CategoryAdd { name: "General".into() }, false),
+            (
+                Command::CategoryAdd {
+                    name: "General".into(),
+                },
+                false,
+            ),
         ] {
             let args = command.forward_args();
             let parsed = forward::parse(command_tree(), "needs-me", &args).unwrap();
-            let Class::Forward(command) = forward::entry("needs-me", &parsed.path).unwrap().class else {
+            let Class::Forward(command) = forward::entry("needs-me", &parsed.path).unwrap().class
+            else {
                 panic!("a ledger write should be forwarded");
             };
             assert_eq!(forward::check(command, &parsed, &caller), Ok(stdin));
         }
-        for command in [Command::List { history: true }, Command::History { id: "fixture".into() }] {
-            let parsed = forward::parse(command_tree(), "needs-me", &command.forward_args()).unwrap();
-            assert_eq!(forward::entry("needs-me", &parsed.path).unwrap().class, Class::Local);
+        for command in [
+            Command::List { history: true },
+            Command::History {
+                id: "fixture".into(),
+            },
+        ] {
+            let parsed =
+                forward::parse(command_tree(), "needs-me", &command.forward_args()).unwrap();
+            assert_eq!(
+                forward::entry("needs-me", &parsed.path).unwrap().class,
+                Class::Local
+            );
         }
     }
 }

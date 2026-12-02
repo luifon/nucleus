@@ -1,8 +1,11 @@
 import { useRef, useState } from "react";
 import { getHomeCalendar } from "@/lib/api/home";
 import type { CalendarEvent } from "@/lib/api/generated/CalendarEvent";
+import type { CalendarReply } from "@/lib/api/generated/CalendarReply";
 import { useFetch, usePollWhile } from "@/lib/hooks";
 import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
+
+const replies: Record<CalendarReply, string> = { pending: "not answered", accepted: "accepted", declined: "declined", tentative: "maybe" };
 
 function periodKey(day: string, monthly: boolean) {
   const date = new Date(`${day}T00:00:00Z`);
@@ -92,13 +95,25 @@ export default function CalendarWidget({ filters, colors, timezone, refresh, set
         return <div key={index} className="home-event">
           <button className="home-text-button" aria-expanded={eventIndex === index}
             onClick={() => setEventIndex(eventIndex === index ? null : index)}>
-            <span style={{ color: tint }}>{event.allDay ? "All day" : time(event.start)}</span>
-            <span className="home-event-name">{event.title}</span>
+            <span className="home-event-time" style={{ color: tint }}>{event.allDay ? "All day" : `${time(event.start)} - ${time(event.end)}`}</span>
+            <span className="home-event-name">{event.title}{event.reply === "pending" && <small className="home-urgent home-unanswered">Not answered</small>}</span>
             <small className="home-event-source" style={{ color: tint }} title={event.calendar}>{event.calendar}</small>
           </button>
           {eventIndex === index && <div className="home-event-detail">
             <span>{event.allDay ? "All day" : `${displayDate(event.start, timezone)} ${time(event.start)} – ${displayDate(event.end, timezone)} ${time(event.end)}`}</span>
-            {event.location && <span>{event.location}</span>}
+            {event.link && /^https?:\/\//i.test(event.link) &&
+              <a className="home-link" href={event.link} target="_blank" rel="noopener noreferrer">Join call</a>}
+            {event.location && event.location !== event.link && <span>{event.location}</span>}
+            {event.attendees.length > 0 && <>
+              <span>Invited</span>
+              <ul className="home-event-people">
+                {event.attendees.map((person, at) => <li key={person.email ?? at}>
+                  {person.name ?? person.email}
+                  {person.name && person.email && <small>{person.email}</small>}
+                  {person.reply && <small>{replies[person.reply]}</small>}
+                </li>)}
+              </ul>
+            </>}
           </div>}
         </div>;
       })}

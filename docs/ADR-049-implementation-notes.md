@@ -17156,6 +17156,10 @@ two insertions used different IDs for the same source record.
 | --- | --- | --- |
 | attention.db | `categories` | both kept |
 | attention.db | `attention_items` | higher version, by source, source_key |
+| attention.db | `attention_series` | both kept, a changed row to the agent |
+| attention.db | `attention_series_events` | both kept |
+| attention.db | `holidays` | both kept, a changed row to the agent |
+| reminders.db | `series_filings` | both kept, by reminder_id, slot |
 | attention.db | `attention_events` | both kept |
 
 ## Independent review of the November 28 cuts

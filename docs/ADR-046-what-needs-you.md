@@ -37,7 +37,7 @@ exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
 
 What waits on the operator is spread over several places in Nucleus: work
 items (ADR-036), background tasks (ADR-033), reminder failures (ADR-006),
-skill suggestions (ADR-038) and job applications. He has to check each one.
+skill suggestions (ADR-038) and operator-personal tools. He has to check each one.
 
 The surveyed products each give one place to see what waits on the user:
 a primary bot that collects it, a badge, or a morning brief. The operator
@@ -72,7 +72,7 @@ labelled as that source's text, after the secret filter and a length cap.
 - Failed reminder fires (ADR-006).
 - Off-site backup problems (ADR-039 amendment) and vault sync conflicts
   (ADR-047 §5).
-- Job applications that need action (not built: no store yet).
+- Items from operator tools that need action.
 - Unanswered questions from sessions: the refinement agent of a work item
   waiting for the operator's reply (footnote 2).
 
@@ -149,7 +149,7 @@ list|preview` prints the list and the day's message.
 
 - Builder, unit: one fixture per source (a work item waiting for plan
   approval, an approval request, a login step, a skill and a knowledge
-  suggestion, an agent review, a failed fire, a job application, an
+  suggestion, an agent review, a failed fire, an operator-personal tool item, an
   unanswered question) gives exactly one line with its code-written
   recommendation; a source with nothing pending gives no line; nothing
   from model text or outside text appears in a line.

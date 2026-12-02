@@ -400,7 +400,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = mounted(
             Arc::new(HomeState {
-                config: home::HomeConfig { widgets: vec![] },
+                config: home::HomeConfig { widgets: vec![], recent_exclude_folders: vec![] },
                 sources: home::Sources {
                     warnings: vec![home::WidgetId::Calendars],
                     ..Default::default()
@@ -716,6 +716,7 @@ mod tests {
                         id: home::WidgetId::RecentNotes,
                         filters: vec!["0-Inbox".to_owned()],
                     }],
+                    recent_exclude_folders: vec![],
                 },
                 sources: home::Sources {
                     study_title: Some("Course tracker".into()),

@@ -202,14 +202,13 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         name: "daily-session-to-core",
         step: nucleus_core::migrate::Step::Sql("DROP TABLE IF EXISTS reminder_daily_session"),
     },
-    // When a reminder was cancelled (ADR-044): the action list and the
-    // check of "I cancelled the reminder" in a reply read it. Not named
-    // `cancelled_at`: the legacy cleanup in `ensure_schema` drops a column
-    // of that name.
+    // ADR-051 reminder series: a fire that reached the operator records its
+    // slot here first; the tick files the linked series in the ledger and
+    // retries until that write succeeds.
     nucleus_core::migrate::Migration {
         version: 9,
-        name: "cancel-time",
-        step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT"),
+        name: "series-filings",
+        step: nucleus_core::migrate::Step::Sql(SERIES_FILINGS_SCHEMA),
     },
     // ADR-043 review H6: the start of a channel attempt is committed before
     // the external action (a message, an invite, a session), and the
@@ -231,6 +230,11 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         // the text (`operator` at his terminal, `session` otherwise).
         step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminders ADD COLUMN agent TEXT; ALTER TABLE reminders ADD COLUMN text_by TEXT"),
     },
+    nucleus_core::migrate::Migration {
+        version: 12,
+        name: "cancel-time",
+        step: nucleus_core::migrate::Step::Rust(reconcile_cancel_time),
+    },
 ];
 
 /// The text a held channel carries in `last_error` (code-owned English).
@@ -238,6 +242,35 @@ pub const INTERRUPTED_ATTEMPT: &str = "held: an earlier attempt was interrupted 
 
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: crate::DB_PATH, migrations: MIGRATIONS };
+
+const SERIES_FILINGS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS series_filings (
+                 reminder_id  INTEGER NOT NULL,
+                 slot         TEXT    NOT NULL,
+                 recorded_at  TEXT    NOT NULL,
+                 filed_at     TEXT,
+                 attempts     INTEGER NOT NULL DEFAULT 0,
+                 last_error   TEXT,
+                 PRIMARY KEY (reminder_id, slot)
+             )";
+
+fn reconcile_cancel_time(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The old branch's v9 recorded cancel-time instead of series-filings.
+        sqlx::query(SERIES_FILINGS_SCHEMA).execute(&mut *tx).await?;
+        sqlx::query("UPDATE schema_migrations SET name = 'series-filings' WHERE version = 9 AND name = 'cancel-time'")
+            .execute(&mut *tx).await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reminders') WHERE name = 'cancel_recorded_at')",
+        ).fetch_one(&mut *tx).await?;
+        if !exists {
+            sqlx::query("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT")
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    })
+}
 
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(ensure_schema(pool))
@@ -2213,5 +2246,100 @@ mod s10_fix_tests {
         let s: String = sqlx::query_scalar("SELECT status FROM reminders WHERE id = 3").fetch_one(&pool).await.unwrap();
         pool.close().await;
         assert_eq!(s, "fired");
+    }
+}
+
+/// Record that the fire of `reminder_id` for `slot` (local day) reached the
+/// operator. Recording the same slot again keeps the first row.
+pub async fn record_series_filing(pool: &SqlitePool, reminder_id: i64, slot: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO series_filings(reminder_id, slot, recorded_at) VALUES (?, ?, ?)",
+    )
+    .bind(reminder_id)
+    .bind(slot)
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Recorded fires whose series are not yet filed in the ledger, oldest first.
+pub async fn pending_series_filings(pool: &SqlitePool) -> Result<Vec<(i64, String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT reminder_id, slot, attempts FROM series_filings
+         WHERE filed_at IS NULL ORDER BY recorded_at, reminder_id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn finish_series_filing(
+    pool: &SqlitePool,
+    reminder_id: i64,
+    slot: &str,
+    error: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE series_filings
+         SET attempts = attempts + 1,
+             filed_at = CASE WHEN ?3 IS NULL THEN ?4 ELSE NULL END,
+             last_error = ?3
+         WHERE reminder_id = ?1 AND slot = ?2",
+    )
+    .bind(reminder_id)
+    .bind(slot)
+    .bind(error)
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod migration_history_tests {
+    use super::*;
+    use nucleus_core::migrate::{Migration, Step, migrate_steps};
+
+    #[tokio::test]
+    async fn upgrades_both_meanings_of_version_nine() {
+        let legacy_cancel_time = Migration {
+            version: 9,
+            name: "cancel-time",
+            step: Step::Sql("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT"),
+        };
+        for from_main in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("reminders.db");
+            let pool = nucleus_core::db::open(&path).await.unwrap();
+            if from_main {
+                migrate_steps(&pool, &MIGRATIONS[..9]).await.unwrap();
+                record_series_filing(&pool, 1, "2026-01-01").await.unwrap();
+            } else {
+                migrate_steps(&pool, &MIGRATIONS[..8]).await.unwrap();
+                migrate_steps(&pool, std::slice::from_ref(&legacy_cancel_time)).await.unwrap();
+                migrate_steps(&pool, &MIGRATIONS[9..11]).await.unwrap();
+            }
+            sqlx::query("INSERT INTO reminders (id, body, status, created_at) VALUES (1, 'Example', 'cancelled', '2026-01-01')")
+                .execute(&pool).await.unwrap();
+            if !from_main {
+                sqlx::query("UPDATE reminders SET cancel_recorded_at = '2026-01-02' WHERE id = 1")
+                    .execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+
+            let pool = open(&path).await.unwrap();
+            let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT body, cancel_recorded_at, agent, text_by FROM reminders WHERE id = 1",
+            ).fetch_one(&pool).await.unwrap();
+            assert_eq!(row, ("Example".into(), (!from_main).then(|| "2026-01-02".into()), None, None));
+            let filings: i64 = sqlx::query_scalar("SELECT count(*) FROM series_filings")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(filings, i64::from(from_main));
+            let name: String = sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version = 9")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(name, "series-filings");
+            assert_eq!(nucleus_core::migrate::migrate(&pool, &SCHEMA).await.unwrap(), 0);
+        }
     }
 }

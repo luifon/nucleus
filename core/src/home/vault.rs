@@ -372,7 +372,8 @@ fn read_vault(
                             && includes(bucket)
                             && visible_path(&file.rel)
                             && !file.rel.split('/').any(|part| {
-                                ["documents", "companies"]
+                                config
+                                    .recent_exclude_folders
                                     .iter()
                                     .any(|excluded| part.eq_ignore_ascii_case(excluded))
                             })
@@ -439,6 +440,33 @@ mod tests {
     use crate::home::HomeWidget;
 
     #[tokio::test]
+    async fn recent_notes_leave_out_configured_folders() {
+        let vault = tempfile::tempdir().unwrap();
+        for path in ["0-Inbox/kept.md", "0-Inbox/Private/hidden.md", "4-Areas/Example/private/deep.md"] {
+            let file = vault.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "An example note.").unwrap();
+        }
+        let today = NaiveDate::from_ymd_opt(2030, 1, 4).unwrap();
+        let config = HomeConfig {
+            widgets: vec![HomeWidget { id: WidgetId::RecentNotes, filters: vec![] }],
+            recent_exclude_folders: vec!["private".into()],
+        };
+        let data = vault_home(
+            vault.path(),
+            vault.path(),
+            &Sources::default(),
+            &config,
+            today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+            today,
+        )
+        .await
+        .unwrap();
+        let paths: Vec<_> = data.recent.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(paths, ["0-Inbox/kept.md"]);
+    }
+
+    #[tokio::test]
     async fn area_links_resolve_when_the_folder_name_is_decomposed() {
         let vault = tempfile::tempdir().unwrap();
         let folder = vault.path().join("4-Areas/Cafe\u{301}");
@@ -454,6 +482,7 @@ mod tests {
                     id: WidgetId::Areas,
                     filters: vec!["Cafe\u{301}".into()],
                 }],
+                recent_exclude_folders: vec![],
             },
             today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
             today,
@@ -524,6 +553,7 @@ mod tests {
                 id: WidgetId::Projects,
                 filters: vec![],
             }],
+            recent_exclude_folders: vec![],
         };
         let today = NaiveDate::from_ymd_opt(2030, 1, 4).unwrap();
         let now = today.and_hms_opt(12, 0, 0).unwrap().and_utc();

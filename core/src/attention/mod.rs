@@ -1,4 +1,7 @@
 //! Operator actions surfaced by the vault home and other local clients.
+pub mod holidays;
+pub mod series;
+
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,31 +44,142 @@ CREATE TABLE IF NOT EXISTS attention_events (
 CREATE INDEX IF NOT EXISTS attention_history ON attention_events(item_id, occurred_at);
 ";
 
+/// Recurring series and holidays (migration v2).
+const SERIES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS attention_series (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL REFERENCES categories(name),
+    title TEXT NOT NULL,
+    description TEXT,
+    parts TEXT NOT NULL,
+    rrule TEXT,
+    reminder_id INTEGER,
+    lead_days INTEGER NOT NULL,
+    holiday_calendars TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    starts_on TEXT NOT NULL,
+    materialized_through TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((rrule IS NULL) <> (reminder_id IS NULL))
+);
+CREATE TABLE IF NOT EXISTS attention_series_events (
+    id TEXT PRIMARY KEY,
+    series_id TEXT NOT NULL REFERENCES attention_series(id),
+    event_type TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holidays (
+    calendar TEXT NOT NULL,
+    day TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (calendar, day, name)
+);
+";
+
 pub(crate) const DB: &str = "memory/attention.db";
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
     db: DB,
     migrations: &[
         crate::migrate::Migration {
             version: 1,
-            name: "operator attention ledger",
+            name: "baseline",
             step: crate::migrate::Step::Sql(INITIAL_SCHEMA),
         },
         crate::migrate::Migration {
             version: 2,
-            name: "attention item versions",
-            step: crate::migrate::Step::Sql(
-                "ALTER TABLE attention_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
-            ),
+            name: "recurring-series",
+            step: crate::migrate::Step::Rust(series_v2),
         },
+        // The old branch already recorded this number for field_times.
         crate::migrate::Migration {
             version: 3,
             name: "per-field attention edit times",
-            step: crate::migrate::Step::Sql(
-                "ALTER TABLE attention_items ADD COLUMN field_times TEXT NOT NULL DEFAULT '{}'",
-            ),
+            step: crate::migrate::Step::Sql("SELECT 1"),
+        },
+        crate::migrate::Migration {
+            version: 4,
+            name: "attention item versions",
+            step: crate::migrate::Step::Rust(item_versions),
+        },
+        crate::migrate::Migration {
+            version: 5,
+            name: "per-field attention edit times",
+            step: crate::migrate::Step::Rust(item_field_times),
         },
     ],
 };
+
+fn series_v2(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_series(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
+
+async fn ensure_series(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    for statement in SERIES_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sqlx::query(statement).execute(&mut *conn).await?;
+    }
+    add_item_column(
+        conn,
+        "series_id",
+        "ALTER TABLE attention_items ADD COLUMN series_id TEXT REFERENCES attention_series(id)",
+    )
+    .await
+}
+
+async fn add_item_column(conn: &mut sqlx::SqliteConnection, name: &str, ddl: &str) -> Result<()> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attention_items') WHERE name = ?)",
+    )
+    .bind(name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !exists {
+        sqlx::query(ddl).execute(conn).await?;
+    }
+    Ok(())
+}
+
+fn item_versions(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The old branch used v2 for version and had no recurring tables.
+        ensure_series(&mut tx).await?;
+        sqlx::query("UPDATE schema_migrations SET name = 'recurring-series' WHERE version = 2 AND name = 'attention item versions'")
+            .execute(&mut *tx).await?;
+        add_item_column(
+            &mut tx,
+            "version",
+            "ALTER TABLE attention_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
+
+fn item_field_times(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        add_item_column(
+            &mut tx,
+            "field_times",
+            "ALTER TABLE attention_items ADD COLUMN field_times TEXT NOT NULL DEFAULT '{}'",
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
 
 #[derive(FromRow, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, rename = "AttentionItem")]
@@ -94,6 +208,12 @@ pub struct Item {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) field_times: String,
+    /// The recurring series that filed this item.
+    pub series_id: Option<String>,
+    /// Set by the listing when the deadline is a holiday in one of the
+    /// series' calendars.
+    #[sqlx(skip)]
+    pub holiday: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -144,7 +264,11 @@ pub struct Import {
 }
 
 pub async fn open(workspace: &Path) -> Result<SqlitePool> {
-    let pool = crate::db::open(&workspace.join(DB)).await?;
+    open_at(&workspace.join(DB)).await
+}
+
+pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
+    let pool = crate::db::open_private(path).await?;
     crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
@@ -228,7 +352,16 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
     .bind(history)
     .fetch_all(db)
     .await?;
+    let calendars = series::calendars(db).await?;
     for item in &mut items {
+        if let (Some(series), Some(AttentionDate::Day(day))) = (
+            &item.series_id,
+            item.due_at.as_deref().and_then(AttentionDate::parse),
+        ) {
+            if let Some(names) = calendars.get(series).filter(|names| !names.is_empty()) {
+                item.holiday = holidays::note(db, names, day).await?;
+            }
+        }
         if let Some(record) = &item.source_record {
             let row: Value = serde_json::from_str(record)?;
             item.blocked_by = row["blocked_by_task_id"]
@@ -680,6 +813,183 @@ pub(crate) async fn apply_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn migration_accepts_old_and_partly_upgraded_ledgers() {
+        for with_series in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("attention.db");
+            {
+                // A ledger written before versioned migrations existed.
+                let pool = crate::db::open(&path).await.unwrap();
+                sqlx::raw_sql(INITIAL_SCHEMA).execute(&pool).await.unwrap();
+                if with_series {
+                    // The first series build added these without a version row.
+                    sqlx::raw_sql(SERIES_SCHEMA).execute(&pool).await.unwrap();
+                    sqlx::query("ALTER TABLE attention_items ADD COLUMN series_id TEXT")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                add_category(&pool, "Work").await.unwrap();
+                sqlx::query(
+                    "INSERT INTO attention_items(id,category,title,source,status,owner,priority,created_at,updated_at)
+                     VALUES ('old','Work','Old','fixture','open','operator','normal','2026-01-01','2026-01-01')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            let db = open_at(&path).await.unwrap();
+            let listing = listing(&db, false).await.unwrap();
+            assert_eq!(listing.items.len(), 1);
+            assert_eq!(listing.items[0].series_id, None);
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            // Opening again runs nothing.
+            open_at(&path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_each_versioned_attention_history() {
+        use crate::migrate::{migrate_steps, Migration, Step};
+
+        // 16b90118's ledger DDL is identical to the v1 SQL in both tips.
+        let v1 = |name| Migration {
+            version: 1,
+            name,
+            step: Step::Sql(INITIAL_SCHEMA),
+        };
+        let branch = [
+            v1("operator attention ledger"),
+            Migration {
+                version: 2,
+                name: "attention item versions",
+                step: Step::Sql(
+                    "ALTER TABLE attention_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+                ),
+            },
+            Migration {
+                version: 3,
+                name: "per-field attention edit times",
+                step: Step::Sql(
+                    "ALTER TABLE attention_items ADD COLUMN field_times TEXT NOT NULL DEFAULT '{}'",
+                ),
+            },
+        ];
+        // b33f3f87's v2 creates SERIES_SCHEMA and adds the same series_id FK.
+        let main = [
+            v1("baseline"),
+            Migration {
+                version: 2,
+                name: "recurring-series",
+                step: Step::Rust(series_v2),
+            },
+        ];
+        let baseline = [v1("baseline")];
+        let mut final_schema = None;
+        for history in [&baseline[..], &main[..], &branch[..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("attention.db");
+            let db = crate::db::open(&path).await.unwrap();
+            migrate_steps(&db, history).await.unwrap();
+            sqlx::raw_sql(
+                "INSERT INTO categories VALUES ('Example');
+                 INSERT INTO attention_items(id,category,title,source,status,owner,priority,created_at,updated_at)
+                 VALUES ('old','Example','Original','fixture','open','operator','normal','2026-01-01','2026-01-01');
+                 INSERT INTO attention_events VALUES ('history','old','added','2026-01-01','{}');",
+            ).execute(&db).await.unwrap();
+            if history.len() == 2 {
+                sqlx::raw_sql(
+                    "INSERT INTO attention_series
+                     (id, category, title, parts, rrule, lead_days, holiday_calendars, active, starts_on, created_at, updated_at)
+                     VALUES ('s','Example','Series','[]','FREQ=DAILY',0,'[]',1,'2026-01-01','2026-01-01','2026-01-01');
+                     UPDATE attention_items SET series_id = 's' WHERE id = 'old';
+                     INSERT INTO holidays VALUES ('Example','2026-01-02','A holiday');",
+                ).execute(&db).await.unwrap();
+            }
+            let field_times = r#"{"due_at":"2026-01-02T00:00:00Z"}"#;
+            if history.len() == 3 {
+                sqlx::query("UPDATE attention_items SET version = 7, field_times = ?")
+                    .bind(field_times)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            db.close().await;
+
+            let db = open_at(&path).await.unwrap();
+            assert_eq!(crate::migrate::migrate(&db, &SCHEMA).await.unwrap(), 0);
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            let name: String =
+                sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version = 2")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(name, "recurring-series");
+            let row: (String, i64, String, Option<String>) = sqlx::query_as(
+                "SELECT title, version, field_times, series_id FROM attention_items WHERE id = 'old'",
+            ).fetch_one(&db).await.unwrap();
+            assert_eq!(row.0, "Original");
+            assert_eq!(row.1, if history.len() == 3 { 7 } else { 1 });
+            assert_eq!(
+                row.2,
+                if history.len() == 3 {
+                    field_times
+                } else {
+                    "{}"
+                }
+            );
+            assert_eq!(
+                row.3.as_deref(),
+                if history.len() == 2 { Some("s") } else { None }
+            );
+            assert_eq!(super::history(&db, "old").await.unwrap().events.len(), 1);
+            let holiday: Option<String> = sqlx::query_scalar("SELECT name FROM holidays")
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+            assert_eq!(
+                holiday.as_deref(),
+                if history.len() == 2 {
+                    Some("A holiday")
+                } else {
+                    None
+                }
+            );
+
+            // Compare the schema semantically: appended column positions vary by history.
+            let schema: Vec<(String, String, String, i64, Option<String>, i64)> = sqlx::query_as(
+                "SELECT m.name, c.name, c.type, c.[notnull], c.dflt_value, c.pk
+                 FROM sqlite_schema m, pragma_table_info(m.name) c WHERE m.type = 'table'
+                 ORDER BY m.name, c.name",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            if let Some(expected) = &final_schema {
+                assert_eq!(&schema, expected);
+            } else {
+                final_schema = Some(schema);
+            }
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            assert!(violations.is_empty());
+        }
+    }
 
     #[test]
     fn returning_edit_compares_and_stores_canonical_dates() {
