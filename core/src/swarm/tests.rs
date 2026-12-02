@@ -1917,7 +1917,8 @@ mod s4b {
     fn every_forwarded_command_names_a_local_list_command() {
         for e in forward::TABLE {
             if let forward::Class::Forward(c) = e.class {
-                let words: Vec<&str> = c.list_command().split(' ').skip(1).collect();
+                let words: Vec<&str> = c.list_command().split_whitespace().skip(1)
+                    .take_while(|word| !word.starts_with("--")).collect();
                 assert_eq!(words[0], e.family, "{c:?}");
                 assert!(forward::TABLE.iter().any(|x| x.family == words[0] && x.path == &words[1..] && x.class == forward::Class::Local), "{c:?}: {words:?}");
             }
