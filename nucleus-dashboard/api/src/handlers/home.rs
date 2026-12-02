@@ -110,7 +110,6 @@ pub fn router(state: Arc<HomeState>) -> Router {
         .route("/attention/{id}", post(edit))
         .route("/attention/{id}/history", get(history))
         .route("/calendar", get(calendar))
-        .route("/calendar/accept", post(accept))
         .route("/study", get(study))
         .route("/vault", get(vault))
         .fallback(|| async { HomeError(StatusCode::NOT_FOUND, "Home route not found.".into()) })
@@ -119,22 +118,6 @@ pub fn router(state: Arc<HomeState>) -> Router {
             HeaderValue::from_static("no-store"),
         ))
         .with_state(state)
-}
-
-async fn accept(
-    State(state): State<Arc<HomeState>>,
-    headers: HeaderMap,
-    body: Result<Json<home::CalendarAccept>, JsonRejection>,
-) -> ApiResult<Value> {
-    same_origin(&headers)?;
-    let Json(body) = body.map_err(|error| HomeError(error.status(), error.body_text()))?;
-    match home::accept(&state.sources, body).await {
-        Ok(reply) => Ok(Json(json!({"reply": reply}))),
-        Err(error) if error.is::<home::AcceptRefused>() => {
-            Err(HomeError(StatusCode::CONFLICT, error.to_string()))
-        }
-        Err(error) => Err(unavailable(error)),
-    }
 }
 
 async fn layout(State(state): State<Arc<HomeState>>) -> Json<HomeLayout> {

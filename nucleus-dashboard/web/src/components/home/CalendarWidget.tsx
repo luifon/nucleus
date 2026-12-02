@@ -1,34 +1,11 @@
 import { useRef, useState } from "react";
-import { acceptInvitation, getHomeCalendar } from "@/lib/api/home";
+import { getHomeCalendar } from "@/lib/api/home";
 import type { CalendarEvent } from "@/lib/api/generated/CalendarEvent";
 import type { CalendarReply } from "@/lib/api/generated/CalendarReply";
 import { useFetch, usePollWhile } from "@/lib/hooks";
 import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
 
 const replies: Record<CalendarReply, string> = { pending: "not answered", accepted: "accepted", declined: "declined", tentative: "maybe" };
-
-function Invitation({ event, onAccepted }: { event: CalendarEvent; onAccepted: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  if (!event.reply) return null;
-  async function accept(series: boolean) {
-    setBusy(true);
-    setError(null);
-    try {
-      await acceptInvitation({ id: event.id!, start: event.start, series });
-      onAccepted();
-    } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
-  }
-  return <>
-    <span>Your reply: <span className={event.reply === "pending" ? "home-urgent" : undefined}>{replies[event.reply]}</span></span>
-    {event.canReply && event.id && event.reply !== "accepted" && <div className="home-controls">
-      <button disabled={busy} onClick={() => void accept(false)}>{event.recurring ? "Accept this one" : "Accept"}</button>
-      {event.recurring && <button disabled={busy} onClick={() => void accept(true)}>Accept series</button>}
-    </div>}
-    <SourceError error={error} />
-  </>;
-}
 
 function periodKey(day: string, monthly: boolean) {
   const date = new Date(`${day}T00:00:00Z`);
@@ -127,7 +104,6 @@ export default function CalendarWidget({ filters, colors, timezone, refresh, set
             {event.link && /^https?:\/\//i.test(event.link) &&
               <a className="home-link" href={event.link} target="_blank" rel="noopener noreferrer">Join call</a>}
             {event.location && event.location !== event.link && <span>{event.location}</span>}
-            <Invitation event={event} onAccepted={state.refetch} />
             {event.attendees.length > 0 && <>
               <span>Invited</span>
               <ul className="home-event-people">

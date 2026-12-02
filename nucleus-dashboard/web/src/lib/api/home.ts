@@ -4,8 +4,6 @@ import type { AttentionHistory } from "./generated/AttentionHistory";
 import type { AttentionHome } from "./generated/AttentionHome";
 import type { AttentionItem } from "./generated/AttentionItem";
 import type { Calendar } from "./generated/Calendar";
-import type { CalendarAccept } from "./generated/CalendarAccept";
-import type { CalendarReply } from "./generated/CalendarReply";
 import type { FileAttention } from "./generated/FileAttention";
 import type { HomeLayout } from "./generated/HomeLayout";
 import type { StudyProgress } from "./generated/StudyProgress";
@@ -22,7 +20,5 @@ export const getAttentionHistory = (id: string, signal?: AbortSignal) =>
   jsonGet<AttentionHistory>(`${base}/attention/${encodeURIComponent(id)}/history`, signal);
 export const getHomeCalendar = (date: string, period: "week" | "month", signal?: AbortSignal) =>
   jsonGet<Calendar>(`${base}/calendar${qs({ date, period })}`, signal);
-export const acceptInvitation = (body: CalendarAccept) =>
-  jsonPost<{ reply: CalendarReply }, CalendarAccept>(`${base}/calendar/accept`, body);
 export const getHomeStudy = (signal?: AbortSignal) => jsonGet<StudyProgress>(`${base}/study`, signal);
 export const getHomeVault = (signal?: AbortSignal) => jsonGet<VaultHome>(`${base}/vault`, signal);

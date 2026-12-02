@@ -4,9 +4,7 @@ mod queue;
 pub use queue::{attention_home, project_history, AttentionHome};
 mod vault;
 
-pub use calendar::{
-    accept, calendar, AcceptRefused, Calendar, CalendarAccept, CalendarPeriod, Reply,
-};
+pub use calendar::{calendar, Calendar, CalendarPeriod, Reply};
 pub use vault::{vault_home, VaultHome};
 
 use anyhow::{ensure, Context, Result};

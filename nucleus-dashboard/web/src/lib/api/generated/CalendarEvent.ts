@@ -13,10 +13,6 @@ attendees: Array<CalendarPerson>,
  */
 link: string | null,
 /**
- * With the start, names one occurrence for an answer.
- */
-id: string | null, recurring: boolean,
-/**
  * The operator's own answer; absent when he was not invited.
  */
-reply: CalendarReply | null, canReply: boolean, };
+reply: CalendarReply | null, };
