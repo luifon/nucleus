@@ -31,7 +31,7 @@ new_box() {
   trap 'rm -rf "$BOX"' EXIT
   R="$BOX/repo"; H="$BOX/home"; B="$BOX/bin"; L="$BOX/log"; S="$BOX/state"
   mkdir -p "$R/tools" "$H" "$B" "$L" "$S"
-  for d in systemd launchd caddy cloudflared deploy syncthing decider; do
+  for d in systemd launchd caddy cloudflared deploy syncthing decider newsyslog; do
     cp -R "$REAL_REPO/tools/$d" "$R/tools/$d"
   done
   cp "$REAL_REPO/tools/jobs.toml" "$R/tools/jobs.toml"
@@ -145,7 +145,7 @@ EOF
 echo "nucleus $*" >> "$FAKE_LOG/nucleus.log"
 # The instance's names come from the real code (core/src/instance_names.rs):
 # NUCLEUS_TEST_REAL_BIN is a built nucleus binary (ADR-049 package 2).
-if [ "$1 $2" = "instance names" ]; then
+if [ "$1 $2" = "instance names" ] || [ "$1 $2" = "instance job-switches" ]; then
   [ -x "${NUCLEUS_TEST_REAL_BIN:-}" ] || { echo "the deploy tests need NUCLEUS_TEST_REAL_BIN (a built nucleus)" >&2; exit 2; }
   exec "$NUCLEUS_TEST_REAL_BIN" "$@"
 fi
@@ -248,6 +248,7 @@ test_case "systemd install from a checkout outside the home: every path is that 
 new_box
 mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
 printf '' > "$R/.env"
+printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "workspace: $R;"
@@ -291,7 +292,8 @@ assert_not_contains "$OUT" "installed nucleus-"
 [ -e "$H/$UNITS" ] && fail_test "units written without a user bus"
 assert_not_contains "$(logf systemctl)" "enable"
 FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --dry-run
-assert_eq "$RC" 1
+assert_eq "$RC" 0
+assert_contains "$OUT" "add $H/$UNITS/nucleus-whatsapp.service"
 FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --uninstall
 assert_eq "$RC" 1
 # check.sh, with units installed earlier (copied in by hand here).
@@ -338,45 +340,114 @@ assert_matches "$OUT" '^\{"context":"homelab services: .*nucleus-whatsapp.*\}$'
 # ── ADR-049 S6: [swarm] enabled ────────────────────────────────────────────
 test_case "systemd installs every supported job without reading deployment state"
 new_box
-printf '' > "$R/.env"
+printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf '[instance]\ntest = true\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 export FAKE_SWARM=on FAKE_LIVE=7   # a state that cannot be read: not asked
 run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "every job"
-for u in nucleus-discord.service nucleus-whatsapp.service nucleus-reminders-tick.timer nucleus-node.service nucleus-backup.timer nucleus-swarm-clone.service; do
+for u in test-copy-discord.service test-copy-whatsapp.service test-copy-reminders-tick.timer test-copy-node.service test-copy-backup.timer test-copy-swarm-clone.service; do
   [ -f "$H/$UNITS/$u" ] || fail_test "$u missing with the swarm on"
 done
-assert_contains "$(logf systemctl)" "--user enable nucleus-reminders-tick.timer"
-assert_contains "$(logf systemctl)" "--user restart nucleus-discord.service"
+assert_contains "$(logf systemctl)" "--user enable test-copy-reminders-tick.timer"
+assert_contains "$(logf systemctl)" "--user restart test-copy-discord.service"
 assert_not_contains "$(logf nucleus)" "deploy move live"
-assert_contains "$(cat "$H/$UNITS/nucleus-reminders-tick.service")" "nucleus-swarm: control"
-assert_contains "$(cat "$H/$UNITS/nucleus-backup.service")" "nucleus-swarm: every-node"
+assert_contains "$(cat "$H/$UNITS/test-copy-reminders-tick.service")" "nucleus-swarm: control"
+assert_contains "$(cat "$H/$UNITS/test-copy-backup.service")" "nucleus-swarm: every-node"
 unset FAKE_SWARM FAKE_LIVE
 
 test_case "launchd installs every supported job without reading deployment state"
 new_box
-printf '' > "$R/.env"
+printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf '[instance]\ntest = true\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 export FAKE_SWARM=on FAKE_LIVE=3
 run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0
-assert_contains "$OUT" "would install dev.nucleus.swarm-report"
+assert_contains "$OUT" "/test.copy.swarm-report.plist"
 assert_not_contains "$OUT" "standby"
-assert_contains "$OUT" "would install dev.nucleus.node"
-assert_contains "$OUT" "would install dev.nucleus.whatsapp"
+assert_contains "$OUT" "/test.copy.node.plist"
+assert_contains "$OUT" "/test.copy.whatsapp.plist"
 unset FAKE_SWARM FAKE_LIVE
+
+test_case "disabled job families and custom plists survive a full install"
+new_box
+printf '[swarm]\nenabled = false\n[nodes]\nenabled = false\n' > "$R/nucleus.toml"
+agents="$H/Library/LaunchAgents"
+mkdir -p "$agents"
+for job in custom-one custom-two custom-three whatsapp; do
+  echo '<plist/>' > "$agents/dev.nucleus.$job.plist"
+done
+printf '<plist/>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$agents/dev.nucleus.retired.plist"
+run tools/launchd/install.sh --dry-run
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "replace $agents/dev.nucleus.whatsapp.plist"
+assert_contains "$OUT" "remove $agents/dev.nucleus.retired.plist"
+assert_contains "$OUT" "add $agents/dev.nucleus.backup.plist"
+for job in custom-one custom-two custom-three; do
+  assert_contains "$OUT" "keep $agents/dev.nucleus.$job.plist"
+done
+for job in node vault-sync swarm-report swarm-clone discord; do
+  assert_not_contains "$OUT" "dev.nucleus.$job.plist"
+done
+run tools/launchd/install.sh
+assert_eq "$RC" 0 "$OUT"
+for job in custom-one custom-two custom-three; do
+  [ -f "$agents/dev.nucleus.$job.plist" ] || fail_test "$job was removed"
+  assert_not_contains "$(logf launchctl)" "dev.nucleus.$job"
+done
+FAKE_LOADED=dev.nucleus.loaded-only run tools/launchd/install.sh --dry-run --remove-job loaded-only
+assert_eq "$RC" 0
+assert_contains "$OUT" "remove gui/$(id -u)/dev.nucleus.loaded-only"
+run tools/launchd/install.sh --dry-run --remove-job custom-one
+assert_contains "$OUT" "remove $agents/dev.nucleus.custom-one.plist"
+run tools/launchd/install.sh --remove-job custom-one
+[ ! -e "$agents/dev.nucleus.custom-one.plist" ] || fail_test "explicit removal failed"
+
+test_case "systemd keeps unowned units and selects only enabled job families"
+new_box
+printf '[swarm]\nenabled = false\n[nodes]\nenabled = false\n' > "$R/nucleus.toml"
+mkdir -p "$H/$UNITS"
+printf '[Unit]\n' > "$H/$UNITS/nucleus-custom.service"
+printf '# nucleus-instance: dev.nucleus\n' > "$H/$UNITS/nucleus-retired.service"
+run tools/systemd/install.sh --dry-run
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "keep $H/$UNITS/nucleus-custom.service"
+assert_contains "$OUT" "remove $H/$UNITS/nucleus-retired.service"
+for job in node vault-sync swarm-report swarm-clone discord; do
+  assert_not_contains "$OUT" "nucleus-$job."
+done
+run tools/systemd/install.sh
+assert_eq "$RC" 0 "$OUT"
+[ -f "$H/$UNITS/nucleus-custom.service" ] || fail_test "custom unit was removed"
+[ ! -f "$H/$UNITS/nucleus-retired.service" ] || fail_test "owned retired unit was kept"
+
+for installer in launchd systemd; do
+  test_case "$installer accepts one exact job list and rejects a partial name"
+  new_box
+  run "tools/$installer/install.sh" --dry-run --jobs whatsapp,discord
+  assert_eq "$RC" 0 "$OUT"
+  assert_contains "$OUT" whatsapp
+  assert_contains "$OUT" discord
+  assert_not_contains "$OUT" reminders-tick
+  run "tools/$installer/install.sh" --dry-run --jobs whats,discord
+  assert_eq "$RC" 2 "$OUT"
+  assert_contains "$OUT" "unknown job: whats"
+done
 
 test_case "launchd install from ~/Development/nucleus: the plists are the old __USER_HOME__ rendering"
 new_box
 mkdir -p "$H/Development"; mv "$R" "$H/Development/nucleus"; R="$H/Development/nucleus"
+printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh vault-sync
 assert_eq "$RC" 0
 want="$(sed -e "s|__WORKSPACE_ROOT__|__USER_HOME__/Development/nucleus|g" "$R/tools/launchd/vault-sync.plist.example" \
   | sed -e "s|__USER_HOME__|$H|g" -e "s|__LAUNCHD_PREFIX__|dev.nucleus|g" -e "s|__TZ__|Etc/UTC|g")"
-assert_eq "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "$want"
+assert_eq "$(sed '/<!-- nucleus-instance: dev.nucleus -->/d' "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "$want"
 
 test_case "launchd install from a checkout at another path"
 new_box
 mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
+printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh vault-sync
 assert_eq "$RC" 0
 assert_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "<string>$R/memory/"
@@ -390,7 +461,7 @@ echo old > "$R/tools/caddy/Caddyfile"
 run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0
 assert_contains "$OUT" "existing Caddy configuration and service kept"
-assert_contains "$OUT" "would install the log-rotation policy"
+assert_contains "$OUT" "/etc/newsyslog.d/nucleus.conf"
 assert_eq "$(cat "$R/tools/caddy/Caddyfile")" old
 [ -e "$H/Library/LaunchAgents" ] && fail_test "the dry run created LaunchAgents"
 assert_eq "$(logf sudo)" ""
@@ -576,6 +647,7 @@ unset FAKE_RELOAD_SCENARIO
 test_case "macOS node agent refresh waits for the loaded job to unload"
 FAKE_RELOAD_SCENARIO=works
 new_box
+printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh node
 assert_eq "$RC" 0
 calls="$(logf launchctl)"
@@ -690,12 +762,12 @@ assert_not_contains "$(logf argv)" "t0ken"
 # ── review round 3 ─────────────────────────────────────────────────────────
 test_case "systemd install of a test instance (ADR-049 review F7): units under its own prefix, the live units untouched"
 new_box
-printf '' > "$R/.env"
+printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
 FAKE_LIVE=0 run tools/systemd/install.sh
 assert_eq "$RC" 0
 [ -f "$H/$UNITS/nucleus-discord.service" ] || fail_test "live discord unit missing"
 live_before="$(cat "$H/$UNITS"/nucleus-*)"
-printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\nDISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
 : > "$L/systemctl.log"
 FAKE_LIVE=0 run tools/systemd/install.sh
 assert_eq "$RC" 0
@@ -745,6 +817,7 @@ $(diff <(cat "$GOLDEN/$1") <(printf '%s\n' "$got") | head -20)"
 
 test_case "default prefix: node and signer manifests match their recorded output"
 new_box
+printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 printf '' > "$R/.env"
 FAKE_LIVE=3 run tools/systemd/install.sh
 assert_eq "$RC" 0
@@ -765,6 +838,7 @@ golden signer-darwin.out "$(printf '%s\n' "$OUT" | grep -v 'dscl\|exists')"
 
 test_case "test-instance prefix: the node job's paths and the signer's names come from the prefix (ADR-049 package 2)"
 new_box
+printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
 FAKE_LIVE=3 run tools/systemd/install.sh
 assert_eq "$RC" 0
@@ -1075,6 +1149,7 @@ assert_contains "$OUT" "claude-config/.credentials.json"
 
 test_case "systemd check fails a disabled job and daily recycle keeps it paused"
 new_box
+printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
 run tools/systemd/install.sh
 assert_eq "$RC" 0
 echo disabled > "$S/nucleus-discord.service.UnitFileState"
@@ -1088,6 +1163,7 @@ assert_contains "$OUT" "DRY   nucleus-whatsapp — would systemctl"
 
 test_case "launchd daily recycle keeps a disabled job paused"
 new_box
+printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
 run tools/launchd/install.sh
 assert_eq "$RC" 0
 FAKE_DISABLED="dev.nucleus.discord" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/restart-bots.sh --dry-run --force

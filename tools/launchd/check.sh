@@ -138,18 +138,6 @@ status_lines() {
 }
 
 
-# Services whose template name contains $1: the ones `install.sh $1` installs.
-templates_matching() {
-  local t s
-  for t in "$SCRIPT_DIR"/*.plist.example; do
-    [ -f "$t" ] || continue
-    s="$(basename "$t" .plist.example)"
-    case "$s" in
-      *"$1"*) echo "$s" ;;
-    esac
-  done
-}
-
 # Poll until the job has no running process. Returns non-zero when it is still
 # running after the timeout.
 wait_idle() {
@@ -174,15 +162,12 @@ if [ "$REPAIR" = 1 ]; then
       WARN "$label — LWCR flags, but it has a running process; not booted out. When it is idle: $(fix_cmd "$label")"
       continue
     fi
-    # install.sh matches its argument as a substring of the template names;
-    # a repair must reinstall this job and no other.
-    matches="$(templates_matching "$service")"
-    if [ "$matches" != "$service" ]; then
-      WARN "$label — LWCR flags; not repaired: 'install.sh $service' would install [$(echo "$matches" | xargs)]. Reinstall it by hand."
-      continue
-    fi
     if log="$("$INSTALL_CMD" "$service" 2>&1)"; then
-      PASS "$label — LWCR flags, reinstalled ($(fix_cmd "$label"))"
+      if grep -qxF "installed $label" <<< "$log"; then
+        PASS "$label — LWCR flags, reinstalled ($(fix_cmd "$label"))"
+      else
+        WARN "$label — LWCR flags; the job was skipped by the installer"
+      fi
     else
       FAIL "$label — LWCR flags, reinstall failed ($(fix_cmd "$label"))"
       detail "$log"

@@ -21,6 +21,11 @@ enum Cmd {
     /// Print every outward action with its state; exit 1 in a test instance
     /// when one is ON or a path rule is refused.
     Check,
+    /// Print the swarm and node switches for the job installers.
+    JobSwitches {
+        #[arg(long)]
+        workspace_root: std::path::PathBuf,
+    },
     /// Print the machine-wide names of this workspace's instance as
     /// `KEY=value` lines (for the install scripts; ADR-049 package 2). A
     /// test instance whose prefix is missing or invalid, or whose names
@@ -45,6 +50,12 @@ enum Cmd {
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     match cli.cmd {
+        Cmd::JobSwitches { workspace_root } => {
+            let (swarm, _, _) = crate::config::load_swarm(&workspace_root)?;
+            let (nodes, _) = crate::config::load_vault_sync(&workspace_root)?;
+            println!("{} {}", swarm.enabled, nodes.enabled);
+            Ok(())
+        }
         Cmd::Names { workspace_root, os, sysroot, home } => {
             let root = workspace_root
                 .or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(Into::into))

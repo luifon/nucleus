@@ -9,11 +9,7 @@
 # `launchctl bootout` + `bootstrap` (the modern API; `load`/`unload` are
 # deprecated).
 #
-# Orphan pruning (ADR-020, hard-cut policy): on every full run, any
-# installed ${PREFIX}.*.plist with no matching .plist.example template is
-# booted out and deleted — a service removed from tools/launchd/ dies on
-# the next install run instead of lingering loaded forever (the fate of
-# distiller-hourly/-weekly and preference-learner after ADR-016/017).
+# Full installs prune only obsolete plists bearing this instance's marker.
 #
 # Log rotation (ADR-020): a newsyslog policy for memory/*.log is rendered
 # from tools/newsyslog/nucleus.conf.example and installed to
@@ -28,7 +24,8 @@
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
 #   ./tools/launchd/install.sh --dry-run         # print what a full install would do
-#   ./tools/launchd/install.sh discord           # install one (substring match)
+#   ./tools/launchd/install.sh --jobs discord,whatsapp # exact job names
+#   ./tools/launchd/install.sh --remove-job old-job # explicitly remove one job
 #   ./tools/launchd/install.sh caddy             # just the caddy perimeter daemon
 #   ./tools/launchd/install.sh newsyslog         # just the log-rotation config
 #   ./tools/launchd/install.sh --uninstall       # boot out + remove all (incl. caddy, newsyslog)
@@ -125,11 +122,15 @@ install_caddy() {
 
 # Render + install the newsyslog rotation config. Content-diff guard so the
 # sudo prompt only appears when something actually changed.
+render_newsyslog() {
+  sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
+      -e "s|__USER__|$(id -un)|g" "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example"
+}
+
 install_newsyslog() {
-  local tmpl="$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example" rendered
-  [ -f "$tmpl" ] || return 0
-  rendered="$(sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
-                  -e "s|__USER__|$(id -un)|g" "$tmpl")"
+  local rendered
+  [ -f "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example" ] || return 0
+  rendered="$(render_newsyslog)"
   if [ -f "$NEWSYSLOG_SYS" ] && [ "$rendered" = "$(cat "$NEWSYSLOG_SYS")" ]; then
     echo "newsyslog rotation config up to date"
     return 0
@@ -141,52 +142,40 @@ install_newsyslog() {
     && echo "installed newsyslog policy"
 }
 
-# Remove installed ${PREFIX}.* agents that no longer have a template —
-# hard-cut policy (ADR-020): a service deleted from tools/launchd/ is
-# unloaded and its plist removed on the next full install run. Caddy is
-# exempt (root LaunchDaemon in /Library/LaunchDaemons, never under $DEST,
-# but guard anyway).
-prune_orphans() {
-  local removed=0 plist base service
+remove_jobs() {
+  local plist service
   for plist in "$DEST/${PREFIX}".*.plist; do
     [ -f "$plist" ] || continue
-    base="$(basename "$plist" .plist)"          # e.g. dev.nucleus.distiller-hourly
-    service="${base#"${PREFIX}".}"              # e.g. distiller-hourly
-    [ "$service" = "caddy" ] && continue
-    # A non-default prefix touches only its own marked plists, never one
-    # whose name merely starts with the prefix (dev.nucleus.* for `dev`).
-    if [ -z "$INSTANCE_DEFAULT" ]; then
-      case "$service" in *.*) continue ;; esac
-      installed_for_this_instance "$plist" || continue
+    service="${plist##*/}"
+    service="${service#"${PREFIX}".}"
+    service="${service%.plist}"
+    if explicit_removal "$service" || {
+      owned_job_file "$plist" && {
+        [ "$UNINSTALL" = 1 ] || { [ -z "$JOBS$REMOVE_JOBS" ] && [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; }
+      }
+    }; then
+      if [ "$DRY_RUN" = 1 ]; then
+        echo "remove $plist"
+      else
+        launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
+        rm -f "$plist"
+      fi
+    elif [ "$DRY_RUN" = 1 ] && { [ "$UNINSTALL" = 1 ] || [ ! -f "$SCRIPT_DIR/$service.plist.example" ] || ! wanted_job "$service"; }; then
+      echo "keep $plist"
     fi
-    if [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; then
-      echo "pruning orphan $base (no template — removed service)"
-    else
-      continue
-    fi
-    if [ "$DRY_RUN" = 1 ]; then
-      echo "  (dry run: not removed)"
-      continue
-    fi
-    launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
-    rm -f "$plist"
-    removed=$((removed + 1))
   done
-  [ "$removed" -gt 0 ] && echo "pruned $removed orphan plist(s)"
-  return 0
+  # An explicitly named job can still be loaded without a plist.
+  for service in $REMOVE_JOBS; do
+    local label="$DOMAIN/${PREFIX}.$service"
+    if [ "$DRY_RUN" = 0 ]; then
+      launchctl bootout "$label" 2>/dev/null || true
+    elif [ ! -f "$DEST/${PREFIX}.$service.plist" ] && launchctl print "$label" >/dev/null 2>&1; then
+      echo "remove $label"
+    fi
+  done
 }
 
-uninstall() {
-  for plist in "$DEST"/"${PREFIX}".*.plist; do
-    [ -f "$plist" ] || continue
-    if [ -z "$INSTANCE_DEFAULT" ]; then
-      case "$(basename "$plist" .plist)" in "${PREFIX}".*.*) continue ;; esac
-      installed_for_this_instance "$plist" || continue
-    fi
-    echo "booting out $(basename "$plist")"
-    launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
-    rm "$plist"
-  done
+uninstall_helpers() {
   # The Caddy perimeter and the newsyslog policy belong to the live
   # instance; a test instance never removes them (P2-03).
   [ -n "$INSTANCE_DEFAULT" ] || return 0
@@ -201,33 +190,33 @@ uninstall() {
   fi
 }
 
-DRY_RUN=0 UNINSTALL=0 FILTER=""
-for a in "$@"; do
-  case "$a" in
-    --uninstall) UNINSTALL=1 ;;
-    --dry-run) DRY_RUN=1 ;;
-    -*) echo "unknown option: $a" >&2; exit 2 ;;
-    *) FILTER="$a" ;;
-  esac
+. "$WORKSPACE_ROOT/tools/deploy/job-selection.sh"
+JOB_PLATFORM=launchd
+parse_job_selection "$@"
+for service in $JOBS; do
+  case "$service" in caddy|newsyslog) continue ;; esac
+  [ -f "$SCRIPT_DIR/$service.plist.example" ] || job_selection_error "unknown job: $service"
 done
-
+if [ "$UNINSTALL" = 0 ]; then load_job_switches; fi
+remove_jobs
 if [ "$UNINSTALL" = 1 ]; then
-  uninstall
+  if [ "$DRY_RUN" = 0 ]; then
+    uninstall_helpers
+  elif [ -n "$INSTANCE_DEFAULT" ]; then
+    for file in "$CADDY_SYS" "$NEWSYSLOG_SYS"; do
+      if [ -f "$file" ]; then echo "remove $file"; fi
+    done
+  fi
   exit 0
 fi
 [ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
 
-[ -z "$FILTER" ] && prune_orphans
-
 for template in "$SCRIPT_DIR"/*.plist.example; do
   service="$(basename "$template" .plist.example)"
-  if [ -n "$FILTER" ] && [[ "$service" != *"$FILTER"* ]]; then
-    continue
-  fi
+  wanted_job "$service" || continue
   dest="$DEST/${PREFIX}.${service}.plist"
   if [ "$DRY_RUN" = 1 ]; then
-    echo "would install ${PREFIX}.${service}"
-    [ -f "$dest" ] && echo "  would overwrite $dest"
+    plan_job_file "$dest"
     continue
   fi
   sed \
@@ -263,15 +252,21 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
 done
 
 if [ "$DRY_RUN" = 1 ]; then
-  # ADR-041: what the sudo steps would change, listed before they run (review L6).
-  if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; }; then
-    echo "would install the log-rotation policy $NEWSYSLOG_SYS (sudo, overwrites it when its content differs)"
-  fi
-  if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; } && caddy_configured; then
-    if [ -z "${NUCLEUS_PUBLIC_URL:-}${NUCLEUS_LOGINS_PUBLIC_URL:-}${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
-      echo "no site settings: existing Caddy configuration and service kept"
+  if [ -n "$INSTANCE_DEFAULT" ] && selected_job newsyslog &&
+    [ -f "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example" ]; then
+    if [ -f "$NEWSYSLOG_SYS" ] && [ "$(render_newsyslog)" = "$(cat "$NEWSYSLOG_SYS")" ]; then
+      echo "keep $NEWSYSLOG_SYS"
     else
-      echo "would re-render the Caddy perimeter (tools/caddy/install.sh) and overwrite $CADDY_SYS (sudo)"
+      plan_job_file "$NEWSYSLOG_SYS"
+    fi
+  fi
+  if [ -n "$INSTANCE_DEFAULT" ] && selected_job caddy; then
+    if caddy_configured && [ -n "${NUCLEUS_PUBLIC_URL:-}${NUCLEUS_LOGINS_PUBLIC_URL:-}${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
+      plan_job_file "$CADDY_SYS"
+    elif [ -f "$CADDY_SYS" ]; then
+      echo "keep $CADDY_SYS"
+    elif caddy_configured; then
+      echo "no site settings: existing Caddy configuration and service kept"
     fi
   fi
   echo "dry run: nothing changed"
@@ -279,11 +274,11 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 # Log rotation (ADR-020) — when no filter, or when the filter matches.
-if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; }; then
+if [ -n "$INSTANCE_DEFAULT" ] && selected_job newsyslog; then
   install_newsyslog || echo "warning: newsyslog policy not installed — see above"
 fi
 
 # Caddy perimeter (ADR-011) — when no filter, or when the filter matches "caddy".
-if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; }; then
+if [ -n "$INSTANCE_DEFAULT" ] && selected_job caddy; then
   install_caddy || echo "warning: caddy perimeter not (re)installed — see above"
 fi

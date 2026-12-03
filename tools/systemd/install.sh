@@ -23,7 +23,8 @@
 # Usage:
 #   ./tools/systemd/install.sh                 # install all jobs (+ prune)
 #   ./tools/systemd/install.sh --dry-run       # print what would change
-#   ./tools/systemd/install.sh <filter>        # only jobs whose name contains <filter>
+#   ./tools/systemd/install.sh --jobs whatsapp,backup # exact job names
+#   ./tools/systemd/install.sh --remove-job old-job   # explicitly remove one job
 #   ./tools/systemd/install.sh --no-start      # install and enable, start nothing now
 #   ./tools/systemd/install.sh --uninstall     # stop, disable and remove every Nucleus unit
 #
@@ -67,22 +68,14 @@ if [ -z "${NUCLEUS_TZ:-}" ]; then
   NUCLEUS_TZ="${NUCLEUS_TZ:-UTC}"
 fi
 
-DRY_RUN=0 START=1 UNINSTALL=0 FILTER=""
-for a in "$@"; do
-  case "$a" in
-    --dry-run) DRY_RUN=1 ;;
-    --no-start) START=0 ;;
-    --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    -*) echo "unknown option: $a" >&2; exit 2 ;;
-    *) FILTER="$a" ;;
-  esac
-done
+. "$WORKSPACE_ROOT/tools/deploy/job-selection.sh"
+JOB_PLATFORM=systemd
+parse_job_selection "$@"
 
 # shellcheck source=tools/systemd/user-bus.sh
 . "$SCRIPT_DIR/user-bus.sh"
 ensure_user_bus
-if ! user_bus_ok; then
+if [ "$DRY_RUN" = 0 ] && ! user_bus_ok; then
   echo "error: cannot reach the user's systemd manager ($(user_bus_hint)); nothing changed" >&2
   exit 1
 fi
@@ -117,7 +110,7 @@ wanted() {
     [ -f "$t" ] || continue
     is_generated "$t" || continue
     name="$(basename "$t" .service.example)"
-    if [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]]; then continue; fi
+    wanted_job "${name#nucleus-}" || continue;
     if [ -f "$SCRIPT_DIR/$name.timer.example" ]; then echo "$name 1"; else echo "$name 0"; fi
   done
 }
@@ -126,68 +119,78 @@ render() {  # <template> <dest>
   sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" | render_instance_job systemd > "$2"
 }
 
-remove_unit() {  # <unit name without suffix>
-  local u="$1"
-  run "$SYSTEMCTL" --user disable --now "$u.timer" 2>/dev/null || true
-  run "$SYSTEMCTL" --user disable --now "$u.service" 2>/dev/null || true
-  run rm -f "$DEST/$u.service" "$DEST/$u.timer"
-}
-
-# Installed Nucleus units that are ours (they carry the generated tag).
-installed() {
-  local f
-  for f in "$DEST"/"$UNIT_PREFIX"-*.service; do
-    [ -f "$f" ] || continue
-    is_generated "$f" || continue
-    # A non-default prefix touches only its own marked units (P2-03).
-    installed_for_this_instance "$f" || continue
-    basename "$f" .service
+remove_unit() {
+  local u="$1" kind path
+  for kind in timer service; do
+    path="$DEST/$u.$kind"
+    if explicit_removal "${u#"$UNIT_PREFIX"-}" || owned_job_file "$path"; then
+      if [ "$DRY_RUN" = 1 ]; then
+        echo "remove $path"
+      else
+        "$SYSTEMCTL" --user disable --now "$u.$kind" 2>/dev/null || true
+        rm -f "$path"
+      fi
+    fi
   done
 }
 
+for job in $JOBS; do
+  is_generated "$SCRIPT_DIR/nucleus-$job.service.example" || job_selection_error "unknown job: $job"
+done
+if [ "$UNINSTALL" = 0 ]; then load_job_switches; fi
+
+for u in $REMOVE_JOBS; do remove_unit "$UNIT_PREFIX-$u"; done
+for f in "$DEST"/"$UNIT_PREFIX"-*.service "$DEST"/"$UNIT_PREFIX"-*.timer; do
+  [ -f "$f" ] || continue
+  u="${f##*/}"; u="${u%.*}"
+  job="${u#"$UNIT_PREFIX"-}"
+  explicit_removal "$job" && continue
+  tmpl="$SCRIPT_DIR/$(template_of_unit "$u").service.example"
+  if owned_job_file "$f" && { [ "$UNINSTALL" = 1 ] || { [ -z "$JOBS$REMOVE_JOBS" ] && ! is_generated "$tmpl"; }; }; then
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "remove $f"
+    else
+      "$SYSTEMCTL" --user disable --now "${f##*/}" 2>/dev/null || true
+      rm -f "$f"
+    fi
+  elif [ "$DRY_RUN" = 1 ] && { [ "$UNINSTALL" = 1 ] || ! is_generated "$tmpl" || ! wanted_job "$job"; }; then
+    echo "keep $f"
+  fi
+done
 if [ "$UNINSTALL" = 1 ]; then
-  for u in $(installed); do
-    echo "removing $u"
-    remove_unit "$u"
-  done
-  run "$SYSTEMCTL" --user daemon-reload
+  [ "$DRY_RUN" = 1 ] || "$SYSTEMCTL" --user daemon-reload
   exit 0
 fi
 
-run mkdir -p "$DEST"
-echo "every job; timezone: $NUCLEUS_TZ; workspace: $WORKSPACE_ROOT; units: $DEST"
-# Prune (full runs only): units whose templates are gone.
-if [ -z "$FILTER" ]; then
-  for u in $(installed); do
-    t="$SCRIPT_DIR/$(template_of_unit "$u").service.example"
-    if [ ! -f "$t" ]; then
-      echo "pruning $u (no template — removed job)"
-    else
-      continue
-    fi
-    remove_unit "$u"
-  done
-fi
-
+[ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
+if [ -z "$JOBS" ]; then echo "every job; timezone: $NUCLEUS_TZ; workspace: $WORKSPACE_ROOT; units: $DEST"; fi
 WANTED="$(wanted)"
 while read -r tmpl timer; do
   [ -n "$tmpl" ] || continue
   unit="$(unit_of_template "$tmpl")"
   if [ "$DRY_RUN" = 1 ]; then
-    if [ "$timer" = 1 ]; then echo "would install $unit (timer)"; else echo "would install $unit"; fi
-    if [ -f "$DEST/$unit.service" ]; then echo "  would overwrite $DEST/$unit.service"; fi
+    plan_job_file "$DEST/$unit.service"
+    if [ "$timer" = 1 ]; then
+      plan_job_file "$DEST/$unit.timer"
+    elif owned_job_file "$DEST/$unit.timer"; then
+      echo "remove $DEST/$unit.timer"
+    elif [ -e "$DEST/$unit.timer" ]; then
+      echo "keep $DEST/$unit.timer"
+    fi
     continue
   fi
   render "$SCRIPT_DIR/$tmpl.service.example" "$DEST/$unit.service"
   if [ "$timer" = 1 ]; then
     render "$SCRIPT_DIR/$tmpl.timer.example" "$DEST/$unit.timer"
-  else
+  elif owned_job_file "$DEST/$unit.timer"; then
+    "$SYSTEMCTL" --user disable --now "$unit.timer" 2>/dev/null || true
     rm -f "$DEST/$unit.timer"
   fi
   echo "installed $unit"
 done <<< "$WANTED"
 
-run "$SYSTEMCTL" --user daemon-reload
+[ "$DRY_RUN" = 0 ] || exit 0
+"$SYSTEMCTL" --user daemon-reload
 while read -r tmpl timer; do
   [ -n "$tmpl" ] || continue
   unit="$(unit_of_template "$tmpl")"

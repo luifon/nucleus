@@ -21,8 +21,12 @@ and loaded via `launchctl`.
 # Install everything (default prefix = dev.nucleus)
 ./tools/launchd/install.sh
 
-# Install one — substring match against service name
-./tools/launchd/install.sh discord
+# Install named jobs in one run
+./tools/launchd/install.sh --jobs whatsapp,nucleus-dashboard
+
+# Preview the plan, or explicitly remove a retired or custom job
+./tools/launchd/install.sh --dry-run
+./tools/launchd/install.sh --remove-job retired-job
 
 # Custom prefix
 NUCLEUS_LAUNCHD_PREFIX=tech.mycompany ./tools/launchd/install.sh
@@ -82,7 +86,7 @@ The checks run in this order:
 
 | Flag | Check |
 |------|-------|
-| `--repair` | For each job with LWCR flags and no running process, run `install.sh <service>` (bootout + bootstrap). A flagged job with a running process (every KeepAlive bot, or a periodic job during a run) is not booted out, because that stops the run and a stopped reminders tick leaves its lock behind; the fix command is printed instead. A job whose service name also matches another template is not repaired, because `install.sh` matches its argument as a substring. |
+| `--repair` | For each job with LWCR flags and no running process, run `install.sh <service>` (bootout + bootstrap). A flagged job with a running process (every KeepAlive bot, or a periodic job during a run) is not booted out, because that stops the run and a stopped reminders tick leaves its lock behind; the fix command is printed instead. The installer selects the exact job name. |
 | (always) | Each job is loaded, and `launchctl print` shows no `LWCR` line. |
 | `--since <epoch>` | FAIL for each `nucleus*.ips` in `~/Library/Logs/DiagnosticReports` newer than the epoch that contains `CODESIGNING` or `Code Signature Invalid`. |
 | `--start` | For each job whose installed plist has `StartInterval` ≤ 60 (currently `reminders-tick` and `work-tick`): wait for a running run to end, `launchctl kickstart` the job (no `-k`), and poll `launchctl print`. PASS when `runs` increased and the run exited 0, or is still running at the timeout. FAIL when `runs` did not increase, kickstart failed, or the run ended with a non-zero exit code or a signal. A job still running at the timeout before the kickstart gets a WARN and is not started. A reminders tick sends only reminders that are already due and a work tick only polls, so an early run has no other effect. |

@@ -171,8 +171,11 @@ check_other_kind_signer() {
 # unit, an XML comment for a plist). The default prefix changes nothing.
 #   render_instance_job <systemd|plist>
 render_instance_job() {
-  if [ -n "$INSTANCE_DEFAULT" ]; then cat; return; fi
-  sed -e "s|/usr/local/lib/nucleus-node|$NODE_LIB|g" -e "s|/etc/nucleus-node|$NODE_ETC|g"
+  if [ -n "$INSTANCE_DEFAULT" ]; then
+    cat
+  else
+    sed -e "s|/usr/local/lib/nucleus-node|$NODE_LIB|g" -e "s|/etc/nucleus-node|$NODE_ETC|g"
+  fi
   if [ "$1" = plist ]; then echo "<!-- nucleus-instance: $INSTANCE_PREFIX -->"; else echo "# nucleus-instance: $INSTANCE_PREFIX"; fi
 }
 
