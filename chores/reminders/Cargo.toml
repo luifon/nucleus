@@ -26,6 +26,7 @@ futures = { workspace = true }
 ts-rs = { workspace = true }
 async-trait = { workspace = true }
 sha2 = "0.10"
+libc = "0.2"
 
 [dev-dependencies]
 # ADR-049 S6: the per-unit permit tests use the gate's test helpers.

@@ -199,23 +199,27 @@ impl Store {
     /// whose MAC verifies in the current epoch, for this command, naming the
     /// files the command runs with the hashes they have now.
     pub async fn is_recorded(&self, id: i64, kind: Kind, cmd: &str) -> Result<bool> {
+        Ok(self.recorded_files(id, kind, cmd).await?.is_some())
+    }
+
+    async fn recorded_files(&self, id: i64, kind: Kind, cmd: &str) -> Result<Option<CommandFiles>> {
         let row: Option<(String, String, String, String)> =
             sqlx::query_as("SELECT sha256, created_at, files, mac FROM authorized WHERE reminder_id = ?1 AND kind = ?2")
                 .bind(id)
                 .bind(kind.as_str())
                 .fetch_optional(&self.pool)
                 .await?;
-        let Some((sha, created_at, files, mac)) = row else { return Ok(false) };
+        let Some((sha, created_at, files, mac)) = row else { return Ok(None) };
         if sha != digest(cmd) || mac.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(epoch) = nucleus_core::approvals::epoch::existing(&self.root) else { return Ok(false) };
+        let Some(epoch) = nucleus_core::approvals::epoch::existing(&self.root) else { return Ok(None) };
         if !nucleus_core::approvals::seal::verify(MAC_DOMAIN, &mac_data(&epoch.token, id, kind, &sha, &files, &created_at), Some(&mac))? {
             tracing::warn!(id, kind = kind.as_str(), "reminder command record does not verify; not run");
-            return Ok(false);
+            return Ok(None);
         }
-        let Ok(stored) = serde_json::from_str::<CommandFiles>(&files) else { return Ok(false) };
-        Ok(stored == files_of(&self.root, cmd))
+        let Ok(stored) = serde_json::from_str::<CommandFiles>(&files) else { return Ok(None) };
+        Ok((stored == files_of(&self.root, cmd)).then_some(stored))
     }
 
     /// Remove the record of `kind` for reminder `id` (its command was
@@ -242,9 +246,9 @@ pub async fn is_recorded_at(workspace_root: &Path, id: i64, kind: Kind, cmd: &st
 /// round 3 F5, [`files_unchanged`]).
 pub async fn recorded_files_at(workspace_root: &Path, id: i64, kind: Kind, cmd: &str) -> Result<Option<CommandFiles>> {
     let store = open(workspace_root).await?;
-    let ok = store.is_recorded(id, kind, cmd).await;
+    let files = store.recorded_files(id, kind, cmd).await;
     store.close().await;
-    Ok(ok?.then(|| files_of(workspace_root, cmd)))
+    files
 }
 
 /// Whether the files `cmd` runs still have the hashes in `files`.

@@ -258,14 +258,20 @@ fn reconcile_cancel_time(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Re
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         // The old branch's v9 recorded cancel-time instead of series-filings.
         sqlx::query(SERIES_FILINGS_SCHEMA).execute(&mut *tx).await?;
+        nucleus_core::migrate::require_table_definition(&mut tx, "series_filings", SERIES_FILINGS_SCHEMA).await?;
         sqlx::query("UPDATE schema_migrations SET name = 'series-filings' WHERE version = 9 AND name = 'cancel-time'")
             .execute(&mut *tx).await?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reminders') WHERE name = 'cancel_recorded_at')",
-        ).fetch_one(&mut *tx).await?;
-        if !exists {
-            sqlx::query("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT")
-                .execute(&mut *tx).await?;
+        let shape: Option<(String, i64, Option<String>, i64, i64)> = sqlx::query_as(
+            r#"SELECT type, "notnull", dflt_value, pk, hidden
+                 FROM pragma_table_xinfo('reminders') WHERE name = 'cancel_recorded_at'"#,
+        ).fetch_optional(&mut *tx).await?;
+        match shape {
+            None => {
+                sqlx::query("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT")
+                    .execute(&mut *tx).await?;
+            }
+            Some((ty, 0, None, 0, 0)) if ty == "TEXT" => {}
+            Some(_) => anyhow::bail!("unexpected schema for reminders.cancel_recorded_at: expected nullable TEXT"),
         }
         tx.commit().await?;
         Ok(())
@@ -901,12 +907,9 @@ pub async fn channels_for(pool: &SqlitePool, reminder_id: i64) -> Result<Vec<Cha
         .collect())
 }
 
-/// Reminders that should fire on this tick — active/pending status, a
-/// next_fire_at in the past or right now. Returns rows together with
-/// the still-pending channel rows (channels already `sent` or `failed`
-/// from a previous tick are excluded; firing them again would be the
-/// duplicate-delivery bug we explicitly avoid).
-pub async fn pending_due_with_channels(
+/// Due reminders with channel rows, together with only their pending
+/// channels. An empty channel list means the occurrence can be closed.
+pub async fn due_with_channels(
     pool: &SqlitePool,
     now: DateTime<Utc>,
 ) -> Result<Vec<(Reminder, Vec<ChannelRow>)>> {
@@ -917,10 +920,11 @@ pub async fn pending_due_with_channels(
                 system_prompt, title, condition_cmd, condition_mode,
                 condition_state, condition_checked_at, condition_timeout_secs,
                 last_alerted_at, consecutive_failures, fallback_cmd, daily_session
-           FROM reminders
+           FROM reminders r
           WHERE status IN ('active', 'pending')
             AND next_fire_at IS NOT NULL
             AND next_fire_at <= ?1
+            AND EXISTS (SELECT 1 FROM reminder_channels c WHERE c.reminder_id = r.id)
           ORDER BY next_fire_at ASC",
     )
     .bind(&cutoff)
@@ -950,9 +954,7 @@ pub async fn pending_due_with_channels(
                 last_attempt_at: r.try_get("last_attempt_at").ok(),
             })
             .collect();
-        if !chans.is_empty() {
-            out.push((reminder, chans));
-        }
+        out.push((reminder, chans));
     }
     Ok(out)
 }
@@ -1059,25 +1061,6 @@ pub async fn hold_interrupted(pool: &SqlitePool, reminder_id: i64, channel: &str
     Ok(())
 }
 
-/// Due reminders that have channel rows but none pending (every channel
-/// held or ended, and the schedule never advanced): advanced like a
-/// finished fire, so a held occurrence does not stop the next ones.
-pub async fn advance_without_pending(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<i64>> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT r.id FROM reminders r
-          WHERE r.status IN ('active', 'pending') AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
-            AND EXISTS (SELECT 1 FROM reminder_channels c WHERE c.reminder_id = r.id)
-            AND NOT EXISTS (SELECT 1 FROM reminder_channels c WHERE c.reminder_id = r.id AND c.status = 'pending')",
-    )
-    .bind(now.to_rfc3339())
-    .fetch_all(pool)
-    .await?;
-    for id in &ids {
-        advance_after_fire(pool, *id).await?;
-    }
-    Ok(ids)
-}
-
 /// Record the outcome of one channel attempt for one reminder. Updates
 /// the `reminder_channels` row (success → `sent`; failure → bump
 /// attempts and possibly flip to `failed`) and appends a
@@ -1088,6 +1071,17 @@ pub async fn record_channel_fire(
     channel: &str,
     fired_at: DateTime<Utc>,
     outcome: FireOutcome<'_>,
+) -> Result<()> {
+    record_channel_fire_with_filing(pool, reminder_id, channel, fired_at, outcome, None).await
+}
+
+pub async fn record_channel_fire_with_filing(
+    pool: &SqlitePool,
+    reminder_id: i64,
+    channel: &str,
+    fired_at: DateTime<Utc>,
+    outcome: FireOutcome<'_>,
+    filing_slot: Option<&str>,
 ) -> Result<()> {
     let now = fired_at.to_rfc3339();
     let mut tx = pool.begin().await?;
@@ -1140,6 +1134,9 @@ pub async fn record_channel_fire(
     .execute(&mut *tx)
     .await?;
 
+    if let Some(slot) = filing_slot {
+        insert_series_filing(&mut *tx, reminder_id, slot).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -1748,9 +1745,11 @@ mod seed_tests {
             sqlx::query_as("SELECT status, last_error FROM reminder_channels WHERE reminder_id = ?1").bind(id).fetch_one(&pool).await.unwrap();
         assert_eq!(status, "failed", "held, never pending again");
         assert_eq!(err.as_deref(), Some(INTERRUPTED_ATTEMPT));
-        assert!(pending_due_with_channels(&pool, Utc::now()).await.unwrap().is_empty(), "nothing to deliver again");
-        // The occurrence is closed so the schedule does not stay stuck.
-        assert_eq!(advance_without_pending(&pool, Utc::now()).await.unwrap(), vec![id]);
+        let remaining = due_with_channels(&pool, Utc::now()).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0.id, id);
+        assert!(remaining[0].1.is_empty(), "nothing to deliver again");
+        advance_after_fire(&pool, id).await.unwrap();
         let st: String = sqlx::query_scalar("SELECT status FROM reminders WHERE id = ?1").bind(id).fetch_one(&pool).await.unwrap();
         assert_eq!(st, "fired");
         // A recorded outcome clears the mark: no hold for a finished attempt.
@@ -1778,7 +1777,7 @@ mod seed_tests {
         let (status, attempts): (String, i64) =
             sqlx::query_as("SELECT status, attempts FROM reminder_channels WHERE reminder_id = ?1").bind(id).fetch_one(&pool).await.unwrap();
         assert_eq!((status.as_str(), attempts), ("pending", 0));
-        assert_eq!(pending_due_with_channels(&pool, Utc::now()).await.unwrap().len(), 1, "still due");
+        assert_eq!(due_with_channels(&pool, Utc::now()).await.unwrap().len(), 1, "still due");
     }
 
     #[tokio::test]
@@ -2251,14 +2250,23 @@ mod s10_fix_tests {
 
 /// Record that the fire of `reminder_id` for `slot` (local day) reached the
 /// operator. Recording the same slot again keeps the first row.
+#[cfg(test)]
 pub async fn record_series_filing(pool: &SqlitePool, reminder_id: i64, slot: &str) -> Result<()> {
+    insert_series_filing(pool, reminder_id, slot).await
+}
+
+async fn insert_series_filing<'a>(
+    db: impl sqlx::SqliteExecutor<'a>,
+    reminder_id: i64,
+    slot: &str,
+) -> Result<()> {
     sqlx::query(
         "INSERT OR IGNORE INTO series_filings(reminder_id, slot, recorded_at) VALUES (?, ?, ?)",
     )
     .bind(reminder_id)
     .bind(slot)
     .bind(Utc::now().to_rfc3339())
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -2340,6 +2348,27 @@ mod migration_history_tests {
                 .fetch_one(&pool).await.unwrap();
             assert_eq!(name, "series-filings");
             assert_eq!(nucleus_core::migrate::migrate(&pool, &SCHEMA).await.unwrap(), 0);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod migration_shape_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_repair_rejects_lookalike_columns_and_tables() {
+        for (ddl, name) in [
+            ("ALTER TABLE reminders ADD COLUMN cancel_recorded_at INTEGER", "reminders.cancel_recorded_at"),
+            ("DROP TABLE series_filings; CREATE TABLE series_filings (slot INTEGER PRIMARY KEY)", "series_filings"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nucleus_core::db::open(&dir.path().join("scratch.db")).await.unwrap();
+            nucleus_core::migrate::migrate_steps(&pool, &MIGRATIONS[..11]).await.unwrap();
+            sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+            let err = nucleus_core::migrate::migrate(&pool, &SCHEMA).await.unwrap_err();
+            assert!(format!("{err:#}").contains(name), "{err:#}");
         }
     }
 }
