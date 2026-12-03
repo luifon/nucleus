@@ -530,6 +530,8 @@ fn an_existing_installed_binary_is_adopted_and_supervises_when_it_can() {
     assert!(rep.window.is_none());
     assert!(rep.no_window.unwrap().contains("no window supervisor"));
     assert!(r.installed_text().contains("build new"));
+    assert_eq!(std::fs::read_to_string(r.layout().supervisor_bin()).unwrap(), r.installed_text());
+    assert_eq!(store::load_state(&r.layout()).unwrap().known_good, Some(1));
 }
 
 #[test]

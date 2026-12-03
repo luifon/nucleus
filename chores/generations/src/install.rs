@@ -904,8 +904,8 @@ pub fn primary_decision(
 }
 
 /// F-A2 (takeover acceptance preparation): when `supervisor/nucleus` is
-/// missing, make it the known-good generation's binary (else the installed
-/// one's) when that binary speaks this build's supervisor protocol. The
+/// missing, use the first compatible binary from the known-good and
+/// installed generations. The
 /// job `generations-supervisor` exits 0 without the file, so without this a
 /// node whose first install had no rollback target (the first generation,
 /// or a build identical to an adopted binary) never ran its supervisor and
@@ -916,10 +916,8 @@ pub fn ensure_supervisor(l: &Layout) -> Result<()> {
         return Ok(());
     }
     let state = store::load_state(l)?;
-    let Some(g) = state.known_good.or(state.installed) else { return Ok(()) };
-    if !speaks_protocol(l, g) {
-        return Ok(());
-    }
+    let Some(g) = [state.known_good, state.installed.filter(|g| Some(*g) != state.known_good)]
+        .into_iter().flatten().find(|&g| speaks_protocol(l, g)) else { return Ok(()) };
     if let Some(dir) = l.supervisor_bin().parent() {
         std::fs::create_dir_all(dir)?;
     }
