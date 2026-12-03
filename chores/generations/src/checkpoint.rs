@@ -299,6 +299,20 @@ pub fn previous_generation_state(l: &Layout, checkpoint: &Path) -> Result<tempfi
     Ok(temp)
 }
 
+fn check_stopped_writers(root: &Path) -> Result<()> {
+    let active: Vec<_> = nucleus_core::restore_gate::live_writers(root)
+        .into_iter()
+        .filter(|writer| writer.pid != std::process::id() as i32)
+        .map(|writer| writer.to_string())
+        .collect();
+    ensure!(
+        active.is_empty(),
+        "workspace writers are still running: {}",
+        active.join(", ")
+    );
+    Ok(())
+}
+
 pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &Path) -> Result<()> {
     let Request {
         agents,
@@ -314,6 +328,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     let parent = checkpoint.parent().unwrap();
     let stage_dir = private_tempdir(".checkpoint-stage-", parent)?;
     let staging = private_tempdir(".checkpoint-", parent)?;
+    check_stopped_writers(&l.root)?;
     stage(&l.root, agents, prefix, stage_dir.path(), external_stores)?;
     for (i, store) in external_stores.iter().enumerate() {
         let dest = stage_dir.path().join("external").join(i.to_string());
@@ -330,6 +345,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         false,
     )?;
     let archive = staging.path().join("workspace.tar");
+    check_stopped_writers(&l.root)?;
     archive_contents(stage_dir.path(), &archive)?;
     let verification = private_tempdir(".checkpoint-verify-", parent)?;
     unpack(&archive, verification.path())?;
@@ -400,6 +416,8 @@ pub fn restore(
     let _supervisor_lock = store::FileLock::try_acquire(&l.supervisor_lock())?
         .context("a supervisor is still running; wait for it to stop and retry the return")?;
     install::wait_for_binary(l, deps, Duration::from_secs(60), &[identity])?;
+
+    check_stopped_writers(&l.root)?;
 
     // Keep the restore gate and generations lock in place until the
     // workspace, executable and jobs have all been verified in place.
@@ -531,6 +549,38 @@ mod tests {
         assert_eq!(messages, "old");
     }
 
+    fn with_controlling_terminal(
+        command: &mut Command,
+    ) -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let (mut master, mut slave) = (-1, -1);
+        unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null()
+                ),
+                0
+            );
+            command.pre_exec(move || {
+                if libc::setsid() == -1 || libc::ioctl(slave, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(slave);
+                libc::close(master);
+                Ok(())
+            });
+            (
+                std::os::fd::OwnedFd::from_raw_fd(master),
+                std::os::fd::OwnedFd::from_raw_fd(slave),
+            )
+        }
+    }
+
     #[test]
     #[ignore = "requires paths to the archived old executable and the built candidate"]
     fn historical_executables_work_again_after_first_install_and_return() {
@@ -556,7 +606,9 @@ mod tests {
         fs::copy(old_config, root.join("nucleus.toml")).unwrap();
         fs::copy(old, l.installed_bin()).unwrap();
         let cli = |args: &[&str]| {
-            let result = Command::new(l.installed_bin())
+            let mut cmd = Command::new(l.installed_bin());
+            let _terminal = with_controlling_terminal(&mut cmd);
+            let result = cmd
                 .args(args)
                 .current_dir(&root)
                 .env("NUCLEUS_USER_NAME", "Operator")
