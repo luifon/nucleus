@@ -117,6 +117,25 @@ pub async fn open(workspace_root: &Path) -> Result<Store> {
     Ok(Store { pool, root: workspace_root.to_path_buf() })
 }
 
+/// Read authorization records without creating or migrating the store.
+pub async fn open_existing(workspace_root: &Path) -> Result<Option<Store>> {
+    let path = workspace_root.join(DB_PATH);
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+    let pool = nucleus_core::db::open_read_only(&path).await?;
+    let signed_schema: bool = sqlx::query_scalar(
+        "SELECT count(*) = 2 FROM pragma_table_info('authorized') WHERE name IN ('files', 'mac')",
+    ).fetch_one(&pool).await?;
+    if !signed_schema {
+        pool.close().await;
+        return Ok(None);
+    }
+    Ok(Some(Store { pool, root: workspace_root.to_path_buf() }))
+}
+
 fn digest(cmd: &str) -> String {
     hex(&Sha256::digest(cmd.as_bytes()))
 }
@@ -370,6 +389,7 @@ pub fn report(id: i64, kind: Kind, cmd: &str, s: &Set) -> String {
 pub struct Unrecorded {
     pub reminder: i64,
     pub status: String,
+    pub title: Option<String>,
     pub kind: Kind,
     pub command: String,
     /// The files the command runs, as they were at the listing.
@@ -379,17 +399,26 @@ pub struct Unrecorded {
 /// Every command of a reminder that is not cancelled and whose current
 /// text the store does not record, by reminder and kind.
 pub async fn unrecorded(reminders: &SqlitePool, cmds: &Store) -> Result<Vec<Unrecorded>> {
+    find_unrecorded(reminders, Some(cmds), &cmds.root).await
+}
+
+pub async fn find_unrecorded(reminders: &SqlitePool, cmds: Option<&Store>, root: &Path) -> Result<Vec<Unrecorded>> {
     let mut out = Vec::new();
     for r in crate::store::list_all(reminders, false, false).await? {
         for kind in [Kind::Condition, Kind::Fallback] {
             if let Some(c) = kind.of(&r) {
-                if !cmds.is_recorded(r.id, kind, c).await? {
+                let recorded = match cmds {
+                    Some(cmds) => cmds.is_recorded(r.id, kind, c).await?,
+                    None => false,
+                };
+                if !recorded {
                     out.push(Unrecorded {
                         reminder: r.id,
                         status: r.status.clone(),
+                        title: r.title.clone(),
                         kind,
                         command: c.to_string(),
-                        files: files_of(&cmds.root, c),
+                        files: files_of(root, c),
                     });
                 }
             }

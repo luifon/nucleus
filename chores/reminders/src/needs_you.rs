@@ -37,6 +37,32 @@ pub struct FailedFires {
     pub pool: SqlitePool,
 }
 
+struct ReminderAuthorization {
+    pool: SqlitePool,
+    workspace_root: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for ReminderAuthorization {
+    fn name(&self) -> &'static str {
+        "reminder command authorization"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        let commands = crate::commands::open_existing(&self.workspace_root).await?;
+        let unrecorded = crate::commands::find_unrecorded(&self.pool, commands.as_ref(), &self.workspace_root).await?;
+        let mut entries = std::collections::BTreeMap::new();
+        for item in unrecorded {
+            entries.entry(item.reminder).or_insert_with(|| {
+                let mut entry = Entry::new(Pending::ReminderAuthorization { reminder: item.reminder });
+                entry.source_text = item.title;
+                entry
+            });
+        }
+        Ok(entries.into_values().collect())
+    }
+}
+
 /// One `reminder_fires` row, as the source reads it.
 #[derive(Debug, Clone)]
 pub struct FireRow {
@@ -153,7 +179,10 @@ impl Source for FailedFires {
 pub fn sources(workspace_root: &Path, reminders: Option<SqlitePool>) -> Vec<Box<dyn Source>> {
     let mut all = needs_you::core_sources(workspace_root);
     match reminders {
-        Some(pool) => all.push(Box::new(FailedFires { pool })),
+        Some(pool) => {
+            all.push(Box::new(FailedFires { pool: pool.clone() }));
+            all.push(Box::new(ReminderAuthorization { pool, workspace_root: workspace_root.to_path_buf() }));
+        }
         None => all.push(Box::new(Unopened)),
     }
     all
@@ -260,6 +289,12 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 println!("nothing waits on you");
             } else {
                 for l in &list.lines {
+                    if l.kind == needs_you::Kind::ReminderAuthorization {
+                        if let Some(title) = &l.source_text {
+                            println!("{} ({title})", l.text);
+                            continue;
+                        }
+                    }
                     println!("{}", l.text);
                 }
                 for s in &list.unreadable {
@@ -307,6 +342,36 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn commands_wait_in_one_line_per_reminder_until_authorized() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = store::open(&root.path().join(crate::DB_PATH)).await.unwrap();
+        let id = mk(&pool, "0 9 * * *", false, &["whatsapp-dm"]).await;
+        sqlx::query("UPDATE reminders SET condition_cmd = 'true', fallback_cmd = 'printf fallback' WHERE id = ?")
+            .bind(id).execute(&pool).await.unwrap();
+        let source = ReminderAuthorization { pool, workspace_root: root.path().to_path_buf() };
+        for _ in 0..2 {
+            let entries = source.pending().await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(matches!(entries[0].pending, Pending::ReminderAuthorization { reminder } if reminder == id));
+        }
+        nucleus_core::approvals::seal::use_key_for_tests(b"reminders crate test key");
+        // An older, unsigned store still contributes the same pending line.
+        let legacy = nucleus_core::db::open(&root.path().join(crate::commands::DB_PATH)).await.unwrap();
+        let nucleus_core::migrate::Step::Sql(create) = &crate::commands::MIGRATIONS[0].step else {
+            panic!("the legacy schema is a SQL migration");
+        };
+        sqlx::query(create).execute(&legacy).await.unwrap();
+        legacy.close().await;
+        assert_eq!(source.pending().await.unwrap().len(), 1);
+
+        let store = crate::commands::open(root.path()).await.unwrap();
+        store.record(id, crate::commands::Kind::Condition, "true").await.unwrap();
+        assert_eq!(source.pending().await.unwrap().len(), 1);
+        store.record(id, crate::commands::Kind::Fallback, "printf fallback").await.unwrap();
+        assert!(source.pending().await.unwrap().is_empty());
     }
 
     async fn fire(pool: &SqlitePool, id: i64, channel: &str, at: DateTime<Utc>, success: bool) {

@@ -72,6 +72,7 @@ pub enum Kind {
     Backup,
     /// ADR-006 reminders whose last fire failed.
     FailedFire,
+    ReminderAuthorization,
     /// Job applications that need action.
     JobApplication,
     /// ADR-049 C2: a model that answered for an entry without `model` and
@@ -107,7 +108,7 @@ impl Kind {
             Kind::AutoEdit => "learned change",
             Kind::VaultConflict => "vault conflict",
             Kind::Backup => "backup",
-            Kind::FailedFire => "reminder",
+            Kind::FailedFire | Kind::ReminderAuthorization => "reminder",
             Kind::JobApplication => "job application",
             Kind::Model => "model",
             Kind::ModelPin => "model pin",
@@ -215,6 +216,7 @@ pub enum Pending {
     /// (a delivery that used up its retries, or a broken watcher), read from
     /// its fire log. `paused` when it was paused for it (a broken watcher of
     /// a one-shot); `one_shot` when it will not fire again on its own.
+    ReminderAuthorization { reminder: i64 },
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
@@ -296,6 +298,7 @@ impl Pending {
             Pending::VaultConflict { .. } => Kind::VaultConflict,
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
+            Pending::ReminderAuthorization { .. } => Kind::ReminderAuthorization,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
             Pending::ModelPin { .. } => Kind::ModelPin,
@@ -452,6 +455,12 @@ impl Pending {
                 };
                 w(id, state, recommendation, format!("/needs-you?backup={id}"))
             }
+            Pending::ReminderAuthorization { reminder } => w(
+                reminder,
+                "command authorization required".into(),
+                format!("run nucleus reminders authorize {reminder} in your terminal"),
+                format!("/reminders?reminder={reminder}"),
+            ),
             Pending::FailedFire { reminder, failures, paused, one_shot } => {
                 let state = if paused {
                     format!("paused after {}", plural(failures, "failed fire", "failed fires in a row"))
@@ -633,6 +642,7 @@ impl Pending {
             Pending::SkillSuggestion { .. } | Pending::KnowledgeSuggestion { .. } => {
                 Some("the suggestion's rationale (reviewer text)")
             }
+            Pending::ReminderAuthorization { .. } => Some("reminder title"),
             Pending::AgentReview { .. } => Some("the monthly review's recommendation (reviewer text)"),
             Pending::ModelRecommendation { .. } => Some("the model comparison's recommendation (model text)"),
             _ => None,

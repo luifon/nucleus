@@ -2292,7 +2292,7 @@ async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: 
     // act above act_max), inside the tick's control permit.
     let _permit = command_permit(workspace_root, Duration::from_secs(timeout_secs), &format!("reminder-{id}-condition"))?;
     let Some(files) = commands::recorded_files_at(workspace_root, id, commands::Kind::Condition, cmd).await? else {
-        tracing::info!(id, "condition not recorded (waits for the operator's approval); counts as false");
+        tracing::debug!(id, "condition not recorded (waits for the operator's approval); counts as false");
         return Ok(CondEval { truthy: false, context: None });
     };
     eval_condition_checked(workspace_root, cmd, timeout_secs, Some(&files)).await
@@ -2313,7 +2313,7 @@ async fn run_recorded_fallback_permitted(workspace_root: &Path, id: i64, c: &str
     match commands::recorded_files_at(workspace_root, id, commands::Kind::Fallback, c).await {
         Ok(Some(files)) => run_fallback_checked(workspace_root, Some(c), Some(&files)).await,
         Ok(None) => {
-            tracing::warn!(id, "fallback not run: not recorded (waits for the operator's approval)");
+            tracing::debug!(id, "fallback not run: not recorded (waits for the operator's approval)");
             None
         }
         Err(e) => {

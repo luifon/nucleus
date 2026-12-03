@@ -17,6 +17,7 @@ export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "auto_edit", label: "automatic edits" },
   { kind: "vault_conflict", label: "vault conflicts" },
   { kind: "backup", label: "off-site backup" },
+  { kind: "reminder_authorization", label: "reminder command authorizations" },
   { kind: "failed_fire", label: "failed reminder fires" },
   { kind: "job_application", label: "job applications" },
   { kind: "model", label: "models" },
