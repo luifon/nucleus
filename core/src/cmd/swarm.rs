@@ -398,8 +398,7 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
         Err(e) => return format!("swarm: the settings cannot be read ({e:#})\n"),
     };
     if !local.cfg.enabled {
-        let copy = crate::swarm::copy::status_line(&crate::swarm::copy::state(ws, &local.node));
-        return format!("swarm: off ([swarm] enabled = false); this node acts as primary, as before the takeover half\n{copy}\n");
+        return "swarm: off ([swarm] enabled = false). This node acts as primary.\n".into();
     }
     out.push_str(&format!("node: {} ({} instance)\n", local.node, local.instance.label()));
     let stored = role::load(ws).ok().flatten();
@@ -680,6 +679,16 @@ pub async fn clone_status(ws: &Path) -> String {
 
 #[cfg(test)]
 mod exit_tests {
+    #[test]
+    fn disabled_swarm_reports_local_operation_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
+        assert_eq!(
+            super::status_text(root.path(), &swarm_proto::clock::SystemClock),
+            "swarm: off ([swarm] enabled = false). This node acts as primary.\n"
+        );
+    }
+
     /// `swarm enabled` and `swarm status` exit 2 when the settings cannot
     /// be read (the documented contract); other commands keep their error.
     #[test]
