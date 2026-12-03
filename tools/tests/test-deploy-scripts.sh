@@ -55,6 +55,9 @@ if [ "$1" = --user ] && [ -n "${FAKE_BUS_DIR:-}" ]; then
   fi
 fi
 args=("$@"); [ "${args[0]}" = --user ] && args=("${args[@]:1}")
+if [ "${args[0]}" = disable ] && [ "${args[1]}" = --now ]; then
+  printf '%s\n' inactive > "$FAKE_STATE/${args[2]}.ActiveState"
+fi
 if [ "${args[0]}" = show ]; then
   unit="${args[1]}" prop="${args[3]}"
   f="$FAKE_STATE/$unit.$prop"
@@ -63,6 +66,11 @@ if [ "${args[0]}" = show ]; then
   fi
 fi
 exit 0
+EOF
+  cat > "$B/systemd-analyze" <<'EOF'
+#!/usr/bin/env bash
+echo "systemd-analyze $*" >> "$FAKE_LOG/systemd-analyze.log"
+[ -z "${FAKE_VERIFY_FAIL:-}" ]
 EOF
   cat > "$B/loginctl" <<'EOF'
 #!/usr/bin/env bash
@@ -96,7 +104,9 @@ if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
             printf '\tstate = running\n\tpid = 123\n'
           fi
           exit 0 ;;
-        old) exit 0 ;;
+        old)
+          if [ -n "${FAKE_LOADED_PATH:-}" ]; then printf '\tpath = %s\n' "$FAKE_LOADED_PATH"; fi
+          exit 0 ;;
       esac ;;
   esac
 fi
@@ -244,6 +254,14 @@ run tools/systemd/install.sh --dry-run
 assert_eq "$RC" 0
 [ -e "$H/.config/systemd" ] && fail_test "the dry run created the units directory"
 
+test_case "systemd dry-run verifies the rendered plan and reports a failed prerequisite"
+new_box
+EXTRA_ENV=FAKE_VERIFY_FAIL=1 run tools/systemd/install.sh --dry-run --jobs whatsapp
+assert_eq "$RC" 2 "$OUT"
+assert_contains "$OUT" "rendered systemd units did not verify"
+assert_contains "$(logf systemd-analyze)" "nucleus-whatsapp.service"
+[ ! -e "$H/$UNITS" ] || fail_test "a failed verification created a unit directory"
+
 test_case "systemd install from a checkout outside the home: every path is that checkout"
 new_box
 mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
@@ -292,8 +310,8 @@ assert_not_contains "$OUT" "installed nucleus-"
 [ -e "$H/$UNITS" ] && fail_test "units written without a user bus"
 assert_not_contains "$(logf systemctl)" "enable"
 FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --dry-run
-assert_eq "$RC" 0
-assert_contains "$OUT" "add $H/$UNITS/nucleus-whatsapp.service"
+assert_eq "$RC" 1
+assert_contains "$OUT" "cannot reach the user's systemd manager"
 FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --uninstall
 assert_eq "$RC" 1
 # check.sh, with units installed earlier (copied in by hand here).
@@ -374,10 +392,11 @@ new_box
 printf '[swarm]\nenabled = false\n[nodes]\nenabled = false\n' > "$R/nucleus.toml"
 agents="$H/Library/LaunchAgents"
 mkdir -p "$agents"
-for job in custom-one custom-two custom-three whatsapp; do
+for job in custom-one custom-two custom-three; do
   echo '<plist/>' > "$agents/dev.nucleus.$job.plist"
 done
 printf '<plist/>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$agents/dev.nucleus.retired.plist"
+printf '<plist/>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$agents/dev.nucleus.whatsapp.plist"
 run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0 "$OUT"
 assert_contains "$OUT" "replace $agents/dev.nucleus.whatsapp.plist"
@@ -396,11 +415,14 @@ for job in custom-one custom-two custom-three; do
   assert_not_contains "$(logf launchctl)" "dev.nucleus.$job"
 done
 FAKE_LOADED=dev.nucleus.loaded-only run tools/launchd/install.sh --dry-run --remove-job loaded-only
-assert_eq "$RC" 0
-assert_contains "$OUT" "remove gui/$(id -u)/dev.nucleus.loaded-only"
-run tools/launchd/install.sh --dry-run --remove-job custom-one
-assert_contains "$OUT" "remove $agents/dev.nucleus.custom-one.plist"
+assert_eq "$RC" 2
+assert_contains "$OUT" "cannot remove unowned or missing job"
 run tools/launchd/install.sh --remove-job custom-one
+assert_eq "$RC" 2
+[ -f "$agents/dev.nucleus.custom-one.plist" ] || fail_test "unowned job was removed"
+printf '<plist/>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$agents/dev.nucleus.custom-one.plist"
+run tools/launchd/install.sh --remove-job custom-one
+assert_eq "$RC" 0 "$OUT"
 [ ! -e "$agents/dev.nucleus.custom-one.plist" ] || fail_test "explicit removal failed"
 
 test_case "systemd keeps unowned units and selects only enabled job families"
@@ -424,6 +446,7 @@ assert_eq "$RC" 0 "$OUT"
 for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
   new_box
+  echo DISCORD_BOT_TOKEN=synthetic-token > "$R/.env"
   run "tools/$installer/install.sh" --dry-run --jobs whatsapp,discord
   assert_eq "$RC" 0 "$OUT"
   assert_contains "$OUT" whatsapp
@@ -432,6 +455,58 @@ for installer in launchd systemd; do
   run "tools/$installer/install.sh" --dry-run --jobs whats,discord
   assert_eq "$RC" 2 "$OUT"
   assert_contains "$OUT" "unknown job: whats"
+done
+
+for installer in launchd systemd; do
+  test_case "$installer refuses foreign job destinations and permits exact legacy adoption"
+  new_box
+  case "$installer" in
+    launchd) dest="$H/Library/LaunchAgents/dev.nucleus.whatsapp.plist" ;;
+    systemd) dest="$H/$UNITS/nucleus-whatsapp.service" ;;
+  esac
+  mkdir -p "${dest%/*}"
+  printf 'custom job\n' > "$dest"
+  run "tools/$installer/install.sh" --jobs whatsapp
+  assert_eq "$RC" 2 "$OUT"
+  assert_eq "$(cat "$dest")" "custom job"
+  run "tools/$installer/install.sh" --jobs whatsapp --adopt-job whatsapp
+  assert_eq "$RC" 2 "$OUT"
+  mv "$dest" "$BOX/custom"
+  ln -s "$BOX/custom" "$dest"
+  run "tools/$installer/install.sh" --jobs whatsapp --adopt-job whatsapp
+  assert_eq "$RC" 2 "$OUT"
+  assert_eq "$(cat "$BOX/custom")" "custom job"
+  rm "$dest"
+  run "tools/$installer/install.sh" --jobs whatsapp
+  assert_eq "$RC" 0 "$OUT"
+  sed '$d' "$dest" > "$BOX/legacy"
+  cp "$BOX/legacy" "$dest"
+  run "tools/$installer/install.sh" --dry-run --jobs whatsapp --adopt-job whatsapp
+  assert_eq "$RC" 0 "$OUT"
+  assert_contains "$OUT" "adopt legacy job whatsapp"
+  cmp -s "$BOX/legacy" "$dest" || fail_test "dry run modified legacy job"
+  run "tools/$installer/install.sh" --jobs whatsapp --adopt-job whatsapp
+  assert_eq "$RC" 0 "$OUT"
+  assert_contains "$(cat "$dest")" "nucleus-instance: dev.nucleus"
+
+  test_case "$installer reconciles Discord after its token is removed"
+  new_box
+  case "$installer" in
+    launchd) dest="$H/Library/LaunchAgents/dev.nucleus.discord.plist" ;;
+    systemd) dest="$H/$UNITS/nucleus-discord.service" ;;
+  esac
+  echo DISCORD_BOT_TOKEN=synthetic-token > "$R/.env"
+  run "tools/$installer/install.sh" --jobs discord
+  assert_eq "$RC" 0 "$OUT"
+  : > "$R/.env"
+  run "tools/$installer/install.sh" --dry-run
+  assert_eq "$RC" 0 "$OUT"
+  assert_contains "$OUT" "remove $dest"
+  assert_contains "$OUT" "would run:"
+  [ -f "$dest" ] || fail_test "dry run pruned Discord"
+  run "tools/$installer/install.sh"
+  assert_eq "$RC" 0 "$OUT"
+  [ ! -e "$dest" ] || fail_test "excluded Discord job was retained"
 done
 
 test_case "launchd install from ~/Development/nucleus: the plists are the old __USER_HOME__ rendering"
@@ -648,8 +723,11 @@ test_case "macOS node agent refresh waits for the loaded job to unload"
 FAKE_RELOAD_SCENARIO=works
 new_box
 printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
-run tools/launchd/install.sh node
-assert_eq "$RC" 0
+node_plist="$H/Library/LaunchAgents/dev.nucleus.node.plist"
+mkdir -p "${node_plist%/*}"
+printf '<plist/>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$node_plist"
+EXTRA_ENV="FAKE_LOADED_PATH=$node_plist" run tools/launchd/install.sh node
+assert_eq "$RC" 0 "$OUT"
 calls="$(logf launchctl)"
 service="gui/$(id -u)/dev.nucleus.node"
 assert_contains "$calls" "$(printf 'launchctl bootout %s\nlaunchctl print %s\nlaunchctl print %s' "$service" "$service" "$service")"

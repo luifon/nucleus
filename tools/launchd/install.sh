@@ -84,201 +84,310 @@ echo "using timezone: $NUCLEUS_TZ"
 # the user LaunchAgents above: rendered via tools/caddy/install.sh and
 # bootstrapped into the system domain with sudo. Only touched when the
 # perimeter is actually set up.
-CADDY_SYS="/Library/LaunchDaemons/${PREFIX}.caddy.plist"
+CADDY_SYS="$(sys_path "/Library/LaunchDaemons/${PREFIX}.caddy.plist")"
 
 # Log-rotation policy for memory/*.log (ADR-020). newsyslog runs as root
 # hourly at :30 via com.apple.newsyslog and reads /etc/newsyslog.d/*.conf.
-NEWSYSLOG_SYS="/etc/newsyslog.d/nucleus.conf"
+NEWSYSLOG_SYS="$(sys_path "/private/etc/newsyslog.d/nucleus.conf")"
 
 caddy_configured() {
   [ -n "${CF_API_TOKEN:-}" ] && [ -x "$HOME/.local/bin/caddy" ] \
     && [ -f "$WORKSPACE_ROOT/tools/caddy/caddy.plist.example" ]
 }
 
-install_caddy() {
-  if ! caddy_configured; then
-    echo "skipping caddy — perimeter not configured (need CF_API_TOKEN + ~/.local/bin/caddy)"
-    return 0
-  fi
-  echo "installing caddy perimeter (root LaunchDaemon on :443 — sudo required)"
-  # Re-render Caddyfile + plist from current .env + live tailnet IP.
-  local rc=0
-  "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null || rc=$?
-  if [ "$rc" = 3 ]; then
-    echo "no site settings: existing Caddy configuration and service kept"
-    return 0
-  elif [ "$rc" != 0 ]; then
-    echo "  caddy config generation failed (exit $rc; is tailscale up?) — perimeter not reloaded, the old files are unchanged"
-    return 1
-  fi
-  local plist="$WORKSPACE_ROOT/tools/caddy/${PREFIX}.caddy.plist"
-  sudo cp "$plist" "$CADDY_SYS" \
-    && sudo chown root:wheel "$CADDY_SYS" \
-    && { sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true; } \
-    && sudo launchctl bootstrap system "$CADDY_SYS" \
-    && echo "installed ${PREFIX}.caddy" \
-    || { echo "  caddy load failed"; return 1; }
-}
-
-# Render + install the newsyslog rotation config. Content-diff guard so the
-# sudo prompt only appears when something actually changed.
 render_newsyslog() {
   sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
       -e "s|__USER__|$(id -un)|g" "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example"
 }
 
-install_newsyslog() {
-  local rendered
-  [ -f "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example" ] || return 0
-  rendered="$(render_newsyslog)"
-  if [ -f "$NEWSYSLOG_SYS" ] && [ "$rendered" = "$(cat "$NEWSYSLOG_SYS")" ]; then
-    echo "newsyslog rotation config up to date"
-    return 0
+stage_root_helper() {
+  local path="$1" copy="$2"
+  [ ! -L "$path" ] || job_selection_error "root helper destination is a symbolic link: $path"
+  [ -e "$path" ] || return 0
+  [ -f "$path" ] || job_selection_error "root helper destination is not a regular file: $path"
+  if [ -r "$path" ]; then
+    cat "$path" > "$copy"
+  elif [ "$DRY_RUN" = 1 ]; then
+    sudo -n cat "$path" > "$copy" ||
+      job_selection_error "the plan requires read access to the root helper $path"
+  else
+    sudo cat "$path" > "$copy"
   fi
-  echo "installing log rotation → $NEWSYSLOG_SYS (sudo required)"
-  printf '%s\n' "$rendered" | sudo tee "$NEWSYSLOG_SYS" >/dev/null \
-    && sudo chown root:wheel "$NEWSYSLOG_SYS" \
-    && sudo chmod 644 "$NEWSYSLOG_SYS" \
-    && echo "installed newsyslog policy"
+  chmod 600 "$copy"
 }
 
-remove_jobs() {
-  local plist service
+prepare_helpers() {
+  [ -n "$INSTANCE_DEFAULT" ] || return 0
+  if selected_job newsyslog && [ -f "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example" ]; then
+    check_job_directory "${NEWSYSLOG_SYS%/*}"
+    render_newsyslog > "$PLAN/newsyslog.legacy"
+    { cat "$PLAN/newsyslog.legacy"; echo "# nucleus-instance: $INSTANCE_PREFIX"; } > "$PLAN/newsyslog"
+    approve_job_destination "$NEWSYSLOG_SYS" newsyslog "$PLAN/newsyslog.legacy"
+  fi
+  if selected_job caddy && caddy_configured; then
+    local rc=0 plist="$PLAN/$PREFIX.caddy.plist"
+    mkdir "$PLAN/caddy"
+    "$WORKSPACE_ROOT/tools/caddy/install.sh" --render-macos "$PLAN/caddy" >/dev/null || rc=$?
+    if [ "$rc" = 3 ]; then
+      echo "no site settings: existing Caddy configuration and service kept"
+      return 0
+    fi
+    [ "$rc" = 0 ] || job_selection_error "Caddy configuration could not be rendered (exit $rc)"
+    mv "$PLAN/caddy/$PREFIX.caddy.plist" "$PLAN/caddy.legacy"
+    { cat "$PLAN/caddy.legacy"; echo "<!-- nucleus-instance: $INSTANCE_PREFIX -->"; } > "$plist"
+    chmod 600 "$plist"
+    # Caddy's workspace configuration is what the root daemon reads.
+    local config="$WORKSPACE_ROOT/tools/caddy/Caddyfile"
+    check_job_directory "${CADDY_SYS%/*}"
+    stage_root_helper "$CADDY_SYS" "$PLAN/caddy.previous"
+    approve_job_destination "$CADDY_SYS" caddy "$PLAN/caddy.legacy" "$PLAN/caddy.previous"
+    approve_job_destination "$config" caddy "$PLAN/caddy/Caddyfile"
+    { cat "$PLAN/caddy/Caddyfile"; echo "# nucleus-instance: $INSTANCE_PREFIX"; } > "$PLAN/Caddyfile"
+    if [ "$(uname -s)" = Darwin ]; then
+      plutil -lint "$plist" >/dev/null
+      XDG_DATA_HOME="$PLAN/caddy-data" XDG_CONFIG_HOME="$PLAN/caddy-config" \
+        "$HOME/.local/bin/caddy" validate --config "$PLAN/Caddyfile" --adapter caddyfile >/dev/null ||
+        job_selection_error "rendered Caddy configuration did not verify"
+    fi
+    check_loaded_job "system/${PREFIX}.caddy" "$CADDY_SYS"
+  fi
+}
+
+install_root_file() {
+  local source="$1" dest="$2" mode="$3" tmp
+  tmp="$(sudo mktemp "${dest%/*}/.nucleus-helper.XXXXXX")"
+  if ! sudo install -m "$mode" -o root -g wheel "$source" "$tmp" || ! sudo mv -f "$tmp" "$dest"; then
+    sudo rm -f "$tmp"
+    return 1
+  fi
+}
+
+stop_job() {
+  local label="$1" attempt
+  launchctl print "$label" >/dev/null 2>&1 || return 0
+  launchctl bootout "$label" || return 1
+  for ((attempt=0; attempt<10; attempt++)); do
+    launchctl print "$label" >/dev/null 2>&1 || return 0
+    sleep 1
+  done
+  echo "$label is still loaded after bootout" >&2
+  return 1
+}
+
+check_loaded_job() {
+  local label="$1" path="$2" info
+  if info="$(launchctl print "$label" 2>/dev/null)"; then
+    [ -f "$path" ] && printf '%s\n' "$info" | sed 's/^[[:space:]]*//' | grep -Fxq "path = $path" ||
+      job_selection_error "loaded job $label does not identify $path"
+  fi
+}
+
+plan_removals() {
+  local plist service label
+  REMOVAL_PATHS=()
   for plist in "$DEST/${PREFIX}".*.plist; do
-    [ -f "$plist" ] || continue
+    [ -e "$plist" ] || [ -L "$plist" ] || continue
     service="${plist##*/}"
     service="${service#"${PREFIX}".}"
     service="${service%.plist}"
-    if explicit_removal "$service" || {
-      owned_job_file "$plist" && {
-        [ "$UNINSTALL" = 1 ] || { [ -z "$JOBS$REMOVE_JOBS" ] && [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; }
-      }
+    label="$DOMAIN/${PREFIX}.$service"
+    if owned_job_file "$plist" && {
+      explicit_removal "$service" || [ "$UNINSTALL" = 1 ] ||
+        { full_job_run && { [ ! -f "$SCRIPT_DIR/$service.plist.example" ] || ! job_enabled "$service"; }; }
     }; then
-      if [ "$DRY_RUN" = 1 ]; then
-        echo "remove $plist"
-      else
-        launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
-        rm -f "$plist"
-      fi
-    elif [ "$DRY_RUN" = 1 ] && { [ "$UNINSTALL" = 1 ] || [ ! -f "$SCRIPT_DIR/$service.plist.example" ] || ! wanted_job "$service"; }; then
-      echo "keep $plist"
+      check_loaded_job "$label" "$plist"
+      REMOVAL_PATHS+=("$plist")
+    elif [ "$UNINSTALL" = 1 ] || [ ! -f "$SCRIPT_DIR/$service.plist.example" ] || ! job_enabled "$service"; then
+      echo "keep $plist (review legacy or excluded job)"
     fi
   done
-  # An explicitly named job can still be loaded without a plist.
-  for service in $REMOVE_JOBS; do
-    local label="$DOMAIN/${PREFIX}.$service"
-    if [ "$DRY_RUN" = 0 ]; then
-      launchctl bootout "$label" 2>/dev/null || true
-    elif [ ! -f "$DEST/${PREFIX}.$service.plist" ] && launchctl print "$label" >/dev/null 2>&1; then
-      echo "remove $label"
+}
+
+remove_jobs() {
+  local path label
+  for path in ${REMOVAL_PATHS[@]+"${REMOVAL_PATHS[@]}"}; do
+    label="${path##*/}"
+    label="$DOMAIN/${label%.plist}"
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "would run: launchctl bootout $label (if loaded)"
+      echo "remove $path"
+    else
+      owned_job_file "$path" || job_selection_error "ownership changed for $path"
+      stop_job "$label"
+      rm -f "$path"
     fi
   done
 }
 
 uninstall_helpers() {
-  # The Caddy perimeter and the newsyslog policy belong to the live
-  # instance; a test instance never removes them (P2-03).
   [ -n "$INSTANCE_DEFAULT" ] || return 0
-  if [ -f "$CADDY_SYS" ]; then
-    echo "booting out ${PREFIX}.caddy (sudo)"
-    sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true
-    sudo rm -f "$CADDY_SYS"
-  fi
-  if [ -f "$NEWSYSLOG_SYS" ]; then
-    echo "removing $NEWSYSLOG_SYS (sudo)"
-    sudo rm -f "$NEWSYSLOG_SYS"
+  local file
+  for file in "$CADDY_SYS" "$NEWSYSLOG_SYS"; do
+    stage_root_helper "$file" "$PLAN/uninstall-helper"
+    if [ -f "$file" ] && owned_job_file "$PLAN/uninstall-helper"; then
+      if [ "$file" = "$CADDY_SYS" ]; then
+        check_loaded_job "system/${PREFIX}.caddy" "$file"
+      fi
+      if [ "$DRY_RUN" = 1 ]; then
+        [ "$file" != "$CADDY_SYS" ] || echo "would run: sudo launchctl bootout system/${PREFIX}.caddy"
+        echo "remove $file"
+      else
+        [ "$file" != "$CADDY_SYS" ] || stop_root_caddy
+        sudo rm -f "$file"
+      fi
+    elif [ -e "$file" ] || [ -L "$file" ]; then
+      echo "keep $file (unowned helper)"
+    fi
+  done
+}
+
+stop_root_caddy() {
+  local label="system/${PREFIX}.caddy"
+  if launchctl print "$label" >/dev/null 2>&1; then
+    sudo launchctl bootout "$label"
+    if launchctl print "$label" >/dev/null 2>&1; then
+      echo "$label is still loaded after bootout" >&2
+      return 1
+    fi
   fi
 }
 
 . "$WORKSPACE_ROOT/tools/deploy/job-selection.sh"
 JOB_PLATFORM=launchd
 parse_job_selection "$@"
-for service in $JOBS; do
-  case "$service" in caddy|newsyslog) continue ;; esac
+check_job_directory "$DEST"
+if [ "$(uname -s)" = Darwin ] && ! launchctl print "$DOMAIN" >/dev/null 2>&1; then
+  job_selection_error "cannot reach the launchd GUI domain $DOMAIN"
+fi
+for service in $JOBS $ADOPT_JOBS; do
+  case "$service" in caddy|newsyslog)
+    [ -n "$INSTANCE_DEFAULT" ] || job_selection_error "helper $service belongs to the default instance"
+    continue ;;
+  esac
   [ -f "$SCRIPT_DIR/$service.plist.example" ] || job_selection_error "unknown job: $service"
 done
-if [ "$UNINSTALL" = 0 ]; then load_job_switches; fi
+for service in $REMOVE_JOBS; do
+  dest="$DEST/${PREFIX}.${service}.plist"
+  owned_job_file "$dest" || job_selection_error "cannot remove unowned or missing job: $dest"
+  check_loaded_job "$DOMAIN/${PREFIX}.${service}" "$dest"
+done
+PLAN="$(mktemp -d)"
+trap 'rm -rf "$PLAN"' EXIT
+if [ "$UNINSTALL" = 0 ]; then
+  load_job_switches
+  for service in $JOBS $ADOPT_JOBS; do
+    wanted_job "$service" || job_selection_error "job $service is disabled or excluded"
+  done
+  for template in "$SCRIPT_DIR"/*.plist.example; do
+    service="$(basename "$template" .plist.example)"
+    wanted_job "$service" || continue
+    dest="$DEST/${PREFIX}.${service}.plist"
+    sed \
+      -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
+      -e "s|__USER_HOME__|$HOME|g" \
+      -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
+      -e "s|__TZ__|$NUCLEUS_TZ|g" "$template" > "$PLAN/$service.template"
+    render_instance_job plist < "$PLAN/$service.template" > "$PLAN/$service.plist"
+    sed '$d' "$PLAN/$service.plist" > "$PLAN/$service.legacy"
+    if [ "$(uname -s)" = Darwin ]; then
+      plutil -lint "$PLAN/$service.plist" >/dev/null
+      if adopt_job "$service" && [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        [ "$(/usr/libexec/PlistBuddy -c 'Print Label' "$dest")" = "${PREFIX}.$service" ] ||
+          job_selection_error "legacy plist $dest declares a different label"
+      fi
+    fi
+    approve_job_destination "$dest" "$service" "$PLAN/$service.legacy"
+    check_loaded_job "$DOMAIN/${PREFIX}.${service}" "$dest"
+  done
+  prepare_helpers
+fi
+plan_removals
 remove_jobs
 if [ "$UNINSTALL" = 1 ]; then
-  if [ "$DRY_RUN" = 0 ]; then
-    uninstall_helpers
-  elif [ -n "$INSTANCE_DEFAULT" ]; then
-    for file in "$CADDY_SYS" "$NEWSYSLOG_SYS"; do
-      if [ -f "$file" ]; then echo "remove $file"; fi
-    done
-  fi
+  uninstall_helpers
   exit 0
 fi
 [ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
 
-for template in "$SCRIPT_DIR"/*.plist.example; do
-  service="$(basename "$template" .plist.example)"
-  wanted_job "$service" || continue
+for rendered in "$PLAN"/*.plist; do
+  [ -f "$rendered" ] || continue
+  service="$(basename "$rendered" .plist)"
+  [ -f "$PLAN/$service.template" ] || continue
   dest="$DEST/${PREFIX}.${service}.plist"
+  label="$DOMAIN/${PREFIX}.${service}"
   if [ "$DRY_RUN" = 1 ]; then
     plan_job_file "$dest"
+    echo "would run: launchctl enable $label"
+    echo "would run: launchctl bootout $label (if loaded)"
+    echo "would run: launchctl bootstrap $DOMAIN $dest"
     continue
   fi
-  sed \
-    -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
-    -e "s|__USER_HOME__|$HOME|g" \
-    -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
-    -e "s|__TZ__|$NUCLEUS_TZ|g" \
-    "$template" | render_instance_job plist > "$dest"
-  # `launchctl disable` is sticky: it lives in launchd's override database,
-  # survives bootout and outlives the plist itself. A label disabled months
-  # ago refuses every later bootstrap with a bare "Input/output error" (EIO,
-  # errno 5) that names nothing. Clear it first — a template existing in this
-  # directory is the statement that the service should run, the same
-  # assertion prune_orphans makes in reverse. Pause a job by removing its
-  # template or by `launchctl bootout`, not by disabling the label.
-  launchctl enable "$DOMAIN/${PREFIX}.${service}" 2>/dev/null || true
-  # Boot out the loaded job and wait for launchd to forget it before
-  # bootstrapping the new plist and its current executable signature.
-  label="$DOMAIN/${PREFIX}.${service}"
-  if launchctl print "$label" >/dev/null 2>&1; then
-    launchctl bootout "$label" || { echo "failed to boot out $label" >&2; exit 1; }
-    for ((attempt=0; attempt<10; attempt++)); do
-      launchctl print "$label" >/dev/null 2>&1 || break
-      sleep 1
-    done
-    if launchctl print "$label" >/dev/null 2>&1; then
-      echo "$label is still loaded after bootout" >&2
-      exit 1
+  was_loaded=0
+  if launchctl print "$label" >/dev/null 2>&1; then was_loaded=1; fi
+  if [ -f "$dest" ]; then cp -p "$dest" "$PLAN/$service.previous"; fi
+  check_loaded_job "$label" "$dest"
+  stop_job "$label"
+  replace_job_file "$rendered" "$dest" "$service" "$PLAN/$service.legacy"
+  if ! launchctl enable "$label" || ! launchctl bootstrap "$DOMAIN" "$dest"; then
+    echo "failed to load $label; restoring the previous file" >&2
+    stop_job "$label"
+    if [ -f "$PLAN/$service.previous" ]; then
+      replace_job_file "$PLAN/$service.previous" "$dest" "$service" "$PLAN/$service.legacy"
+      if [ "$was_loaded" = 1 ]; then launchctl bootstrap "$DOMAIN" "$dest"; fi
+    else
+      owned_job_file "$dest" && rm -f "$dest"
     fi
+    exit 1
   fi
-  launchctl bootstrap "$DOMAIN" "$dest" || { echo "failed to bootstrap $label" >&2; exit 1; }
   echo "installed ${PREFIX}.${service}"
 done
 
-if [ "$DRY_RUN" = 1 ]; then
-  if [ -n "$INSTANCE_DEFAULT" ] && selected_job newsyslog &&
-    [ -f "$WORKSPACE_ROOT/tools/newsyslog/nucleus.conf.example" ]; then
-    if [ -f "$NEWSYSLOG_SYS" ] && [ "$(render_newsyslog)" = "$(cat "$NEWSYSLOG_SYS")" ]; then
-      echo "keep $NEWSYSLOG_SYS"
-    else
-      plan_job_file "$NEWSYSLOG_SYS"
-    fi
+if [ -f "$PLAN/newsyslog" ]; then
+  if cmp -s "$PLAN/newsyslog" "$NEWSYSLOG_SYS"; then
+    echo "keep $NEWSYSLOG_SYS"
+  elif [ "$DRY_RUN" = 1 ]; then
+    plan_job_file "$NEWSYSLOG_SYS"
+    echo "would install $NEWSYSLOG_SYS as root"
+  else
+    approve_job_destination "$NEWSYSLOG_SYS" newsyslog "$PLAN/newsyslog.legacy" >/dev/null
+    install_root_file "$PLAN/newsyslog" "$NEWSYSLOG_SYS" 644
+    echo "installed newsyslog policy"
   fi
-  if [ -n "$INSTANCE_DEFAULT" ] && selected_job caddy; then
-    if caddy_configured && [ -n "${NUCLEUS_PUBLIC_URL:-}${NUCLEUS_LOGINS_PUBLIC_URL:-}${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
-      plan_job_file "$CADDY_SYS"
-    elif [ -f "$CADDY_SYS" ]; then
-      echo "keep $CADDY_SYS"
-    elif caddy_configured; then
-      echo "no site settings: existing Caddy configuration and service kept"
+fi
+if [ -f "$PLAN/$PREFIX.caddy.plist" ]; then
+  config="$WORKSPACE_ROOT/tools/caddy/Caddyfile"
+  if [ "$DRY_RUN" = 1 ]; then
+    plan_job_file "$config"
+    plan_job_file "$CADDY_SYS"
+    echo "would run: sudo launchctl bootout system/${PREFIX}.caddy (if loaded)"
+    echo "would run: sudo launchctl bootstrap system $CADDY_SYS"
+  else
+    stage_root_helper "$CADDY_SYS" "$PLAN/caddy.previous"
+    approve_job_destination "$CADDY_SYS" caddy "$PLAN/caddy.legacy" "$PLAN/caddy.previous" >/dev/null
+    check_loaded_job "system/${PREFIX}.caddy" "$CADDY_SYS"
+    caddy_loaded=0
+    if launchctl print "system/${PREFIX}.caddy" >/dev/null 2>&1; then caddy_loaded=1; fi
+    if [ -f "$config" ]; then cp -p "$config" "$PLAN/Caddyfile.previous"; fi
+    stop_root_caddy
+    if ! replace_job_file "$PLAN/Caddyfile" "$config" caddy "$PLAN/caddy/Caddyfile" ||
+       ! install_root_file "$PLAN/$PREFIX.caddy.plist" "$CADDY_SYS" 600 ||
+       ! sudo launchctl bootstrap system "$CADDY_SYS"; then
+      echo "Caddy install failed; restoring the previous files" >&2
+      stop_root_caddy
+      if [ -f "$PLAN/Caddyfile.previous" ]; then
+        replace_job_file "$PLAN/Caddyfile.previous" "$config" caddy "$PLAN/caddy/Caddyfile"
+      elif owned_job_file "$config"; then
+        rm -f "$config"
+      fi
+      if [ -f "$PLAN/caddy.previous" ]; then
+        install_root_file "$PLAN/caddy.previous" "$CADDY_SYS" 600
+      else
+        sudo rm -f "$CADDY_SYS"
+      fi
+      if [ "$caddy_loaded" = 1 ]; then sudo launchctl bootstrap system "$CADDY_SYS"; fi
+      exit 1
     fi
+    echo "installed ${PREFIX}.caddy"
   fi
-  echo "dry run: nothing changed"
-  exit 0
 fi
-
-# Log rotation (ADR-020) — when no filter, or when the filter matches.
-if [ -n "$INSTANCE_DEFAULT" ] && selected_job newsyslog; then
-  install_newsyslog || echo "warning: newsyslog policy not installed — see above"
-fi
-
-# Caddy perimeter (ADR-011) — when no filter, or when the filter matches "caddy".
-if [ -n "$INSTANCE_DEFAULT" ] && selected_job caddy; then
-  install_caddy || echo "warning: caddy perimeter not (re)installed — see above"
-fi
+if [ "$DRY_RUN" = 1 ]; then echo "dry run: nothing changed"; fi

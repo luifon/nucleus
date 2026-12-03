@@ -75,7 +75,7 @@ parse_job_selection "$@"
 # shellcheck source=tools/systemd/user-bus.sh
 . "$SCRIPT_DIR/user-bus.sh"
 ensure_user_bus
-if [ "$DRY_RUN" = 0 ] && ! user_bus_ok; then
+if ! user_bus_ok; then
   echo "error: cannot reach the user's systemd manager ($(user_bus_hint)); nothing changed" >&2
   exit 1
 fi
@@ -115,47 +115,107 @@ wanted() {
   done
 }
 
-render() {  # <template> <dest>
+render() {
   sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" | render_instance_job systemd > "$2"
 }
 
-remove_unit() {
-  local u="$1" kind path
-  for kind in timer service; do
-    path="$DEST/$u.$kind"
-    if explicit_removal "${u#"$UNIT_PREFIX"-}" || owned_job_file "$path"; then
-      if [ "$DRY_RUN" = 1 ]; then
-        echo "remove $path"
-      else
-        "$SYSTEMCTL" --user disable --now "$u.$kind" 2>/dev/null || true
-        rm -f "$path"
-      fi
-    fi
-  done
+check_unit_fragment() {
+  local path="$1" fragment
+  fragment="$("$SYSTEMCTL" --user show "${path##*/}" -p FragmentPath --value)" ||
+    job_selection_error "could not inspect the unit ${path##*/}"
+  [ -z "$fragment" ] || { [ "$fragment" = "$path" ] && [ -f "$path" ]; } ||
+    job_selection_error "loaded unit ${path##*/} uses a different file: $fragment"
 }
 
-for job in $JOBS; do
+remove_unit_file() {
+  local path="$1" active unit="${1##*/}"
+  check_unit_fragment "$path"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would run: $SYSTEMCTL --user disable --now $unit"
+    echo "remove $path"
+  else
+    "$SYSTEMCTL" --user disable --now "$unit"
+    active="$("$SYSTEMCTL" --user show "$unit" -p ActiveState --value)"
+    case "$active" in
+      inactive|failed) ;;
+      *) echo "unit $unit did not stop ($active)" >&2; return 1 ;;
+    esac
+    rm -f "$path"
+  fi
+}
+
+check_job_directory "$DEST"
+for job in $JOBS $ADOPT_JOBS; do
   is_generated "$SCRIPT_DIR/nucleus-$job.service.example" || job_selection_error "unknown job: $job"
 done
-if [ "$UNINSTALL" = 0 ]; then load_job_switches; fi
+for job in $REMOVE_JOBS; do
+  service="$DEST/$UNIT_PREFIX-$job.service"
+  timer="$DEST/$UNIT_PREFIX-$job.timer"
+  if ! owned_job_file "$service" && ! owned_job_file "$timer"; then
+    job_selection_error "cannot remove unowned or missing job: $job"
+  fi
+  for path in "$service" "$timer"; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    owned_job_file "$path" || job_selection_error "cannot remove unowned unit: $path"
+    check_unit_fragment "$path"
+  done
+done
+PLAN="$(mktemp -d)"
+trap 'rm -rf "$PLAN"' EXIT
+WANTED=""
+if [ "$UNINSTALL" = 0 ]; then
+  load_job_switches
+  for job in $JOBS $ADOPT_JOBS; do
+    wanted_job "$job" || job_selection_error "job $job is disabled or excluded"
+  done
+  WANTED="$(wanted)"
+  while read -r tmpl timer; do
+    [ -n "$tmpl" ] || continue
+    unit="$(unit_of_template "$tmpl")"
+    for kind in service timer; do
+      path="$DEST/$unit.$kind"
+      if [ "$kind:$timer" = timer:0 ]; then
+        if [ -e "$path" ] || [ -L "$path" ]; then
+          owned_job_file "$path" || job_selection_error "unowned timer could activate $unit: $path"
+        fi
+        check_unit_fragment "$path"
+        continue
+      fi
+      render "$SCRIPT_DIR/$tmpl.$kind.example" "$PLAN/$unit.$kind"
+      sed '$d' "$PLAN/$unit.$kind" > "$PLAN/$unit.$kind.legacy"
+      approve_job_destination "$path" "${tmpl#nucleus-}" "$PLAN/$unit.$kind.legacy"
+      check_unit_fragment "$path"
+    done
+  done <<< "$WANTED"
+  verify_units=()
+  for path in "$PLAN"/*.service "$PLAN"/*.timer; do
+    [ ! -f "$path" ] || verify_units+=("$path")
+  done
+  if [ "${#verify_units[@]}" -gt 0 ]; then
+    SYSTEMD_UNIT_PATH="$PLAN:" systemd-analyze --user --man=no verify "${verify_units[@]}" ||
+      job_selection_error "rendered systemd units did not verify"
+  fi
+fi
 
-for u in $REMOVE_JOBS; do remove_unit "$UNIT_PREFIX-$u"; done
-for f in "$DEST"/"$UNIT_PREFIX"-*.service "$DEST"/"$UNIT_PREFIX"-*.timer; do
-  [ -f "$f" ] || continue
+REMOVAL_PATHS=()
+for f in "$DEST"/"$UNIT_PREFIX"-*.timer "$DEST"/"$UNIT_PREFIX"-*.service; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
   u="${f##*/}"; u="${u%.*}"
   job="${u#"$UNIT_PREFIX"-}"
-  explicit_removal "$job" && continue
   tmpl="$SCRIPT_DIR/$(template_of_unit "$u").service.example"
-  if owned_job_file "$f" && { [ "$UNINSTALL" = 1 ] || { [ -z "$JOBS$REMOVE_JOBS" ] && ! is_generated "$tmpl"; }; }; then
-    if [ "$DRY_RUN" = 1 ]; then
-      echo "remove $f"
-    else
-      "$SYSTEMCTL" --user disable --now "${f##*/}" 2>/dev/null || true
-      rm -f "$f"
-    fi
-  elif [ "$DRY_RUN" = 1 ] && { [ "$UNINSTALL" = 1 ] || ! is_generated "$tmpl" || ! wanted_job "$job"; }; then
-    echo "keep $f"
+  if owned_job_file "$f" && {
+    explicit_removal "$job" || [ "$UNINSTALL" = 1 ] ||
+      { full_job_run && { ! is_generated "$tmpl" || ! job_enabled "$job"; }; }
+  }; then
+    check_unit_fragment "$f"
+    REMOVAL_PATHS+=("$f")
+  elif [ "$UNINSTALL" = 1 ] || ! is_generated "$tmpl" || ! job_enabled "$job"; then
+    echo "keep $f (review legacy or excluded job)"
   fi
+done
+for f in "${REMOVAL_PATHS[@]}"; do
+  owned_job_file "$f" || job_selection_error "ownership changed for $f"
+  remove_unit_file "$f"
 done
 if [ "$UNINSTALL" = 1 ]; then
   [ "$DRY_RUN" = 1 ] || "$SYSTEMCTL" --user daemon-reload
@@ -164,33 +224,23 @@ fi
 
 [ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
 if [ -z "$JOBS" ]; then echo "every job; timezone: $NUCLEUS_TZ; workspace: $WORKSPACE_ROOT; units: $DEST"; fi
-WANTED="$(wanted)"
 while read -r tmpl timer; do
   [ -n "$tmpl" ] || continue
   unit="$(unit_of_template "$tmpl")"
-  if [ "$DRY_RUN" = 1 ]; then
-    plan_job_file "$DEST/$unit.service"
-    if [ "$timer" = 1 ]; then
-      plan_job_file "$DEST/$unit.timer"
-    elif owned_job_file "$DEST/$unit.timer"; then
-      echo "remove $DEST/$unit.timer"
-    elif [ -e "$DEST/$unit.timer" ]; then
-      echo "keep $DEST/$unit.timer"
+  for kind in service timer; do
+    path="$DEST/$unit.$kind"
+    if [ "$kind:$timer" = timer:0 ]; then
+      if owned_job_file "$path"; then remove_unit_file "$path"; fi
+    elif [ "$DRY_RUN" = 1 ]; then
+      plan_job_file "$path"
+    else
+      replace_job_file "$PLAN/$unit.$kind" "$path" "${tmpl#nucleus-}" "$PLAN/$unit.$kind.legacy"
     fi
-    continue
-  fi
-  render "$SCRIPT_DIR/$tmpl.service.example" "$DEST/$unit.service"
-  if [ "$timer" = 1 ]; then
-    render "$SCRIPT_DIR/$tmpl.timer.example" "$DEST/$unit.timer"
-  elif owned_job_file "$DEST/$unit.timer"; then
-    "$SYSTEMCTL" --user disable --now "$unit.timer" 2>/dev/null || true
-    rm -f "$DEST/$unit.timer"
-  fi
-  echo "installed $unit"
+  done
+  [ "$DRY_RUN" = 1 ] || echo "installed $unit"
 done <<< "$WANTED"
 
-[ "$DRY_RUN" = 0 ] || exit 0
-"$SYSTEMCTL" --user daemon-reload
+run "$SYSTEMCTL" --user daemon-reload
 while read -r tmpl timer; do
   [ -n "$tmpl" ] || continue
   unit="$(unit_of_template "$tmpl")"

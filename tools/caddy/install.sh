@@ -54,11 +54,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-apply=0 dry_run=0
+apply=0 dry_run=0 render_dir=""
 case "${1:-}" in
   "") ;;
   --apply) apply=1 ;;
   --dry-run) dry_run=1 ;;
+  --render-macos) [ "$#" = 2 ] && [ -d "$2" ] || exit 2; render_dir="$2" ;;
   *) echo "usage: $0 [--apply|--dry-run]" >&2; exit 2 ;;
 esac
 
@@ -69,6 +70,7 @@ if [ -f "$WORKSPACE_ROOT/.env" ]; then
   set +a
 fi
 OS="${NUCLEUS_FAKE_OS:-$(uname -s)}"
+[ -z "$render_dir" ] || OS=Darwin
 
 host_from_url() { echo "${1:-}" | sed -E 's#^[a-z]+://##; s#/.*$##'; }
 # A URL that is set must have a host: `https://` alone is refused, never
@@ -101,7 +103,7 @@ fi
 if [ "$OS" = Linux ]; then
   OUT_FILE="$SCRIPT_DIR/nucleus.caddy"
 else
-  OUT_FILE="$SCRIPT_DIR/Caddyfile"
+  OUT_FILE="${render_dir:-$SCRIPT_DIR}/Caddyfile"
 fi
 CONF_D="${NUCLEUS_CADDY_CONF_D:-/etc/caddy/conf.d}"
 SITE_FILE="$CONF_D/nucleus.caddy"
@@ -347,7 +349,7 @@ fi
 # ── macOS: a Caddyfile and LaunchDaemon of Nucleus's own ──────────────────
 CADDYFILE="$OUT_FILE"
 NEW_CADDYFILE="$CADDYFILE.new"
-PLIST="$SCRIPT_DIR/$PREFIX.caddy.plist"
+PLIST="${render_dir:-$SCRIPT_DIR}/$PREFIX.caddy.plist"
 NEW_PLIST="$PLIST.new"
 cleanup() { rm -f "$NEW_CADDYFILE" "$NEW_PLIST"; }
 trap cleanup EXIT

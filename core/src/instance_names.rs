@@ -401,8 +401,27 @@ pub fn machine_collisions(names: &Names, machine: &dyn Machine, user_home: &Path
         Ok(_) => {}
     };
     check_file(machine.path(&names.signer_unit), &mut out);
-    check_file(user_home.join(".config/systemd/user").join(&names.node_user_unit), &mut out);
-    check_file(user_home.join("Library/LaunchAgents").join(format!("{}.plist", names.node_label)), &mut out);
+    // A Linux unit prefix folds dots into hyphens. Probe all potential
+    // jobs of this instance so an unrelated unit cannot hide a collision
+    // just because the node service has never been installed.
+    for (dir, prefix, suffixes) in [
+        (user_home.join(".config/systemd/user"), format!("{}-", names.unit_prefix), &[".service", ".timer"][..]),
+        (user_home.join("Library/LaunchAgents"), format!("{}.", names.prefix), &[".plist"][..]),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut paths: Vec<_> = entries.flatten().filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let job = name.strip_prefix(&prefix)?;
+                let job = suffixes.iter().find_map(|suffix| job.strip_suffix(suffix))?;
+                (!job.is_empty() && job.bytes().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-'))
+                    .then(|| entry.path())
+            }).collect();
+            paths.sort();
+            for path in paths {
+                check_file(path, &mut out);
+            }
+        }
+    }
     let state = machine.path(&names.signer_state);
     let state_ours = match dir_marker(&state, p) {
         Marker::This => true,
@@ -502,6 +521,21 @@ mod tests {
         fn path(&self, p: &str) -> PathBuf {
             self.root.join(p.trim_start_matches('/'))
         }
+    }
+
+    #[test]
+    fn folded_linux_prefixes_detect_collisions_for_non_node_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let units = home.join(".config/systemd/user");
+        std::fs::create_dir_all(&units).unwrap();
+        let unit = units.join("test-copy-reminders-tick.timer");
+        std::fs::write(&unit, "# nucleus-instance: test.copy\n").unwrap();
+        let machine = Fake { root: dir.path().join("sys"), accounts: vec![], other_group: false };
+        let names = names_for(Some("test-copy"), Os::Linux);
+        let collisions = machine_collisions(&names, &machine, &home);
+        assert_eq!(collisions.len(), 1);
+        assert!(collisions[0].contains("reminders-tick.timer"));
     }
 
     #[test]
