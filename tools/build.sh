@@ -46,6 +46,7 @@
 # Usage:
 #   ./tools/build.sh                  # build + sign + install + job check
 #   ./tools/build.sh --no-job-check   # build + sign + install, no job check
+#   NUCLEUS_SIGNED_OUTPUT=/absolute/path ./tools/build.sh # stage a signed executable only
 #   ./tools/build.sh --check          # verify the current binary's signature only
 #   ./tools/build.sh --features x     # other args go to cargo
 #   ./tools/build.sh -p nucleus-core  # args that do not build the whole nucleus
@@ -171,6 +172,14 @@ if [ "$OS" != Linux ]; then
   codesign --force --options runtime --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
 fi
 verify "$NEW"
+if [ -n "${NUCLEUS_SIGNED_OUTPUT:-}" ]; then
+  case "$NUCLEUS_SIGNED_OUTPUT" in /*) ;; *) echo "NUCLEUS_SIGNED_OUTPUT needs an absolute path" >&2; exit 2 ;; esac
+  (set -o noclobber; cat "$NEW" > "$NUCLEUS_SIGNED_OUTPUT")
+  chmod 755 "$NUCLEUS_SIGNED_OUTPUT"
+  verify "$NUCLEUS_SIGNED_OUTPUT"
+  echo "staged signed executable: $NUCLEUS_SIGNED_OUTPUT"
+  exit 0
+fi
 NEW_SHA="$(sha256_of "$NEW")"
 
 # ADR-043: the new build becomes a generation and is moved into place by the
@@ -186,8 +195,12 @@ fi
 # refused otherwise); there is then no automatic rollback (ADR-043).
 WITHOUT_WINDOW=""
 [ "${NUCLEUS_INSTALL_WITHOUT_WINDOW:-}" = 1 ] && WITHOUT_WINDOW="--without-window"
+CHECKPOINT_ARGS=()
+if [ -n "${NUCLEUS_RETURN_CHECKPOINT:-}" ]; then
+  CHECKPOINT_ARGS=(--return-checkpoint "$NUCLEUS_RETURN_CHECKPOINT")
+fi
 if ! "$NEW" generations install --binary "$REPO/$NEW" --root "$REPO" --built-at "$BUILT_AT" \
-    ${SOURCE_REV:+--source-rev "$SOURCE_REV"} ${WITHOUT_WINDOW:+"$WITHOUT_WINDOW"}; then
+    ${SOURCE_REV:+--source-rev "$SOURCE_REV"} ${WITHOUT_WINDOW:+"$WITHOUT_WINDOW"} ${CHECKPOINT_ARGS[@]+"${CHECKPOINT_ARGS[@]}"}; then
   echo "✖ the install of the new build failed (see above)" >&2
   exit 1
 fi

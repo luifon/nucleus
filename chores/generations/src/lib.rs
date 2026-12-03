@@ -21,6 +21,7 @@
 pub mod deps;
 pub mod guard;
 pub mod install;
+mod checkpoint;
 pub mod protocol;
 pub mod reconcile;
 pub mod rollback;
@@ -98,10 +99,26 @@ enum Cmd {
         /// build's check window: no window and no automatic rollback.
         #[arg(long)]
         without_window: bool,
+        /// Private checkpoint folder outside the workspace, created by this install.
+        #[arg(long, requires = "without_window")]
+        return_checkpoint: Option<PathBuf>,
+        /// A writable store outside the workspace to include in the checkpoint. Repeat as needed.
+        #[arg(long, requires = "return_checkpoint")]
+        return_store: Vec<PathBuf>,
         /// On the swarm's primary: go on although the window's supervisor
         /// does not renew the jobs beat (the role moves for the window).
         #[arg(long)]
         move_role: bool,
+    },
+    /// Stop the candidate and return to a verified standalone Mac checkpoint.
+    ReturnPrevious {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        /// Confirm that everything written since the install will be discarded.
+        #[arg(long)]
+        discard_post_install_writes: bool,
     },
     /// The guard of an install (started by the install itself): undo the
     /// install when its installer ends while the journal is preparing.
@@ -398,6 +415,26 @@ impl Production {
     }
 }
 
+fn checkpoint_request(root: &Path, cfg: &GenerationsConfig, path: PathBuf, stores: &[PathBuf]) -> Result<checkpoint::Request> {
+    #[cfg(target_os = "macos")]
+    {
+        let (swarm, _, _) = nucleus_core::config::load_swarm(root)?;
+        let (nodes, _) = nucleus_core::config::load_vault_sync(root)?;
+        anyhow::ensure!(!swarm.enabled && !nodes.enabled && cfg.restart_services,
+            "the first-install checkpoint requires standalone operation and launchd writer control");
+        let launchd = deps::macos::LaunchdServices::from_env(root, cfg.writer_stop()?)?;
+        let agents = launchd.agents_dir.canonicalize().context("resolving LaunchAgents")?;
+        let path = checkpoint::location(root, &path)?;
+        let external_stores = checkpoint::external_stores(root, &path, &agents, stores)?;
+        Ok(checkpoint::Request { path, agents, prefix: launchd.prefix, external_stores })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, cfg, path, stores);
+        bail!("the standalone first-install checkpoint uses the Mac's launchd job manager");
+    }
+}
+
 /// `nucleus generations <sub>`.
 pub async fn run(args: Vec<OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
@@ -421,20 +458,37 @@ fn run_sync(cli: Cli) -> Result<()> {
             println!("ok {}", store::PROTOCOL);
             Ok(())
         }
-        Cmd::Install { binary, root, built_at, source_rev, without_window, move_role } => {
+        Cmd::Install { binary, root, built_at, source_rev, without_window, move_role, return_checkpoint, return_store } => {
             let root = resolve_root(root)?;
             let cfg = nucleus_core::config::load_generations(&root)?;
             let l = layout(&root, &cfg);
+            if cfg!(target_os = "macos") && without_window && l.installed_bin().exists() && return_checkpoint.is_none() {
+                bail!("a Mac cutover without automatic rollback requires --return-checkpoint outside the workspace");
+            }
+            let manual_checkpoint = return_checkpoint.map(|path| checkpoint_request(&root, &cfg, path, &return_store)).transpose()?;
             let p = Production::new(&l, &cfg)?;
             let binary = std::fs::canonicalize(&binary).with_context(|| format!("{}", binary.display()))?;
             let r = install::install(
                 &l,
                 &cfg,
                 &p.deps(),
-                &install::Args { binary, built_at, source_rev, without_window, move_role, wait: None, handle_signals: true },
+                &install::Args { binary, built_at, source_rev, without_window, manual_checkpoint, move_role, wait: None, handle_signals: true },
             )?;
             print_install(&l, &r);
+            if let Err(e) = &r.supervisor {
+                bail!("generation {} is installed, but the supervisor is not ready: {e}", r.generation);
+            }
             Ok(())
+        }
+        Cmd::ReturnPrevious { root, checkpoint: path, discard_post_install_writes } => {
+            anyhow::ensure!(discard_post_install_writes,
+                "return discards everything written after installation; pass --discard-post-install-writes to confirm");
+            let root = resolve_root(root)?;
+            let cfg = nucleus_core::config::load_generations(&root)?;
+            let request = checkpoint_request(&root, &cfg, path, &[])?;
+            let l = layout(&root, &cfg);
+            let p = Production::new(&l, &cfg)?;
+            checkpoint::restore(&l, &p.deps(), &request.agents, &request.prefix, &request.path)
         }
         Cmd::Guard { root, dir, txn, pid, start } => {
             let l = Layout::new(&root, &dir);
@@ -512,6 +566,7 @@ fn print_install(l: &Layout, r: &install::Report) {
     }
     if r.unchanged {
         println!("{}", r.no_window.as_deref().unwrap_or("nothing was installed"));
+        if r.supervisor.is_ok() { println!("window supervisor ready"); }
         return;
     }
     println!("installed generation {} ({})", r.generation, r.version);
@@ -548,8 +603,8 @@ fn print_install(l: &Layout, r: &install::Report) {
     if let Err(e) = &r.reserve {
         eprintln!("the space reserve for a rollback is incomplete: {e}");
     }
-    if let Err(e) = &r.supervisor {
-        eprintln!("starting the window supervisor failed: {e}; {} starts it within a minute", deps::SUPERVISOR_JOB);
+    if r.supervisor.is_ok() {
+        println!("window supervisor ready");
     }
 }
 

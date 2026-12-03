@@ -1,0 +1,643 @@
+//! The first standalone Mac cutover has a manual, whole-workspace return.
+//! The install calls capture while its writer stop and process gate hold.
+
+use crate::{
+    deps::Deps,
+    install,
+    store::{self, Layout},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub path: PathBuf,
+    pub agents: PathBuf,
+    pub prefix: String,
+    pub external_stores: Vec<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u8,
+    workspace: PathBuf,
+    agents: PathBuf,
+    prefix: String,
+    loaded: Vec<String>,
+    external_stores: Vec<PathBuf>,
+    archive_sha256: String,
+}
+
+pub fn location(root: &Path, path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .context("checkpoint must name a new folder")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = parent.canonicalize()?.join(name);
+    ensure!(
+        !path.starts_with(root) && !root.starts_with(&path),
+        "checkpoint must be outside the workspace"
+    );
+    Ok(path)
+}
+
+pub fn external_stores(
+    root: &Path,
+    checkpoint: &Path,
+    agents: &Path,
+    paths: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok());
+    let mut stores: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let real = path
+            .canonicalize()
+            .with_context(|| format!("resolving writable store {}", path.display()))?;
+        if real.starts_with(root) {
+            continue;
+        }
+        ensure!(
+            real.is_dir()
+                && !root.starts_with(&real)
+                && !checkpoint.starts_with(&real)
+                && !real.starts_with(checkpoint)
+                && !agents.starts_with(&real)
+                && !real.starts_with(agents)
+                && home.as_ref() != Some(&real)
+                && !stores
+                    .iter()
+                    .any(|other| real.starts_with(other) || other.starts_with(&real)),
+            "unsafe or overlapping checkpoint store {}",
+            real.display()
+        );
+        ensure!(
+            fs::metadata(&real)?.uid() == unsafe { libc::geteuid() },
+            "checkpoint store must be owned by the operator: {}",
+            real.display()
+        );
+        stores.push(real);
+    }
+    Ok(stores)
+}
+
+fn private_tempdir(prefix: &str, parent: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?)
+}
+
+fn command(cmd: &mut Command) -> Result<Vec<u8>> {
+    let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out.stdout)
+}
+
+fn rsync(src: &Path, dest: &Path, filters: &[String], verify: bool) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/rsync");
+    cmd.args(["-a", "--hard-links", "--delete", "--checksum"]);
+    if cfg!(target_os = "macos") {
+        cmd.arg("-E");
+    }
+    if verify {
+        cmd.args(["--dry-run", "--itemize-changes"]);
+    }
+    let src = src.join(".");
+    let dest = dest.join(".");
+    let changes = command(cmd.args(filters).arg("--").arg(src).arg(dest))?;
+    ensure!(
+        !verify || changes.is_empty(),
+        "checkpoint verification found differences: {}",
+        String::from_utf8_lossy(&changes).trim()
+    );
+    Ok(())
+}
+
+fn workspace_filters() -> Vec<String> {
+    [
+        "/.git",
+        "/target/",
+        "/generations/",
+        "/memory/restore-in-progress.json",
+    ]
+    .into_iter()
+    .map(|p| format!("--exclude={p}"))
+    .collect()
+}
+
+fn agent_filters(prefix: &str) -> Vec<String> {
+    vec![format!("--include={prefix}.*.plist"), "--exclude=*".into()]
+}
+
+fn check_databases(dir: &Path, root: &Path, source: &Path, external: &[PathBuf]) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let path = entry.path();
+        if ty.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let relative_target = if target.is_absolute() {
+                target
+            } else {
+                path.parent().unwrap().join(target)
+            };
+            if let Ok(real) = relative_target.canonicalize() {
+                ensure!(
+                    real.starts_with(root)
+                        || real.starts_with(source)
+                        || external.iter().any(|store| real.starts_with(store)),
+                    "checkpoint cannot capture external symlink {}",
+                    path.display()
+                );
+            }
+        } else if ty.is_dir() {
+            check_databases(&path, root, source, external)?;
+        } else if ty.is_file() {
+            let mut signature = [0; 16];
+            let mut file = fs::File::open(&path)?;
+            use std::io::ErrorKind;
+            match file.read_exact(&mut signature) {
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => continue,
+                r => r?,
+            }
+            if &signature == b"SQLite format 3\0" {
+                let db = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .with_context(|| format!("opening checkpoint database {}", path.display()))?;
+                let check: String = db
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .with_context(|| format!("checking checkpoint database {}", path.display()))?;
+                ensure!(
+                    check == "ok",
+                    "checkpoint database {} failed integrity_check: {check}",
+                    path.display()
+                );
+            }
+        } else {
+            bail!("checkpoint cannot capture special file {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn archive_contents(dir: &Path, archive: &Path) -> Result<()> {
+    command(
+        Command::new("/usr/bin/tar")
+            .arg("-cf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dir)
+            .arg("."),
+    )?;
+    fs::File::open(archive)?.sync_all()?;
+    Ok(())
+}
+
+fn unpack(archive: &Path, into: &Path) -> Result<()> {
+    command(
+        Command::new("/usr/bin/tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(into),
+    )?;
+    Ok(())
+}
+
+fn verify_checkpoint(dir: &Path, root: &Path, agents: &Path, prefix: &str) -> Result<Manifest> {
+    let md = fs::symlink_metadata(dir)?;
+    ensure!(
+        md.is_dir() && md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o077 == 0,
+        "checkpoint must be a private directory owned by the operator"
+    );
+    let manifest_path = dir.join("manifest.json");
+    let manifest_hash = fs::read_to_string(dir.join("manifest.sha256"))
+        .context("checkpoint manifest digest is missing")?;
+    ensure!(
+        store::sha256_file(&manifest_path)? == manifest_hash.trim(),
+        "checkpoint manifest digest does not match"
+    );
+    let m: Manifest =
+        store::read_json(&manifest_path)?.context("checkpoint manifest is missing")?;
+    ensure!(
+        m.format == 1 && m.workspace == root && m.agents == agents && m.prefix == prefix,
+        "checkpoint belongs to a different workspace, instance, or format"
+    );
+    ensure!(
+        store::sha256_file(&dir.join("workspace.tar"))? == m.archive_sha256,
+        "checkpoint archive does not match the manifest"
+    );
+    Ok(m)
+}
+
+fn stage(
+    root: &Path,
+    agents: &Path,
+    prefix: &str,
+    into: &Path,
+    external: &[PathBuf],
+) -> Result<()> {
+    let workspace = into.join("workspace");
+    let jobs = into.join("agents");
+    fs::create_dir(&workspace)?;
+    fs::create_dir(&jobs)?;
+    let filters = workspace_filters();
+    fs::create_dir_all(workspace.join("target/release"))?;
+    let binary = root.join("target/release/nucleus");
+    ensure!(
+        fs::symlink_metadata(&binary)?.file_type().is_file(),
+        "the previous binary must be a regular file"
+    );
+    store::copy_executable(&binary, &workspace.join("target/release/nucleus"))?;
+    rsync(root, &workspace, &filters, false)?;
+    rsync(agents, &jobs, &agent_filters(prefix), false)?;
+    rsync(root, &workspace, &filters, true)?;
+    rsync(agents, &jobs, &agent_filters(prefix), true)?;
+    for entry in fs::read_dir(&jobs)? {
+        ensure!(
+            entry?.file_type()?.is_file(),
+            "a checkpoint job definition is not a regular file"
+        );
+    }
+    check_databases(&workspace, &workspace, root, external)?;
+    Ok(())
+}
+
+pub fn previous_generation_state(l: &Layout, checkpoint: &Path) -> Result<tempfile::TempDir> {
+    ensure!(
+        l.dir == l.root.join("generations"),
+        "the first-install checkpoint requires the workspace's generations directory"
+    );
+    let checkpoint = location(&l.root, checkpoint)?;
+    ensure!(
+        !checkpoint.exists() && !checkpoint.is_symlink(),
+        "checkpoint path {} already exists",
+        checkpoint.display()
+    );
+    let temp = private_tempdir(".previous-generations-", checkpoint.parent().unwrap())?;
+    let saved = temp.path().join("generations");
+    fs::create_dir(&saved)?;
+    rsync(&l.dir, &saved, &[], false)?;
+    Ok(temp)
+}
+
+pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &Path) -> Result<()> {
+    let Request {
+        agents,
+        prefix,
+        path: checkpoint,
+        external_stores,
+    } = request;
+    ensure!(
+        l.dir == l.root.join("generations"),
+        "the first-install checkpoint requires the workspace's generations directory"
+    );
+    let checkpoint = location(&l.root, checkpoint)?;
+    let parent = checkpoint.parent().unwrap();
+    let stage_dir = private_tempdir(".checkpoint-stage-", parent)?;
+    let staging = private_tempdir(".checkpoint-", parent)?;
+    stage(&l.root, agents, prefix, stage_dir.path(), external_stores)?;
+    for (i, store) in external_stores.iter().enumerate() {
+        let dest = stage_dir.path().join("external").join(i.to_string());
+        fs::create_dir_all(&dest)?;
+        rsync(store, &dest, &[], false)?;
+        rsync(store, &dest, &[], true)?;
+        check_databases(&dest, &dest, store, external_stores)?;
+    }
+    fs::create_dir(stage_dir.path().join("generations"))?;
+    rsync(
+        &generations.join("generations"),
+        &stage_dir.path().join("generations"),
+        &[],
+        false,
+    )?;
+    let archive = staging.path().join("workspace.tar");
+    archive_contents(stage_dir.path(), &archive)?;
+    let verification = private_tempdir(".checkpoint-verify-", parent)?;
+    unpack(&archive, verification.path())?;
+    rsync(stage_dir.path(), verification.path(), &[], true)?;
+    let manifest = Manifest {
+        format: 1,
+        workspace: l.root.clone(),
+        agents: agents.to_owned(),
+        prefix: prefix.clone(),
+        loaded: loaded.to_owned(),
+        external_stores: external_stores.clone(),
+        archive_sha256: store::sha256_file(&archive)?,
+    };
+    let manifest_path = staging.path().join("manifest.json");
+    store::write_json(&manifest_path, &manifest)?;
+    let checksum = staging.path().join("manifest.sha256");
+    fs::write(&checksum, store::sha256_file(&manifest_path)?)?;
+    fs::File::open(&checksum)?.sync_all()?;
+    verify_checkpoint(staging.path(), &l.root, agents, prefix)?;
+    // Reserve this exact name so a previous checkpoint cannot be replaced.
+    fs::DirBuilder::new().mode(0o700).create(&checkpoint)?;
+    fs::rename(&archive, checkpoint.join("workspace.tar"))?;
+    fs::rename(manifest_path, checkpoint.join("manifest.json"))?;
+    fs::rename(checksum, checkpoint.join("manifest.sha256"))?;
+    store::sync_dir(&checkpoint)?;
+    store::sync_dir(parent)?;
+    println!(
+        "verified first-install checkpoint: {}",
+        checkpoint.display()
+    );
+    Ok(())
+}
+
+pub fn restore(
+    l: &Layout,
+    deps: &Deps,
+    agents: &Path,
+    prefix: &str,
+    checkpoint: &Path,
+) -> Result<()> {
+    let checkpoint = location(&l.root, checkpoint)?;
+    let manifest = verify_checkpoint(&checkpoint, &l.root, agents, prefix)?;
+    let paths = external_stores(&l.root, &checkpoint, agents, &manifest.external_stores)?;
+    ensure!(
+        paths == manifest.external_stores,
+        "an external writable store has moved since the checkpoint"
+    );
+    let stage = private_tempdir(".return-stage-", checkpoint.parent().unwrap())?;
+    unpack(&checkpoint.join("workspace.tar"), stage.path())?;
+    let workspace = stage.path().join("workspace");
+    let binary = workspace.join("target/release/nucleus");
+    let jobs = stage.path().join("agents");
+    ensure!(
+        binary.is_file() && jobs.is_dir(),
+        "verified checkpoint is missing the previous executable or job definitions"
+    );
+    let _lock = store::FileLock::acquire(&l.lock_path())?;
+    let current = deps.services.checkpoint_jobs(&l.installed_bin())?;
+    let identity = nucleus_core::restore_gate::GateProc::this();
+    let gate = nucleus_core::restore_gate::Gate::install(
+        "first-install-return",
+        "return to the previous install",
+        vec![identity.clone()],
+    );
+    nucleus_core::restore_gate::close(&l.root, &gate)?;
+    println!("returning to the previous install discards everything written after the install");
+    deps.services.stop_writers(&current)?;
+    let _supervisor_lock = store::FileLock::try_acquire(&l.supervisor_lock())?
+        .context("a supervisor is still running; wait for it to stop and retry the return")?;
+    install::wait_for_binary(l, deps, Duration::from_secs(60), &[identity])?;
+
+    // Keep the restore gate and generations lock in place until the
+    // workspace, executable and jobs have all been verified in place.
+    let mut filters = workspace_filters();
+    filters.extend([
+        "--exclude=/memory/generations.lock".into(),
+        "--exclude=/memory/generations-supervisor.lock".into(),
+    ]);
+    rsync(&workspace, &l.root, &filters, false)?;
+    rsync(&workspace, &l.root, &filters, true)?;
+    for (i, store) in paths.iter().enumerate() {
+        let saved = stage.path().join("external").join(i.to_string());
+        rsync(&saved, store, &[], false)?;
+        rsync(&saved, store, &[], true)?;
+    }
+    store::replace_by_rename(&binary, &l.installed_bin(), |_| Ok(()))?;
+    ensure!(
+        store::sha256_file(&binary)? == store::sha256_file(&l.installed_bin())?,
+        "restored binary differs from the checkpoint"
+    );
+    let filters = agent_filters(prefix);
+    rsync(&jobs, agents, &filters, false)?;
+    rsync(&jobs, agents, &filters, true)?;
+    rsync(&stage.path().join("generations"), &l.dir, &[], false)?;
+    rsync(&stage.path().join("generations"), &l.dir, &[], true)?;
+    nucleus_core::restore_gate::open(&l.root, "first-install-return")?;
+    let started = deps.services.start_writers(&manifest.loaded)?;
+    println!(
+        "previous install restored and verified; started {}",
+        started.join(", ")
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deps::{DetachedLauncher, NoRestart, NoVerify, ProcessTable};
+
+    struct Silent;
+    impl crate::deps::Alerter for Silent {
+        fn alert(&self, _: &str, _: &str) {}
+    }
+
+    fn deps() -> Deps<'static> {
+        Deps {
+            verifier: &NoVerify,
+            services: &NoRestart,
+            alerter: &Silent,
+            launcher: &DetachedLauncher,
+            processes: &ProcessTable,
+        }
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_wal_stores_assets_and_jobs_and_refuses_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let agents = dir.path().join("agents");
+        let checkpoint = dir.path().join("checkpoint");
+        let l = Layout::new(&root, &root.join("generations"));
+        for path in [
+            root.join("memory"),
+            agents.clone(),
+            l.dir.clone(),
+            root.join("target/release"),
+            root.join("web"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(l.installed_bin(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(l.installed_bin(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("web/index.html"), "old web").unwrap();
+        fs::write(agents.join("dev.nucleus.whatsapp.plist"), "old job").unwrap();
+        fs::write(l.dir.join("state"), "old generations").unwrap();
+        let db_path = root.join("memory/unregistered-store");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE messages (body TEXT); INSERT INTO messages VALUES ('old')").unwrap();
+        let prior = previous_generation_state(&l, &checkpoint).unwrap();
+        capture(
+            &l,
+            &Request {
+                agents: agents.clone(),
+                prefix: "dev.nucleus".into(),
+                path: checkpoint.clone(),
+                external_stores: Vec::new(),
+            },
+            &[],
+            prior.path(),
+        )
+        .unwrap();
+        db.execute_batch(
+            "ALTER TABLE messages RENAME COLUMN body TO text; INSERT INTO messages VALUES ('new')",
+        )
+        .unwrap();
+        drop(db);
+        fs::write(l.installed_bin(), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(root.join("web/index.html"), "new web").unwrap();
+        fs::write(root.join("new-store"), "new").unwrap();
+        fs::write(agents.join("dev.nucleus.new.plist"), "new job").unwrap();
+        fs::write(l.dir.join("state"), "new generations").unwrap();
+        let archive = checkpoint.join("workspace.tar");
+        let saved = fs::read(&archive).unwrap();
+        fs::write(&archive, "broken archive").unwrap();
+        assert!(restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint).is_err());
+        assert!(root.join("new-store").exists());
+        assert!(!nucleus_core::restore_gate::path(&root).exists());
+        fs::write(&archive, saved).unwrap();
+        restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint).unwrap();
+        assert!(Command::new(l.installed_bin()).status().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(root.join("web/index.html")).unwrap(),
+            "old web"
+        );
+        assert_eq!(
+            fs::read_to_string(agents.join("dev.nucleus.whatsapp.plist")).unwrap(),
+            "old job"
+        );
+        assert_eq!(
+            fs::read_to_string(l.dir.join("state")).unwrap(),
+            "old generations"
+        );
+        assert!(!agents.join("dev.nucleus.new.plist").exists());
+        assert!(!root.join("new-store").exists());
+        let old = rusqlite::Connection::open(&db_path).unwrap();
+        let messages: String = old
+            .query_row("SELECT group_concat(body) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(messages, "old");
+    }
+
+    #[test]
+    #[ignore = "requires paths to the archived old executable and the built candidate"]
+    fn historical_executables_work_again_after_first_install_and_return() {
+        let old = PathBuf::from(std::env::var_os("NUCLEUS_CHECKPOINT_TEST_OLD").unwrap());
+        let candidate = PathBuf::from(std::env::var_os("NUCLEUS_CHECKPOINT_TEST_NEW").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let agents = dir.path().join("agents");
+        let home = dir.path().join("home");
+        let checkpoint = dir.path().join("checkpoint");
+        let l = Layout::new(&root, &root.join("generations"));
+        for d in [
+            root.join("memory"),
+            root.join("tier2"),
+            root.join("target/release"),
+            agents.clone(),
+            home.clone(),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(root.join("nucleus.toml.example"), "").unwrap();
+        let old_config = std::env::var_os("NUCLEUS_CHECKPOINT_TEST_CONFIG").unwrap();
+        fs::copy(old_config, root.join("nucleus.toml")).unwrap();
+        fs::copy(old, l.installed_bin()).unwrap();
+        let cli = |args: &[&str]| {
+            let result = Command::new(l.installed_bin())
+                .args(args)
+                .current_dir(&root)
+                .env("NUCLEUS_USER_NAME", "Operator")
+                .env("NUCLEUS_WORKSPACE_ROOT", &root)
+                .env("NUCLEUS_TIER2_DIR", root.join("tier2"))
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        cli(&["needs-me", "list"]);
+        cli(&["reminders", "list"]);
+        cli(&["work", "list"]);
+        let work = root.join("memory/work.db");
+        let db = rusqlite::Connection::open(&work).unwrap();
+        db.execute_batch("INSERT INTO events(id,source,external_id,kind,title,body,labels_json,state,raw_json,accepted,first_seen_at,last_seen_at)
+                          VALUES (1,'github','scratch-1','issue','Before work cutover','Review','[]','open','{}',1,'2026-10-31','2026-10-31');
+                          INSERT INTO items(id,event_id,repo,title,stage,created_at,updated_at)
+                          VALUES (7,1,'example/review','Before work cutover','queued','2026-10-31','2026-10-31')").unwrap();
+        drop(db);
+        assert!(cli(&["work", "list"]).contains("Before work cutover"));
+        let reminder = root.join("memory/reminders.db");
+        let db = rusqlite::Connection::open(&reminder).unwrap();
+        db.execute_batch("INSERT INTO reminders(id,body,title,cron,status,created_at)
+                          VALUES (91,'Before cutover','Before cutover','0 8 12 * *','active','2026-10-31')").unwrap();
+        drop(db);
+        let cfg = nucleus_core::config::load_generations(&root).unwrap();
+        let report = install::install(
+            &l,
+            &cfg,
+            &deps(),
+            &install::Args {
+                binary: candidate,
+                without_window: true,
+                manual_checkpoint: Some(Request {
+                    path: checkpoint.clone(),
+                    agents: agents.clone(),
+                    prefix: "dev.nucleus".into(),
+                    external_stores: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.window.is_none());
+        assert!(report.supervisor.is_ok(), "{:?}", report.supervisor);
+        fs::write(
+            root.join("nucleus.toml"),
+            include_str!("../../../nucleus.toml.example"),
+        )
+        .unwrap();
+        cli(&["needs-me", "list"]);
+        cli(&["reminders", "list"]);
+        let db = rusqlite::Connection::open(&reminder).unwrap();
+        db.execute_batch("UPDATE reminders SET title = 'After cutover' WHERE id = 91")
+            .unwrap();
+        drop(db);
+        assert!(cli(&["reminders", "list"]).contains("After cutover"));
+        assert!(cli(&["work", "list"]).contains("Before work cutover"));
+        let db = rusqlite::Connection::open(&work).unwrap();
+        db.execute_batch("UPDATE runs SET title = 'After work cutover' WHERE id = 7")
+            .unwrap();
+        drop(db);
+        assert!(cli(&["work", "list"]).contains("After work cutover"));
+        restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint).unwrap();
+        cli(&["needs-me", "list"]);
+        let out = cli(&["reminders", "list"]);
+        assert!(
+            out.contains("Before cutover") && !out.contains("After cutover"),
+            "{out}"
+        );
+        let out = cli(&["work", "list"]);
+        assert!(
+            out.contains("Before work cutover") && !out.contains("After work cutover"),
+            "{out}"
+        );
+    }
+}

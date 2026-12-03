@@ -75,6 +75,8 @@ pub struct Args {
     /// `NUCLEUS_INSTALL_WITHOUT_WINDOW=1`). Without it such an install is
     /// refused (review r3 H1).
     pub without_window: bool,
+    /// Full return checkpoint for a standalone Mac cutover.
+    pub manual_checkpoint: Option<crate::checkpoint::Request>,
     /// F-L: on the swarm's primary, go on although the rollback target's
     /// supervisor does not renew the jobs beat, so the role moves to another
     /// node for the window (`--move-role`).
@@ -208,6 +210,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         txn::Recovered::Nothing => {}
         other => eprintln!("completed an interrupted transaction first: {other:?}"),
     }
+    let prior_generations = args.manual_checkpoint.as_ref()
+        .map(|request| crate::checkpoint::previous_generation_state(l, &request.path))
+        .transpose()?;
     claim_directory(l)?;
     let mut state = store::load_state(l)?;
     let window = store::load_window(l)?;
@@ -232,9 +237,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         if store::load_record(l, p)?.sha256 == sha {
             // F-A2: nothing is installed, but the node still gets a working
             // window supervisor (the first install of an adopted binary).
-            if let Err(e) = ensure_supervisor(l) {
-                eprintln!("preparing the window supervisor failed: {e:#}");
-            }
+            let supervisor = ensure_supervisor(l).map_err(|e| format!("{e:#}"));
             return Ok(Report {
                 unchanged: true,
                 generation: p,
@@ -248,7 +251,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                 stopped: Vec::new(),
                 started: Ok(Vec::new()),
                 task_workers: Vec::new(),
-                supervisor: Ok(()),
+                supervisor,
                 reserve: Ok(()),
             });
         }
@@ -412,7 +415,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     // snapshots, the binary and the migrations. The list goes into the
     // journal before the first job is stopped, so a crash at any later
     // point starts them again.
-    let stopped = match deps.services.writers(&l.installed_bin()) {
+    let writer_jobs = if args.manual_checkpoint.is_some() {
+        deps.services.checkpoint_jobs(&l.installed_bin())
+    } else {
+        deps.services.writers(&l.installed_bin())
+    };
+    let stopped = match writer_jobs {
         Ok(v) => v,
         Err(e) => {
             undo(l);
@@ -451,11 +459,15 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             return Err(e.context("reading the task workers; the installed binary is unchanged"));
         }
     };
+    if args.manual_checkpoint.is_some() && !workers.is_empty() {
+        undo(l);
+        bail!("first-install checkpoint requires all task workers to finish before installation");
+    }
     let task_workers: Vec<String> = workers.iter().map(|(id, p)| format!("task {id}: {p}")).collect();
     let mut exempt = vec![installer.clone()];
     exempt.extend(workers.iter().map(|(_, p)| p.gate_proc()));
     let txn_id = format!("i-{n}");
-    let mut it = InstallTxn {
+    let it = InstallTxn {
         generation: n,
         previous,
         state_after: state_after.clone(),
@@ -550,6 +562,11 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             .map_err(|e| format!("{e:#}"))
             .and_then(|files| crate::protocol::target_accepts(l, tg, &files));
         match accepted {
+            _ if args.manual_checkpoint.is_some() => {
+                let why = "manual first-install checkpoint selected; old jobs remain stopped until the selected jobs are installed";
+                w.close(Status::Abandoned, w.started_at, why);
+                no_window = Some(why.into());
+            }
             Ok(()) => {
                 if let Err(e) = crate::rollback::prepare_supervisor(l, tg) {
                     return Err(fail(e.context("preparing the window supervisor"), &it));
@@ -574,6 +591,21 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         no_window = Some("this is the first generation; there is nothing to roll back to".to_string());
     }
 
+    let _checkpoint_supervisor_lock = if args.manual_checkpoint.is_some() {
+        match store::FileLock::try_acquire(&l.supervisor_lock()) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return Err(fail(anyhow::anyhow!("a supervisor is still running; nothing was installed"), &it)),
+            Err(e) => return Err(fail(e, &it)),
+        }
+    } else {
+        None
+    };
+    if let (Some(checkpoint), Some(prior)) = (&args.manual_checkpoint, &prior_generations) {
+        if let Err(e) = crate::checkpoint::capture(l, checkpoint, &stopped, prior.path()) {
+            return Err(fail(e.context("verified first-install checkpoint could not be created"), &it));
+        }
+    }
+
     // Fix round H3: the process table again, immediately before the
     // journal moves to applying and the binary moves.
     if let Err(e) = interrupt::check().and_then(|()| no_new_process(l, deps, &exempt, "before the binary moves")) {
@@ -581,13 +613,20 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
 
     // The journal moves to its applying phase, then the steps.
-    it.window = window_rec;
-    it.phase = InstallPhase::Applying;
-    t.op = Op::Install(Box::new(it.clone()));
+    let mut applying = it.clone();
+    applying.window = window_rec;
+    applying.phase = InstallPhase::Applying;
+    if args.manual_checkpoint.is_some() {
+        // The cutover changes runtime assets and authorizes reminders before
+        // the selected new jobs are bootstrapped. The old loaded set is in
+        // the verified checkpoint and is used only by return or preparation failure.
+        applying.stopped.clear();
+    }
+    t.op = Op::Install(Box::new(applying.clone()));
     if let Err(e) = txn::save(l, &t) {
         return Err(fail(e.context("writing the install journal"), &it));
     }
-    let resumed = match resume(l, deps, &t, &it) {
+    let resumed = match resume(l, deps, &t, &applying) {
         Ok(r) => r,
         Err(e) => {
             if e.downcast_ref::<NotMoved>().is_some() {
@@ -631,9 +670,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
     // F-A2: an install without a window (the first one) leaves a working
     // supervisor too; one with a window prepared it above.
-    if let Err(e) = ensure_supervisor(l) {
-        eprintln!("preparing the window supervisor failed: {e:#}");
-    }
+    let supervisor_ready = ensure_supervisor(l).map_err(|e| format!("preparing the supervisor: {e:#}"));
     if let (Err(e), Some(w)) = (&reserve_result, &new_window) {
         deps.alerter.alert(
             &format!("{}:reserve", w.id),
@@ -647,10 +684,10 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     // The resident jobs are not restarted here: every loaded writer job was
     // stopped and started again from the journal, so each runs the new file
     // once (a second start would count twice in the window's service check).
-    let supervisor = match &new_window {
+    let supervisor = supervisor_ready.and_then(|()| match &new_window {
         Some(_) => deps.launcher.start_supervisor(&l.supervisor_bin(), l).map_err(|e| format!("{e:#}")),
         None => Ok(()),
-    };
+    });
     Ok(Report {
         unchanged: false,
         generation: n,
@@ -903,30 +940,47 @@ pub fn primary_decision(
     }
 }
 
-/// F-A2 (takeover acceptance preparation): when `supervisor/nucleus` is
-/// missing, use the first compatible binary from the known-good and
-/// installed generations. The
-/// job `generations-supervisor` exits 0 without the file, so without this a
-/// node whose first install had no rollback target (the first generation,
-/// or a build identical to an adopted binary) never ran its supervisor and
-/// never wrote the swarm's "own jobs" beat. An existing file is never
-/// replaced here: during a window it is the rollback target's.
+/// Keep a protocol-compatible supervisor, preferring the known-good
+/// generation when a replacement is needed.
 pub fn ensure_supervisor(l: &Layout) -> Result<()> {
-    if l.supervisor_bin().exists() {
+    if binary_speaks_protocol(l, &l.supervisor_bin()) {
         return Ok(());
     }
     let state = store::load_state(l)?;
     let Some(g) = [state.known_good, state.installed.filter(|g| Some(*g) != state.known_good)]
-        .into_iter().flatten().find(|&g| speaks_protocol(l, g)) else { return Ok(()) };
+        .into_iter().flatten().find(|&g| speaks_protocol(l, g)) else {
+        bail!("no generation provides supervisor protocol {}", store::PROTOCOL);
+    };
     if let Some(dir) = l.supervisor_bin().parent() {
         std::fs::create_dir_all(dir)?;
     }
-    crate::rollback::prepare_supervisor(l, g)
+    crate::rollback::prepare_supervisor(l, g)?;
+    anyhow::ensure!(binary_speaks_protocol(l, &l.supervisor_bin()), "the installed supervisor does not answer protocol {}", store::PROTOCOL);
+    Ok(())
 }
 
 pub(crate) fn speaks_protocol(l: &Layout, target: u64) -> bool {
-    run_with_timeout(&l.gen_bin(target), &["generations".into(), "protocol".into()], &l.root, Duration::from_secs(10))
+    binary_speaks_protocol(l, &l.gen_bin(target))
+}
+
+fn binary_speaks_protocol(l: &Layout, path: &Path) -> bool {
+    run_with_timeout(path, &["generations".into(), "protocol".into()], &l.root, Duration::from_secs(10))
         .is_ok_and(|o| o.ok && o.stdout.trim() == store::PROTOCOL.to_string())
+}
+
+#[cfg(test)]
+mod supervisor_readiness_tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_supervisor_without_the_protocol_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Layout::new(dir.path(), dir.path());
+        let path = l.supervisor_bin();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "stale supervisor").unwrap();
+        assert!(ensure_supervisor(&l).unwrap_err().to_string().contains("supervisor protocol"));
+    }
 }
 
 /// Processes of the installed binary were still running when the install's

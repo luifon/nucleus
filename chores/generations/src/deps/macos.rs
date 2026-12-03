@@ -298,6 +298,32 @@ impl Services for LaunchdServices {
             .collect())
     }
 
+    fn checkpoint_jobs(&self, _: &Path) -> Result<Vec<String>> {
+        let listed = Command::new("launchctl").arg("list").output()?;
+        if !listed.status.success() {
+            bail!("could not list the current launchd session");
+        }
+        let prefix = format!("{}.", self.prefix);
+        let mut labels = Vec::new();
+        for line in String::from_utf8(listed.stdout)?.lines() {
+            let Some(label) = line.split_whitespace().nth(2) else { continue };
+            if !label.starts_with(&prefix) {
+                continue;
+            }
+            self.check_own(&[label.to_owned()])?;
+            let path = self.agents_dir.join(format!("{label}.plist"));
+            let report = Self::print(label).with_context(|| format!("cannot inspect {label}"))?;
+            if !std::fs::symlink_metadata(&path)?.file_type().is_file()
+                || !report.lines().any(|line| line.trim() == format!("path = {}", path.display()))
+            {
+                bail!("loaded job {label} does not identify the regular file {}", path.display());
+            }
+            labels.push(label.to_owned());
+        }
+        labels.sort();
+        Ok(labels)
+    }
+
     fn stop_writers(&self, labels: &[String]) -> Result<()> {
         self.check_own(labels)?;
         for label in labels {

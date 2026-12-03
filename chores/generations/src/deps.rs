@@ -69,6 +69,11 @@ pub trait Services: Send + Sync {
     /// any of them (review H2).
     fn writers(&self, installed_bin: &Path) -> Result<Vec<String>>;
 
+    /// Loaded jobs to include in a whole-workspace cutover checkpoint.
+    fn checkpoint_jobs(&self, installed_bin: &Path) -> Result<Vec<String>> {
+        self.writers(installed_bin)
+    }
+
     /// Stop the jobs in `labels` that are loaded and wait until none of
     /// them is. A job already unloaded counts as stopped. On failure nothing
     /// is started again here: the journal holds the list, and the caller
