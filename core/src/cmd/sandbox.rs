@@ -156,6 +156,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             };
             if as_if_enabled {
                 sb.config.enabled = true;
+                sb.config.interactive_enabled = true;
+            }
+            if !p.is_bot() && !sb.config.interactive_enabled && !session {
+                println!("{{}}");
+                return Ok(());
             }
             if session {
                 let root = crate::session_settings::instance_root(&ws);

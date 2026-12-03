@@ -42,6 +42,22 @@ fn scratch() -> Scratch {
     }
 }
 
+#[test]
+fn large_only_passes_small_deletes_and_escalates_over_twenty() {
+    let s = scratch();
+    s.file("small", "fixture");
+    for n in 0..21 {
+        s.file(&format!("large/{n}"), "fixture");
+    }
+    let config = toml::from_str("large_only = true").unwrap();
+    let policy = Policy::for_session(&s.work, &s.home, Ok(config));
+    let decide = |command| guard::decide_with(&Input {
+        command, cwd: &s.work, home: &s.home, session_id: Some("test"), state_dir: &s.state,
+    }, &policy, &no_docker());
+    assert!(matches!(decide("rm small"), Decision::Pass));
+    assert!(matches!(decide("rm large/*"), Decision::Deny(text) if text.contains("more than 20")));
+}
+
 fn no_docker() -> Ctx {
     Ctx {
         docker: Err("no daemon in tests".into()),

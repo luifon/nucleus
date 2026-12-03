@@ -189,6 +189,8 @@ impl ExtraWrite {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
+    /// Render an interactive profile for the operator's own sessions.
+    pub interactive_enabled: bool,
     /// Nucleus sessions run sandboxed with their profile's lists. Off by
     /// default; while off they are started with `sandbox.enabled: false`.
     pub enabled: bool,
@@ -242,6 +244,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            interactive_enabled: true,
             swarm_build_domains: Vec::new(),
             fail_if_unavailable: true,
             allow_unsandboxed_commands: false,
@@ -961,7 +964,12 @@ impl Sandbox {
     fn sandbox_value(&self, profile: WriteProfile) -> serde_json::Value {
         let secret_dirs: Vec<_> = self.paths.iter().flat_map(|paths| paths.secret_dirs.iter()).map(|dir| path_str(dir)).collect();
         let protect_secrets = profile.is_bot() && !secret_dirs.is_empty();
-        let on = self.paths.is_some() && (!profile.is_bot() || self.config.enabled || protect_secrets);
+        let enabled = if profile.is_bot() {
+            self.config.enabled || protect_secrets
+        } else {
+            self.config.interactive_enabled
+        };
+        let on = self.paths.is_some() && enabled;
         if !on {
             return serde_json::json!({ "sandbox": { "enabled": false } });
         }

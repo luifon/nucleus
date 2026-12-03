@@ -2430,6 +2430,20 @@ fn default_reminder_channels() -> Vec<String> {
     vec!["discord-home".to_string()]
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalHookScope {
+    #[default]
+    Standard,
+    PushAndSharedMail,
+}
+
+impl ApprovalHookScope {
+    pub fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 /// "Ask me first" approvals (ADR-040). The `PreToolUse` hook holds the
 /// actions in ADR-040 §1 until the operator answers. `enabled = false` lets
 /// every tool call pass the hook (ADR-003's two levels only).
@@ -2437,6 +2451,9 @@ fn default_reminder_channels() -> Vec<String> {
 #[serde(default)]
 pub struct ApprovalsConfig {
     pub enabled: bool,
+    pub hook_scope: ApprovalHookScope,
+    /// Addresses representing a distribution list or shared mailbox.
+    pub shared_mail_addresses: Vec<String>,
     /// An approval allows the exact action once, within this many minutes.
     pub grant_minutes: u32,
     /// A request from background work (bots, reminder fires, tasks,
@@ -2470,6 +2487,8 @@ impl Default for ApprovalsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            hook_scope: ApprovalHookScope::Standard,
+            shared_mail_addresses: Vec::new(),
             grant_minutes: 10,
             background_expiry_minutes: 30,
             chat_whatsapp_after_minutes: 10,

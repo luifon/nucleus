@@ -146,6 +146,17 @@ fn nucleus_sessions_stay_off_until_the_switch_is_on() {
 }
 
 #[test]
+fn write_sandbox_can_be_limited_to_nucleus_sessions() {
+    let f = fixture();
+    let sb = sandbox(&f, toml::from_str("enabled = true\ninteractive_enabled = false\nuser_fallback = false").unwrap());
+    assert_eq!(sb.settings_value(WriteProfile::Interactive)["sandbox"]["enabled"], false);
+    assert!(sb.user_fallback_value().is_none());
+    for profile in [WriteProfile::Utility, WriteProfile::Agentic, WriteProfile::Code, WriteProfile::NoBash] {
+        assert_eq!(sb.settings_value(profile)["sandbox"]["enabled"], true);
+    }
+}
+
+#[test]
 fn without_a_configuration_every_profile_is_off() {
     let sb = Sandbox::default();
     for p in WriteProfile::ALL {

@@ -177,6 +177,12 @@ pub fn verify(domain: &str, data: &str, given: Option<&str>) -> Result<bool> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedSettings {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "crate::config::ApprovalHookScope::is_standard")]
+    pub hook_scope: crate::config::ApprovalHookScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_mail_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_reads: Option<crate::config::DashboardReads>,
     pub grant_minutes: u32,
     pub background_expiry_minutes: u32,
     pub chat_whatsapp_after_minutes: u32,
@@ -211,6 +217,9 @@ impl SealedSettings {
         emails.dedup();
         SealedSettings {
             enabled: cfg.enabled,
+            hook_scope: cfg.hook_scope,
+            shared_mail_addresses: cfg.shared_mail_addresses.clone(),
+            dashboard_reads: Some(cfg.dashboard.reads),
             grant_minutes: cfg.grant_minutes,
             background_expiry_minutes: cfg.background_expiry_minutes,
             chat_whatsapp_after_minutes: cfg.chat_whatsapp_after_minutes,
@@ -228,6 +237,11 @@ impl SealedSettings {
 
     fn apply(&self, cfg: &mut crate::config::ApprovalsConfig) {
         cfg.enabled = self.enabled;
+        cfg.hook_scope = self.hook_scope;
+        cfg.shared_mail_addresses.clone_from(&self.shared_mail_addresses);
+        if let Some(reads) = self.dashboard_reads {
+            cfg.dashboard.reads = reads;
+        }
         cfg.grant_minutes = self.grant_minutes;
         cfg.background_expiry_minutes = self.background_expiry_minutes;
         cfg.chat_whatsapp_after_minutes = self.chat_whatsapp_after_minutes;

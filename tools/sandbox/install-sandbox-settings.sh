@@ -119,7 +119,7 @@ fi
 # (ADR-049 S3 fix round, DA-1 (b): `permissions.deny`, only `Read(...)`
 # entries). Anything else is refused.
 valid='
-  (keys == ["sandbox"] or keys == ["permissions", "sandbox"])
+  . == {} or ((keys == ["sandbox"] or keys == ["permissions", "sandbox"])
   and ((has("permissions") | not) or ((.permissions | keys == ["deny"])
     and (.permissions.deny | type == "array" and all(type == "string" and startswith("Read(")))))
   and (.sandbox | keys == ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
@@ -127,7 +127,7 @@ valid='
   and (.sandbox.allowUnsandboxedCommands | type == "boolean")
   and (.sandbox.filesystem | keys == ["allowWrite", "denyWrite"])
   and (.sandbox.filesystem.allowWrite | type == "array" and all(type == "string"))
-  and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string"))'
+  and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string")))'
 
 # The fallback: {} (off) or exactly these keys, the sandbox on,
 # failIfUnavailable on, allowUnsandboxedCommands off (review L4) and a
@@ -250,7 +250,7 @@ fi
 
 # 2. The interactive settings file (only this installer writes it, under the
 # same lock).
-if [ "$uninstall" -eq 1 ]; then
+if [ "$uninstall" -eq 1 ] || [ "$generated" = "{}" ]; then
   if [ -e "$interactive" ]; then
     rm -f "$interactive"
     echo "interactive: removed $interactive; new sessions start without the sandbox"

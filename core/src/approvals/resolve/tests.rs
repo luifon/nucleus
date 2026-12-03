@@ -39,6 +39,22 @@ fn repo() -> tempfile::TempDir {
 }
 
 #[test]
+fn a_narrow_hook_holds_pushes_and_shared_mail() {
+    let d = repo();
+    let mut config = cfg();
+    config.hook_scope = crate::config::ApprovalHookScope::PushAndSharedMail;
+    config.shared_mail_addresses = vec!["list@example.invalid".into()];
+    let env = env(&config, d.path(), None);
+    let mail = "mcp__claude_ai_Mail__send_message";
+    for to in [json!("LIST@example.invalid"), json!(["a@example.invalid", "b@example.invalid"])] {
+        assert!(matches!(resolve(mail, &json!({"to": to, "body": "hello"}), &env), Resolution::Action(_)));
+    }
+    assert_eq!(resolve(mail, &json!({"to": "a@example.invalid", "body": "hello"}), &env), Resolution::NotInScope);
+    assert_eq!(resolve("mcp__claude_ai_Mail__batch_delete", &json!({"ids": (0..20).map(|n| n.to_string()).collect::<Vec<_>>()}), &env), Resolution::NotInScope);
+    assert!(matches!(resolve("Bash", &bash("git push origin main"), &env), Resolution::Action(_)));
+}
+
+#[test]
 fn out_of_scope_calls_pass() {
     let c = cfg();
     let d = tempfile::tempdir().unwrap();

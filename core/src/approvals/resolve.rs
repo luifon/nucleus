@@ -193,6 +193,29 @@ fn is_browser(server: &str, name: &str) -> bool {
     server.contains("playwright") || server.contains("browser") || server.contains("chrome") || name.starts_with("browser_")
 }
 
+fn in_hook_scope(resolution: Resolution, env: &Env<'_>) -> Resolution {
+    if env.cfg.hook_scope.is_standard() {
+        return resolution;
+    }
+    match &resolution {
+        Resolution::Action(action) if action.kind == ActionKind::GitPush => resolution,
+        Resolution::Action(action) if action.kind == ActionKind::EmailSend => {
+            let recipients: std::collections::BTreeSet<_> =
+                action.destinations.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+            if recipients.len() > 1 || env.cfg.shared_mail_addresses.iter()
+                .any(|address| recipients.contains(&address.trim().to_ascii_lowercase()))
+            {
+                resolution
+            } else {
+                Resolution::NotInScope
+            }
+        }
+        // A recipient list that the hook cannot resolve could be shared.
+        Resolution::Unresolvable { kind: ActionKind::GitPush | ActionKind::EmailSend, .. } => resolution,
+        _ => Resolution::NotInScope,
+    }
+}
+
 pub fn resolve(tool: &str, input: &serde_json::Value, env: &Env<'_>) -> Resolution {
     if let Some(cmd) = command_of(tool, input) {
         return resolve_bash(cmd, env);
@@ -201,13 +224,13 @@ pub fn resolve(tool: &str, input: &serde_json::Value, env: &Env<'_>) -> Resoluti
     let server = server.to_ascii_lowercase();
     let name = name.to_ascii_lowercase();
     if server.contains("mail") {
-        return resolve_mail_tool(&name, input, env);
+        return in_hook_scope(resolve_mail_tool(&name, input, env), env);
     }
     if server.contains("calendar") || name.contains("calendar") {
-        return resolve_calendar(&name, input, env);
+        return in_hook_scope(resolve_calendar(&name, input, env), env);
     }
     if is_browser(&server, &name) {
-        return resolve_browser(&name, input, env);
+        return in_hook_scope(resolve_browser(&name, input, env), env);
     }
     Resolution::NotInScope
 }
@@ -747,7 +770,7 @@ fn resolve_bash(command: &str, env: &Env<'_>) -> Resolution {
             "osascript" => resolve_osascript(argv, c, &dir, analysis.single),
             _ => Resolution::NotInScope,
         };
-        match r {
+        match in_hook_scope(r, env) {
             Resolution::NotInScope => {}
             Resolution::Action(a) => found.push(a),
             u @ Resolution::Unresolvable { .. } => return u,

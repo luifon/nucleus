@@ -167,6 +167,9 @@ fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
     if items.is_empty() && unlisted.is_empty() {
         return Decision::Pass;
     }
+    if policy.large_only && !unlisted.is_empty() {
+        return Decision::Deny(format!("Delete guard could not count this deletion: {}. Rewrite it as a command whose targets can be listed.", unlisted.join("; ")));
+    }
     let lines: Vec<String> = items.iter().map(|i| i.line.clone()).collect();
     let mhash = manifest_hash(&lines);
     let cases = policy.cases(&items, &unlisted);
@@ -189,6 +192,9 @@ fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
                 Decision::Deny(escalated_text(&why, &cases, &lines, input.home))
             }
         };
+    }
+    if policy.large_only {
+        return Decision::Pass;
     }
     let Some(session) = input.session_id.filter(|s| !s.is_empty()) else {
         return Decision::Deny(format!(

@@ -33,6 +33,8 @@ pub struct Config {
     #[serde(default)]
     pub protected: Vec<String>,
     #[serde(default)]
+    pub large_only: bool,
+    #[serde(default)]
     pub allowed: Vec<String>,
     /// The ADR-040 request command; without it nothing is granted.
     #[serde(default)]
@@ -66,6 +68,7 @@ fn expand_home(s: &str, home: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub allowed: Vec<PathBuf>,
+    pub large_only: bool,
     pub protected: Vec<PathBuf>,
     /// `Err` when the machine has no valid configuration: every delete then
     /// goes to the operator.
@@ -82,9 +85,11 @@ impl Policy {
             words::canonical_prefix(Path::new("/tmp")),
         ];
         let mut protected = vec![words::canonical_prefix(home)];
+        let mut large_only = false;
         let mut approvals = Err("the configuration has no [approvals] table".to_string());
         let configured = match config {
             Ok(c) => {
+                large_only = c.large_only;
                 if let Some(a) = &c.approvals {
                     approvals = Ok(crate::approval::ApprovalsLink {
                         program: expand_home(&a.program, home).to_string_lossy().into_owned(),
@@ -110,6 +115,7 @@ impl Policy {
         };
         Policy {
             allowed,
+            large_only,
             protected,
             configured,
             approvals,
@@ -124,6 +130,9 @@ impl Policy {
         }
         if items.len() > MAX_ITEMS {
             cases.push(Case::TooMany(items.len()));
+        }
+        if self.large_only {
+            return cases;
         }
         let mut outside = Vec::new();
         let mut protected = Vec::new();

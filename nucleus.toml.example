@@ -746,6 +746,13 @@ max_runtime_hours = 12
 # A request from your own interactive session also goes to WhatsApp after
 # this many minutes without an answer in its chat.
 # chat_whatsapp_after_minutes = 10
+# Optional narrow hook policy. This holds git push and mail sent to multiple
+# recipients or to an address listed as a shared mailbox/distribution list.
+# hook_scope = "push_and_shared_mail"
+# shared_mail_addresses = ["team@example.invalid"]
+# For large-only deletion prompts, set large_only = true in the separate
+# ~/.config/nucleus/delete-guard.toml file, above its [approvals] table.
+
 # One mail tool call moving or deleting at least this many messages.
 # bulk_mail_threshold = 10
 # Origins whose form submissions need your approval. They name the services
@@ -1073,6 +1080,9 @@ fail_if_unavailable = true
 # Nucleus sessions; must stay false: true (a blocked command may run outside
 # the sandbox) is refused.
 allow_unsandboxed_commands = false
+# To sandbox only sessions started by Nucleus, set enabled = true,
+# interactive_enabled = false and user_fallback = false.
+# interactive_enabled = true
 # The operator's interactive sessions (during the first week of ADR-041 §3
 # the retry outside the sandbox stays allowed).
 interactive_allow_unsandboxed_commands = true
