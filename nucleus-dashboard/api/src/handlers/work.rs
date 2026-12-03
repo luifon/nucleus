@@ -84,8 +84,6 @@ pub const PREFIX: &str = "/work/api";
 pub fn router(state: Arc<WorkState>) -> Router {
     use crate::route_policy::{Method::{Get, Post}, Routes};
     Routes::new(PREFIX, state.gate.clone())
-        // Side effect (review DG-10): both rename a legacy work database
-        // once (`adopt_legacy_db`), a one-time change of no content.
         .read(Get, "/list", list)
         .read(Get, "/detail", detail)
         .act(Post, "/reply", reply)
@@ -417,15 +415,10 @@ struct WorkRunReq {
 // ─── handlers ──────────────────────────────────────────────────────────────
 
 async fn read_pool(s: &WorkState) -> Option<sqlx::SqlitePool> {
-    // Work off, or never run: nothing to show (and nothing is created). A
-    // database still under its pre-rename name is renamed first.
-    if s.work.enabled {
-        let _ = store::adopt_legacy_db(&s.workspace_root);
-    }
-    if !s.work.enabled || !s.workspace_root.join(nucleus_core::work::WORK_DB_PATH).exists() {
+    if !s.work.enabled {
         return None;
     }
-    let pool = store::open_read_only(&s.workspace_root).await.ok()?;
+    let pool = store::open_existing_read_only(&s.workspace_root).await.ok()??;
     // An empty or half-created database (a writer is migrating it) reads as
     // "nothing yet", not as an error.
     store::schema_ready(&pool).await.then_some(pool)
@@ -1010,6 +1003,17 @@ mod tests {
         let Json(l) = list(State(state(dir.path())), Query(ListQ { all: Some(true) })).await.unwrap();
         assert!(l.is_empty());
         assert!(detail(State(state(dir.path())), Query(DetailQ { id: 1 })).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reading_work_does_not_adopt_the_legacy_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("memory/intake.db");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"").unwrap();
+        let _ = list(State(enabled_state(dir.path())), Query(ListQ { all: Some(true) })).await.unwrap();
+        assert!(legacy.exists());
+        assert!(!dir.path().join(nucleus_core::work::WORK_DB_PATH).exists());
     }
 
     #[tokio::test]

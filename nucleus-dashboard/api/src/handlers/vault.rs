@@ -27,7 +27,7 @@
 //! are both enabled.
 //!
 //! This process never writes `memory/vault_index.db` (ADR-020): before a
-//! search it brings the index up to date by running the index writer,
+//! confirmed search it can bring the index up to date by running the index writer,
 //! `nucleus vault-search --reindex`, as a subprocess, then reads the index
 //! read-only. [`IndexRefresh`] runs the vault watermark walk and that
 //! subprocess as one refresh at a time, shared by every search that
@@ -35,7 +35,7 @@
 //! the subprocess while the index is known to be current.
 
 use axum::{
-    extract::{Query, State},
+    extract::{Extension, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
     Router,
@@ -298,8 +298,7 @@ pub fn router(state: Arc<VaultState>, gate: Arc<super::operator_gate::OperatorGa
         .read(Get, "/recent", list_recent)
         .read(Get, "/file", get_file)
         .read(Get, "/buckets", list_buckets)
-        // Side effect (review DG-10): runs the reindex subprocess, which
-        // rewrites the search index (data derived from the vault).
+        // Refresh requires the short operator unlock.
         .read(Get, "/search", search)
         .finish()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), sync_guard));
@@ -365,16 +364,22 @@ struct SearchQ {
     limit: Option<i64>,
 }
 
-async fn search(State(s): State<Arc<VaultState>>, Query(q): Query<SearchQ>) -> Result<Response, VaultError> {
+async fn search(
+    State(s): State<Arc<VaultState>>,
+    confirmed: Option<Extension<super::operator_gate::ConfirmedRead>>,
+    Query(q): Query<SearchQ>,
+) -> Result<Response, VaultError> {
     let Some(vs) = &s.search else {
         return Err(VaultError::Unavailable("vault index is not available".into()));
     };
     // Fail closed before any work when the rules cannot be read.
     s.rules()?;
-    vs.refresh.ensure_current().await.map_err(|e| match e {
-        RefreshError::Busy => VaultError::Unavailable("the vault index is being updated; try again shortly".into()),
-        RefreshError::Failed => VaultError::Unavailable("updating the vault index failed".into()),
-    })?;
+    if confirmed.is_some() {
+        vs.refresh.ensure_current().await.map_err(|e| match e {
+            RefreshError::Busy => VaultError::Unavailable("the vault index is being updated; try again shortly".into()),
+            RefreshError::Failed => VaultError::Unavailable("updating the vault index failed".into()),
+        })?;
+    }
     // Rules loaded after the update: at least as new as the ones it used.
     let ex = s.rules()?;
     let Some(pool) = index::open_read_only_at(&vs.index_db)
@@ -730,6 +735,16 @@ mod tests {
         fresh_for: Duration,
         max_wait: Duration,
     ) -> (Router, PathBuf, PathBuf, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
+        app_with_gate(tmp, delay, fresh_for, max_wait, crate::handlers::operator_gate::OperatorGate::open_for_tests())
+    }
+
+    fn app_with_gate(
+        tmp: &Path,
+        delay: Duration,
+        fresh_for: Duration,
+        max_wait: Duration,
+        gate: crate::handlers::operator_gate::OperatorGate,
+    ) -> (Router, PathBuf, PathBuf, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
         let root = tmp.join("vault");
         let ws = tmp.join("ws");
         for (rel, text) in [
@@ -771,7 +786,22 @@ mod tests {
             check_db: tmp.join("check.db"),
             bucket_verdicts: Default::default(),
         });
-        (router(state, Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests())), root, ws, started, walks)
+        (router(state, Arc::new(gate)), root, ws, started, walks)
+    }
+
+    #[tokio::test]
+    async fn open_search_serves_existing_results_without_refreshing_the_index() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = crate::handlers::operator_gate::OperatorGate::new(nucleus_core::config::ApprovalsDashboardConfig {
+            reads: nucleus_core::config::DashboardReads::Open,
+            ..Default::default()
+        });
+        let (app, _, _, updates, walks) = app_with_gate(tmp.path(), Duration::ZERO, Duration::ZERO, Duration::from_secs(1), gate);
+        assert_eq!(get_json(&app, "/search?q=rocket").await.0, StatusCode::OK);
+        assert_eq!(walks.load(Ordering::SeqCst), 0);
+        assert_eq!(updates.load(Ordering::SeqCst), 0);
+        assert!(!tmp.path().join("idx.db").exists());
     }
 
     #[tokio::test]

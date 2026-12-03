@@ -54,6 +54,14 @@ impl ChatState {
             None => nucleus_core::db::open(&self.db_path).await,
         }
     }
+    async fn read_pool(&self) -> anyhow::Result<Option<SqlitePool>> {
+        match &self.pool {
+            Some(pool) => Ok(Some(pool.clone())),
+            None if self.db_path.try_exists()? => Ok(Some(nucleus_core::db::open_read_only(&self.db_path).await?)),
+            None => Ok(None),
+        }
+    }
+
 }
 
 /// Work the server runs for a chat in tasks of its own: one turn and one
@@ -273,13 +281,14 @@ pub struct MessageRow {
 }
 
 async fn list_chats(State(s): State<Arc<ChatState>>) -> Result<Json<Vec<ChatRow>>, ChatError> {
+    let Some(pool) = s.read_pool().await? else { return Ok(Json(Vec::new())); };
     let rows: Vec<ChatRow> = sqlx::query_as::<_, ChatRow>(
         "SELECT id, title, claude_session_id, created_at, last_active
            FROM obsidian_chats
           ORDER BY last_active DESC
           LIMIT 100",
     )
-    .fetch_all(&s.connection_pool().await?)
+    .fetch_all(&pool)
     .await?;
     Ok(Json(rows))
 }
@@ -318,7 +327,7 @@ async fn get_chat(
     Path(id): Path<String>,
 ) -> Result<Json<ChatDetail>, ChatError> {
     let _gate = s.commit_gate.read().await;
-    let pool = s.connection_pool().await?;
+    let pool = s.read_pool().await?.ok_or(ChatError::NotFound)?;
     let (turn, titling) = s.background.snapshot(&id);
     let chat: Option<ChatRow> = sqlx::query_as::<_, ChatRow>(
         "SELECT id, title, claude_session_id, created_at, last_active

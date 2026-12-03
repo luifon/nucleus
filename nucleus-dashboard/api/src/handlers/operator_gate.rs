@@ -624,16 +624,25 @@ pub async fn primary_only(
         .into_response()
 }
 
+/// A read that also carries this browser's short operator unlock.
+#[derive(Clone, Copy)]
+pub struct ConfirmedRead;
+
 /// Apply the configured read policy. Device mode accepts the device
 /// cookie or the short unlock.
 pub async fn require_device(
     axum::extract::State(gate): axum::extract::State<std::sync::Arc<OperatorGate>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     match gate.check_read(req.headers()) {
-        Ok(()) => next.run(req).await,
+        Ok(()) => {
+            if gate.check(req.headers()).is_ok() {
+                req.extensions_mut().insert(ConfirmedRead);
+            }
+            next.run(req).await
+        }
         Err(e) => e.into_response(),
     }
 }

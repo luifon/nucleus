@@ -63,14 +63,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // Vite build output. In dev, the Vite dev server runs separately and
     // proxies /api/* to this server; the ServeDir below is only used in
     // production-style serving from one origin.
-    let web_dist: PathBuf = std::env::var("NUCLEUS_DASHBOARD_WEB_DIST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .map(|p| p.join("web/dist"))
-                .unwrap_or_else(|| PathBuf::from("web/dist"))
-        });
+    let web_dist: PathBuf = match std::env::var_os("NUCLEUS_DASHBOARD_WEB_DIST") {
+        Some(dir) => PathBuf::from(dir),
+        None => settings.workspace_root()?.join("nucleus-dashboard/web/dist"),
+    };
     let app = build_app(&settings, &web_dist, true).await?;
 
     let port = settings.ports.nucleus_dashboard;

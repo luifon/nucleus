@@ -17,7 +17,7 @@ use sqlx::SqlitePool;
 use std::{path::PathBuf, sync::Arc};
 use ts_rs::TS;
 
-use super::operator_gate::OperatorGate;
+use super::operator_gate::{ConfirmedRead, OperatorGate};
 use crate::route_policy::{Method, Routes};
 
 const PREFIX: &str = "/api/home";
@@ -183,6 +183,14 @@ impl HomeState {
         Ok(())
     }
 
+    async fn read_ledger(&self, confirmed: bool) -> Result<Option<SqlitePool>, HomeError> {
+        if confirmed {
+            return self.ledger().await.map(Some);
+        }
+        self.ensure_attention()?;
+        attention::open_existing_read_only(&self.workspace).await.map_err(unavailable)
+    }
+
     async fn ledger(&self) -> Result<SqlitePool, HomeError> {
         self.ensure_attention()?;
         // A clone can replace the local DB, and promotion can change how
@@ -244,10 +252,14 @@ async fn layout(State(state): State<Arc<HomeState>>) -> Json<HomeLayout> {
     })
 }
 
-async fn queue(State(state): State<Arc<HomeState>>) -> ApiResult<home::AttentionHome> {
-    let listing = attention::listing(&state.ledger().await?, true)
-        .await
-        .map_err(unavailable)?;
+async fn queue(
+    State(state): State<Arc<HomeState>>,
+    confirmed: Option<Extension<ConfirmedRead>>,
+) -> ApiResult<home::AttentionHome> {
+    let listing = match state.read_ledger(confirmed.is_some()).await? {
+        Some(pool) => attention::listing(&pool, true).await.map_err(unavailable)?,
+        None => attention::Listing { categories: Vec::new(), items: Vec::new() },
+    };
     Ok(Json(home::attention_home(
         listing,
         Utc::now(),
@@ -323,8 +335,11 @@ async fn edit(
 async fn history(
     State(state): State<Arc<HomeState>>,
     Path(id): Path<String>,
+    confirmed: Option<Extension<ConfirmedRead>>,
 ) -> ApiResult<attention::AttentionHistory> {
-    let history = attention::history(&state.ledger().await?, &id)
+    let pool = state.read_ledger(confirmed.is_some()).await?
+        .ok_or_else(|| HomeError(StatusCode::NOT_FOUND, "Attention item not found.".into()))?;
+    let history = attention::history(&pool, &id)
         .await
         .map_err(ledger_error)?;
     Ok(Json(home::project_history(history, nucleus_tz())))
@@ -435,6 +450,27 @@ mod tests {
         let (_, layout) = request(&app, "/api/home/layout", None).await;
         assert_eq!(layout["widgets"], json!([]));
         assert_eq!(layout["warnings"], json!(["calendars"]));
+    }
+
+    #[tokio::test]
+    async fn open_attention_reads_leave_an_absent_database_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(HomeState {
+            config: home::HomeConfig::default(),
+            sources: home::Sources::default(),
+            workspace: root.path().to_owned(),
+            vault: root.path().to_owned(),
+        });
+        let gate = Arc::new(OperatorGate::new(nucleus_core::config::ApprovalsDashboardConfig {
+            reads: nucleus_core::config::DashboardReads::Open,
+            ..Default::default()
+        }));
+        let app = router(state, gate);
+        let (status, _) = request(&app, "/attention", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = request(&app, "/attention/scratch/history", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!root.path().join("memory/attention.db").exists());
     }
 
     #[tokio::test]
