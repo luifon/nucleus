@@ -73,7 +73,7 @@ export default function OperatorConfirm({
         </button>
         <button
           className={button}
-          title="End every device's reading of the dashboard; each device unlocks again"
+          title="Revoke every device's saved confirmation"
           onClick={async () => {
             await lockAllDevices().catch(() => undefined);
             onChange();

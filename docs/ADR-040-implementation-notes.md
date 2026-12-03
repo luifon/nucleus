@@ -1,5 +1,15 @@
 # ADR-040 implementation notes
 
+On 2026-12-03 the operator chose tailnet membership as the default protection
+for dashboard reads (ADR-015). The tailnet is the trusted perimeter. The
+operator treats a tailnet breach as a broader incident.
+`[approvals.dashboard] reads = "open"` is the default.
+`reads = "device"` keeps the 2026-11-20 private-read device policy.
+Dashboard actions still require a fresh operator confirmation in either
+mode. If no authenticator is available, the dashboard refuses the action and
+points to WhatsApp for approval decisions.
+
+
 Date: 2026-11-11
 Relates to: [ADR-040](ADR-040-operator-approvals.md), [ADR-041](ADR-041-delete-guard-and-write-sandbox.md),
 [ADR-043](ADR-043-update-generations-and-rollback.md), [ADR-046](ADR-046-what-needs-you.md),

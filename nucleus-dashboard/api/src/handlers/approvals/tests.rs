@@ -27,6 +27,7 @@ impl Fixture {
 
     fn dashboard_cfg(&self, confirmation: &str, minutes: u32) -> ApprovalsDashboardConfig {
         ApprovalsDashboardConfig {
+            reads: nucleus_core::config::DashboardReads::Device,
             device_days: 30,
             confirmation: confirmation.into(),
             unlock_minutes: minutes,

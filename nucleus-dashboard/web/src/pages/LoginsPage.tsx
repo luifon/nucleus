@@ -78,8 +78,8 @@ export default function LoginsPage() {
       <OperatorConfirm
         status={confirm.data}
         onChange={refresh}
-        action="lock the broker or use the live login view"
-        elsewhere="Unlock in a terminal of your account with nucleus broker unlock."
+        action="unlock or lock the broker or use the live login view"
+        elsewhere="Give approval decisions on WhatsApp. To unlock the broker, run nucleus broker unlock in your terminal."
       />
       <BrokerPanel view={state.data} error={state.error} confirmed={confirmed} onChange={refresh} />
       <h2 className="mt-6 mb-2 flex items-center gap-2 text-sm">

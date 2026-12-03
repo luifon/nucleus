@@ -185,7 +185,10 @@ impl OperatorGate {
     /// method set up (403).
     #[cfg(test)]
     pub fn device_for_tests() -> OperatorGate {
-        OperatorGate { device_for_tests: true, ..OperatorGate::new(ApprovalsDashboardConfig::default()) }
+        OperatorGate::new(ApprovalsDashboardConfig {
+            reads: nucleus_core::config::DashboardReads::Device,
+            ..Default::default()
+        }).with_device_for_tests()
     }
 
     /// `self` with every READ route passing (a device cookie), the ACT
@@ -327,7 +330,9 @@ impl OperatorGate {
             return Ok(());
         }
         if let Err(why) = self.method() {
-            return Err(GateError::Unavailable(why));
+            return Err(GateError::Unavailable(format!(
+                "Dashboard action refused: {why}. You can give an approval decision on WhatsApp."
+            )));
         }
         match self.remaining(headers) {
             Some(_) => Ok(()),
@@ -335,6 +340,16 @@ impl OperatorGate {
                 "this action needs a fresh operator confirmation (ADR-040 §6): confirm with a code or a passkey to unlock this browser".into(),
             )),
         }
+    }
+
+    fn check_read(&self, headers: &HeaderMap) -> Result<(), GateError> {
+        if self.cfg.reads == nucleus_core::config::DashboardReads::Device {
+            return self.check_device(headers);
+        }
+        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+            return Err(GateError::CrossSite(why));
+        }
+        Ok(())
     }
 
     /// Check a request to a READ route (ruled 2026-11-20): this device's
@@ -609,15 +624,15 @@ pub async fn primary_only(
         .into_response()
 }
 
-/// The READ level as a route layer (ruled 2026-11-20): the device cookie
-/// or the short unlock; 401 without either.
+/// Apply the configured read policy. Device mode accepts the device
+/// cookie or the short unlock.
 pub async fn require_device(
     axum::extract::State(gate): axum::extract::State<std::sync::Arc<OperatorGate>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match gate.check_device(req.headers()) {
+    match gate.check_read(req.headers()) {
         Ok(()) => next.run(req).await,
         Err(e) => e.into_response(),
     }

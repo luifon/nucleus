@@ -769,10 +769,10 @@ max_runtime_hours = 12
 # passkey_file = "~/.config/nucleus/operator-passkeys"
 # passkey_origin = ""
 # passkey_rp_id = ""
-# Reading the dashboard (ruled 2026-11-20): a device that completed an unlock
-# reads for this many days (a device cookie signed with a key kept next to
-# the TOTP secret); acting still needs the unlock above. `nucleus approvals
-# lock-devices` ends every device's reading at once.
+# Dashboard reads are open to the tailnet by default. Set reads = "device"
+# to require an unlocked device for private routes. Acting requires the fresh
+# unlock above in either mode. `nucleus approvals lock-devices` revokes device cookies.
+# reads = "open"
 # device_days = 30
 
 # Code-owned WhatsApp texts. {n} = request number, {agent} = the agent's

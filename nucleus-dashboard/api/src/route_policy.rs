@@ -8,7 +8,7 @@
 //!   browser's short unlock (ADR-040 §6: a one-time code or a passkey,
 //!   `[approvals.dashboard] unlock_minutes`).
 //! - [`Class::Read`]: every other route that returns private or operational
-//!   content. It needs the device cookie (`nucleus_core::approvals::device`,
+//!   content. Device mode needs the device cookie (`nucleus_core::approvals::device`,
 //!   given with every unlock, lasting `device_days`) or the short unlock. The
 //!   device cookie never allows an act.
 //! - [`Class::Open`]: the gate's own routes, the health route and the static
@@ -36,7 +36,7 @@ use crate::handlers::operator_gate::{primary_only, require, require_device, Oper
 pub enum Class {
     /// The short unlock of this browser.
     Act,
-    /// The device cookie, or the short unlock.
+    /// Tailnet access, optionally with a device cookie or short unlock.
     Read,
     /// No check (the gate's own routes, health, the static page).
     Open,
@@ -210,7 +210,7 @@ mod tests {
             .finish();
         let req = |m: &str, p: &str| axum::http::Request::builder().method(m).uri(p).body(axum::body::Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req("POST", "/x")).await.unwrap().status(), 401);
-        assert_eq!(app.clone().oneshot(req("GET", "/x")).await.unwrap().status(), 401);
+        assert_eq!(app.clone().oneshot(req("GET", "/x")).await.unwrap().status(), 200);
         assert_eq!(app.oneshot(req("GET", "/o")).await.unwrap().status(), 200);
         let t = table();
         assert!(t.iter().any(|e| e.path == "/t/x" && e.method == Method::Post && e.class == Class::Act));

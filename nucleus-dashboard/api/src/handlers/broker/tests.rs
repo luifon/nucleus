@@ -131,10 +131,15 @@ impl Fixture {
 
     /// A gate with TOTP set up (`confirmation = "totp"`) or none.
     fn gate(&self, totp: bool) -> Arc<OperatorGate> {
-        if totp {
+        self.gate_for_reads(totp, nucleus_core::config::DashboardReads::Open)
+    }
+
+    fn gate_for_reads(&self, totp: bool, reads: nucleus_core::config::DashboardReads) -> Arc<OperatorGate> {
+        if totp && !self.secret_file.exists() {
             nucleus_core::approvals::totp::write_new_secret(&self.secret_file, false).unwrap();
         }
         Arc::new(OperatorGate::new(ApprovalsDashboardConfig {
+            reads,
             confirmation: if totp { "totp".into() } else { "none".into() },
             unlock_minutes: 15,
             totp_secret_file: self.secret_file.to_string_lossy().to_string(),
@@ -266,10 +271,16 @@ async fn covered_routes_refuse_without_the_confirmation() {
         let r = call(&totp, method, &path, body.as_deref(), Some(&cookie), "same-origin").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}: after 15 minutes");
     }
-    // The state is class read (dashboard access, ruled 2026-11-20): refused
-    // without a device cookie, read with one, and it shows no secret.
     let r = call(&none, "GET", "/state", None, None, "same-origin").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let device_mode = app(f.gate_for_reads(false, nucleus_core::config::DashboardReads::Device), broker.clone(), peer(false));
+    let r = call(&device_mode, "GET", "/state", None, None, "same-origin").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    for (method, path, body) in covered() {
+        let r = call(&device_mode, method, &path, body.as_deref(), None, "same-origin").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.text);
+        assert!(r.text.contains("WhatsApp"), "{path}: {}", r.text);
+    }
     let device = app(Arc::new(OperatorGate::device_for_tests()), broker.clone(), peer(false));
     let r = call(&device, "GET", "/state", None, None, "same-origin").await;
     assert_eq!((r.status, r.json["available"].clone()), (StatusCode::OK, json!(true)));

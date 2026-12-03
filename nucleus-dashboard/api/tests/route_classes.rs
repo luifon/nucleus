@@ -110,7 +110,9 @@ async fn every_route_answers_by_its_class() {
     }
     std::fs::create_dir_all(root.join("tmux")).unwrap();
     std::env::set_current_dir(&ws).unwrap();
-    let settings = nucleus_core::config::Settings::load().unwrap();
+    let mut settings = nucleus_core::config::Settings::load().unwrap();
+    use nucleus_core::config::DashboardReads;
+    settings.approvals.dashboard.reads = DashboardReads::Device;
     let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
 
     let routes = table();
@@ -195,6 +197,27 @@ async fn every_route_answers_by_its_class() {
             Class::Open => {}
         }
     }
+    for mode in [DashboardReads::Open, DashboardReads::Device] {
+        settings.approvals.dashboard.reads = mode;
+        settings.approvals.dashboard.confirmation = "none".into();
+        let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
+        for e in &routes {
+            let (status, body) = request(&app, e, None).await;
+            match e.class {
+                Class::Read if mode == DashboardReads::Open => {
+                    assert_ne!(status, StatusCode::FORBIDDEN, "{}: {body}", e.path);
+                    assert!(!class_refusal(status, &body) && !body.contains("no such API route"), "{}: {status} {body}", e.path);
+                }
+                Class::Read => assert_eq!(status, StatusCode::FORBIDDEN, "{}: {body}", e.path),
+                Class::Act => {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{} {}: {body}", e.method.as_str(), e.path);
+                    assert!(body.contains("WhatsApp") || body.contains("not_through_proxy"), "{}: {body}", e.path);
+                }
+                Class::Open => {}
+            }
+        }
+    }
+
     eprintln!("routes by class: act {}, read {}, open {}", counts[0], counts[1], counts[2]);
     for e in &routes {
         eprintln!("{:5} {:6} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path);

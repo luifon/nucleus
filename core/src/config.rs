@@ -2483,11 +2483,21 @@ impl Default for ApprovalsConfig {
     }
 }
 
+/// Access required for private dashboard reads.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DashboardReads {
+    #[default]
+    Open,
+    Device,
+}
+
 /// The operator confirmation of ADR-040 §6 on the dashboard routes that
 /// approve, accept or unlock.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ApprovalsDashboardConfig {
+    pub reads: DashboardReads,
     /// The methods the operator may confirm with: `totp`, `passkey`, both
     /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
     /// secret, no registered passkey, no valid relying party) does not
@@ -2521,6 +2531,7 @@ pub struct ApprovalsDashboardConfig {
 impl Default for ApprovalsDashboardConfig {
     fn default() -> Self {
         Self {
+            reads: DashboardReads::Open,
             confirmation: "none".into(),
             unlock_minutes: 15,
             totp_secret_file: "~/.config/nucleus/operator-totp".into(),
