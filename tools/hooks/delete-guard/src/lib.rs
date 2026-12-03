@@ -83,7 +83,8 @@ pub fn hook_decision(input: &str, home: &Path) -> Decision {
         ),
     };
     let session = v.get("session_id").and_then(|s| s.as_str());
-    let policy = policy::Policy::for_session(&cwd, home, policy::load_config(home));
+    let mut policy = policy::Policy::for_session(&cwd, home, policy::load_config(home));
+    policy.restrict_to_interactive_operator();
     let state = tokens::default_dir(home);
     guard::decide(
         &Input {
@@ -217,7 +218,8 @@ fn run_inner(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let policy = policy::Policy::for_session(&cwd, &home, policy::load_config(&home));
+            let mut policy = policy::Policy::for_session(&cwd, &home, policy::load_config(&home));
+            policy.restrict_to_interactive_operator();
             let state = tokens::default_dir(&home);
             let input = Input {
                 command: &command,

@@ -1079,6 +1079,7 @@ const BROKER_UNCHECKED_ROWS: &[&str] = &[
     "WhatsApp DM persona",
     "WhatsApp brain-dump persona",
     "Dashboard chat persona",
+    "Discord persona",
     "Test WhatsApp device auth",
     "Tier-2 memory",
     "Vault",
@@ -1472,10 +1473,28 @@ const PERSONAS: &[(&str, &str, Option<&str>)] = &[
     ("WhatsApp DM persona", "whatsapp", Some("dm")),
     ("WhatsApp brain-dump persona", "whatsapp", Some("braindump")),
     ("Dashboard chat persona", "chat", None),
+    ("Discord persona", "discord", None),
 ];
 
-fn add_persona_rows(report: &mut Report, identity: &crate::config::Identity) {
+fn add_persona_rows(
+    report: &mut Report,
+    identity: &crate::config::Identity,
+    jobs: &[String],
+    discord_token: bool,
+    dashboard_chat: bool,
+) {
     for &(name, venue, context) in PERSONAS {
+        let selected = |job| jobs.is_empty() || jobs.iter().any(|name| name == job);
+        let enabled = match venue {
+            "whatsapp" => selected("whatsapp"),
+            "discord" => discord_token && selected("discord"),
+            "chat" => dashboard_chat && selected("nucleus-dashboard"),
+            _ => false,
+        };
+        if !enabled {
+            report.paths.push(PathRule { name, ok: true, detail: "disabled (surface excluded)".into() });
+            continue;
+        }
         let persona = crate::config::resolve_persona(identity, venue, context);
         report.paths.push(PathRule {
             name,
@@ -1486,13 +1505,13 @@ fn add_persona_rows(report: &mut Report, identity: &crate::config::Identity) {
 }
 
 /// Load the settings and build the report (`nucleus instance check`).
-pub fn check() -> Result<Report> {
+pub fn check(jobs: &[String], dashboard_chat: bool) -> Result<Report> {
     let roots = this_process_roots(&[])?;
     let settings = crate::config::Settings::load()?;
     let mut inputs = inputs_from(&settings);
     inputs.kind_conflict = kind_conflict(&roots);
     let mut report = report(&inputs);
-    add_persona_rows(&mut report, &settings.identity);
+    add_persona_rows(&mut report, &settings.identity, jobs, inputs.discord_token, dashboard_chat);
     if settings.swarm.enabled {
         if cfg!(target_os = "linux") {
             let sockets = crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real);
@@ -1829,18 +1848,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn instance_check_refuses_unavailable_personas() {
+    fn instance_check_refuses_only_unavailable_selected_personas() {
         let d = root();
         let mut r = report(&passing(d.path()));
-        add_persona_rows(&mut r, &crate::config::Identity {
+        let identity = crate::config::Identity {
             user_name: "Operator".into(),
             workspace_root: d.path().to_path_buf(),
             tier2_dir: d.path().to_path_buf(),
-        });
+        };
+        add_persona_rows(&mut r, &identity, &["discord".into()], true, false);
         for name in ["WhatsApp persona", "Dashboard chat persona"] {
             let row = r.paths.iter().find(|p| p.name == name).unwrap();
-            assert!(!row.ok, "{}", row.detail);
+            assert!(row.ok && row.detail.contains("disabled"), "{}", row.detail);
         }
+        assert!(!r.paths.iter().find(|p| p.name == "Discord persona").unwrap().ok);
         assert!(!r.passes());
         r.test = false;
         assert!(!r.passes());

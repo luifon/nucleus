@@ -122,6 +122,22 @@ impl Policy {
         }
     }
 
+    /// A failed caller probe retains the full rules.
+    pub fn restrict_to_interactive_operator(&mut self) {
+        if self.large_only {
+            self.large_only = self.approvals.as_ref().is_ok_and(|link| {
+                std::process::Command::new(&link.program)
+                    .args(["approvals", "interactive-caller"])
+                    .current_dir(&link.workspace)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+        }
+    }
+
     /// The reasons this list goes to the operator; empty when it does not.
     pub fn cases(&self, items: &[Item], unlisted: &[String]) -> Vec<Case> {
         let mut cases = Vec::new();

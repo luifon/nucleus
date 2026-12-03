@@ -732,6 +732,14 @@ fn path_parts(w: &expand::Word) -> Vec<expand::Word> {
     out
 }
 
+fn hook_scope_for(cfg: &ApprovalsConfig, ctx: &CallerContext) -> crate::config::ApprovalHookScope {
+    if ctx.operator && !ctx.terminal {
+        cfg.hook_scope
+    } else {
+        Default::default()
+    }
+}
+
 /// The PreToolUse hook for one call that [`resolve::candidate`] accepted.
 pub async fn pre_tool_use(workspace_root: &Path, hs: &HookSettings, input: &HookInput, ctx: &CallerContext) -> Reply {
     let tool = input.tool_name.as_deref().unwrap_or("");
@@ -739,7 +747,9 @@ pub async fn pre_tool_use(workspace_root: &Path, hs: &HookSettings, input: &Hook
     let tool_input = input.tool_input.as_ref().unwrap_or(&null);
     let cwd = PathBuf::from(input.cwd.clone().unwrap_or_else(|| ".".into()));
     let transcript = input.transcript_path.as_deref().map(PathBuf::from);
-    let env = resolve::Env { cfg: &hs.cfg, cwd: &cwd, transcript: transcript.as_deref(), operator_emails: hs.operator_emails.clone() };
+    let mut cfg = hs.cfg.clone();
+    cfg.hook_scope = hook_scope_for(&cfg, ctx);
+    let env = resolve::Env { cfg: &cfg, cwd: &cwd, transcript: transcript.as_deref(), operator_emails: hs.operator_emails.clone() };
     let resolved = match resolve::resolve(tool, tool_input, &env) {
         Resolution::NotInScope => return Reply::Pass,
         Resolution::Unresolvable { kind, reason } => {

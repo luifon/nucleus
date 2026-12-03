@@ -204,12 +204,14 @@ pub fn resolve_on_node(
     transcript: Option<&Path>,
     ask: NodeAsk,
 ) -> std::result::Result<RemoteAsk, String> {
+    let mut cfg = cfg.clone();
+    cfg.hook_scope = Default::default();
     let agent = crate::tasks::TASKS_AGENT_LABEL;
     let refuse = |why: &str| format!("Refused (ADR-040): {why}; the action was not run.");
     let ask = match ask {
         NodeAsk::Tool { tool, input, cwd, resolution } => {
             let env = super::resolve::Env {
-                cfg,
+                cfg: &cfg,
                 cwd: Path::new(&cwd),
                 transcript,
                 operator_emails: cfg.operator_emails.iter().map(|e| e.to_ascii_lowercase()).collect(),

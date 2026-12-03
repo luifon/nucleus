@@ -20,7 +20,14 @@ struct Cli {
 enum Cmd {
     /// Print every outward action with its state; exit 1 in a test instance
     /// when one is ON or a path rule is refused.
-    Check,
+    Check {
+        /// Exact install selection. With no list, use the full job selection.
+        #[arg(long, value_delimiter = ',')]
+        jobs: Vec<String>,
+        /// Also require the optional dashboard chat persona.
+        #[arg(long)]
+        dashboard_chat: bool,
+    },
     /// Print the swarm and node switches for the job installers.
     JobSwitches {
         #[arg(long)]
@@ -76,11 +83,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             }
         }
-        Cmd::Check => {
+        Cmd::Check { jobs, dashboard_chat } => {
             // A refused nucleus.toml (a broken rule of the table of models,
             // ADR-049 C2, or any other setting) is a finding of the check:
             // printed with its rule's text, exit 1.
-            let mut report = match crate::instance::check() {
+            let mut report = match crate::instance::check(&jobs, dashboard_chat) {
                 Ok(r) => r,
                 Err(e) => {
                     println!("{}", settings_refused(&e));

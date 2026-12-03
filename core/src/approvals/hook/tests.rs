@@ -702,3 +702,23 @@ fn recursive_shell_reads_cannot_follow_symbolic_links() {
         assert!(reason.is_some_and(|why| why.contains("symbolic links")), "{command}");
     }
 }
+
+
+#[test]
+fn narrow_hook_scope_is_limited_to_the_operators_interactive_sessions() {
+    use crate::caller::Role;
+    use crate::config::ApprovalHookScope::{PushAndSharedMail as Narrow, Standard};
+    let cfg = ApprovalsConfig { hook_scope: Narrow, ..Default::default() };
+    assert_eq!(hook_scope_for(&cfg, &chat_ctx()), Narrow);
+    for role in [
+        Role::Chat { origin: "whatsapp-dm".into(), chat: "synthetic".into() },
+        Role::UnscopedChat,
+        Role::Session { kind: "discord".into() },
+        Role::Session { kind: "reminder".into() },
+        Role::Worker { task_id: None },
+        Role::Session { kind: "pipeline".into() },
+        Role::Session { kind: "engineer".into() },
+    ] {
+        assert_eq!(hook_scope_for(&cfg, &CallerContext::from_role(&role, None, None)), Standard, "{role:?}");
+    }
+}

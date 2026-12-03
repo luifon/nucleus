@@ -42,6 +42,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Identify an interactive operator session for the delete guard.
+    #[command(hide = true)]
+    InteractiveCaller,
+
     /// The Claude Code hook: reads the hook input on stdin.
     Hook,
     /// The session-bound connector send gate, independent of ADR-040 approvals.
@@ -245,6 +249,12 @@ fn read_code_from_tty(what: &str) -> Result<String> {
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    if matches!(cli.cmd, Cmd::InteractiveCaller) {
+        let ws = std::env::current_dir()?;
+        let ctx = hook::CallerContext::detect(&ws).await?;
+        anyhow::ensure!(ctx.operator && !ctx.terminal, "caller is outside the operator's interactive session");
+        return Ok(());
+    }
     if matches!(cli.cmd, Cmd::Hook | Cmd::ConnectorGate) {
         return run_hook(matches!(cli.cmd, Cmd::ConnectorGate)).await;
     }
@@ -266,7 +276,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cfg = &settings.approvals;
     let public_url = settings.public_urls.nucleus.as_deref();
     match cli.cmd {
-        Cmd::Hook | Cmd::ConnectorGate | Cmd::PrePush { .. } => unreachable!(),
+        Cmd::Hook | Cmd::ConnectorGate | Cmd::PrePush { .. } | Cmd::InteractiveCaller => unreachable!(),
         Cmd::Seal => {
             require_terminal("approvals seal").await?;
             let path = approvals::seal::seal_path()?;

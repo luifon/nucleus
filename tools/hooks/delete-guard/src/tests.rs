@@ -1722,3 +1722,20 @@ fn linux_trash_hint_is_freedesktop() {
     let d = s.decide("rm $X");
     refused_with(&d, &format!("{}/.local/share/Trash/files/", s.home.display()));
 }
+
+
+#[test]
+fn large_only_requires_a_successful_interactive_caller_probe() {
+    let s = scratch();
+    let cfg = Config {
+        large_only: true,
+        approvals: Some(crate::approval::ApprovalsLink {
+            program: s.root.join("missing-caller-probe").to_string_lossy().into_owned(),
+            workspace: s.work.to_string_lossy().into_owned(),
+        }),
+        ..Default::default()
+    };
+    let mut policy = Policy::for_session(&s.work, &s.home, Ok(cfg));
+    policy.restrict_to_interactive_operator();
+    assert!(!policy.large_only);
+}
