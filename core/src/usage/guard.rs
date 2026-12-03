@@ -509,7 +509,9 @@ pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, interval_minutes: u64,
         .execute(&pool)
         .await?;
     pool.close().await;
-    drop(lock);
+    // A forked child can briefly inherit the descriptor before exec.
+    // Release the lock even if such a descriptor is still open.
+    lock.unlock()?;
     Ok(ProbeRun::Ran(cause))
 }
 
@@ -726,7 +728,7 @@ mod probe_lock_tests {
             lock.try_lock().unwrap();
             let later = now + chrono::Duration::minutes(20);
             assert!(matches!(probe_if_due(d.path(), &cfg, 15, &probe, later).await.unwrap(), ProbeRun::Skipped));
-            drop(lock);
+            lock.unlock().unwrap();
             // Over: at most one probe per hour.
             assert!(matches!(probe_if_due(d.path(), &cfg, OVER_PROBE_INTERVAL_MINUTES, &probe, later).await.unwrap(), ProbeRun::Skipped), "20 min after the last");
         })

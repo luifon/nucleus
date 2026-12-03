@@ -2561,7 +2561,15 @@ mod tests {
 
     pub(in crate::work) fn inherited_git_case(test: &str, root: &Path) {
         let poison = root.join("live");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        // Re-run the in-use executable on Linux even if Cargo has replaced
+        // its pathname while the full suite is running.
+        let executable = if cfg!(target_os = "linux") {
+            PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().unwrap()
+        };
+        let output = std::process::Command::new(executable)
+            .current_dir(root)
             .args(["--exact", test, "--test-threads=1"])
             .env(GIT_TEST_ROOT, root)
             .env("GIT_WORK_TREE", &poison)
