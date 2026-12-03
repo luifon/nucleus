@@ -3194,6 +3194,7 @@ mod recorded_command_tests {
         store::record_condition_eval(&pool, id, true).await.unwrap();
         let before = store::get(&pool, id).await.unwrap().unwrap();
         if std::env::var_os("NUCLEUS_REMINDER_HOLD_TEST_CHILD").is_none() {
+            std::fs::write(d.path().join("nucleus.toml"), include_str!("../../../nucleus.toml.example")).unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "recorded_command_tests::due_reminders_wait_for_every_command_without_changing_the_occurrence"])
                 .current_dir(d.path())
@@ -3202,6 +3203,7 @@ mod recorded_command_tests {
                 .env("NUCLEUS_USER_NAME", "Operator")
                 .env("NUCLEUS_WORKSPACE_ROOT", d.path())
                 .env("NUCLEUS_TIER2_DIR", d.path())
+                .env("WHATSAPP_ALLOWED_DM_JIDS", "scratch-recipient")
                 .output().unwrap();
             assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
             return;
@@ -3225,6 +3227,21 @@ mod recorded_command_tests {
         assert!(resumed.next_fire_at > before.next_fire_at);
         assert_eq!(resumed.condition_state, before.condition_state);
         assert!(store::fire_history(&pool, None, None, Some(id)).await.unwrap().is_empty());
+
+        let late = store::insert_with_channels(
+            &pool, Some("late"), "late delivery", "*/5 * * * *", false, time,
+            &["whatsapp-dm".to_owned()], "test", None, Some(("true", "while-true")), None, None,
+        ).await.unwrap();
+        due(&settings, d.path()).await.unwrap();
+        assert!(store::fire_history(&pool, None, None, Some(late)).await.unwrap().is_empty());
+        commands.record(late, commands::Kind::Condition, "true").await.unwrap();
+        due(&settings, d.path()).await.unwrap();
+        due(&settings, d.path()).await.unwrap();
+        let receipts = store::fire_history(&pool, None, None, Some(late)).await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].success);
+        let next = store::get(&pool, late).await.unwrap().unwrap().next_fire_at.unwrap();
+        assert!(DateTime::parse_from_rfc3339(&next).unwrap() > Utc::now());
     }
 
     #[tokio::test]

@@ -127,23 +127,40 @@ async fn ensure_series(conn: &mut sqlx::SqliteConnection) -> Result<()> {
         .filter(|s| !s.is_empty())
     {
         sqlx::query(statement).execute(&mut *conn).await?;
+        let table = statement.trim_start_matches("CREATE TABLE IF NOT EXISTS ")
+            .split_whitespace().next().context("missing attention series table name")?;
+        crate::migrate::require_table_definition(conn, table, statement).await?;
     }
     add_item_column(
         conn,
         "series_id",
         "ALTER TABLE attention_items ADD COLUMN series_id TEXT REFERENCES attention_series(id)",
+        ("TEXT", 0, None, 0),
     )
-    .await
+    .await?;
+    let fk: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT "table", "from", "to", on_update, on_delete, "match"
+             FROM pragma_foreign_key_list('attention_items') WHERE "from" = 'series_id'"#,
+    ).fetch_all(&mut *conn).await?;
+    ensure!(fk == [("attention_series".into(), "series_id".into(), "id".into(),
+                    "NO ACTION".into(), "NO ACTION".into(), "NONE".into())],
+            "unexpected schema for attention_items.series_id: expected a foreign key to attention_series(id)");
+    Ok(())
 }
 
-async fn add_item_column(conn: &mut sqlx::SqliteConnection, name: &str, ddl: &str) -> Result<()> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attention_items') WHERE name = ?)",
-    )
-    .bind(name)
-    .fetch_one(&mut *conn)
-    .await?;
-    if !exists {
+async fn add_item_column(
+    conn: &mut sqlx::SqliteConnection,
+    name: &str,
+    ddl: &str,
+    expected: (&str, i64, Option<&str>, i64),
+) -> Result<()> {
+    let shape: Option<(String, i64, Option<String>, i64)> = sqlx::query_as(
+        r#"SELECT type, "notnull", dflt_value, pk FROM pragma_table_xinfo('attention_items') WHERE name = ? AND hidden = 0"#,
+    ).bind(name).fetch_optional(&mut *conn).await?;
+    if let Some((ty, required, default, key)) = shape {
+        ensure!((ty.as_str(), required, default.as_deref(), key) == expected,
+            "unexpected schema for attention_items.{name}: expected {expected:?}");
+    } else {
         sqlx::query(ddl).execute(conn).await?;
     }
     Ok(())
@@ -160,6 +177,7 @@ fn item_versions(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>
             &mut tx,
             "version",
             "ALTER TABLE attention_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+            ("INTEGER", 1, Some("1"), 0),
         )
         .await?;
         tx.commit().await?;
@@ -174,6 +192,7 @@ fn item_field_times(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<
             &mut tx,
             "field_times",
             "ALTER TABLE attention_items ADD COLUMN field_times TEXT NOT NULL DEFAULT '{}'",
+            ("TEXT", 1, Some("'{}'"), 0),
         )
         .await?;
         tx.commit().await?;
@@ -265,6 +284,14 @@ pub struct Import {
 
 pub async fn open(workspace: &Path) -> Result<SqlitePool> {
     open_at(&workspace.join(DB)).await
+}
+
+pub async fn open_existing_read_only(workspace: &Path) -> Result<Option<SqlitePool>> {
+    let path = workspace.join(DB);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    crate::db::open_read_only(&path).await.map(Some)
 }
 
 pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
@@ -1019,5 +1046,29 @@ mod tests {
             date(Some("2025-01-02T02:00:00+02:00")).unwrap().as_deref(),
             Some("2025-01-02T00:00:00+00:00")
         );
+    }
+}
+
+
+#[cfg(test)]
+mod migration_shape_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_repair_rejects_lookalike_columns_and_tables() {
+        for (ddl, message) in [
+            ("ALTER TABLE attention_items ADD COLUMN version TEXT NOT NULL DEFAULT 'bad'", "attention_items.version"),
+            ("ALTER TABLE attention_items ADD COLUMN series_id TEXT", "attention_items.series_id"),
+            ("CREATE TABLE holidays (day TEXT PRIMARY KEY)", "holidays"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = crate::db::open(&dir.path().join("scratch.db")).await.unwrap();
+            for statement in INITIAL_SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+            let err = crate::migrate::migrate(&pool, &SCHEMA).await.unwrap_err();
+            assert!(format!("{err:#}").contains(message), "{err:#}");
+        }
     }
 }

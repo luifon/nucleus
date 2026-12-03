@@ -18,6 +18,27 @@ use futures::future::BoxFuture;
 use sqlx::SqlitePool;
 use std::path::Path;
 
+/// Require a table created by a replayable migration to have the expected
+/// DDL, including constraints that SQLite omits from table_info.
+pub async fn require_table_definition(
+    conn: &mut sqlx::SqliteConnection,
+    table: &str,
+    expected: &str,
+) -> Result<()> {
+    let actual: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+    ).bind(table).fetch_optional(conn).await?;
+    let normalize = |sql: &str| {
+        sql.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ")
+            .chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>()
+    };
+    anyhow::ensure!(
+        actual.as_deref().is_some_and(|sql| normalize(sql) == normalize(expected)),
+        "unexpected schema for {table}: expected the migration's table definition"
+    );
+    Ok(())
+}
+
 /// One migration step.
 pub enum Step {
     /// One or more `;`-separated SQL statements, applied atomically:
