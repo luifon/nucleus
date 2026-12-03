@@ -82,6 +82,8 @@ pub const SITES: &[Site] = &[
     s("tools/hooks/delete-guard/src/docker.rs", "UnixStream::connect(", 1, Local("the local Docker socket: lists this machine's containers")),
     s("tools/hooks/delete-guard/src/gitro.rs", "Command::new(&bin)", 1, LOCAL_GIT),
     s("tools/swarm-test/fault-proxy/src/lib.rs", "TcpStream::connect(", 1, Local("the test fault proxy's upstream on loopback (a test tool)")),
+    s("chores/backup/src/guard.rs", "Command::new(\"/usr/sbin/diskutil\")", 1, Local("reads the UUID of a local macOS backup volume")),
+    s("chores/backup/src/guard.rs", "Command::new(\"/usr/bin/plutil\")", 1, Local("extracts the UUID from diskutil's local property list")),
     s("chores/backup/src/guard.rs", "Command::new(\"/bin/sh\")", 1, Reason("(c) the backup's guard on this machine (D-S3.2)")),
     s("chores/backup/src/guard.rs", "Command::new(\"ssh\")", 1, Reason("(c) the backup reaches this machine's own repository (D-S3.2)")),
     s("chores/backup/src/offsite.rs", "Command::new(\"ssh\")", 1, Reason("(c) the off-site copy of this machine's backup (D-S3.2)")),

@@ -93,6 +93,8 @@ enum Cmd {
     },
     /// List the snapshots.
     Snapshots,
+    /// Verify the configured repository and its data without saving a snapshot.
+    VerifyRepository,
     /// Run `restic check` now (after the guard).
     Check {
         /// Override `[backup] check_read_data_subset` (e.g. `100%`).
@@ -222,7 +224,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let path = path.unwrap_or_else(|| job.repo.path().to_string());
             match guard::check(&job.repo, &path, &job.policy, job.cfg.ssh_connect_timeout_secs).await {
                 Ok(v) => {
-                    println!("{}: {} ({:?})", if v.passed() { "PASS" } else { "REFUSED" }, v.reason(), v);
+                    println!("{}: {} ({:?})", if v.passed() { "PASS" } else { "REFUSED" }, v.reason_for(&job.repo), v);
                     if v.passed() { Ok(()) } else { std::process::exit(1) }
                 }
                 Err(e) => bail!("guard could not decide: {e:?}"),
@@ -231,6 +233,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Snapshots => {
             job.require_guard().await?;
             let args = vec!["snapshots".into(), "--host".into(), job.cfg.snapshot_host.clone(), "--tag".into(), restic::TAG.into()];
+            exit_code(job.restic.interactive(&args).await?)
+        }
+        Cmd::VerifyRepository => {
+            job.require_guard().await?;
+            let args = vec!["--no-lock".into(), "check".into(), "--read-data".into()];
             exit_code(job.restic.interactive(&args).await?)
         }
         Cmd::Check { read_data_subset } => {
@@ -336,7 +343,7 @@ impl Job {
     async fn require_guard(&self) -> Result<()> {
         match guard::check(&self.repo, self.repo.path(), &self.policy, self.cfg.ssh_connect_timeout_secs).await {
             Ok(v) if v.passed() => Ok(()),
-            Ok(v) => bail!("HDD guard refused: {} ({v:?})", v.reason()),
+            Ok(v) => bail!("HDD guard refused: {} ({v:?})", v.reason_for(&self.repo)),
             Err(e) => bail!("HDD guard could not decide: {e:?}"),
         }
     }
@@ -522,13 +529,14 @@ async fn guard_step(job: &Job, r: &mut RunReport, stage: &str) -> bool {
         Ok(v) if v.passed() => true,
         Ok(v) => {
             r.details.push(format!("guard ({stage}): {v:?}"));
-            r.failures.push(Failure::Guard { reason: v.reason().to_string() });
+            r.failures.push(Failure::Guard { reason: v.reason_for(&job.repo).to_string() });
             false
         }
         Err(e) => {
             r.details.push(format!("guard ({stage}): {e:?}"));
             r.failures.push(match e {
                 guard::ProbeError::Ssh(_) => Failure::Ssh,
+                guard::ProbeError::Local(_) => Failure::Guard { reason: "the local filesystem probe failed (see the backup log)".into() },
                 guard::ProbeError::Output(_) => Failure::Internal,
             });
             false

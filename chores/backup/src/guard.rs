@@ -182,6 +182,20 @@ impl Verdict {
             Verdict::NotScratch => "in a test instance the path must be a scratch path inside the workspace root",
         }
     }
+
+    pub fn reason_for(&self, repo: &Repo) -> &'static str {
+        if !repo.is_local() {
+            return self.reason();
+        }
+        match self {
+            Self::Missing => "the local repository path does not exist",
+            Self::RootFilesystem(_) => "the local repository path is on the system filesystem",
+            Self::WrongFilesystem(_) => "the local repository path is on a different filesystem from the configured UUID",
+            Self::Pass(_) => "on the configured local backup filesystem",
+            _ => self.reason(),
+        }
+    }
+
 }
 
 /// Which rule the guard applies.
@@ -267,11 +281,79 @@ pub fn parse_probe(out: &str) -> Result<(Option<Mount>, Mount)> {
     Ok((repo, parse_findmnt_pairs(lines[1])?))
 }
 
+#[cfg(target_os = "macos")]
+fn mac_mount(path: &Path) -> Result<Mount> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // statfs initializes the structure, including both NUL-terminated names.
+    let stat = unsafe {
+        if libc::statfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error()).context("statfs");
+        }
+        stat.assume_init()
+    };
+    Ok(Mount {
+        source: unsafe { CStr::from_ptr(stat.f_mntfromname.as_ptr()) }.to_str()?.into(),
+        target: unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) }.to_str()?.into(),
+        uuid: String::new(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn mac_volume_uuid(source: &str) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let info = tokio::process::Command::new("/usr/sbin/diskutil")
+        .args(["info", "-plist", source]).kill_on_drop(true).output().await
+        .context("starting diskutil info")?;
+    anyhow::ensure!(info.status.success(), "diskutil info exited with {}: {}", info.status, String::from_utf8_lossy(&info.stderr).trim());
+    let mut child = tokio::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "VolumeUUID", "raw", "-o", "-", "-"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn()
+        .context("starting plutil")?;
+    child.stdin.take().unwrap().write_all(&info.stdout).await.context("sending diskutil output to plutil")?;
+    let uuid = child.wait_with_output().await.context("reading diskutil VolumeUUID")?;
+    anyhow::ensure!(uuid.status.success(), "diskutil reported no VolumeUUID: {}", String::from_utf8_lossy(&uuid.stderr).trim());
+    let uuid = String::from_utf8(uuid.stdout)?.trim().to_owned();
+    anyhow::ensure!(!uuid.is_empty(), "diskutil reported an empty VolumeUUID");
+    Ok(uuid)
+}
+
+#[cfg(target_os = "macos")]
+async fn mac_local_check(path: &str, policy: &Policy) -> Result<Verdict> {
+    if let Policy::Scratch { root } = policy {
+        if !nucleus_core::instance::scratch_repository(root, path) {
+            return Ok(Verdict::NotScratch);
+        }
+    }
+    let path_ref = Path::new(path);
+    match tokio::fs::metadata(path_ref).await {
+        Ok(meta) => anyhow::ensure!(meta.is_dir(), "the local repository path is not a directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Verdict::Missing),
+        Err(e) => return Err(e).context("reading the local repository path"),
+    }
+    let mut repo = mac_mount(path_ref)?;
+    if let Policy::Scratch { .. } = policy {
+        return Ok(Verdict::Scratch(repo));
+    }
+    let root = mac_mount(Path::new("/"))?;
+    // Modern macOS mounts its writable system volume separately from /.
+    if repo.target == "/" || repo.device() == root.device() || repo.target == "/System/Volumes/Data" {
+        return Ok(Verdict::RootFilesystem(repo));
+    }
+    repo.uuid = mac_volume_uuid(&repo.source).await?;
+    Ok(evaluate_for(policy, path, Some(&repo), &root))
+}
+
 /// Why the guard could not decide.
 #[derive(Debug)]
 pub enum ProbeError {
     /// ssh failed to connect or the remote command failed.
     Ssh(String),
+    /// Local filesystem probe failed.
+    Local(String),
     /// The output did not parse.
     Output(anyhow::Error),
 }
@@ -284,6 +366,16 @@ pub async fn check(
     policy: &Policy,
     connect_timeout_secs: u32,
 ) -> std::result::Result<Verdict, ProbeError> {
+    let limit = Duration::from_secs(u64::from(connect_timeout_secs) + 60);
+    #[cfg(target_os = "macos")]
+    if repo.is_local() {
+        return match tokio::time::timeout(limit, mac_local_check(path, policy)).await {
+            Ok(result) => result.map_err(|e| ProbeError::Local(format!("{e:#}"))),
+            Err(_) => Err(ProbeError::Local(format!("local filesystem probe timed out after {}s", limit.as_secs()))),
+        };
+    }
+    let probe_error = |details| if repo.is_local() { ProbeError::Local(details) } else { ProbeError::Ssh(details) };
+    let probe_name = if repo.is_local() { "local findmnt probe" } else { "ssh" };
     let mut cmd = match repo {
         Repo::Sftp(r) => {
             let mut c = tokio::process::Command::new("ssh");
@@ -298,18 +390,19 @@ pub async fn check(
         }
     };
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let limit = Duration::from_secs(u64::from(connect_timeout_secs) + 60);
     let out = match tokio::time::timeout(limit, cmd.output()).await {
-        Err(_) => return Err(ProbeError::Ssh(format!("ssh did not finish within {}s", limit.as_secs()))),
-        Ok(Err(e)) => return Err(ProbeError::Ssh(format!("could not start ssh: {e}"))),
+        Err(_) => return Err(probe_error(format!("{probe_name} did not finish within {}s", limit.as_secs()))),
+        Ok(Err(e)) => return Err(probe_error(format!("could not start {probe_name}: {e}"))),
         Ok(Ok(o)) => o,
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(ProbeError::Ssh(format!("ssh exited with {}: {}", out.status, stderr.trim())));
+        return Err(probe_error(format!("{probe_name} exited with {}: {}", out.status, stderr.trim())));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let (repo, root) = parse_probe(&stdout).map_err(ProbeError::Output)?;
+    let (repo, root) = parse_probe(&stdout).map_err(|e| {
+        if repo.is_local() { ProbeError::Local(format!("local findmnt output: {e:#}")) } else { ProbeError::Output(e) }
+    })?;
     Ok(evaluate_for(policy, path, repo.as_ref(), &root))
 }
 
@@ -366,6 +459,31 @@ mod tests {
         let policy = Policy::Hdd { uuid: HDD.into() };
         let v = check(&repo, repo.path(), &policy, 5).await.unwrap();
         assert!(!v.passed(), "{v:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn mac_scratch_repository_uses_the_local_filesystem() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("repository");
+        std::fs::create_dir(&path).unwrap();
+        let repo = parse_repo(path.to_str().unwrap()).unwrap();
+        let policy = Policy::Scratch { root: root.path().to_path_buf() };
+        assert!(matches!(check(&repo, repo.path(), &policy, 1).await.unwrap(), Verdict::Scratch(_)));
+    }
+
+    #[tokio::test]
+    async fn a_local_probe_launch_failure_is_not_reported_as_ssh() {
+        let repo = parse_repo("/repository").unwrap();
+        let policy = Policy::Hdd { uuid: HDD.into() };
+        let error = check(&repo, "/invalid\0path", &policy, 1).await.unwrap_err();
+        assert!(matches!(error, ProbeError::Local(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_missing_local_repository_is_reported_as_local() {
+        let repo = parse_repo("/missing/repository").unwrap();
+        assert_eq!(Verdict::Missing.reason_for(&repo), "the local repository path does not exist");
     }
 
     #[test]
