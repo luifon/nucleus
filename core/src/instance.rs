@@ -652,10 +652,13 @@ pub struct Report {
 }
 
 impl Report {
-    /// False when the process mixes kinds of roots, or in a test instance
-    /// with an action ON or a path refused.
+    /// Required checks apply to both instance kinds. Test instances also
+    /// check every outward action and isolated path.
     pub fn passes(&self) -> bool {
-        self.paths.iter().filter(|p| p.name == ROOT_KIND || p.name == WHATSAPP_SETTINGS_RULE || p.name == "Swarm WhatsApp schema Node.js" || p.name == "Swarm genesis").all(|p| p.ok)
+        self.paths.iter().filter(|p| {
+            matches!(p.name, ROOT_KIND | WHATSAPP_SETTINGS_RULE | "Swarm WhatsApp schema Node.js" | "Swarm genesis")
+                || PERSONAS.iter().any(|(name, _, _)| *name == p.name)
+        }).all(|p| p.ok)
             && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
@@ -1071,6 +1074,11 @@ const BROKER_ROWS: &[&str] = &[ROOT_KIND, "Workspace root", "Instance prefix", "
 /// a new one included, is evaluated for the broker too (fail closed).
 const BROKER_UNCHECKED_ROWS: &[&str] = &[
     WHATSAPP_SETTINGS_RULE,
+    "WhatsApp persona",
+    "WhatsApp group persona",
+    "WhatsApp DM persona",
+    "WhatsApp brain-dump persona",
+    "Dashboard chat persona",
     "Test WhatsApp device auth",
     "Tier-2 memory",
     "Vault",
@@ -1458,6 +1466,25 @@ pub fn supervisor_warning(root: &Path, node: &str) -> Option<String> {
     }
 }
 
+const PERSONAS: &[(&str, &str, Option<&str>)] = &[
+    ("WhatsApp persona", "whatsapp", None),
+    ("WhatsApp group persona", "whatsapp", Some("group")),
+    ("WhatsApp DM persona", "whatsapp", Some("dm")),
+    ("WhatsApp brain-dump persona", "whatsapp", Some("braindump")),
+    ("Dashboard chat persona", "chat", None),
+];
+
+fn add_persona_rows(report: &mut Report, identity: &crate::config::Identity) {
+    for &(name, venue, context) in PERSONAS {
+        let persona = crate::config::resolve_persona(identity, venue, context);
+        report.paths.push(PathRule {
+            name,
+            ok: persona.is_ok(),
+            detail: persona.map(|p| p.display_name).unwrap_or_else(|e| format!("{e:#}")),
+        });
+    }
+}
+
 /// Load the settings and build the report (`nucleus instance check`).
 pub fn check() -> Result<Report> {
     let roots = this_process_roots(&[])?;
@@ -1465,6 +1492,7 @@ pub fn check() -> Result<Report> {
     let mut inputs = inputs_from(&settings);
     inputs.kind_conflict = kind_conflict(&roots);
     let mut report = report(&inputs);
+    add_persona_rows(&mut report, &settings.identity);
     if settings.swarm.enabled {
         if cfg!(target_os = "linux") {
             let sockets = crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real);
@@ -1798,6 +1826,24 @@ pub(crate) mod tests {
         add_copy_state(&mut r, d.path());
         let b = broker_side(r);
         assert!(b.states.iter().all(|s| s.detail.starts_with("not checked by the broker")), "{:?}", b.states);
+    }
+
+    #[test]
+    fn instance_check_refuses_unavailable_personas() {
+        let d = root();
+        let mut r = report(&passing(d.path()));
+        add_persona_rows(&mut r, &crate::config::Identity {
+            user_name: "Operator".into(),
+            workspace_root: d.path().to_path_buf(),
+            tier2_dir: d.path().to_path_buf(),
+        });
+        for name in ["WhatsApp persona", "Dashboard chat persona"] {
+            let row = r.paths.iter().find(|p| p.name == name).unwrap();
+            assert!(!row.ok, "{}", row.detail);
+        }
+        assert!(!r.passes());
+        r.test = false;
+        assert!(!r.passes());
     }
 
     #[test]
