@@ -376,13 +376,9 @@ pub fn report(id: i64, kind: Kind, cmd: &str, s: &Set) -> String {
         Set::Recorded => format!("reminder #{id}: the {} command is recorded; the tick runs it", kind.as_str()),
         Set::Pending { request } => format!(
             "reminder #{id}: the {k} command waits for the operator's approval (request #{request}); until he approves it \
-             the tick does not run it{gate}. The command:\n```\n{cmd}\n```\nTell the operator that request #{request} waits \
+             the reminder stays due and the tick waits. The command:\n```\n{cmd}\n```\nTell the operator that request #{request} waits \
              for his answer; do not retry.",
             k = kind.as_str(),
-            gate = match kind {
-                Kind::Condition => " and the condition counts as false",
-                Kind::Fallback => " and a failed fire sends the plain failure alert",
-            },
         ),
         Set::NotRequested { why } => format!("reminder #{id}: the {} command is stored but does not run: {why}", kind.as_str()),
     }

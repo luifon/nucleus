@@ -154,15 +154,16 @@ async fn ensure_series(conn: &mut sqlx::SqliteConnection) -> Result<()> {
         ).fetch_optional(&mut *conn).await?;
         ensure!(orphan.is_none(),
             "unexpected schema for attention_items.series_id: the legacy layout contains an orphan reference");
-        sqlx::raw_sql(
-            "CREATE TEMP TABLE saved_attention_series AS
-                SELECT id, series_id FROM attention_items WHERE series_id IS NOT NULL;
-             ALTER TABLE attention_items DROP COLUMN series_id;
-             ALTER TABLE attention_items ADD COLUMN series_id TEXT REFERENCES attention_series(id);
-             UPDATE attention_items SET series_id = (SELECT s.series_id FROM saved_attention_series s WHERE s.id = attention_items.id)
-                WHERE id IN (SELECT id FROM saved_attention_series);
-             DROP TABLE saved_attention_series;",
-        ).execute(&mut *conn).await?;
+        for statement in [
+            "CREATE TEMP TABLE saved_attention_series AS SELECT id, series_id FROM attention_items WHERE series_id IS NOT NULL",
+            "ALTER TABLE attention_items DROP COLUMN series_id",
+            "ALTER TABLE attention_items ADD COLUMN series_id TEXT REFERENCES attention_series(id)",
+            "UPDATE attention_items SET series_id = (SELECT s.series_id FROM saved_attention_series s WHERE s.id = attention_items.id)
+                WHERE id IN (SELECT id FROM saved_attention_series)",
+            "DROP TABLE saved_attention_series",
+        ] {
+            sqlx::query(statement).execute(&mut *conn).await?;
+        }
         return Ok(());
     }
     ensure!(fk == [("attention_series".into(), "series_id".into(), "id".into(),
