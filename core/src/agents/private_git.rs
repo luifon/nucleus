@@ -133,8 +133,11 @@ fn git(repo: &Path) -> Result<Command> {
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
     check_repository(repo)?;
     #[cfg(test)]
-    if let Some(f) = *AFTER_CHECK.lock().unwrap() {
-        f(repo);
+    {
+        let hook = *AFTER_CHECK.lock().unwrap();
+        if let Some(f) = hook {
+            f(repo);
+        }
     }
     let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
@@ -282,12 +285,6 @@ mod tests {
         if !repo.join(".inject").exists() {
             return;
         }
-        let elsewhere = repo.join(".elsewhere");
-        let ok = std::process::Command::new("cp").arg("-R").arg(repo.join(".git")).arg(&elsewhere).status().unwrap().success();
-        assert!(ok);
-        let mut cfg = std::fs::read_to_string(elsewhere.join("config")).unwrap();
-        cfg.push_str(&format!("[filter \"x\"]\n\tclean = touch {} && cat\n", repo.join("ran").display()));
-        std::fs::write(elsewhere.join("config"), cfg).unwrap();
         std::fs::write(repo.join(".git/commondir"), "../.elsewhere\n").unwrap();
     }
 
@@ -301,9 +298,27 @@ mod tests {
         std::fs::create_dir_all(d.path().join("agents")).unwrap();
         std::fs::write(d.path().join("agents/a.md"), "a").unwrap();
         std::fs::write(d.path().join(".gitattributes"), "* filter=x\n").unwrap();
+        let elsewhere = d.path().join(".elsewhere");
+        let pin = crate::work::tools::git_pin().unwrap();
+        // Clone the committed objects rather than copying Git's transient
+        // maintenance files while its background process can remove them.
+        let cloned = Command::new(&pin.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["clone", "--quiet", "--bare", "--no-hardlinks"])
+            .arg(d.path())
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(cloned.status.success(), "{}", String::from_utf8_lossy(&cloned.stderr));
+        let config = elsewhere.join("config");
+        let mut cfg = std::fs::read_to_string(&config).unwrap();
+        cfg.push_str(&format!("[filter \"x\"]\n\tclean = touch {} && cat\n", d.path().join("ran").display()));
+        std::fs::write(config, cfg).unwrap();
         std::fs::write(d.path().join(".inject"), "").unwrap();
         *AFTER_CHECK.lock().unwrap() = Some(inject_commondir);
         let r = commit_paths(d.path(), &["agents"], "test");
+        *AFTER_CHECK.lock().unwrap() = None;
         assert!(d.path().join(".git/commondir").exists(), "the injection ran");
         assert!(!d.path().join("ran").exists(), "the filter program of the other configuration did not run: {r:?}");
     }
