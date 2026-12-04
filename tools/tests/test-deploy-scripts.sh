@@ -1390,7 +1390,7 @@ assert_contains "$OUT" "DRY   dev.nucleus.whatsapp — would bootout"
 
 test_case "launchd recycle respects a hold placed after bootout"
 rm -f "$S/bootout" "$L/launchctl.log"
-FAKE_DISABLED=dev.nucleus.whatsapp EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin FAKE_DISABLED_ON_BOOTOUT=dev.nucleus.discord" run tools/restart-bots.sh --force
+FAKE_DISABLED="dev.nucleus.whatsapp dev.nucleus.nucleus-dashboard" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin FAKE_DISABLED_ON_BOOTOUT=dev.nucleus.discord" run tools/restart-bots.sh --force
 assert_eq "$RC" 0
 assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
 assert_eq "$(grep -c '^launchctl bootstrap ' "$L/launchctl.log")" 0
