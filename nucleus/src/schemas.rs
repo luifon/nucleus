@@ -150,12 +150,12 @@ mod tests {
             nucleus_core::tasks::open(root).await.unwrap().close().await;
             let path = root.join(nucleus_core::tasks::TASKS_DB_PATH);
             let newer = nucleus_core::tasks::SCHEMA.versions().last().unwrap() + 1;
-            // Write the newer build's migration outside this build's stores
-            // and put the fixture in a sidecar-free journal mode before testing.
+            // Write the newer build's migration outside this build's stores.
+            // Close the WAL connection before checking for stray sidecars.
             use sqlx::{ConnectOptions, Connection};
             let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(&path)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
                 .connect()
                 .await
                 .unwrap();
@@ -166,7 +166,13 @@ mod tests {
                 .unwrap();
             conn.close().await.unwrap();
             let side = |s: &str| root.join(format!("{}{s}", nucleus_core::tasks::TASKS_DB_PATH)).exists();
-            assert!(!side("-wal") && !side("-shm"));
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while side("-wal") || side("-shm") {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the fixture's WAL and SHM are removed when its connections close");
             let before = std::fs::read(&path).unwrap();
             for e in [nucleus_core::tasks::open(root).await.unwrap_err(), nucleus_core::tasks::open_read_only(root).await.unwrap_err()] {
                 let ahead = e.downcast_ref::<nucleus_core::migrate::SchemaAhead>().unwrap_or_else(|| panic!("not the named error: {e:#}"));
