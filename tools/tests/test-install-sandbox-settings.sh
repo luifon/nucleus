@@ -290,6 +290,15 @@ OUT="$(env -u NUCLEUS_WORKSPACE_ROOT HOME="$SCRATCH/home" "$INSTALL" --settings 
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 [ "$(jq -c . "$SETTINGS")" = '{}' ] || fail "user_fallback = false left: $(cat "$SETTINGS")"
 
+case_ "test instance refuses an interactive sandbox path linked to the user file"
+printf '[instance]\ntest = true\n' > "$WS/nucleus.toml"
+printf 'NUCLEUS_LAUNCHD_PREFIX=sandbox.fixture\n' > "$WS/.env"
+mkdir -p "$WS/claude-config"
+ln -s "$INTERACTIVE" "$WS/claude-config/sandbox-interactive.json"
+OUT="$(env -u NUCLEUS_WORKSPACE_ROOT HOME="$SCRATCH/home" NUCLEUS_BIN="$NUCLEUS_BIN" \
+  "$INSTALL" --workspace "$WS" --binary "$FAKE" 2>&1)"; RC=$?
+[ "$RC" -eq 1 ] && [[ "$OUT" == *"outside it (or a symbolic link)"* ]] || fail "$RC: $OUT"
+
 echo
 echo "$RUN cases, $FAILED failure(s)"
 [ "$FAILED" -eq 0 ]

@@ -51,6 +51,7 @@ mkdir -p "$OTHER"
 run() {
   local dir="$1"; shift
   OUT="$(cd "$dir" && env -i HOME="$FAKE_HOME" PATH="$BIN:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" \
+    CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-}" \
     zsh -f -c 'source "$1"; shift; claude "$@"' zsh "$WRAPPER" "$@" 2>&1)"
   RC=$?
 }
@@ -68,6 +69,15 @@ run "$OTHER" -p-free-arg
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 [ "$(settings_value | jq -c .)" = "$(printf '%s' "$SB" | jq -c .)" ] || fail "settings: $OUT"
 [ "$(printf '%s\n' "$OUT" | tail -1)" = "-p-free-arg" ] || fail "caller arguments lost: $OUT"
+
+case_ "an instance's Claude configuration does not fall back to the user sandbox"
+instance_config="$SCRATCH/claude-config"
+mkdir "$instance_config"
+CLAUDE_CONFIG_DIR="$instance_config" run "$OTHER" --resume fixture
+[ "$RC" -eq 0 ] && [ "$OUT" = $'--resume\nfixture' ] || fail "$RC: $OUT"
+printf '%s\n' "$SB" | jq '.sandbox.filesystem.allowWrite = ["/instance"]' > "$instance_config/sandbox-interactive.json"
+CLAUDE_CONFIG_DIR="$instance_config" run "$OTHER"
+[ "$(settings_value | jq -r '.sandbox.filesystem.allowWrite[0]')" = /instance ] || fail "$OUT"
 
 case_ "installed, inside a checkout: settings and the private skill folder"
 run "$MAIN"

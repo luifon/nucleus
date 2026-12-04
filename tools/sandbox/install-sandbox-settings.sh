@@ -108,7 +108,9 @@ if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
   [ -n "$settings_set" ] || settings="$INSTANCE_CLAUDE_HOME/settings.json"
   interactive="$INSTANCE_CLAUDE_HOME/sandbox-interactive.json"
   mkdir -p "$INSTANCE_CLAUDE_HOME"
-  path_inside "$settings" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the sandbox settings only into $INSTANCE_CLAUDE_HOME; $settings is outside it (or a symbolic link); nothing changed"
+  for path in "$settings" "$interactive"; do
+    path_inside "$path" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the sandbox settings only into $INSTANCE_CLAUDE_HOME; $path is outside it (or a symbolic link); nothing changed"
+  done
 fi
 [ -n "$binary" ] || binary="$workspace/target/release/nucleus"
 [ -x "$binary" ] || die "$binary is missing or not executable; build nucleus first"
