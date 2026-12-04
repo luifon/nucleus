@@ -130,14 +130,13 @@ sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 wrapper="$dest/delete-guard.sh"
-guard_env=""
+guard_state=""
 if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
   guard_state="$INSTANCE_CLAUDE_HOME/delete-guard-state"
   path_inside "$guard_state" "$INSTANCE_CLAUDE_HOME" || die "the test guard state points outside the instance"
-  guard_env="NUCLEUS_DELETE_GUARD_CONFIG=$(sq "$config") NUCLEUS_DELETE_GUARD_STATE=$(sq "$guard_state") "
 fi
 # The command Claude Code runs. When the wrapper is missing it refuses.
-hook_cmd="[ -x $(sq "$wrapper") ] && ${guard_env}exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
+hook_cmd="[ -x $(sq "$wrapper") ] && exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
 
 # --- copied files ------------------------------------------------------------
 
@@ -146,7 +145,17 @@ if [ "$uninstall" -eq 0 ]; then
   for pair in "$binary:delete-guard" "$wrapper_src:delete-guard.sh"; do
     src="${pair%:*}"; name="${pair##*:}"
     tmp="$(mktemp "$dest/.$name.XXXXXX")"
-    cp "$src" "$tmp"
+    if [ "$name" = delete-guard.sh ] && [ -n "$guard_state" ]; then
+      {
+        IFS= read -r shebang
+        printf '%s\n' "$shebang"
+        printf 'export NUCLEUS_DELETE_GUARD_CONFIG=%s\n' "$(sq "$config")"
+        printf 'export NUCLEUS_DELETE_GUARD_STATE=%s\n' "$(sq "$guard_state")"
+        cat
+      } < "$src" > "$tmp"
+    else
+      cp "$src" "$tmp"
+    fi
     chmod 755 "$tmp"
     mv -f "$tmp" "$dest/$name"
   done
