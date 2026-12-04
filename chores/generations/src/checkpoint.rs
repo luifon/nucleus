@@ -1261,7 +1261,7 @@ const ACTION_STORES: &[(&str, &[&str])] = &[
 ];
 
 fn read_action_rows(database: &Path, table: &str) -> Result<std::collections::BTreeMap<String, String>> {
-    if !database.is_file() {
+    if !regular_file(database)? {
         return Ok(Default::default());
     }
     check_destination(database)?;
@@ -1299,12 +1299,24 @@ fn read_action_rows(database: &Path, table: &str) -> Result<std::collections::BT
     Ok(records)
 }
 
+fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => Ok(md.is_file()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn write_return_report(old: &Path, candidate: &Path, report: &Path) -> Result<()> {
     use std::fmt::Write;
     let mut text = String::from(
         "Actions recorded after the first-install checkpoint\n\n+         Candidate files and databases are retained in candidate-before-return.\n+         Review all queued and ambiguous actions and verify any mail, calendar, publication, or device changes with the service.\n+         Confirmation applies known reminder and message receipts to the old schema. Candidate-only rows and actions without a compatible receipt need manual review.\n\n"
     );
     for (db, tables) in ACTION_STORES {
+        if [old, candidate].into_iter().any(|root| root.join(db).is_symlink()) {
+            writeln!(text, "{db} is a symbolic link. Inspect the captured target and reconcile its receipts manually before confirming.")?;
+            continue;
+        }
         for table in *tables {
             let before = read_action_rows(&old.join(db), table)?;
             let after = read_action_rows(&candidate.join(db), table)?;
@@ -1343,7 +1355,7 @@ fn finish_return(
         for (db, _) in ACTION_STORES {
             let live = l.root.join(db);
             let saved = candidate.join("workspace").join(db);
-            if live.is_file() && saved.is_file() {
+            if regular_file(&live)? && regular_file(&saved)? {
                 check_destination(&live)?;
                 check_destination(&saved)?;
                 reconciled.extend(crate::reconcile::reconcile_db(db, &live, &saved, &store::now())?);
