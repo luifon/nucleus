@@ -144,6 +144,7 @@ fn copy_entry(source: &Path, dest: &Path) -> Result<()> {
             #[cfg(target_os = "macos")]
             {
                 macos_files::check_access_metadata(source)?;
+                macos_files::preserve_sparse_copy(source, &file, &md)?;
                 macos_files::set_attributes(&file, &macos_files::attributes(source)?)?;
             }
             fs::File::open(&file)?.sync_all()?;
@@ -248,9 +249,13 @@ fn private_tempdir(prefix: &str, parent: &Path) -> Result<tempfile::TempDir> {
 fn bytes_needed(root: &Path, filters: &[String]) -> Result<u64> {
     let mut identities = std::collections::HashSet::new();
     let mut bytes = 4096u64;
-    visit(root, filters, &mut |_, md| {
+    visit(root, filters, &mut |path, md| {
         if identities.insert((md.dev(), md.ino())) {
-            bytes = bytes.saturating_add(4096).saturating_add(md.blocks().saturating_mul(512));
+            #[cfg(target_os = "macos")]
+            let size = macos_files::copy_budget(path, md)?;
+            #[cfg(not(target_os = "macos"))]
+            let size = { let _ = path; md.blocks().saturating_mul(512) };
+            bytes = bytes.saturating_add(4096).saturating_add(size);
         }
         Ok(())
     })?;
@@ -307,8 +312,10 @@ fn rsync(src: &Path, dest: &Path, filters: &[String], verify: bool) -> Result<()
     cmd.args(["-aS", "--hard-links", "--delete", "--checksum"]);
     command(cmd.args(filters).arg("--").arg(src.join(".")).arg(dest.join(".")))?;
     #[cfg(target_os = "macos")]
-    visit(src, filters, &mut |path, _| {
-        macos_files::set_attributes(&dest.join(path.strip_prefix(src)?), &macos_files::attributes(path)?)
+    visit(src, filters, &mut |path, md| {
+        let dest = dest.join(path.strip_prefix(src)?);
+        macos_files::preserve_sparse_copy(path, &dest, md)?;
+        macos_files::set_attributes(&dest, &macos_files::attributes(path)?)
     })?;
     Ok(())
 }
@@ -596,6 +603,7 @@ fn restore_archive_metadata(archive: &Path, into: &Path) -> Result<()> {
     // Darwin applies the umask when creating a symlink. tar restores the
     // target and timestamps, and the archived mode needs a separate lchmod.
     let root = into.canonicalize()?;
+    let mut sparse_reader = fs::File::open(archive)?;
     let mut tar = tar::Archive::new(fs::File::open(archive)?);
     for entry in tar.entries_with_seek()? {
         let mut entry = entry?;
@@ -615,6 +623,7 @@ fn restore_archive_metadata(archive: &Path, into: &Path) -> Result<()> {
             ensure!(fs::symlink_metadata(&path)?.is_symlink(), "expected an extracted symlink: {}", path.display());
             set_symlink_mode(&path, entry.header().mode()?)?;
         }
+        macos_files::restore_sparse(&mut sparse_reader, &entry, &path)?;
         macos_files::apply_archive_attributes(&mut entry, &path)?;
     }
     Ok(())
@@ -1094,6 +1103,10 @@ fn restore(
         return Ok(());
     }
     let archive = checkpoint.join("workspace.tar");
+    #[cfg(target_os = "macos")]
+    let extraction_bytes = macos_files::archive_budget(&archive)?;
+    #[cfg(not(target_os = "macos"))]
+    let extraction_bytes = fs::metadata(&archive)?.len();
     let mut candidate_bytes = 0u64;
     if !journal.candidate_saved {
         candidate_bytes = bytes_needed(&l.root, &workspace_filters())?
@@ -1106,7 +1119,7 @@ fn restore(
             }
         }
     }
-    check_space(&checkpoint, fs::metadata(&archive)?.len().saturating_add(candidate_bytes)
+    check_space(&checkpoint, extraction_bytes.saturating_add(candidate_bytes)
         .saturating_add(16 * 1024 * 1024), "candidate retention and return extraction")?;
     let stage = private_tempdir(".return-stage-", &checkpoint)?;
     unpack(&archive, stage.path())?;
@@ -1414,6 +1427,44 @@ mod tests {
         assert!(validate_live_links(&root, &[]).unwrap_err().to_string().contains("not-captured.db"));
     }
 
+    #[test]
+    fn checkpoint_reconciles_whatsapp_receipts_using_the_old_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        let candidate = dir.path().join("candidate.db");
+        let old_queue = rusqlite::Connection::open(&old).unwrap();
+        old_queue.execute_batch(
+            "CREATE TABLE outbound_queue(id INTEGER PRIMARY KEY, source TEXT, enqueued_at TEXT,
+                body TEXT, status TEXT, attempts INTEGER, sent_at TEXT, msg_id TEXT);
+             CREATE TABLE session_inbox(id INTEGER PRIMARY KEY, source TEXT, enqueued_at TEXT,
+                payload TEXT, status TEXT, attempts INTEGER, delivered_at TEXT);
+             INSERT INTO outbound_queue VALUES (1, 'fixture', 't1', 'first', 'pending', 0, NULL, NULL),
+                 (2, 'fixture', 't1', 'different original message', 'pending', 0, NULL, NULL);
+             INSERT INTO session_inbox VALUES (1, 'fixture', 't1', 'context', 'pending', 0, NULL);"
+        ).unwrap();
+        fs::copy(&old, &candidate).unwrap();
+        let candidate_queue = rusqlite::Connection::open(&candidate).unwrap();
+        candidate_queue.execute_batch(
+            "ALTER TABLE outbound_queue ADD COLUMN dedup_key TEXT;
+             ALTER TABLE outbound_queue ADD COLUMN wa_ts INTEGER;
+             UPDATE outbound_queue SET status='sent', sent_at='t2', msg_id='receipt';
+             UPDATE outbound_queue SET body='reused id', enqueued_at='t2' WHERE id=2;
+             INSERT INTO outbound_queue VALUES (3, 'fixture', 't2', 'new message', 'sent', 1, 't3', 'new receipt', NULL, NULL);
+             UPDATE session_inbox SET status='delivered', delivered_at='t2';"
+        ).unwrap();
+        drop(candidate_queue);
+        let mark = || crate::reconcile::reconcile_db("memory/whatsapp.db", &old, &candidate, "2030-01-01T00:00:00Z").unwrap();
+        assert_eq!(mark().iter().map(|table| table.marked_done).sum::<u64>(), 2);
+        assert_eq!(mark().iter().map(|table| table.marked_done).sum::<u64>(), 0);
+        let states: String = old_queue.query_row(
+            "SELECT group_concat(status, ',') FROM (SELECT status FROM outbound_queue ORDER BY id)",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(states, "sent,pending");
+        let received: String = old_queue.query_row("SELECT delivered_at FROM session_inbox WHERE id=1", [], |row| row.get(0)).unwrap();
+        assert_eq!(received, "t2");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn the_open_file_inventory_identifies_an_unregistered_holder() {
@@ -1442,6 +1493,7 @@ mod tests {
     #[test]
     fn darwin_archive_keeps_sparse_extents() {
         use std::io::{Seek, Write};
+        use std::os::fd::AsRawFd;
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("source");
         let dst = temp.path().join("dest");
@@ -1449,12 +1501,21 @@ mod tests {
         fs::create_dir(&dst).unwrap();
         let path = src.join("sparse");
         let mut file = fs::File::create(&path).unwrap();
+        let stride = 2 * 1024 * 1024;
         for index in 0..7 {
-            file.seek(std::io::SeekFrom::Start(index * 2 * 1024 * 1024)).unwrap();
+            file.seek(std::io::SeekFrom::Start(index * stride)).unwrap();
             file.write_all(b"data").unwrap();
         }
         file.set_len(32 * 1024 * 1024).unwrap();
         file.sync_all().unwrap();
+        // APFS may preallocate the gaps between writes. Punch real holes
+        // so this fixture exercises the extended GNU sparse headers.
+        for index in 0..6 {
+            let mut extent = unsafe { std::mem::zeroed::<libc::fpunchhole_t>() };
+            extent.fp_offset = (index * stride + 16 * 1024) as i64;
+            extent.fp_length = (stride - 16 * 1024) as i64;
+            assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &extent as *const _) }, 0);
+        }
         let archive = temp.path().join("sparse.tar");
         archive_contents(&src, &archive).unwrap();
         assert!(fs::metadata(&archive).unwrap().len() < 1024 * 1024);
@@ -1462,6 +1523,11 @@ mod tests {
         let restored = dst.join("sparse");
         assert!(fs::metadata(&restored).unwrap().blocks() < 2048);
         assert_eq!(store::sha256_file(&restored).unwrap(), store::sha256_file(&path).unwrap());
+        let copied = temp.path().join("copied");
+        fs::create_dir(&copied).unwrap();
+        rsync(&src, &copied, &[], false).unwrap();
+        rsync(&src, &copied, &[], true).unwrap();
+        assert!(fs::metadata(copied.join("sparse")).unwrap().blocks() < 2048);
     }
 
     #[test]
@@ -1508,10 +1574,10 @@ mod tests {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE messages (body TEXT); INSERT INTO messages VALUES ('old')").unwrap();
         let prior = previous_generation_state(&l, &checkpoint).unwrap();
-        let settings = dir.path().join("home/claude/settings.json");
+        let user_settings = dir.path().join("home/claude/settings.json");
         let new_hook = dir.path().join("home/hooks/new-hook");
-        fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        fs::write(&settings, "old user settings").unwrap();
+        fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        fs::write(&user_settings, "old user settings").unwrap();
         capture(
             &l,
             &Request {
@@ -1520,7 +1586,7 @@ mod tests {
                 path: checkpoint.clone(),
                 external_stores: Vec::new(),
                 stop_tmux: false,
-                user_files: vec![settings.clone(), new_hook.clone()],
+                user_files: vec![user_settings.clone(), new_hook.clone()],
             },
             &[],
             prior.path(),
@@ -1547,7 +1613,7 @@ mod tests {
         assert!(names.contains(&PathBuf::from("workspace/backup-repo/._existing")));
         assert!(!names.contains(&PathBuf::from("workspace/backup-repo/._config")));
         fs::write(&custom, b"updated custom job").unwrap();
-        fs::write(&settings, "candidate user settings").unwrap();
+        fs::write(&user_settings, "candidate user settings").unwrap();
         fs::create_dir_all(new_hook.parent().unwrap()).unwrap();
         fs::write(&new_hook, "new wrapper").unwrap();
         fs::remove_file(&readonly).unwrap();
@@ -1560,7 +1626,7 @@ mod tests {
         fs::write(&archive, saved).unwrap();
         restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint, false, false).unwrap();
         assert!(nucleus_core::restore_gate::path(&root).exists());
-        assert_eq!(fs::read_to_string(&settings).unwrap(), "old user settings");
+        assert_eq!(fs::read_to_string(&user_settings).unwrap(), "old user settings");
         assert!(!new_hook.exists());
         restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint, true, false).unwrap();
         assert!(Command::new(l.installed_bin()).status().unwrap().success());

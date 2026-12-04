@@ -131,13 +131,10 @@ pub fn apply_archive_attributes(entry: &mut tar::Entry<'_, fs::File>, path: &Pat
     set_attributes(path, &expected)
 }
 
-/// The tar crate's GNU sparse writer uses SEEK_HOLE on Linux only.
-pub fn append_sparse(tar: &mut tar::Builder<fs::File>, path: &Path, name: &Path, md: &fs::Metadata) -> Result<bool> {
-    if !md.is_file() || md.len() <= md.blocks().saturating_mul(512) {
-        return Ok(false);
-    }
-    let mut file = fs::File::open(path)?;
-    let size = i64::try_from(md.len())?;
+type Extent = (u64, u64);
+
+fn sparse_extents(file: &fs::File, path: &Path, len: u64) -> Result<Vec<Extent>> {
+    let size = i64::try_from(len)?;
     let mut offset = 0;
     let mut extents = Vec::new();
     while offset < size {
@@ -155,8 +152,130 @@ pub fn append_sparse(tar: &mut tar::Builder<fs::File>, path: &Path, name: &Path,
         offset = hole;
     }
     if offset < size {
-        extents.push((md.len(), 0));
+        extents.push((len, 0));
     }
+    Ok(extents)
+}
+
+fn is_sparse(md: &fs::Metadata) -> bool {
+    md.is_file() && md.len() > md.blocks().saturating_mul(512)
+}
+
+fn last_data(extents: &[Extent]) -> u64 {
+    extents.iter().rev().find_map(|(offset, len)| (*len != 0).then_some(offset + len)).unwrap_or(0)
+}
+
+pub fn copy_budget(path: &Path, md: &fs::Metadata) -> Result<u64> {
+    let allocated = md.blocks().saturating_mul(512);
+    if !is_sparse(md) {
+        return Ok(allocated);
+    }
+    // APFS can allocate gaps between data writes. Reserve room for that
+    // transient allocation until the recorded holes are punched again.
+    let extents = sparse_extents(&fs::File::open(path)?, path, md.len())?;
+    Ok(allocated.max(last_data(&extents)))
+}
+
+fn punch_gaps(path: &Path, extents: &[Extent]) -> Result<()> {
+    let md = fs::symlink_metadata(path)?;
+    let allocated = md.blocks().saturating_mul(512);
+    let expected = extents.iter().map(|(_, len)| len).sum::<u64>();
+    if allocated <= expected {
+        return Ok(());
+    }
+    let mode = md.mode() & 0o7777;
+    if mode & 0o200 == 0 {
+        super::set_symlink_mode(path, mode | 0o200)?;
+    }
+    let result = (|| -> Result<()> {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        let block = md.blksize();
+        let mut end = 0u64;
+        for &(offset, len) in extents {
+            let hole_start = end.div_ceil(block) * block;
+            let hole_end = offset / block * block;
+            if hole_end > hole_start {
+                let mut hole = unsafe { std::mem::zeroed::<libc::fpunchhole_t>() };
+                hole.fp_offset = i64::try_from(hole_start)?;
+                hole.fp_length = i64::try_from(hole_end - hole_start)?;
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole as *const _) } != 0 {
+                    return Err(io::Error::last_os_error()).with_context(|| format!("restoring a sparse range of {}", path.display()));
+                }
+            }
+            end = offset + len;
+        }
+        let times = [
+            libc::timespec { tv_sec: md.atime(), tv_nsec: md.atime_nsec() },
+            libc::timespec { tv_sec: md.mtime(), tv_nsec: md.mtime_nsec() },
+        ];
+        if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error()).with_context(|| format!("restoring the timestamps of {}", path.display()));
+        }
+        Ok(())
+    })();
+    if mode & 0o200 == 0 {
+        super::set_symlink_mode(path, mode)?;
+    }
+    result
+}
+
+pub fn preserve_sparse_copy(source: &Path, dest: &Path, md: &fs::Metadata) -> Result<()> {
+    if is_sparse(md) && fs::symlink_metadata(dest)?.blocks() > md.blocks() {
+        let extents = sparse_extents(&fs::File::open(source)?, source, md.len())?;
+        punch_gaps(dest, &extents)?;
+    }
+    Ok(())
+}
+
+fn archived_extents(archive: &mut fs::File, entry: &tar::Entry<'_, fs::File>) -> Result<Vec<Extent>> {
+    let header = entry.header().as_gnu().context("sparse entry is missing its GNU header")?;
+    let mut extents = Vec::new();
+    let mut collect = |items: &[tar::GnuSparseHeader]| -> Result<()> {
+        for item in items.iter().filter(|item| !item.is_empty()) {
+            extents.push((item.offset()?, item.length()?));
+        }
+        Ok(())
+    };
+    collect(&header.sparse)?;
+    let mut more = header.is_extended();
+    archive.seek(SeekFrom::Start(entry.raw_header_position() + 512))?;
+    while more {
+        let mut ext = tar::GnuExtSparseHeader::new();
+        archive.read_exact(ext.as_mut_bytes())?;
+        collect(ext.sparse())?;
+        more = ext.is_extended();
+    }
+    Ok(extents)
+}
+
+pub fn archive_budget(path: &Path) -> Result<u64> {
+    let mut reader = fs::File::open(path)?;
+    let mut bytes = reader.metadata()?.len();
+    let mut archive = tar::Archive::new(fs::File::open(path)?);
+    for entry in archive.entries_with_seek()? {
+        let entry = entry?;
+        if entry.header().entry_type().is_gnu_sparse() {
+            let expanded = last_data(&archived_extents(&mut reader, &entry)?);
+            bytes = bytes.saturating_add(expanded.saturating_sub(entry.header().entry_size()?));
+        }
+    }
+    Ok(bytes)
+}
+
+pub fn restore_sparse(archive: &mut fs::File, entry: &tar::Entry<'_, fs::File>, path: &Path) -> Result<()> {
+    if entry.header().entry_type().is_gnu_sparse() {
+        punch_gaps(path, &archived_extents(archive, entry)?)?;
+    }
+    Ok(())
+}
+
+/// The tar crate's GNU sparse writer uses SEEK_HOLE on Linux only.
+pub fn append_sparse(tar: &mut tar::Builder<fs::File>, path: &Path, name: &Path, md: &fs::Metadata) -> Result<bool> {
+    if !is_sparse(md) {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path)?;
+    let extents = sparse_extents(&file, path, md.len())?;
     let stored = extents.iter().map(|(_, length)| length).sum::<u64>();
     let mut header = tar::Header::new_gnu();
     header.set_metadata(md);
