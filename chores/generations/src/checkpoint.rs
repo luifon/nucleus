@@ -320,7 +320,6 @@ fn stage(
     agents: &Path,
     prefix: &str,
     into: &Path,
-    external: &[PathBuf],
 ) -> Result<()> {
     let workspace = into.join("workspace");
     let jobs = into.join("agents");
@@ -333,7 +332,12 @@ fn stage(
         fs::symlink_metadata(&binary)?.file_type().is_file(),
         "the previous binary must be a regular file"
     );
-    store::copy_executable(&binary, &workspace.join("target/release/nucleus"))?;
+    let saved_binary = workspace.join("target/release/nucleus");
+    store::copy_executable(&binary, &saved_binary)?;
+    ensure!(
+        store::sha256_file(&binary)? == store::sha256_file(&saved_binary)?,
+        "the captured executable differs from the previous binary"
+    );
     rsync(root, &workspace, &filters, false)?;
     rsync(agents, &jobs, &agent_filters(prefix), false)?;
     rsync(root, &workspace, &filters, true)?;
@@ -344,7 +348,6 @@ fn stage(
             "a checkpoint job definition is not a regular file"
         );
     }
-    check_databases(&workspace, &workspace, root, external)?;
     Ok(())
 }
 
@@ -397,13 +400,12 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     let stage_dir = private_tempdir(".checkpoint-stage-", parent)?;
     let staging = private_tempdir(".checkpoint-", parent)?;
     check_stopped_writers(&l.root)?;
-    stage(&l.root, agents, prefix, stage_dir.path(), external_stores)?;
+    stage(&l.root, agents, prefix, stage_dir.path())?;
     for (i, store) in external_stores.iter().enumerate() {
         let dest = stage_dir.path().join("external").join(i.to_string());
         fs::create_dir_all(&dest)?;
         rsync(store, &dest, &[], false)?;
         rsync(store, &dest, &[], true)?;
-        check_databases(&dest, &dest, store, external_stores)?;
     }
     fs::create_dir(stage_dir.path().join("generations"))?;
     rsync(
@@ -422,6 +424,14 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         self::contents_sha256(verification.path(), &[])? == contents_sha256,
         "checkpoint archive does not reproduce the captured contents"
     );
+    // Even a read-only SQLite connection can create WAL sidecars in a
+    // writable directory. Run integrity checks on the verification copy.
+    let verified_workspace = verification.path().join("workspace");
+    check_databases(&verified_workspace, &verified_workspace, &l.root, external_stores)?;
+    for (i, store) in external_stores.iter().enumerate() {
+        let verified_store = verification.path().join("external").join(i.to_string());
+        check_databases(&verified_store, &verified_store, store, external_stores)?;
+    }
     let manifest = Manifest {
         format: 2,
         workspace: l.root.clone(),
