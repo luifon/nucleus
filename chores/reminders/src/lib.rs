@@ -2628,7 +2628,7 @@ mod series_filing_tests {
         std::fs::create_dir_all(root.path().join("memory")).unwrap();
         let pool = super::open_pool(root.path()).await.unwrap();
         let now = chrono::Utc::now();
-        let channel = "scratch".to_owned();
+        let channel = store::CHANNEL_WHATSAPP_DM.to_owned();
         let id = store::insert_with_channels(
             &pool, None, "body", "*/5 * * * *", false, now,
             std::slice::from_ref(&channel), "test", None, None, None, None,
@@ -3182,7 +3182,7 @@ mod recorded_command_tests {
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let pool = open_pool(d.path()).await.unwrap();
         let time = Utc::now() - chrono::Duration::minutes(20);
-        let channels = ["scratch".to_owned()];
+        let channels = [store::CHANNEL_WHATSAPP_DM.to_owned()];
         let id = store::insert_with_channels(
             &pool, Some("held"), "body", "*/5 * * * *", false, time,
             &channels, "test", Some("run"), Some(("true", "change")), None, Some("echo fallback"),
