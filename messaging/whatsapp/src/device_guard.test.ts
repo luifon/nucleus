@@ -20,7 +20,12 @@ test("one bot and one connection owner per machine, with immediate release",{tim
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test("process death releases device ownership without a stale-PID exception",{timeout:8000},async()=>{
+// The TS loader took over three seconds to start under the Linux suite.
+// Keep the existing startup budget elsewhere and the same lock assertions.
+const startupTimeout = process.platform === "linux" ? 20_000 : 3_000;
+const fixtureTimeout = process.platform === "linux" ? 30_000 : 8_000;
+
+test("process death releases device ownership without a stale-PID exception",{timeout:fixtureTimeout},async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),"wa-owner-crash-"));
   const loader=pathToFileURL(path.resolve(import.meta.dirname,"../node_modules/tsx/dist/loader.mjs")).href;
   const module=pathToFileURL(path.join(import.meta.dirname,"device_guard.ts")).href;
@@ -32,7 +37,7 @@ test("process death releases device ownership without a stale-PID exception",{ti
   const child=spawn(process.execPath,["--expose-gc","--import",loader,"--input-type=module","-e",code],{env:{...process.env,FIXTURE_ROOT:root},stdio:["ignore","pipe","pipe"]});
   const exited=new Promise<void>(resolve=>{child.once("exit",()=>resolve());child.once("error",()=>resolve());});
   try {
-    await withTimeout(new Promise<void>((resolve,reject)=>{child.stdout.once("data",()=>resolve());child.once("error",reject);child.once("exit",()=>reject(Error("guard fixture exited before readiness")));}),3000);
+    await withTimeout(new Promise<void>((resolve,reject)=>{child.stdout.once("data",()=>resolve());child.once("error",reject);child.once("exit",()=>reject(Error("guard fixture exited before readiness")));}),startupTimeout);
     assert.equal(tryDeviceGuard(root,"device"),null);child.kill("SIGKILL");await withTimeout(exited,3000);
     const next=tryDeviceGuard(root,"device");assert.ok(next);next.release();
   }finally{child.kill("SIGKILL");await withTimeout(exited,3000).catch(()=>{});fs.rmSync(root,{recursive:true,force:true});}
