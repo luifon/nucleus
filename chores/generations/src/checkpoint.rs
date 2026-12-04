@@ -28,6 +28,7 @@ pub struct Request {
     pub prefix: String,
     pub external_stores: Vec<PathBuf>,
     pub stop_tmux: bool,
+    pub user_files: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,7 +53,7 @@ struct Manifest {
     disabled_overrides: std::collections::BTreeMap<String, bool>,
 }
 
-fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
+pub fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
     if nucleus_core::instance::marked_test(root) {
         // The isolated equivalents all live in the captured workspace.
         return Ok(Vec::new());
@@ -60,7 +61,11 @@ fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
     let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty())
         .map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
-    Ok([
+    let approval = nucleus_core::config::load_approvals_strict(root)?;
+    let dashboard = &approval.dashboard;
+    let totp = nucleus_core::approvals::totp::expand(&dashboard.totp_secret_file);
+    let passkeys = nucleus_core::approvals::passkey::Store::from_config(dashboard).path;
+    let mut paths: Vec<_> = [
         ".claude/settings.json",
         ".local/share/nucleus/hooks/approvals-hook.sh",
         ".local/share/nucleus/hooks/approvals-pre-push",
@@ -73,7 +78,29 @@ fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
         ".config/nucleus/approved-files",
         ".config/nucleus/delete-guard.toml",
         ".config/nucleus/sandbox/interactive.json",
-    ].into_iter().map(|path| home.join(path)).chain([state.join("nucleus/delete-guard")]).collect())
+    ].into_iter().map(|path| home.join(path)).chain([state.join("nucleus/delete-guard")]).collect();
+    // Record per-user authenticator state used by resealing. A separate
+    // login service's system-owned enrollment belongs to that service.
+    let sidecars = |path: &Path, extensions: &[&str]| {
+        extensions.iter().map(|extension| {
+            let mut side = path.as_os_str().to_os_string();
+            side.push(format!(".{extension}"));
+            PathBuf::from(side)
+        }).collect::<Vec<_>>()
+    };
+    for path in [totp.clone(), passkeys.clone()]
+        .into_iter().chain(sidecars(&totp, &["state"])).chain(sidecars(&passkeys, &["lock", "tmp"]))
+        .chain([
+            nucleus_core::approvals::device::key_path(&dashboard.totp_secret_file),
+            nucleus_core::approvals::device::epoch_path(&dashboard.totp_secret_file),
+        ]) {
+        if path.starts_with(&home) && !path.starts_with(root) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 /// Never use a redirected workspace, external store, or home destination.
@@ -371,7 +398,7 @@ fn validate_live_links(root: &Path, external: &[PathBuf]) -> Result<()> {
 pub fn recheck(l: &Layout, request: &Request) -> Result<()> {
     #[cfg(target_os = "macos")]
     check_tmux(nucleus_core::instance::marked_test(&l.root), &request.prefix, false)?;
-    check_stopped_writers(&l.root, &request.external_stores, &user_files(&l.root)?)
+    check_stopped_writers(&l.root, &request.external_stores, &request.user_files)
 }
 
 fn source_stamps(root: &Path, external: &[PathBuf], user_files: &[PathBuf]) -> Result<Vec<(PathBuf, [i64; 4])>> {
@@ -700,6 +727,33 @@ pub fn previous_generation_state(l: &Layout, checkpoint: &Path) -> Result<tempfi
     Ok(temp)
 }
 
+pub fn check_capture_space(l: &Layout, request: &Request, generations: &Path, recovery: Option<&Path>, user_files: &[PathBuf]) -> Result<()> {
+    let checkpoint = location(&l.root, &request.path)?;
+    let mut needed = bytes_needed(&l.root, &workspace_filters())?
+        .saturating_add(bytes_needed(&request.agents, &agent_filters(&request.prefix))?)
+        .saturating_add(bytes_needed(generations, &[])?)
+        .saturating_add(fs::metadata(l.installed_bin())?.len());
+    for external in &request.external_stores {
+        needed = needed.saturating_add(bytes_needed(external, &[])?);
+    }
+    for path in user_files {
+        match fs::symlink_metadata(path) {
+            Ok(md) if md.is_dir() => needed = needed.saturating_add(bytes_needed(path, &[])?),
+            Ok(md) => needed = needed.saturating_add(md.len()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if let Some(recovery) = recovery {
+        needed = needed.saturating_add(fs::metadata(recovery)?.len());
+    }
+    check_space(checkpoint.parent().unwrap(), needed.saturating_mul(3).saturating_add(16 * 1024 * 1024), "checkpoint")
+}
+
+pub fn preflight(l: &Layout, request: &Request, recovery: &Path) -> Result<()> {
+    check_capture_space(l, request, &l.dir, Some(recovery), &request.user_files)
+}
+
 fn check_stopped_writers(root: &Path, external: &[PathBuf], user_files: &[PathBuf]) -> Result<()> {
     let mut active: Vec<_> = nucleus_core::restore_gate::live_writers(root)
         .into_iter()
@@ -721,12 +775,12 @@ fn check_stopped_writers(root: &Path, external: &[PathBuf], user_files: &[PathBu
 #[cfg(target_os = "macos")]
 fn open_files(root: &Path, external: &[PathBuf], user_files: &[PathBuf]) -> Result<Vec<String>> {
     use std::os::unix::ffi::OsStrExt;
-    let output = Command::new("/usr/sbin/lsof").args(["-nP", "-F0pcfn"]).output()?;
+    let output = Command::new("/usr/sbin/lsof").args(["-nP", "-F0pcfan"]).output()?;
     ensure!(output.status.success() && output.stderr.is_empty(),
         "cannot inspect open files: {}", String::from_utf8_lossy(&output.stderr).trim());
     let filters = workspace_filters();
     let mut active = std::collections::BTreeSet::new();
-    let (mut pid, mut process, mut fd) = (0u32, &b""[..], &b""[..]);
+    let (mut pid, mut process, mut fd, mut access) = (0u32, &b""[..], &b""[..], &b""[..]);
     for field in output.stdout.split(|c| *c == 0) {
         let Some((&tag, value)) = field.strip_prefix(b"\n").unwrap_or(field).split_first() else { continue };
         match tag {
@@ -734,17 +788,31 @@ fn open_files(root: &Path, external: &[PathBuf], user_files: &[PathBuf]) -> Resu
                 pid = std::str::from_utf8(value)?.parse()?;
                 process = b"";
                 fd = b"";
+                access = b"";
             }
             b'c' => process = value,
-            b'f' => fd = value,
+            b'f' => {
+                fd = value;
+                access = b"";
+            }
+            b'a' => access = value,
             b'n' if pid != std::process::id() => {
                 let value = value.strip_suffix(b" (deleted)").unwrap_or(value);
                 let value = value.strip_prefix(b"/System/Volumes/Data").unwrap_or(value);
                 let path = Path::new(std::ffi::OsStr::from_bytes(value));
                 let workspace_file = path.strip_prefix(root).is_ok_and(|relative| {
-                    (fd != b"cwd" || !relative.as_os_str().is_empty()) &&
-                        (relative == Path::new("target/release/nucleus") || relative.starts_with("generations") ||
-                        !relative.ancestors().any(|p| excluded(p, true, &filters)))
+                    // The detached install guard supervises its own parent
+                    // and holds this log open until that parent exits.
+                    let generations_store = relative.starts_with("generations") &&
+                        relative != Path::new("generations/guard.log");
+                    let store = ["memory", "vault", "tier2", "claude-config", ".nucleus"]
+                        .iter().any(|path| relative.starts_with(path))
+                        || relative.extension().is_some_and(|ext| ["db", "sqlite", "sqlite3"].iter().any(|suffix| ext == *suffix));
+                    let write_handle = fd.first().is_some_and(u8::is_ascii_digit) && access != b"r";
+                    let local_child = fd == b"cwd" && !relative.as_os_str().is_empty();
+                    relative == Path::new("target/release/nucleus") || generations_store ||
+                        (store || write_handle || local_child) &&
+                        !relative.ancestors().any(|p| excluded(p, true, &filters))
                 });
                 if workspace_file || external.iter().chain(user_files).any(|base| path.starts_with(base)) {
                     active.insert(format!("pid {pid} {} ({})", String::from_utf8_lossy(process), path.display()));
@@ -804,6 +872,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         path: checkpoint,
         external_stores,
         stop_tmux,
+        user_files,
     } = request;
     ensure!(
         l.dir == l.root.join("generations"),
@@ -812,8 +881,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     let checkpoint = location(&l.root, checkpoint)?;
     let parent = checkpoint.parent().unwrap();
     let test_instance = nucleus_core::instance::marked_test(&l.root);
-    let user_files = if recovery.is_some() { user_files(&l.root)? } else { Vec::new() };
-    for path in &user_files {
+    for path in user_files {
         check_destination(path)?;
         if path.is_dir() {
             visit(path, &[], &mut |entry, md| {
@@ -822,37 +890,23 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
             })?;
         }
     }
-    let mut needed = bytes_needed(&l.root, &workspace_filters())?
-        .saturating_add(bytes_needed(agents, &agent_filters(prefix))?)
-        .saturating_add(bytes_needed(&generations.join("generations"), &[])?)
-        .saturating_add(fs::metadata(l.installed_bin())?.len());
-    for external in external_stores {
-        needed = needed.saturating_add(bytes_needed(external, &[])?);
-    }
-    for path in &user_files {
-        match fs::symlink_metadata(path) {
-            Ok(md) if md.is_dir() => needed = needed.saturating_add(bytes_needed(path, &[])?),
-            Ok(md) => needed = needed.saturating_add(md.len()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if let Some(recovery) = recovery {
-        needed = needed.saturating_add(fs::metadata(recovery)?.len());
-    }
-    check_space(parent, needed.saturating_mul(3).saturating_add(16 * 1024 * 1024), "checkpoint")?;
+    check_capture_space(l, request, &generations.join("generations"), recovery, user_files)?;
     #[cfg(target_os = "macos")]
-    check_tmux(test_instance, prefix, *stop_tmux)?;
+    if recovery.is_some() {
+        check_tmux(test_instance, prefix, *stop_tmux)?;
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = stop_tmux;
-    check_stopped_writers(&l.root, external_stores, &user_files)?;
+    check_stopped_writers(&l.root, external_stores, user_files)?;
     #[cfg(target_os = "macos")]
     std::thread::sleep(Duration::from_secs(2));
     #[cfg(target_os = "macos")]
-    check_tmux(test_instance, prefix, false)?;
-    check_stopped_writers(&l.root, external_stores, &user_files)?;
+    if recovery.is_some() {
+        check_tmux(test_instance, prefix, false)?;
+    }
+    check_stopped_writers(&l.root, external_stores, user_files)?;
     validate_live_links(&l.root, external_stores)?;
-    let before = source_stamps(&l.root, external_stores, &user_files)?;
+    let before = source_stamps(&l.root, external_stores, user_files)?;
     let stage_dir = private_tempdir(".checkpoint-stage-", parent)?;
     let staging = private_tempdir(".checkpoint-", parent)?;
     stage(&l.root, agents, prefix, stage_dir.path())?;
@@ -861,7 +915,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         copy_entry(path, &stage_dir.path().join("user").join(index.to_string()))?;
     }
     for (i, store) in external_stores.iter().enumerate() {
-        check_stopped_writers(&l.root, external_stores, &user_files)?;
+        check_stopped_writers(&l.root, external_stores, user_files)?;
         let dest = stage_dir.path().join("external").join(i.to_string());
         copy_entry(store, &dest)?;
     }
@@ -873,7 +927,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         false,
     )?;
     let archive = staging.path().join("workspace.tar");
-    check_stopped_writers(&l.root, external_stores, &user_files)?;
+    check_stopped_writers(&l.root, external_stores, user_files)?;
     archive_contents(stage_dir.path(), &archive)?;
     let verification = private_tempdir(".checkpoint-verify-", parent)?;
     unpack(&archive, verification.path())?;
@@ -905,7 +959,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         external_stores: external_stores.clone(),
         archive_sha256: store::sha256_file(&archive)?,
         contents_sha256: Some(contents_sha256),
-        user_files,
+        user_files: user_files.clone(),
         recovery_sha256,
         test_instance,
         disabled_overrides: if recovery.is_some() {
@@ -929,7 +983,9 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         rsync(external, &stage_dir.path().join("external").join(i.to_string()), &[], true)?;
     }
     #[cfg(target_os = "macos")]
-    check_tmux(test_instance, prefix, false)?;
+    if recovery.is_some() {
+        check_tmux(test_instance, prefix, false)?;
+    }
     check_stopped_writers(&l.root, external_stores, &manifest.user_files)?;
     ensure!(source_stamps(&l.root, external_stores, &manifest.user_files)? == before,
         "checkpoint sources changed during capture; the checkpoint was not published");
@@ -964,7 +1020,8 @@ fn saved_step(journal: &mut ReturnJournal, path: &Path, step: String) -> Result<
 
 #[cfg(target_os = "macos")]
 pub fn run_offline(root: Option<&Path>, checkpoint: &Path, confirm: bool, stop_tmux: bool) -> Result<()> {
-    let manifest = read_checkpoint(checkpoint)?;
+    let manifest = read_checkpoint(checkpoint)
+        .context("checkpoint verification failed before any workspace or job changes; use an intact checkpoint")?;
     if let Some(root) = root {
         ensure!(root.canonicalize()? == manifest.workspace, "checkpoint belongs to {}", manifest.workspace.display());
     }
@@ -1097,8 +1154,9 @@ fn restore(
     let _lock = store::FileLock::acquire(&l.lock_path())?;
     let current = deps.services.checkpoint_jobs(&l.installed_bin())?;
     let identity = nucleus_core::restore_gate::GateProc::this();
+    let txn = format!("first-install-return-{}", &manifest.archive_sha256[..12]);
     let gate = nucleus_core::restore_gate::Gate::install(
-        "first-install-return",
+        &txn,
         "return to the previous install",
         vec![identity.clone()],
     );
@@ -1110,14 +1168,18 @@ fn restore(
     install::wait_for_binary(l, deps, Duration::from_secs(60), &[identity])?;
 
     #[cfg(target_os = "macos")]
-    check_tmux(manifest.test_instance, prefix, stop_tmux)?;
+    if manifest.recovery_sha256.is_some() {
+        check_tmux(manifest.test_instance, prefix, stop_tmux)?;
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = stop_tmux;
     check_stopped_writers(&l.root, paths, &manifest.user_files)?;
     #[cfg(target_os = "macos")]
     std::thread::sleep(Duration::from_secs(2));
     #[cfg(target_os = "macos")]
-    check_tmux(manifest.test_instance, prefix, false)?;
+    if manifest.recovery_sha256.is_some() {
+        check_tmux(manifest.test_instance, prefix, false)?;
+    }
     check_stopped_writers(&l.root, paths, &manifest.user_files)?;
 
     let mut filters = workspace_filters();
@@ -1291,7 +1353,8 @@ fn finish_return(
         journal.reconciled = true;
         store::write_json(journal_path, journal)?;
     }
-    nucleus_core::restore_gate::open(&l.root, "first-install-return")?;
+    let txn = format!("first-install-return-{}", &manifest.archive_sha256[..12]);
+    nucleus_core::restore_gate::open(&l.root, &txn)?;
     let started = deps.services.start_writers(&manifest.loaded)?;
     ensure!(started == manifest.loaded, "only these old jobs started: {started:?}");
     journal.jobs_started = true;
@@ -1346,7 +1409,8 @@ mod tests {
         use std::process::Stdio;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let store = root.join("ordinary-name");
+        let store = root.join("memory/ordinary-name");
+        fs::create_dir(root.join("memory")).unwrap();
         fs::write(&store, "fixture").unwrap();
         let mut holder = Command::new("/bin/bash")
             .args(["-c", "exec 9<\"$1\"; printf 'ready\\n'; read -r line", "holder"])
@@ -1432,6 +1496,10 @@ mod tests {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE messages (body TEXT); INSERT INTO messages VALUES ('old')").unwrap();
         let prior = previous_generation_state(&l, &checkpoint).unwrap();
+        let settings = dir.path().join("home/claude/settings.json");
+        let new_hook = dir.path().join("home/hooks/new-hook");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "old user settings").unwrap();
         capture(
             &l,
             &Request {
@@ -1440,6 +1508,7 @@ mod tests {
                 path: checkpoint.clone(),
                 external_stores: Vec::new(),
                 stop_tmux: false,
+                user_files: vec![settings.clone(), new_hook.clone()],
             },
             &[],
             prior.path(),
@@ -1466,6 +1535,9 @@ mod tests {
         assert!(names.contains(&PathBuf::from("workspace/backup-repo/._existing")));
         assert!(!names.contains(&PathBuf::from("workspace/backup-repo/._config")));
         fs::write(&custom, b"updated custom job").unwrap();
+        fs::write(&settings, "candidate user settings").unwrap();
+        fs::create_dir_all(new_hook.parent().unwrap()).unwrap();
+        fs::write(&new_hook, "new wrapper").unwrap();
         fs::remove_file(&readonly).unwrap();
         fs::write(&readonly, b"changed").unwrap();
         let saved = fs::read(&archive).unwrap();
@@ -1475,6 +1547,9 @@ mod tests {
         assert!(!nucleus_core::restore_gate::path(&root).exists());
         fs::write(&archive, saved).unwrap();
         restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint, false, false).unwrap();
+        assert!(nucleus_core::restore_gate::path(&root).exists());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "old user settings");
+        assert!(!new_hook.exists());
         restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint, true, false).unwrap();
         assert!(Command::new(l.installed_bin()).status().unwrap().success());
         assert_eq!(
@@ -1617,6 +1692,7 @@ mod tests {
                     prefix: "dev.nucleus".into(),
                     external_stores: Vec::new(),
                     stop_tmux: false,
+                    user_files: Vec::new(),
                 }),
                 ..Default::default()
             },

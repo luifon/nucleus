@@ -435,7 +435,8 @@ fn checkpoint_request(root: &Path, cfg: &GenerationsConfig, path: PathBuf, store
         let agents = launchd.agents_dir.canonicalize().context("resolving LaunchAgents")?;
         let path = checkpoint::location(root, &path)?;
         let external_stores = checkpoint::external_stores(root, &path, &agents, stores)?;
-        Ok(checkpoint::Request { path, agents, prefix: launchd.prefix, external_stores, stop_tmux })
+        let user_files = checkpoint::user_files(root)?;
+        Ok(checkpoint::Request { path, agents, prefix: launchd.prefix, external_stores, stop_tmux, user_files })
     }
     #[cfg(not(target_os = "macos"))]
     {

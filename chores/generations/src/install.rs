@@ -210,6 +210,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         txn::Recovered::Nothing => {}
         other => eprintln!("completed an interrupted transaction first: {other:?}"),
     }
+    if let Some(request) = &args.manual_checkpoint {
+        if args.handle_signals {
+            crate::checkpoint::preflight(l, request, &args.binary)
+                .context("checkpoint preflight failed; no jobs were stopped")?;
+        }
+    }
     let prior_generations = args.manual_checkpoint.as_ref()
         .map(|request| crate::checkpoint::previous_generation_state(l, &request.path))
         .transpose()?;
@@ -601,11 +607,21 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         None
     };
     if let (Some(checkpoint), Some(prior)) = (&args.manual_checkpoint, &prior_generations) {
+        let verify_unloaded = || -> Result<()> {
+            let loaded = deps.services.checkpoint_jobs(&l.installed_bin())?;
+            if !loaded.is_empty() {
+                bail!("writer jobs appeared after bootout: {}", loaded.join(", "));
+            }
+            Ok(())
+        };
+        if let Err(e) = verify_unloaded() {
+            return Err(fail(e, &it));
+        }
         if let Err(e) = crate::checkpoint::capture(l, checkpoint, &stopped, prior.path(), args.handle_signals.then_some(args.binary.as_path())) {
             return Err(fail(e.context("verified first-install checkpoint could not be created"), &it));
         }
         if args.handle_signals {
-            if let Err(e) = crate::checkpoint::recheck(l, checkpoint) {
+            if let Err(e) = verify_unloaded().and_then(|()| crate::checkpoint::recheck(l, checkpoint)) {
                 return Err(fail(e.context("a writer appeared before the executable switch"), &it));
             }
         }
