@@ -756,6 +756,7 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
             if report.removed.is_empty() { String::new() } else { format!(", moved aside {}", report.removed.join(", ")) },
             report.epoch.map(|e| e.to_string()).unwrap_or_else(|| "unchanged".into())
         );
+        println!("{}", rollback::describe_lost(&report.lost));
     }
     match &report.restarted {
         Ok(v) if !v.is_empty() => println!("restarted: {}", v.join(", ")),

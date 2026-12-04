@@ -1374,6 +1374,10 @@ fn finish_return(
                 reconciled.extend(crate::reconcile::reconcile_db(db, &live, &saved, &store::now())?);
             }
         }
+        let summary = crate::reconcile::describe(&reconciled);
+        if !summary.is_empty() {
+            println!("{summary}");
+        }
         store::write_json(&report.with_file_name("reconciliation.json"), &reconciled)?;
         journal.reconciled = true;
         store::write_json(journal_path, journal)?;
@@ -1434,13 +1438,13 @@ mod tests {
         let candidate = dir.path().join("candidate.db");
         let old_queue = rusqlite::Connection::open(&old).unwrap();
         old_queue.execute_batch(
-            "CREATE TABLE outbound_queue(id INTEGER PRIMARY KEY, source TEXT, enqueued_at TEXT,
+            "CREATE TABLE outbound_queue(id INTEGER PRIMARY KEY, target TEXT, source TEXT, enqueued_at TEXT,
                 body TEXT, status TEXT, attempts INTEGER, sent_at TEXT, msg_id TEXT);
-             CREATE TABLE session_inbox(id INTEGER PRIMARY KEY, source TEXT, enqueued_at TEXT,
+             CREATE TABLE session_inbox(id INTEGER PRIMARY KEY, chat TEXT, sender TEXT, source TEXT, enqueued_at TEXT,
                 payload TEXT, status TEXT, attempts INTEGER, delivered_at TEXT);
-             INSERT INTO outbound_queue VALUES (1, 'fixture', 't1', 'first', 'pending', 0, NULL, NULL),
-                 (2, 'fixture', 't1', 'different original message', 'pending', 0, NULL, NULL);
-             INSERT INTO session_inbox VALUES (1, 'fixture', 't1', 'context', 'pending', 0, NULL);"
+             INSERT INTO outbound_queue VALUES (1, 'group', 'fixture', 't1', 'first', 'pending', 0, NULL, NULL),
+                 (2, 'group', 'fixture', 't1', 'different original message', 'pending', 0, NULL, NULL);
+             INSERT INTO session_inbox VALUES (1, 'dm', 'fixture sender', 'fixture', 't1', 'context', 'pending', 0, NULL);"
         ).unwrap();
         fs::copy(&old, &candidate).unwrap();
         let candidate_queue = rusqlite::Connection::open(&candidate).unwrap();
@@ -1449,7 +1453,7 @@ mod tests {
              ALTER TABLE outbound_queue ADD COLUMN wa_ts INTEGER;
              UPDATE outbound_queue SET status='sent', sent_at='t2', msg_id='receipt';
              UPDATE outbound_queue SET body='reused id', enqueued_at='t2' WHERE id=2;
-             INSERT INTO outbound_queue VALUES (3, 'fixture', 't2', 'new message', 'sent', 1, 't3', 'new receipt', NULL, NULL);
+             INSERT INTO outbound_queue VALUES (3, 'group', 'fixture', 't2', 'new message', 'sent', 1, 't3', 'new receipt', NULL, NULL);
              UPDATE session_inbox SET status='delivered', delivered_at='t2';"
         ).unwrap();
         drop(candidate_queue);

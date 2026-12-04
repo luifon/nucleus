@@ -28,10 +28,9 @@
 //! rollback before it starts.
 //!
 //! The writers are stopped and the restore gate is closed while this runs,
-//! so no queue is processed before it ends. `memory/whatsapp.db` (the
-//! outbound queue the WhatsApp bot drains) is never restored; producers that
-//! queue into it with a dedup key (tasks, work notices, alerts) cannot queue
-//! a message twice.
+//! so no queue is processed before it ends. If a rollback restores
+//! `memory/whatsapp.db`, a saved receipt or attempt is applied only to the
+//! same message in the restored queue.
 
 use crate::schema::open_existing;
 use crate::snapshot::q;
@@ -93,15 +92,13 @@ pub const RULES: &[Rule] = &[
         db: "memory/whatsapp.db",
         table: "outbound_queue",
         key: &["id"],
-        cols: &["status", "attempts", "source", "enqueued_at", "body", "dedup_key"],
-        done: "r.status IN ('pending', 'in_flight') AND p.status = 'sent'
-               AND p.source = r.source AND p.enqueued_at = r.enqueued_at
-               AND (p.body = r.body OR (p.dedup_key IS NOT NULL AND p.dedup_key = r.dedup_key))",
+        cols: &["status", "attempts", "source", "enqueued_at", "target", "body",
+                "kind", "media_path", "mimetype", "filename", "quoted_json"],
+        done: "r.status IN ('pending', 'in_flight') AND p.status = 'sent'",
         carry: &["status", "attempts", "sent_at", "msg_id", "wa_ts", "last_error"],
         insert_missing: None,
         uncertain: Some("r.status IN ('pending', 'in_flight') AND
-            (p.status = 'in_flight' OR (p.status IN ('pending', 'failed') AND p.attempts > r.attempts))
-            AND p.source = r.source AND p.enqueued_at = r.enqueued_at"),
+            (p.status = 'in_flight' OR (p.status IN ('pending', 'failed') AND p.attempts > r.attempts))"),
         uncertain_legacy: None,
         hold: &[("status", "'failed'"), ("last_error", "'{why}'")],
         former: &[],
@@ -110,14 +107,11 @@ pub const RULES: &[Rule] = &[
         db: "memory/whatsapp.db",
         table: "session_inbox",
         key: &["id"],
-        cols: &["status", "source", "enqueued_at", "payload", "dedup_key"],
-        done: "r.status IN ('pending', 'claimed') AND p.status = 'delivered'
-               AND p.source = r.source AND p.enqueued_at = r.enqueued_at
-               AND (p.payload = r.payload OR (p.dedup_key IS NOT NULL AND p.dedup_key = r.dedup_key))",
+        cols: &["status", "source", "enqueued_at", "chat", "sender", "payload"],
+        done: "r.status IN ('pending', 'claimed') AND p.status = 'delivered'",
         carry: &["status", "attempts", "delivered_at", "last_error"],
         insert_missing: None,
-        uncertain: Some("r.status IN ('pending', 'claimed') AND p.status = 'claimed'
-            AND p.source = r.source AND p.enqueued_at = r.enqueued_at"),
+        uncertain: Some("r.status IN ('pending', 'claimed') AND p.status = 'claimed'"),
         uncertain_legacy: None,
         hold: &[("status", "'failed'"), ("last_error", "'{why}'")],
         former: &[],
@@ -241,11 +235,21 @@ pub struct TableReport {
     pub receipts_copied: u64,
     /// Rows held, with their keys, for the operator.
     pub held: Vec<String>,
+    /// Same-key saved receipts or attempts for a different message.
+    #[serde(skip)]
+    pub unmatched: Vec<String>,
 }
 
 impl TableReport {
     pub fn is_empty(&self) -> bool {
-        self.marked_done == 0 && self.receipts_copied == 0 && self.held.is_empty()
+        self.marked_done == 0 && self.receipts_copied == 0 && self.held.is_empty() && self.unmatched.is_empty()
+    }
+
+    pub fn unmatched_note(&self) -> Option<String> {
+        (!self.unmatched.is_empty()).then(|| format!(
+            "{} saved receipt or attempt has different message details, review: {}",
+            self.table, self.unmatched.join(", ")
+        ))
     }
 }
 
@@ -285,6 +289,23 @@ fn sql_text(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+fn whatsapp_identity(rule: &Rule) -> Option<&'static str> {
+    match (rule.db, rule.table) {
+        ("memory/whatsapp.db", "outbound_queue") => Some(
+            "p.source = r.source AND p.enqueued_at = r.enqueued_at
+             AND p.target = r.target AND p.body = r.body
+             AND COALESCE(p.kind, 'text') = COALESCE(r.kind, 'text')
+             AND p.media_path IS r.media_path AND p.mimetype IS r.mimetype
+             AND p.filename IS r.filename AND p.quoted_json IS r.quoted_json",
+        ),
+        ("memory/whatsapp.db", "session_inbox") => Some(
+            "p.source = r.source AND p.enqueued_at = r.enqueued_at
+             AND p.chat = r.chat AND p.sender = r.sender AND p.payload = r.payload",
+        ),
+        _ => None,
+    }
+}
+
 /// Reconcile the restored database `live` (relative name `db`) against the
 /// copy `saved` taken at `saved_at` (RFC 3339) just before the restore.
 /// One transaction; an error changes nothing.
@@ -318,16 +339,31 @@ pub fn reconcile_db(db: &str, live: &Path, saved: &Path, saved_at: &str) -> Resu
         } else {
             rule.carry.iter().filter(|c| both.iter().any(|b| b == *c)).map(|c| c.to_string()).collect()
         };
-        let done_rows = format!("SELECT {rkeys} FROM {rp} r JOIN {pp} p ON {on} WHERE {}", rule.done);
         // 1. Hold uncertain rows (decided before step 2 changes them).
         let unc = match rule.uncertain_legacy {
             Some((col, legacy)) if !prior_cols.iter().any(|c| c == col) => Some(legacy),
             _ => rule.uncertain,
         };
+        let identity = whatsapp_identity(rule);
+        if let Some(identity) = identity {
+            let done = rule.done;
+            let uncertain = unc.unwrap_or("0");
+            let select = format!(
+                "SELECT {rkeys} FROM {rp} r JOIN {pp} p ON {on}
+                 WHERE (({done}) OR ({uncertain})) AND NOT COALESCE(({identity}), 0)
+                 ORDER BY {rkeys}"
+            );
+            let mut stmt = tx.prepare(&select)?;
+            report.unmatched = stmt
+                .query_map([], |row| row.get::<_, rusqlite::types::Value>(0).map(|value| value_text(&value)))?
+                .collect::<std::result::Result<_, _>>()?;
+        }
+        let matching = identity.unwrap_or("1");
+        let done_rows = format!("SELECT {rkeys} FROM {rp} r JOIN {pp} p ON {on} WHERE ({}) AND ({matching})", rule.done);
         let mut held: Vec<Vec<rusqlite::types::Value>> = Vec::new();
         if let Some(unc) = unc {
             let unc = unc.replace("{saved_at}", &saved_lit);
-            let sel = format!("SELECT {rkeys} FROM {rp} r JOIN {pp} p ON {on} WHERE ({unc}) AND NOT ({})", rule.done);
+            let sel = format!("SELECT {rkeys} FROM {rp} r JOIN {pp} p ON {on} WHERE ({unc}) AND ({matching}) AND NOT ({})", rule.done);
             let mut stmt = tx.prepare(&sel).with_context(|| format!("{db} {}: finding rows with an unknown outcome", rule.table))?;
             let n = rule.key.len();
             held = stmt
@@ -420,6 +456,9 @@ pub fn describe(reports: &[TableReport]) -> String {
             if !r.held.is_empty() {
                 parts.push(format!("held for you, outcome unknown: {}", r.held.join(", ")));
             }
+            if let Some(note) = r.unmatched_note() {
+                parts.push(note);
+            }
             format!("{} {}: {}", r.db, r.table, parts.join("; "))
         })
         .collect::<Vec<_>>()
@@ -436,6 +475,59 @@ mod tests {
         status TEXT NOT NULL, message_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT);
         CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT, error TEXT, finished_at TEXT,
         delivered_at TEXT, delivery_queued_at TEXT);";
+
+    #[test]
+    fn whatsapp_receipts_and_attempts_require_the_same_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("restored.db");
+        let saved = dir.path().join("candidate.db");
+        let restored = Connection::open(&live).unwrap();
+        restored.execute_batch(
+            "CREATE TABLE outbound_queue (id INTEGER PRIMARY KEY, target TEXT, body TEXT, source TEXT,
+                 enqueued_at TEXT, status TEXT, attempts INTEGER);
+             CREATE TABLE session_inbox (id INTEGER PRIMARY KEY, chat TEXT, sender TEXT, payload TEXT,
+                 source TEXT, enqueued_at TEXT, status TEXT, attempts INTEGER, dedup_key TEXT);
+             INSERT INTO outbound_queue VALUES
+                 (1, 'group', 'body', 'source', 't1', 'pending', 0),
+                 (2, 'group', 'body', 'source', 't1', 'pending', 0),
+                 (3, 'group', 'body', 'source', 't1', 'pending', 0),
+                 (4, 'group', 'body', 'source', 't1', 'pending', 0);
+             INSERT INTO session_inbox VALUES
+                 (1, 'dm', 'sender', 'payload', 'source', 't1', 'pending', 0, 'dedup-1'),
+                 (2, 'dm', 'sender', 'payload', 'source', 't1', 'pending', 0, 'dedup-2'),
+                 (3, 'dm', 'sender', 'payload', 'source', 't1', 'pending', 0, NULL),
+                 (4, 'dm', 'sender', 'payload', 'source', 't1', 'pending', 0, NULL);",
+        ).unwrap();
+        std::fs::copy(&live, &saved).unwrap();
+        Connection::open(&saved).unwrap().execute_batch(
+            "ALTER TABLE outbound_queue ADD COLUMN dedup_key TEXT;
+             ALTER TABLE session_inbox ADD COLUMN reply_key TEXT;
+             UPDATE outbound_queue SET status = 'sent' WHERE id IN (1, 3);
+             UPDATE outbound_queue SET status = 'in_flight' WHERE id IN (2, 4);
+             UPDATE outbound_queue SET target = 'other group' WHERE id = 1;
+             UPDATE outbound_queue SET body = 'other body' WHERE id = 2;
+             UPDATE session_inbox SET status = 'delivered' WHERE id IN (1, 3);
+             UPDATE session_inbox SET status = 'claimed' WHERE id IN (2, 4);
+             UPDATE session_inbox SET payload = 'other payload' WHERE id IN (1, 2);",
+        ).unwrap();
+
+        let reports = reconcile_db("memory/whatsapp.db", &live, &saved, "2030-01-01T00:00:00Z").unwrap();
+        for (table, expected) in [
+            ("outbound_queue", "pending,pending,sent,failed"),
+            ("session_inbox", "pending,pending,delivered,failed"),
+        ] {
+            let states: String = restored.query_row(
+                &format!("SELECT group_concat(status, ',') FROM (SELECT status FROM {table} ORDER BY id)"),
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(states, expected, "{table}");
+            let report = reports.iter().find(|r| r.table == table).unwrap();
+            assert_eq!(report.marked_done, 1);
+            assert_eq!(report.held, ["4"]);
+            assert!(describe(std::slice::from_ref(report)).contains("different message details, review: 1, 2"));
+        }
+    }
 
     #[test]
     fn a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename() {

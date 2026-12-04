@@ -239,7 +239,7 @@ pub fn samples(root: &Path, cfg: &GenerationsConfig) -> Vec<(String, Kind, serde
         epoch: Some(1),
         binary_done: true,
         confirmations_invalidated: Some(1),
-        reconciled: Some(vec![TableReport { db: "memory/a.db".into(), table: "t".into(), marked_done: 1, receipts_copied: 1, held: vec!["k".into()] }]),
+        reconciled: Some(vec![TableReport { db: "memory/a.db".into(), table: "t".into(), marked_done: 1, receipts_copied: 1, held: vec!["k".into()], ..Default::default() }]),
         records_done: true,
     };
     let txn = |op: Op| Txn {

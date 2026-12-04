@@ -790,6 +790,19 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                         reports.extend(reconcile::reconcile_db(db, &l.root.join(db), saved, &at).with_context(|| format!("reconciling {db}"))?);
                     }
                 }
+                // Keep unmatched rows in the existing loss report so the
+                // older rollback supervisor can still read this journal.
+                r.lost.extend(reports.iter().filter_map(|report| {
+                    report.unmatched_note().map(|note| DbDiff {
+                        db: report.db.clone(),
+                        tables: Vec::new(),
+                        note: Some(note),
+                    })
+                }));
+                for report in &mut reports {
+                    report.unmatched.clear();
+                }
+                reports.retain(|report| !report.is_empty());
                 r.reconciled = Some(reports);
                 save(l, t, r)?;
             }
