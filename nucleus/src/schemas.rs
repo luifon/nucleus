@@ -150,10 +150,21 @@ mod tests {
             nucleus_core::tasks::open(root).await.unwrap().close().await;
             let path = root.join(nucleus_core::tasks::TASKS_DB_PATH);
             let newer = nucleus_core::tasks::SCHEMA.versions().last().unwrap() + 1;
-            // The newer build's migration, written outside this build's stores.
-            let p = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path)).await.unwrap();
-            sqlx::query("INSERT INTO schema_migrations VALUES (?1, 'a newer build', 'now')").bind(newer).execute(&p).await.unwrap();
-            p.close().await;
+            // Write the newer build's migration outside this build's stores
+            // and put the fixture in a sidecar-free journal mode before testing.
+            use sqlx::{ConnectOptions, Connection};
+            let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO schema_migrations VALUES (?1, 'a newer build', 'now')")
+                .bind(newer)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
             let side = |s: &str| root.join(format!("{}{s}", nucleus_core::tasks::TASKS_DB_PATH)).exists();
             assert!(!side("-wal") && !side("-shm"));
             let before = std::fs::read(&path).unwrap();
