@@ -325,12 +325,14 @@ pub async fn open(workspace: &Path) -> Result<SqlitePool> {
     open_at(&workspace.join(DB)).await
 }
 
-pub async fn open_existing_read_only(workspace: &Path) -> Result<Option<SqlitePool>> {
+/// Open and migrate the ledger if it already exists. A replica uses the
+/// same query-only connection as the CLI.
+pub async fn open_existing(workspace: &Path) -> Result<Option<SqlitePool>> {
     let path = workspace.join(DB);
     if !path.try_exists()? {
         return Ok(None);
     }
-    crate::db::open_read_only(&path).await.map(Some)
+    open_at(&path).await.map(Some)
 }
 
 pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {

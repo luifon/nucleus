@@ -188,7 +188,17 @@ impl HomeState {
             return self.ledger().await.map(Some);
         }
         self.ensure_attention()?;
-        attention::open_existing_read_only(&self.workspace).await.map_err(unavailable)
+        attention::open_existing(&self.workspace).await.map_err(unavailable)
+    }
+
+    pub(crate) async fn prepare_ledger(&self) {
+        if self.config.has(home::WidgetId::Attention) {
+            match attention::open_existing(&self.workspace).await {
+                Ok(Some(ledger)) => ledger.close().await,
+                Ok(None) => {}
+                Err(error) => tracing::warn!("nucleus-dashboard: cannot open attention ledger: {error:#}"),
+            }
+        }
     }
 
     async fn ledger(&self) -> Result<SqlitePool, HomeError> {
@@ -471,6 +481,45 @@ mod tests {
         let (status, _) = request(&app, "/attention/scratch/history", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!root.path().join("memory/attention.db").exists());
+    }
+
+    #[tokio::test]
+    async fn first_open_home_requests_migrate_the_legacy_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("memory/attention.db");
+        let legacy = nucleus_core::db::open(&path).await.unwrap();
+        nucleus_core::migrate::migrate_steps(&legacy, &attention::SCHEMA.migrations[..2])
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO categories (name) VALUES ('Legacy')")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        legacy.close().await;
+
+        let app = router(
+            Arc::new(HomeState {
+                config: home::HomeConfig::default(),
+                sources: home::Sources::default(),
+                workspace: root.path().to_owned(),
+                vault: root.path().to_owned(),
+            }),
+            open_gate(),
+        );
+        let (first, second) = tokio::join!(
+            request(&app, "/attention", None),
+            request(&app, "/attention", None),
+        );
+        for (status, body) in [first, second] {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["categories"], json!(["Legacy"]));
+        }
+        let db = nucleus_core::db::open_read_only(&path).await.unwrap();
+        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert_eq!(versions, attention::SCHEMA.versions());
     }
 
     #[tokio::test]

@@ -230,6 +230,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         workspace: workspace_root.clone(),
         vault: vault_root.clone(),
     });
+    home_state.prepare_ledger().await;
     app = app.merge(handlers::home::mounted(home_state, operator_gate.clone()));
 
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
