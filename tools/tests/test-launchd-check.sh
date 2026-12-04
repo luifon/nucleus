@@ -88,14 +88,15 @@ assert_matches "$OUT" "WARN  dev.nucleus.whatsapp — LWCR flags, but it has a r
 assert_matches "$OUT" "FAIL  dev.nucleus.whatsapp — LWCR flags"
 assert_not_contains "$(log_of launchctl)" "bootout"
 
-test_case "--repair does not run install.sh when its argument matches another template"
+test_case "--repair uses the exact installed template name"
 setup_sandbox
 add_job news 3600
 add_job news-fetcher
 job_set news lwcr "$LWCR_LINE"
 run_script "$CHECK" --repair
-assert_eq "$(log_of install)" ""
-assert_matches "$OUT" "WARN  dev.nucleus.news — LWCR flags; not repaired"
+assert_eq "$(log_of install)" "install.sh news"
+assert_eq "$RC" 0
+assert_matches "$OUT" "PASS  dev.nucleus.news — LWCR flags, reinstalled"
 
 test_case "--since reports a newer CODESIGNING crash report and ignores an older one"
 setup_sandbox

@@ -213,7 +213,7 @@ for f in "$DEST"/"$UNIT_PREFIX"-*.timer "$DEST"/"$UNIT_PREFIX"-*.service; do
     echo "keep $f (review legacy or excluded job)"
   fi
 done
-for f in "${REMOVAL_PATHS[@]}"; do
+for f in ${REMOVAL_PATHS[@]+"${REMOVAL_PATHS[@]}"}; do
   owned_job_file "$f" || job_selection_error "ownership changed for $f"
   remove_unit_file "$f"
 done

@@ -43,8 +43,8 @@ _instance_live_defaults() {  # <os>
   DECIDER_CERT_STATUS=/var/lib/nucleus-decider-cert/status/status.json
 }
 
-instance_names() {  # <root> [os]
-  local root="$1" os="${2:-}" bin out rc line k v prefix keys=0 errf
+instance_names() {  # <root> [os] [--skip-user-launch-agents]
+  local root="$1" os="${2:-}" scope="${3:-}" bin out rc line k v prefix keys=0 errf
   if [ -z "$os" ]; then
     case "$(uname -s)" in Darwin) os=macos ;; *) os=linux ;; esac
   fi
@@ -52,7 +52,7 @@ instance_names() {  # <root> [os]
   out="" rc=1
   errf="$(mktemp)" || return 1
   if [ -x "$bin" ]; then
-    out="$("$bin" instance names --workspace-root "$root" --os "$os" --sysroot "${NUCLEUS_FAKE_SYSROOT:-/}" --home "$HOME" 2>"$errf" </dev/null)"
+    out="$("$bin" instance names --workspace-root "$root" --os "$os" --sysroot "${NUCLEUS_FAKE_SYSROOT:-/}" --home "$HOME" ${scope:+"$scope"} 2>"$errf" </dev/null)"
     rc=$?
   fi
   if [ "$rc" = 2 ]; then
@@ -210,17 +210,23 @@ path_inside() {  # <path> <folder>
 instance_claude_home() {
   local ws="$1" checkout="$2" ws_kind
   INSTANCE_CLAUDE_HOME=""
-  instance_names "$ws" || return 1
+  instance_names "$ws" "" --skip-user-launch-agents || return 1
   ws_kind="$INSTANCE_KIND"
   if [ -e "$checkout/nucleus.toml" ] && [ "$checkout" != "$ws" ]; then
-    instance_names "$checkout" || return 1
+    instance_names "$checkout" "" --skip-user-launch-agents || return 1
     if [ "$INSTANCE_KIND" != "$ws_kind" ]; then
       echo "refused: this script's checkout $checkout is a $INSTANCE_KIND instance and the workspace $ws a $ws_kind one" >&2
       return 1
     fi
-    instance_names "$ws" || return 1
+    instance_names "$ws" "" --skip-user-launch-agents || return 1
   fi
-  [ "$ws_kind" = test ] && INSTANCE_CLAUDE_HOME="$ws/claude-config"
+  if [ "$ws_kind" = test ]; then
+    INSTANCE_CLAUDE_HOME="$ws/claude-config"
+    if [ -L "$INSTANCE_CLAUDE_HOME" ]; then
+      echo "refused: $INSTANCE_CLAUDE_HOME is a symbolic link" >&2
+      return 1
+    fi
+  fi
   return 0
 }
 

@@ -64,7 +64,7 @@ PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 # (tools/deploy/instance-names.sh); the default prefix changes nothing.
 # shellcheck source=tools/deploy/instance-names.sh
 . "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
-instance_names "$WORKSPACE_ROOT" macos || { echo "error: the instance's names (see above); nothing changed" >&2; exit 2; }
+instance_names "$WORKSPACE_ROOT" macos --skip-user-launch-agents || { echo "error: the instance's names (see above); nothing changed" >&2; exit 2; }
 # Resolve the timezone for plists' StartCalendarInterval scheduling.
 # launchd locks in the timezone when it loads a plist — if you change
 # /etc/localtime later, scheduled jobs keep firing on the OLD timezone
@@ -75,7 +75,7 @@ instance_names "$WORKSPACE_ROOT" macos || { echo "error: the instance's names (s
 #     the system TZ has changed, re-running install.sh re-binds the schedule.
 # Auto-detect from /etc/localtime if NUCLEUS_TZ isn't set.
 if [ -z "${NUCLEUS_TZ:-}" ]; then
-  NUCLEUS_TZ="$(readlink /etc/localtime 2>/dev/null | sed 's|.*zoneinfo/||')"
+  NUCLEUS_TZ="$(readlink /etc/localtime 2>/dev/null | sed 's|.*zoneinfo/||' || true)"
   NUCLEUS_TZ="${NUCLEUS_TZ:-UTC}"
 fi
 echo "using timezone: $NUCLEUS_TZ"
@@ -177,9 +177,14 @@ stop_job() {
 check_loaded_job() {
   local label="$1" path="$2" info
   if info="$(launchctl print "$label" 2>/dev/null)"; then
-    [ -f "$path" ] && printf '%s\n' "$info" | sed 's/^[[:space:]]*//' | grep -Fxq "path = $path" ||
+    [ -f "$path" ] && printf '%s\n' "$info" | sed 's/^[[:space:]]*//' | grep -Fx "path = $path" >/dev/null ||
       job_selection_error "loaded job $label does not identify $path"
   fi
+}
+
+xml_replacement() {
+  printf '%s' "$1" |
+    sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/[\&|\\]/\\&/g'
 }
 
 plan_removals() {
@@ -278,21 +283,25 @@ if [ "$UNINSTALL" = 0 ]; then
   for service in $JOBS $ADOPT_JOBS; do
     wanted_job "$service" || job_selection_error "job $service is disabled or excluded"
   done
+  xml_workspace="$(xml_replacement "$WORKSPACE_ROOT")"
+  xml_home="$(xml_replacement "$HOME")"
+  xml_tz="$(xml_replacement "$NUCLEUS_TZ")"
   for template in "$SCRIPT_DIR"/*.plist.example; do
     service="$(basename "$template" .plist.example)"
     wanted_job "$service" || continue
     dest="$DEST/${PREFIX}.${service}.plist"
     sed \
-      -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
-      -e "s|__USER_HOME__|$HOME|g" \
+      -e "s|__WORKSPACE_ROOT__|$xml_workspace|g" \
+      -e "s|__USER_HOME__|$xml_home|g" \
       -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
-      -e "s|__TZ__|$NUCLEUS_TZ|g" "$template" > "$PLAN/$service.template"
+      -e "s|__TZ__|$xml_tz|g" "$template" > "$PLAN/$service.template"
     render_instance_job plist < "$PLAN/$service.template" > "$PLAN/$service.plist"
     sed '$d' "$PLAN/$service.plist" > "$PLAN/$service.legacy"
     if [ "$(uname -s)" = Darwin ]; then
       plutil -lint "$PLAN/$service.plist" >/dev/null
-      if adopt_job "$service" && [ -f "$dest" ] && [ ! -L "$dest" ]; then
-        [ "$(/usr/libexec/PlistBuddy -c 'Print Label' "$dest")" = "${PREFIX}.$service" ] ||
+      if adopt_job "$service" && [ -f "$dest" ] && [ ! -L "$dest" ] &&
+         existing_label="$(/usr/libexec/PlistBuddy -c 'Print Label' "$dest" 2>/dev/null)"; then
+        [ "$existing_label" = "${PREFIX}.$service" ] ||
           job_selection_error "legacy plist $dest declares a different label"
       fi
     fi

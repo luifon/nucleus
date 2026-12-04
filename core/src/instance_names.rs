@@ -358,6 +358,12 @@ fn file_marker_is(file: &Path, prefix: &str) -> bool {
 /// counts as this prefix's when the signer's state folder carries the
 /// marker (the script creates both in one run).
 pub fn machine_collisions(names: &Names, machine: &dyn Machine, user_home: &Path) -> Vec<String> {
+    machine_collisions_scoped(names, machine, user_home, true)
+}
+
+pub(crate) fn machine_collisions_scoped(
+    names: &Names, machine: &dyn Machine, user_home: &Path, check_launch_agents: bool,
+) -> Vec<String> {
     let p = &names.prefix;
     let mut out = Vec::new();
     let check_dir = |d: &str, signer: bool, out: &mut Vec<String>| {
@@ -404,10 +410,13 @@ pub fn machine_collisions(names: &Names, machine: &dyn Machine, user_home: &Path
     // A Linux unit prefix folds dots into hyphens. Probe all potential
     // jobs of this instance so an unrelated unit cannot hide a collision
     // just because the node service has never been installed.
-    for (dir, prefix, suffixes) in [
-        (user_home.join(".config/systemd/user"), format!("{}-", names.unit_prefix), &[".service", ".timer"][..]),
-        (user_home.join("Library/LaunchAgents"), format!("{}.", names.prefix), &[".plist"][..]),
+    for (enabled, dir, prefix, suffixes) in [
+        (true, user_home.join(".config/systemd/user"), format!("{}-", names.unit_prefix), &[".service", ".timer"][..]),
+        (check_launch_agents, user_home.join("Library/LaunchAgents"), format!("{}.", names.prefix), &[".plist"][..]),
     ] {
+        if !enabled {
+            continue;
+        }
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut paths: Vec<_> = entries.flatten().filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;

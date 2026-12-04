@@ -82,6 +82,10 @@ EOF
 # for a label listed in $FAKE_LOADED; `list` shows those with a pid;
 # `print-disabled` lists the labels in $FAKE_DISABLED as disabled.
 echo "launchctl $*" >> "$FAKE_LOG/launchctl.log"
+if [ "$1" = print ] && [ "$2" = "gui/$(id -u)" ]; then
+  [ -z "${FAKE_GUI_UNAVAILABLE:-}" ]
+  exit
+fi
 if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
   phase="$FAKE_STATE/reload-phase"
   current="$(cat "$phase" 2>/dev/null || echo old)"
@@ -386,6 +390,76 @@ assert_not_contains "$OUT" "standby"
 assert_contains "$OUT" "/test.copy.node.plist"
 assert_contains "$OUT" "/test.copy.whatsapp.plist"
 unset FAKE_SWARM FAKE_LIVE
+
+test_case "launchd validates every rendered job template, including XML-sensitive paths"
+new_box
+mv "$R" "$BOX/repo&work"
+R="$BOX/repo&work"
+printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
+printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
+run tools/launchd/install.sh
+assert_eq "$RC" 0 "$OUT"
+for template in "$R/tools/launchd/"*.plist.example; do
+  job="${template##*/}"; job="${job%.plist.example}"
+  rendered="$H/Library/LaunchAgents/dev.nucleus.$job.plist"
+  [ -f "$rendered" ] || fail_test "missing rendered $job"
+  if [ "$(uname -s)" = Darwin ]; then
+    /usr/bin/plutil -lint "$rendered" >/dev/null || fail_test "malformed rendered $job"
+  else
+    python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$rendered" ||
+      fail_test "malformed rendered $job"
+  fi
+done
+if [ "$(uname -s)" = Darwin ]; then
+  for template in "$REAL_REPO/tools/"{broker/logins-dashboard,caddy/caddy,deploy/signer}.plist.example; do
+    rendered="$BOX/$(basename "$template" .example)"
+    sed -E 's/__[A-Z0-9_]+__/fixture/g' "$template" > "$rendered"
+    /usr/bin/plutil -lint "$rendered" >/dev/null || fail_test "malformed rendered $template"
+  done
+fi
+
+test_case "test-prefix launchd adoption requires a matching template or exact reviewed digest"
+new_box
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf '[instance]\ntest = true\n' > "$R/nucleus.toml"
+run tools/launchd/install.sh --jobs whatsapp
+assert_eq "$RC" 0 "$OUT"
+agents="$H/Library/LaunchAgents"
+job="$agents/test.copy.whatsapp.plist"
+sed '$d' "$job" > "$BOX/legacy"
+cp "$BOX/legacy" "$job"
+printf 'custom job untouched\n' > "$agents/test.copy.custom-job.plist"
+run tools/launchd/install.sh --dry-run --jobs whatsapp --adopt-job whatsapp
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "matches template"
+sed 's/&amp;&amp;/\&\&/' "$BOX/legacy" > "$job"
+cp "$job" "$BOX/malformed"
+if [ "$(uname -s)" = Darwin ]; then
+  if /usr/bin/plutil -lint "$job" >/dev/null 2>&1; then
+    fail_test "fixture must contain the legacy ampersand error"
+  fi
+fi
+run tools/launchd/install.sh --jobs whatsapp --adopt-job whatsapp
+assert_eq "$RC" 2 "$OUT"
+digest="$(shasum -a 256 "$job" | cut -d' ' -f1)"
+run tools/launchd/install.sh --dry-run --jobs whatsapp --adopt-job "whatsapp=$digest"
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "verified SHA-256 $digest"
+cmp -s "$job" "$BOX/malformed" || fail_test "adoption dry run modified the old plist"
+run tools/launchd/install.sh --jobs whatsapp --adopt-job "whatsapp=$digest"
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$(cat "$job")" "nucleus-instance: test.copy"
+assert_eq "$(cat "$agents/test.copy.custom-job.plist")" "custom job untouched"
+assert_not_contains "$(logf launchctl)" "test.copy.custom-job"
+
+if [ "$(uname -s)" = Darwin ]; then
+  test_case "launchd refuses an inaccessible GUI domain before changes"
+  new_box
+  EXTRA_ENV=FAKE_GUI_UNAVAILABLE=1 run tools/launchd/install.sh --jobs whatsapp
+  assert_eq "$RC" 2 "$OUT"
+  assert_contains "$OUT" "cannot reach the launchd GUI domain"
+  [ ! -e "$H/Library/LaunchAgents" ] || fail_test "created LaunchAgents before the GUI-domain check"
+fi
 
 test_case "disabled job families and custom plists survive a full install"
 new_box
@@ -1049,6 +1123,30 @@ assert_contains "$(cat "$R/claude-config/settings.json")" "approvals-hook.sh"
 OUT="$(hook --settings "$H/.claude/settings.json")"; RC=$?
 assert_eq "$RC" 1 "a destination outside the instance's folder"
 assert_eq "$(cat "$H/.claude/settings.json")" "{}"
+
+test_case "test instance delete-guard hook uses its installed config and token state"
+new_box
+mark_test
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+mkdir -p "$R/tools/hooks" "$H/.config/nucleus"
+cp "$REAL_REPO/tools/hooks/"{install-delete-guard.sh,delete-guard.sh} "$R/tools/hooks/"
+cp -R "$REAL_REPO/tools/lib" "$R/tools/lib"
+printf 'live fixture\n' > "$H/.config/nucleus/delete-guard.toml"
+cat > "$B/guard" <<'EOF'
+#!/bin/bash
+cat "${NUCLEUS_DELETE_GUARD_CONFIG:-$HOME/.config/nucleus/delete-guard.toml}"
+printf 'state: %s\n' "${NUCLEUS_DELETE_GUARD_STATE:-unset}"
+EOF
+chmod +x "$B/guard"
+EXTRA_ENV="PATH=$B:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" run tools/hooks/install-delete-guard.sh --nucleus-root "$R" --binary "$B/guard"
+assert_eq "$RC" 0 "$OUT"
+installed_cmd="$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$R/claude-config/settings.json")"
+OUT="$(HOME="$H" NUCLEUS_DELETE_GUARD_CONFIG="$H/.config/nucleus/delete-guard.toml" NUCLEUS_DELETE_GUARD_STATE="$H/state" bash -c "$installed_cmd")"
+assert_eq "$?" 0 "$OUT"
+assert_contains "$OUT" "state: $R/claude-config/delete-guard-state"
+assert_contains "$OUT" "[approvals]"
+assert_not_contains "$OUT" "live fixture"
+assert_eq "$(cat "$H/.config/nucleus/delete-guard.toml")" "live fixture"
 
 test_case "P2-05: the secret guard of a test instance reads its own skill trees, not the OS user's"
 new_box

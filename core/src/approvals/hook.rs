@@ -206,11 +206,8 @@ impl HookSettings {
     }
 
     pub fn new(cfg: ApprovalsConfig, public_url: Option<String>) -> HookSettings {
-        let copies_dir = super::seal::key_path()
-            .ok()
-            .and_then(|_| std::env::var_os("HOME"))
-            .map(|h| PathBuf::from(h).join(super::seal::COPIES_DIR))
-            .unwrap_or_else(|| PathBuf::from("/nonexistent"));
+        let copies_dir = super::seal::copies_dir()
+            .unwrap_or_else(|_| PathBuf::from("/nonexistent"));
         let operator_emails = cfg.operator_emails.iter().map(|e| e.to_ascii_lowercase()).collect();
         HookSettings { cfg, public_url, operator_emails, copies_dir }
     }

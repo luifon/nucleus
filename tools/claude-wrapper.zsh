@@ -60,6 +60,9 @@ claude() {
   done
 
   local file="$HOME/.config/nucleus/sandbox/interactive.json"
+  if [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+    file="$CLAUDE_CONFIG_DIR/sandbox-interactive.json"
+  fi
   local caller_sandbox=0 interactive="" caller_obj=""
   if (( n_settings > 0 )); then
     if [[ "$value" =~ '^[[:space:]]*\{' ]]; then

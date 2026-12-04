@@ -183,6 +183,7 @@ EOF
 # Stub install.sh: logs its arguments and clears the LWCR line of the job.
 echo "install.sh $*" >> "$FAKE_LOG/install.log"
 rm -f "$FAKE_STATE/dev.nucleus.$1/lwcr"
+echo "installed dev.nucleus.$1"
 EOF
 
   chmod +x "$b"/* "$REPO/tools/launchd/install.sh" "$REPO/tools/build.sh" \

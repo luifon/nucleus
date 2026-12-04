@@ -62,11 +62,27 @@ fn home() -> Result<PathBuf> {
 }
 
 pub fn key_path() -> Result<PathBuf> {
-    Ok(home()?.join(KEY_FILE))
+    private_path(KEY_FILE, Path::new("."))
 }
 
 pub fn seal_path() -> Result<PathBuf> {
-    Ok(home()?.join(SEAL_FILE))
+    private_path(SEAL_FILE, Path::new("."))
+}
+
+pub(crate) fn copies_dir() -> Result<PathBuf> {
+    private_path(COPIES_DIR, Path::new("."))
+}
+
+fn private_path(relative: &str, workspace: &Path) -> Result<PathBuf> {
+    let workspace = std::path::absolute(workspace)?;
+    if let Some(dir) = crate::instance::claude_config_dir(&workspace, None) {
+        let path = dir.join("approvals").join(Path::new(relative).file_name().unwrap());
+        let root = dir.parent().context("test instance has no workspace")?;
+        anyhow::ensure!(crate::instance::inside(root, &dir) && crate::instance::inside(&dir, &path),
+            "approval files must stay inside the test instance's Claude configuration");
+        return Ok(path);
+    }
+    Ok(home()?.join(relative))
 }
 
 /// The approvals key; created (mode 0600, folder 0700) on first use.
@@ -323,6 +339,10 @@ pub fn read_workspace_values() {
 /// Replace the approval settings in `cfg` by the sealed ones (see the module
 /// documentation). Called by `Settings::load`.
 pub fn overlay(cfg: &mut crate::config::ApprovalsConfig) {
+    overlay_for(Path::new("."), cfg);
+}
+
+pub(crate) fn overlay_for(_workspace: &Path, cfg: &mut crate::config::ApprovalsConfig) {
     if READ_WORKSPACE.load(std::sync::atomic::Ordering::SeqCst) {
         cfg.seal = SealState::Unsealed;
         return;
@@ -333,7 +353,7 @@ pub fn overlay(cfg: &mut crate::config::ApprovalsConfig) {
         return;
     }
     #[allow(unreachable_code)]
-    match seal_path() {
+    match private_path(SEAL_FILE, _workspace) {
         Ok(p) => overlay_from(&p, cfg),
         Err(e) => {
             cfg.seal = SealState::Broken(format!("{e:#}"));
@@ -431,6 +451,11 @@ impl Protected {
             no_read.push(h.join(SEAL_FILE));
             no_read.push(h.join(COPIES_DIR));
         }
+        if let Some(dir) = crate::instance::claude_config_dir(ws, None) {
+            no_write.push(dir.join("hooks"));
+            no_read.extend([KEY_FILE, SEAL_FILE, COPIES_DIR].into_iter()
+                .filter_map(|name| private_path(name, ws).ok()));
+        }
         // The dashboard's device-cookie key and epoch (ruled 2026-11-20):
         // never read, never written by a session.
         let push_secrets = crate::swarm::push::secret_dir(&cfg.dashboard.totp_secret_file);
@@ -501,6 +526,10 @@ impl Protected {
         if let Ok(h) = home() {
             no_read.push(h.join(KEY_FILE));
             no_write.push(h.join(HOOK_DIR));
+        }
+        if let Some(dir) = crate::instance::claude_config_dir(ws, None) {
+            no_write.push(dir.join("hooks"));
+            no_read.extend(private_path(KEY_FILE, ws));
         }
         let both = |v: Vec<PathBuf>| -> Vec<PathBuf> {
             let mut out = Vec::new();

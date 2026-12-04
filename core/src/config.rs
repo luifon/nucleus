@@ -827,7 +827,7 @@ pub fn load_approvals(workspace_root: &Path) -> ApprovalsConfig {
         .and_then(|t| toml::from_str::<Partial>(&t).ok())
         .and_then(|p| p.approvals)
         .unwrap_or_default();
-    crate::approvals::seal::overlay(&mut cfg);
+    apply_approval_scope(workspace_root, &mut cfg);
     cfg
 }
 
@@ -853,8 +853,31 @@ pub fn load_approvals_strict(workspace_root: &Path) -> Result<ApprovalsConfig> {
         .with_context(|| format!("reading [approvals] of {}", path.display()))?
         .approvals
         .unwrap_or_default();
-    crate::approvals::seal::overlay(&mut cfg);
+    apply_approval_scope(workspace_root, &mut cfg);
     Ok(cfg)
+}
+
+fn apply_approval_scope(workspace: &Path, cfg: &mut ApprovalsConfig) {
+    crate::approvals::seal::overlay_for(workspace, cfg);
+    let workspace = std::path::absolute(workspace).unwrap_or_else(|_| workspace.to_owned());
+    if let Some(dir) = crate::instance::claude_config_dir(&workspace, None) {
+        let root = dir.parent().unwrap_or(&workspace);
+        for (path, default) in [
+            (&mut cfg.dashboard.totp_secret_file, "operator-totp"),
+            (&mut cfg.dashboard.passkey_file, "operator-passkeys"),
+        ] {
+            let requested = Path::new(path);
+            if !crate::instance::inside(root, requested) {
+                let fallback = dir.join("approvals").join(default);
+                *path = if crate::instance::inside(root, &fallback) {
+                    fallback.to_string_lossy().into_owned()
+                } else {
+                    // A redirected configuration directory is unusable.
+                    String::new()
+                };
+            }
+        }
+    }
 }
 
 /// F-S (after the third upgrade): `T` from the TOML `text` (or from its
@@ -3938,7 +3961,7 @@ impl Settings {
             // URL; resolved before the seal so a seal records it.
             crate::approvals::passkey::fill_from_public_url(&mut a.dashboard, public_urls.nucleus.as_deref());
             // Sealed values replace the workspace's (review H3).
-            crate::approvals::seal::overlay(&mut a);
+            apply_approval_scope(&identity.workspace_root, &mut a);
             a
         };
         let generations = toml.generations;
@@ -4778,6 +4801,20 @@ mod generations_config_tests {
 #[cfg(test)]
 mod approvals_strict_tests {
     use super::*;
+
+    #[test]
+    fn test_approval_authenticator_paths_cannot_point_at_user_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::write(
+            ws.join("nucleus.toml"),
+            "[instance]\ntest = true\n[approvals.dashboard]\npasskey_file = \"/outside/operator-passkeys\"\n",
+        ).unwrap();
+        let cfg = load_approvals_strict(ws).unwrap();
+        let base = ws.join("claude-config/approvals");
+        assert_eq!(Path::new(&cfg.dashboard.totp_secret_file), base.join("operator-totp"));
+        assert_eq!(Path::new(&cfg.dashboard.passkey_file), base.join("operator-passkeys"));
+    }
 
     /// The logins dashboard's nucleus.toml holds `[approvals]` only: read
     /// strictly, a missing file gives the defaults and an invalid one is an

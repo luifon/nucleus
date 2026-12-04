@@ -8,8 +8,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +35,8 @@ struct Manifest {
     loaded: Vec<String>,
     external_stores: Vec<PathBuf>,
     archive_sha256: String,
+    #[serde(default)]
+    contents_sha256: Option<String>,
 }
 
 pub fn location(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -110,23 +114,73 @@ fn command(cmd: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn rsync(src: &Path, dest: &Path, filters: &[String], verify: bool) -> Result<()> {
+    if verify {
+        ensure!(
+            contents_sha256(src, filters)? == contents_sha256(dest, filters)?,
+            "checkpoint verification found different contents between {} and {}",
+            src.display(),
+            dest.display()
+        );
+        return Ok(());
+    }
     let mut cmd = Command::new("/usr/bin/rsync");
     cmd.args(["-a", "--hard-links", "--delete", "--checksum"]);
-    if cfg!(target_os = "macos") {
-        cmd.arg("-E");
-    }
-    if verify {
-        cmd.args(["--dry-run", "--itemize-changes"]);
-    }
-    let src = src.join(".");
-    let dest = dest.join(".");
-    let changes = command(cmd.args(filters).arg("--").arg(src).arg(dest))?;
-    ensure!(
-        !verify || changes.is_empty(),
-        "checkpoint verification found differences: {}",
-        String::from_utf8_lossy(&changes).trim()
-    );
+    command(cmd.args(filters).arg("--").arg(src.join(".")).arg(dest.join(".")))?;
     Ok(())
+}
+
+// The checkpoint uses only root-relative path exclusions and exact job-file
+// inclusions. Hash the same selection on disk without interpreting file data.
+fn contents_sha256(root: &Path, filters: &[String]) -> Result<String> {
+    fn walk(root: &Path, dir: &Path, filters: &[String], hash: &mut Sha256) -> Result<()> {
+        let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_unstable_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = path.strip_prefix(root)?.as_os_str().as_bytes();
+            let ty = entry.file_type()?;
+            if let Some(filter) = filters.iter().find(|filter| {
+                if let Some(name) = filter.strip_prefix("--include=") {
+                    return relative == name.as_bytes();
+                }
+                let name = filter.strip_prefix("--exclude=").unwrap();
+                name == "*" || name.strip_prefix('/').is_some_and(|name| {
+                    if let Some(name) = name.strip_suffix('/') {
+                        ty.is_dir() && relative == name.as_bytes()
+                    } else {
+                        relative == name.as_bytes()
+                    }
+                })
+            }) {
+                if filter.starts_with("--exclude=") {
+                    continue;
+                }
+            }
+            hash.update((relative.len() as u64).to_be_bytes());
+            hash.update(relative);
+            hash.update((entry.metadata()?.mode() & 0o7777).to_be_bytes());
+            if ty.is_dir() {
+                hash.update(b"d");
+                walk(root, &path, filters, hash)?;
+            } else if ty.is_file() {
+                hash.update(b"f");
+                hash.update(store::sha256_file(&path)?);
+            } else if ty.is_symlink() {
+                hash.update(b"l");
+                let target = fs::read_link(&path)?;
+                let bytes = target.as_os_str().as_bytes();
+                hash.update((bytes.len() as u64).to_be_bytes());
+                hash.update(bytes);
+            } else {
+                bail!("checkpoint cannot capture special file {}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    let mut hash = Sha256::new();
+    walk(root, root, filters, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn workspace_filters() -> Vec<String> {
@@ -142,7 +196,11 @@ fn workspace_filters() -> Vec<String> {
 }
 
 fn agent_filters(prefix: &str) -> Vec<String> {
-    vec![format!("--include={prefix}.*.plist"), "--exclude=*".into()]
+    crate::deps::MAC_CHECKPOINT_JOBS
+        .iter()
+        .map(|job| format!("--include={prefix}.{job}.plist"))
+        .chain(["--exclude=*".into()])
+        .collect()
 }
 
 fn check_databases(dir: &Path, root: &Path, source: &Path, external: &[PathBuf]) -> Result<()> {
@@ -198,9 +256,17 @@ fn check_databases(dir: &Path, root: &Path, source: &Path, external: &[PathBuf])
     Ok(())
 }
 
+fn checkpoint_tar() -> Command {
+    let mut tar = Command::new("/usr/bin/tar");
+    #[cfg(target_os = "macos")]
+    tar.env("COPYFILE_DISABLE", "1")
+        .args(["--no-mac-metadata", "--no-xattrs", "--no-acls", "--no-fflags"]);
+    tar
+}
+
 fn archive_contents(dir: &Path, archive: &Path) -> Result<()> {
     command(
-        Command::new("/usr/bin/tar")
+        checkpoint_tar()
             .arg("-cf")
             .arg(archive)
             .arg("-C")
@@ -213,8 +279,8 @@ fn archive_contents(dir: &Path, archive: &Path) -> Result<()> {
 
 fn unpack(archive: &Path, into: &Path) -> Result<()> {
     command(
-        Command::new("/usr/bin/tar")
-            .arg("-xf")
+        checkpoint_tar()
+            .arg("-xpf")
             .arg(archive)
             .arg("-C")
             .arg(into),
@@ -238,7 +304,8 @@ fn verify_checkpoint(dir: &Path, root: &Path, agents: &Path, prefix: &str) -> Re
     let m: Manifest =
         store::read_json(&manifest_path)?.context("checkpoint manifest is missing")?;
     ensure!(
-        m.format == 1 && m.workspace == root && m.agents == agents && m.prefix == prefix,
+        (m.format == 1 || (m.format == 2 && m.contents_sha256.is_some()))
+            && m.workspace == root && m.agents == agents && m.prefix == prefix,
         "checkpoint belongs to a different workspace, instance, or format"
     );
     ensure!(
@@ -296,6 +363,7 @@ pub fn previous_generation_state(l: &Layout, checkpoint: &Path) -> Result<tempfi
     let saved = temp.path().join("generations");
     fs::create_dir(&saved)?;
     rsync(&l.dir, &saved, &[], false)?;
+    rsync(&l.dir, &saved, &[], true)?;
     Ok(temp)
 }
 
@@ -349,15 +417,20 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     archive_contents(stage_dir.path(), &archive)?;
     let verification = private_tempdir(".checkpoint-verify-", parent)?;
     unpack(&archive, verification.path())?;
-    rsync(stage_dir.path(), verification.path(), &[], true)?;
+    let contents_sha256 = contents_sha256(stage_dir.path(), &[])?;
+    ensure!(
+        self::contents_sha256(verification.path(), &[])? == contents_sha256,
+        "checkpoint archive does not reproduce the captured contents"
+    );
     let manifest = Manifest {
-        format: 1,
+        format: 2,
         workspace: l.root.clone(),
         agents: agents.to_owned(),
         prefix: prefix.clone(),
         loaded: loaded.to_owned(),
         external_stores: external_stores.clone(),
         archive_sha256: store::sha256_file(&archive)?,
+        contents_sha256: Some(contents_sha256),
     };
     let manifest_path = staging.path().join("manifest.json");
     store::write_json(&manifest_path, &manifest)?;
@@ -395,6 +468,12 @@ pub fn restore(
     );
     let stage = private_tempdir(".return-stage-", checkpoint.parent().unwrap())?;
     unpack(&checkpoint.join("workspace.tar"), stage.path())?;
+    if let Some(digest) = &manifest.contents_sha256 {
+        ensure!(
+            contents_sha256(stage.path(), &[])? == *digest,
+            "checkpoint contents do not match the manifest"
+        );
+    }
     let workspace = stage.path().join("workspace");
     let binary = workspace.join("target/release/nucleus");
     let jobs = stage.path().join("agents");
@@ -491,7 +570,20 @@ mod tests {
         fs::write(l.installed_bin(), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(l.installed_bin(), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join("web/index.html"), "old web").unwrap();
-        fs::write(agents.join("dev.nucleus.whatsapp.plist"), "old job").unwrap();
+        let old_plist = b"<plist><dict><key>Program</key><string>true && true</string></dict></plist>";
+        fs::write(agents.join("dev.nucleus.whatsapp.plist"), old_plist).unwrap();
+        let settings = root.join("backup-repo");
+        fs::create_dir(&settings).unwrap();
+        let readonly = settings.join("config");
+        fs::write(&readonly, b"read-only configuration").unwrap();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::write(settings.join("._existing"), b"ordinary on-disk bytes").unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(Command::new("/usr/bin/xattr")
+            .args(["-w", "user.nucleus-test", "metadata"])
+            .arg(&readonly).status().unwrap().success());
+        let custom = agents.join("dev.nucleus.custom-job.plist");
+        fs::write(&custom, b"initial custom job").unwrap();
         fs::write(l.dir.join("state"), "old generations").unwrap();
         let db_path = root.join("memory/unregistered-store");
         let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -517,9 +609,19 @@ mod tests {
         fs::write(l.installed_bin(), "#!/bin/sh\nexit 1\n").unwrap();
         fs::write(root.join("web/index.html"), "new web").unwrap();
         fs::write(root.join("new-store"), "new").unwrap();
-        fs::write(agents.join("dev.nucleus.new.plist"), "new job").unwrap();
+        fs::write(agents.join("dev.nucleus.distiller.plist"), "new job").unwrap();
         fs::write(l.dir.join("state"), "new generations").unwrap();
         let archive = checkpoint.join("workspace.tar");
+        let manifest = verify_checkpoint(&checkpoint, &root, &agents, "dev.nucleus").unwrap();
+        assert!(manifest.contents_sha256.is_some());
+        if cfg!(target_os = "macos") {
+            let listing = command(Command::new("/usr/bin/tar").args(["-tf"]).arg(&archive)).unwrap();
+            let listing = String::from_utf8(listing).unwrap();
+            assert!(!listing.contains("._config"), "{listing}");
+        }
+        fs::write(&custom, b"updated custom job").unwrap();
+        fs::remove_file(&readonly).unwrap();
+        fs::write(&readonly, b"changed").unwrap();
         let saved = fs::read(&archive).unwrap();
         fs::write(&archive, "broken archive").unwrap();
         assert!(restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint).is_err());
@@ -533,14 +635,18 @@ mod tests {
             "old web"
         );
         assert_eq!(
-            fs::read_to_string(agents.join("dev.nucleus.whatsapp.plist")).unwrap(),
-            "old job"
+            fs::read(agents.join("dev.nucleus.whatsapp.plist")).unwrap(),
+            old_plist
         );
+        assert_eq!(fs::read(&custom).unwrap(), b"updated custom job");
+        assert_eq!(fs::read(&readonly).unwrap(), b"read-only configuration");
+        assert_eq!(fs::metadata(&readonly).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::read(settings.join("._existing")).unwrap(), b"ordinary on-disk bytes");
         assert_eq!(
             fs::read_to_string(l.dir.join("state")).unwrap(),
             "old generations"
         );
-        assert!(!agents.join("dev.nucleus.new.plist").exists());
+        assert!(!agents.join("dev.nucleus.distiller.plist").exists());
         assert!(!root.join("new-store").exists());
         let old = rusqlite::Connection::open(&db_path).unwrap();
         let messages: String = old
@@ -561,13 +667,17 @@ mod tests {
                     &mut master,
                     &mut slave,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null()
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
                 ),
                 0
             );
             command.pre_exec(move || {
-                if libc::setsid() == -1 || libc::ioctl(slave, libc::TIOCSCTTY, 0) == -1 {
+                #[cfg(target_os = "macos")]
+                let request = libc::c_ulong::from(libc::TIOCSCTTY);
+                #[cfg(not(target_os = "macos"))]
+                let request = libc::TIOCSCTTY;
+                if libc::setsid() == -1 || libc::ioctl(slave, request, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 libc::close(slave);

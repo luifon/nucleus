@@ -309,7 +309,9 @@ impl Paths {
     pub fn from_env(workspace_root: &Path, vault: Option<PathBuf>, tier2: Option<PathBuf>) -> Result<Paths> {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).context("HOME is not set")?;
         let state = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let delete_guard_state = state("NUCLEUS_DELETE_GUARD_STATE")
+        let delete_guard_state = crate::instance::claude_config_dir(workspace_root, None)
+            .map(|dir| dir.join("delete-guard-state"))
+            .or_else(|| state("NUCLEUS_DELETE_GUARD_STATE"))
             .or_else(|| state("XDG_STATE_HOME").map(|x| x.join("nucleus/delete-guard")))
             .unwrap_or_else(|| home.join(".local/state/nucleus/delete-guard"));
         let tool_dirs = TOOL_DIR_VARS.iter().filter_map(|v| state(v).map(|p| (v.to_string(), p))).collect();

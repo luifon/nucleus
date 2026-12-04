@@ -2,7 +2,7 @@
 //! [`Codesign`], the launchd jobs [`LaunchdServices`] and the boot time from
 //! `kern.boottime`.
 
-use super::{NOT_WRITERS, ServiceState, Services, Verifier};
+use super::{MAC_CHECKPOINT_JOBS, NOT_WRITERS, ServiceState, Services, Verifier};
 use crate::store::{self, Layout};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,11 @@ pub struct LaunchdServices {
 }
 
 impl LaunchdServices {
+    fn checkpoint_service(&self, label: &str) -> bool {
+        label.strip_prefix(&format!("{}.", self.prefix))
+            .is_some_and(|service| MAC_CHECKPOINT_JOBS.contains(&service))
+    }
+
     pub fn from_env(root: &Path, stop_timeout: Duration) -> Result<Self> {
         let home = std::env::var("HOME").context("HOME is not set")?;
         Ok(Self {
@@ -303,11 +308,10 @@ impl Services for LaunchdServices {
         if !listed.status.success() {
             bail!("could not list the current launchd session");
         }
-        let prefix = format!("{}.", self.prefix);
         let mut labels = Vec::new();
         for line in String::from_utf8(listed.stdout)?.lines() {
             let Some(label) = line.split_whitespace().nth(2) else { continue };
-            if !label.starts_with(&prefix) {
+            if !self.checkpoint_service(label) {
                 continue;
             }
             self.check_own(&[label.to_owned()])?;
@@ -395,6 +399,25 @@ impl Services for LaunchdServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_selects_manifest_jobs_and_ignores_custom_labels() {
+        let services = LaunchdServices {
+            agents_dir: PathBuf::new(),
+            templates_dir: PathBuf::new(),
+            prefix: "rehearsal.nucleus".into(),
+            stop_timeout: Duration::ZERO,
+        };
+        for job in MAC_CHECKPOINT_JOBS {
+            assert!(include_str!("../../../../tools/jobs.toml")
+                .lines().any(|line| line == format!("name = \"{job}\"")));
+            assert!(services.checkpoint_service(&format!("rehearsal.nucleus.{job}")));
+            assert!(!services.checkpoint_service(&format!("dev.nucleus.{job}")));
+        }
+        for label in ["job-search-browser", "job-search-dashboard", "mba-quiz", "caddy"] {
+            assert!(!services.checkpoint_service(&format!("rehearsal.nucleus.{label}")));
+        }
+    }
 
     #[test]
     fn only_resident_jobs_of_the_installed_binary_restart() {

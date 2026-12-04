@@ -119,6 +119,9 @@ if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
   for p in "$settings" "$config" "$dest"; do
     path_inside "$p" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the guard only into $INSTANCE_CLAUDE_HOME; $p is outside it (or a symbolic link); nothing changed"
   done
+  if [ -n "$approvals_program" ]; then
+    path_inside "$approvals_program" "$nucleus_root" || die "the test guard's approval binary must stay in $nucleus_root"
+  fi
 fi
 
 # SHA-256 of standard input: shasum (macOS, Perl on Linux) or GNU sha256sum.
@@ -127,8 +130,14 @@ sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 wrapper="$dest/delete-guard.sh"
+guard_env=""
+if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
+  guard_state="$INSTANCE_CLAUDE_HOME/delete-guard-state"
+  path_inside "$guard_state" "$INSTANCE_CLAUDE_HOME" || die "the test guard state points outside the instance"
+  guard_env="NUCLEUS_DELETE_GUARD_CONFIG=$(sq "$config") NUCLEUS_DELETE_GUARD_STATE=$(sq "$guard_state") "
+fi
 # The command Claude Code runs. When the wrapper is missing it refuses.
-hook_cmd="[ -x $(sq "$wrapper") ] && exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
+hook_cmd="[ -x $(sq "$wrapper") ] && ${guard_env}exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
 
 # --- copied files ------------------------------------------------------------
 

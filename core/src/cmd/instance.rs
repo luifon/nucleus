@@ -51,6 +51,10 @@ enum Cmd {
         /// The home folder whose user units and agents are checked (default $HOME).
         #[arg(long)]
         home: Option<std::path::PathBuf>,
+        /// Skip the broad user LaunchAgents scan when the caller checks
+        /// its own exact destinations or writes no LaunchAgents.
+        #[arg(long, hide = true)]
+        skip_user_launch_agents: bool,
     },
 }
 
@@ -63,7 +67,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("{} {}", swarm.enabled, nodes.enabled);
             Ok(())
         }
-        Cmd::Names { workspace_root, os, sysroot, home } => {
+        Cmd::Names { workspace_root, os, sysroot, home, skip_user_launch_agents } => {
             let root = workspace_root
                 .or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(Into::into))
                 .unwrap_or(std::env::current_dir()?);
@@ -72,7 +76,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 Some(s) => crate::instance_names::Os::parse(s).ok_or_else(|| anyhow::anyhow!("--os must be linux or macos"))?,
             };
             let home = home.or_else(|| std::env::var_os("HOME").map(Into::into)).unwrap_or_default();
-            match names_lines(&root, os, &sysroot, &home) {
+            match names_lines(&root, os, &sysroot, &home, skip_user_launch_agents) {
                 Ok(lines) => {
                     print!("{lines}");
                     Ok(())
@@ -118,6 +122,7 @@ pub fn names_lines(
     os: crate::instance_names::Os,
     sysroot: &std::path::Path,
     home: &std::path::Path,
+    skip_user_launch_agents: bool,
 ) -> std::result::Result<String, String> {
     use crate::instance_names as n;
     let test = crate::instance::marked_test(root);
@@ -127,7 +132,12 @@ pub fn names_lines(
             return Err(format!("{} is a test instance: {why}", root.display()));
         }
         let names = n::names_for(prefix.as_deref(), os);
-        let found = n::machine_collisions(&names, &n::RealMachine { root: sysroot.to_path_buf() }, home);
+        let machine = n::RealMachine { root: sysroot.to_path_buf() };
+        let found = if skip_user_launch_agents {
+            n::machine_collisions_scoped(&names, &machine, home, false)
+        } else {
+            n::machine_collisions(&names, &machine, home)
+        };
         if !found.is_empty() {
             return Err(format!("these names exist and are not this instance's: {}", found.join("; ")));
         }

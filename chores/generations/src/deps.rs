@@ -192,6 +192,32 @@ pub const SUPERVISOR_JOB: &str = "the nucleus-generations-supervisor systemd tim
 /// the window supervisor's own job.
 pub const NOT_WRITERS: &[&str] = &["caddy", "generations-supervisor"];
 
+/// Jobs from tools/jobs.toml that can write checkpointed state or start
+/// one of those writers. The supervisor also writes generations state.
+pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
+    "backup",
+    "bot-restart",
+    "discord",
+    "distiller",
+    "generations-supervisor",
+    "gmail-metabolism",
+    "machine-upkeep",
+    "models-check",
+    "news-fetcher",
+    "node",
+    "nucleus-dashboard",
+    "reminders-tick",
+    "services-check",
+    "skill-gap-learner",
+    "skill-learner-machine",
+    "swarm-clone",
+    "swarm-report",
+    "vault-check",
+    "vault-sync",
+    "whatsapp",
+    "work-tick",
+];
+
 pub trait Alerter: Send + Sync {
     /// Deliver `text`. `key` is unique per event, so a supervisor restarted
     /// in the middle of a window does not send the same alert twice.
