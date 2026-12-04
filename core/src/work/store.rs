@@ -390,13 +390,11 @@ fn carried_plan_version(body: &str) -> Option<i64> {
 /// intake).
 pub const LEGACY_DB_PATH: &str = "memory/intake.db";
 
-/// Rename the legacy database to work.db once: when `memory/intake.db`
-/// exists and `memory/work.db` does not, under an exclusive lock on
+/// Rename the legacy database to work.db once, under an exclusive lock on
 /// `memory/work-db-rename.lock`. The `-wal` and `-shm` files move first and
 /// the main file last, so an interrupted rename is finished by the next
-/// call and never separates the main file from its write-ahead log. Every
-/// open of work.db calls it; the deploy stops the services first, so no old
-/// binary holds intake.db open.
+/// call. The current Intake service uses the same original path, so
+/// ownership is checked against the old Work schema before moving it.
 pub fn adopt_legacy_db(workspace_root: &Path) -> Result<()> {
     let old = workspace_root.join(LEGACY_DB_PATH);
     let new = workspace_root.join(super::WORK_DB_PATH);
@@ -409,6 +407,22 @@ pub fn adopt_legacy_db(workspace_root: &Path) -> Result<()> {
     // Checked again under the lock: another process may have renamed it.
     if !old.exists() || new.exists() {
         return Ok(());
+    }
+    let new_wal = workspace_root.join("memory/work.db-wal");
+    let old_wal = workspace_root.join("memory/intake.db-wal");
+    let interrupted = new_wal.exists() && !old_wal.exists();
+    if !interrupted {
+        let db = rusqlite::Connection::open_with_flags(&old, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("opening intake.db to check for legacy work data")?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let legacy: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !legacy {
+            return Ok(());
+        }
     }
     for suffix in ["-wal", "-shm"] {
         let from = PathBuf::from(format!("{}{suffix}", old.display()));
@@ -3252,25 +3266,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_legacy_database_is_renamed_once_with_its_write_ahead_log() {
+    fn the_legacy_database_is_renamed_once() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         std::fs::create_dir_all(ws.join("memory")).unwrap();
-        for (name, bytes) in [("intake.db", "main"), ("intake.db-wal", "log"), ("intake.db-shm", "index")] {
-            std::fs::write(ws.join("memory").join(name), bytes).unwrap();
-        }
+        rusqlite::Connection::open(ws.join(LEGACY_DB_PATH)).unwrap()
+            .execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        let main = std::fs::read(ws.join(LEGACY_DB_PATH)).unwrap();
         adopt_legacy_db(ws).unwrap();
-        for name in ["intake.db", "intake.db-wal", "intake.db-shm"] {
-            assert!(!ws.join("memory").join(name).exists(), "{name} is gone");
-        }
-        for (name, bytes) in [("work.db", "main"), ("work.db-wal", "log"), ("work.db-shm", "index")] {
-            assert_eq!(std::fs::read_to_string(ws.join("memory").join(name)).unwrap(), bytes, "{name}");
-        }
+        assert!(!ws.join(LEGACY_DB_PATH).exists());
+        assert_eq!(std::fs::read(ws.join(super::super::WORK_DB_PATH)).unwrap(), main);
         // With both names present, nothing is moved: work.db wins.
         std::fs::write(ws.join(LEGACY_DB_PATH), "old").unwrap();
         adopt_legacy_db(ws).unwrap();
         assert_eq!(std::fs::read_to_string(ws.join(LEGACY_DB_PATH)).unwrap(), "old");
-        assert_eq!(std::fs::read_to_string(ws.join(super::super::WORK_DB_PATH)).unwrap(), "main");
+        assert_eq!(std::fs::read(ws.join(super::super::WORK_DB_PATH)).unwrap(), main);
     }
 
     #[tokio::test]

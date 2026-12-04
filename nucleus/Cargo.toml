@@ -26,10 +26,11 @@ news-fetcher = { path = "../news/fetcher" }
 nucleus-dashboard = { path = "../nucleus-dashboard/api" }
 tokio = { workspace = true }
 anyhow = { workspace = true }
+dotenvy = { workspace = true }
+sqlx = { workspace = true }
 
 [dev-dependencies]
 nucleus-core = { workspace = true, features = ["test-soft"] }
-sqlx = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
 swarm-proto = { path = "../swarm/proto" }

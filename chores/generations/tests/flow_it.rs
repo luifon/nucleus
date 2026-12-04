@@ -259,7 +259,7 @@ impl Root {
         };
         let script = format!(
             "#!/bin/sh\n# build {tag}\ncase \"$1\" in\n  --version) echo \"nucleus {tag}\" ;;\n  schema-versions) echo '{json}' ;;\n  \
-             self-test) {self_test} ;;\n  generations) case \"$2\" in protocol) echo {protocol} ;; accepts-state) {reader} ;; *) exit 1 ;; esac ;;\n  *) exit 1 ;;\nesac\n"
+             self-test) {self_test} ;;\n  stores) [ \"$2\" = migrate ] && [ ! -e fail-stores ] ;;\n  generations) case \"$2\" in protocol) echo {protocol} ;; accepts-state) {reader} ;; *) exit 1 ;; esac ;;\n  *) exit 1 ;;\nesac\n"
         );
         let p = self.bins.join(tag);
         std::fs::write(&p, script).unwrap();
@@ -904,7 +904,7 @@ fn h1_a_failure_preparing_the_supervisor_leaves_the_installed_binary_unchanged()
 }
 
 #[test]
-fn h1_an_install_interrupted_after_the_rename_is_completed_by_the_supervisor() {
+fn h1_an_install_interrupted_after_the_rename_is_completed_by_recovery() {
     let r = Root::new("1h");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
@@ -913,10 +913,10 @@ fn h1_an_install_interrupted_after_the_rename_is_completed_by_the_supervisor() {
     let w2 = window.clone();
     rec.on_verify(move || obstruct(&w2));
     let e = r.try_install(&rec, &r.build("candidate", &[], FAIL)).unwrap_err();
-    assert!(format!("{e:#}").contains("the window supervisor completes it"), "{e:#}");
+    assert!(format!("{e:#}").contains("store migration is pending"), "{e:#}");
     assert!(r.installed_text().contains("build candidate"));
     assert!(r.layout().txn_path().exists(), "the journal stays for the recovery");
-    assert_eq!(rec.launches.lock().unwrap().len(), 1, "the supervisor is started to complete it");
+    assert!(rec.launches.lock().unwrap().is_empty(), "the older supervisor cannot resume the migration phase");
     clear(&window);
     assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
     let w = r.window();
@@ -941,6 +941,26 @@ fn h1_an_install_interrupted_before_the_rename_is_completed_from_the_journal() {
     assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
     assert!(r.installed_text().contains("build candidate"), "the install was completed by one rename");
     assert!(r.window().is_open());
+}
+
+#[test]
+fn failed_store_migration_keeps_jobs_stopped_until_recovery_succeeds() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    let obstruction = r.root.join("fail-stores");
+    std::fs::write(&obstruction, "").unwrap();
+    let error = r.install_recorded(&rec, &r.build("next", &[], PASS)).unwrap_err();
+    assert!(format!("{error:#}").contains("store migration failed"), "{error:#}");
+    assert!(r.installed_text().contains("build next"));
+    assert_eq!(r.txn_phase().as_deref(), Some("migrating"));
+    assert!(rec.loaded().is_empty());
+    assert!(!rec.events.lock().unwrap().iter().any(|event| event.starts_with("start")));
+
+    std::fs::remove_file(obstruction).unwrap();
+    assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
+    assert_eq!(rec.loaded().len(), 2);
+    assert!(!r.layout().txn_path().exists());
 }
 
 #[test]
@@ -2265,7 +2285,7 @@ fn c1_a_crash_in_each_install_phase_is_completed_and_the_jobs_run_again() {
         assert_eq!(rec.loaded().len(), 2);
         assert!(!r.layout().txn_path().exists());
 
-        // Applying, before the rename: recovery completes the install and
+        // Migrating, before the rename: recovery completes the install and
         // starts the jobs.
         let r = Root::new("1h");
         let rec = Recording::default();
@@ -2273,7 +2293,7 @@ fn c1_a_crash_in_each_install_phase_is_completed_and_the_jobs_run_again() {
         rec.on_verify(|| panic!("crash before the rename"));
         let b = r.build("candidate", &[], PASS);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.install_recorded(&rec, &b))).is_err());
-        assert_eq!(r.txn_phase().as_deref(), Some("applying"));
+        assert_eq!(r.txn_phase().as_deref(), Some("migrating"));
         assert!(rec.loaded().is_empty());
         assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
         assert!(r.installed_text().contains("build candidate") && r.window().is_open());

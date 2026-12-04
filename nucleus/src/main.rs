@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use std::ffi::OsString;
 
 mod schemas;
+mod stores;
 #[cfg(test)]
 mod s10_rules_tests;
 
@@ -70,6 +71,7 @@ Updates (ADR-043):
   rollback              install the previous generation again
   self-test             check this build without writing to the databases
   schema-versions       the migration versions of every database, as JSON
+  stores migrate        open and migrate the workspace databases
   --version             print the version
 
 Every command accepts --help.
@@ -134,6 +136,9 @@ async fn run_main() -> Result<()> {
     let cmd = argv.remove(1);
     let name = cmd.to_string_lossy().to_string();
 
+    if name == "stores" {
+        return stores::run(argv).await;
+    }
     // This recovery command verifies and uses the private checkpoint before
     // consulting the installed tree, which may have an unreadable config.
     if name == "generations" && argv.get(1).is_some_and(|arg| arg == "return-previous") {

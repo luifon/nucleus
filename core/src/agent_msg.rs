@@ -255,7 +255,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: AGENT_MESSAGES_DB_PATH, migrations: MIGRATIONS };
 
-async fn log_db(workspace_root: &Path) -> Result<SqlitePool> {
+pub async fn log_db(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(AGENT_MESSAGES_DB_PATH)).await?;
     crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)

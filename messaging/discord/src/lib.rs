@@ -523,6 +523,12 @@ async fn send_chunked(ws: &Path, http: &Http, channel: ChannelId, body: &str) ->
     Ok(())
 }
 
+pub async fn open_store(root: &std::path::Path) -> Result<SqlitePool> {
+    let pool = db::open(&root.join(DB_PATH)).await.context("opening discord.db")?;
+    nucleus_core::migrate::migrate(&pool, &SCHEMA).await.context("migrating discord.db")?;
+    Ok(pool)
+}
+
 /// Entry point for this subcommand of the `nucleus` binary. `args` is the
 /// full argv for the subcommand, argv[0] included, so clap renders usage
 /// under the right name.
@@ -539,11 +545,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let persona = nucleus_core::config::resolve_persona(&settings.identity, "discord", None)
         .context("resolving Discord persona (ADR-009)")?;
 
-    let db_path = workspace_root.join(DB_PATH);
-    let pool = db::open(&db_path).await.context("opening discord.db")?;
-    nucleus_core::migrate::migrate(&pool, &SCHEMA)
-        .await
-        .context("migrating discord.db")?;
+    let pool = open_store(&workspace_root).await?;
 
     // Tear down any leftover tmux session from a previous crash before we
     // create fresh windows for live conversations.

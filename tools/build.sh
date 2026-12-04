@@ -183,7 +183,8 @@ fi
 NEW_SHA="$(sha256_of "$NEW")"
 
 # ADR-043: the new build becomes a generation and is moved into place by the
-# install, which also opens the check window.
+# install, which runs stores migrate before starting the jobs and opens
+# the check window. A migration failure also stops this script before the job check.
 # GNU stat writes filesystem information before failing on BSD's -f syntax.
 BUILT_AT="$(stat -c %Y "$BUILT" 2>/dev/null)" || BUILT_AT="$(stat -f %m "$BUILT")"
 SOURCE_REV="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)"

@@ -92,6 +92,10 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     open_schema(workspace_root, &SCHEMA).await
 }
 
+pub async fn open_machine(workspace_root: &Path) -> Result<SqlitePool> {
+    open_schema(workspace_root, &MACHINE_SCHEMA).await
+}
+
 async fn open_schema(workspace_root: &Path, schema: &crate::migrate::Schema) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(schema.db)).await?;
     crate::migrate::migrate(&pool, schema).await?;

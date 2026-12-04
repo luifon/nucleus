@@ -51,6 +51,12 @@ Usage:
                                        (--ingest-votes is the old name for it)
 ";
 
+pub async fn open_store(root: &std::path::Path) -> Result<SqlitePool> {
+    let pool = db::open(&root.join(DB_PATH)).await?;
+    nucleus_core::migrate::migrate(&pool, &store::SCHEMA).await.context("migrating news.db")?;
+    Ok(pool)
+}
+
 /// Entry point for this subcommand of the `nucleus` binary.
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let flags: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
@@ -71,11 +77,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     nucleus_core::init_tracing();
     let settings = Settings::load().context("loading nucleus.toml + .env")?;
     let workspace_root = settings.workspace_root()?;
-    let pool = db::open(&workspace_root.join(DB_PATH)).await?;
-
-    nucleus_core::migrate::migrate(&pool, &store::SCHEMA)
-        .await
-        .context("migrating news.db")?;
+    let pool = open_store(&workspace_root).await?;
     // Data seeding, not schema — re-applied every boot so a change to the
     // default source list takes effect without hand-editing the DB.
     store::seed_sources(&pool).await?;

@@ -9,6 +9,7 @@ fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
         ("core/src/db.rs", "admit_db"),                // the gated opener every store uses
         ("core/src/credential_scan/redact.rs", "db::admit"), // redaction writes: the gates and the schema fence (ADR-049 C1 fix round M3)
         ("core/src/migrate.rs", "immutable"), // the schema fence's own read of the ledger, without writing
+        ("core/src/work/store.rs", "SQLITE_OPEN_READ_ONLY"), // identifies legacy Work schema before reusing the now-shared intake.db name
         ("chores/generations/src/install.rs", "SQLITE_OPEN_READ_ONLY"), // the installer reads tasks.db's workers
         ("chores/generations/src/checkpoint.rs", "SQLITE_OPEN_READ_ONLY"), // verifies only the private, detached checkpoint copy
         ("core/src/node/signer.rs", "read_only(true)"),                 // reads tasks.db

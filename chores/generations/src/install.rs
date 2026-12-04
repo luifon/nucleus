@@ -33,16 +33,17 @@
 //!    operator asked for `--without-window`; then copies the target's
 //!    binary to `supervisor/nucleus`, and records the services' state as
 //!    the window's baseline before anything is restarted (review M1);
-//! 9. moves the journal to its applying phase (H1), then [`resume`]: moves
+//! 9. moves the journal to its migrating phase, then [`resume`]: moves
 //!    a copy of generation N over `target/release/nucleus` by one rename of
 //!    a verified copy, writes `state.json` and the window, removes
-//!    generations beyond [`store::KEEP`], starts the stopped jobs (phase
+//!    generations beyond [`store::KEEP`], migrates the stores, starts the stopped jobs (phase
 //!    restarting) and removes the journal once every one is loaded.
 //!
 //! Any failure before the rename leaves `target/release/nucleus` unchanged,
 //! removes what the install created and starts the stopped jobs. A failure after the rename leaves
-//! the journal; the window supervisor (started from the target's binary)
-//! completes the remaining steps. Once the journal is removed, the space a
+//! the journal. While migrations are pending, this build retries them on
+//! the next install. Once migrations are complete, the window supervisor
+//! can resume the restart. Once the journal is removed, the space a
 //! rollback of the whole chain needs (every action its records allow, at
 //! the snapshots' sizes, review r3 M1) is allocated as reserve files,
 //! resized in place so a failure never leaves less than before (review
@@ -160,9 +161,12 @@ pub enum InstallPhase {
     /// processes of the binary, the snapshots are taken. The binary has not
     /// moved: a recovery undoes the install and starts the jobs.
     Preparing,
-    /// The binary moves and the records are written: a recovery completes
-    /// them, or undoes the install when the binary cannot move.
+    /// Legacy journal: the binary moves and the records are written.
     Applying,
+    /// The binary moves, the records are written and its store migrations
+    /// must succeed. Older supervisors refuse this phase so they cannot
+    /// start the jobs before the candidate finishes migrating.
+    Migrating,
     /// Everything is written; the stopped jobs are being started. The
     /// journal goes once every one is loaded again.
     Restarting,
@@ -178,6 +182,15 @@ impl std::fmt::Display for NotMoved {
     }
 }
 impl std::error::Error for NotMoved {}
+
+#[derive(Debug)]
+struct MigrationPending(&'static str);
+impl std::fmt::Display for MigrationPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; the jobs remain stopped. Rerun generations install with this build to retry", self.0)
+    }
+}
+impl std::error::Error for MigrationPending {}
 
 /// Check that `l.dir` is this root's generations directory and record it,
 /// and that no window or transaction is open in another directory recorded
@@ -562,7 +575,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         // speak this build's supervisor protocol.
         let mut probe_it = it.clone();
         probe_it.window = Some(w.clone());
-        probe_it.phase = InstallPhase::Applying;
+        // This is the first phase a rollback target may resume after
+        // the candidate has completed its store migrations.
+        probe_it.phase = InstallPhase::Restarting;
         let probe_journal = txn::new(l, format!("i-{n}"), cfg.clone(), Op::Install(Box::new(probe_it)));
         let accepted = crate::protocol::install_probe(cfg, &w, &probe_journal, &state_after, &record, &l.root)
             .map_err(|e| format!("{e:#}"))
@@ -628,15 +643,15 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
 
     // Fix round H3: the process table again, immediately before the
-    // journal moves to applying and the binary moves.
+    // journal moves to migrating and the binary moves.
     if let Err(e) = interrupt::check().and_then(|()| no_new_process(l, deps, &exempt, "before the binary moves")) {
         return Err(fail(e, &it));
     }
 
-    // The journal moves to its applying phase, then the steps.
+    // The journal moves to its migrating phase, then the steps.
     let mut applying = it.clone();
     applying.window = window_rec;
-    applying.phase = InstallPhase::Applying;
+    applying.phase = InstallPhase::Migrating;
     if args.manual_checkpoint.is_some() {
         // The cutover changes runtime assets and authorizes reminders before
         // the selected new jobs are bootstrapped. The old loaded set is in
@@ -656,6 +671,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                     Ok(()) => e.context("the installed binary is unchanged and the stopped jobs run again"),
                     Err(u) => e.context(format!("the installed binary is unchanged; starting the stopped jobs again failed ({u:#}), and the next recovery starts them")),
                 });
+            }
+            if e.downcast_ref::<MigrationPending>().is_some() {
+                return Err(e);
             }
             drop(lock);
             let started = new_window.as_ref().map(|_| deps.launcher.start_supervisor(&l.supervisor_bin(), l));
@@ -745,13 +763,23 @@ pub fn resume(l: &Layout, deps: &Deps, t: &Txn, it: &InstallTxn) -> Result<Resum
     let mut removed = Vec::new();
     match it.phase {
         InstallPhase::Preparing => bail!("the install of generation {} was interrupted before its binary moved; it is undone, not resumed", it.generation),
-        InstallPhase::Applying => {
-            removed = apply(l, deps, it)?;
+        InstallPhase::Applying | InstallPhase::Migrating => {
+            removed = apply(l, deps, it).map_err(|error| {
+                if it.phase == InstallPhase::Migrating && error.downcast_ref::<NotMoved>().is_none() {
+                    error.context(MigrationPending("the binary switched and store migration is pending"))
+                } else {
+                    error
+                }
+            })?;
+            if it.phase == InstallPhase::Migrating {
+                nucleus_core::restore_gate::open_if_own(&l.root, &t.id).context(MigrationPending("opening the install gate failed"))?;
+                migrate_stores(l).context(MigrationPending("store migration failed"))?;
+            }
             let mut next = it.clone();
             next.phase = InstallPhase::Restarting;
             let mut t = t.clone();
             t.op = Op::Install(Box::new(next));
-            txn::save(l, &t)?;
+            txn::save(l, &t).context(MigrationPending("recording the restart phase failed"))?;
         }
         InstallPhase::Restarting => {}
     }
@@ -764,6 +792,14 @@ pub fn resume(l: &Layout, deps: &Deps, t: &Txn, it: &InstallTxn) -> Result<Resum
         txn::finish(l)?;
     }
     Ok(Resumed { removed, started })
+}
+
+fn migrate_stores(l: &Layout) -> Result<()> {
+    let args = ["stores".into(), "migrate".into(), "--root".into(), l.root.to_string_lossy().into_owned()];
+    let output = run_with_timeout(&l.installed_bin(), &args, &l.root, Duration::from_secs(300))?;
+    print!("{}", output.stdout);
+    anyhow::ensure!(output.ok, "stores migrate: {}", output.tail);
+    Ok(())
 }
 
 /// The binary, the records and the rotation of an install (its applying

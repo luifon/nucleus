@@ -17,6 +17,12 @@ pub mod route_policy;
 /// chat.db and its migrations (ADR-043).
 pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
 
+pub async fn open_chat_store(root: &std::path::Path) -> Result<sqlx::SqlitePool> {
+    let pool = db::open(&root.join(CHAT_SCHEMA.db)).await?;
+    handlers::chat::ensure_schema(&pool).await?;
+    Ok(pool)
+}
+
 use anyhow::{Context, Result};
 use axum::{
     response::{Html, IntoResponse, Json},
@@ -572,8 +578,7 @@ async fn init_chat(
     // chat.db has long existed, so the `if !chat_db.exists()` guard never
     // fired, and dashboard.db's sole chat is already present in chat.db.
     let chat_db = workspace_root.join(CHAT_DB_PATH);
-    let pool = db::open(&chat_db).await?;
-    handlers::chat::ensure_schema(&pool).await?;
+    let pool = open_chat_store(&workspace_root).await?;
     let pool = if settings.swarm.enabled {
         pool.close().await;
         None

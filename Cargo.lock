@@ -1992,6 +1992,7 @@ dependencies = [
  "deploy",
  "discord",
  "distiller",
+ "dotenvy",
  "generations",
  "gmail",
  "news-fetcher",

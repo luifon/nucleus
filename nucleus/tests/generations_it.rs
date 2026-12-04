@@ -3,7 +3,7 @@
 //!
 //! The previous generation is this crate's real `nucleus` binary; the
 //! candidate is a shell script that answers the install's questions
-//! (`--version`, `schema-versions`) and then fails as a service: it exits at
+//! (`--version`, `schema-versions`, `stores migrate`) and then fails as a service: it exits at
 //! once, or it hangs. The install runs as `nucleus generations install`
 //! against a temporary workspace root, so the supervisor is started by the
 //! real detached launcher. Code signing, service restarts and alert channels
@@ -78,7 +78,7 @@ fn setup(window: &str, timeout: &str, service_body: &str) -> (Root, PathBuf) {
     std::fs::write(
         &cand,
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'nucleus candidate' ;;\n  schema-versions) echo '{}' ;;\n  *) {service_body} ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'nucleus candidate' ;;\n  schema-versions) echo '{}' ;;\n  stores) [ \"$2\" = migrate ] ;;\n  *) {service_body} ;;\nesac\n",
             json.trim()
         ),
     )
@@ -221,10 +221,9 @@ impl generations::deps::Launcher for NoLaunch {
     }
 }
 
-/// Cross-version recovery: this build's install is interrupted right after
-/// the binary rename (its journal stays). The real rollback target, run as
-/// its own process from `supervisor/nucleus`, completes the journal this
-/// build wrote and then supervises and rolls back the failing candidate.
+/// The install is interrupted right after the binary rename. A rollback
+/// target that understands the migrating phase can complete the journal
+/// and then supervise and roll back the failing candidate.
 #[test]
 fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
     let (r, cand) = setup("4s", "2s", "exit 1");
@@ -236,7 +235,7 @@ fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
     let verifier = ObstructStateAtRename(l.state_path());
     let deps = generations::deps::Deps { verifier: &verifier, services: &generations::deps::NoRestart, alerter: &alerter, launcher: &NoLaunch, processes: &generations::deps::ProcessTable };
     let e = generations::install::install(&l, &cfg, &deps, &generations::install::Args { binary: cand.clone(), ..Default::default() }).unwrap_err();
-    assert!(format!("{e:#}").contains("did not finish"), "{e:#}");
+    assert!(format!("{e:#}").contains("store migration is pending"), "{e:#}");
     assert!(l.txn_path().exists(), "the journal waits");
     assert_eq!(sha(&root.join("target/release/nucleus")), sha(&cand), "renamed before the interruption");
     std::fs::remove_dir_all(l.state_path()).unwrap();
