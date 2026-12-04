@@ -704,6 +704,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editing_an_occurrence_preserves_the_series_template() {
+        let (_dir, db) = ledger().await;
+        let mut input = schedule("FREQ=DAILY", 0, &[], "2026-12-01");
+        input.description = Some("Template details".into());
+        let series = add(&db, input, at("2026-12-01"), ZONE).await.unwrap();
+        let first = materialize(&db, at("2026-12-01"), ZONE).await.unwrap().filed;
+        let item = &first[0];
+        let fields = serde_json::json!({
+            "expected_updated_at": item.updated_at,
+            "title": "Occurrence title", "description": "Occurrence details"
+        });
+        let updated = attention::edit(&db, &item.id, attention::Edit::parse(&fields).unwrap(), &fields, "cli")
+            .await.unwrap();
+        assert_eq!(updated.title, "Occurrence title");
+        assert_eq!(updated.description.as_deref(), Some("Occurrence details"));
+        assert_eq!(updated.series_id.as_deref(), Some(series.id.as_str()));
+        let next = materialize(&db, at("2026-12-02"), ZONE).await.unwrap().filed;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].title, series.title);
+        assert_eq!(next[0].description, series.description);
+    }
+
+    #[tokio::test]
     async fn month_end_series_appears_three_days_before() {
         let (_dir, db) = ledger().await;
         let mut input = schedule("FREQ=MONTHLY;BYMONTHDAY=-1", 3, &[], "2026-12-01");

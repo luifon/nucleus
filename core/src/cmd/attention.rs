@@ -26,6 +26,11 @@ enum Command {
     /// File a task from a JSON object on stdin.
     Add,
     /// Update an item from a JSON object on stdin.
+    ///
+    /// Include expected_updated_at and any of title, description, source_url,
+    /// planned_at, deferred_until, due_at, status and urgent. Use null to
+    /// clear the description, source URL or a date. For a recurring task,
+    /// this edits only that occurrence.
     Edit { id: String },
     /// Read the original source record and the full event history.
     History { id: String },
@@ -103,7 +108,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
         Command::Edit { id } => {
             let fields: Value = serde_json::from_reader(std::io::stdin().lock())?;
             serde_json::to_value(
-                attention::edit(&db, &id, serde_json::from_value(fields.clone())?, &fields).await?,
+                attention::edit(&db, &id, attention::Edit::parse(&fields)?, &fields, "cli").await?,
             )?
         }
         Command::History { id } => serde_json::to_value(attention::history(&db, &id).await?)?,

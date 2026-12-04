@@ -185,10 +185,10 @@ async fn edit(
 ) -> ApiResult<attention::Item> {
     same_origin(&headers)?;
     let Json(fields) = payload.map_err(|error| HomeError(error.status(), error.body_text()))?;
-    let input = serde_json::from_value(fields.clone())
+    let input = attention::Edit::parse(&fields)
         .map_err(|error| HomeError(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
     Ok(Json(
-        attention::edit(state.ledger()?, &id, input, &fields)
+        attention::edit(state.ledger()?, &id, input, &fields, "dashboard")
             .await
             .map_err(ledger_error)?,
     ))
@@ -355,11 +355,15 @@ mod tests {
         let (status, _) = request(&app, &path, Some(json!({"status":"completed"}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, saved) = request(&app, &path, Some(json!({
-            "expected_updated_at":version, "status":"completed", "due_at":null, "planned_at":"2030-01-01"
+            "expected_updated_at":version, "status":"completed", "due_at":null, "planned_at":"2030-01-01",
+            "title":"Updated sample", "description":"Sample details", "source_url":"https://example.invalid"
         }))).await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert_eq!(saved["planned_at"], "2030-01-01");
         assert!(saved["due_at"].is_null());
+        assert_eq!(saved["title"], "Updated sample");
+        assert_eq!(saved["description"], "Sample details");
+        assert_eq!(saved["source_url"], "https://example.invalid");
         let (status, retry_after_edit) = request(&app, "/attention", Some(file_body)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(retry_after_edit["id"], id);
@@ -379,6 +383,11 @@ mod tests {
         assert_eq!(after["attention"], json!([]));
         let (_, history) = request(&app, &format!("{path}/history"), None).await;
         assert_eq!(history["events"].as_array().unwrap().len(), 2);
+        assert_eq!(history["events"][1]["detail"]["actor"], "dashboard");
+        assert_eq!(
+            history["events"][1]["detail"]["changes"]["title"],
+            json!({"old": "Review sample", "new": "Updated sample"})
+        );
     }
 
     #[tokio::test]
