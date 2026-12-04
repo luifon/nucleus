@@ -26,7 +26,16 @@ enum Command {
     /// File a task from a JSON object on stdin.
     Add,
     /// Update an item from a JSON object on stdin.
-    Edit { id: String },
+    ///
+    /// Include expected_updated_at and any of title, description, source_url,
+    /// planned_at, deferred_until, due_at, status and urgent. Use null to
+    /// clear the description, source URL or a date. For a recurring task,
+    /// this edits only that occurrence.
+    Edit {
+        #[arg(long, hide = true)]
+        from_dashboard: bool,
+        id: String,
+    },
     /// Read the original source record and the full event history.
     History { id: String },
     /// Import a complete source snapshot from JSON on stdin.
@@ -93,7 +102,14 @@ impl Command {
             Self::List { history: false } => vec!["list".into()],
             Self::CategoryAdd { name } => vec!["category-add".into(), "--".into(), name.clone()],
             Self::Add => vec!["add".into()],
-            Self::Edit { id } => vec!["edit".into(), "--".into(), id.clone()],
+            Self::Edit { from_dashboard, id } => {
+                let mut args = vec!["edit".into()];
+                if *from_dashboard {
+                    args.push("--from-dashboard".into());
+                }
+                args.extend(["--".into(), id.clone()]);
+                args
+            }
             Self::History { id } => vec!["history".into(), "--".into(), id.clone()],
             Self::Import => vec!["import".into()],
             Self::Series { command } => match command {
@@ -182,10 +198,11 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
         Command::Add => serde_json::to_value(
             attention::add(&db, serde_json::from_reader(std::io::stdin().lock())?).await?,
         )?,
-        Command::Edit { id } => {
+        Command::Edit { from_dashboard, id } => {
             let fields: Value = serde_json::from_reader(std::io::stdin().lock())?;
+            let actor = if from_dashboard { "dashboard" } else { "cli" };
             serde_json::to_value(
-                attention::edit(&db, &id, serde_json::from_value(fields.clone())?, &fields).await?,
+                attention::edit(&db, &id, attention::Edit::parse(&fields)?, &fields, actor).await?,
             )?
         }
         Command::History { id } => serde_json::to_value(attention::history(&db, &id).await?)?,
@@ -271,6 +288,14 @@ mod tests {
             (Command::Add, true),
             (
                 Command::Edit {
+                    from_dashboard: false,
+                    id: "fixture".into(),
+                },
+                true,
+            ),
+            (
+                Command::Edit {
+                    from_dashboard: true,
                     id: "fixture".into(),
                 },
                 true,

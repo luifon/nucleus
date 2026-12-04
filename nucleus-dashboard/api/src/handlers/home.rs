@@ -313,20 +313,20 @@ async fn edit(
     same_origin(&headers)?;
     state.ensure_attention()?;
     let Json(fields) = payload.map_err(|error| HomeError(error.status(), error.body_text()))?;
-    let input = serde_json::from_value(fields.clone())
+    let input = attention::Edit::parse(&fields)
         .map_err(|error| HomeError(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
     if role::shared_writes(&state.workspace).is_err() {
         return forwarder
             .write(
                 &state.workspace,
                 forward::Command::AttentionEdit,
-                vec!["--".into(), id],
+                vec!["--from-dashboard".into(), "--".into(), id],
                 &fields,
             )
             .await;
     }
     Ok(Json(
-        attention::edit(&state.ledger().await?, &id, input, &fields)
+        attention::edit(&state.ledger().await?, &id, input, &fields, "dashboard")
             .await
             .map_err(ledger_error)?,
     ))
@@ -529,11 +529,15 @@ mod tests {
         let (status, _) = request(&app, &path, Some(json!({"status":"completed"}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, saved) = request(&app, &path, Some(json!({
-            "expected_updated_at":version, "status":"completed", "due_at":null, "planned_at":"2030-01-01"
+            "expected_updated_at":version, "status":"completed", "due_at":null, "planned_at":"2030-01-01",
+            "title":"Updated sample", "description":"Sample details", "source_url":"https://example.invalid"
         }))).await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert_eq!(saved["planned_at"], "2030-01-01");
         assert!(saved["due_at"].is_null());
+        assert_eq!(saved["title"], "Updated sample");
+        assert_eq!(saved["description"], "Sample details");
+        assert_eq!(saved["source_url"], "https://example.invalid");
         let (status, retry_after_edit) = request(&app, "/attention", Some(file_body)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(retry_after_edit["id"], id);
@@ -553,6 +557,11 @@ mod tests {
         assert_eq!(after["attention"], json!([]));
         let (_, history) = request(&app, &format!("{path}/history"), None).await;
         assert_eq!(history["events"].as_array().unwrap().len(), 2);
+        assert_eq!(history["events"][1]["detail"]["actor"], "dashboard");
+        assert_eq!(
+            history["events"][1]["detail"]["changes"]["title"],
+            json!({"old": "Review sample", "new": "Updated sample"})
+        );
     }
 
     #[tokio::test]
@@ -645,13 +654,14 @@ mod tests {
                         attention::add(&primary, serde_json::from_value(fields).unwrap()).await
                     }
                     forward::Command::AttentionEdit => {
-                        assert_eq!(args.len(), 2);
-                        assert_eq!(args[0], "--");
+                        assert_eq!(args.len(), 3);
+                        assert_eq!(args[..2], ["--from-dashboard", "--"]);
                         attention::edit(
                             &primary,
-                            &args[1],
-                            serde_json::from_value(fields.clone()).unwrap(),
+                            &args[2],
+                            attention::Edit::parse(&fields).unwrap(),
                             &fields,
+                            "dashboard",
                         )
                         .await
                     }
@@ -683,12 +693,26 @@ mod tests {
         assert_eq!(filed["due_at"], "2030-01-02");
         let id = filed["id"].as_str().unwrap();
         let path = format!("/attention/{id}");
-        let edit = json!({"expected_updated_at": filed["updated_at"], "status": "completed"});
-        let (status, edited) = request(&app, &path, Some(edit)).await;
+        let edit = json!({
+            "expected_updated_at": filed["updated_at"], "status": "completed",
+            "title": "Forwarded title", "description": "Forwarded description",
+            "source_url": "https://example.invalid/forwarded"
+        });
+        let (status, edited) = request(&app, &path, Some(edit.clone())).await;
         assert_eq!(status, StatusCode::OK, "{edited}");
         let listing = attention::listing(&primary, true).await.unwrap();
         assert_eq!(listing.items.len(), 1);
         assert_eq!(listing.items[0].status, "completed");
+        for field in ["title", "description", "source_url"] {
+            assert_eq!(edited[field], edit[field]);
+            assert_eq!(serde_json::to_value(&listing.items[0]).unwrap()[field], edit[field]);
+        }
+        let history = attention::history(&primary, id).await.unwrap();
+        assert_eq!(history.events[1].detail["actor"], "dashboard");
+        assert_eq!(history.events[1].occurred_at, edited["updated_at"]);
+        assert_eq!(history.events[1].detail["changes"]["title"], json!({
+            "old": "Review sample", "new": "Forwarded title"
+        }));
         let listing = attention::listing(&replica, true).await.unwrap();
         assert_eq!(listing.items.len(), 1);
         assert_eq!(listing.items[0].id, local.id);

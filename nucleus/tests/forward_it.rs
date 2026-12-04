@@ -176,7 +176,7 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         // JSON. A retry of the request must preserve its single result.
         let (o, _) = run(&ws, 14, Command::AttentionCategoryAdd, &["General"], None, terminal()).await;
         assert_eq!(o.code, 0, "{o:?}");
-        let filing = r#"{"category":"General","title":"Forwarded action","source":"fixture","due_at":"2029-01-01"}"#;
+        let filing = r#"{"category":"General","title":"Forwarded action","source":"fixture","description":"Original details","due_at":"2029-01-01"}"#;
         let (o, repeated) = run(&ws, 15, Command::AttentionAdd, &[], Some(filing), caller(StatedRole::Detached, false)).await;
         assert_eq!(o.code, 0, "{o:?}");
         assert!(!repeated);
@@ -192,18 +192,34 @@ async fn every_forwarded_family_runs_on_the_primary_under_the_stated_caller() {
         // raw JSON patch so explicit nulls survive the forwarded command.
         let edit = serde_json::json!({
             "expected_updated_at": item["updated_at"],
+            "title": "Renamed forwarded action",
+            "description": null,
+            "source_url": "https://example.invalid/forwarded",
             "planned_at": "2030-1-2",
             "due_at": null,
             "status": "completed",
         })
         .to_string();
-        let args = ["--", item["id"].as_str().unwrap()];
+        let item_id = item["id"].as_str().unwrap();
+        let args = ["--from-dashboard", "--", item_id];
         let (o, _) = run(&ws, 16, Command::AttentionEdit, &args, Some(&edit), caller(StatedRole::Detached, false)).await;
         assert_eq!(o.code, 0, "{o:?}");
         let edited: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
         assert_eq!(edited["planned_at"], "2030-01-02");
         assert_eq!(edited["status"], "completed");
         assert!(edited["due_at"].is_null());
+        assert_eq!(edited["title"], "Renamed forwarded action");
+        assert!(edited["description"].is_null());
+        assert_eq!(edited["source_url"], "https://example.invalid/forwarded");
+        let db = nucleus_core::attention::open(&ws).await.unwrap();
+        let history = nucleus_core::attention::history(&db, item_id).await.unwrap();
+        let event = &history.events[1];
+        assert_eq!(event.occurred_at, edited["updated_at"]);
+        assert_eq!(event.detail["actor"], "dashboard");
+        assert_eq!(event.detail["changes"]["description"], serde_json::json!({
+            "old": "Original details", "new": null
+        }));
+        db.close().await;
         let (o, _) = run(&ws, 17, Command::AttentionEdit, &args, Some(&edit), caller(StatedRole::Detached, false)).await;
         assert_ne!(o.code, 0, "{o:?}");
         assert!(o.stderr.lines().any(|line| line == "Error: task changed; reload it before editing"), "{o:?}");

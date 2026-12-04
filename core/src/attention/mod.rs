@@ -284,6 +284,12 @@ pub struct NewItem {
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     pub expected_updated_at: String,
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[ts(optional = nullable)]
+    pub source_url: Option<String>,
     // Missing means preserve. Explicit null clears a date.
     #[ts(optional = nullable)]
     pub planned_at: Option<String>,
@@ -295,6 +301,15 @@ pub struct Edit {
     pub status: Option<String>,
     #[ts(optional)]
     pub urgent: Option<bool>,
+}
+
+impl Edit {
+    pub fn parse(fields: &Value) -> Result<Self> {
+        for field in ["id", "source", "source_key", "created_at"] {
+            ensure!(fields.get(field).is_none(), "{field} cannot be edited");
+        }
+        Ok(serde_json::from_value(fields.clone())?)
+    }
 }
 
 #[derive(Deserialize)]
@@ -480,8 +495,10 @@ async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Re
         .context("category not found")
 }
 
+const TITLE_MAX_BYTES: usize = 300;
+
 pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
-    required(&input.title, "title", 300)?;
+    required(&input.title, "title", TITLE_MAX_BYTES)?;
     required(&input.source, "source", 120)?;
     if let Some(key) = &input.source_key {
         required(key, "source key", 500)?;
@@ -574,7 +591,13 @@ pub struct Conflict;
 #[error("This request already filed a task with different details. Close and reopen the form to file a separate task.")]
 pub struct FilingConflict;
 
-pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Result<Item> {
+pub async fn edit(
+    db: &SqlitePool,
+    id: &str,
+    input: Edit,
+    fields: &Value,
+    actor: &str,
+) -> Result<Item> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let previous: Item = sqlx::query_as("SELECT * FROM attention_items WHERE id=?")
         .bind(id)
@@ -584,6 +607,23 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
     if previous.updated_at != input.expected_updated_at {
         return Err(Conflict.into());
     }
+    let title = if fields.get("title").is_some() {
+        let title = input.title.as_deref().context("title must be a string")?;
+        required(title, "title", TITLE_MAX_BYTES)?;
+        title.trim()
+    } else {
+        &previous.title
+    };
+    let description = if fields.get("description").is_some() {
+        &input.description
+    } else {
+        &previous.description
+    };
+    let source_url = if fields.get("source_url").is_some() {
+        &input.source_url
+    } else {
+        &previous.source_url
+    };
     let status = input.status.as_deref().unwrap_or(&previous.status);
     ensure!(
         matches!(
@@ -629,6 +669,9 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
     )?;
     let mut times: serde_json::Map<String, Value> = serde_json::from_str(&previous.field_times)?;
     for (column, old, new) in [
+        ("title", Some(previous.title.as_str()), Some(title)),
+        ("description", previous.description.as_deref(), description.as_deref()),
+        ("source_url", previous.source_url.as_deref(), source_url.as_deref()),
         ("status", Some(previous.status.as_str()), Some(status)),
         ("priority", Some(previous.priority.as_str()), Some(priority)),
         ("due_at", previous.due_at.as_deref(), due_at.as_deref()),
@@ -647,16 +690,67 @@ pub async fn edit(db: &SqlitePool, id: &str, input: Edit, fields: &Value) -> Res
             times.insert(column.into(), Value::from(now.clone()));
         }
     }
-    let item = sqlx::query_as(
-        "UPDATE attention_items SET status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=?,field_times=?,version=version+1 WHERE id=? RETURNING *")
-        .bind(status).bind(priority).bind(due_at).bind(planned_at).bind(deferred_until)
+    let item: Item = sqlx::query_as(
+        "UPDATE attention_items SET title=?,description=?,source_url=?,status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=?,field_times=?,version=version+1 WHERE id=? RETURNING *")
+        .bind(title).bind(description).bind(source_url).bind(status).bind(priority).bind(due_at).bind(planned_at).bind(deferred_until)
         .bind(completed_at).bind(&now).bind(Value::Object(times).to_string())
         .bind(id).fetch_one(&mut *tx).await?;
+    let mut changes = serde_json::Map::new();
+    let values = [
+        (
+            "title",
+            serde_json::json!(previous.title),
+            serde_json::json!(item.title),
+        ),
+        (
+            "description",
+            serde_json::json!(previous.description),
+            serde_json::json!(item.description),
+        ),
+        (
+            "source_url",
+            serde_json::json!(previous.source_url),
+            serde_json::json!(item.source_url),
+        ),
+        (
+            "status",
+            serde_json::json!(previous.status),
+            serde_json::json!(item.status),
+        ),
+        (
+            "urgent",
+            serde_json::json!(previous.priority == "urgent"),
+            serde_json::json!(item.priority == "urgent"),
+        ),
+        (
+            "due_at",
+            serde_json::json!(previous.due_at),
+            serde_json::json!(item.due_at),
+        ),
+        (
+            "planned_at",
+            serde_json::json!(previous.planned_at),
+            serde_json::json!(item.planned_at),
+        ),
+        (
+            "deferred_until",
+            serde_json::json!(previous.deferred_until),
+            serde_json::json!(item.deferred_until),
+        ),
+    ];
+    for (field, old, new) in values {
+        if old != new {
+            changes.insert(field.into(), serde_json::json!({ "old": old, "new": new }));
+        }
+    }
+    let mut detail = fields.clone();
+    detail["actor"] = serde_json::json!(actor);
+    detail["changes"] = Value::Object(changes);
     sqlx::query("INSERT INTO attention_events VALUES (?,?, 'updated',?, ?)")
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(id)
         .bind(&now)
-        .bind(fields.to_string())
+        .bind(detail.to_string())
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -773,6 +867,9 @@ pub(crate) fn merge_edit(
     let mut merged = current.clone();
     let mut replaced = Row::new();
     for field in [
+        "title",
+        "description",
+        "source_url",
         "status",
         "priority",
         "due_at",
@@ -1062,6 +1159,175 @@ mod tests {
         assert_eq!(merged["due_at"], "2025-01-03");
         assert_eq!(merged["planned_at"], "2025-01-04T00:00:00+00:00");
         assert!(replaced.is_empty());
+    }
+
+    #[test]
+    fn returning_text_edits_use_each_fields_time() {
+        use serde_json::json;
+
+        for (field, value) in [
+            ("title", json!("Returning title")),
+            ("description", Value::Null),
+            ("source_url", Value::Null),
+        ] {
+            let mut before = json!({
+                "title": "Original title",
+                "description": "Original description",
+                "source_url": "https://example.invalid/original",
+            });
+            let mut current = before.clone();
+            current[field] = json!("Primary value");
+            current["updated_at"] = json!("2030-01-04T00:00:00Z");
+            current["field_times"] = json!(json!({field: "2030-01-02T00:00:00Z"}).to_string());
+            let mut returning = before.clone();
+            returning[field] = value.clone();
+            returning["field_times"] = json!(json!({field: "2030-01-03T00:00:00Z"}).to_string());
+
+            let (merged, replaced) = merge_edit(
+                before.as_object().unwrap(),
+                current.as_object().unwrap(),
+                returning.as_object().unwrap(),
+                2,
+            );
+            assert_eq!(merged[field], value);
+            assert_eq!(replaced[field], json!({"kept": value, "replaced": "Primary value"}));
+
+            // When only the primary changed this field, keep its edit.
+            before[field] = value;
+            let (merged, replaced) = merge_edit(
+                before.as_object().unwrap(),
+                current.as_object().unwrap(),
+                returning.as_object().unwrap(),
+                2,
+            );
+            assert_eq!(&merged, current.as_object().unwrap());
+            assert!(replaced.is_empty());
+        }
+    }
+
+    async fn apply(db: &SqlitePool, id: &str, fields: Value) -> Result<Item> {
+        edit(db, id, Edit::parse(&fields)?, &fields, "cli").await
+    }
+
+    #[tokio::test]
+    async fn edit_task_text_and_record_changes() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_at(&dir.path().join("attention.db")).await.unwrap();
+        add_category(&db, "Work").await.unwrap();
+        let original = add(
+            &db,
+            serde_json::from_value(json!({
+                "category": "Work", "title": "Sample", "description": "Initial details",
+                "source": "fixture", "source_key": "sample", "source_url": "https://example.invalid"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let id = &original.id;
+        let renamed = apply(
+            &db,
+            id,
+            json!({
+                "expected_updated_at": original.updated_at, "title": "  Revised sample  "
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed.title, "Revised sample");
+        assert_eq!(renamed.description, original.description);
+        let described = apply(
+            &db,
+            id,
+            json!({
+                "expected_updated_at": renamed.updated_at, "description": "Revised details"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(described.title, renamed.title);
+        assert_eq!(described.description.as_deref(), Some("Revised details"));
+        let saved = apply(
+            &db,
+            id,
+            json!({
+                "expected_updated_at": described.updated_at, "title": "Final sample",
+                "description": null, "source_url": null, "due_at": "2030-01-02"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.title, "Final sample");
+        assert_eq!(saved.description, None);
+        assert_eq!(saved.source_url, None);
+        assert_eq!(saved.due_at.as_deref(), Some("2030-01-02"));
+        assert_eq!(saved.id, original.id);
+        assert_eq!(saved.created_at, original.created_at);
+
+        let stale = apply(
+            &db,
+            id,
+            json!({
+                "expected_updated_at": original.updated_at, "title": "Stale edit"
+            }),
+        )
+        .await;
+        assert!(matches!(stale, Err(error) if error.is::<Conflict>()));
+        for invalid_title in [json!("  "), json!(null), json!("x".repeat(301))] {
+            assert!(apply(
+                &db,
+                id,
+                json!({
+                    "expected_updated_at": saved.updated_at, "title": invalid_title
+                })
+            )
+            .await
+            .is_err());
+        }
+        for field in ["id", "source", "source_key", "created_at"] {
+            let mut fields = json!({"expected_updated_at": saved.updated_at});
+            fields[field] = Value::Null;
+            let result = apply(&db, id, fields).await;
+            assert!(
+                matches!(result, Err(error) if error.to_string() == format!("{field} cannot be edited"))
+            );
+        }
+
+        let listing = listing(&db, false).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&listing.items[0]).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
+        let audit = history(&db, id).await.unwrap();
+        assert_eq!(audit.events.len(), 4);
+        for (event, item) in audit.events[1..].iter().zip([renamed, described, saved]) {
+            assert_eq!(event.event_type, "updated");
+            assert_eq!(event.occurred_at, item.updated_at);
+            assert_eq!(event.detail["actor"], "cli");
+        }
+        assert_eq!(
+            audit.events[1].detail["changes"],
+            json!({
+                "title": {"old": "Sample", "new": "Revised sample"}
+            })
+        );
+        assert_eq!(
+            audit.events[2].detail["changes"],
+            json!({
+                "description": {"old": "Initial details", "new": "Revised details"}
+            })
+        );
+        assert_eq!(
+            audit.events[3].detail["changes"],
+            json!({
+                "title": {"old": "Revised sample", "new": "Final sample"},
+                "description": {"old": "Revised details", "new": null},
+                "source_url": {"old": "https://example.invalid", "new": null},
+                "due_at": {"old": null, "new": "2030-01-02"}
+            })
+        );
     }
 
     #[test]

@@ -564,11 +564,6 @@ async fn file_attention_item(db: &sqlx::SqlitePool) -> crate::attention::Item {
     crate::attention::add(db, input).await.unwrap()
 }
 
-async fn edit_attention_item(db: &sqlx::SqlitePool, item: &crate::attention::Item, status: &str) -> crate::attention::Item {
-    let fields = json!({"expected_updated_at":item.updated_at, "status":status});
-    crate::attention::edit(db, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap()
-}
-
 #[tokio::test]
 async fn the_attention_ledger_is_readable_on_a_worker_and_after_takeover() {
     struct Transfer(PathBuf);
@@ -627,13 +622,24 @@ async fn attention_return_merges_independent_edits_and_records_the_replaced_valu
     std::fs::copy(&primary_path, p.join("memory/attention.db")).unwrap();
     record_take_over(q);
     let primary = crate::attention::open(q).await.unwrap();
-    let earlier = edit_attention_item(&primary, &item, "in_progress").await;
+    let fields = json!({
+        "expected_updated_at": item.updated_at, "status": "in_progress", "title": "Primary title"
+    });
+    let earlier = crate::attention::edit(
+        &primary, &item.id, crate::attention::Edit::parse(&fields).unwrap(), &fields, "dashboard",
+    ).await.unwrap();
     primary.close().await;
 
     role::store(p, &answer_now(p, &pair.kd, "node-p", Some("node-p"), 3, &pair.nodes())).unwrap();
     let old = crate::attention::open(p).await.unwrap();
-    let fields = json!({"expected_updated_at":item.updated_at, "status":"waiting", "urgent":true, "due_at":"2020-01-01"});
-    crate::attention::edit(&old, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap();
+    let fields = json!({
+        "expected_updated_at": item.updated_at, "status": "waiting", "urgent": true,
+        "due_at": "2020-01-01", "title": "Returned title", "description": "Returned description",
+        "source_url": "https://example.invalid/returned"
+    });
+    let returned = crate::attention::edit(
+        &old, &item.id, crate::attention::Edit::parse(&fields).unwrap(), &fields, "cli",
+    ).await.unwrap();
     // An older build could store an unpadded date in the return package.
     sqlx::query("UPDATE attention_items SET due_at = ? WHERE id = ?")
         .bind("2020-1-1").bind(&item.id).execute(&old).await.unwrap();
@@ -641,8 +647,13 @@ async fn attention_return_merges_independent_edits_and_records_the_replaced_valu
     pair.name_q(4);
 
     let primary = crate::attention::open(q).await.unwrap();
-    let fields = json!({"expected_updated_at":earlier.updated_at, "planned_at":"2030-01-01"});
-    crate::attention::edit(&primary, &item.id, serde_json::from_value(fields.clone()).unwrap(), &fields).await.unwrap();
+    let fields = json!({
+        "expected_updated_at": earlier.updated_at, "planned_at": "2030-01-01",
+        "description": "Later primary description"
+    });
+    let latest = crate::attention::edit(
+        &primary, &item.id, crate::attention::Edit::parse(&fields).unwrap(), &fields, "dashboard",
+    ).await.unwrap();
     primary.close().await;
 
     let sender = direct(&pair);
@@ -660,11 +671,29 @@ async fn attention_return_merges_independent_edits_and_records_the_replaced_valu
     assert_eq!(items[0].priority, "urgent");
     assert_eq!(items[0].due_at.as_deref(), Some("2020-01-01"));
     assert_eq!(items[0].planned_at.as_deref(), Some("2030-01-01"));
+    assert_eq!(items[0].title, "Returned title");
+    assert_eq!(items[0].description.as_deref(), Some("Later primary description"));
+    assert_eq!(items[0].source_url.as_deref(), Some("https://example.invalid/returned"));
+    let times: serde_json::Value = serde_json::from_str(&items[0].field_times).unwrap();
+    assert_eq!(times["title"], returned.updated_at);
+    assert_eq!(times["description"], latest.updated_at);
+    assert_eq!(times["source_url"], returned.updated_at);
+    let version: i64 = sqlx::query_scalar("SELECT version FROM attention_items WHERE id = ?")
+        .bind(&item.id).fetch_one(&primary).await.unwrap();
+    assert_eq!(version, 4);
     let history = crate::attention::history(&primary, &item.id).await.unwrap();
     let events = &history.events;
     assert_eq!(events.len(), 5);
     let replacement = events.iter().find(|event| event.event_type == "replaced_by_return").unwrap();
     assert_eq!(replacement.detail["status"], json!({"kept":"waiting","replaced":"in_progress"}));
+    assert_eq!(replacement.detail["title"], json!({"kept":"Returned title","replaced":"Primary title"}));
+    assert_eq!(replacement.detail["description"], json!({
+        "kept":"Later primary description","replaced":"Returned description"
+    }));
+    assert!(replacement.detail.get("source_url").is_none());
+    let original_edit = events.iter().find(|event| event.occurred_at == returned.updated_at).unwrap();
+    assert_eq!(original_edit.detail["actor"], "cli");
+    assert_eq!(original_edit.detail["changes"]["title"], json!({"old":"Example action","new":"Returned title"}));
     assert_eq!(scalar(&q.join("memory/swarm.db"), "SELECT COUNT(*) FROM held_records").await, 0);
 }
 

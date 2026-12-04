@@ -28,7 +28,18 @@ Callers can pass a stable source and source key for retry-safe filing. The
 creation event records the original payload so identical retries can return
 the same task after edits. A reused key with different details is rejected.
 An update includes the last observed version so two clients cannot silently
-overwrite each other. Each write and its history entry commit together.
+overwrite each other. `nucleus needs-me edit <id>` and the Home edit API
+require `expected_updated_at` and accept `title`, `description`, `source_url`,
+`planned_at`, `deferred_until`, `due_at`, `status` and `urgent`. Omitted
+fields keep their values. Explicit null clears the description, source URL
+or a date. As with add, the title must be non-empty after trimming, has a
+300-byte input limit, and is stored trimmed. The optional description and
+source URL have no field-specific length limit. The `id`, `source`,
+`source_key` and `created_at` fields are immutable.
+
+Each write and its history entry commit together. An edit event records the
+request, its time, its actor (`cli` or `dashboard`), and the old and new
+values of each changed field.
 Normal listings contain operator-owned unresolved records. History also
 contains resolved and non-operator records carried over from external ledgers.
 
@@ -81,7 +92,9 @@ series title. A task's ledger key is `source = series`,
 filing safe to repeat. Filed tasks are ordinary ledger items: they are
 snoozed, rescheduled, completed and cancelled the same way, and their history
 starts with a `created` event naming the series and occurrence. A cancelled
-or completed occurrence is never filed again.
+or completed occurrence is never filed again. Editing a filed task's title
+or description updates that occurrence only. Future occurrences still use
+the series template.
 
 The reminders tick (`reminders-tick`, every minute) runs the pending
 reminder filings and then the schedule pass after it delivers reminders, so
@@ -167,7 +180,9 @@ the vault's local storage), so a reload keeps it running. Attention, calendar an
 minute while the page is visible. Each edit supplies the version shown when
 its editor opened. Polling keeps an open draft mounted and marks it stale
 when the version changes. A stale edit returns HTTP 409 and refreshes the
-listing while keeping the draft. Home responses set `Cache-Control: no-store`.
+listing while keeping the draft. The Home API and its generated client type
+accept title, description and source URL edits. The current inline editor
+offers scheduling, snooze and urgency controls. Home responses set `Cache-Control: no-store`.
 
 The ordered `[home].widgets` array belongs in the untracked `nucleus.toml`.
 Missing configuration shows Attention. An explicit empty array hides all
