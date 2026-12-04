@@ -576,12 +576,12 @@ mod tests {
         fs::create_dir(&settings).unwrap();
         let readonly = settings.join("config");
         fs::write(&readonly, b"read-only configuration").unwrap();
-        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o400)).unwrap();
         fs::write(settings.join("._existing"), b"ordinary on-disk bytes").unwrap();
         #[cfg(target_os = "macos")]
         assert!(Command::new("/usr/bin/xattr")
             .args(["-w", "user.nucleus-test", "metadata"])
             .arg(&readonly).status().unwrap().success());
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o400)).unwrap();
         let custom = agents.join("dev.nucleus.custom-job.plist");
         fs::write(&custom, b"initial custom job").unwrap();
         fs::write(l.dir.join("state"), "old generations").unwrap();
