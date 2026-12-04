@@ -308,7 +308,6 @@ fn unpack(archive: &Path, into: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn restore_symlink_modes(archive: &Path, into: &Path) -> Result<()> {
-    use std::ffi::CString;
     use std::path::Component;
 
     // Darwin applies the umask when creating a symlink. tar restores the
@@ -333,13 +332,23 @@ fn restore_symlink_modes(archive: &Path, into: &Path) -> Result<()> {
             "checkpoint symlink escaped its extraction directory: {}",
             path.display()
         );
-        let name = CString::new(path.as_os_str().as_bytes())?;
-        let mode = (entry.header().mode()? & 0o7777) as libc::mode_t;
-        // SAFETY: lchmod accepts this terminated path and never follows the link.
-        if unsafe { libc::lchmod(name.as_ptr(), mode) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("restoring the mode of {}", path.display()));
-        }
+        set_symlink_mode(&path, entry.header().mode()?)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn set_symlink_mode(path: &Path, mode: u32) -> Result<()> {
+    unsafe extern "C" {
+        fn lchmod(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_int;
+    }
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: lchmod accepts this terminated path and never follows the link.
+    let rc = unsafe { lchmod(name.as_ptr(), (mode & 0o7777) as libc::mode_t) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("restoring the mode of {}", path.display()));
     }
     Ok(())
 }
@@ -639,10 +648,7 @@ mod tests {
         let web_link = root.join("web/latest.html");
         std::os::unix::fs::symlink("index.html", &web_link).unwrap();
         #[cfg(target_os = "macos")]
-        {
-            let path = std::ffi::CString::new(web_link.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::lchmod(path.as_ptr(), 0o741) }, 0);
-        }
+        set_symlink_mode(&web_link, 0o741).unwrap();
         let link_mode = fs::symlink_metadata(&web_link).unwrap().permissions().mode();
         let old_plist = b"<plist><dict><key>Program</key><string>true && true</string></dict></plist>";
         fs::write(agents.join("dev.nucleus.whatsapp.plist"), old_plist).unwrap();
