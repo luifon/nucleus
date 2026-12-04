@@ -28,7 +28,7 @@ fn write_settings(ws: &Path, root: &Path, secret: &Path, decider_key: &str) {
         .replacen("[nodes]\nenabled = false", "[nodes]\nenabled = false\nname = \"node-a\"", 1)
         .replacen(
             "[approvals.dashboard]\n",
-            &format!("[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n", secret.display(), root.join("secret/operator-passkeys").display()),
+            &format!("[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n", secret.display(), secret.with_file_name("operator-passkeys").display()),
             1,
         );
     let toml = format!(
@@ -60,7 +60,7 @@ async fn worker_acts_name_the_primary_or_accept_home_forwarding_requests() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
     let ws = root.join("ws");
-    let secret = root.join("secret/operator-totp");
+    let secret = ws.join("claude-config/approvals/operator-totp");
     std::fs::create_dir_all(ws.join("memory/documents")).unwrap();
     std::fs::create_dir_all(root.join("vault")).unwrap();
     std::fs::create_dir_all(root.join("web/assets")).unwrap();
@@ -93,6 +93,7 @@ async fn worker_acts_name_the_primary_or_accept_home_forwarding_requests() {
     std::fs::create_dir_all(root.join("tmux")).unwrap();
     std::env::set_current_dir(&ws).unwrap();
     let settings = nucleus_core::config::Settings::load().unwrap();
+    assert_eq!(Path::new(&settings.approvals.dashboard.totp_secret_file), secret);
     let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
 
     // The unlock (both cookies): the class layer passes, the role decides.
