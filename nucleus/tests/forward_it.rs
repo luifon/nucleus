@@ -84,6 +84,16 @@ fn id(n: u8) -> String {
 }
 
 async fn run(ws: &Path, n: u8, command: Command, args: &[&str], stdin: Option<&str>, who: ForwardedCaller) -> (Outcome, bool) {
+    // Model a current decider report for each call. The command still needs
+    // its real validity budget, even on a host that spans several reports
+    // during the full sequence of subprocess checks.
+    let clock = swarm_proto::clock::SystemClock;
+    let mut answer = nucleus_core::swarm::role::load(ws).unwrap().unwrap();
+    answer.sent_at_boot_ms = clock.now().as_millis() as u64;
+    answer.sent_at_wall = clock.wall_ms();
+    answer.received_at_wall = answer.sent_at_wall;
+    nucleus_core::swarm::role::store(ws, &answer).unwrap();
+
     let r = Request {
         id: id(n),
         command,
