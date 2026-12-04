@@ -301,6 +301,46 @@ fn unpack(archive: &Path, into: &Path) -> Result<()> {
     let mut tar = tar::Archive::new(fs::File::open(archive)?);
     tar.set_preserve_permissions(true);
     tar.unpack(into).context("extracting the checkpoint archive")?;
+    #[cfg(target_os = "macos")]
+    restore_symlink_modes(archive, into)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn restore_symlink_modes(archive: &Path, into: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::path::Component;
+
+    // Darwin applies the umask when creating a symlink. tar restores the
+    // target and timestamps, and the archived mode needs a separate lchmod.
+    let root = into.canonicalize()?;
+    let mut tar = tar::Archive::new(fs::File::open(archive)?);
+    for entry in tar.entries_with_seek()? {
+        let entry = entry?;
+        if !entry.header().entry_type().is_symlink() {
+            continue;
+        }
+        let name = entry.path()?;
+        ensure!(
+            name.components().all(|c| matches!(c, Component::CurDir | Component::Normal(_))),
+            "unsafe checkpoint symlink path {}",
+            name.display()
+        );
+        let path = root.join(name);
+        ensure!(
+            path.parent().context("checkpoint symlink has no parent")?.canonicalize()?.starts_with(&root)
+                && fs::symlink_metadata(&path)?.is_symlink(),
+            "checkpoint symlink escaped its extraction directory: {}",
+            path.display()
+        );
+        let name = CString::new(path.as_os_str().as_bytes())?;
+        let mode = (entry.header().mode()? & 0o7777) as libc::mode_t;
+        // SAFETY: lchmod accepts this terminated path and never follows the link.
+        if unsafe { libc::lchmod(name.as_ptr(), mode) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("restoring the mode of {}", path.display()));
+        }
+    }
     Ok(())
 }
 
@@ -596,6 +636,14 @@ mod tests {
         fs::write(l.installed_bin(), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(l.installed_bin(), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join("web/index.html"), "old web").unwrap();
+        let web_link = root.join("web/latest.html");
+        std::os::unix::fs::symlink("index.html", &web_link).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let path = std::ffi::CString::new(web_link.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::lchmod(path.as_ptr(), 0o741) }, 0);
+        }
+        let link_mode = fs::symlink_metadata(&web_link).unwrap().permissions().mode();
         let old_plist = b"<plist><dict><key>Program</key><string>true && true</string></dict></plist>";
         fs::write(agents.join("dev.nucleus.whatsapp.plist"), old_plist).unwrap();
         let settings = root.join("backup-repo");
@@ -662,6 +710,8 @@ mod tests {
             fs::read_to_string(root.join("web/index.html")).unwrap(),
             "old web"
         );
+        assert_eq!(fs::read_link(&web_link).unwrap(), PathBuf::from("index.html"));
+        assert_eq!(fs::symlink_metadata(&web_link).unwrap().permissions().mode(), link_mode);
         assert_eq!(
             fs::read(agents.join("dev.nucleus.whatsapp.plist")).unwrap(),
             old_plist
