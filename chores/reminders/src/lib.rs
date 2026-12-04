@@ -118,7 +118,7 @@ enum Cmd {
         #[arg(long = "all-existing")]
         all_existing: bool,
         /// Confirm the entire displayed list with one answer.
-        #[arg(long, requires = "all_existing")]
+        #[arg(long, requires = "all_existing", conflicts_with = "id")]
         bulk: bool,
     },
     /// Set the condition watcher command of reminder ID (empty string
