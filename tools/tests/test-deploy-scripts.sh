@@ -2002,10 +2002,17 @@ echo "ssh \$*" >> "\$FAKE_LOG/ssh.log"
 cat > "$BOX/sent.pem"
 # The receiver as the receiving user (what it creates is its own), the
 # installer as root.
-FAKE_STATE="\$FAKE_STATE" "$FAKE_ROOTBIN/fake-as" nucleus-decider-certin "$IN/inbox" -- bash "$R/tools/deploy/decider-cert-in.sh" receive --inbox "$IN/inbox" --result "$IN/result" --name decider.example.com --wait 5 --min-interval 0 --ca-file "$P/ca.pem" < "$BOX/sent.pem" > "$BOX/recv.out" &
+FAKE_STATE="\$FAKE_STATE" "$FAKE_ROOTBIN/fake-as" nucleus-decider-certin "$IN/inbox" -- bash "$R/tools/deploy/decider-cert-in.sh" receive --inbox "$IN/inbox" --result "$IN/result" --name decider.example.com --wait 20 --min-interval 0 --ca-file "$P/ca.pem" < "$BOX/sent.pem" > "$BOX/recv.out" &
 r=\$!
-sleep 0.3
-FAKE_STATE="\$FAKE_STATE" "$FAKE_ROOTBIN/fake-as" root "$BOX/srv" -- bash "$R/tools/deploy/decider-cert-in.sh" install $INSTALL_ARGS --ca-file "$P/ca.pem" >> "\$FAKE_LOG/install.log" 2>&1
+# A path unit activates on publication, not a fixed interval after SSH.
+for ((i=0; i<200; i++)); do
+  [ ! -f "$IN/inbox/bundle.pem" ] || break
+  kill -0 "\$r" 2>/dev/null || break
+  sleep 0.05
+done
+if [ -f "$IN/inbox/bundle.pem" ]; then
+  FAKE_STATE="\$FAKE_STATE" "$FAKE_ROOTBIN/fake-as" root "$BOX/srv" -- bash "$R/tools/deploy/decider-cert-in.sh" install $INSTALL_ARGS --ca-file "$P/ca.pem" >> "\$FAKE_LOG/install.log" 2>&1
+fi
 wait \$r; rc=\$?
 # The front serves what is installed (when it runs).
 if [ "\${FAKE_FRONT:-up}" = up ] && [ -f "$TLSD/cert.pem" ]; then cp "$TLSD/cert.pem" "\$FAKE_STATE/served.pem"; fi
