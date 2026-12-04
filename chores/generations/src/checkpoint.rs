@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -256,35 +257,50 @@ fn check_databases(dir: &Path, root: &Path, source: &Path, external: &[PathBuf])
     Ok(())
 }
 
-fn checkpoint_tar() -> Command {
-    let mut tar = Command::new("/usr/bin/tar");
-    #[cfg(target_os = "macos")]
-    tar.env("COPYFILE_DISABLE", "1")
-        .args(["--no-mac-metadata", "--no-xattrs", "--no-acls", "--no-fflags"]);
-    tar
-}
-
 fn archive_contents(dir: &Path, archive: &Path) -> Result<()> {
-    command(
-        checkpoint_tar()
-            .arg("-cf")
-            .arg(archive)
-            .arg("-C")
-            .arg(dir)
-            .arg("."),
-    )?;
-    fs::File::open(archive)?.sync_all()?;
+    // Apple's tar treats even literal "._" files as AppleDouble and
+    // discards them. Use an archive writer that only handles Unix entries.
+    fn append(
+        tar: &mut tar::Builder<fs::File>,
+        root: &Path,
+        dir: &Path,
+        links: &mut HashMap<(u64, u64), PathBuf>,
+    ) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = path.strip_prefix(root)?;
+            let md = entry.metadata()?;
+            if md.is_file() && md.nlink() > 1 {
+                let identity = (md.dev(), md.ino());
+                if let Some(first) = links.get(&identity) {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_metadata(&md);
+                    header.set_entry_type(tar::EntryType::Link);
+                    header.set_size(0);
+                    tar.append_link(&mut header, name, first)?;
+                    continue;
+                }
+                links.insert(identity, name.to_owned());
+            }
+            tar.append_path_with_name(&path, name)?;
+            if md.is_dir() {
+                append(tar, root, &path, links)?;
+            }
+        }
+        Ok(())
+    }
+    let mut tar = tar::Builder::new(fs::File::create(archive)?);
+    tar.follow_symlinks(false);
+    append(&mut tar, dir, dir, &mut HashMap::new())?;
+    tar.into_inner()?.sync_all()?;
     Ok(())
 }
 
 fn unpack(archive: &Path, into: &Path) -> Result<()> {
-    command(
-        checkpoint_tar()
-            .arg("-xpf")
-            .arg(archive)
-            .arg("-C")
-            .arg(into),
-    )?;
+    let mut tar = tar::Archive::new(fs::File::open(archive)?);
+    tar.set_preserve_permissions(true);
+    tar.unpack(into).context("extracting the checkpoint archive")?;
     Ok(())
 }
 
@@ -587,6 +603,7 @@ mod tests {
         let readonly = settings.join("config");
         fs::write(&readonly, b"read-only configuration").unwrap();
         fs::write(settings.join("._existing"), b"ordinary on-disk bytes").unwrap();
+        fs::hard_link(&readonly, settings.join("config-link")).unwrap();
         #[cfg(target_os = "macos")]
         assert!(Command::new("/usr/bin/xattr")
             .args(["-w", "user.nucleus-test", "metadata"])
@@ -624,11 +641,12 @@ mod tests {
         let archive = checkpoint.join("workspace.tar");
         let manifest = verify_checkpoint(&checkpoint, &root, &agents, "dev.nucleus").unwrap();
         assert!(manifest.contents_sha256.is_some());
-        if cfg!(target_os = "macos") {
-            let listing = command(Command::new("/usr/bin/tar").args(["-tf"]).arg(&archive)).unwrap();
-            let listing = String::from_utf8(listing).unwrap();
-            assert!(!listing.contains("._config"), "{listing}");
-        }
+        let mut tar = tar::Archive::new(fs::File::open(&archive).unwrap());
+        let names: Vec<_> = tar.entries().unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().into_owned())
+            .collect();
+        assert!(names.contains(&PathBuf::from("workspace/backup-repo/._existing")));
+        assert!(!names.contains(&PathBuf::from("workspace/backup-repo/._config")));
         fs::write(&custom, b"updated custom job").unwrap();
         fs::remove_file(&readonly).unwrap();
         fs::write(&readonly, b"changed").unwrap();
@@ -651,6 +669,7 @@ mod tests {
         assert_eq!(fs::read(&custom).unwrap(), b"updated custom job");
         assert_eq!(fs::read(&readonly).unwrap(), b"read-only configuration");
         assert_eq!(fs::metadata(&readonly).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::metadata(&readonly).unwrap().ino(), fs::metadata(settings.join("config-link")).unwrap().ino());
         assert_eq!(fs::read(settings.join("._existing")).unwrap(), b"ordinary on-disk bytes");
         assert_eq!(
             fs::read_to_string(l.dir.join("state")).unwrap(),
