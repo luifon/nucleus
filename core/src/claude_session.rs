@@ -5031,7 +5031,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("user");
         let cmd = format!("printf '%s' \"$USER\" > '{}'; sleep 5", file.display());
-        Command::new("tmux").args(server).args(["new-window", "-t", "s", &cmd]).output().await.unwrap();
+        // Target the session and let tmux select a free window index.
+        let out = Command::new("tmux").args(server).args(["new-window", "-t", "s:", &cmd]).output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let got = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let got = std::fs::read_to_string(&file).unwrap_or_default();
