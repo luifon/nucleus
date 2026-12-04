@@ -395,13 +395,13 @@ test_case "launchd validates every rendered job template with an XML-sensitive h
 new_box
 mv "$H" "$BOX/home&fixture"
 H="$BOX/home&fixture"
-printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
-printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
+printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=xml.fixture\n' > "$R/.env"
+printf '[instance]\ntest = true\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh
 assert_eq "$RC" 0 "$OUT"
 for template in "$R/tools/launchd/"*.plist.example; do
   job="${template##*/}"; job="${job%.plist.example}"
-  rendered="$H/Library/LaunchAgents/dev.nucleus.$job.plist"
+  rendered="$H/Library/LaunchAgents/xml.fixture.$job.plist"
   [ -f "$rendered" ] || fail_test "missing rendered $job"
   if [ "$(uname -s)" = Darwin ]; then
     /usr/bin/plutil -lint "$rendered" >/dev/null || fail_test "malformed rendered $job"
