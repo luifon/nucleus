@@ -93,6 +93,11 @@ sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 wrapper="$dest/approvals-hook.sh"
 prepush="$dest/approvals-pre-push"
 bin_copy="$dest/nucleus-approvals"
+if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
+  for file in "$wrapper" "$prepush" "$bin_copy" "$dest/instance-root"; do
+    [ ! -L "$file" ] || die "the test hook destination is a symbolic link: $file"
+  done
+fi
 missing="Approvals (ADR-040): $wrapper is missing, so the tool call cannot be checked and has not run. Run tools/hooks/install-approvals-hook.sh again."
 tool_cmd="[ -x $(sq "$wrapper") ] && NUCLEUS_APPROVALS_WORKSPACE=$(sq "$workspace") exec $(sq "$wrapper") tool; echo $(sq "$missing") >&2; exit 2"
 prompt_cmd="[ -x $(sq "$wrapper") ] && NUCLEUS_APPROVALS_WORKSPACE=$(sq "$workspace") exec $(sq "$wrapper") prompt; exit 0"

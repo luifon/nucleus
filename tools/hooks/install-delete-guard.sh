@@ -134,6 +134,9 @@ guard_state=""
 if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
   guard_state="$INSTANCE_CLAUDE_HOME/delete-guard-state"
   path_inside "$guard_state" "$INSTANCE_CLAUDE_HOME" || die "the test guard state points outside the instance"
+  for file in "$wrapper" "$dest/delete-guard"; do
+    [ ! -L "$file" ] || die "the test guard destination is a symbolic link: $file"
+  done
 fi
 # The command Claude Code runs. When the wrapper is missing it refuses.
 hook_cmd="[ -x $(sq "$wrapper") ] && exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
