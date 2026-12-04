@@ -349,6 +349,21 @@ record_job() {
   if [ -f "$dest" ]; then cp -p "$dest" "$PLAN/$service.previous"; fi
 }
 
+check_start_override() {
+  local label="$1" overrides="$2"
+  if awk -F'"' -v label="$label" '$2==label && $3 ~ /=>[[:space:]]*(disabled|true)[[:space:]]*$/ {found=1} END {exit !found}' "$overrides"; then
+    echo "$label has a launchd disabled override; review it before installing" >&2
+    return 1
+  fi
+}
+
+bootstrap_job() {
+  local label="$1" dest="$2"
+  launchctl print-disabled "$DOMAIN" > "$PLAN/disabled.current" &&
+    check_start_override "$label" "$PLAN/disabled.current" &&
+    launchctl bootstrap "$DOMAIN" "$dest"
+}
+
 rollback_job_plan() {
   local failure=0 index service dest label saved
   trap 'rm -rf "$PLAN"' EXIT
@@ -366,7 +381,7 @@ rollback_job_plan() {
         continue
       fi
       if [ -f "$PLAN/$service.was-loaded" ]; then
-        launchctl bootstrap "$DOMAIN" "$dest" || failure=1
+        bootstrap_job "$PREFIX.$service" "$dest" || failure=1
       fi
     else
       rm -f "$dest" || failure=1
@@ -389,9 +404,7 @@ if [ "$DRY_RUN" = 0 ]; then
     service="$(basename "$rendered" .plist)"
     [ -f "$PLAN/$service.template" ] || continue
     label="$PREFIX.$service"
-    if awk -v entry="\"$label\" => disabled" '{ sub(/^[ \t]*/, ""); if ($0 == entry) found=1 } END { exit !found }' "$PLAN/disabled.before"; then
-      job_selection_error "$label has a launchd disabled override; review it before installing"
-    fi
+    check_start_override "$label" "$PLAN/disabled.before"
     record_job "$DOMAIN/$label" "$DEST/$label.plist" "$service"
   done
   for dest in ${REMOVAL_PATHS[@]+"${REMOVAL_PATHS[@]}"}; do
@@ -433,7 +446,7 @@ for rendered in "$PLAN"/*.plist; do
   applied+=("$service")
   stop_job "$label" &&
     replace_job_file "$rendered" "$dest" "$service" "$PLAN/$service.legacy" &&
-    launchctl bootstrap "$DOMAIN" "$dest" || rollback_job_plan
+    bootstrap_job "$PREFIX.$service" "$dest" || rollback_job_plan
   echo "installed ${PREFIX}.${service}"
 done
 if [ "$DRY_RUN" = 0 ]; then

@@ -117,6 +117,7 @@ if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
   esac
 fi
 case "$1" in
+  bootout) touch "$FAKE_STATE/bootout" ;;
   bootstrap)
     if [ -n "${FAKE_BOOTSTRAP_FAIL:-}" ] && [[ "$3" == *".$FAKE_BOOTSTRAP_FAIL.plist" ]]; then
       exit 5
@@ -126,6 +127,10 @@ case "$1" in
   print-disabled)
     printf '\tdisabled services = {\n\t\t"com.example.other" => enabled\n'
     for l in ${FAKE_DISABLED:-}; do printf '\t\t"%s" => disabled\n' "$l"; done
+    for l in ${FAKE_DISABLED_LEGACY:-}; do printf '\t\t"%s" => true\n' "$l"; done
+    if [ -f "$FAKE_STATE/bootout" ] && [ -n "${FAKE_DISABLED_ON_BOOTOUT:-}" ]; then
+      printf '\t\t"%s" => disabled\n' "$FAKE_DISABLED_ON_BOOTOUT"
+    fi
     printf '\t}\n' ;;
 esac
 exit 0
@@ -1382,6 +1387,20 @@ FAKE_DISABLED="dev.nucleus.discord" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools
 assert_eq "$RC" 0
 assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
 assert_contains "$OUT" "DRY   dev.nucleus.whatsapp — would bootout"
+
+test_case "launchd recycle respects a hold placed after bootout"
+rm -f "$S/bootout" "$L/launchctl.log"
+FAKE_DISABLED=dev.nucleus.whatsapp EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin FAKE_DISABLED_ON_BOOTOUT=dev.nucleus.discord" run tools/restart-bots.sh --force
+assert_eq "$RC" 0
+assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
+assert_eq "$(grep -c '^launchctl bootstrap ' "$L/launchctl.log")" 0
+
+test_case "launchd install rejects legacy disabled overrides before changing jobs"
+new_box
+EXTRA_ENV="FAKE_DISABLED_LEGACY=dev.nucleus.backup" run tools/launchd/install.sh --jobs backup
+assert_eq "$RC" 1
+assert_contains "$OUT" "dev.nucleus.backup has a launchd disabled override"
+assert_eq "$(grep -c '^launchctl bootstrap ' "$L/launchctl.log")" 0
 
 # ── the decider's installation (tools/deploy/setup-decider*.sh) ────────────
 # These cases exercise Linux file ownership and GNU command options on the

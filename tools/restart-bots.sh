@@ -144,9 +144,11 @@ fi
 
 # Whether a launchd job is disabled: bootstrap refuses it. Old launchd prints
 # `=> true` for a disabled job, current launchd `=> disabled`.
-launchd_disabled() {  # <label>
-  launchctl print-disabled "$DOMAIN" 2>/dev/null \
-    | awk -F'"' -v l="$1" '$2==l && $3 ~ /=>[[:space:]]*(disabled|true)[[:space:]]*$/ {found=1} END {exit !found}'
+launchd_can_start() {  # <label>
+  local overrides
+  overrides="$(launchctl print-disabled "$DOMAIN")" || return 1
+  printf '%s\n' "$overrides" \
+    | awk -F'"' -v l="$1" '$2==l && $3 ~ /=>[[:space:]]*(disabled|true)[[:space:]]*$/ {found=1} END {exit found+0}'
 }
 
 rc=0 done_n=0 skipped_n=0
@@ -170,8 +172,8 @@ for label in $TARGETS; do
     log "SKIP  $unit — not enabled (a restart would start it)"
     skipped_n=$((skipped_n+1)); continue
   fi
-  if [ "$OS" != Linux ] && launchd_disabled "$label"; then
-    log "SKIP  $label — disabled (launchctl enable it to run it here)"
+  if [ "$OS" != Linux ] && ! launchd_can_start "$label"; then
+    log "SKIP  $label — disabled or launchd override unavailable"
     skipped_n=$((skipped_n+1)); continue
   fi
 
@@ -204,6 +206,10 @@ for label in $TARGETS; do
 
   launchctl bootout "$DOMAIN/$label" >/dev/null 2>&1
   sleep 2
+  if ! launchd_can_start "$label"; then
+    log "SKIP  $label — disabled or launchd override unavailable"
+    skipped_n=$((skipped_n+1)); continue
+  fi
   if launchctl bootstrap "$DOMAIN" "$plist" >/dev/null 2>&1; then
     sleep 3
     # KeepAlive services must come back with a live PID; a '-' here means the
