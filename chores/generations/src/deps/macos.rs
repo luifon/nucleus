@@ -143,9 +143,20 @@ pub struct LaunchdServices {
     pub prefix: String,
     /// How long a stop waits for the jobs to unload.
     pub stop_timeout: Duration,
+    checkpoint_scope: bool,
 }
 
 impl LaunchdServices {
+    pub fn for_checkpoint(root: &Path, agents: &Path, prefix: &str) -> Self {
+        Self {
+            agents_dir: agents.to_owned(),
+            templates_dir: root.join("tools/launchd"),
+            prefix: prefix.to_owned(),
+            stop_timeout: Duration::from_secs(60),
+            checkpoint_scope: true,
+        }
+    }
+
     fn checkpoint_service(&self, label: &str) -> bool {
         label.strip_prefix(&format!("{}.", self.prefix))
             .is_some_and(|service| MAC_CHECKPOINT_JOBS.contains(&service))
@@ -161,11 +172,34 @@ impl LaunchdServices {
             // process's environment alone.
             prefix: super::instance_names(root, nucleus_core::instance_names::Os::Macos)?.prefix,
             stop_timeout,
+            checkpoint_scope: false,
         })
     }
 
     fn domain() -> String {
         format!("gui/{}", unsafe { libc::getuid() })
+    }
+
+    pub fn disabled_overrides(prefix: &str) -> Result<std::collections::BTreeMap<String, bool>> {
+        let result = Command::new("launchctl").args(["print-disabled", &Self::domain()]).output()?;
+        if !result.status.success() {
+            bail!("cannot inspect launchd disabled overrides: {}", String::from_utf8_lossy(&result.stderr).trim());
+        }
+        let text = String::from_utf8(result.stdout)?;
+        let mut overrides = std::collections::BTreeMap::new();
+        for service in MAC_CHECKPOINT_JOBS {
+            let label = format!("{prefix}.{service}");
+            let start = format!("\"{label}\" => ");
+            if let Some(value) = text.lines().find_map(|line| line.trim().strip_prefix(&start)) {
+                let disabled = match value {
+                    "disabled" | "true" => true,
+                    "enabled" | "false" => false,
+                    _ => bail!("unrecognized launchd disabled override for {label}: {value}"),
+                };
+                overrides.insert(label, disabled);
+            }
+        }
+        Ok(overrides)
     }
 
     /// (label, plist as JSON) of every Nucleus job.
@@ -205,7 +239,7 @@ impl LaunchdServices {
             let own = label
                 .strip_prefix(&format!("{}.", self.prefix))
                 .is_some_and(|job| !job.is_empty() && self.templates_dir.join(format!("{job}.plist.example")).exists());
-            if !own {
+            if !(own || self.checkpoint_scope && self.checkpoint_service(label)) {
                 bail!("{label} is not a job of this instance (prefix {}): nothing was stopped or started", self.prefix);
             }
         }
@@ -215,6 +249,35 @@ impl LaunchdServices {
     fn print(label: &str) -> Option<String> {
         let out = Command::new("launchctl").args(["print", &format!("{}/{label}", Self::domain())]).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn inspect(label: &str) -> Result<Option<String>> {
+        let out = Command::new("launchctl").args(["print", &format!("{}/{label}", Self::domain())]).output()?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8(out.stdout)?));
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(113) && error.contains(&format!("Could not find service \"{label}\"")) {
+            return Ok(None);
+        }
+        bail!("cannot inspect launchd job {label}: {}", error.trim());
+    }
+
+    fn check_definition(label: &str, path: &Path, loaded: &str) -> Result<()> {
+        use std::io::Write;
+        use std::process::Stdio;
+        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+            bail!("loaded job {label} does not identify a regular file: {}", path.display());
+        }
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-c", include_str!("../../../../tools/launchd/compare-loaded.py"), label])
+            .arg(path).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        child.stdin.take().context("launchd comparison has no input pipe")?.write_all(loaded.as_bytes())?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
     }
 }
 
@@ -304,25 +367,18 @@ impl Services for LaunchdServices {
     }
 
     fn checkpoint_jobs(&self, _: &Path) -> Result<Vec<String>> {
-        let listed = Command::new("launchctl").arg("list").output()?;
-        if !listed.status.success() {
-            bail!("could not list the current launchd session");
+        let domain = Command::new("launchctl").args(["print", &Self::domain()]).output()?;
+        if !domain.status.success() {
+            bail!("could not inspect the launchd GUI domain: {}", String::from_utf8_lossy(&domain.stderr).trim());
         }
         let mut labels = Vec::new();
-        for line in String::from_utf8(listed.stdout)?.lines() {
-            let Some(label) = line.split_whitespace().nth(2) else { continue };
-            if !self.checkpoint_service(label) {
-                continue;
+        for service in MAC_CHECKPOINT_JOBS {
+            let label = format!("{}.{service}", self.prefix);
+            if let Some(report) = Self::inspect(&label)? {
+                let path = self.agents_dir.join(format!("{label}.plist"));
+                Self::check_definition(&label, &path, &report)?;
+                labels.push(label);
             }
-            self.check_own(&[label.to_owned()])?;
-            let path = self.agents_dir.join(format!("{label}.plist"));
-            let report = Self::print(label).with_context(|| format!("cannot inspect {label}"))?;
-            if !std::fs::symlink_metadata(&path)?.file_type().is_file()
-                || !report.lines().any(|line| line.trim() == format!("path = {}", path.display()))
-            {
-                bail!("loaded job {label} does not identify the regular file {}", path.display());
-            }
-            labels.push(label.to_owned());
         }
         labels.sort();
         Ok(labels)
@@ -331,17 +387,22 @@ impl Services for LaunchdServices {
     fn stop_writers(&self, labels: &[String]) -> Result<()> {
         self.check_own(labels)?;
         for label in labels {
-            if Self::print(label).is_none() {
+            if Self::inspect(label)?.is_none() {
                 continue;
             }
             let out = Command::new("launchctl").args(["bootout", &format!("{}/{label}", Self::domain())]).output()?;
-            if !out.status.success() && Self::print(label).is_some() {
+            if !out.status.success() && Self::inspect(label)?.is_some() {
                 bail!("launchctl bootout {label} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
         }
         let deadline = Instant::now() + self.stop_timeout;
         loop {
-            let loaded: Vec<&String> = labels.iter().filter(|l| Self::print(l).is_some()).collect();
+            let mut loaded = Vec::new();
+            for label in labels {
+                if Self::inspect(label)?.is_some() {
+                    loaded.push(label);
+                }
+            }
             if loaded.is_empty() {
                 return Ok(());
             }
@@ -363,12 +424,18 @@ impl Services for LaunchdServices {
                 eprintln!("{label}: its plist was removed; not started again");
                 continue;
             }
-            if Self::print(label).is_some() {
+            if let Some(info) = Self::inspect(label)? {
+                if self.checkpoint_scope {
+                    Self::check_definition(label, &plist, &info)?;
+                }
                 started.push(label.clone());
                 continue;
             }
             let out = Command::new("launchctl").args(["bootstrap", &Self::domain()]).arg(&plist).output()?;
-            if out.status.success() || Self::print(label).is_some() {
+            if let Some(info) = Self::inspect(label)? {
+                if self.checkpoint_scope {
+                    Self::check_definition(label, &plist, &info)?;
+                }
                 started.push(label.clone());
             } else {
                 errors.push(format!("{label}: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -407,6 +474,7 @@ mod tests {
             templates_dir: PathBuf::new(),
             prefix: "rehearsal.nucleus".into(),
             stop_timeout: Duration::ZERO,
+            checkpoint_scope: false,
         };
         for job in MAC_CHECKPOINT_JOBS {
             assert!(include_str!("../../../../tools/jobs.toml")

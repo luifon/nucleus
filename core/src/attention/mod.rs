@@ -863,6 +863,7 @@ pub(crate) fn merge_edit(
             .unwrap_or_default()
     };
     let mut current_times = times(current);
+    let original_times = current_times.clone();
     let return_times = times(returning);
     let mut merged = current.clone();
     let mut replaced = Row::new();
@@ -890,22 +891,24 @@ pub(crate) fn merge_edit(
         let incoming = canonical(incoming);
         let saved = current.get(field).map(canonical);
         let before = before.get(field).map(canonical);
-        if Some(&incoming) == before.as_ref() || Some(&incoming) == saved.as_ref() {
+        if Some(&incoming) == before.as_ref() {
             continue;
         }
         let incoming_at = return_times
             .get(field)
             .or_else(|| returning.get("updated_at"));
+        let saved_at = current_times.get(field).or_else(|| current.get("updated_at"));
+        let parsed = |value: Option<&Value>| {
+            value.and_then(Value::as_str).and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+        };
+        let incoming_later = parsed(incoming_at) > parsed(saved_at);
+        if Some(&incoming) == saved.as_ref() {
+            if let Some(at) = incoming_at.filter(|_| incoming_later) {
+                current_times.insert(field.into(), at.clone());
+            }
+            continue;
+        }
         if saved != before {
-            let saved_at = current_times
-                .get(field)
-                .or_else(|| current.get("updated_at"));
-            let parsed = |value: Option<&Value>| {
-                value
-                    .and_then(Value::as_str)
-                    .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-            };
-            let incoming_later = parsed(incoming_at) > parsed(saved_at);
             let (kept, displaced) = if incoming_later {
                 (Some(&incoming), saved.as_ref())
             } else {
@@ -932,7 +935,7 @@ pub(crate) fn merge_edit(
             current_times.insert(field.into(), at.clone());
         }
     }
-    if &merged != current {
+    if &merged != current || current_times != original_times {
         let current_version = current.get("version").and_then(Value::as_i64).unwrap_or(0);
         merged.insert(
             "version".into(),
@@ -1203,6 +1206,24 @@ mod tests {
             assert_eq!(&merged, current.as_object().unwrap());
             assert!(replaced.is_empty());
         }
+    }
+
+    #[test]
+    fn convergent_text_returns_keep_the_newer_clock() {
+        use serde_json::json;
+        let before = json!({"title": "A", "description": "A", "source_url": "https://a.invalid"});
+        let edit = |title, description, url, time| {
+            json!({"title": title, "description": description, "source_url": url, "updated_at": time})
+        };
+        let primary = edit("B", None, None, "2030-01-02T00:00:00Z");
+        let same = edit("B", None, None, "2030-01-04T00:00:00Z");
+        let middle = edit("C", Some("C"), Some("https://c.invalid"), "2030-01-03T00:00:00Z");
+        let before = before.as_object().unwrap();
+        let (merged, replaced) = merge_edit(before, primary.as_object().unwrap(), same.as_object().unwrap(), 2);
+        assert!(replaced.is_empty());
+        let (after, replaced) = merge_edit(before, &merged, middle.as_object().unwrap(), 3);
+        assert_eq!(after, merged);
+        assert_eq!(replaced.len(), 3);
     }
 
     async fn apply(db: &SqlitePool, id: &str, fields: Value) -> Result<Item> {

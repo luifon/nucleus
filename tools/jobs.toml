@@ -61,7 +61,7 @@ notes = """
 Run through a login shell so the node version manager's PATH is set up;
 exec npm so the service manager tracks the right pid. Update the node path
 if you switch node versions or move to a system node."""
-shell = "cd {root}/messaging/whatsapp && exec npm start"
+shell = "exec npm start"
 workdir = "{root}/messaging/whatsapp"
 claude = true
 workspace_env = true
@@ -246,7 +246,7 @@ spawn-day date anchor); periodic jobs are excluded by the script since they
 already spawn fresh per fire. One-shot per fire: never run at load
 (installing must not bounce every bot mid-day) and never kept alive (the
 script exits by design)."""
-shell = "exec {root}/tools/restart-bots.sh"
+shell = "exec ./tools/restart-bots.sh"
 workspace_env = true
 calendar = [{ hour = 4, minute = 0 }]
 persistent = false

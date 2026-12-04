@@ -105,6 +105,9 @@ enum Cmd {
         /// A writable store outside the workspace to include in the checkpoint. Repeat as needed.
         #[arg(long, requires = "return_checkpoint")]
         return_store: Vec<PathBuf>,
+        /// Stop Nucleus-hosted tmux sessions before capturing the checkpoint.
+        #[arg(long, requires = "return_checkpoint")]
+        stop_return_tmux: bool,
         /// On the swarm's primary: go on although the window's supervisor
         /// does not renew the jobs beat (the role moves for the window).
         #[arg(long)]
@@ -119,6 +122,12 @@ enum Cmd {
         /// Confirm that everything written since the install will be discarded.
         #[arg(long)]
         discard_post_install_writes: bool,
+        /// Reconcile receipts and start the old jobs after reading the report.
+        #[arg(long, conflicts_with = "discard_post_install_writes")]
+        confirm_deliveries: bool,
+        /// Stop Nucleus-hosted tmux sessions before returning.
+        #[arg(long)]
+        stop_return_tmux: bool,
     },
     /// The guard of an install (started by the install itself): undo the
     /// install when its installer ends while the journal is preparing.
@@ -415,7 +424,7 @@ impl Production {
     }
 }
 
-fn checkpoint_request(root: &Path, cfg: &GenerationsConfig, path: PathBuf, stores: &[PathBuf]) -> Result<checkpoint::Request> {
+fn checkpoint_request(root: &Path, cfg: &GenerationsConfig, path: PathBuf, stores: &[PathBuf], stop_tmux: bool) -> Result<checkpoint::Request> {
     #[cfg(target_os = "macos")]
     {
         let (swarm, _, _) = nucleus_core::config::load_swarm(root)?;
@@ -426,11 +435,11 @@ fn checkpoint_request(root: &Path, cfg: &GenerationsConfig, path: PathBuf, store
         let agents = launchd.agents_dir.canonicalize().context("resolving LaunchAgents")?;
         let path = checkpoint::location(root, &path)?;
         let external_stores = checkpoint::external_stores(root, &path, &agents, stores)?;
-        Ok(checkpoint::Request { path, agents, prefix: launchd.prefix, external_stores })
+        Ok(checkpoint::Request { path, agents, prefix: launchd.prefix, external_stores, stop_tmux })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (root, cfg, path, stores);
+        let _ = (root, cfg, path, stores, stop_tmux);
         bail!("the standalone first-install checkpoint uses the Mac's launchd job manager");
     }
 }
@@ -458,14 +467,14 @@ fn run_sync(cli: Cli) -> Result<()> {
             println!("ok {}", store::PROTOCOL);
             Ok(())
         }
-        Cmd::Install { binary, root, built_at, source_rev, without_window, move_role, return_checkpoint, return_store } => {
+        Cmd::Install { binary, root, built_at, source_rev, without_window, move_role, return_checkpoint, return_store, stop_return_tmux } => {
             let root = resolve_root(root)?;
             let cfg = nucleus_core::config::load_generations(&root)?;
             let l = layout(&root, &cfg);
             if cfg!(target_os = "macos") && without_window && l.installed_bin().exists() && return_checkpoint.is_none() {
                 bail!("a Mac cutover without automatic rollback requires --return-checkpoint outside the workspace");
             }
-            let manual_checkpoint = return_checkpoint.map(|path| checkpoint_request(&root, &cfg, path, &return_store)).transpose()?;
+            let manual_checkpoint = return_checkpoint.map(|path| checkpoint_request(&root, &cfg, path, &return_store, stop_return_tmux)).transpose()?;
             let p = Production::new(&l, &cfg)?;
             let binary = std::fs::canonicalize(&binary).with_context(|| format!("{}", binary.display()))?;
             let r = install::install(
@@ -480,15 +489,10 @@ fn run_sync(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::ReturnPrevious { root, checkpoint: path, discard_post_install_writes } => {
-            anyhow::ensure!(discard_post_install_writes,
-                "return discards everything written after installation; pass --discard-post-install-writes to confirm");
-            let root = resolve_root(root)?;
-            let cfg = nucleus_core::config::load_generations(&root)?;
-            let request = checkpoint_request(&root, &cfg, path, &[])?;
-            let l = layout(&root, &cfg);
-            let p = Production::new(&l, &cfg)?;
-            checkpoint::restore(&l, &p.deps(), &request.agents, &request.prefix, &request.path)
+        Cmd::ReturnPrevious { root, checkpoint: path, discard_post_install_writes, confirm_deliveries, stop_return_tmux } => {
+            anyhow::ensure!(discard_post_install_writes || confirm_deliveries,
+                "pass --discard-post-install-writes to restore the checkpoint or --confirm-deliveries after reading the return report");
+            checkpoint::run_offline(root.as_deref(), &path, confirm_deliveries, stop_return_tmux)
         }
         Cmd::Guard { root, dir, txn, pid, start } => {
             let l = Layout::new(&root, &dir);

@@ -17,7 +17,7 @@
     <array>
         <string>/bin/zsh</string>
         <string>-lc</string>
-        <string>cd __WORKSPACE_ROOT__/messaging/whatsapp &amp;&amp; exec npm start</string>
+        <string>exec npm start</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__WORKSPACE_ROOT__/messaging/whatsapp</string>

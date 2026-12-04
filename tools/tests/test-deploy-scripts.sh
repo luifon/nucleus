@@ -109,12 +109,18 @@ if [ -n "${FAKE_RELOAD_SCENARIO:-}" ]; then
           fi
           exit 0 ;;
         old)
-          if [ -n "${FAKE_LOADED_PATH:-}" ]; then printf '\tpath = %s\n' "$FAKE_LOADED_PATH"; fi
+          if [ -n "${FAKE_LOADED_PATH:-}" ]; then
+            printf '\tpath = %s\n\tprogram = /usr/bin/true\n' "$FAKE_LOADED_PATH"
+          fi
           exit 0 ;;
       esac ;;
   esac
 fi
 case "$1" in
+  bootstrap)
+    if [ -n "${FAKE_BOOTSTRAP_FAIL:-}" ] && [[ "$3" == *".$FAKE_BOOTSTRAP_FAIL.plist" ]]; then
+      exit 5
+    fi ;;
   print) l="${2##*/}"; case " ${FAKE_LOADED:-} " in *" $l "*) exit 0 ;; *) exit 113 ;; esac ;;
   list) for l in ${FAKE_LOADED:-}; do printf '123\t0\t%s\n' "$l"; done ;;
   print-disabled)
@@ -432,7 +438,7 @@ printf 'custom job untouched\n' > "$agents/test.copy.custom-job.plist"
 run tools/launchd/install.sh --dry-run --jobs whatsapp --adopt-job whatsapp
 assert_eq "$RC" 0 "$OUT"
 assert_contains "$OUT" "matches template"
-sed 's/&amp;&amp;/\&\&/' "$BOX/legacy" > "$job"
+sed 's/exec npm start/true \&\& exec npm start/' "$BOX/legacy" > "$job"
 cp "$job" "$BOX/malformed"
 if [ "$(uname -s)" = Darwin ]; then
   if /usr/bin/plutil -lint "$job" >/dev/null 2>&1; then
@@ -451,6 +457,19 @@ assert_eq "$RC" 0 "$OUT"
 assert_contains "$(cat "$job")" "nucleus-instance: test.copy"
 assert_eq "$(cat "$agents/test.copy.custom-job.plist")" "custom job untouched"
 assert_not_contains "$(logf launchctl)" "test.copy.custom-job"
+
+test_case "selected launchd install rolls back the successful prefix after a later failure"
+new_box
+run tools/launchd/install.sh --jobs backup
+assert_eq "$RC" 0 "$OUT"
+plist="$H/Library/LaunchAgents/dev.nucleus.backup.plist"
+printf '<!-- previous definition -->\n' >> "$plist"
+cp "$plist" "$BOX/previous"
+EXTRA_ENV=FAKE_BOOTSTRAP_FAIL=whatsapp run tools/launchd/install.sh --jobs backup,whatsapp
+assert_eq "$RC" 1 "$OUT"
+assert_contains "$OUT" "previous job files and loaded states restored"
+cmp -s "$plist" "$BOX/previous" || fail_test "previous prefix definition was not restored"
+[ ! -e "$H/Library/LaunchAgents/dev.nucleus.whatsapp.plist" ] || fail_test "failed new job was left behind"
 
 if [ "$(uname -s)" = Darwin ]; then
   test_case "launchd refuses an inaccessible GUI domain before changes"
@@ -799,7 +818,7 @@ new_box
 printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 node_plist="$H/Library/LaunchAgents/dev.nucleus.node.plist"
 mkdir -p "${node_plist%/*}"
-printf '<plist/>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$node_plist"
+printf '<plist version="1.0"><dict><key>Label</key><string>dev.nucleus.node</string><key>Program</key><string>/usr/bin/true</string></dict></plist>\n<!-- nucleus-instance: dev.nucleus -->\n' > "$node_plist"
 EXTRA_ENV="FAKE_LOADED_PATH=$node_plist" run tools/launchd/install.sh node
 assert_eq "$RC" 0 "$OUT"
 calls="$(logf launchctl)"

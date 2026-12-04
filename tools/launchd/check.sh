@@ -38,6 +38,7 @@
 #
 # Usage:
 #   ./tools/launchd/check.sh
+#   ./tools/launchd/check.sh --jobs discord,whatsapp
 #   ./tools/launchd/check.sh --since "$(date -v-1H +%s)" --repair --start
 
 set -uo pipefail
@@ -52,7 +53,7 @@ usage() { sed -n '/^# Usage:/,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' 
 
 as_int() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 
-SINCE="" REPAIR=0 START=0
+SINCE="" REPAIR=0 START=0 JOBS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --since)
@@ -61,6 +62,9 @@ while [ $# -gt 0 ]; do
     --since=*) SINCE="${1#--since=}" ;;
     --repair) REPAIR=1 ;;
     --start) START=1 ;;
+    --jobs)
+      [ $# -ge 2 ] && [[ "$2" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || usage
+      JOBS="$2"; shift ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -97,6 +101,24 @@ FAIL() { printf '  FAIL  %s\n' "$1"; fail=$((fail + 1)); }
 detail() { printf '%s\n' "$1" | sed 's/^[[:space:]]*/          /'; }
 
 LABELS=()
+if [ -n "$JOBS" ]; then
+  IFS=, read -r -a selected <<< "$JOBS"
+  for service in "${selected[@]}"; do
+    label="$PREFIX.$service"
+    if [ "$service" = caddy ] || [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; then
+      echo "unknown user job: $service" >&2
+      exit 2
+    fi
+    case " ${LABELS[*]:-} " in
+      *" $label "*) echo "duplicate job: $service" >&2; exit 2 ;;
+    esac
+    if [ ! -f "$AGENTS_DIR/$label.plist" ] || [ -L "$AGENTS_DIR/$label.plist" ]; then
+      FAIL "$label — no regular installed plist"
+      continue
+    fi
+    LABELS+=("$label")
+  done
+else
 for plist in "$AGENTS_DIR/${PREFIX}".*.plist; do
   [ -f "$plist" ] || continue
   label="$(basename "$plist" .plist)"
@@ -106,7 +128,8 @@ for plist in "$AGENTS_DIR/${PREFIX}".*.plist; do
   [ -f "$SCRIPT_DIR/${label#"${PREFIX}".}.plist.example" ] || continue
   LABELS+=("$label")
 done
-if [ ${#LABELS[@]} -eq 0 ]; then
+fi
+if [ "${#LABELS[@]}" -eq 0 ] && [ "$fail" -eq 0 ]; then
   echo "no ${PREFIX}.*.plist installed in $AGENTS_DIR — nothing to check"
   exit 0
 fi
@@ -154,7 +177,7 @@ wait_idle() {
 # --- repair ---------------------------------------------------------------
 if [ "$REPAIR" = 1 ]; then
   echo "== repair (LWCR flags) =="
-  for label in "${LABELS[@]}"; do
+  for label in ${LABELS[@]+"${LABELS[@]}"}; do
     out="$(job_state "$label")" || continue
     lwcr_lines "$out" >/dev/null || continue
     service="$(service_of "$label")"
@@ -178,7 +201,7 @@ fi
 # --- loaded + LWCR ----------------------------------------------------------
 echo "== jobs (loaded, no LWCR flags) =="
 OK_LABELS=" "
-for label in "${LABELS[@]}"; do
+for label in ${LABELS[@]+"${LABELS[@]}"}; do
   if ! out="$(job_state "$label")"; then
     FAIL "$label — not loaded (fix: $(fix_cmd "$label"))"
     continue
@@ -211,7 +234,7 @@ fi
 # --- start --------------------------------------------------------------------
 if [ "$START" = 1 ]; then
   echo "== start (jobs with StartInterval <= 60) =="
-  for label in "${LABELS[@]}"; do
+  for label in ${LABELS[@]+"${LABELS[@]}"}; do
     interval="$(plutil -extract StartInterval raw -o - "$AGENTS_DIR/$label.plist" 2>/dev/null)" || continue
     case "$interval" in ''|*[!0-9]*) continue ;; esac
     [ "$interval" -le 60 ] || continue

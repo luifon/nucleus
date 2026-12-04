@@ -27,6 +27,7 @@ tracing = { workspace = true }
 dotenvy = { workspace = true }
 libc = "0.2"
 sha2 = "0.10"
+hex = "0.4"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 # Same version as chores/backup: one libsqlite3-sys in the workspace.

@@ -601,8 +601,13 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         None
     };
     if let (Some(checkpoint), Some(prior)) = (&args.manual_checkpoint, &prior_generations) {
-        if let Err(e) = crate::checkpoint::capture(l, checkpoint, &stopped, prior.path()) {
+        if let Err(e) = crate::checkpoint::capture(l, checkpoint, &stopped, prior.path(), args.handle_signals.then_some(args.binary.as_path())) {
             return Err(fail(e.context("verified first-install checkpoint could not be created"), &it));
+        }
+        if args.handle_signals {
+            if let Err(e) = crate::checkpoint::recheck(l, checkpoint) {
+                return Err(fail(e.context("a writer appeared before the executable switch"), &it));
+            }
         }
     }
 

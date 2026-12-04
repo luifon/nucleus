@@ -163,23 +163,42 @@ install_root_file() {
 }
 
 stop_job() {
-  local label="$1" attempt
-  launchctl print "$label" >/dev/null 2>&1 || return 0
-  launchctl bootout "$label" || return 1
+  local label="$1" attempt rc=0
+  launchctl print "$label" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 113 ] || return 0
+  [ "$rc" -eq 0 ] || return "$rc"
+  launchctl bootout "$label" || { job_unloaded "$label" && return 0; return 1; }
   for ((attempt=0; attempt<10; attempt++)); do
-    launchctl print "$label" >/dev/null 2>&1 || return 0
+    rc=0
+    launchctl print "$label" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 113 ] || return 0
+    [ "$rc" -eq 0 ] || return "$rc"
     sleep 1
   done
   echo "$label is still loaded after bootout" >&2
   return 1
 }
 
+job_unloaded() {
+  local rc=0
+  launchctl print "$1" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 113 ]
+}
+
 check_loaded_job() {
-  local label="$1" path="$2" info
-  if info="$(launchctl print "$label" 2>/dev/null)"; then
+  local label="$1" path="$2" info rc=0
+  info="$(launchctl print "$label" 2>&1)" || rc=$?
+  case "$rc" in
+  0)
     [ -f "$path" ] && printf '%s\n' "$info" | sed 's/^[[:space:]]*//' | grep -Fx "path = $path" >/dev/null ||
       job_selection_error "loaded job $label does not identify $path"
-  fi
+    if [ "$(uname -s)" = Darwin ] && [[ "$label" == "$DOMAIN/"* ]]; then
+      printf '%s\n' "$info" | /usr/bin/python3 "$SCRIPT_DIR/compare-loaded.py" "$label" "$path" ||
+        job_selection_error "could not verify effective definition for $label"
+    fi ;;
+  113) ;;
+  *) job_selection_error "could not inspect $label (launchctl status $rc): $info" ;;
+  esac
 }
 
 xml_replacement() {
@@ -311,12 +330,93 @@ if [ "$UNINSTALL" = 0 ]; then
   prepare_helpers
 fi
 plan_removals
-remove_jobs
 if [ "$UNINSTALL" = 1 ]; then
+  remove_jobs
   uninstall_helpers
   exit 0
 fi
 [ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
+
+record_job() {
+  local label="$1" dest="$2" service="$3" rc=0
+  check_loaded_job "$label" "$dest"
+  launchctl print "$label" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) touch "$PLAN/$service.was-loaded" ;;
+    113) ;;
+    *) job_selection_error "cannot record loaded status for $label" ;;
+  esac
+  if [ -f "$dest" ]; then cp -p "$dest" "$PLAN/$service.previous"; fi
+}
+
+rollback_job_plan() {
+  local failure=0 index service dest label saved
+  trap 'rm -rf "$PLAN"' EXIT
+  trap '' INT TERM HUP
+  echo "job plan failed; restoring every changed job" >&2
+  for ((index=${#applied[@]}-1; index>=0; index--)); do
+    service="${applied[index]}"
+    dest="$DEST/$PREFIX.$service.plist"
+    label="$DOMAIN/$PREFIX.$service"
+    if ! stop_job "$label"; then failure=1; continue; fi
+    if [ -f "$PLAN/$service.previous" ]; then
+      saved="$(mktemp "$DEST/.nucleus-previous.XXXXXX")" || { failure=1; continue; }
+      if ! cp -p "$PLAN/$service.previous" "$saved" || ! mv -f "$saved" "$dest"; then
+        failure=1
+        continue
+      fi
+      if [ -f "$PLAN/$service.was-loaded" ]; then
+        launchctl bootstrap "$DOMAIN" "$dest" || failure=1
+      fi
+    else
+      rm -f "$dest" || failure=1
+    fi
+  done
+  if [ "$failure" -eq 0 ]; then
+    echo "previous job files and loaded states restored; disabled overrides were preserved" >&2
+  else
+    trap - EXIT
+    echo "rollback needs attention; previous files and loaded states retained in $PLAN" >&2
+  fi
+  exit 1
+}
+
+applied=()
+if [ "$DRY_RUN" = 0 ]; then
+  launchctl print-disabled "$DOMAIN" > "$PLAN/disabled.before"
+  for rendered in "$PLAN"/*.plist; do
+    [ -f "$rendered" ] || continue
+    service="$(basename "$rendered" .plist)"
+    [ -f "$PLAN/$service.template" ] || continue
+    label="$PREFIX.$service"
+    if awk -v entry="\"$label\" => disabled" '{ sub(/^[ \t]*/, ""); if ($0 == entry) found=1 } END { exit !found }' "$PLAN/disabled.before"; then
+      job_selection_error "$label has a launchd disabled override; review it before installing"
+    fi
+    record_job "$DOMAIN/$label" "$DEST/$label.plist" "$service"
+  done
+  for dest in ${REMOVAL_PATHS[@]+"${REMOVAL_PATHS[@]}"}; do
+    service="${dest##*/}"
+    service="${service#"$PREFIX".}"
+    service="${service%.plist}"
+    record_job "$DOMAIN/$PREFIX.$service" "$dest" "$service"
+  done
+  trap rollback_job_plan INT TERM HUP
+  trap rollback_job_plan EXIT
+fi
+
+for dest in ${REMOVAL_PATHS[@]+"${REMOVAL_PATHS[@]}"}; do
+  service="${dest##*/}"
+  service="${service#"$PREFIX".}"
+  service="${service%.plist}"
+  label="$DOMAIN/$PREFIX.$service"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would run: launchctl bootout $label (if loaded)"
+    echo "remove $dest"
+  else
+    applied+=("$service")
+    owned_job_file "$dest" && stop_job "$label" && rm -f "$dest" || rollback_job_plan
+  fi
+done
 
 for rendered in "$PLAN"/*.plist; do
   [ -f "$rendered" ] || continue
@@ -326,30 +426,27 @@ for rendered in "$PLAN"/*.plist; do
   label="$DOMAIN/${PREFIX}.${service}"
   if [ "$DRY_RUN" = 1 ]; then
     plan_job_file "$dest"
-    echo "would run: launchctl enable $label"
     echo "would run: launchctl bootout $label (if loaded)"
     echo "would run: launchctl bootstrap $DOMAIN $dest"
     continue
   fi
-  was_loaded=0
-  if launchctl print "$label" >/dev/null 2>&1; then was_loaded=1; fi
-  if [ -f "$dest" ]; then cp -p "$dest" "$PLAN/$service.previous"; fi
-  check_loaded_job "$label" "$dest"
-  stop_job "$label"
-  replace_job_file "$rendered" "$dest" "$service" "$PLAN/$service.legacy"
-  if ! launchctl enable "$label" || ! launchctl bootstrap "$DOMAIN" "$dest"; then
-    echo "failed to load $label; restoring the previous file" >&2
-    stop_job "$label"
-    if [ -f "$PLAN/$service.previous" ]; then
-      replace_job_file "$PLAN/$service.previous" "$dest" "$service" "$PLAN/$service.legacy"
-      if [ "$was_loaded" = 1 ]; then launchctl bootstrap "$DOMAIN" "$dest"; fi
-    else
-      owned_job_file "$dest" && rm -f "$dest"
-    fi
-    exit 1
-  fi
+  applied+=("$service")
+  stop_job "$label" &&
+    replace_job_file "$rendered" "$dest" "$service" "$PLAN/$service.legacy" &&
+    launchctl bootstrap "$DOMAIN" "$dest" || rollback_job_plan
   echo "installed ${PREFIX}.${service}"
 done
+if [ "$DRY_RUN" = 0 ]; then
+  launchctl print-disabled "$DOMAIN" > "$PLAN/disabled.after" || rollback_job_plan
+  for service in ${applied[@]+"${applied[@]}"}; do
+    label="$PREFIX.$service"
+    before="$(awk -v label="\"$label\"" '$1 == label { print $NF }' "$PLAN/disabled.before")"
+    after="$(awk -v label="\"$label\"" '$1 == label { print $NF }' "$PLAN/disabled.after")"
+    [ "$before" = "$after" ] || rollback_job_plan
+  done
+  trap - INT TERM HUP
+  trap 'rm -rf "$PLAN"' EXIT
+fi
 
 if [ -f "$PLAN/newsyslog" ]; then
   if cmp -s "$PLAN/newsyslog" "$NEWSYSLOG_SYS"; then

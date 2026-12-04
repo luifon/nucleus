@@ -89,6 +89,39 @@ const HELD_WHY: &str = "held after a snapshot restore (ADR-043): the action may 
 /// this order (the channel rows read the reminders before their rule
 /// changes them).
 pub const RULES: &[Rule] = &[
+    Rule {
+        db: "memory/whatsapp.db",
+        table: "outbound_queue",
+        key: &["id"],
+        cols: &["status", "attempts", "source", "enqueued_at", "body", "dedup_key"],
+        done: "r.status IN ('pending', 'in_flight') AND p.status = 'sent'
+               AND p.source = r.source AND p.enqueued_at = r.enqueued_at
+               AND (p.body = r.body OR (p.dedup_key IS NOT NULL AND p.dedup_key = r.dedup_key))",
+        carry: &["status", "attempts", "sent_at", "msg_id", "wa_ts", "last_error"],
+        insert_missing: None,
+        uncertain: Some("r.status IN ('pending', 'in_flight') AND
+            (p.status = 'in_flight' OR (p.status IN ('pending', 'failed') AND p.attempts > r.attempts))
+            AND p.source = r.source AND p.enqueued_at = r.enqueued_at"),
+        uncertain_legacy: None,
+        hold: &[("status", "'failed'"), ("last_error", "'{why}'")],
+        former: &[],
+    },
+    Rule {
+        db: "memory/whatsapp.db",
+        table: "session_inbox",
+        key: &["id"],
+        cols: &["status", "source", "enqueued_at", "payload", "dedup_key"],
+        done: "r.status IN ('pending', 'claimed') AND p.status = 'delivered'
+               AND p.source = r.source AND p.enqueued_at = r.enqueued_at
+               AND (p.payload = r.payload OR (p.dedup_key IS NOT NULL AND p.dedup_key = r.dedup_key))",
+        carry: &["status", "attempts", "delivered_at", "last_error"],
+        insert_missing: None,
+        uncertain: Some("r.status IN ('pending', 'claimed') AND p.status = 'claimed'
+            AND p.source = r.source AND p.enqueued_at = r.enqueued_at"),
+        uncertain_legacy: None,
+        hold: &[("status", "'failed'"), ("last_error", "'{why}'")],
+        former: &[],
+    },
     // Discord posts of task results (core/src/tasks.rs `outbox_send`).
     // `unknown` is the outbox's own "never sent again" state.
     Rule {

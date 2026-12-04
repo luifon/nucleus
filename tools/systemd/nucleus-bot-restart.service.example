@@ -18,7 +18,7 @@ Description=Nucleus daily recycle of the resident bots
 [Service]
 Type=oneshot
 WorkingDirectory=__WORKSPACE_ROOT__
-ExecStart=/bin/bash -lc "exec __WORKSPACE_ROOT__/tools/restart-bots.sh"
+ExecStart=/bin/bash -lc "exec ./tools/restart-bots.sh"
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_WORKSPACE_ROOT=__WORKSPACE_ROOT__

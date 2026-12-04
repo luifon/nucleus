@@ -1,8 +1,18 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
-import { keepEditedRow } from "./AttentionWidget";
+import { historyDetails, keepEditedRow } from "./AttentionWidget";
 import { dateInput, displayDate, SettingWarning } from "./shared";
+
+test("history shows who changed each field and both values", () => {
+  expect(historyDetails({ actor: "operator", changes: {
+    title: { old: "Original", new: "Revised" },
+    source_url: { old: "https://example.invalid", new: null },
+  } }, "updated")).toEqual([
+    "operator", "Title changed from Original to Revised", "Source URL changed from https://example.invalid to unset",
+  ]);
+  expect(historyDetails({ status: "completed" }, "updated")).toEqual(["completed"]);
+});
 
 test("a refresh keeps the open editor's row after the task leaves the filter", () => {
   const draft = { item: { id: "example", updated_at: "first" } } as AttentionRow;

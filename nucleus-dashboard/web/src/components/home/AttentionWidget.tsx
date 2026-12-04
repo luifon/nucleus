@@ -16,6 +16,25 @@ const scheduleFields = [
   ["due_at", "Deadline"],
 ] as const;
 
+const historyLabels: Record<string, string> = {
+  title: "Title", description: "Description", source_url: "Source URL",
+  status: "Status", priority: "Priority", due_at: "Deadline",
+  planned_at: "Do on", deferred_until: "Snooze until",
+};
+
+export function historyDetails(detail: unknown, fallback: string): string[] {
+  const value = detail as { actor?: unknown; changes?: Record<string, { old: unknown; new: unknown }>; summary?: unknown; status?: unknown } | null;
+  const display = (item: unknown) => item === null ? "unset" : String(item);
+  const lines = Object.entries(value?.changes ?? {}).flatMap(([field, change]) =>
+    change && typeof change === "object" && "old" in change && "new" in change
+      ? [`${historyLabels[field] ?? field} changed from ${display(change.old)} to ${display(change.new)}`]
+      : []);
+  const summary = value?.summary ?? value?.status;
+  if (!lines.length) lines.push(typeof summary === "string" ? summary : fallback);
+  if (typeof value?.actor === "string") lines.unshift(value.actor);
+  return lines;
+}
+
 export function keepEditedRow(rows: AttentionRow[], latest: AttentionRow[], draft: AttentionRow | null) {
   if (!draft || rows.some(({ item }) => item.id === draft.item.id)) return rows;
   return [...rows, latest.find(({ item }) => item.id === draft.item.id) ?? draft];
@@ -225,9 +244,7 @@ function TaskEditor({ item, timezone, changed, onClose, onSave, onConflict }: {
         <button type="button" onClick={() => setCancelling(false)}>Keep task</button>
       </div>}
       {history && <ol className="home-history">{history.events.map((entry) => {
-        const detail = entry.detail as { summary?: unknown; status?: unknown } | null;
-        const summary = detail?.summary ?? detail?.status;
-        return <li key={entry.id}>{displayDate(entry.occurred_at, timezone)} · {typeof summary === "string" ? summary : entry.event_type}</li>;
+        return <li key={entry.id}>{displayDate(entry.occurred_at, timezone)} · {historyDetails(entry.detail, entry.event_type).join(" · ")}</li>;
       })}</ol>}
     </fieldset>
   </form>;

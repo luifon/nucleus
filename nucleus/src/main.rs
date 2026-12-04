@@ -134,6 +134,12 @@ async fn run_main() -> Result<()> {
     let cmd = argv.remove(1);
     let name = cmd.to_string_lossy().to_string();
 
+    // This recovery command verifies and uses the private checkpoint before
+    // consulting the installed tree, which may have an unreadable config.
+    if name == "generations" && argv.get(1).is_some_and(|arg| arg == "return-previous") {
+        return generations::run(argv).await;
+    }
+
     // Read by the install and by every check round of the window (ADR-043):
     // no tracing setup, no settings, no I/O.
     if matches!(name.as_str(), "--version" | "-V" | "version") {

@@ -15,7 +15,7 @@ Description=Nucleus WhatsApp bot
 [Service]
 Type=simple
 WorkingDirectory=__WORKSPACE_ROOT__/messaging/whatsapp
-ExecStart=/bin/bash -lc "cd __WORKSPACE_ROOT__/messaging/whatsapp && exec npm start"
+ExecStart=/bin/bash -lc "exec npm start"
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude

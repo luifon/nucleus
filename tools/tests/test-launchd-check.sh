@@ -51,6 +51,24 @@ run_script "$CHECK"
 assert_eq "$RC" 1
 assert_matches "$OUT" "FAIL  dev.nucleus.discord — not loaded"
 
+test_case "--jobs checks exactly the requested installed jobs"
+setup_sandbox
+add_job discord
+add_job whatsapp
+job_set whatsapp loaded ""
+run_script "$CHECK" --jobs discord
+assert_eq "$RC" 0
+assert_contains "$OUT" "job check: 1 pass / 0 warn / 0 fail"
+assert_not_contains "$OUT" "whatsapp"
+
+test_case "--jobs fails when a requested plist is absent"
+setup_sandbox
+add_job whatsapp
+rm "$FAKE_HOME/Library/LaunchAgents/dev.nucleus.whatsapp.plist"
+run_script "$CHECK" --jobs whatsapp
+assert_eq "$RC" 1
+assert_contains "$OUT" "dev.nucleus.whatsapp — no regular installed plist"
+
 test_case "LWCR flags: FAIL with the matching line and the fix command"
 setup_sandbox
 add_job reminders-tick 60

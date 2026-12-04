@@ -20,7 +20,7 @@
     <array>
         <string>/bin/zsh</string>
         <string>-lc</string>
-        <string>exec __WORKSPACE_ROOT__/tools/restart-bots.sh</string>
+        <string>exec ./tools/restart-bots.sh</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__WORKSPACE_ROOT__</string>

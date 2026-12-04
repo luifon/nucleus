@@ -1225,6 +1225,7 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
+ "hex",
  "libc",
  "nucleus-core",
  "rusqlite",
