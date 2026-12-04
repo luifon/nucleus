@@ -142,6 +142,29 @@ async fn ensure_series(conn: &mut sqlx::SqliteConnection) -> Result<()> {
         r#"SELECT "table", "from", "to", on_update, on_delete, "match"
              FROM pragma_foreign_key_list('attention_items') WHERE "from" = 'series_id'"#,
     ).fetch_all(&mut *conn).await?;
+    if fk.is_empty() {
+        // A pre-migration build created the series tables and a nullable
+        // TEXT series_id without its reference. That layout is repairable
+        // only when every populated id already has a parent.
+        let orphan: Option<String> = sqlx::query_scalar(
+            "SELECT i.series_id FROM attention_items i
+             WHERE i.series_id IS NOT NULL AND NOT EXISTS
+               (SELECT 1 FROM attention_series s WHERE s.id = i.series_id)
+             LIMIT 1",
+        ).fetch_optional(&mut *conn).await?;
+        ensure!(orphan.is_none(),
+            "unexpected schema for attention_items.series_id: the legacy layout contains an orphan reference");
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE saved_attention_series AS
+                SELECT id, series_id FROM attention_items WHERE series_id IS NOT NULL;
+             ALTER TABLE attention_items DROP COLUMN series_id;
+             ALTER TABLE attention_items ADD COLUMN series_id TEXT REFERENCES attention_series(id);
+             UPDATE attention_items SET series_id = (SELECT s.series_id FROM saved_attention_series s WHERE s.id = attention_items.id)
+                WHERE id IN (SELECT id FROM saved_attention_series);
+             DROP TABLE saved_attention_series;",
+        ).execute(&mut *conn).await?;
+        return Ok(());
+    }
     ensure!(fk == [("attention_series".into(), "series_id".into(), "id".into(),
                     "NO ACTION".into(), "NO ACTION".into(), "NONE".into())],
             "unexpected schema for attention_items.series_id: expected a foreign key to attention_series(id)");
@@ -872,6 +895,10 @@ mod tests {
             let listing = listing(&db, false).await.unwrap();
             assert_eq!(listing.items.len(), 1);
             assert_eq!(listing.items[0].series_id, None);
+            let enforced: i64 = sqlx::query_scalar(
+                r#"SELECT count(*) FROM pragma_foreign_key_list('attention_items') WHERE "from" = 'series_id'"#,
+            ).fetch_one(&db).await.unwrap();
+            assert_eq!(enforced, 1);
             let versions: Vec<i64> =
                 sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
                     .fetch_all(&db)
@@ -1058,7 +1085,11 @@ mod migration_shape_tests {
     async fn the_repair_rejects_lookalike_columns_and_tables() {
         for (ddl, message) in [
             ("ALTER TABLE attention_items ADD COLUMN version TEXT NOT NULL DEFAULT 'bad'", "attention_items.version"),
-            ("ALTER TABLE attention_items ADD COLUMN series_id TEXT", "attention_items.series_id"),
+            ("ALTER TABLE attention_items ADD COLUMN series_id TEXT;
+              INSERT INTO categories(name) VALUES ('Example');
+              INSERT INTO attention_items(id,category,title,source,status,owner,priority,created_at,updated_at,series_id)
+                VALUES ('scratch','Example','Item','fixture','open','operator','normal','2026-01-01','2026-01-01','orphan')",
+             "attention_items.series_id"),
             ("CREATE TABLE holidays (day TEXT PRIMARY KEY)", "holidays"),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -1066,7 +1097,7 @@ mod migration_shape_tests {
             for statement in INITIAL_SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                 sqlx::query(statement).execute(&pool).await.unwrap();
             }
-            sqlx::query(ddl).execute(&pool).await.unwrap();
+            sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
             let err = crate::migrate::migrate(&pool, &SCHEMA).await.unwrap_err();
             assert!(format!("{err:#}").contains(message), "{err:#}");
         }
