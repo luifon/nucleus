@@ -713,7 +713,10 @@ async fn no_two_nodes_ever_hold_overlapping_permits() {
         Some(s) => vec![s],
         None => (1..=n).collect(),
     };
-    let limit = Duration::from_secs(60 + 60 * seeds.len() as u64);
+    // The low-priority Darwin run can spend over a minute per seed on
+    // durable fixture writes. Keep the same simulated time and assertions.
+    let seconds_per_seed = if cfg!(target_os = "macos") { 180 } else { 60 };
+    let limit = Duration::from_secs(60 + seconds_per_seed * seeds.len() as u64);
     tokio::time::timeout(limit, async {
         let mut t = Stats::default();
         let mut takeovers = 0;
