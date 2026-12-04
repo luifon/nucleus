@@ -275,14 +275,16 @@ fail_test() {
 }
 
 assert_eq() { [ "$1" = "$2" ] || fail_test "${3:-expected '$2', got '$1'}"; }
+# Read the entire fixture so a match cannot close the pipe before printf
+# finishes writing. The harnesses use pipefail.
 assert_contains() {
-  printf '%s\n' "$1" | grep -qF -- "$2" || fail_test "${3:-missing '$2'}"
+  printf '%s\n' "$1" | grep -F -- "$2" >/dev/null || fail_test "${3:-missing '$2'}"
 }
 assert_not_contains() {
-  if printf '%s\n' "$1" | grep -qF -- "$2"; then fail_test "${3:-unexpected '$2'}"; fi
+  if printf '%s\n' "$1" | grep -F -- "$2" >/dev/null; then fail_test "${3:-unexpected '$2'}"; fi
 }
 assert_matches() {
-  printf '%s\n' "$1" | grep -qE -- "$2" || fail_test "${3:-no line matches /$2/}"
+  printf '%s\n' "$1" | grep -E -- "$2" >/dev/null || fail_test "${3:-no line matches /$2/}"
 }
 log_of() { cat "$LOG/$1.log" 2>/dev/null; }
 
