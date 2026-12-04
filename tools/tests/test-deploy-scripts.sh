@@ -391,10 +391,10 @@ assert_contains "$OUT" "/test.copy.node.plist"
 assert_contains "$OUT" "/test.copy.whatsapp.plist"
 unset FAKE_SWARM FAKE_LIVE
 
-test_case "launchd validates every rendered job template, including XML-sensitive paths"
+test_case "launchd validates every rendered job template with an XML-sensitive home path"
 new_box
-mv "$R" "$BOX/repo&work"
-R="$BOX/repo&work"
+mv "$H" "$BOX/home&fixture"
+H="$BOX/home&fixture"
 printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
 printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh
