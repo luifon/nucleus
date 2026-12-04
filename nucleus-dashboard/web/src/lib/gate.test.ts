@@ -1,5 +1,14 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { unlockBrowser, passkeyUnlock } from "./api/approvals";
+import { unlockBroker } from "./api/broker";
+import { deleteChat } from "./api/chat";
+import { ApiError, jsonGet, jsonPost, textGet } from "./api/client";
+import { acceptSuggestion, moveSkill } from "./api/skills";
 import { finishUnlock, requestUnlock, subscribeUnlock } from "./gate";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("the unlock step (review C12-02, the operator gate on every state-changing route)", () => {
   test("requests share one step; an unlock resolves them all; a cancel resolves false", async () => {
@@ -20,8 +29,6 @@ describe("the unlock step (review C12-02, the operator gate on every state-chang
 
 describe("a state-changing request and the locked gate", () => {
   test("a 401 opens the unlock step and the request is sent once more after the unlock", async () => {
-    const { vi } = await import("vitest");
-    const { jsonPost, ApiError } = await import("./api/client");
     const replies = [new Response(JSON.stringify({ error: "locked" }), { status: 401 }), new Response(JSON.stringify({ ok: true }), { status: 200 })];
     const fetchMock = vi.fn(async () => replies.shift()!);
     vi.stubGlobal("fetch", fetchMock);
@@ -48,7 +55,6 @@ describe("a state-changing request and the locked gate", () => {
     await expect(jsonPost("/work/api/viewed", { id: 1 }, { quietWhenLocked: true })).rejects.toBeInstanceOf(ApiError);
     expect(asked).toBe(false);
     off3();
-    vi.unstubAllGlobals();
   });
 });
 
@@ -70,12 +76,10 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
   }
 
   test("review DG-5: the skills actions and the chat delete open the unlock step and are sent once more", async () => {
-    const { vi } = await import("vitest");
-    const api = await import("./api");
     for (const [name, call, body] of [
-      ["move", () => api.moveSkill({ path: "/p", name: "x" } as never), { ok: true }],
-      ["accept", () => api.acceptSuggestion(1, "h"), { ok: true }],
-      ["delete chat", () => api.deleteChat("c1"), { ok: true, deleted: "c1" }],
+      ["move", () => moveSkill({ path: "/p", name: "x" } as never), { ok: true }],
+      ["accept", () => acceptSuggestion(1, "h"), { ok: true }],
+      ["delete chat", () => deleteChat("c1"), { ok: true, deleted: "c1" }],
     ] as const) {
       const replies = [locked(), ok(body)];
       const fetchMock = vi.fn(async () => replies.shift()!);
@@ -85,16 +89,13 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
       expect(asked, name).toBe(1);
       expect(fetchMock, name).toHaveBeenCalledTimes(2);
     }
-    vi.unstubAllGlobals();
   });
 
   test("review DG-6: a refused code, passkey or broker unlock is shown at once and sent only once", async () => {
-    const { vi } = await import("vitest");
-    const api = await import("./api");
     for (const [name, call] of [
-      ["code", () => api.unlockBrowser("000000")],
-      ["passkey", () => api.passkeyUnlock({} as never)],
-      ["broker", () => api.unlockBroker("wrong")],
+      ["code", () => unlockBrowser("000000")],
+      ["passkey", () => passkeyUnlock({} as never)],
+      ["broker", () => unlockBroker("wrong")],
     ] as const) {
       const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: "the code is not valid" }), { status: 401 }));
       vi.stubGlobal("fetch", fetchMock);
@@ -104,12 +105,9 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
       expect(asked, name).toBe(0);
       expect(fetchMock, name).toHaveBeenCalledTimes(1);
     }
-    vi.unstubAllGlobals();
   });
 
   test("a read refused without the device cookie opens the unlock step and is read once more", async () => {
-    const { vi } = await import("vitest");
-    const { jsonGet, textGet, ApiError } = await import("./api/client");
     let replies = [locked(), ok([1])];
     vi.stubGlobal("fetch", vi.fn(async () => replies.shift()!));
     expect((await withUnlockAnswer(true, () => jsonGet("/work/api/list"))).result).toEqual({ status: "fulfilled", value: [1] });
@@ -120,6 +118,5 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
     const { result } = await withUnlockAnswer(false, () => jsonGet("/work/api/list"));
     expect(result.status).toBe("rejected");
     expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ApiError);
-    vi.unstubAllGlobals();
   });
 });
