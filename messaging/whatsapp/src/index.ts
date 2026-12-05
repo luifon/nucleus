@@ -499,6 +499,7 @@ async function main() {
   // ADR-033: one turn engine for both conversational pools (the group
   // persona and the DM persona). Chat ids never collide across pools (@g.us
   // vs @s.whatsapp.net/@lid).
+  const secretRules = new SecretRuleSource(config.workspaceRoot);
   const engine = new ChatEngine(
     {
       turns: turnStore,
@@ -507,6 +508,7 @@ async function main() {
       cfg: config.turns,
       format: formatReply,
       outboundTarget: (chatId) => chatId,
+      secretRules: () => secretRules.current(),
       presence: (chatId, state) => {
         liveSock?.sendPresenceUpdate(state, chatId).catch(() => {});
       },
@@ -609,7 +611,6 @@ async function main() {
 
   // The outbound drain outlives connections: it keeps the in-flight state
   // of every send and uses the socket of the current connection.
-  const secretRules = new SecretRuleSource(config.workspaceRoot);
   const drain = new OutboundDrain({
     store: outbound,
     resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
@@ -1050,6 +1051,9 @@ async function resolveOutboundTarget(
   store: ChatSessionStore,
   outbound: OutboundQueueStore,
 ): Promise<string | null> {
+  if (source === "chat-no-reply" && (
+    target.endsWith("@g.us") || !(await isOperatorId(target, botOperatorIds(config), pnForLid))
+  )) return null;
   return resolveQueuedTarget({
     target,
     source,
@@ -1310,6 +1314,7 @@ async function dispatchInbound(
   // routed; another allowed DM sender's message goes to the chat session as
   // before.
   let workBlock = "";
+  let operatorDm = false;
   if (role === "dm") {
     const quoted = replyRef(msg.message)?.id ?? null;
     const routed = await routeOperatorDm({
@@ -1337,6 +1342,7 @@ async function dispatchInbound(
       chatBlock: () => bot.workStore.chatBlock(),
     });
     workBlock = work.block;
+    operatorDm = work.record;
     if (work.record) {
       bot.workStore.recordInbound({
         itemKey: CHAT_KEY,
@@ -1368,6 +1374,7 @@ async function dispatchInbound(
     waMsgId: msg.key.id ?? null,
     quotedJson,
     context: workBlock,
+    operatorDm,
     replyContext,
   });
   log.info({ chatId, ref, duplicate }, "whatsapp: message handed to the turn engine");

@@ -69,6 +69,7 @@ import { TurnTracker, turnsSinceCompaction, type TrackEvent } from "./turn_track
 import type { InboundRow, TurnKind, TurnStore } from "./turn_store.js";
 
 import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
+import { filterOutbound, type SecretRules } from "./secret_filter.js";
 import { normalizeNewlines } from "./reply_context.js";
 
 export { DEFAULT_TEXTS };
@@ -189,6 +190,7 @@ export interface EngineDeps {
   format: (body: string) => string;
   /** Queue target for a chat (the exact chat JID; the drain re-checks it). */
   outboundTarget: (chatId: string) => string;
+  secretRules?: () => SecretRules;
   presence?: (chatId: string, state: "composing" | "paused") => void;
   log: EngineLog;
   onOperatorReply?: (info: ReplyInfo) => void;
@@ -218,6 +220,8 @@ export interface InboundMessage {
   text: string;
   inputKind: "text" | "voice";
   waMsgId: string | null;
+  /** Verified by the inbound operator-DM identity check. */
+  operatorDm?: boolean;
   /** BufferJSON-encoded {key, message} for quoting the reply. */
   quotedJson: string | null;
   /** A code-owned block typed after the message (the ADR-036 list of work
@@ -394,6 +398,8 @@ interface OpenTurn {
   stallNoted: boolean;
 }
 
+const UNANSWERED_TYPING_MS = 10 * 60_000;
+
 class ChatActor {
   session: EngineSession | null = null;
   private spawning: Promise<EngineSession> | null = null;
@@ -425,6 +431,8 @@ class ChatActor {
   private issued = new Map<string, "operator" | "context">();
   private pendingQuoteRef: string | null = null;
   private lastPresence = 0;
+  private operatorDmRefs = new Set<string>();
+  private staleTypingRefs = new Set<string>();
   private lastAliveCheck = 0;
   private lastPaneCheck = 0;
 
@@ -473,6 +481,7 @@ class ChatActor {
     const payload = operatorPayload(this.chatId, ref, m.text, m.inputKind, m.context ?? "", m.replyContext ?? "");
     if (this.refuseOversize(ref, payload, m.quotedJson)) return { ref, duplicate: false };
     this.issued.set(ref, "operator");
+    if (m.operatorDm && !this.chatId.endsWith("@g.us")) this.operatorDmRefs.add(ref);
     this.queue.push({ ref, payload, kind: "operator" });
     this.lastActive = this.now();
     this.presence("composing", true);
@@ -946,13 +955,18 @@ class ChatActor {
   }
 
   private finishTurn(open: OpenTurn, finalText: string | null, pendingBg: number, s: EngineSession): void {
+    const infra = finalText === null ? null : classifyInfraReply(finalText);
+    const missing = finalText === null || finalText.trim() === "" || infra === "no-turn" ||
+      (infra === null && finalText.trim() !== WORK_HANDLED && this.fullyRedacted(finalText));
     if (open.abandoned) {
       // Reported and closed at the ceiling. Messages the turn read after that
       // still get its final text, so nothing typed later goes unanswered.
       if (open.reply) this.replyFailed(open.reply, "the turn passed the safety ceiling");
       const open_ = new Set(this.e.turns.unanswered(this.chatId).map((r) => r.ref));
       const late = open.refs.filter((r) => open_.has(r));
-      if (late.length > 0 && finalText !== null && classifyInfraReply(finalText) === null) {
+      if (late.length > 0 && missing) {
+        this.settleMissing(open);
+      } else if (late.length > 0 && finalText !== null && infra === null) {
         const q = this.e.turns.getInbound(late[0]);
         this.send(finalText, q?.quotedJson ?? null, "chat-reply");
         this.answered(late);
@@ -964,7 +978,6 @@ class ChatActor {
       // A task result's digest: the turn's final text is the operator's
       // message, sent under the request's key.
       const reply = open.reply;
-      const infra = finalText === null ? null : classifyInfraReply(finalText);
       const why = finalText === null ? "no final text" : finalText.trim() === "" ? "empty reply" : infra !== null ? `infra: ${infra}` : null;
       if (why !== null) {
         this.e.turns.endTurn(open.id, { status: "failed", error: why });
@@ -988,19 +1001,12 @@ class ChatActor {
     const reply = open.reply;
     const noDigest = (why: string) => reply && this.replyFailed(reply, why);
 
-    if (finalText === null) {
-      noDigest("no final text");
-      if (open.kind === "operator") {
-        const id = this.send(this.texts.noFinal, quote?.quotedJson ?? null, "chat-note");
-        this.e.turns.endTurn(open.id, { status: "failed", finalOutboundId: id, error: "no final text" });
-        this.answered(open.refs);
-      } else {
-        this.e.turns.endTurn(open.id, { status: "silent" });
-      }
+    if (missing || finalText === null) {
+      noDigest(infra === "no-turn" ? `infra: ${infra}` : "no final text");
+      this.settleMissing(open);
       return;
     }
 
-    const infra = classifyInfraReply(finalText);
     if (infra !== null) {
       noDigest(`infra: ${infra}`);
       this.handleInfra(open, infra, quote);
@@ -1047,6 +1053,23 @@ class ChatActor {
         inputChars: first?.text.length ?? 0,
       });
     }
+  }
+
+  private fullyRedacted(text: string): boolean {
+    const rules = this.e.secretRules?.();
+    if (!rules) return false;
+    const filtered = filterOutbound(text, rules, {
+      audience: this.chatId.endsWith("@g.us") ? "shared" : "operator-dm",
+      progress: false,
+      note: "",
+    });
+    return filtered.withheld || (filtered.hits.length > 0 && filtered.text.replaceAll("[redacted]", "").trim() === "");
+  }
+
+  private settleMissing(open: OpenTurn): void {
+    const noteRefs = open.kind === "operator" && !open.reply ? this.operatorDmRefs : undefined;
+    this.e.turns.finishWithoutReply(open.id, noteRefs, this.e.format(DEFAULT_TEXTS.noFinal));
+    if (open.refs.length > 0) this.afterAnswered(open.refs);
   }
 
   /** Infrastructure banner instead of an answer. API errors and an
@@ -1112,6 +1135,11 @@ class ChatActor {
 
   private answered(refs: string[]): void {
     this.e.turns.markAnswered(refs);
+    this.afterAnswered(refs);
+  }
+
+  private afterAnswered(refs: string[]): void {
+    for (const ref of refs) this.operatorDmRefs.delete(ref);
     if (this.e.turns.unanswered(this.chatId).length === 0) {
       this.ackOutstanding = false;
       if (!this.open) this.presence("paused", true);
@@ -1236,7 +1264,17 @@ class ChatActor {
       }
     }
 
-    if (this.open || unanswered.length > 0 || this.queue.length > 0) this.presence("composing");
+    let composing = this.open !== null || this.queue.length > 0;
+    if (!composing) {
+      for (const ref of this.e.turns.unanswered(this.chatId)) {
+        if (t - Date.parse(ref.receivedAt) < UNANSWERED_TYPING_MS) composing = true;
+        else if (ref.status === "consumed" && !this.staleTypingRefs.has(ref.ref)) {
+          this.staleTypingRefs.add(ref.ref);
+          this.e.log.info({ chatId: this.chatId, ref: ref.ref }, "chat: stale consumed ref skipped for typing presence");
+        }
+      }
+    }
+    if (composing) this.presence("composing");
   }
 
   // ── daily compaction (ADR-025) ──
