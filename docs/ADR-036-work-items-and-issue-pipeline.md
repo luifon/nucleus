@@ -1,5 +1,11 @@
 # ADR-036 — Work items and the issue pipeline
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Formerly called intake: the feature, its module, command, config section, database and dashboard page were renamed to work on 2026-09-26 (see "Amendment: work items after the draft PR").
 
 **Status:** Accepted (2026-09-24) — Implemented (2026-09-24), amended after an adversarial

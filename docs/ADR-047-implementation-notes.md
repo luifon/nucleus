@@ -1,5 +1,11 @@
 # ADR-047 — implementation notes (the node daemon, vault sync, the final-state deployment)
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Historical implementation record: the fixed-role and manual-transfer parts
 are superseded and removed by ADR-049 Package S8. They are audit history,
 not current operator instructions; use `tools/deploy/README.md` and the S8
@@ -228,108 +234,6 @@ remote window or a replaced transcript fails the task. `tmux_window` reads
 `<node>:<window>`, which the local window cleanup ignores. The client reads
 node answers up to 24 MiB and checks a started session's id (a UUID) and
 window (`@N`) before storing them.
-
-## Approvals of remote workers (ADR-040)
-
-Built 2026-11-11. A worker on a node that hits an "ask me first" action
-waits for the operator exactly as a local worker does; the node never
-records or holds a grant.
-
-- **Marker.** The daemon starts its worker sessions with
-  `NUCLEUS_NODE_WORKER=<node>` in the `claude` start environment (with the
-  usual `NUCLEUS_SESSION=worker` and `NUCLEUS_TASK_WORKER`). The approval
-  hook, git's pre-push check and the delete guard's `nucleus approvals
-  request` read it from the process tree (`proc_tree::NucleusSession.node`)
-  and give the caller the delivery `Delivery::Task(<task id>)`: its requests
-  go to the daemon, never to the node's `memory/approvals.db`.
-- **Hook → daemon.** The hook sends the **call**, never an identity: the
-  tool name, its input, the working directory and the hash of its own
-  resolution; the delete guard sends its delete request; the pre-push check
-  sends git's remote, URL and ref updates. One JSON line goes to the
-  daemon's socket `memory/node/approvals.sock` (folder 0700, socket 0600).
-  The hook checks that the socket's server runs as its own uid and outside
-  any Nucleus or Claude session (`remote::ServerCheck`). The daemon checks
-  the asker from peer credentials and the process tree: the outermost marked
-  ancestor must carry this node's name, a task and a session id, and the
-  daemon must run that session for that task. **The daemon builds the
-  identity itself** (`remote::resolve_on_node`, review H1, M3): a tool call
-  through the hook's own resolver with the node's `[approvals]` scope (a
-  resolution that differs from the hook's, a file changed in between, is
-  refused, so the files the hook pinned are the ones approved), a delete
-  through the local builder (`approvals::delete_identity`). The session is
-  the one it identified, the agent the task worker's, no automation; it
-  appends the note `runs on node <name> (ADR-047)` (part of the action hash,
-  shown to the operator). So the ask's identity is daemon-resolved, not
-  asserted by the asking process: whatever a session writes on the socket
-  is resolved like a call it runs, and a session asks nothing it could not
-  ask by running the call. It holds the ask **in memory** while the hook
-  waits (30 s; 8 s for a delete guard request, whose program gets 10 s; at
-  most 4 per session), inserted under the sessions lock, so a session that
-  closes never leaves an ask behind (review L2). A hook that stops waiting,
-  a closed session and a daemon stop drop the ask; the hook then refuses
-  the action. The transcript read reports `pending_asks`. A connection holds
-  one of 16 gate slots only while its asker is identified and its line is
-  read (5 s at most); the wait for the control plane holds none (review
-  L3). The probe that notices a hook giving up reads the socket itself, so
-  an ask of exactly the size limit is held (review L4).
-- **Control plane.** The task's own worker (`follow_remote`) reads the asks
-  when `pending_asks > 0` (`GET /v1/sessions/{id}/approvals`) and decides
-  each in the **control plane's** store through the hook's own path
-  (`hook::submit_local`, `prepush::check_local`) as a background request of
-  the task: WhatsApp notice, dashboard, ADR-046 line, expiry. It first checks
-  that the ask belongs to the task: the task's recorded session, the worker
-  agent label, no automation, the node's note naming the node the task is
-  placed on (and no other note of that form), and a shape the node's
-  resolver produces: a push's `push-target` notes name exactly its one
-  `url` destination, its `ref` destinations and their committed payload
-  (`prepush::targets_consistent`), a delete is a Bash command. The answer (`POST /v1/sessions/{id}/approvals/{ask}`, ask ids
-  are 32 random hex characters) carries the action hash and manifest hash the
-  store recorded; the daemon recomputes them from the ask and refuses
-  another action's answer (409), and a second answer (410). The signer
-  broker signs both routes only for the task's own running worker, like
-  `submit`. With `[approvals] enabled = false` on the control plane the
-  answer is a refusal (the node asked because its own approvals are on).
-- **Grant.** After the approval the session runs the same action again; the
-  daemon forwards it again and the control plane's store uses the grant
-  (`used`) and answers `granted` for that one ask. A replayed ask asks
-  again. The node never holds a grant: a daemon restart drops only asks
-  (the hooks are refused). A grant used by the control plane whose answer
-  cannot reach the hook any more (the hook gave up in between, or a
-  transport error) is lost, fail closed: the operator approves again; the
-  task's log records the answer that did not arrive (review L1).
-- **Pre-push.** git's pre-push check of a node's push is decided for the
-  task's recorded session (review M1): its request records that session, so
-  the worker whose turn ends "waiting for approval #N" waits on it like any
-  other request (review M2; it used to end the task "done"), and a hook
-  grant covers the push only when that session's own hook used it (L5).
-  `claim_prepush` reads a used push row's targets only when they are
-  consistent with its destinations, so a push goes only to the URL the
-  operator approved. The same binding holds locally (the session the
-  process tree names; a caller whose tree names none claims only grants
-  recorded without one).
-- **Decision message.** The tick never types into a node's session: for a
-  `Delivery::Task` row it waits while the task runs and gives the message up
-  once the worker is gone. The task's worker types it through the daemon's
-  `submit` route while the session waits, and marks it typed; an adopted
-  session (daemon restart) takes no prompt, so the message fails and the
-  task fails with "its answer could not be typed".
-- **Cross-turn failures (ADR-044).** Local and remote workers now share the
-  per-turn state (`tasks::Turns`): the failures of every turn reach the
-  result, minus the refused call the session runs again after the answer.
-
-**Install.** The approval hook must be installed for the daemon's user on
-the node (`tools/hooks/install-approvals-hook.sh`), with `[approvals]
-enabled` in the node's settings; without it a node worker's actions are not
-held at all. Nothing checks this yet (open).
-
-**Residual (same user, ADR-033).** A worker could remove the socket and
-listen on its own: the hook refuses a server inside a session, but one
-started detached with the session variables removed is not caught. The
-ADR-041 sandbox's `denyWrite` on `memory/node/` closes it (and keeps
-sessions from connecting to the socket at all; hooks run outside the
-sandbox). Any process of a worker session can still write on the socket;
-since the daemon resolves what it sends, it gets only what running the call
-would get.
 
 ## Linux
 

@@ -1,5 +1,11 @@
 # ADR-047 — Multi-machine Nucleus: nodes, placement and vault sync
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 Status: amended by ADR-049. Kept: node daemons, declared capabilities,
 placement, per-machine pins, the job manifest, generated units and vault
@@ -22,8 +28,6 @@ acceptance procedure; `tools/deploy/README.md` describes current tooling.
   the same manifest (§4).
 - [[ADR-033]] — tasks have a `host`; the Session API works across nodes and
   transcripts return to the control plane.
-- [[ADR-040]] — the passkey or TOTP confirmation of §6 is the model for
-  the open review of unusual vault changes (§5).
 - [[ADR-035]] — the weekly vault check lists any sync conflict the
   resolver leaves; credential notes stay out of search and out of sync.
 - [[ADR-036]] — the work pipeline runs on the control plane, the homelab.
@@ -34,7 +38,7 @@ acceptance procedure; `tools/deploy/README.md` describes current tooling.
 - [[ADR-026]] — the heartbeat covers the homelab: a system condition watcher
   reports a stopped homelab service.
 - [[ADR-041]] — the delete guard is installed on the homelab as on every
-  machine; the sandbox is turned on there last (ADR-041 §3).
+  machine.
 - [[ADR-043]] — the restore gate's writers lock and early check also hold the fence of a machine the control
   plane moved out of (§8); the move starts a new authorization epoch.
 - [[ADR-045]] — each node has its own broker and operational account;
@@ -150,7 +154,7 @@ Every machine that runs Nucleus has the Obsidian vault.
   ones (note deletions, bulk or large rewrites) would be held, or reverted
   on the primary from the git history, until the operator confirms them
   with a passkey or TOTP code, in the same way as the dashboard
-  confirmation of ADR-040 §6. See footnote 3.
+  operator confirmation. See footnote 3.
 
 ### 6. Worker machine requirements
 
@@ -246,7 +250,7 @@ No automatic upgrade changes the running services or chooses a new writer.
    threshold for a large rewrite), whether unusual changes are held before
    they apply or reverted after, and how the primary does this with
    Syncthing. Its confirmation uses a passkey or TOTP code, in the same way
-   as ADR-040 §6.
+   as dashboard operator authentication.
 4. The primary's git commits of the vault run hourly (`history_cron`
    default); a different schedule is a `nucleus.toml` setting.
 5. In the installed Orca release, pairing a new client needs: stop the

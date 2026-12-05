@@ -1,5 +1,11 @@
 # ADR-043 — Update generations, database snapshots and rollback
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 Status: accepted; implemented 2026-11-12, not installed (the first install
 with a window follows one install without a window, chosen by the
@@ -22,8 +28,7 @@ in [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md).
   for the backup copies are reused for the pre-install snapshots.
 - [[ADR-026]] — the heartbeat's service checks are one of the checks run
   inside the window.
-- [[ADR-040]], [[ADR-036]] — approval grants, requests and confirmations
-  are invalidated by a restore of snapshots (§4).
+- [[ADR-036]] — snapshot restore invalidates outstanding work confirmations.
 - [[ADR-016]] — the services that run the binary are the launchd jobs of
   the agent registry; they restart after an install and after a rollback.
 
@@ -133,34 +138,20 @@ Behavior:
 A restore of database snapshots (§3 point 3, §5) starts a new
 authorization epoch:
 
-- Every outstanding approval grant and confirmation is invalidated at the
-  restore: the ADR-040 approval grants (including delete grants of
-  ADR-041), the ADR-036 confirmations and the ADR-040 requests that were
-  waiting. The operator is asked again for any action that still needs
-  approval.
-- A consumed grant can never be restored. A grant consumed after the
-  snapshot is not usable again, even when the restored rows show it
-  unconsumed, because every grant from an earlier epoch is refused.
+- A restore starts a new authorization epoch in `memory/authorization-epoch.json`.
+  Work confirmations from the earlier epoch expire.
 - Actions completed outside Nucleus between the snapshot and the restore
   (a sent email, a push, a delete, a WhatsApp message, a calendar invite)
   are not undone by the restore. Before queued work resumes, Nucleus
   reconciles it against those actions: a queued item whose action already
   happened is marked done, not run again.
-- The ADR-040 request store (`memory/approvals.db`) is a registered
-  database; a restored copy grants nothing, because every row from an
-  earlier epoch is refused. The epoch marker
-  (`memory/authorization-epoch.json`) is shared by ADR-040 and this ADR.
-
 ### 5. Rollback after the window
 
 `nucleus rollback` installs the previous generation.
 
 - When the current build changed no schema, it restores the binary only.
-- When the current build changed a schema, it first shows what would be
-  lost (the writes made to the affected databases since the snapshot) and
-  needs the operator's approval: an ADR-040 delete request whose manifest
-  names every database it may restore or move aside. The next `nucleus
-  rollback` after the approval runs once.
+- When the current build changed schema, it prints the affected databases
+  and the writes the selected snapshots will replace before restoring them.
 
 ### 6. Configuration
 
@@ -220,7 +211,7 @@ authorization epoch:
 5. "Keep it" and "roll back now" are `nucleus generations keep` and
    `nucleus generations rollback-now` in a terminal; on WhatsApp the DM
    chat session can run them (there is no interpreter path of their own).
-   The approval of §5 is an ADR-040 request.
+   The authorization epoch advances when restoring database snapshots.
 6. A fix inside the window supersedes the window; a rollback at the end of
    the fix's window restores the generation installed before the first
    install of the chain, with, per database, the snapshot taken before the

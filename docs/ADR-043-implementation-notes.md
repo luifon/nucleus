@@ -1,5 +1,11 @@
 # ADR-043 implementation notes — update generations, snapshots and rollback
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Status: implemented 2026-11-12, not installed on the live system. These
 notes record the choices made while building ADR-043, the changes made
 after the three adversarial reviews, and what is still open.

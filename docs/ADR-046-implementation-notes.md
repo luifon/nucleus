@@ -1,5 +1,11 @@
 # ADR-046 — implementation notes
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Notes on how the "what needs you" view was built (2026-11-11), the
 decisions ADR-046 left to build time, and how a source is added.
 
@@ -8,7 +14,7 @@ decisions ADR-046 left to build time, and how a source is added.
 | Part | Place |
 |---|---|
 | Item kinds, lines, recommendations, the builder | `core/src/needs_you/mod.rs` |
-| Sources whose stores core reads (work items, approvals, logins, skill and knowledge suggestions, agent reviews, automatic edits, vault conflicts, the off-site backup) | `core/src/needs_you/sources.rs` |
+| Sources whose stores core reads (work items, logins, skill and knowledge suggestions, agent reviews, automatic edits, vault conflicts, the off-site backup) | `core/src/needs_you/sources.rs` |
 | Daily message: schedule, split, queue | `core/src/needs_you/daily.rs` |
 | Failed-fire source, the full source set, the tick step, the CLI | `chores/reminders/src/needs_you.rs` |
 | Dashboard route `GET /needs-you/api/list` | `nucleus-dashboard/api/src/handlers/needs_you.rs` |
@@ -42,7 +48,6 @@ never includes it.
 | session question | `WorkItems` | refinement, no plan, and the item waits for the operator (below): the refinement agent asked and waits for his reply |
 | skill suggestion | `SkillSuggestions` (skill_learner.db, read-only) | status `pending` |
 | failed reminder fire | `FailedFires` (reminders.db) | the fire log shows the last occurrence failed (below), not cancelled, latest counted failure within 7 days |
-| approval request | `ApprovalRequests` (approvals.db, read-only; ADR-040) | pending in the current authorization epoch, not expired, row MAC verifies (`approvals::store::open_requests`); an ADR-041 delete escalation is marked as such. A marker that does not verify makes the source unreadable |
 | login step | `BrokerLogins` (ADR-045: open rows of `memory/broker_waits.db`, written by the locked-broker check `broker::alert` in the reminders minute tick; chore state `broker:operator-step` written by `nucleus broker login`) | a locked period in which the broker refused requests, until the unlock (numbered by the row: `login #N · …`, the same item the WhatsApp alert announced); the last login stopped at a step only the operator can do and none succeeded since (unnumbered `login · …`) |
 | knowledge suggestion | `KnowledgeSuggestions` (skill_learner.db, read-only; ADR-042) | status `pending`; the rationale is the dashboard-only source text |
 | agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
@@ -111,7 +116,7 @@ clears it at once.
    in `Pending::written`, its label in `web/src/lib/needsYou.ts`, and
    regenerated wire types (Rule 12).
 
-The routes of the built kinds: `/approvals?request=N`, `/logins?wait=N`
+The routes of the built kinds: `/logins?wait=N`
 (a locked broker) or `/logins` (an operator step), `/skills?suggestion=N`,
 `/agents?knowledge=N`,
 `/agents?review=N`, `/agents?auto_edit=N`, `/reminders?reminder=N`,

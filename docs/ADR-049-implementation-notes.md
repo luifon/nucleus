@@ -1,5 +1,11 @@
 # ADR-049 implementation notes
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 ## Rules for builders
 
 - One cargo target folder per checkout (`CARGO_TARGET_DIR`). Cargo names a

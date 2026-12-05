@@ -1,5 +1,11 @@
 # ADR-042 implementation notes
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 
 What the build of [[ADR-042]] does, which open questions it decided, and

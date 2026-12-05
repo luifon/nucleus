@@ -323,13 +323,9 @@ gated one-shots keep watching every tick ("fire as soon as X" — e.g.
 appears). `--condition-mode change` fires only on a false→true
 transition (a persistently-true condition alerts once, not every
 match). Truthy stdout of the form `{"context":"..."}` is appended to
-the fire payload as evidence. A `--condition` or `--fallback-cmd` runs
-later outside the sandbox (ADR-041 M7): a watcher created from a session
-waits for the operator's approval of its command (an ADR-040 request that
-shows the exact command; until then the condition counts as false), so tell
-him the request number and do not retry. From his terminal it runs at once. The approval
-covers the script files the command runs (their SHA-256): a changed script
-waits for a new approval. Use this instead of scheduling a skill-fire that spawns a session just to discover there's nothing to
+the fire payload as evidence. The reminder uses its stored command at the
+next applicable tick. The delete guard checks literal `--condition` and
+`--fallback-cmd` commands when a session schedules a reminder. Use this instead of scheduling a skill-fire that spawns a session just to discover there's nothing to
 do — the check costs a subprocess, the session only spawns on change.
 A broken watcher (timeout/spawn failure) is recorded as a failure;
 one-shots auto-pause on it, fix the script and `reminders resume`.
@@ -751,7 +747,7 @@ JSON-parsed numbers.
   identity counts, decided by one function (`isOperatorId` in
   `messaging/whatsapp/src/work.ts`: his phone digits, a LID listed in
   `WHATSAPP_OPERATOR_LIDS`, or a LID the connection maps to his phone) for
-  the DM gate, approvals, the DM fast paths, the stored `chat` rows
+  the DM gate, the DM fast paths, the stored `chat` rows
   and the block. Other `WHATSAPP_ALLOWED_DM_JIDS` entries are contacts the
   bot chats with, never the operator.
   The terminal keeps explicit commands; the dashboard has its board and
@@ -858,51 +854,13 @@ JSON-parsed numbers.
   issue text reaches a session only inside the data fence. The PR body is built from code-owned fields, and the
   diff and all public text pass `tools/check-secrets.sh` first.
 
-## Rule 15 — "Ask me first" approvals (ADR-040)
+## Rule 15 — Delete guard (ADR-041)
 
-- A global `PreToolUse` hook (`nucleus approvals hook`, installed by
-  `tools/hooks/install-approvals-hook.sh`) holds sending email, moving or
-  deleting many mail messages at once, calendar invites to anyone but the
-  operator, form submissions on the configured sites, `git push` outside the
-  work pipeline, and deletes the ADR-041 delete guard escalates. When it
-  refuses a call with "waiting for approval #N", end your turn with exactly
-  that line. Do not retry, rephrase or work around the call. After the
-  approval, run exactly the same call once, unchanged.
-- A call the hook cannot resolve (a message piped from another command, an
-  expansion, a script that builds the message) is refused; rewrite it with
-  the destinations and the payload as arguments or files named in the
-  command.
-- Never answer an approval request yourself, and never touch what an
-  answer depends on: the hook refuses writes to `memory/approvals.db`, the
-  epoch marker, the installed hook files, Claude Code settings files, git's
-  hooks folder, and (until the settings are sealed) `nucleus.toml` and
-  `.env`; reads of the secrets under `~/.config/nucleus/`; running the hook
-  by hand; and typing an answer into a pane. `nucleus approvals allow`,
-  `rules add` and `seal` need the operator's terminal and a TOTP code typed
-  on it; in an interactive session the operator answers in the chat
-  (`allow #N` / `deny #N`, read from the prompt hook, never from the
-  transcript); background requests are answered on WhatsApp (through the
-  ADR-036 interpreter) or on the dashboard behind the ADR-040 §6
-  confirmation.
-- Every `git push` is also checked by git's pre-push hook
-  (`tools/hooks/approvals-pre-push.sh`): never push with `--no-verify`, a
-  changed `core.hooksPath` or `GIT_*` variables.
-- The ADR-041 delete guard (`delete-guard`, a second global `PreToolUse`
-  hook) refuses a Bash command that deletes or overwrites and returns the
-  exact list of what it would remove with a token. Check the list, then
-  send the same command again with `# delete-guard: <token>` at its end;
-  a changed list or command needs a new token. A command it cannot read
-  (a variable in a delete operand, `eval` of built text, inline code that
-  deletes) is refused: rewrite it in a plain form, or move the files to
-  the Trash. Large, outside or top-level deletes become an approval
-  request as above.
-- `memory/approvals.db` is written only through `nucleus_core::approvals`;
-  its rows carry a MAC under a key outside the workspace. ADR-040 and
-  ADR-043 share one authorization epoch (`memory/authorization-epoch.json`,
-  written only by `nucleus_core::authz_epoch`): a restore of database
-  snapshots starts a new one, which ends every outstanding grant, request
-  and confirmation (ADR-043 §4).
-  Details: `docs/ADR-040-implementation-notes.md`.
+The global `PreToolUse` delete guard refuses a Bash command that deletes or
+overwrites and returns the list of what it would remove with a token. Check
+the list, then send the same command again with `# delete-guard: <token>` at
+its end. A changed list or command needs a new token. Rewrite commands the
+guard cannot read in plain form, or move the files to the Trash.
 
 ## When in doubt
 

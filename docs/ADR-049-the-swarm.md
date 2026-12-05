@@ -1,5 +1,11 @@
 # ADR-049 — The swarm: intake, runs, and takeover by a public decider
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-17
 Status: accepted as a design (decided by the operator in a design session on
 2026-11-17). Nothing in it is built. The build order is §6. The facts that
@@ -214,12 +220,10 @@ their own connection run only on the primary with its bot stopped (D-S9.3).
 
 ### 2.7 What is deliberately absent
 
-- No separate OS users for the cluster or for approvals, and no root helpers.
+- The cluster runs under the workspace user.
   The decider trusts a node's key, and the reporter runs as the workspace
   user. A session of that user that is manipulated could send false reports;
-  it could already read the settings and write the databases. The general
-  protection against that is the session sandbox (ADR-041), which returns as
-  its own feature.
+  it could already read the settings and write the databases. The command sandbox limits configured work pipeline builds and tests.
 - No change log on tables, no forwarded writes, no lease renewed by a
   majority. The outage path of package S2b is a lease renewed by every other
   node (unanimity, not a majority), used only while the decider cannot be
@@ -462,8 +466,6 @@ own sessions are never held back.
   that interval and are accepted.
 - No person reviews a change before a merge. The three gates of §3.5 and the
   generation install carry that weight.
-- A manipulated session can disturb the choice of the primary until the
-  session sandbox is in place.
 
 ## 6. Build order
 
@@ -477,8 +479,7 @@ Nothing is installed on the live system before step 5.
    and start from the job manifest; a reminder fires; a reminder that starts a
    session works; the dashboard loads; a backup and a restore into a scratch
    folder work; the node daemon gives a task to the Mac and gets the result;
-   the session sandbox blocks a write outside its list; an approval is
-   answered from the operator's terminal. The operator decides from a report
+   the delete guard lists a deletion and checks its token on retry. The operator decides from a report
    that the list is passed.
 3. The capacity half (§3, §4) on the test instance.
 4. The takeover (§2) on the test instance. Automated runs use a fake WhatsApp

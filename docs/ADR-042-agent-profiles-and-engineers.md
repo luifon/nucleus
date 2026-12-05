@@ -1,5 +1,11 @@
 # ADR-042 — Agent profiles, per-repo engineers, automatic edits and the agent track record
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 Status: accepted; implemented 2026-11-12, not installed (the engineers'
 `SessionStart` hook is installed by the operator). Open: the reviewer's
@@ -31,13 +37,11 @@ also records the decisions of the review rounds.
   repository (§3.6). The work log (§3.5) records each item's result. The
   import of a clone into the mirror must always skip `CLAUDE.local.md`
   (§3.4).
-- [[ADR-015]] — amended through ADR-040 §6 for the dashboard's accept
+- [[ADR-015]] — dashboard operator confirmation covers the's accept
   route: accepting a knowledge or skill suggestion on the dashboard needs
   a fresh passkey or TOTP confirmation.
 - [[ADR-032]] — `.nucleus/` is its own git repository; every profile
   change is a commit there.
-- [[ADR-040]] — operator approvals. An area agent's track record counts
-  the approvals the operator denied.
 - [[ADR-046]] — the "what needs you" view. The monthly track-record review
   (§8) and pending knowledge suggestions are entries there.
 
@@ -178,18 +182,7 @@ Each engineer has a per-repository output setting with three values:
   hooks are never written locally (a hook runs commands, so it reaches a
   checkout only through a reviewed pull request).
 - Only accepted knowledge is written (its trusted hash), with the profiles
-  built from the registry bytes whose recorded hash was checked. Nothing
-  reaches a repository without the operator: every `draft-pr` publication
-  is an ADR-040 approval request that shows the repository and its
-  visibility, the branch, the
-  base commit, the exact files and the whole diff (code-built; the
-  knowledge text appears only inside the diff, in a data fence). It can be
-  allowed only on the dashboard's approvals page or in the terminal, where
-  all of that is shown; WhatsApp gets a notice naming the repository and
-  its visibility, and an "allow" there is refused with the dashboard link.
-  The operator approves that exact change once; knowledge an automatic edit
-  wrote (§6) is never published on its own, and a public repository needs
-  the approval every time. Knowledge has its sources recorded at accept;
+  built from the registry bytes whose recorded hash was checked. Knowledge sources are recorded at acceptance, and
   content recorded for another repository is never published. The change
   is one commit on `nucleus/engineer-<name>`, built from the mirror without
   a working tree, scanned by the secret guard, pushed leased on the commit
@@ -275,7 +268,7 @@ An engineer learns from two sources:
 2. It is decided on the same surfaces as skill suggestions: the terminal
    and the dashboard. On the dashboard, accept (of a skill or a knowledge
    suggestion) is an operator-mutation route: it requires the fresh
-   passkey or TOTP confirmation of ADR-040 §6, which unlocks that browser
+   passkey or TOTP dashboard operator confirmation, which unlocks that browser
    for 15 minutes. Pending knowledge suggestions are listed in the
    "what needs you" view (ADR-046).
 3. Accept writes the knowledge file and commits it in `.nucleus/`.
@@ -384,7 +377,7 @@ later.
   merged pull request, looked up by the review poll for 30 days after the
   merge), knowledge suggestions accepted, rejected and reverted, the
   operator's corrections.
-- **Area agents:** tasks finished and failed, approvals denied (ADR-040),
+- **Area agents:** tasks finished and failed,
   the operator's corrections (detected by the skill-gap learner: verified
   quotes of his typed turns in his sessions in the area's folder), work-log
   entries.
@@ -479,7 +472,7 @@ later.
 
 ## Verification
 
-- **Dashboard accept:** an accept request without the ADR-040 §6 cookie
+- **Dashboard accept:** an accept request without the operator confirmation cookie
   (from a worker machine, a session, or a browser that has not confirmed)
   is refused and the suggestion stays pending; after a passkey or TOTP
   confirmation the accept passes; after 15 minutes the cookie no longer

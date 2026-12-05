@@ -1,5 +1,11 @@
 # ADR-046 — "What needs you" view
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 Status: accepted (2026-11-11); implemented 2026-11-12, not installed. Not
 built: the job-application source (it lists nothing until that store
@@ -8,7 +14,7 @@ exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
 **Relates to:**
 - [ADR-015](ADR-015-nucleus-dashboard-unified-operator-app.md) — the
   dashboard gets a new page, always visible, that lists what waits for the
-  operator. ADR-015 is amended through ADR-040 §6 for the routes that
+  operator. Dashboard operator confirmation applies to the routes that
   approve, accept or unlock: they need a fresh passkey or TOTP
   confirmation. Reading the view keeps ADR-015's tailnet-only model.
 - [ADR-038](ADR-038-skill-suggestions-and-transcript-sweep.md) — amended.
@@ -16,8 +22,6 @@ exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
   `notice_one` / `notice_many`, `[skill_learner] notify`) is removed in the
   same change that adds the daily message of this ADR. Pending suggestions
   are reported through that daily message.
-- [ADR-040](ADR-040-operator-approvals.md) — every open approval request,
-  including ADR-041 delete escalations, is listed.
 - ADR-042 (agent profiles) — the monthly agent track-record review,
   knowledge suggestions and the automatic edits of the last 24 hours are
   listed.
@@ -61,8 +65,6 @@ labelled as that source's text, after the secret filter and a length cap.
 ### 2. Contents
 
 - Work items waiting for a decision (ADR-036).
-- Pending approval requests (ADR-040), including delete escalations
-  (ADR-041).
 - Login steps that need the operator (ADR-045).
 - Skill suggestions (ADR-038) and knowledge suggestions (ADR-042).
 - Agent track-record reviews (ADR-042): the monthly keep / split / merge /
@@ -80,9 +82,8 @@ labelled as that source's text, after the secret filter and a length cap.
 
 A dashboard page (ADR-015) shows the list and is always visible. Each line
 links to the page where the operator acts on the item. Reading the list
-needs no confirmation. An action that approves, accepts or unlocks (an
-approval request, a suggestion accept, a broker unlock) requires the
-passkey or TOTP confirmation of ADR-040 §6, whether it is taken on the
+needs no confirmation. Accepting a suggestion or unlocking a broker requires the
+dashboard passkey or TOTP confirmation, whether it is taken on the
 item's page or from this view; one confirmation unlocks that browser for
 15 minutes.
 
@@ -163,7 +164,7 @@ list|preview` prints the list and the day's message.
   days and the time in `nucleus.toml` changes when it is sent; the link is
   bare and absent without `NUCLEUS_PUBLIC_URL`.
 - Dashboard actions: an approve, accept or unlock taken from the view
-  without the ADR-040 §6 cookie is refused; reading the view needs no
+  without the operator confirmation cookie is refused; reading the view needs no
   confirmation.
 - ADR-038 removal: the nightly `learn` run with new pending suggestions
   queues no message, and a `nucleus.toml` that still sets
