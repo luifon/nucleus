@@ -373,11 +373,6 @@ pub struct SpawnOptions {
     pub placed_by_primary: bool,
     /// Closed text-only local-review class (the invariant lists its callers).
     pub local_review: Option<crate::swarm::gate::LocalReview>,
-    /// The write sandbox of the session's profile (ADR-041 layer 2), passed
-    /// as `--settings`. `None` passes nothing, so the session follows the
-    /// settings files alone (examples and tests). Every profile sets it:
-    /// while `[sandbox] enabled` is false it renders
-    /// `{"sandbox":{"enabled":false}}`.
     /// The working folder's Claude Code trust screen may be confirmed only
     /// when this is the folder (a folder Nucleus created for its sessions,
     /// [`crate::runner::trust`]); `None` = never: the screen fails the start

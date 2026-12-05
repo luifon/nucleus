@@ -2418,11 +2418,13 @@ pub fn runner_sandbox(
 
 pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Result<Vec<PathBuf>> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let workspace_secrets = [".env", "nucleus.toml", ".nucleus", "claude-config"].map(|path| workspace_root.join(path));
+    let workspace_secrets = [".env", "nucleus.toml", ".nucleus", "claude-config", "memory/moved-out"]
+        .map(|path| workspace_root.join(path));
     let auth = crate::config::load_operator_auth(workspace_root)?;
     let authenticators = [crate::config::expand_home(&auth.totp_secret_file), crate::config::expand_home(&auth.passkey_file)];
     let mut denied: Vec<_> = authenticators.into_iter().filter_map(|file| file.parent().map(Path::to_path_buf))
         .chain(workspace_secrets)
+        .chain([home.join(".config/nucleus")])
         .chain(crate::sandbox::command::runner_credentials(&home))
         .filter_map(|path| {
             let path = path.canonicalize().ok()?;

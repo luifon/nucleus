@@ -271,7 +271,7 @@ wait for a decision with the decisions each allows, and sometimes a yes/no quest
 
 Answer with exactly one JSON object and nothing else, with these keys:
 {\"kind\": \"decision\" | \"discussion\" | \"unclear\" | \"confirm\" | \"decline\", \"item\": <item number or null>, \
-\"decision\": \"approve_plan\" | \"release\" | \"cancel\" | \"allow\" | \"deny\" | null, \"question\": <short question or null>}
+\"decision\": \"approve_plan\" | \"release\" | \"cancel\" | null, \"question\": <short question or null>}
 
 Name the item and choose approve_plan, release or cancel for a decision.
 

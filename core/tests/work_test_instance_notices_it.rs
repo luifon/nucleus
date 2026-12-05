@@ -127,7 +127,6 @@ async fn two_notices_for_a_branch_run_and_three_when_blocked_once_merge_by_code_
         viewer: tokio::sync::OnceCell::new(),
         interpreter: Arc::new(NoInterpreter),
         public_url: None,
-        approvals: Default::default(),
         agents: Default::default(),
         merge_reviewer: Some(Arc::new(FakeMergeReviewer)),
         test_instance: true,

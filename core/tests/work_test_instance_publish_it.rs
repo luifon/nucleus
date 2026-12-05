@@ -115,7 +115,6 @@ async fn result_modes_on_a_test_instance() {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: Arc::new(NoInterpreter),
         public_url: None,
-        approvals: Default::default(),
         agents: Default::default(),
         merge_reviewer: Some(Arc::new(FakeMergeReviewer)),
         test_instance: true,

@@ -797,6 +797,33 @@ fn a_changed_window_length_changes_when_the_rollback_runs() {
 }
 
 
+#[tokio::test]
+async fn manual_rollback_restores_snapshots_and_advances_the_epoch() {
+    let fixture = Root::new("1h");
+    let recording = Recording::default();
+    fixture.make_db("a.db", &[1]);
+    fixture.install(&recording, &fixture.build("one", &[("memory/a.db", &[1])], PASS));
+    fixture.install(&recording, &fixture.build("two", &[("memory/a.db", &[1])], PASS));
+    fixture.keep(&recording);
+
+    let args = || vec!["nucleus rollback".into(), "--root".into(), fixture.root.as_os_str().to_owned()];
+    generations::run_rollback(args()).await.unwrap();
+    assert!(fixture.installed_text().contains("build one"));
+    assert_eq!(nucleus_core::authz_epoch::current(&fixture.root).unwrap(), 0);
+
+    fixture.install(&recording, &fixture.build("three", &[("memory/a.db", &[1, 2])], PASS));
+    fixture.keep(&recording);
+    fixture.db("a.db").execute_batch(
+        "INSERT INTO schema_migrations VALUES (2, 'm', 'now'); INSERT INTO items (v) VALUES ('new');"
+    ).unwrap();
+
+    generations::run_rollback(args()).await.unwrap();
+    assert!(fixture.installed_text().contains("build one"));
+    let count: i64 = fixture.db("a.db").query_row("SELECT count(*) FROM items", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(nucleus_core::authz_epoch::current(&fixture.root).unwrap(), 1);
+}
+
 // ── regression tests for the review of ADR-043 (/tmp/review-043.md) ─────────
 
 impl Root {

@@ -126,7 +126,6 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         viewer: tokio::sync::OnceCell::new(),
         interpreter: interp.clone(),
         public_url: None,
-        approvals: Default::default(),
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: true,

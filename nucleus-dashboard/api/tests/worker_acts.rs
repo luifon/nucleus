@@ -23,7 +23,6 @@ fn write_settings(ws: &Path, root: &Path, secret: &Path, decider_key: &str) {
     let toml = example
         .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", root.join("vault").display()), 1)
         .replacen("[swarm]\nenabled = false", "[swarm]\nenabled = true", 1)
-        .replacen("[sandbox]\nenabled = false", "[sandbox]\nenabled = true", 1)
         .replacen("decider_key = \"\"", &format!("decider_key = \"{decider_key}\""), 1)
         .replacen("[nodes]\nenabled = false", "[nodes]\nenabled = false\nname = \"node-a\"", 1)
         .replacen(

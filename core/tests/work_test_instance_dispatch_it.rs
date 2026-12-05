@@ -106,7 +106,6 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: Arc::new(NoInterpreter),
         public_url: None,
-        approvals: Default::default(),
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: true,
