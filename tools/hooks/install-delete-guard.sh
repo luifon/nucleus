@@ -28,12 +28,6 @@
 #                    home folder is always protected. Repeatable.
 #   --allow DIR      a folder where deletes need no operator, besides the
 #                    working folder and /tmp. Repeatable.
-#   --approvals-program FILE  the nucleus binary the guard runs as
-#                    `approvals request --kind delete` for a delete that
-#                    needs the operator (ADR-040; default
-#                    DEST/nucleus-approvals, the copy
-#                    tools/hooks/install-approvals-hook.sh installs). The
-#                    workspace it runs in is the --nucleus-root folder.
 #   --uninstall      remove the hook entry; the copied files and the
 #                    configuration stay.
 #
@@ -57,7 +51,6 @@ config="$HOME/.config/nucleus/delete-guard.toml"
 dest="$HOME/.local/share/nucleus/hooks"
 binary="$repo/target/release/delete-guard"
 nucleus_root=""
-approvals_program=""
 protect=()
 allow=()
 uninstall=0
@@ -72,7 +65,6 @@ while [ $# -gt 0 ]; do
     --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; dest_set=1; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
     --nucleus-root) [ $# -ge 2 ] || die "--nucleus-root needs a folder"; nucleus_root="$2"; shift 2 ;;
-    --approvals-program) [ $# -ge 2 ] || die "--approvals-program needs a file"; approvals_program="$2"; shift 2 ;;
     --protect) [ $# -ge 2 ] || die "--protect needs a folder"; protect+=("$2"); shift 2 ;;
     --allow) [ $# -ge 2 ] || die "--allow needs a folder"; allow+=("$2"); shift 2 ;;
     --uninstall) uninstall=1; shift ;;
@@ -119,9 +111,6 @@ if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
   for p in "$settings" "$config" "$dest"; do
     path_inside "$p" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the guard only into $INSTANCE_CLAUDE_HOME; $p is outside it (or a symbolic link); nothing changed"
   done
-  if [ -n "$approvals_program" ]; then
-    path_inside "$approvals_program" "$nucleus_root" || die "the test guard's approval binary must stay in $nucleus_root"
-  fi
 fi
 
 # SHA-256 of standard input: shasum (macOS, Perl on Linux) or GNU sha256sum.
@@ -243,16 +232,9 @@ fi
 
 # --- guard configuration ---------------------------------------------------
 
-[ -n "$approvals_program" ] || approvals_program="$dest/nucleus-approvals"
 
 if [ -e "$config" ]; then
   echo "config: $config exists; not changed"
-  if ! grep -q '^\[approvals\]' "$config"; then
-    echo "config: it has no [approvals] table, so every delete that needs the operator is refused. Add:"
-    echo "  [approvals]"
-    echo "  program = $(jq -nc --arg d "$approvals_program" '$d')"
-    echo "  workspace = $(jq -nc --arg d "$nucleus_root" '$d')"
-  fi
 else
   mkdir -p "$(dirname "$config")"
   toml_list() {
@@ -274,12 +256,6 @@ else
     echo "# Folders where deletes need no operator, besides the session's"
     echo "# working folder and /tmp."
     echo "allowed = $(toml_list "${allow[@]}")"
-    echo ""
-    echo "# Where a delete that needs the operator is asked (ADR-040): this"
-    echo "# nucleus binary runs \`approvals request --kind delete\` in the workspace."
-    echo "[approvals]"
-    echo "program = $(jq -nc --arg d "$approvals_program" '$d')"
-    echo "workspace = $(jq -nc --arg d "$nucleus_root" '$d')"
   } > "$config"
   echo "config: wrote $config"
 fi

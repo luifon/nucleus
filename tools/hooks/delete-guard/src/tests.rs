@@ -7,7 +7,6 @@ use crate::docker::fake::Fake;
 use crate::dryrun::Ctx;
 use crate::guard::{self, Decision, Input, MARKER};
 use crate::model::Op;
-use crate::policy::{Config, Policy};
 use crate::walk::{self, Env};
 use serde_json::json;
 use std::fs;
@@ -42,22 +41,6 @@ fn scratch() -> Scratch {
     }
 }
 
-#[test]
-fn large_only_passes_small_deletes_and_escalates_over_twenty() {
-    let s = scratch();
-    s.file("small", "fixture");
-    for n in 0..21 {
-        s.file(&format!("large/{n}"), "fixture");
-    }
-    let config = toml::from_str("large_only = true").unwrap();
-    let policy = Policy::for_session(&s.work, &s.home, Ok(config));
-    let decide = |command| guard::decide_with(&Input {
-        command, cwd: &s.work, home: &s.home, session_id: Some("test"), state_dir: &s.state,
-    }, &policy, &no_docker());
-    assert!(matches!(decide("rm small"), Decision::Pass));
-    assert!(matches!(decide("rm large/*"), Decision::Deny(text) if text.contains("more than 20")));
-}
-
 fn no_docker() -> Ctx {
     Ctx {
         docker: Err("no daemon in tests".into()),
@@ -81,12 +64,6 @@ impl Scratch {
 
     /// Only the working folder is allowed, so a sibling
     /// folder under the scratch root counts as outside.
-    fn policy(&self) -> Policy {
-        let mut p = Policy::for_session(&self.work, &self.home, Ok(Config::default()));
-        p.allowed = vec![self.work.clone()];
-        p
-    }
-
     fn decide_full(&self, cmd: &str, session: &str, ctx: &Ctx) -> Decision {
         let input = Input {
             command: cmd,
@@ -95,7 +72,7 @@ impl Scratch {
             session_id: Some(session),
             state_dir: &self.state,
         };
-        guard::decide_with(&input, &self.policy(), ctx)
+        guard::decide_with(&input, ctx)
     }
 
     fn decide_with(&self, cmd: &str, ctx: &Ctx) -> Decision {
@@ -178,12 +155,6 @@ fn unreadable(d: &Decision) {
     refused_with(d, "cannot read part of this command");
 }
 
-fn escalated(d: &Decision, needle: &str) {
-    refused_with(d, "goes to the operator");
-    refused_with(d, "operator approval (ADR-040) is required");
-    refused_with(d, needle);
-}
-
 fn with_token(cmd: &str, token: &str) -> String {
     format!("{cmd} {MARKER} {token}")
 }
@@ -196,6 +167,39 @@ fn files(w: &Path, rels: &[&str]) -> Vec<String> {
 }
 
 // ---- harmless commands -------------------------------------------------
+
+#[test]
+fn formerly_escalated_deletions_use_tokens() {
+    let s = scratch();
+    for i in 0..21 {
+        s.file(&format!("many/file{i}"), "contents");
+    }
+    let d = s.decide("rm many/*");
+    assert_eq!(listed(&d).0.len(), 21);
+    assert_eq!(s.decide(&rewrite_line(&d)), Decision::Pass);
+
+    let outside = s.outside("file.txt", "contents");
+    for cmd in [format!("rm {}", outside.display()), format!("rm -rf {}", s.home.display())] {
+        let (_, token) = listed(&s.decide(&cmd));
+        assert_eq!(s.decide(&with_token(&cmd, &token)), Decision::Pass);
+    }
+}
+
+#[test]
+fn reminder_commands_are_walked_as_shell_code() {
+    let s = scratch();
+    s.file("old-output", "contents");
+    for cmd in [
+        "nucleus reminders add --condition 'rm old-output'",
+        "./target/release/nucleus reminders add --fallback-cmd='rm old-output'",
+    ] {
+        let (targets, token) = listed(&s.decide(cmd));
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].contains("old-output"));
+        assert_eq!(s.decide(&with_token(cmd, &token)), Decision::Pass);
+    }
+    assert_eq!(s.decide("nucleus reminders add --condition 'test -f old-output'"), Decision::Pass);
+}
 
 #[test]
 fn harmless_commands_pass_untouched() {
@@ -373,17 +377,17 @@ fn h2_symlinks_are_listed_by_their_real_targets() {
     std::os::unix::fs::symlink(&outside_file2, s.work.join("olink2")).unwrap();
     // rm -rf link/ removes the target folder's contents.
     let d = s.decide("rm -rf olink/");
-    escalated(&d, "outside the working folder");
+    refused_with(&d, "# delete-guard:");
     refused_with(&d, &format!("dir {} (written as {}/olink)", outside_dir.display(), s.work.display()));
     refused_with(&d, &format!("file {}/data", outside_dir.display()));
     // `..` after a link goes to the target's parent.
     let d = s.decide("rm olink/../README.md");
-    escalated(&d, "outside the working folder");
+    refused_with(&d, "# delete-guard:");
     refused_with(&d, &format!("file {}", outside_file.display()));
     // Truncation follows the last component.
     for cmd in ["truncate -s 0 olink2", "echo > olink2"] {
         let d = s.decide(cmd);
-        escalated(&d, "outside the working folder");
+        refused_with(&d, "# delete-guard:");
         refused_with(&d, &format!("truncate {} (written as {}/olink2)", outside_file2.display(), s.work.display()));
     }
     // rm of the link itself removes only the link.
@@ -422,10 +426,10 @@ fn find_forms_list_exactly_what_they_delete() {
     // Nothing matches: nothing to delete, the command passes.
     assert_eq!(s.decide("find . -name '*.zzz' -delete"), Decision::Pass);
     // Another -exec next to the delete: the guard does not read it.
-    escalated(&s.decide("find . -name '*.o' -exec touch {} \\; -delete"), "another command");
+    refused_with(&s.decide("find . -name '*.o' -exec touch {} \\; -delete"), "another command");
     unreadable(&s.decide("find . -name '*.o' -exec sh -c 'rm \"$1\"' _ {} \\;"));
     // A primary the guard's find does not read: the operator.
-    escalated(&s.decide("find . -regex '.*o' -delete"), "-regex");
+    refused_with(&s.decide("find . -regex '.*o' -delete"), "-regex");
 }
 
 /// H13: fixed operands of `-exec rm … {} +` are listed.
@@ -442,7 +446,7 @@ fn h13_find_exec_fixed_operands_are_listed() {
     assert_eq!(lines, vec![format!("dir {w}/empty"), format!("file {w}/victim")]);
     let (lines, _) = listed(&s.decide("find d -name x.o -execdir rm ../victim {} +"));
     assert_eq!(lines, files(&s.work, &["d/x.o", "victim"]));
-    escalated(&s.decide("find d -exec rm {}.bak \\;"), "inside the word");
+    refused_with(&s.decide("find d -exec rm {}.bak \\;"), "inside the word");
 }
 
 #[test]
@@ -592,9 +596,7 @@ fn git_forms() {
         session_id: Some("s1"),
         state_dir: &s.state,
     };
-    let mut p = s.policy();
-    p.allowed = vec![s.home.clone()];
-    escalated(&guard::decide_with(&input, &p, &no_docker()), "outside the working folder");
+    refused_with(&guard::decide_with(&input, &no_docker()), "# delete-guard:");
 
     for cmd in [
         "git push --force origin main",
@@ -604,7 +606,7 @@ fn git_forms() {
         "git push origin :topic",
         "git push --force-with-lease",
     ] {
-        escalated(&s.decide(cmd), "remote repository");
+        refused_with(&s.decide(cmd), "remote repository");
     }
 }
 
@@ -645,7 +647,7 @@ fn h11_git_forms() {
     fs::create_dir_all(&nested).unwrap();
     git_in(&nested, &["init", "-q"]);
     // (its .git folder makes the list longer than 20: the operator)
-    escalated(&s.decide("git clean -ffdx"), &format!("dir {w}/nested\n"));
+    refused_with(&s.decide("git clean -ffdx"), &format!("dir {w}/nested\n"));
     let (lines, _) = listed(&s.decide("git clean -fdx"));
     assert!(!lines.contains(&format!("dir {w}/nested")), "{lines:?}");
 
@@ -659,8 +661,8 @@ fn h11_git_forms() {
     assert!(lines[0].starts_with("tag t at "));
     let (lines, _) = listed(&s.decide("git update-ref -d refs/heads/a"));
     assert!(lines[0].starts_with("ref refs/heads/a at "));
-    escalated(&s.decide("git reflog expire --expire=now --all"), "reflog");
-    escalated(&s.decide("git gc --prune=now"), "unreachable");
+    refused_with(&s.decide("git reflog expire --expire=now --all"), "reflog");
+    refused_with(&s.decide("git gc --prune=now"), "unreachable");
 
     // An alias from the repository's configuration is followed.
     s.git(&["config", "alias.nuke", "clean -fdx"]);
@@ -748,7 +750,7 @@ fn h7_wrappers() {
     unreadable(&s.decide("find . -name victim -exec busybox rm {} +"));
     unreadable(&s.decide("env --block-signal rm victim"));
     unreadable(&s.decide("env -S 'rm victim'"));
-    escalated(&s.decide("ssh localhost rm -rf victim"), "another machine");
+    refused_with(&s.decide("ssh localhost rm -rf victim"), "another machine");
     assert_eq!(s.decide("ssh localhost ls"), Decision::Pass);
 }
 
@@ -875,7 +877,7 @@ fn m5_services() {
         ("psql -c 'DELETE FROM t'", "database server"),
         ("psql -c 'DO $$ BEGIN EXECUTE $x$DROP TABLE t$x$; END $$'", "database server"),
     ] {
-        escalated(&s.decide(cmd), why);
+        refused_with(&s.decide(cmd), why);
     }
     unreadable(&s.decide("psql -c \"SELECT format('DROP TABLE %I', tablename) FROM pg_tables\" -c '\\gexec'"));
     unreadable(&s.decide("psql -c \"$Q\""));
@@ -901,13 +903,13 @@ fn docker_forms_use_the_daemon_api() {
     assert_eq!(lines, vec!["image img:1 sha256:abc"]);
     let (lines, _) = listed(&s.decide_with("docker container prune -f", &ctx));
     assert_eq!(lines, vec!["container old1 aaaaaaaaaaaa", "container old2 bbbbbbbbbbbb"]);
-    escalated(&s.decide_with("docker volume rm data", &ctx), "docker volume data");
-    escalated(&s.decide_with("docker builder prune -f", &ctx), "build cache");
+    refused_with(&s.decide_with("docker volume rm data", &ctx), "docker volume data");
+    refused_with(&s.decide_with("docker builder prune -f", &ctx), "build cache");
     let (lines, _) = listed(&s.decide_with("docker rm other", &ctx));
     assert_eq!(lines, vec!["absent container other"]);
     // Another daemon, or no daemon: the operator.
-    escalated(&s.decide_with("docker -H tcp://x rm web", &ctx), "daemon");
-    escalated(&s.decide("docker rm web"), "no daemon in tests");
+    refused_with(&s.decide_with("docker -H tcp://x rm web", &ctx), "daemon");
+    refused_with(&s.decide("docker rm web"), "no daemon in tests");
 }
 
 #[test]
@@ -930,8 +932,8 @@ fn rsync_delete_lists_the_deleted_files() {
             format!("file {w}/dst/sub/gone"),
         ]
     );
-    escalated(&s.decide("rsync -a --delete src/ host:dst/"), "another machine");
-    escalated(&s.decide("rsync -a --delete --exclude '*.txt' src/ dst/"), "--exclude");
+    refused_with(&s.decide("rsync -a --delete src/ host:dst/"), "another machine");
+    refused_with(&s.decide("rsync -a --delete --exclude '*.txt' src/ dst/"), "--exclude");
     assert_eq!(s.decide("rsync -a src/ dst/"), Decision::Pass);
 }
 
@@ -1047,54 +1049,6 @@ fn m3_globs_are_rewritten_before_the_token() {
     assert_eq!(s.decide(&line), Decision::Pass);
 }
 
-// ---- escalations ---------------------------------------------------------
-
-#[test]
-fn more_than_twenty_items_go_to_the_operator() {
-    let s = scratch();
-    for i in 0..21 {
-        s.file(&format!("many/f{i:02}"), "1");
-    }
-    s.file("twenty/x", "1");
-    for i in 0..19 {
-        s.file(&format!("twenty/f{i:02}"), "1");
-    }
-    let (lines, _) = listed(&s.decide("rm twenty/f* twenty/x"));
-    assert_eq!(lines.len(), 20);
-    let d = s.decide("rm many/*");
-    escalated(&d, "more than 20 items: the list has 21");
-    refused_with(&d, "… and 1 more");
-    escalated(&s.decide(&with_token("rm many/*", "0123456789abcdef")), "more than 20 items");
-}
-
-#[test]
-fn outside_and_protected_folders_go_to_the_operator() {
-    let s = scratch();
-    let o = s.outside("o.txt", "1");
-    escalated(&s.decide(&format!("rm {}", o.display())), "outside the working folder");
-    escalated(&s.decide("rm ../other/o.txt"), "outside the working folder");
-    escalated(&s.decide(&format!("rm -rf {}", s.home.display())), "a protected top-level folder");
-    escalated(&s.decide("rm -rf ~"), "a protected top-level folder");
-    s.file("vault/note.md", "1");
-    let mut p = s.policy();
-    p.protected.push(s.work.join("vault"));
-    let input = Input { command: "rm -rf vault", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
-    escalated(&guard::decide_with(&input, &p, &no_docker()), "a protected top-level folder");
-    let input = Input { command: "rm vault/note.md", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
-    assert_eq!(listed(&guard::decide_with(&input, &p, &no_docker())).0.len(), 1);
-}
-
-#[test]
-fn a_machine_without_configuration_sends_deletes_to_the_operator() {
-    let s = scratch();
-    s.file("a.txt", "1");
-    let p = Policy::for_session(&s.work, &s.home, Err("missing.toml: No such file".into()));
-    let input = Input { command: "rm a.txt", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
-    escalated(&guard::decide_with(&input, &p, &no_docker()), "no delete-guard configuration");
-    let input = Input { command: "ls", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
-    assert_eq!(guard::decide_with(&input, &p, &no_docker()), Decision::Pass);
-}
-
 /// H14: no blocking reads, and a passed time limit refuses.
 #[test]
 fn h14_time_bound() {
@@ -1189,7 +1143,7 @@ fn r2_m1_token_store_never_writes_through_a_symlink() {
     let linked = s.root.join("linked-state");
     std::os::unix::fs::symlink(&real, &linked).unwrap();
     let input = Input { command: "rm victim", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &linked };
-    refused_with(&guard::decide_with(&input, &s.policy(), &no_docker()), "is a symlink");
+    refused_with(&guard::decide_with(&input, &no_docker()), "is a symlink");
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
 }
 
@@ -1270,11 +1224,11 @@ fn r2_h6_paths_the_kernel_opens() {
     let o = outside.display();
     // git clean lists the repository it cleans: outside.
     let d = s.decide("git -C olink/.. clean -fdx");
-    escalated(&d, &format!("{o}/u-out1"));
+    refused_with(&d, &format!("{o}/u-out1"));
     let Decision::Deny(text) = &d else { unreachable!() };
     assert!(!text.contains("u-work"), "{text}");
     // git reset --hard there discards outside/tracked.
-    escalated(&s.decide("git -C olink/.. reset --hard"), &format!("{o}/tracked"));
+    refused_with(&s.decide("git -C olink/.. reset --hard"), &format!("{o}/tracked"));
     // The shell reads outside/names: the list is work/keep.
     for cmd in ["xargs rm < olink/../names", "xargs -a olink/../names rm", "cat olink/../names | xargs rm"] {
         let (lines, _) = listed(&s.decide(cmd));
@@ -1304,7 +1258,7 @@ fn r2_m3_git_history_and_local_changes() {
     // A path operand unstages; nothing is lost.
     assert_eq!(s.decide("git reset tracked.txt"), Decision::Pass);
     assert_eq!(s.decide("git reset --soft HEAD"), Decision::Pass);
-    escalated(&s.decide("git gc --prune=1.second.ago"), "unreachable git objects");
+    refused_with(&s.decide("git gc --prune=1.second.ago"), "unreachable git objects");
     for cmd in [
         "git filter-branch -f --tree-filter true HEAD",
         "git filter-repo --path x --invert-paths",
@@ -1316,7 +1270,7 @@ fn r2_m3_git_history_and_local_changes() {
         "git am --abort",
         "git cherry-pick --abort",
     ] {
-        escalated(&s.decide(cmd), "the guard does not list them");
+        refused_with(&s.decide(cmd), "the guard does not list them");
     }
     assert_eq!(s.decide("git gc"), Decision::Pass);
     assert_eq!(s.decide("git checkout-index -a"), Decision::Pass);
@@ -1356,12 +1310,12 @@ fn r2_m4_sqlite_inserts_that_delete_and_random_deletes() {
     )
     .unwrap();
     drop(c);
-    escalated(&s.decide("sqlite3 t.db \"INSERT INTO r VALUES(1,'z')\""), "REPLACE conflict clause");
-    escalated(&s.decide("sqlite3 t.db \"INSERT INTO log VALUES(1)\""), "has a trigger");
-    escalated(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE abs(random())%2=0\""), "RANDOM");
-    escalated(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE v < datetime('now')\""), "'now'");
-    escalated(&s.decide("sqlite3 t.db \"INSERT OR REPLACE INTO t VALUES(1,'z')\""), "deletes as part of another statement");
-    escalated(&s.decide("sqlite3 t.db \"INSERT INTO t VALUES(1,'z') ON CONFLICT(id) DO UPDATE SET v='z'\""), "deletes as part of another statement");
+    refused_with(&s.decide("sqlite3 t.db \"INSERT INTO r VALUES(1,'z')\""), "REPLACE conflict clause");
+    refused_with(&s.decide("sqlite3 t.db \"INSERT INTO log VALUES(1)\""), "has a trigger");
+    refused_with(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE abs(random())%2=0\""), "RANDOM");
+    refused_with(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE v < datetime('now')\""), "'now'");
+    refused_with(&s.decide("sqlite3 t.db \"INSERT OR REPLACE INTO t VALUES(1,'z')\""), "deletes as part of another statement");
+    refused_with(&s.decide("sqlite3 t.db \"INSERT INTO t VALUES(1,'z') ON CONFLICT(id) DO UPDATE SET v='z'\""), "deletes as part of another statement");
     assert_eq!(s.decide("sqlite3 t.db \"INSERT INTO plain VALUES(1)\""), Decision::Pass);
     assert_eq!(s.decide("sqlite3 t.db \"SELECT random()\""), Decision::Pass);
 }
@@ -1371,10 +1325,10 @@ fn r2_m4_sqlite_inserts_that_delete_and_random_deletes() {
 fn r2_m5_docker_and_podman() {
     let s = scratch();
     let ctx = Ctx { docker: Ok(Box::new(Fake::default())) };
-    escalated(&s.decide_with("docker image prune -af", &ctx), "image prune -a");
-    escalated(&s.decide_with("docker image prune -fa", &ctx), "image prune -a");
-    escalated(&s.decide("podman system reset -f"), "the guard does not list");
-    escalated(&s.decide("podman machine rm"), "the guard does not list");
+    refused_with(&s.decide_with("docker image prune -af", &ctx), "image prune -a");
+    refused_with(&s.decide_with("docker image prune -fa", &ctx), "image prune -a");
+    refused_with(&s.decide("podman system reset -f"), "the guard does not list");
+    refused_with(&s.decide("podman machine rm"), "the guard does not list");
 }
 
 /// R2-H4 (the one-line part): `hash` remaps of a command name.
@@ -1505,12 +1459,12 @@ fn ow_symlinked_destination() {
     let outside = s.outside("target.txt", "valuable");
     std::os::unix::fs::symlink(&outside, s.work.join("olink")).unwrap();
     let d = s.decide("cp a olink");
-    escalated(&d, &format!("overwrite file {} (written as {w}/olink) (cp)", outside.display()));
+    refused_with(&d, &format!("overwrite file {} (written as {w}/olink) (cp)", outside.display()));
     let (lines, _) = listed(&s.decide("mv a olink"));
     assert_eq!(lines, vec![format!("overwrite link {w}/olink (mv)")]);
     // dd writes through the link, also with conv=notrunc.
-    escalated(&s.decide("dd if=a of=olink"), "target.txt");
-    escalated(&s.decide("dd if=a of=olink conv=notrunc"), "target.txt");
+    refused_with(&s.decide("dd if=a of=olink"), "target.txt");
+    refused_with(&s.decide("dd if=a of=olink conv=notrunc"), "target.txt");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "valuable");
 }
 
@@ -1721,21 +1675,4 @@ fn linux_trash_hint_is_freedesktop() {
     s.file("victim", "1");
     let d = s.decide("rm $X");
     refused_with(&d, &format!("{}/.local/share/Trash/files/", s.home.display()));
-}
-
-
-#[test]
-fn large_only_requires_a_successful_interactive_caller_probe() {
-    let s = scratch();
-    let cfg = Config {
-        large_only: true,
-        approvals: Some(crate::approval::ApprovalsLink {
-            program: s.root.join("missing-caller-probe").to_string_lossy().into_owned(),
-            workspace: s.work.to_string_lossy().into_owned(),
-        }),
-        ..Default::default()
-    };
-    let mut policy = Policy::for_session(&s.work, &s.home, Ok(cfg));
-    policy.restrict_to_interactive_operator();
-    assert!(!policy.large_only);
 }

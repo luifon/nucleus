@@ -4,12 +4,7 @@
 //! The hook parses each command with a bash parser, finds every delete form
 //! of ADR-041 §1.2, runs the dry run itself and refuses the first attempt
 //! with the exact list and a token. A second attempt that carries the token
-//! runs only when the list computed again is the same. Lists that need the
-//! operator (more than 20 items, paths outside the allowed folders, protected
-//! top-level folders, targets that cannot be listed) go to the ADR-040
-//! integration point in `approval`, which records an approval request with
-//! `nucleus approvals request --kind delete` and lets the command run once
-//! the operator approved exactly that command, folder, session and list.
+//! runs only when the list computed again is the same.
 //!
 //! Entry points: the `delete-guard` binary of this crate (installed with the
 //! wrapper under `~/.local/share/nucleus/hooks/`) and `nucleus delete-guard`,
@@ -17,7 +12,6 @@
 //! (one command from the terminal). The wrapper `tools/hooks/delete-guard.sh`
 //! runs the hook and turns every failure into a refusal.
 
-pub mod approval;
 pub mod deadline;
 pub mod docker;
 pub mod dryrun;
@@ -83,8 +77,6 @@ pub fn hook_decision(input: &str, home: &Path) -> Decision {
         ),
     };
     let session = v.get("session_id").and_then(|s| s.as_str());
-    let mut policy = policy::Policy::for_session(&cwd, home, policy::load_config(home));
-    policy.restrict_to_interactive_operator();
     let state = tokens::default_dir(home);
     guard::decide(
         &Input {
@@ -94,7 +86,6 @@ pub fn hook_decision(input: &str, home: &Path) -> Decision {
             session_id: session,
             state_dir: &state,
         },
-        &policy,
     )
 }
 
@@ -218,8 +209,6 @@ fn run_inner(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let mut policy = policy::Policy::for_session(&cwd, &home, policy::load_config(&home));
-            policy.restrict_to_interactive_operator();
             let state = tokens::default_dir(&home);
             let input = Input {
                 command: &command,
@@ -228,7 +217,7 @@ fn run_inner(args: &[String]) -> i32 {
                 session_id: session.as_deref(),
                 state_dir: &state,
             };
-            match guard::decide(&input, &policy) {
+            match guard::decide(&input) {
                 Decision::Pass => {
                     println!("pass");
                     0

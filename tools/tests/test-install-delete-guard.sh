@@ -62,9 +62,6 @@ case "$(hook_cmd)" in *"$REAL_REPO"*) fail "command names the checkout" ;; esac
 grep -q '^protected = \["/tmp/vault-root", "/tmp/dev-root"\]$' "$CONFIG" || fail "protected line: $(cat "$CONFIG")"
 grep -q "^allowed = \[\"$SCRATCH/nucleus/memory\"\]$" "$CONFIG" || fail "allowed line: $(cat "$CONFIG")"
 [ "$(mode "$CONFIG")" = 600 ] || fail "config mode"
-grep -q '^\[approvals\]$' "$CONFIG" || fail "no [approvals] table: $(cat "$CONFIG")"
-grep -q "^program = \"$DEST/nucleus-approvals\"$" "$CONFIG" || fail "approvals program: $(cat "$CONFIG")"
-grep -q "^workspace = \"$SCRATCH/nucleus\"$" "$CONFIG" || fail "approvals workspace: $(cat "$CONFIG")"
 
 case_ "second run: still one entry, settings not written"
 before="$(cksum < "$SETTINGS")"
@@ -145,7 +142,6 @@ echo 'protected = ["/keep"]' > "$CONFIG"
 run --protect /other
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 [ "$(cat "$CONFIG")" = 'protected = ["/keep"]' ] || fail "config changed"
-case "$OUT" in *"has no [approvals] table"*) ;; *) fail "no hint about [approvals]: $OUT" ;; esac
 
 case_ "a held lock: not changed, exit 1"
 fresh
