@@ -487,6 +487,9 @@ fn workspace_filters() -> Vec<String> {
         "/.git",
         "/target/",
         "/generations/",
+        // The system web server's own data (certificates, owned by root and
+        // unreadable to the workspace user). It is not Nucleus state.
+        "/tools/caddy/data/",
         "/memory/restore-in-progress.json",
     ]
     .into_iter()
