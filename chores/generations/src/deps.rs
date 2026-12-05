@@ -207,7 +207,6 @@ pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
     "node",
     "nucleus-dashboard",
     "reminders-tick",
-    "services-check",
     "skill-gap-learner",
     "skill-learner-machine",
     "swarm-clone",

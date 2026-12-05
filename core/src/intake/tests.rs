@@ -196,7 +196,7 @@ async fn the_intake_link_is_reserved_for_intakes_start() {
 
 /// Review C11-11, C11-12: only the operator at his own terminal uses
 /// `nucleus intake`; alerts emitted from the command line start work only
-/// from him (review C13-01: no job is recognized).
+/// from that terminal.
 #[test]
 fn intake_and_alerts_need_the_operators_terminal() {
     use crate::caller::{Caller, Role};

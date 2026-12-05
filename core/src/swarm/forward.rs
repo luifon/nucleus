@@ -262,8 +262,6 @@ pub const TABLE: &[Entry] = &[
     refused("skill-gap-learner", &["promote"], CONTROL_JOB),
     refused("skill-gap-learner", &["forget"], "changes the primary's review record; run it on the primary"),
     local("events", &["list"]),
-    refused("services", &["check"], CONTROL_JOB),
-    local("services", &["show"]),
     // The join with C6: the table of models (`memory/models.db`, shared).
     local("models", &["show"]),
     local("models", &["fallback"]),
@@ -285,7 +283,6 @@ pub const FAMILIES: &[(&str, &str)] = &[
     ("skills", "skill_learner.db"),
     ("agents", "skill_learner.db"),
     ("events", "work.db"),
-    ("services", "services.db"),
     ("models", "models.db"),
 ];
 

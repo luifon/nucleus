@@ -1984,10 +1984,6 @@ pub struct WorkTexts {
     pub intake_changed: String,
     /// The operator declined such a reading, or did not answer in time.
     pub intake_declined: String,
-    /// The service watch's one notice per outage (ADR-049 C13): the service
-    /// is still down after its diagnosing task ended. `{service}`: the
-    /// listed name; `{link}`: the task's or the dashboard's page.
-    pub services_still_down: String,
     /// The line `intake latest` ends the chat session's turn with when it
     /// took a message and answered the operator itself (the session sends
     /// nothing more). Mirrors the issue pipeline's handled line.
@@ -2142,7 +2138,6 @@ impl Default for WorkTexts {
             intake_changed: "That voice note's stored text changed after the question; nothing was started. Send the request again.".into(),
             intake_declined: "Nothing was started.".into(),
             intake_handled: "[handled by intake]".into(),
-            services_still_down: "⚠️ Service {service} is still down after its agent looked at it. {link}".into(),
             run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
             wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
             wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),
@@ -3541,9 +3536,18 @@ pub fn load_vault_sync(workspace_root: &Path) -> Result<(NodesConfig, VaultSyncC
     Ok((partial.nodes, partial.vault_sync))
 }
 
-// Intermediate struct for what we read from nucleus.toml.
+/// Accept the retired service entries in existing configuration files.
+pub(crate) fn ignore_legacy_services<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| eprintln!("warning: ignoring legacy [[service]] entries because the service watch was removed"));
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct TomlConfig {
+    #[serde(default, rename = "service", deserialize_with = "ignore_legacy_services")]
+    _legacy_services: (),
     claude: ClaudeConfig,
     discord: TomlDiscord,
     obsidian: ObsidianConfig,
@@ -4692,6 +4696,13 @@ mod lenient_tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../nucleus.toml.example");
+
+    #[test]
+    fn legacy_services_are_ignored_when_loading_settings() {
+        let text = format!("{EXAMPLE}\n[[service]]\nname = 'old-service'\n[[service]]\ncheck = 'obsolete'\n");
+        let cfg: TomlConfig = toml::from_str(&text).unwrap();
+        assert!(cfg.generations.window().is_ok());
+    }
 
     fn with_new_keys() -> String {
         // Keys a newer build might add, in a nested table and at the top.

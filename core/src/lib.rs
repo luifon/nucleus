@@ -40,7 +40,6 @@ pub mod discord_sdk;
 pub mod health;
 pub mod instance;
 pub mod intake;
-pub mod services;
 pub mod instance_names;
 pub mod work;
 pub mod memory;

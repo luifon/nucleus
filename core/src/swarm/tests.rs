@@ -1999,7 +1999,6 @@ mod s4b {
             ("skills", crate::cmd::skills::command_tree()),
             ("agents", crate::cmd::agents::command_tree()),
             ("events", crate::cmd::events::command_tree()),
-            ("services", crate::cmd::services::command_tree()),
             ("models", crate::cmd::models::command_tree()),
         ];
         for (family, tree) in trees {
@@ -2290,7 +2289,6 @@ mod s6 {
             &["models", "check"],
             &["news-fetcher"],
             &["reminders", "due"],
-            &["services", "check"],
             &["skill-gap-learner", "learn"],
             &["vault-check", "--scheduled"],
             &["work", "tick"],

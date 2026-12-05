@@ -187,8 +187,6 @@ pub const REFS: &[Ref] = &[
     rf("reminders.db", "reminder_channels", "reminder_id", "reminders.db", "reminders"),
     rf("reminders.db", "series_filings", "reminder_id", "reminders.db", "reminders"),
     rf("reminders.db", "reminder_fires", "reminder_id", "reminders.db", "reminders"),
-    rf("services.db", "notices", "outage_id", "services.db", "outages"),
-    rf("services.db", "service_state", "outage_id", "services.db", "outages"),
     Ref { when: Some(("target_kind", "skill")), ..rf("skill_learner.db", "auto_edits", "suggestion_id", "skill_learner.db", "suggestions") },
     Ref { when: Some(("target_kind", "knowledge")), ..rf("skill_learner.db", "auto_edits", "suggestion_id", "skill_learner.db", "knowledge_suggestions") },
     Ref { when: Some(("target_kind", "skill")), ..rf("skill_learner.db", "auto_reviews", "suggestion_id", "skill_learner.db", "suggestions") },
@@ -524,10 +522,6 @@ pub const RULES: &[TableRule] = &[
     r("news.db", "fetcher_runs", Rule::PrimaryWins, "the primary's own runs"),
     r("news.db", "opens", Rule::BothKept, "the operator's opens on either node"),
     r("news.db", "votes", Rule::BothKept, "the operator's votes on either node"),
-    // services.db
-    r("services.db", "service_state", Rule::PrimaryWins, "the watch's current state; the primary's next check sets it"),
-    r("services.db", "outages", Rule::PrimaryWins, "the watch's view, rebuilt by the primary's next checks"),
-    r("services.db", "notices", Rule::PrimaryWins, "notices of the primary's own outages (a notice the returning node sent may be sent again, ADR §2.4)"),
     // venue turns (chat.db for the dashboard, discord.db for Discord)
     r("chat.db", "venue_turns", Rule::PrimaryWins, "turn records of the old primary's own venue sessions"),
     r("discord.db", "venue_turns", Rule::PrimaryWins, "turn records of the old primary's own venue sessions"),

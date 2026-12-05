@@ -41,7 +41,6 @@ Services (run by launchd):
   instance check        outward actions of this instance; refuses a wrong test instance (ADR-049)
   models show           the table of models per level and the latest choice per level (ADR-049)
   intake --words -      give work in your own words; intake show lists arrivals (ADR-049)
-  services check        one pass of the service watch (the services-check job; ADR-049)
   swarm status          this node's role, term and permit; swarm report is the swarm-report job (ADR-049)
 
 Operator tools:
@@ -283,7 +282,6 @@ async fn run_main() -> Result<()> {
             | "instance"
             | "models"
             | "intake"
-            | "services"
             | "swarm"
     ) {
         nucleus_core::init_tracing_stderr();
@@ -349,7 +347,6 @@ async fn run_main() -> Result<()> {
         "instance" => nucleus_core::cmd::instance::run(sub).await,
         "models" => nucleus_core::cmd::models::run(sub).await,
         "intake" => nucleus_core::cmd::intake::run(sub).await,
-        "services" => nucleus_core::cmd::services::run(sub).await,
         "swarm" => nucleus_core::cmd::swarm::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -374,7 +371,6 @@ fn family_tree(name: &str) -> Option<clap::Command> {
         "skills" => nucleus_core::cmd::skills::command_tree(),
         "agents" => nucleus_core::cmd::agents::command_tree(),
         "events" => nucleus_core::cmd::events::command_tree(),
-        "services" => nucleus_core::cmd::services::command_tree(),
         "models" => nucleus_core::cmd::models::command_tree(),
         "skill-gap-learner" => skill_gap_learner::command_tree(),
         _ => return None,

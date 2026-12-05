@@ -288,7 +288,7 @@ history only.
 
 Everything that arrives passes intake: the operator's words on WhatsApp, the
 dashboard and a terminal session; an issue with the configured label in a
-selected repository; an alert, such as a watched service that stopped
+selected repository; an alert, such as an externally monitored service that stopped
 answering; a scheduled job.
 
 - **Rules** assign everything that states its origin: an issue goes to its
@@ -352,8 +352,8 @@ All of these must pass before a merge, and no agent can override them:
 **A merge never changes a folder that a live system runs from.** Nucleus
 merges in its own clone and pushes to the repository's remote. The live
 Nucleus changes only through a generation install (ADR-043), which builds,
-tests itself, watches for a period and installs the previous build again by
-itself if a check fails. For a repository whose host deploys on every push, a
+tests itself, reports any failed checks during a check window. The operator decides
+whether to fix or roll back. For a repository whose host deploys on every push, a
 merge is a deployment; the same gates are its only protection.
 
 ### 3.6 Where the operator starts and follows a run
@@ -363,14 +363,6 @@ issue. All call the same command. The dashboard has a page per run: the plan,
 each item with its node, runner and model, the state of the join, the result.
 WhatsApp gets at most three messages per run: the plan is ready, the run is
 blocked, the run is finished.
-
-### 3.7 Services
-
-A watch list of services. A listed service that stops answering becomes an
-intake event (§3.1). Its engineer gets a task to diagnose it and may do what
-its permission profile allows without root. The operator gets one message only
-if the task ends without the service back. Repairs that need root come later,
-as a separate root program with a fixed list of actions and its own review.
 
 ### 3.8 Where the two halves meet
 

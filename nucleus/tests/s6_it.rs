@@ -208,7 +208,7 @@ fn an_install_on_a_worker_starts_every_job_and_writes_nothing() {
         .filter(|j| j.swarm.as_deref() == Some("control") && !j.keep_alive)
         .map(|j| (j.name.clone(), j.command.clone().unwrap()[1..].to_vec()))
         .collect();
-    assert!(commands.len() >= 9, "{commands:?}");
+    assert_eq!(commands.len(), 8, "{commands:?}");
     let jobs = Jobs { ws: ws.clone(), commands, loaded: Mutex::new(labels.clone()), lines: Mutex::new(vec![]) };
     let before = databases(&ws);
     let writers = jobs.writers(Path::new("/unused")).unwrap();

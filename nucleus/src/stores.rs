@@ -61,10 +61,6 @@ async fn migrate(root: &Path) -> Result<()> {
     // Work may adopt a legacy database under the name Intake now uses.
     store!(core::work::store::SCHEMA, core::work::store::open(root));
     store!(core::intake::store::SCHEMA, core::intake::store::open(root));
-    store!(
-        core::services::store::SCHEMA,
-        core::services::store::open(root)
-    );
     store!(core::models::check::SCHEMA, core::models::check::open(root));
     store!(core::session_index::SCHEMA, core::session_index::open(root));
     store!(core::skill_learner::SCHEMA, core::skill_learner::open(root));

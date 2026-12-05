@@ -66,7 +66,6 @@ fn schema(db: &str) -> Option<&'static crate::migrate::Schema> {
             "intake.db" => &crate::intake::store::SCHEMA,
             "agent_messages.db" => &crate::agent_msg::SCHEMA,
             "chore_state.db" => &crate::chore_state::SCHEMA,
-            "services.db" => &crate::services::store::SCHEMA,
             "models.db" => &crate::models::check::SCHEMA,
             "skill_learner.db" => &crate::skill_learner::SCHEMA,
             "vault_check.db" => &crate::vault::check::SCHEMA,

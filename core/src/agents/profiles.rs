@@ -45,17 +45,6 @@
 //! allowed = ["reply", "task"]  # reply | task; default reply
 //! services = []
 //!
-//! [[service]]                  # the service watch (ADR-049 C13)
-//! name = "some-service"        # a service listed under one profile's `services`
-//! check = "http"               # http | tcp
-//! url = "http://localhost:8080/health"   # http: http or https only
-//! expect_status = 200          # http: default 200
-//! # host = "localhost"         # tcp: host and port
-//! # port = 5432
-//! interval_secs = 60           # default 60 (ruling D13.3)
-//! failures = 3                 # failed checks in a row before an outage (D13.3)
-//! recover = 3                  # passed checks in a row that end an outage
-//! # node = "some-node"         # the node whose daemon runs the diagnosing task (D13.2)
 //! ```
 
 use super::Registry;
@@ -183,11 +172,8 @@ struct PrivateRegistry {
     engineer: Vec<EngineerEntry>,
     #[serde(default)]
     area: Vec<AreaEntry>,
-    /// The watch list (ADR-049 C13, ruling D13.1): read and checked by
-    /// `crate::services::list`, not by the profiles.
-    #[serde(default)]
-    #[allow(dead_code)]
-    service: Vec<toml::Value>,
+    #[serde(default, rename = "service", deserialize_with = "crate::config::ignore_legacy_services")]
+    _legacy_services: (),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -563,7 +549,7 @@ fn build(
             services: vec![],
         });
     }
-    let private = private.unwrap_or(PrivateRegistry { engineer: vec![], area: vec![], service: vec![] });
+    let private = private.unwrap_or(PrivateRegistry { engineer: vec![], area: vec![], _legacy_services: () });
     let mut owners: HashSet<String> = HashSet::new();
     let mut githubs: HashSet<String> = HashSet::new();
     let mut roots: HashSet<String> = HashSet::new();
@@ -1196,6 +1182,12 @@ pub fn archive_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_services_are_ignored_in_the_private_registry() {
+        let registry = parse_registry("[[area]]\nname = 'fixture'\n[[service]]\ncheck = 'obsolete'\n").unwrap();
+        assert_eq!(registry.area[0].name, "fixture");
+    }
 
     pub(crate) fn venue_registry() -> Registry {
         toml::from_str(

@@ -57,7 +57,6 @@ pub const STORES: &[Store] = &[
     shared("memory/models.db"),
     shared("memory/news.db"),
     shared("memory/reminders.db"),
-    shared("memory/services.db"),
     shared("memory/skill_learner.db"),
     shared("memory/tasks.db"),
     shared("memory/vault_check.db"),

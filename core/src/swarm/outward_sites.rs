@@ -140,8 +140,6 @@ pub const SITES: &[Site] = &[
     s("core/src/runner/codex.rs", "Command::new(&program)", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "SESSION_START_MAX" }),
     s("core/src/sandbox/command.rs", "Command::new(&prog)", 1, Local("the command sandbox's probe with a fixed probe command")),
     s("core/src/sandbox/doctor.rs", "Command::new(program)", 1, Local("the sandbox doctor's probes on this machine")),
-    s("core/src/services/check.rs", "TcpStream::connect(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a TCP connect to a watched service (no bytes sent); tailnet and loopback targets are reason (d)" }),
-    s("core/src/services/check.rs", "reqwest::Client::builder(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a GET of a watched service; tailnet and loopback targets are reason (d)" }),
     s("core/src/skill_learner/auto_edit.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh on a text")),
     s("core/src/swarm/forward.rs", "Command::new(&self.exe)", 1, Local("the node daemon starts this binary's `swarm-forwarded` for a forwarded command (S4b); its acts take their own permits")),
     s("core/src/swarm/forward.rs", "Command::new(exe)", 1, OWN_BINARY),

@@ -192,8 +192,8 @@ pub enum ActionKind {
     CloneTransfer,
     /// A read that sends no state (maximum 0: "this node is primary now";
     /// the read keeps its own time limit): git fetch, clone and ls-remote
-    /// of a remote, gh reads, the model list, the service checks, the
-    /// dashboard's probe of its public address.
+    /// of a remote, gh reads, the model list and the dashboard's probe of
+    /// its public address.
     NetworkRead,
     /// The start of a session Nucleus starts (window through the ready
     /// check, or a windowless runner's process).

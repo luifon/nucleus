@@ -176,12 +176,7 @@ impl Caller {
     }
 
     /// Whether this caller may make an alert it emits with `nucleus events
-    /// emit` start work (ADR-049 C11 fix round, review C11-02; C13 fix round,
-    /// review C13-01): the operator at his own terminal only (no Claude
-    /// session in the process tree, no agent message read). The service
-    /// watch's alerts are created by `services::run_once` in its own process,
-    /// not through this check. As ADR-033 says of every caller check: this is
-    /// not isolation.
+    /// emit` start work. This requires the operator at their own terminal.
     pub fn may_start_alert(&self) -> bool {
         self.is_human_terminal()
     }

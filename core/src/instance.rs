@@ -740,9 +740,6 @@ pub struct Inputs {
     /// The command is `node signer` or `node keygen`: the signer rule
     /// applies even with `[nodes] enabled = false` (P2-03).
     pub signer_command: bool,
-    /// The service watch (ADR-049 C13): watched services and those whose
-    /// target is not on localhost; `Err` when the registry cannot be read.
-    pub watch: Result<(usize, usize), String>,
     /// `[swarm] enabled` (ADR-049 S2).
     pub swarm_enabled: bool,
     /// The swarm's warnings ([`swarm_warnings`]), shown, never refusing.
@@ -797,7 +794,6 @@ impl Default for Inputs {
             kind_conflict: None,
             claude_config: None,
             signer_command: false,
-            watch: Ok((0, 0)),
             swarm_enabled: false,
             swarm_warnings: Vec::new(),
             decider_url: Err(String::new()),
@@ -853,7 +849,6 @@ pub fn report(i: &Inputs) -> Report {
         detail: format!("NUCLEUS_NTFY_URL/_TOPIC/_TOKEN {}", if i.ntfy { "all set" } else { "not all set" }),
     });
     actions.push(work_action(i));
-    actions.push(watch_action(i));
     actions.push(low_cost_action(i));
     actions.push(decider_action(i));
     let (eng_state, eng_detail) = match &i.engineer_draft_prs {
@@ -1169,24 +1164,11 @@ fn shared_path_problems(i: &Inputs) -> Vec<String> {
 /// reads no GitHub source (ADR-049 P3; this replaced P2's rule, which also
 /// required `[work] enabled = false`). Anything else with work configured
 /// is ON, as before.
-/// The service watch (ADR-049 C13): in a test instance only targets on
-/// localhost count as allowed.
 fn low_cost_action(i: &Inputs) -> Action {
     let state = if i.low_cost_endpoints.is_empty() {State::Off}
         else if i.test && i.low_cost_endpoints.iter().all(|e|crate::runner::opencode::local_endpoint(e)) {State::Scratch}
         else {State::On};
     Action {name:"Low-cost providers",state,detail: if state == State::Scratch {"every endpoint is on localhost".into()} else if state == State::Off {"no third-runner provider configured".into()} else {"provider calls enabled; a test instance allows only localhost endpoints".into()}}
-}
-
-fn watch_action(i: &Inputs) -> Action {
-    let (state, detail) = match &i.watch {
-        Ok((0, _)) => (State::Off, "no [[service]] in the private registry".to_string()),
-        Ok((n, 0)) if i.test => (State::Scratch, format!("{n} service(s), every target on localhost")),
-        Ok((n, far)) if i.test => (State::On, format!("{n} service(s), {far} with a target not on localhost; a test instance checks only localhost")),
-        Ok((n, _)) => (State::On, format!("{n} service(s) watched")),
-        Err(e) => (State::On, format!("the registry cannot be read ({e})")),
-    };
-    Action { name: "Service watch", state, detail }
 }
 
 /// ADR-049 S2: the decider this instance reports to. A test instance
@@ -1359,7 +1341,6 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         ntfy: settings.ntfy.is_some(),
         work_enabled: settings.work.enabled,
         work_repos: settings.work.repos.len(),
-        watch: crate::services::count_targets(&root).map_err(|e| format!("{e:#}")),
         swarm_enabled: settings.swarm.enabled,
         swarm_warnings: swarm_warnings(&root, &settings.swarm),
         decider_url: crate::swarm::report::decider_url(&root, settings.instance.test).map_err(|e| format!("{e:#}")),

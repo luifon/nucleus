@@ -424,10 +424,6 @@ async fn create_task(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow,
     if kind == Kind::Reply {
         pt.worker = crate::tasks::WorkerProfile::ReadOnly;
     }
-    let node = match (Origin::parse(&a.origin), a.service.as_deref()) {
-        (Some(Origin::Alert), Some(service)) if a.source == crate::services::SOURCE => crate::services::node_of(ctx.work, service).await,
-        _ => None,
-    };
     let (origin, requested_by) = match Origin::parse(&a.origin) {
         Some(Origin::Words) => ("cli", "operator"),
         _ => ("cli", "pipeline"),
@@ -446,11 +442,8 @@ async fn create_task(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow,
             workdir: Some(pt.workdir),
             profile: pt.worker,
             agent: Some(pt.agent),
-            host_pin: node.clone(),
-            // The diagnosing task of a watched service runs on the node
-            // that hosts it (ruling D13.2); other intake tasks on the
-            // control plane.
-            requirements: crate::node::placement::Requirements { control_plane: node.is_none(), ..Default::default() },
+            host_pin: None,
+            requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
         },
         &task_target(a.id),
     )

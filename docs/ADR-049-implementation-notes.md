@@ -977,7 +977,7 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
   after the snapshot from a saved `run_messages` into a restored
   `item_messages` (test
   `a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename`).
-  An automatic rollback does not run this code, see "Where behaviour can
+  A rollback requested during a check window does not run this code, see "Where behaviour can
   differ".
 - CLAUDE.md Rule 14 gets one line that says what is a run in the code and
   what still says item. ADR-036: the table and column names in its text
@@ -1026,7 +1026,7 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
   dashboard action).
 - **A rollback to a build before version 16** needs the database snapshot
   of that build (ADR-043 restores it); the old code cannot read a version-16
-  database. An automatic rollback runs in the rollback target's executable
+  database. A rollback requested during a check window runs in the rollback target's executable
   (install copies it to the supervisor location). For a target before this
   migration, that executable's restore rule knows only `item_messages` and
   finds no such table in the saved database, so it does not carry the
@@ -4784,8 +4784,7 @@ refused at start (ADR-036), so the texts are in `[work.texts]`.
 
 - `[intake.texts]`: impossible, see above.
 - The alert rule needs to know which profile owns a service; the plan
-  gives no such list before C13. The registry's `services` field is it;
-  C13 may move it.
+  uses the registry's `services` ownership field.
 - An engineer's `task` kind has no session that fits (an engineer changes
   a repository only through a run); load refuses it.
 
@@ -5774,11 +5773,7 @@ arrival is stored `unassigned` with a named reason and nothing starts:
 
 1. its emitter may make it start work (`Caller::may_start_alert`, decided by
    `core/src/caller.rs` from the process tree at `nucleus events emit`, as
-   for the tasks CLI): the operator at his own terminal (no Claude session
-   in the process tree, no agent message read), or one of Nucleus's own jobs
-   listed in `caller::ALERT_JOBS` (empty until the service watch adds its
-   job). Never a chat session, a worker, another Nucleus session or a turn
-   that read an agent message. The answer is stored on the arrival
+   for the tasks CLI): the operator at their own terminal. The answer is stored on the arrival
    (`may_start`);
 2. the service id is in the registry's `services` of a profile;
 3. that profile's `allowed` list contains the kind the rule starts (`task`
@@ -5877,8 +5872,7 @@ its oldest row); intake.db migration 2 (the tables rebuilt for the state
 
 ### Changes for a live instance
 
-- An alert emitted by a script or a session now starts nothing (only the
-  operator's terminal may, until the service watch's job is listed); its
+- An alert can start work when emitted from the operator's own terminal. Its
   owner's `allowed` must contain `task` (areas) or `reply` (engineers).
 - A run the model read from words always waits for plan approval.
 - `nucleus intake show` and `--words` refuse every caller but the
@@ -6010,111 +6004,6 @@ the stored row only, one run, one code-owned outbound line with the link),
 - The dashboard API and web are deployed together (new route and field).
 - `intake_started_run` and `intake_started_task` gained `{link}`; an
   operator override without it keeps working, without the link.
-
-## Package C13: the service watch
-
-Rulings D13.1 (the list in the private registry), D13.2 (the diagnosing
-task on the node that hosts the service), D13.3 (3 failed checks 60 s
-apart).
-
-### The list
-
-`[[service]]` entries in `.nucleus/agents/registry.toml`, read through the
-registry's recorded hash like the profiles (`services::list`); the format
-is in the module comment of `core/src/agents/profiles.rs` with invented
-names and localhost. Per service: `name` (kebab-case, listed under exactly
-one profile's `services`: its owner), `check` (`http` with `url` and
-`expect_status`, default 200; or `tcp` with `host` and `port`),
-`interval_secs` (default 60), `failures` (default 3), `recover` (default 3),
-`node` (D13.2). Only http and https URLs; a URL with user information is
-refused at load. No host, address or service name is in a committed file.
-
-### The check (`core/src/services/check.rs`)
-
-Nucleus code with a fixed behaviour, run by the `services-check` job as the
-job's user, in no session:
-
-- `http`: one GET of the listed URL with a 10 s limit; no redirect is
-  followed (the status is the answer, so no other host is reached); no
-  credentials (no cookies, no authorization header, no user information);
-  no body; no proxy; at most 2 048 bytes of the response read. Passes when
-  the status is the expected one.
-- `tcp`: one connection to the listed host and port, closed at once; passes
-  when it is accepted within 10 s.
-
-A check can reach anything the machine can reach: the list is written by
-the operator, and that is the control. A test instance checks only targets
-on localhost (`localhost` or a loopback address), refused by code before
-any connection (`services::check_allowed`). The result (a body, an error)
-is outside text: at most 1 000 characters, control characters removed.
-
-### Outages and the notice
-
-`memory/services.db` (`services::store`, one writer; registered in
-`nucleus/src/schemas.rs`): per service its failures and passes in a row and
-its open outage. An outage opens at `failures` failed checks in a row and
-ends at `recover` passed checks in a row, so a service that goes up and
-down inside an outage stays one outage: one alert and at most one message
-per problem (the operator's rule). When an outage opens, the job emits one
-event (`source = watch`, `kind = alert`, project = the service, a
-code-owned title, the check's result as the body) into intake. The job is
-in `caller::ALERT_JOBS` (`services-check`): it is identified from the
-process tree as a detached process whose start environment holds
-`NUCLEUS_JOB = services-check` (set by its unit, the generator's new
-`job_env` key), so its alerts may start work; the rule gives the owner one
-task (its profile's permission; a task never runs as root). The task's
-brief is code-built from the list entry (operator-written) with the check's
-result as data inside the fence. On the node that hosts the service when
-the entry names one (D13.2: `host_pin`); otherwise on the control plane.
-
-When that task ends (or when the arrival starts no task), the job checks the
-service again: still down, one code-owned notice through the outbound queue
-(`services_still_down`: the listed name and the task's dashboard link),
-claimed once per outage by the unique index on `notices.outage_id`; back,
-no message, history only. Nothing from the check's response or the task's
-answer is in the notice.
-
-### The job
-
-`services-check` in `tools/jobs.toml`: `roles = ["control"]`, the marking
-every control job has (no separate primary marking exists yet; the takeover
-half gates control jobs by role), every 60 s, `job_env = true`; the launchd
-and systemd templates are generated.
-
-### Instance check
-
-Row "Service watch": off without services; on a test instance "scratch"
-when every target is on localhost, otherwise ON (a test instance does not
-start with an ON row).
-
-### Tests
-
-`services::tests::the_list_is_checked_against_the_profiles_and_the_rules`,
-`a_test_instance_checks_only_localhost`,
-`the_http_check_sends_one_plain_get_follows_no_redirect_and_reads_a_bounded_body`,
-`an_outage_opens_after_failures_ends_after_passes_and_has_one_notice`,
-`the_watch_job_may_start_work_and_others_may_not`,
-`the_instance_row_allows_only_localhost_in_a_test_instance`;
-`work::pipeline::tests::intake::a_service_that_stops_answering_gives_one_task_and_at_most_one_notice_per_outage`
-(the acceptance with a local HTTP server).
-
-### Where the plan was wrong or silent
-
-- The plan's list fields include an owner profile; C11 already records
-  ownership as a profile's `services`, so the entry has no `owner` key and
-  load requires exactly one profile to list the name.
-- The plan has no rule for a service that goes up and down; `recover`
-  passes in a row end an outage.
-- When the alert starts no task (no owner, a kind not allowed), the job
-  treats the diagnosis as ended and the notice follows the same rule.
-
-### Changes for a live instance
-
-- Install the new job (`services-check`) with the install script; it does
-  nothing without `[[service]]` entries.
-- `[[service]]` entries go into the private registry; record the registry
-  again (`nucleus agents trust …`, as after any hand edit).
-- services.db is created at the first pass.
 
 ## Package C3, fix round
 
@@ -6491,7 +6380,7 @@ user.
 ### The reporter
 
 `nucleus swarm report`, the job `swarm-report` in `tools/jobs.toml`
-(resident, `roles = ["control", "node"]`, the same role marking as C13's
+(resident, `roles = ["control", "node"]`, the control role marking for this
 job; generated launchd and systemd templates; `swarm` added to the node
 role's gate commands). Every `report_every` (5 s): the self-check, one signed
 report about this node only (its name from `[nodes] name`), the answer
@@ -6584,7 +6473,7 @@ With `[swarm] enabled = false`: none. The new job `swarm-report` is installed
 by the install scripts on every role and stays idle; the ticks write no
 record (the folder does not exist).
 
-## Packages C12 and C13, fix round
+## Package C12, fix round
 
 The review of 3678c1ec, ce10d5f7 and fa712c0e (4 high, 2 medium, 7 low;
 three surviving mutations). Every finding was confirmed against the code;
@@ -6652,22 +6541,6 @@ local process can call today:
   `/news/api/vote`, `/open`, `/usage/api/refresh`, `/chat/api/chats`
   (create), `/chat/api/chats/{id}` (delete), `/chat/api/chats/{id}/messages`.
 
-### C13-01 (high): the watch's alerts
-
-No caller identity is used for the watch. `nucleus services check` runs the
-checks in its own process and records each outage and its event through
-`services::run_once` (no `may_start` parameter: an event of source `watch`
-is created only there, from a check it ran itself that failed).
-`caller::ALERT_JOBS` and `ENV_JOB` are removed and `NUCLEUS_JOB` is read
-nowhere; the units generator's `job_env` key and the job's `job_env = true`
-are removed and the templates regenerated. `nucleus events emit` refuses the
-source `watch` for every caller, and its alerts start work only from the
-operator's own terminal (`Caller::may_start_alert` = `is_human_terminal`). A
-process that runs `nucleus services check` by hand causes only real checks
-of the listed services. Test:
-`no_caller_may_start_work_with_an_alert_but_the_operators_terminal` (with
-`NUCLEUS_JOB=services-check` set) and `events_emit_refuses_the_watch_source`.
-
 ### C3F-01 (high): the runner sandbox on macOS, loopback services
 
 (a) On macOS a windowless runner task (Codex) is refused with
@@ -6727,23 +6600,12 @@ session that wants a scheduled agent task asks him. `text_by` is always
 directly is outside what these checks cover (ADR-033). Test:
 `only_the_operators_terminal_adds_an_agent_fire`.
 
-### C13-02 (medium): an outage without its event
-
-Each pass of `services check` records the event of every unchecked outage
-that has no arrival (an error or a crash between the outage's commit and
-its event); the event and the arrival are unique by `(source, external
-id)`, so this happens exactly once. Test:
-`an_outage_without_its_event_gets_it_at_the_next_pass_once` (the outage
-committed directly, then four passes: one event, one arrival, one task).
-
 ### Low findings
 
 - C12-04: the intake tick looks at the rows `intake latest` claimed in the
   last hour; a claim without its arrival gets one, unread (the tick has no
   model), and the operator gets `intake_retry` once. Test:
   `a_claimed_row_without_its_arrival_is_answered_by_the_next_tick`.
-- C13-03: the outage's event reference has a random part
-  (`watch:<name>:<n>:<uuid>`), and `events emit` refuses the source.
 - C3F-02: a lead or reviewer run (not the code profile with tools) gets a
   read-only checkout: Linux `--ro-bind`, macOS a read rule only.
 - C3F-03: the readable program folder is refused when it is `/`, the home
@@ -6788,8 +6650,6 @@ cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_
   to local TCP services.
 - `POST /work/api/start` needs the browser's operator unlock.
 - `reminders add --agent` only from the operator's terminal.
-- The `services-check` units no longer set `NUCLEUS_JOB` (regenerate and
-  reinstall the units).
 
 ## Package C8: the record of skill use
 
@@ -7890,7 +7750,7 @@ one owner of `memory/models.db`), `core/src/cmd/models.rs`
   deploy move lists only machine-local files (`LOCAL_FILES`), so models.db
   moves with the control plane as usage.db does.
 - **The job.** `models-check` in `tools/jobs.toml`, daily 06:20, `roles =
-  ["control"]` (the key C13's job uses on the main branch; this branch has
+  ["control"]` (the existing key on the main branch; this branch has
   the `roles` key already), templates generated by `nucleus deploy units
   write`.
 - **Changes for a live instance.** A new database `memory/models.db`
@@ -8469,7 +8329,6 @@ worker) and keeps its own time limit. Each read and why it sends no state:
 | `gh api` with `-X GET`, or with no method and no fields (gh sends GET) | a GET of the REST API |
 | `gh api graphql` whose every `query=` is a `query` (no `mutation`) | a GraphQL query reads |
 | the model list reader (`models::check::fetch`) | a GET of a public page |
-| the service watch's checks of a target that is not loopback or tailnet | a GET of a health route, or a TCP connect that sends no bytes |
 | the dashboard's probe of its own public address | a GET of `/api/health` |
 | an approved reminder condition and fallback command | a check whose output Nucleus reads (ADR-041 M7 approves each command) |
 
@@ -8558,8 +8417,6 @@ peers for health.
 | `cmd::broker` login request | the login broker, which logs into a site | yes | `act_max` |
 | `cmd::broker` continued login (the operator's held step) | the broker | yes, maximum 0 | held step not counted |
 | `models::check::fetch` | a provider's public page | read | 20 s (own) |
-| `services::check` (public target) | a watched service | read | 10 s (own) |
-| `services::check` (loopback or tailnet target) | a tailnet peer | no | (d) |
 | dashboard probe of its public address | the tunnel | read | 5 s (own) |
 | reminder condition and fallback commands | (an approved command) | read | own limit |
 | `swarm::report` request and internet probe | the decider; one public address | no | (a) |
@@ -8597,7 +8454,6 @@ API on 127.0.0.1, `claude --version`, the sandbox probes.
 - Usage guard: a probe that cannot start is not recorded.
 - Second reviews (learned skills, the independent reviewer): not decided
   this run, nothing recorded.
-- Service watch: a check that waits records nothing.
 - `nucleus` commands and jobs: a wait is printed and the process exits 0.
 - WhatsApp bot: a send that waits goes back to pending with its id and no
   attempt (the link-down rule); a chat payload stays first in the queue
@@ -9090,7 +8946,7 @@ WhatsApp package has none.
 - **shared** (the primary writes them; package S5 clones them; read-only
   on a worker): `agent_messages.db`, `chat.db`, `chore_state.db`,
   `discord.db`, `documents.db`, `gmail.db`, `intake.db`, `jobs.db`,
-  `news.db`, `reminders.db`, `services.db`, `skill_learner.db`, `tasks.db`,
+  `news.db`, `reminders.db`, `skill_learner.db`, `tasks.db`,
   `vault_check.db`, `whatsapp.db`, `work.db`.
 - **per machine** (each node writes its own; never cloned), with the reason
   in the list: `approvals.db` and `reminder-commands.db` (MACs under this
@@ -9154,14 +9010,14 @@ the primary.
 `swarm::shared::refuse_writing_command`, called in `nucleus/src/main.rs`
 after the restore gate and the instance gate: on a node that may not write,
 a command of a family that writes a shared database (`reminders`, `tasks`,
-`work`, `intake`, `skills`, `agents`, `events`, `services`) is refused at
+`work`, `intake`, `skills`, `agents`, `events`) is refused at
 start with `NotPrimary` ("this node is a worker; the primary is <name>"),
 except its reading subcommands (`reminders list|show|history`, `tasks
 list|status|output`, `work list|show`, `intake show|latest`, `events list`,
-`services show`, and any `<family> <noun> list|show|status|history`). One
+and any `<family> <noun> list|show|status|history`). One
 function and one error type; package S4b replaced it with
 `swarm::forward::at_start` (see "Package S4b: commands on a worker"). The
-control jobs' commands (`reminders due`, `work tick`, `services check`) are
+control jobs' commands (`reminders due`, `work tick`) are
 refused the same way on a worker until package S6 makes them exit 0.
 
 ### Tests
@@ -9777,7 +9633,6 @@ drift test (`units check`) covers it. The `roles` key stays until S8.
 | nucleus-dashboard | every-node | D-S7.1's recommendation: the dashboard runs on every node, read-only on a worker with a link to the primary (S7) |
 | reminders-tick | control | delivers reminders and writes reminders.db |
 | work-tick | control | intake and the work pipeline (work.db, GitHub) |
-| services-check | control | the service watch writes services.db and files alerts |
 | distiller | control | writes the diary, the vault and T2 memory once per day |
 | skill-gap-learner | control | writes skill_learner.db (suggestions) |
 | gmail-metabolism | control | acts on mail |
@@ -9827,7 +9682,6 @@ for the main builder to verify when it takes this branch in:
 - `work tick`: each run's step (each lead turn, each builder start, the
   reviewer, the push, the PR creation, the issue comment, each PR state
   read) and each intake interpretation.
-- `services check`: each probe's alert and each alert event it files.
 - `distiller`: each session's distillation and each vault or memory write.
 - `skill-gap-learner learn`: each review session and each suggestion filed.
 - `gmail-metabolism`: each mail action (move, label, delete, send).
@@ -10096,9 +9950,6 @@ message and fires no reminder.
 | news.db | `fetcher_runs` | primary wins | the primary's own runs |
 | news.db | `opens` | both kept | the operator's opens on either node |
 | news.db | `votes` | both kept | the operator's votes on either node |
-| services.db | `service_state` | primary wins | the watch's current state; the primary's next check sets it |
-| services.db | `outages` | primary wins | the watch's view, rebuilt by the primary's next checks |
-| services.db | `notices` | primary wins | notices of the primary's own outages (a notice the returning node sent may be sent again, ADR §2.4) |
 | chat.db | `venue_turns` | primary wins | turn records of the old primary's own venue sessions |
 | discord.db | `venue_turns` | primary wins | turn records of the old primary's own venue sessions |
 | skill_learner.db | `suggestions` | both kept, a changed row to the agent | a suggestion waiting for the operator: one only the returning node filed is added; a status the operator changed on the returning node (accepted, rejected) is two versions of one row, for the agent |
@@ -10326,7 +10177,6 @@ both checks always allow.
 | reminders due | each reminder (its condition, channel sends, skill-fire, fallback; each send also takes its own permit) | `a_tick_whose_permit_ends_stops_before_its_next_reminder` |
 | work tick | polling and admission, intake, mirror maintenance, each step of each run | `a_tick_whose_permit_ends_stops_before_the_run_steps` |
 | work tick: intake | each arrival's interpretation and each start | `a_pass_whose_permit_ends_stops_before_its_next_arrival` |
-| services check | each check with its alert, each repaired event, each notice | `a_pass_whose_permit_ends_stops_before_its_next_check` |
 | distiller | each metabolism window, each contemplation part (ask with its vault and memory writes) | `a_pass_whose_permit_ends_stops_before_its_next_unit` |
 | skill-gap-learner learn | each review (one part of one session and its suggestions), each promotion, the gap review, the knowledge reviews, the decision of learned changes | `a_pass_whose_permit_ends_stops_before_its_next_review` |
 | gmail-metabolism | the sweep session, each killlist promotion, the watermark, the digest | `a_pass_whose_permit_ends_stops_before_its_next_unit` |
@@ -10522,11 +10372,9 @@ decision (same boot, the act still fits) and gets the Rust loader's check of
 the settings from `nucleus swarm clock --workspace`; the Rust gate refuses
 settings the loader's checks refuse. L-2 a fallback or an alert that waits
 withdraws the channel's attempt and records no alert. L-3 `tmux new-window`
-has `kill_on_drop`. L-4 `gh_is_read` fixed. L-6 a name counts as a tailnet
-peer only under `NUCLEUS_TAILNET_SUFFIX` (`.env`); without it only tailnet
-addresses and loopback. L-7 the device epoch file holds the number and its
-MAC under the device key and is written with the key; a missing, unsigned or
-forged file refuses every device cookie until the next unlock writes a new
+has `kill_on_drop`. L-4 `gh_is_read` fixed. L-7 the device epoch file holds
+the number and its MAC under the device key and is written with the key; a
+missing, unsigned or forged file refuses every device cookie until the next unlock writes a new
 epoch. **L-5 not fixed:** a unit's decisions are written in transactions and
 its outward acts take their own permits; a hard limit on a unit would end it
 between two writes. It stays as the review states it.
@@ -10555,8 +10403,7 @@ Changes for a live instance: every session's `--settings` gains
 `permissions.deny` read rules for the secret folders; the device epoch file
 changes format, so the first dashboard visit after the update needs one
 unlock; `nucleus.toml` with `promise_for` above `validity` is refused at
-load; set `NUCLEUS_TAILNET_SUFFIX` in `.env` for service checks of tailnet
-names to run on a worker.
+load.
 
 ## Package S6, fix round
 
