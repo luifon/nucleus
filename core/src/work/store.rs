@@ -578,9 +578,7 @@ DROP TABLE confirmations;
 ALTER TABLE confirmations_v13 RENAME TO confirmations;
 CREATE INDEX idx_confirmations_scope ON confirmations(scope, state, id)";
 
-/// When the pipeline pushed an item's branch, opened its draft pull request
-/// and posted its issue comment (ADR-044): the action list and the check of
-/// statements in replies read these.
+/// Historical action timestamps retained for existing migration ledgers.
 const SCHEMA_V14: &str = "
 ALTER TABLE items ADD COLUMN pushed_at TEXT;
 ALTER TABLE items ADD COLUMN pr_opened_at TEXT;

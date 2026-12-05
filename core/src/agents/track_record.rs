@@ -266,10 +266,9 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                 };
                 match pool {
                     Some(p) => match crate::venue_turns::counts(p, &ts_days_ago(30)).await {
-                        Ok((turns, failed, notes)) => {
+                        Ok((turns, failed)) => {
                             t.turns = Some(turns);
                             t.failed_turns = Some(failed);
-                            t.warning_notes = Some(notes);
                         }
                         Err(e) => t.not_counted.push(format!("turns: the {} venue's turn records could not be read ({e:#})", profile.name)),
                     },
@@ -546,10 +545,10 @@ mod tests {
         .await;
         let discord = open("discord.db").await;
         sqlx::raw_sql(crate::venue_turns::TABLE_SQL).execute(&discord).await.unwrap();
-        crate::venue_turns::record(&discord, &crate::timestamp::now(), true, false).await.unwrap();
-        crate::venue_turns::record(&discord, &crate::timestamp::now(), false, false).await.unwrap();
-        crate::venue_turns::record(&discord, &crate::timestamp::now(), true, true).await.unwrap();
-        crate::venue_turns::record(&discord, "2020-01-01T00:00:00Z", true, true).await.unwrap();
+        crate::venue_turns::record(&discord, &crate::timestamp::now(), true).await.unwrap();
+        crate::venue_turns::record(&discord, &crate::timestamp::now(), false).await.unwrap();
+        crate::venue_turns::record(&discord, &crate::timestamp::now(), true).await.unwrap();
+        crate::venue_turns::record(&discord, "2020-01-01T00:00:00Z", true).await.unwrap();
         Sources {
             usage: Some(usage),
             work: Some(work),
@@ -579,7 +578,7 @@ mod tests {
         let venue = compute(d.path(), &src, &cfg, &profile("whatsapp", ProfileKind::Venue, "whatsapp")).await;
         assert_eq!((venue.turns, venue.failed_turns, venue.warning_notes), (Some(3), Some(1), Some(1)));
         let discord = compute(d.path(), &src, &cfg, &profile("discord", ProfileKind::Venue, "discord")).await;
-        assert_eq!((discord.turns, discord.failed_turns, discord.warning_notes), (Some(3), Some(1), Some(1)), "{:?}", discord.not_counted);
+        assert_eq!((discord.turns, discord.failed_turns, discord.warning_notes), (Some(3), Some(1), None), "{:?}", discord.not_counted);
         let chat = compute(d.path(), &src, &cfg, &profile("chat", ProfileKind::Venue, "chat")).await;
         assert_eq!(chat.turns, None);
         assert!(chat.not_counted.iter().any(|n| n.contains("chat venue has no turn records")));

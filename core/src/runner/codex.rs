@@ -374,13 +374,12 @@ impl AgentRun for CodexRun {
                 return Err(e);
             }
         }
-        let started_at = chrono::Utc::now();
         if let Some(mut stdin) = child.stdin.take() {
             // A write error shows as the process's own failure at turn end.
             let _ = stdin.write_all(stdin_text(self.system.as_deref(), prompt).as_bytes()).await;
         }
         self.state = State::Running(child);
-        Ok(TurnMark { offset: 0, started_at })
+        Ok(TurnMark { offset: 0 })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
         let State::Running(mut child) = std::mem::replace(&mut self.state, State::Ended) else {

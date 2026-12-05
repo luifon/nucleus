@@ -51,7 +51,6 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "wa_socket.ts|makeWASocket(": {count:1,class:{gated:['await gate(maxMs,"wa-connect")','grant.deadlineMs','setTimeout(']}},
   "wa_socket.ts|makeSocket(": {count:1,class:{receiveOnly:['await connectionRole(ws,clock)!=="worker"','silenceReceiveOnly(sock)','whatsappKeepaliveForMs','keys:{get:state.keys.get,set:async()=>{}}']}},
   "chat_engine.ts|spawn(": { count: 2, class: { local: "Session.spawn: the session's start takes its permit in claude_session.ts launchWindow" } },
-  "checked_output.ts|execFile(": { count: 1, class: OWN_BINARY },
   'claude_session.ts|"new-window"': { count: 1, class: { gated: ["requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS)", "permit.maxMs"] } },
   "claude_session.ts|promisify(exec)": { count: 1, class: { local: "tmux has-session/new-session on this machine" } },
   "claude_session.ts|spawn(": { count: 2, class: { local: "tmux on this machine; Session.spawn's window is gated in launchWindow" } },

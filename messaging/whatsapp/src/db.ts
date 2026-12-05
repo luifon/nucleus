@@ -322,12 +322,6 @@ export class ChatSessionStore {
       ["reply_status", "reply_status TEXT"],
       ["reply_outbound_id", "reply_outbound_id INTEGER"],
       ["reply_error", "reply_error TEXT"],
-      // ADR-044: code-written note lines the producer attached (a task
-      // result's notes); the engine adds them below the session's reply.
-      ["reply_notes", "reply_notes TEXT"],
-      // ADR-044: when the checked work started (a task's start); the
-      // reply's own statements are checked from then.
-      ["reply_check_since", "reply_check_since TEXT"],
     ]);
     addColumnsIfMissing(this.db, "chat_inbound", [
       // The complete message text; text_preview stays the short form the

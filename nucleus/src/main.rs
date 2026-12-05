@@ -58,7 +58,6 @@ Operator tools:
   events <sub>          report and list pipeline events (emit|list)
   operator-auth <sub>   dashboard operator authentication
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
-  actions <sub>         Nucleus's own actions from its stores (list|check)
   engineers <sub>       per-repository engineers (list|add|resolve|show|ask|publish|output)
   areas <sub>           area agents (list|run)
   agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
@@ -271,7 +270,6 @@ async fn run_main() -> Result<()> {
             | "events"
             | "skills"
             | "operator-auth"
-            | "actions"
             | "generations"
             | "rollback"
             | "self-test"
@@ -332,7 +330,6 @@ async fn run_main() -> Result<()> {
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
         "operator-auth" => nucleus_core::cmd::operator_auth::run(sub).await,
-        "actions" => nucleus_core::cmd::actions::run(sub).await,
         "generations" => generations::run(sub).await,
         "rollback" => generations::run_rollback(sub).await,
         "self-test" => generations::run_self_test(sub, schemas::ALL).await,

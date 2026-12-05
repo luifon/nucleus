@@ -2935,7 +2935,7 @@ pub(super) async fn post_issue_comment(ctx: &Ctx, run: &Run, ev: &Event, url: &s
         }
     };
     Ok(Some(Commented {
-        set: vec![("comment_state", "posted".into()), ("comment_url", Val::Text(posted)), ("comment_posted_at", crate::timestamp::now().into())],
+        set: vec![("comment_state", "posted".into()), ("comment_url", Val::Text(posted))],
         note: fill_run(&ctx.cfg.texts.comment_posted, &vars, &[("ref", &event_ref(ev))]),
     }))
 }

@@ -115,8 +115,7 @@ impl Handler {
         Some((false, cleaned))
     }
 
-    /// One turn. Returns whether code added ADR-044 notes to the reply.
-    async fn process(&self, http: Arc<Http>, job: Job) -> Result<bool> {
+    async fn process(&self, http: Arc<Http>, job: Job) -> Result<()> {
         // One typing indicator (it shows for a few seconds), through the
         // gate; a refusal shows none.
         let _ = post(&self.workspace_root, job.channel_id.broadcast_typing(&http)).await;
@@ -148,26 +147,8 @@ impl Handler {
         )
         .await?;
 
-        let mut noted = false;
-        let reply = if result.reply.trim().is_empty() {
-            "(no response)".to_string()
-        } else {
-            // ADR-044: code adds its notes (tool failures the reply does not
-            // mention, action statements no store confirms) before it is sent.
-            nucleus_core::checked_output::check_reply(
-                &self.workspace_root,
-                &self.settings.checked_output,
-                &nucleus_core::checked_output::ListScope::Operator,
-                &result.reply,
-                &result.tool_failures,
-                result.turn_started,
-            )
-            .await
-        };
-        if reply != result.reply && !result.reply.trim().is_empty() {
-            noted = true;
-        }
-        send_chunked(&self.workspace_root, &http, job.channel_id, &reply).await?;
+        let reply = if result.reply.trim().is_empty() { "(no response)" } else { &result.reply };
+        send_chunked(&self.workspace_root, &http, job.channel_id, reply).await?;
 
         // Diary auto-append.
         let summary = format!(
@@ -184,7 +165,7 @@ impl Handler {
             &summary,
             diary::Tag::Observation,
         );
-        Ok(noted)
+        Ok(())
     }
 }
 
@@ -291,11 +272,7 @@ impl EventHandler for Handler {
         let started = chrono::Utc::now().to_rfc3339();
         let result = self.process(http.clone(), job).await;
         // ADR-042 §8: the turn's record for the track record.
-        let (ok, noted) = match &result {
-            Ok(n) => (true, *n),
-            Err(_) => (false, false),
-        };
-        if let Err(e) = nucleus_core::venue_turns::record(&self.pool, &started, ok, noted).await {
+        if let Err(e) = nucleus_core::venue_turns::record(&self.pool, &started, result.is_ok()).await {
             tracing::warn!(error = ?e, "discord: recording the turn failed");
         }
         match result {
@@ -593,7 +570,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         let sessions = sessions.clone();
         let db_pool = pool.clone();
         let root = workspace_root.clone();
-        let checked = settings.checked_output.clone();
         tokio::spawn(async move {
             loop {
                 let _lock = nucleus_core::compaction_lock::wait_for_daily_compaction(&root, AGENT_NAME).await;
@@ -609,7 +585,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                         AGENT_NAME,
                         stored,
                         nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET,
-                        nucleus_core::checked_output::operator_action_list(&root, &checked).await.as_deref(),
                     )
                     .await;
                 tracing::info!(

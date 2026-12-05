@@ -40,18 +40,6 @@ export interface BotTexts {
   /** Appended when the secret filter redacted values: {count} */
   secretsWithheld: string;
 
-  // ── checked output (ADR-044), added below a reply ──
-  /** A tool failure the reply does not mention: {tool} */
-  stepFailed: string;
-  /** A statement about a recorded action no store row confirms: {action} */
-  actionNotFound: string;
-  /** A statement about an action kind no store records: {action} */
-  actionNotCheckable: string;
-  /** The statement check could not run: {error} */
-  actionCheckFailed: string;
-  /** How the notes name each action kind ([whatsapp.texts.action_labels]). */
-  actionLabels: Record<string, string>;
-
   // ── documents and document jobs (ADR-013/018) ──
   /** {mb} {cap} */
   fileTooLarge: string;
@@ -152,24 +140,6 @@ export const DEFAULT_TEXTS: BotTexts = {
   transcriptionFailed: "⚠️ I could not transcribe the voice memo: {error}",
   secretsWithheld: "({count} value(s) withheld by the secret filter)",
 
-  stepFailed: "⚠️ A step failed: {tool}",
-  actionNotFound: "⚠️ Not found in the records: {action}",
-  actionNotCheckable: "ℹ️ Not checkable: {action}",
-  actionCheckFailed: "⚠️ The statements about actions in this reply were not checked: {error}",
-  actionLabels: {
-    whatsapp_message: "a WhatsApp message sent",
-    reminder_scheduled: "a reminder scheduled",
-    reminder_fired: "a reminder fired",
-    reminder_cancelled: "a reminder cancelled",
-    task_started: "a task started",
-    task_finished: "a task finished",
-    task_delivered: "a task result delivered",
-    push: "a push",
-    draft_pr: "a draft pull request",
-    issue_comment: "an issue comment",
-    discord_message: "a Discord message sent",
-  },
-
   fileTooLarge: "That file is about {mb} MB, over the {cap} MB library limit; not archived.",
   downloadFailed: "⚠️ I could not download that file: {error}",
   archiveFailed: "⚠️ I could not archive that file: {error}",
@@ -215,7 +185,6 @@ export function textsFrom(table: Record<string, unknown>): BotTexts {
   const out: BotTexts = {
     ...DEFAULT_TEXTS,
     infraReasons: { ...DEFAULT_TEXTS.infraReasons },
-    actionLabels: { ...DEFAULT_TEXTS.actionLabels },
   };
   for (const [k, v] of Object.entries(table ?? {})) {
     if (k === "infra_reasons" && v && typeof v === "object") {
@@ -224,14 +193,8 @@ export function textsFrom(table: Record<string, unknown>): BotTexts {
       }
       continue;
     }
-    if (k === "action_labels" && v && typeof v === "object") {
-      for (const [lk, lv] of Object.entries(v as Record<string, unknown>)) {
-        if (lk in DEFAULT_TEXTS.actionLabels && typeof lv === "string" && lv.trim()) out.actionLabels[lk] = lv;
-      }
-      continue;
-    }
     const key = camel(k) as keyof BotTexts;
-    if (key in DEFAULT_TEXTS && key !== "infraReasons" && key !== "actionLabels" && typeof v === "string" && v.trim()) {
+    if (key in DEFAULT_TEXTS && key !== "infraReasons" && typeof v === "string" && v.trim()) {
       (out as unknown as Record<string, string>)[key] = v;
     }
   }

@@ -389,12 +389,12 @@ async fn import_owned_claim(pool: &SqlitePool, node: &str, record: &OwnedTask, l
     let mut settled = false;
     if status.is_terminal() {
         let updated = sqlx::query(
-            "UPDATE tasks SET status = ?2, result = ?3, error = ?4, finished_at = ?5, result_notes = ?6, host = ?8
-             WHERE id = ?1 AND created_at = ?7 AND host IS ?8
+            "UPDATE tasks SET status = ?2, result = ?3, error = ?4, finished_at = ?5, host = ?7
+             WHERE id = ?1 AND created_at = ?6 AND host IS ?7
              AND status IN ('queued','running')",
         )
         .bind(&source.id).bind(status.as_str()).bind(&source.result).bind(&source.error)
-        .bind(&source.finished_at).bind(&record.result_notes).bind(&source.created_at).bind(source.host.as_deref())
+        .bind(&source.finished_at).bind(&source.created_at).bind(source.host.as_deref())
         .execute(&mut *tx).await?.rows_affected();
         if updated != 0 {
             add_event_on(
@@ -408,10 +408,10 @@ async fn import_owned_claim(pool: &SqlitePool, node: &str, record: &OwnedTask, l
         } else {
             settled = sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status=?2 AND result IS ?3 AND error IS ?4 AND finished_at IS ?5
-                 AND result_notes IS ?6 AND created_at=?7 AND host IS ?8)"
+                 AND created_at=?6 AND host IS ?7)"
             )
             .bind(&source.id).bind(status.as_str()).bind(&source.result).bind(&source.error)
-            .bind(&source.finished_at).bind(&record.result_notes).bind(&source.created_at).bind(source.host.as_deref())
+            .bind(&source.finished_at).bind(&source.created_at).bind(source.host.as_deref())
             .fetch_one(&mut *tx).await?;
             if !settled {
                 tracing::warn!(task = %source.id, node, "tasks: a conflicting terminal result remains on its owning node");
@@ -576,13 +576,6 @@ pub(crate) async fn run_adopted(
     if let Some(elapsed) = task.started_at.as_deref().and_then(age) {
         sup.started = sup.started.checked_sub(elapsed).unwrap_or(sup.started);
     }
-    if let Some(started) = task
-        .started_at
-        .as_deref()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-    {
-        sup.claimed_at = started.with_timezone(&chrono::Utc);
-    }
     let copy = ws
         .join("memory/logs/tasks")
         .join(format!("{id}.transcript.jsonl"));
@@ -739,9 +732,9 @@ mod tests {
         task.status = "done".into();
         task.result = Some("reported by another node".into());
         task.host = Some("worker".into());
-        let record = OwnedTask { task, result_notes: None };
+        let record = OwnedTask { task, legacy_result_notes: None };
         assert!(!import_owned(&pool, "worker", &record, false).await.unwrap());
-        let mut local_record = OwnedTask { task: record.task.clone(), result_notes: None };
+        let mut local_record = OwnedTask { task: record.task.clone(), legacy_result_notes: None };
         local_record.task.host = None;
         assert!(!import_owned(&pool, "worker", &local_record, false).await.unwrap());
         let session = SessionOverview {
@@ -839,8 +832,8 @@ mod tests {
         let ws = old.path();
         crate::swarm::switch::run(ws, &crate::swarm::role::Local::load(ws).unwrap(), &crate::swarm::switch::Live).await.unwrap().unwrap();
         let mut record = OwnedTask {
+            legacy_result_notes: None,
             task,
-            result_notes: None,
         };
         record.task.started_at = Some(crate::timestamp::now());
         record.task.runner_pid = Some(123);

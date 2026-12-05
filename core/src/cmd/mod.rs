@@ -5,7 +5,6 @@
 //! suggestions) rather than on a service's state.
 
 pub mod operator_auth;
-pub mod actions;
 pub mod agents;
 mod agents_more;
 pub mod engineers;

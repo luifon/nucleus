@@ -425,9 +425,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let t = tasks::get(&pool, &id, &scope).await?;
             match (&t.result, t.status().is_terminal()) {
                 (Some(r), _) => {
-                    // ADR-044: the code-written notes on the result follow it.
-                    let notes: Vec<String> = tasks::result_notes(&pool, &t.id).await?.into_iter().collect();
-                    println!("{}", crate::checked_output::notes::with_notes(r, &notes));
+                    println!("{r}");
                 }
                 (None, true) => println!(
                     "task {} ended as {} with no result{}",

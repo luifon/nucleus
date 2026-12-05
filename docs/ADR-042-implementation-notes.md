@@ -261,7 +261,7 @@ whose body has the line `Reverts owner/repo#N` or whose head branch is
 (`revert:<item>`). The operator's corrections: `agent_corrections`, verified
 quotes from the session review, counted for engineers and areas over 30
 days. Discord and the dashboard chat write one `venue_turns` row per turn
-(`ok`/`failed`, and whether ADR-044 notes were added). No counter of the
+(`ok`/`failed`). No counter of the
 track record is `null` for lack of a source any more; a missing store still
 makes one `null`.
 

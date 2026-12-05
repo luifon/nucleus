@@ -28,7 +28,6 @@ pub mod backup_offsite;
 pub mod restore_gate;
 pub mod broker;
 pub mod caller;
-pub mod checked_output;
 pub mod chore_state;
 pub mod claude;
 pub mod claude_session;

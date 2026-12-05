@@ -33,9 +33,6 @@ pub struct Settings {
     pub tasks: TasksConfig,
     pub work: WorkConfig,
     pub operator_auth: OperatorAuthConfig,
-    /// Checked session output (ADR-044): how far back statements are
-    /// checked, the action list's size, the note texts.
-    pub checked_output: CheckedOutputConfig,
     pub agents: AgentsConfig,
     pub needs_you: NeedsYouConfig,
     pub home: crate::home::HomeConfig,
@@ -1390,13 +1387,7 @@ pub struct TaskTexts {
     /// (empty when `NUCLEUS_PUBLIC_URL` is unset). It never carries result
     /// text.
     pub result_notice: String,
-    /// ADR-044: the last note line of a delivered result when its checks
-    /// do not all fit the message. `{n}` is how many were left out, `{id}`
-    /// the short task id; `nucleus tasks output` prints them all.
-    pub notes_more: String,
-    /// ADR-044: the last stored note line when a result had more checks
-    /// than are kept. `{n}` is how many were dropped.
-    pub notes_dropped: String,
+
 }
 
 impl Default for TaskTexts {
@@ -1413,8 +1404,6 @@ impl Default for TaskTexts {
             result_notice: "{status}\nThe chat could not summarize the result. Ask for it here, or run \
                             `nucleus tasks output {id}` in the terminal.{link}"
                 .into(),
-            notes_more: "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`".into(),
-            notes_dropped: "ℹ️ {n} more checks by Nucleus were not kept".into(),
         }
     }
 }
@@ -1447,36 +1436,6 @@ impl Default for TasksConfig {
     }
 }
 
-/// Checked session output (ADR-044), `[checked_output]` in nucleus.toml.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct CheckedOutputConfig {
-    /// A statement in a reply ("I sent", "agendei") is matched with store
-    /// rows recorded since this many minutes before its turn started.
-    pub lookback_mins: u32,
-    /// The same for a statement that names an earlier time ("yesterday",
-    /// "ontem").
-    pub earlier_lookback_hours: u32,
-    /// The action list (the ADR-025 summary turn, the WhatsApp DM session's
-    /// start text) covers this many hours.
-    pub list_hours: u32,
-    /// At most this many entries in the action list, newest kept.
-    pub list_max_entries: usize,
-    /// The notes the Rust venues add (`[checked_output.texts]`).
-    pub texts: crate::checked_output::NoteTexts,
-}
-
-impl Default for CheckedOutputConfig {
-    fn default() -> Self {
-        Self {
-            lookback_mins: 10,
-            earlier_lookback_hours: 7 * 24,
-            list_hours: 24,
-            list_max_entries: 150,
-            texts: crate::checked_output::NoteTexts::default(),
-        }
-    }
-}
 
 /// Agent profiles, engineers, automatic edits and the track record
 /// (ADR-042, `[agents]`). Every number here is a limit code enforces.
@@ -3616,8 +3575,6 @@ struct TomlConfig {
     #[serde(default)]
     operator_auth: OperatorAuthConfig,
     #[serde(default)]
-    checked_output: CheckedOutputConfig,
-    #[serde(default)]
     agents: AgentsConfig,
     #[serde(default)]
     needs_you: NeedsYouConfig,
@@ -3797,7 +3754,6 @@ impl Settings {
             tasks: toml.tasks,
             work: toml.work,
             operator_auth,
-            checked_output: toml.checked_output,
             agents: toml.agents,
             needs_you: toml.needs_you,
             home: toml.home,

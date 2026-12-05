@@ -775,10 +775,7 @@ impl AgentRun for OpenCodeRun {
             let _ = stdin.write_all(text.as_bytes()).await;
         }
         self.state = State::Running(child);
-        Ok(TurnMark {
-            offset: 0,
-            started_at: chrono::Utc::now(),
-        })
+        Ok(TurnMark { offset: 0 })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
         let usage_root=state_root(&self.opts)?.to_path_buf();

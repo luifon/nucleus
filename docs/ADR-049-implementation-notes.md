@@ -659,7 +659,7 @@ Rust, `core/src/runner/mod.rs`: `RunnerId` (`claude-code`, `codex`),
 SHA-256 it must have right before the start (`None`: the runner's default).
 `Session::spawn` selects the implementation by `runner`; a `Session` holds
 one of the two implementations and keeps Nucleus's own bookkeeping (run-log,
-daily session, ADR-044 turn start). TypeScript,
+daily session). TypeScript,
 `messaging/whatsapp/src/claude_session.ts`: `RunnerId`, `AgentRun`,
 `Runner`, the table `RUNNERS`; `Session.spawn` looks the runner up there and
 `Session` is the Claude Code implementation.
@@ -967,7 +967,7 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
 - `git::run`, `git::mirror_git` and `git::mirror_ok` are `pub(super)`; no
   other change in `git.rs`.
 - Readers outside `core/src/work/`: `cmd/work.rs` (calls only),
-  `needs_you/sources.rs`, `checked_output/actions.rs`,
+  `needs_you/sources.rs`,
   `agents/track_record.rs` (SQL), the dashboard handler (types, calls and
   SQL), `nucleus/tests/work_pipeline_it.rs`, and
   `chores/generations/src/reconcile.rs`: its work-notice rule names
@@ -998,7 +998,7 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
 | `inbound_commands.item_key` and the bot's `work_inbound.item_key` | the bot is outside P1 | not assigned by the plan |
 | The CLI: argument names, help, output lines (`new item #n`, `item #n cancelled`), `show --json` key `item` | operator-facing wording | not assigned by the plan |
 | `WorkLogEntry.item` and its key `item-<n>-<result>` (`agents/worklog.rs`) | stored JSON and the key that de-duplicates stored entries; a wire type | not assigned by the plan |
-| Needs-you `Pending::Work*{ item }`, `TrackRecord.items`, action ids `item #n` in checked output | other features' wire types and texts | not assigned by the plan |
+| Needs-you `Pending::Work*{ item }`, `TrackRecord.items` | other features' wire types and texts | not assigned by the plan |
 
 ### Where behaviour can differ
 
@@ -1020,7 +1020,6 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
   by a rollback.
 - **Read-only readers before the first writer.** The dashboard's work
   pages, the needs-you work source (`schema_ready` requires version 16),
-  the checked-output action list and check (`runs` missing: not checkable)
   and the engineer track record read work.db without migrating it. After
   the new binary is installed they show nothing for work until a writer
   opens the database (the next `work-tick`, at most a minute, or any
@@ -1045,7 +1044,7 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
 ### Tests
 
 - `nucleus-core` lib filtered to `work::`, `needs_you::`,
-  `checked_output::`, `agents::track_record`, `cmd::work`: 298 passed
+  `agents::track_record`, `cmd::work`: 298 passed
   (one new: the migration test).
 - `nucleus-dashboard` lib: 177 passed. `npm run check:api`: no diff.
 - `generations` lib filtered to `reconcile`: 5 passed (one new).
@@ -1128,7 +1127,7 @@ change. It does not use the item state machine: the events of that machine
 (build check, join) never happen in the old path.
 
 Who reads which: the pipeline, the dashboard, the needs-you list, the
-checked-output check and the WhatsApp notices read the run's stage;
+WhatsApp notices read the run's stage;
 `nucleus work show` prints the stage and the items with their states. The
 run reads `worktree` and `head_sha` through its one item (a run with more
 than one item shows neither).
@@ -1290,7 +1289,7 @@ command to another remote (see "Package P3", "The test-instance guard").
 ### Tests
 
 - `nucleus-core` lib filtered to `work::`, `needs_you::`,
-  `checked_output::`, `agents::track_record`, `cmd::work`, `instance::`,
+  `agents::track_record`, `cmd::work`, `instance::`,
   `work_run_settings`: 341 passed. New: 7 state machine tests, 10 store
   tests (`every_run_of_every_old_state_becomes_a_run_with_one_item` from a
   version-16 database made by the real migrations with 30 runs covering
@@ -1440,7 +1439,7 @@ fails when a new process command appears in `core/src/work`.
 ### Tests
 
 - `nucleus-core` lib filtered to `work::`, `needs_you::`,
-  `checked_output::`, `agents::track_record`, `cmd::work`, `instance::`,
+  `agents::track_record`, `cmd::work`, `instance::`,
   `work_run_settings`: 321 passed. New: 4 plan-format tests
   (`planning/tests.rs`, every refusal), 8 run-state pipeline tests
   (`pipeline/tests/run_states.rs`: work start, the lead's task and brief,
@@ -1531,7 +1530,7 @@ Before P5 the merged tree was built and tested as it was: `cargo check
 --workspace --tests` clean; `nucleus-core` lib filtered to the runner and
 the work filters (`claude_session`, `runner`, `skill_learner::auto_edit`,
 `session_profile`, `tasks::`, `node::`, `work::`, `needs_you::`,
-`checked_output::`, `agents::track_record`, `cmd::work`, `instance::`,
+`agents::track_record`, `cmd::work`, `instance::`,
 `work_run_settings`): 551 passed; `work_test_instance_it` and
 `work_git_pin` passed; `reminders` lib 67 passed; TypeScript `runner` 13,
 `claude_session` 27, `instance` 14, `chat_engine` 67, `jobs` 8,

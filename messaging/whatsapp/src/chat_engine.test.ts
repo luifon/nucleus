@@ -23,7 +23,6 @@ import {
   MAX_CONTEXT_CHARS,
   neutralizeMarkers,
   readNew,
-  summaryPrompt,
   type EngineDeps,
   type EngineSession,
   type TurnsConfig,
@@ -33,7 +32,6 @@ import { MAX_TYPED_INPUT_BYTES, SUMMARY_PROMPT, type SubmitResult } from "./clau
 import { lockBody, takeCompactionLock } from "./compaction_lock.js";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { InboundGate, sha256Hex, TurnStore } from "./turn_store.js";
-import type { ActionStores, CheckResult } from "./checked_output.js";
 import { isOperatorId } from "./work.js";
 
 type Script = (s: FakeSession, payload: string, marker: string) => void | Promise<void>;
@@ -162,7 +160,7 @@ function setup(
   script: Script,
   cfg: TurnsConfig = CFG,
   at?: { dir: string },
-  extra: Partial<EngineDeps> & { actionList?: boolean } = {},
+  extra: Partial<EngineDeps> = {},
 ) {
   const dir = at?.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), "nucleus-engine-"));
   const dbPath = path.join(dir, "whatsapp.db");
@@ -207,7 +205,6 @@ function setup(
         idleTimeoutMs: 60_000,
         taskScope: true,
         appendSystemPrompt: "PERSONA",
-        actionList: extra.actionList,
       },
       group: { name: "group", workspaceRoot: dir, tmuxSession: "nucleus-test-group", idleTimeoutMs: 60_000 },
     },
@@ -669,13 +666,11 @@ const injectDigest = (
   t: ReturnType<typeof setup>,
   inbox: number,
   onDone: (ok: boolean) => void = () => {},
-  replyNotes: string | null = null,
-  replyCheckSince: string | null = null,
 ) =>
   t.engine.injectContext(
     CHAT,
     "dm",
-    { sender: "task:ab12cd34", enqueuedAt: "2026-11-08T12:00:00Z", body: "result", replyKey: DIGEST_KEY, replyNotes, replyCheckSince },
+    { sender: "task:ab12cd34", enqueuedAt: "2026-11-08T12:00:00Z", body: "result", replyKey: DIGEST_KEY },
     inbox,
     onDone,
   );
@@ -1744,250 +1739,6 @@ test("the compaction lock holds pid and start time and is removed only by its ow
   fs.writeFileSync(mine.path, lockBody(1, 1));
   mine.release();
   assert.equal(fs.readFileSync(mine.path, "utf8"), lockBody(1, 1));
-});
-
-// ── ADR-044: checked session output ──
-
-/** A fake of the stores of Nucleus's actions: `check` answers with
- *  `result`, `list` with a fixed list; both record their calls. */
-function fakeActions(
-  result: CheckResult | ((reply: string, turnStartedMs: number, chat: string | null) => Promise<CheckResult>) = { findings: [] },
-  list = "[nucleus: actions recorded]\n- 2026-11-11 09:00 · WhatsApp message · outbound #7",
-) {
-  const checks: Array<{ reply: string; turnStartedMs: number; chat: string | null }> = [];
-  const lists: Array<string | null> = [];
-  const stores: ActionStores = {
-    async check(reply, turnStartedMs, chat) {
-      checks.push({ reply, turnStartedMs, chat });
-      return typeof result === "function" ? result(reply, turnStartedMs, chat) : result;
-    },
-    async list(chat) {
-      lists.push(chat);
-      return list;
-    },
-  };
-  return { stores, checks, lists, list };
-}
-
-/** The operator's identity for these tests: the one rule (`isOperatorId`),
- *  with the operator's phone digits and a LID the mapping resolves to him. */
-const OPERATOR_LID = "123456789012345@lid";
-const operatorCheck = (chatId: string) =>
-  isOperatorId(chatId, { operatorId: "5511999999999", operatorLids: new Set() }, async (lid) =>
-    lid === OPERATOR_LID ? "5511999999999@s.whatsapp.net" : null,
-  );
-const OPERATOR_SCOPE = { actionList: true, isOperatorChat: operatorCheck };
-
-/** A turn that calls one tool (failing or not) and ends with `reply`. */
-const toolTurn = (reply: string, failed: boolean, name = "WebFetch"): Script => (s, payload) => {
-  if (payload === "/compact") return s.compacted();
-  s.prompt(payload);
-  s.tool("tf1", false, { refused: failed, name });
-  s.say(reply, "end_turn");
-  s.end();
-};
-
-const replyBody = (t: ReturnType<typeof setup>) => t.sent().find((m) => m.source === "chat-reply")?.body;
-
-test("a tool failure the reply does not mention adds a note below the reply", async () => {
-  const t = setup(toolTurn("Here is the summary of the page.", true));
-  t.engine.receive(msg("summarize the page", "F1"));
-  await t.until(() => replyBody(t) !== undefined);
-  assert.equal(replyBody(t), "Here is the summary of the page.\n\n⚠️ A step failed: WebFetch");
-});
-
-test("a reply that mentions the failure gets no note", async () => {
-  const t = setup(toolTurn("The page could not be fetched; here is what I know.", true));
-  t.engine.receive(msg("summarize the page", "F2"));
-  await t.until(() => replyBody(t) !== undefined);
-  assert.equal(replyBody(t), "The page could not be fetched; here is what I know.");
-});
-
-test("a turn without a tool failure sends the reply unchanged", async () => {
-  const t = setup(toolTurn("Here is the summary of the page.", false));
-  t.engine.receive(msg("summarize the page", "F3"));
-  await t.until(() => replyBody(t) !== undefined);
-  assert.equal(replyBody(t), "Here is the summary of the page.");
-});
-
-test("action statements the stores do not confirm get notes; the DM is checked in the operator's scope", async () => {
-  const a = fakeActions({
-    findings: [
-      { kind: "whatsapp_message", verdict: "confirmed" },
-      { kind: "reminder_scheduled", reference: "12", verdict: "not_found" },
-      { kind: "discord_message", verdict: "not_checkable" },
-    ],
-  });
-  const t = setup(toolTurn("Scheduled #12, sent it, posted on Discord.", false), CFG, undefined, {
-    actions: a.stores,
-    ...OPERATOR_SCOPE,
-  });
-  const before = Date.now();
-  t.engine.receive(msg("do it", "S1"));
-  await t.until(() => replyBody(t) !== undefined);
-  assert.equal(
-    replyBody(t),
-    "Scheduled #12, sent it, posted on Discord.\n\n⚠️ Not found in the records: a reminder scheduled (#12)\nℹ️ Not checkable: a Discord message sent",
-  );
-  assert.equal(a.checks.length, 1);
-  assert.equal(a.checks[0].chat, null, "the operator's DM is checked against every action");
-  assert.equal(a.checks[0].reply, "Scheduled #12, sent it, posted on Discord.");
-  assert.ok(a.checks[0].turnStartedMs >= before - 1000, "matched from the turn's start");
-});
-
-test("a statement check that cannot run adds its note; the reply is still sent", async () => {
-  const a = fakeActions({ error: "a store could not be read" });
-  const t = setup(toolTurn("I sent it.", false), CFG, undefined, { actions: a.stores, ...OPERATOR_SCOPE });
-  t.engine.receive(msg("send it", "S2"));
-  await t.until(() => replyBody(t) !== undefined);
-  assert.equal(
-    replyBody(t),
-    "I sent it.\n\n⚠️ The statements about actions in this reply were not checked: a store could not be read",
-  );
-});
-
-test("without an operator-identity check a chat is checked against its own actions only", async () => {
-  const a = fakeActions();
-  const t = setup(toolTurn("Sent.", false), CFG, undefined, { actions: a.stores });
-  t.engine.receive(msg("send it", "S3"));
-  await t.until(() => replyBody(t) !== undefined);
-  assert.equal(a.checks[0].chat, CHAT);
-  assert.equal(t.spawnPrompts[0], "PERSONA", "no action list at start without actionList");
-});
-
-// H1: another allowed contact's DM is in the same pool as the operator's;
-// the scope comes from the operator's identity, not from the pool.
-const CONTACT = "5511988888888@s.whatsapp.net";
-const contactMsg = (text: string, id: string) => ({
-  ...msg(text, id),
-  chatId: CONTACT,
-  quotedJson: JSON.stringify({ key: { id, remoteJid: CONTACT } }),
-});
-
-test("another allowed contact's DM never receives the operator's action list or checks", async () => {
-  const a = fakeActions();
-  const t = setup(answering, CFG, undefined, { actions: a.stores, ...OPERATOR_SCOPE });
-  t.engine.receive(contactMsg("what reminders do you have for him?", "H1a"));
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply" && m.target === CONTACT));
-  t.engine.receive(msg("hi", "H1b"));
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply" && m.target === CHAT));
-  // Start texts: the contact's list is its own chat's; the operator's is all.
-  assert.deepEqual(a.lists, [CONTACT, null]);
-  // Reply checks: the contact's against its own chat; the operator's against everything.
-  assert.deepEqual(a.checks.map((c) => c.chat), [CONTACT, null]);
-  // The operator's DM under a LID the mapping resolves to him is the operator.
-  const t2 = setup(answering, CFG, undefined, { actions: a.stores, ...OPERATOR_SCOPE });
-  t2.engine.receive({ ...msg("hi", "H1c"), chatId: OPERATOR_LID });
-  await t2.until(() => t2.sent().some((m) => m.source === "chat-reply"));
-  assert.equal(a.lists[2], null);
-  // A failing identity check is not the operator.
-  const t3 = setup(answering, CFG, undefined, {
-    actions: a.stores,
-    actionList: true,
-    isOperatorChat: async () => {
-      throw new Error("mapping unavailable");
-    },
-  });
-  t3.engine.receive(msg("hi", "H1d"));
-  await t3.until(() => t3.sent().some((m) => m.source === "chat-reply"));
-  assert.equal(a.lists[3], CHAT);
-});
-
-// M10: a slow action check holds only its own chat's reply.
-test("a slow action check does not hold another chat's reply", async () => {
-  let release: () => void = () => {};
-  const gate = new Promise<void>((r) => (release = r));
-  const a = fakeActions(async (_reply, _t, chat) => {
-    if (chat === null) await gate; // the operator's check is slow
-    return { findings: [] };
-  });
-  const t = setup(answering, CFG, undefined, { actions: a.stores, isOperatorChat: operatorCheck });
-  t.engine.receive(msg("slow one", "M10a"));
-  await t.until(() => a.checks.length === 1);
-  t.engine.receive(contactMsg("fast one", "M10b"));
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply" && m.target === CONTACT));
-  assert.ok(!t.sent().some((m) => m.source === "chat-reply" && m.target === CHAT), "the slow chat's reply waits for its check");
-  release();
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply" && m.target === CHAT));
-});
-
-test("the DM session starts with the action list, when spawned and when resumed", async () => {
-  const a = fakeActions();
-  const t = setup(answering, CFG, undefined, { actions: a.stores, ...OPERATOR_SCOPE });
-  t.engine.receive(msg("hi", "L1"));
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply"));
-  assert.equal(t.spawnPrompts[0], `PERSONA\n\n${a.list}`);
-  await t.engine.shutdown();
-  // A new process resumes the stored session; its start text is built again.
-  const t2 = setup(answering, CFG, { dir: t.dir }, { actions: a.stores, ...OPERATOR_SCOPE });
-  t2.engine.receive(msg("again", "L2"));
-  await t2.until(() => t2.sent().filter((m) => m.source === "chat-reply").length === 2);
-  assert.equal(t2.spawnResume[0], t.store.lookup(CHAT));
-  assert.equal(t2.spawnPrompts[0], `PERSONA\n\n${a.list}`);
-  assert.deepEqual(a.lists, [null, null], "the operator's list, read at each start");
-});
-
-test("the daily compaction's summary turn gets the action list", async () => {
-  const a = fakeActions();
-  const t = setup(answering, CFG, undefined, { actions: a.stores, ...OPERATOR_SCOPE });
-  t.engine.receive(msg("hi", "C1"));
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply"));
-  t.sessions[0].turns(12);
-  await t.until(() => turnRows(t.dbPath) === 13);
-  const r = await t.engine.compactAll(() => {}, 60_000);
-  assert.equal(r.compacted, 1);
-  assert.deepEqual(t.sessions[0].asked, [`${SUMMARY_PROMPT}\n\n${a.list}`]);
-  assert.equal(summaryPrompt(null), SUMMARY_PROMPT);
-});
-
-// M1: a digest is new model output; its statements are checked, in the
-// window that starts at the task's start.
-const TASK_START = "2026-11-11T09:00:00.000Z";
-
-test("a task digest that invents an action gets a note; its window starts at the task's start", async () => {
-  const a = fakeActions({ findings: [{ kind: "task_started", verdict: "not_found" }] });
-  const t = setup(
-    async (s, payload) => {
-      s.prompt(payload);
-      s.say("Report complete; I started the follow-up task.", "end_turn");
-      s.end();
-    },
-    CFG,
-    undefined,
-    { actions: a.stores, ...OPERATOR_SCOPE },
-  );
-  const inbox = replyRequest(t.dbPath);
-  injectDigest(t, inbox, () => {}, "⚠️ A step failed: Bash", TASK_START);
-  await t.until(() => keyed(t.dbPath) !== undefined);
-  assert.equal(
-    keyed(t.dbPath)!.body,
-    "Report complete; I started the follow-up task.\n\n⚠️ Not found in the records: a task started\n⚠️ A step failed: Bash",
-  );
-  assert.equal(a.checks.length, 1);
-  assert.equal(a.checks[0].turnStartedMs, Date.parse(TASK_START), "checked from the task's start");
-  assert.equal(a.checks[0].chat, null);
-});
-
-test("a digest that restates the result's actions gets no extra note", async () => {
-  // The fake confirms what the task recorded after its start: the push the
-  // result reported at 09:10 is inside the window only when it starts at
-  // the task's start, not at the digest turn's.
-  const pushedAt = Date.parse("2026-11-11T09:10:00.000Z");
-  const a = fakeActions(async (_r, from) => ({ findings: [{ kind: "push", reference: "4", verdict: from <= pushedAt ? "confirmed" : "not_found" }] }));
-  const t = setup(
-    async (s, payload) => {
-      s.prompt(payload);
-      s.say("Done: I pushed item #4.", "end_turn");
-      s.end();
-    },
-    CFG,
-    undefined,
-    { actions: a.stores, ...OPERATOR_SCOPE },
-  );
-  const inbox = replyRequest(t.dbPath);
-  injectDigest(t, inbox, () => {}, null, TASK_START);
-  await t.until(() => keyed(t.dbPath) !== undefined);
-  assert.equal(keyed(t.dbPath)!.body, "Done: I pushed item #4.");
 });
 
 test("a turn intake answered sends no reply (ADR-049 C12)", async () => {
