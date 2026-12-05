@@ -7,10 +7,9 @@ operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
 
 
 Date: 2026-11-11
-Status: accepted; implemented 2026-11-12, not installed (the first install
-with a window follows one install without a window, chosen by the
-operator). What was built and the decisions of the three review rounds are
-in [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md).
+Status: accepted, revised 2026-12-05. The first install over an older
+supervisor protocol runs without a check window. See the implementation
+and upgrade requirements in [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md).
 
 **Relates to:**
 - [[ADR-030]] — amended. `tools/build.sh` still signs a copy and installs it
@@ -18,7 +17,7 @@ in [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md).
   changes: the script keeps the last 3 signed builds as numbered
   generations instead of keeping only the installed file; it snapshots the
   databases whose schema the new build changes before the install; and every
-  install starts a check window that can end in an automatic rollback.
+  compatible install starts a check window that reports failures.
   ADR-030's cleanup of `target/release/` stays; the generations are stored
   outside that directory.
 - [[ADR-020]] — the versioned migrations (`core/src/migrate.rs`, the
@@ -117,25 +116,22 @@ Checks run inside the window:
 - a self-test of the installed binary;
 - the heartbeat's service checks (ADR-026).
 
-Behavior:
+Behavior (revised 2026-12-05):
 
-1. A failed check sends an alert at once. It does not roll back at once.
-2. A fix installed inside the window cancels the pending rollback. The fix
-   is a new install and starts its own window.
-3. If the checks still fail at the end of the window, Nucleus rolls back
-   automatically:
-   - when the failed build changed no schema, it restores the binary only.
-     No data is lost.
-   - when the failed build changed a schema, it restores the binary and the
-     snapshots of §2. The alert lists the writes lost: the writes made to
-     those databases between the snapshot and the rollback.
-4. The operator can answer the alert with "keep it", which cancels the
-   rollback and keeps the new build installed, or "roll back now", which
-   rolls back without waiting for the end of the window.
+1. The first failed round sends one alert naming the failures and giving
+   the exact command to roll back. The operator can fix the issues or
+   request a rollback. Check failures never initiate a rollback.
+2. A fix starts a new window and keeps the known-good rollback target,
+   including when the preceding window closed with failed checks.
+3. The final round records whether the candidate passed. A failed window
+   closes with the candidate still installed and retains the rollback chain.
+4. The operator can close an open window with `nucleus generations keep`,
+   or request a rollback with `nucleus rollback`. Recovery of an interrupted
+   install or rollback still follows `txn.json`.
 
 ### 4. Authorization after a restore
 
-A restore of database snapshots (§3 point 3, §5) starts a new
+A restore of database snapshots (§5) starts a new
 authorization epoch:
 
 - A restore starts a new authorization epoch in `memory/authorization-epoch.json`.
@@ -147,7 +143,8 @@ authorization epoch:
   happened is marked done, not run again.
 ### 5. Rollback after the window
 
-`nucleus rollback` installs the previous generation.
+`nucleus rollback` restores the target of an open or failed check window,
+or the previous generation after a successful window.
 
 - When the current build changed no schema, it restores the binary only.
 - When the current build changed schema, it prints the affected databases
@@ -170,7 +167,7 @@ authorization epoch:
   reverting its source, outside the generations.
 - After a restore of snapshots, every approval and confirmation that was
   outstanding must be given again (§4).
-- An automatic rollback after a schema change loses the writes made since
+- A rollback after a schema change loses the writes made since
   the snapshot. The alert names them, so the operator knows what to redo.
 - Disk use grows by up to two more binaries and the snapshots of the
   databases that the last builds changed.
@@ -212,7 +209,7 @@ authorization epoch:
    `nucleus generations rollback-now` in a terminal; on WhatsApp the DM
    chat session can run them (there is no interpreter path of their own).
    The authorization epoch advances when restoring database snapshots.
-6. A fix inside the window supersedes the window; a rollback at the end of
+6. A fix inside the window supersedes the window; a manual rollback after
    the fix's window restores the generation installed before the first
    install of the chain, with, per database, the snapshot taken before the
    first install that changed it. An install that would chain more than
@@ -234,27 +231,22 @@ authorization epoch:
   takes no snapshot.
 - **Snapshot failure:** a snapshot that fails `quick_check` stops the
   install and leaves the installed binary unchanged.
-- **Window, no schema change:** a build whose self-test fails sends one
-  alert at once, rolls back the binary at the end of the window, and loses
-  no data.
-- **Window, schema change:** a failing build with a migration, plus writes
-  during the window, rolls back the binary and the snapshot; the alert
-  lists those writes.
+- **Window checks:** a failed self-test sends one alert that names the
+  check and gives the rollback command. The failed build and its database
+  writes remain in place at the end of the window.
 - **Fix inside the window:** a failing build followed by a passing build
   inside the window does not roll back.
-- **Operator answers:** "keep it" cancels the rollback; "roll back now"
+- **Operator answers:** "keep it" closes the window; "roll back now"
   rolls back before the window ends.
 - **Rollback after the window:** `nucleus rollback` without a schema change
   restores the binary only; with a schema change it shows the writes that
   would be lost and does nothing without approval.
-- **Supervisor:** a candidate build that exits at once on start, and one
-  that hangs, are rolled back at the end of the window by the supervisor
-  running from the previous generation; the supervisor's process runs the
-  previous generation's file, not the candidate's.
+- **Supervisor:** a candidate that exits at once or hangs stays installed
+  and prompts one notice from the previous generation's supervisor.
 - **Authorization epoch:** a snapshot taken while an approval grant is
   unconsumed, the grant consumed after the snapshot, then a restore: the
   grant is refused after the restore, and so is every grant and
   confirmation outstanding at the restore. A queued item whose action was
   completed between the snapshot and the restore is not run again.
-- **Setting:** a changed window length in `nucleus.toml` changes when the
-  automatic rollback runs.
+- **Setting:** a changed window length in `nucleus.toml` moves the final
+  check round.

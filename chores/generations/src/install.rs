@@ -71,7 +71,7 @@ pub struct Args {
     pub source_rev: Option<String>,
     /// Install even when the rollback target cannot supervise this build's
     /// check window (another supervisor protocol, or a binary from before
-    /// ADR-043): no window, no automatic rollback. The operator's explicit
+    /// ADR-043). The operator's explicit
     /// choice (`--without-window`; `tools/build.sh` with
     /// `NUCLEUS_INSTALL_WITHOUT_WINDOW=1`). Without it such an install is
     /// refused (review r3 H1).
@@ -277,10 +277,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
 
     let n = state.last_number.max(l.generations()?.last().copied().unwrap_or(0)) + 1;
-    let open = window.as_ref().filter(|w| w.is_open());
-    let (target, chain) = match (open, previous) {
-        // A fix inside the window: the rollback target stays the known-good
-        // generation, and this install joins the chain.
+    let pending = window.as_ref().filter(|w| {
+        Some(w.candidate) == previous && (w.is_open() || w.checks_failed())
+    });
+    let (target, chain) = match (pending, previous) {
+        // A fix keeps the known-good rollback target and supervisor, even
+        // when the failed candidate cannot start to supervise another build.
         (Some(w), _) => (Some(w.target), w.chain.iter().copied().chain([n]).collect::<Vec<_>>()),
         (None, Some(p)) => (Some(p), vec![n]),
         (None, None) => (None, vec![n]),
@@ -331,9 +333,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             println!("{note}");
         }
     }
-    if open.is_some() && chain.len() > cfg.chain_max_generations {
+    if pending.is_some() && chain.len() > cfg.chain_max_generations {
         bail!(
-            "the open check window already chains {} installs ([generations] chain_max_generations = {}); keep the build or roll it back first: nothing was installed",
+            "the check window already chains {} installs ([generations] chain_max_generations = {}); roll back before installing a new build or raise the limit: nothing was installed",
             chain.len() - 1,
             cfg.chain_max_generations
         );
@@ -357,9 +359,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     let reserve = match target {
         Some(t) => {
             let mut items: Vec<crate::rollback::BudgetItem> = Vec::new();
-            if let Some(w) = open {
+            if let Some(w) = pending {
                 let p = crate::rollback::plan(l, w.target, &w.chain)
-                    .context("planning the rollback of the open window to size its reserve; nothing was installed")?;
+                    .context("planning the check window's rollback to size its reserve; nothing was installed")?;
                 items.extend(p.considered.iter().map(crate::rollback::BudgetItem::of));
             }
             for c in &changes {
@@ -452,12 +454,16 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     // of this build, or of any build), the install's guard undoes an
     // interrupted preparation (fix round H1), and otherwise the next
     // `generations` command of this build completes the journal.
-    if let Some(t) = target {
-        if speaks_protocol(l, t) {
-            if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
-                undo(l);
-                return Err(e.context("preparing the window supervisor; the installed binary is unchanged"));
-            }
+    let recovery_generation = target.filter(|&t| speaks_protocol(l, t)).or_else(|| {
+        // A protocol-4 supervisor cannot recover a protocol-5 install. A
+        // windowless upgrade can stage the new executable for recovery only.
+        (args.without_window && target.is_some_and(|t| crate::rollback::protocol_of(l, t) == Some(store::AUTOMATIC_ROLLBACK_PROTOCOL)))
+            .then_some(n)
+    });
+    if let Some(g) = recovery_generation {
+        if let Err(e) = crate::rollback::prepare_supervisor(l, g) {
+            undo(l);
+            return Err(e.context("preparing the window supervisor; the installed binary is unchanged"));
         }
     }
     let wait_limit = match args.wait.map(Ok).unwrap_or_else(|| nucleus_core::config::load_install(&l.root).and_then(|c| c.wait())) {
@@ -491,7 +497,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         previous,
         state_after: state_after.clone(),
         window: None,
-        supersedes: open.map(|w| w.id.clone()),
+        supersedes: pending.filter(|w| w.is_open()).map(|w| w.id.clone()),
         phase: InstallPhase::Preparing,
         stopped: stopped.clone(),
         exempt: exempt.clone(),
@@ -601,7 +607,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             Err(why) => {
                 return Err(fail(
                     anyhow::Error::new(NoSupervisor(format!(
-                        "{why}, so no check window could roll this build back: nothing was installed. To install it without a window and without automatic rollback, run the install again with --without-window (tools/build.sh: NUCLEUS_INSTALL_WITHOUT_WINDOW=1)"
+                        "{why}, so no supervisor could check this build: nothing was installed. To install it without a check window, run the install again with --without-window (tools/build.sh: NUCLEUS_INSTALL_WITHOUT_WINDOW=1)"
                     ))),
                     &it,
                 ));
@@ -1303,7 +1309,7 @@ fn adopt(l: &Layout, state: &mut State) -> Result<u64> {
 pub fn rotate(l: &Layout, state: &State, window: Option<&Window>) -> Result<Vec<u64>> {
     let mut all = l.generations()?;
     let mut protected: Vec<u64> = state.installed.into_iter().chain(state.known_good).collect();
-    if let Some(w) = window.filter(|w| w.is_open()) {
+    if let Some(w) = window.filter(|w| w.is_open() || w.checks_failed()) {
         protected.push(w.target);
         protected.extend(&w.chain);
     }

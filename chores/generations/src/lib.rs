@@ -103,7 +103,7 @@ enum Cmd {
         #[arg(long)]
         source_rev: Option<String>,
         /// Install even when the rollback target cannot supervise this
-        /// build's check window: no window and no automatic rollback.
+        /// build's check window.
         #[arg(long)]
         without_window: bool,
         /// Private checkpoint folder outside the workspace, created by this install.
@@ -495,7 +495,7 @@ fn run_sync(cli: Cli) -> Result<()> {
             // (NUCLEUS_EXTERNAL_RETURN_BACKUP=1): the checkpoint is then not required.
             let external_backup = std::env::var("NUCLEUS_EXTERNAL_RETURN_BACKUP").is_ok_and(|v| v == "1");
             if cfg!(target_os = "macos") && without_window && l.installed_bin().exists() && return_checkpoint.is_none() && !external_backup {
-                bail!("a Mac cutover without automatic rollback requires --return-checkpoint outside the workspace, or NUCLEUS_EXTERNAL_RETURN_BACKUP=1 with the operator's own verified backup");
+                bail!("a Mac cutover without a check window requires --return-checkpoint outside the workspace, or NUCLEUS_EXTERNAL_RETURN_BACKUP=1 with the operator's own verified backup");
             }
             let manual_checkpoint = return_checkpoint.map(|path| checkpoint_request(&root, &cfg, path, &return_store, stop_return_tmux)).transpose()?;
             let p = Production::new(&l, &cfg)?;
@@ -708,7 +708,8 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
     let report = {
         let _lock = store::FileLock::acquire(&l.lock_path())?;
         txn::recover(&l, &p.deps()).context("an earlier install or rollback is not finished, and completing it failed")?;
-        if let Some(w) = store::load_window(&l)?.filter(|w| w.is_open()) {
+        let window = store::load_window(&l)?;
+        if let Some(w) = window.as_ref().filter(|w| w.is_open()) {
             drop(_lock);
             supervisor::answer(&l, window::Decision::RollBackNow)?;
             println!(
@@ -721,11 +722,14 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
         let installed = store::identify_installed(&l, &state)?
             .context("target/release/nucleus is not one of the kept generations; nothing to roll back to")?;
         let rec = store::load_record(&l, installed)?;
-        let previous = rec.installed_over.context("the installed generation has no previous generation")?;
+        let (previous, chain, window_id) = match window.filter(|w| w.candidate == installed && w.checks_failed()) {
+            Some(w) => (w.target, w.chain, Some(w.id)),
+            None => (rec.installed_over.context("the installed generation has no previous generation")?, vec![installed], None),
+        };
         if !l.gen_dir(previous).exists() {
             bail!("generation {previous}, installed before {installed}, is no longer kept");
         }
-        let plan = rollback::plan(&l, previous, &[installed])?;
+        let plan = rollback::plan(&l, previous, &chain)?;
         if !plan.actions.is_empty() {
             let lost = rollback::preview_lost(&l, &plan)?;
             println!(
@@ -740,10 +744,10 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
             &p.deps(),
             &rollback::Request {
                 target: previous,
-                chain: vec![installed],
+                chain,
                 reason: "nucleus rollback".into(),
                 restore_allowed: true,
-                window_id: None,
+                window_id,
             },
         )?
     };

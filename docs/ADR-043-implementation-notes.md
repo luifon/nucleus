@@ -378,6 +378,21 @@ The supervisor holds `supervisor.lock`; each pass takes `generations.lock`,
 completes a journal if there is one, then reads the window. It exits when no
 window and no journal is open.
 
+The first failed round queues one notice with the check names, a fix or
+rollback recommendation and the exact command. A failed final round closes
+the window and retains its rollback target, chain and reserve. `nucleus
+rollback` uses that chain as long as its candidate is still installed. A fix
+joins the chain and uses the known-good supervisor. Only an explicit operator
+decision can start rollback. A journal left by an interrupted transaction is
+still recovered first.
+
+Protocol 5 protects new windows from a supervisor that uses the old policy.
+The window and journal formats remain readable under protocol 4. Before
+upgrading from protocol 4, settle any open window. The first protocol 5
+install requires `--without-window` and the applicable Mac checkpoint or
+verified external return backup. It stages the protocol 5 supervisor for
+journal recovery. The next install can open a window.
+
 **Settings (M4, r2 M3).** The supervisor reads `[generations]` on every
 pass. When `nucleus.toml` cannot be read, it uses the settings stored in the
 window (then `settings.json`, then the defaults) and sends one alert.
@@ -422,8 +437,8 @@ space reserve is dropped.
   links of existing parts resolved) with `<root>/target` (M2).
 - The install runs the candidate's code; the supervisor and every recovery
   run the target's binary; the candidate runs only as a child process.
-- The supervisor protocol is 3 (see "Supervisor protocol"); an install
-  opens a window only when the target prints 3 and reads this build's
+- An install opens a window only when the target prints the current
+  supervisor protocol and reads this build's
   state.
 - Alerts: alert-first, one key per event, `alerts.log`, WhatsApp DM through
   the outbound queue and optional ntfy. New alerts: settings unreadable,

@@ -653,28 +653,29 @@ fn f3_the_refusal_names_this_nodes_old_supervisor_unit() {
     assert!(e.contains("Upgrade the worker first"), "{e}");
 }
 
-#[test]
-fn a_failing_build_alerts_at_once_and_is_rolled_back_at_the_end_binary_only() {
+#[tokio::test]
+async fn a_failing_build_alerts_once_and_only_the_operator_rolls_it_back() {
     let r = Root::new("3s");
     let rec = Recording::default();
     r.make_db("a.db", &[1]);
     r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
     r.install(&rec, &r.build("bad", &[("memory/a.db", &[1])], FAIL));
+    r.install(&rec, &r.build("bad-fix", &[("memory/a.db", &[1])], FAIL));
     r.db("a.db").execute("INSERT INTO items (v) VALUES ('written during the window')", []).unwrap();
     // The window runs from the install of "bad"; under load the install can
     // take most of its 3 s, so the time is checked against the window's own
     // end, not against the start of `supervise`.
     let ends_at = r.window().ends_at;
     r.supervise(&rec);
-    assert!(chrono::Utc::now().timestamp() >= ends_at, "no rollback before the end of the window");
-    let deciding = r.window().last_round.expect("the round that decided the rollback");
-    assert!(deciding.started_at >= ends_at, "the rollback is decided by a round at the end of the window");
-    let rolled_back_at = store::load_record(&r.layout(), 2).unwrap().rolled_back_at.expect("generation 2 rolled back");
-    let rolled_back_at = chrono::DateTime::parse_from_rfc3339(&rolled_back_at).unwrap().timestamp();
-    assert!(rolled_back_at >= ends_at, "rolled back at {rolled_back_at}, the window ends at {ends_at}");
-    assert_eq!(rec.alert_keys(), vec!["failed", "rolled-back"], "one alert at once, one at the rollback");
-    assert!(rec.alert_text("failed").contains("self-test: config broken"));
-    assert!(rec.alert_text("rolled-back").contains("no data was lost"));
+    let w = r.window();
+    assert!(w.checks_failed());
+    assert!(w.last_round.unwrap().started_at >= ends_at);
+    assert_eq!(rec.alert_keys(), vec!["failed"]);
+    let text = rec.alert_text("failed");
+    assert!(text.contains("self-test: config broken") && text.contains("Fix the failing checks or roll back to generation 1") && text.contains(" rollback --root "), "{text}");
+    assert!(r.installed_text().contains("build bad-fix"));
+    assert!(!r.layout().txn_path().exists());
+    generations::run_rollback(vec!["nucleus rollback".into(), "--root".into(), r.root.as_os_str().to_owned()]).await.unwrap();
     assert!(r.installed_text().contains("build good"));
     let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
     assert_eq!(n, 1, "binary only: the database keeps its writes");
@@ -708,6 +709,7 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
         .unwrap();
         r.db("b.db").execute("INSERT INTO items (v) VALUES ('kept')", []).unwrap();
     }
+    supervisor::answer(&r.layout(), Decision::RollBackNow).unwrap();
     r.supervise(&rec);
     let text = rec.alert_text("rolled-back");
     assert!(text.contains("Restored: memory/a.db"), "{text}");
@@ -733,7 +735,7 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
 }
 
 #[test]
-fn a_fix_installed_inside_the_window_cancels_the_rollback() {
+fn a_fix_installed_inside_the_window_starts_a_new_window() {
     let r = Root::new("4s");
     let rec = std::sync::Arc::new(Recording::default());
     r.make_db("a.db", &[1]);
@@ -762,6 +764,20 @@ fn a_fix_installed_inside_the_window_cancels_the_rollback() {
 }
 
 #[test]
+fn a_fix_after_a_failed_window_can_use_the_known_good_supervisor() {
+    let r = Root::new("2s");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    r.install(&rec, &r.build_speaking("bad", &[], FAIL, "2", false));
+    r.supervise(&rec);
+    assert!(r.window().checks_failed());
+    let w = r.install(&rec, &r.build("fixed", &[], PASS)).window.unwrap();
+    assert_eq!((w.target, w.chain), (1, vec![2, 3]));
+    r.keep(&rec);
+    assert!(r.installed_text().contains("build fixed"));
+}
+
+#[test]
 fn keep_it_and_roll_back_now() {
     let r = Root::new("1h");
     let rec = Recording::default();
@@ -784,7 +800,7 @@ fn keep_it_and_roll_back_now() {
 }
 
 #[test]
-fn a_changed_window_length_changes_when_the_rollback_runs() {
+fn a_changed_window_length_changes_when_checks_end() {
     let r = Root::new("1h");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
@@ -793,7 +809,7 @@ fn a_changed_window_length_changes_when_the_rollback_runs() {
     let started = Instant::now();
     r.supervise(&rec);
     assert!(started.elapsed() < Duration::from_secs(20));
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
 }
 
 
@@ -1139,7 +1155,7 @@ fn h6_a_snapshot_with_a_schema_the_target_does_not_know_is_refused() {
 }
 
 #[test]
-fn h7_a_build_whose_service_crashes_is_rolled_back_although_its_self_test_passes() {
+fn h7_a_crashing_service_prompts_a_notice_when_its_self_test_passes() {
     let r = Root::new("3s");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
@@ -1149,10 +1165,10 @@ fn h7_a_build_whose_service_crashes_is_rolled_back_although_its_self_test_passes
         vec![svc("p.discord", true, None, 3, Some(101)), svc("p.tick", false, None, 5, Some(1))],
     ];
     r.supervise(&rec);
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
     let text = rec.alert_text("failed");
     assert!(text.contains("service-health") && text.contains("p.discord: not running"), "{text}");
-    assert!(r.installed_text().contains("build good"));
+    assert!(r.installed_text().contains("build crashes"));
 }
 
 #[test]
@@ -1188,7 +1204,7 @@ async fn m4_broken_settings_keep_the_window_and_the_recovery_commands_working() 
     *rec.root.lock().unwrap() = Some(r.root.clone());
     supervisor::supervise(&l, &move || nucleus_core::config::load_generations(&root), &rec.deps()).unwrap();
     let w: Window = store::read_json(&l.window_path()).unwrap().unwrap();
-    assert_eq!(w.status, Status::RolledBack);
+    assert!(w.checks_failed());
     assert!(rec.alert_text("settings").contains("cannot be read"));
 }
 
@@ -1679,7 +1695,7 @@ fn r2_m1_a_failure_before_the_first_round_counts() {
     assert_eq!(w.service_baseline.as_ref().unwrap()[0].runs, 100, "read before the restart");
     assert_eq!(w.service_boot.as_deref(), Some("boot-1"));
     r.supervise(&rec);
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
     assert!(rec.alert_text("failed").contains("p.tick: exited with 101"), "{}", rec.alert_text("failed"));
 
     // After a reboot the counters start again: runs=1, exit 101 fails.
@@ -1690,7 +1706,7 @@ fn r2_m1_a_failure_before_the_first_round_counts() {
     r.install(&rec, &r.build("bad-tick", &[], PASS));
     *rec.boot.lock().unwrap() = Some("boot-2".into());
     r.supervise(&rec);
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
 }
 
 #[test]
@@ -2039,7 +2055,11 @@ fn unlock_file(f: &Path, mode: u32) {
 /// installed; with `without_window` it installs without a window.
 #[test]
 fn r3_h1_a_target_that_cannot_read_the_new_state_refuses_the_install() {
-    for (protocol, reads) in [(store::PROTOCOL.to_string(), false), ("2".to_string(), true)] {
+    for (protocol, reads) in [
+        (store::PROTOCOL.to_string(), false),
+        (store::AUTOMATIC_ROLLBACK_PROTOCOL.to_string(), true),
+        ("2".to_string(), true),
+    ] {
         let r = Root::new("1h");
         let rec = Recording::default();
         r.install(&rec, &r.build_speaking("old", &[], PASS, &protocol, reads));
@@ -2055,6 +2075,15 @@ fn r3_h1_a_target_that_cannot_read_the_new_state_refuses_the_install() {
         let args = install::Args { binary: r.build("new", &[], PASS), without_window: true, ..Default::default() };
         let rep = install::install(&r.layout(), &r.cfg(), &rec.deps(), &args).unwrap();
         assert!(rep.window.is_none() && r.installed_text().contains("build new"));
+        if protocol == store::AUTOMATIC_ROLLBACK_PROTOCOL.to_string() {
+            assert!(std::fs::read_to_string(r.layout().supervisor_bin()).unwrap().contains("build new"));
+            rec.on_rollback_rename(|| panic!("interrupted rollback"));
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rollback_to_1(&r, &rec))).is_err());
+            assert_eq!(r.window().protocol, store::AUTOMATIC_ROLLBACK_PROTOCOL);
+            assert_eq!(generations::txn::load(&r.layout()).unwrap().unwrap().protocol, store::AUTOMATIC_ROLLBACK_PROTOCOL);
+            assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackCompleted(..)));
+            assert_eq!(r.installed_text(), before);
+        }
     }
 }
 
@@ -2332,8 +2361,9 @@ fn c1_the_protocol_3_manifest_is_unchanged() {
     use sha2::Digest;
     let hex: String = sha2::Sha256::digest(&three).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, "5f0355d732f0f16cedc5b086c6f5276d488bc0e07abc77f13894c84744c8c12b");
-    assert!(dir.join(format!("{}.txt", store::PROTOCOL)).exists());
-    assert_eq!(store::PROTOCOL, 4);
+    let four = std::fs::read_to_string(dir.join("4.txt")).unwrap();
+    let current = std::fs::read_to_string(dir.join(format!("{}.txt", store::PROTOCOL))).unwrap();
+    assert!(four.lines().skip(1).eq(current.lines().skip(1)), "the new supervisor keeps protocol 4's file formats");
 }
 
 // ── ADR-049 C1 fix round ─────────────────────────────────────────────────

@@ -467,7 +467,7 @@ pub fn protocol_of(l: &Layout, g: u64) -> Option<u32> {
 /// target, which completes an interrupted rollback, reads them.
 pub fn journal_protocol(l: &Layout, target: u64) -> u32 {
     match protocol_of(l, target) {
-        Some(p) if p == store::PREVIOUS_PROTOCOL => p,
+        Some(p) if [store::PREVIOUS_PROTOCOL, store::AUTOMATIC_ROLLBACK_PROTOCOL].contains(&p) => p,
         _ => store::PROTOCOL,
     }
 }
@@ -536,6 +536,17 @@ pub fn run(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request) -> R
     };
     let mut t = txn::new(l, id, cfg.clone(), Op::Rollback(Box::new(r.clone())));
     t.protocol = journal_protocol(l, req.target);
+    if t.protocol != store::PROTOCOL {
+        // The older supervisor may resume this journal before the rollback
+        // updates window.json. Give it a readable closed window first.
+        if let Some(mut w) = store::load_window(l).map_err(not_started)?.filter(|w| w.protocol != t.protocol) {
+            if w.is_open() {
+                return Err(not_started(anyhow!("an older supervisor cannot take over this open check window")));
+            }
+            w.protocol = t.protocol;
+            store::write_json(&l.window_path(), &w).map_err(not_started)?;
+        }
+    }
     if !quiesced {
         prepare_supervisor(l, completing_generation(l, t.protocol, &r)).map_err(not_started)?;
     }
@@ -823,7 +834,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
             }
             if let Some(id) = &r.window_id {
                 if let Some(mut w) = store::load_window(l)? {
-                    if &w.id == id && w.is_open() {
+                    if &w.id == id && (w.is_open() || w.checks_failed()) {
                         w.close(Status::RolledBack, chrono::Utc::now().timestamp(), r.reason.clone());
                         w.protocol = t.protocol;
                         store::write_json(&l.window_path(), &w)?;

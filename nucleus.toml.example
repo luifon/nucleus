@@ -751,8 +751,8 @@ max_runtime_hours = 12
 # signed builds in `dir` (outside target/), snapshots the databases whose
 # schema a new build changes, and starts a check window after every install.
 # A window supervisor started from the previous generation runs the checks;
-# a failed check alerts at once, and a build still failing at the end of the
-# window is rolled back. Every key is optional. `dir` must resolve (after
+# one failure notice names the failing checks and gives the rollback command.
+# Rollback requires an operator command. Every key is optional. `dir` must resolve (after
 # symbolic links and `..`) outside target/. `chain_max_generations` bounds the
 # installs one window may chain (a failing build and its fixes). A rollback
 # that restores snapshots stops the Nucleus launchd jobs first (with

@@ -49,27 +49,69 @@ pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has n
 pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone of {dbs} from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
 pub const DECIDER_CERT_TEXT: &str = "Nucleus needs you: the decider's certificate {when} (seen by {node}); its renewal or delivery has failed. Check the certificate job on the machine that renews it (tools/deploy/README.md, The decider). {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
+const UPDATE_CHECKS: &[&str] = &["version", "self-test", "services", "service-health"];
+
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
 pub fn record_local(ws: &Path, kind: AlertKind, active: bool) -> Result<bool> {
+    record_local_episode(ws, kind, active, None)
+}
+
+/// A check-window notice travels through the existing swarm episode. The
+/// key carries only the generation and a fixed set of check names.
+pub fn record_generation_check_failure<'a>(
+    ws: &Path,
+    candidate: u64,
+    window_started: i64,
+    failed_checks: impl IntoIterator<Item = &'a str>,
+) -> Result<bool> {
+    let mut mask = 0;
+    for check in failed_checks {
+        if let Some(i) = UPDATE_CHECKS.iter().position(|&name| name == check) {
+            mask |= 1 << i;
+        }
+    }
+    let key = format!("checks-{candidate}-{window_started}-{mask}");
+    record_local_episode(ws, AlertKind::Generations, true, Some(key))
+}
+
+fn record_local_episode(ws: &Path, kind: AlertKind, active: bool, key: Option<String>) -> Result<bool> {
     let local = Local::load(ws)?;
     if !local.cfg.enabled {
         return Ok(false);
     }
     let _lock = super::state::role_lock(ws)?;
     let mut alerts = read_local(ws)?;
-    if active == alerts.iter().any(|a| a.kind == kind) {
+    let existing = alerts.iter().find(|a| a.kind == kind);
+    if active == existing.is_some() && key.as_ref().is_none_or(|key| existing.is_some_and(|a| &a.key == key)) {
         return Ok(true);
     }
     alerts.retain(|a| a.kind != kind);
     if active {
         alerts.push(wire::AlertEpisode {
             kind,
-            key: uuid::Uuid::new_v4().to_string(),
+            key: key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         })
     }
     role::write_private(&ws.join(LOCAL_ALERTS), &serde_json::to_vec(&alerts)?)?;
     Ok(true)
+}
+
+fn generation_check_action(key: &str) -> Option<String> {
+    let (candidate, rest) = key.strip_prefix("checks-")?.split_once('-')?;
+    let (window_started, mask) = rest.rsplit_once('-')?;
+    let candidate: u64 = candidate.parse().ok()?;
+    let _: i64 = window_started.parse().ok()?;
+    let mask: u8 = mask.parse().ok()?;
+    let checks = UPDATE_CHECKS.iter().enumerate()
+        .filter_map(|(i, &name)| (mask & (1 << i) != 0).then_some(name))
+        .collect::<Vec<_>>().join(", ");
+    if checks.is_empty() || mask >= 1 << UPDATE_CHECKS.len() {
+        return None;
+    }
+    Some(format!(
+        "fix generation {candidate}'s failed checks ({checks}) or roll back from its Nucleus workspace with `\"$(cat memory/generations-location)/supervisor/nucleus\" rollback --root \"$PWD\" --dir \"$(cat memory/generations-location)\"`"
+    ))
 }
 fn read_local(ws: &Path) -> Result<Vec<wire::AlertEpisode>> {
     use std::io::Read;
@@ -882,13 +924,20 @@ pub fn problems(
         for p in o.problems.iter().filter(relevant) {
             // Finding 3 after the third upgrade: the local-jobs notice names
             // the cause the report carries, in one code-owned clause.
-            let action = match (p.kind, supervisor) {
+            let update_check = (p.kind == AlertKind::Generations).then(|| {
+                let episode = o.report.operator.episodes.iter().find(|e| e.kind == p.kind)?;
+                generation_check_action(&episode.key).map(|action| (&episode.key, action))
+            }).flatten();
+            let (key, action) = match update_check {
+                Some((key, action)) => (key, action),
+                None => (&p.key, match (p.kind, supervisor) {
                 (AlertKind::Jobs, Some(sp)) => format!("{} (its window supervisor {})", p.kind.text(), sp.cause.text()),
                 _ => p.kind.text().to_string(),
+                }),
             };
             add_pending(
                 &mut out,
-                format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
+                format!("swarm:action:{name}:{}:{key}", p.kind.word()),
                 name,
                 "action",
                 render(&cfg.texts.action, name, &action, link),
@@ -1461,6 +1510,29 @@ mod tests {
         record_local(ws.path(), AlertKind::Backup, false).unwrap();
         record_local(ws.path(), AlertKind::Backup, true).unwrap();
         assert_ne!(read_local(ws.path()).unwrap(), first);
+    }
+
+    #[test]
+    fn a_failed_update_notice_names_the_checks_and_the_manual_command() {
+        let (ws, _, local, clock, mut answer) = setup();
+        let observation = &mut answer.observations[0];
+        observation.problems = vec![Problem {
+            kind: AlertKind::Generations, key: "update".into(), since_wall: clock.wall_ms(),
+        }];
+        let notice = |answer: &Answer| {
+            problems(&local, answer, clock.wall_ms(), "", &ReturnWaits::new()).unwrap()
+                .into_iter().find(|n| n.key.contains(":generations:")).unwrap()
+        };
+        record_generation_check_failure(ws.path(), 2, 30, ["version", "service-health"]).unwrap();
+        answer.observations[0].report.operator.episodes = read_local(ws.path()).unwrap();
+        let first = notice(&answer);
+        assert!(first.text.contains("version, service-health"), "{}", first.text);
+        assert!(first.text.contains("supervisor/nucleus\" rollback --root"), "{}", first.text);
+        record_generation_check_failure(ws.path(), 3, 40, ["self-test"]).unwrap();
+        answer.observations[0].report.operator.episodes = read_local(ws.path()).unwrap();
+        let second = notice(&answer);
+        assert_ne!(first.key, second.key);
+        assert!(second.text.contains("generation 3's failed checks (self-test)"), "{}", second.text);
     }
     #[tokio::test]
     async fn notices_are_once_across_restarts_and_recurring_problems_get_new_keys() {
