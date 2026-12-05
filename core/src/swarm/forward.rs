@@ -181,11 +181,6 @@ pub const TABLE: &[Entry] = &[
     fwd("needs-me", &["holiday", "remove"], Command::AttentionHolidayRemove),
     refused("needs-me", &["materialize"], CONTROL_JOB),
     fwd("reminders", &["add"], Command::RemindersAdd),
-    refused(
-        "reminders",
-        &["authorize"],
-        "records commands under this machine's approvals key after a confirmation typed on its terminal (ADR-041 M7); run it on the primary",
-    ),
     fwd("reminders", &["set-condition"], Command::RemindersSetCondition),
     fwd("reminders", &["set-fallback-cmd"], Command::RemindersSetFallback),
     fwd("reminders", &["set-title"], Command::RemindersSetTitle),
@@ -479,26 +474,11 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
             }
         }
     }
-    // A command a session sets waits for an ADR-040 approval, which belongs
-    // to the session's own machine: only the operator's terminal sets one
-    // from a worker (it records at once, as on the primary).
-    let sets_command = match cmd {
-        Command::RemindersSetCondition | Command::RemindersSetFallback => true,
-        Command::RemindersAdd => p.raw("condition").is_some() || p.raw("fallback_cmd").is_some(),
-        _ => false,
-    };
     // Fix round of S6 (N3 b): a learner filing comes only from the learner
     // job of a worker (a detached process), never from a session or a
     // person's command.
     if cmd == Command::LearnerFile && caller.role != StatedRole::Detached {
         return Err("a learner filing comes only from the learner job".into());
-    }
-    let human_terminal = caller.role == StatedRole::Operator && !caller.in_session && caller.inbound_hop == 0;
-    if sets_command && !human_terminal {
-        return Err(
-            "a condition or fallback command set by a session waits for an approval on the session's own machine; from a worker only the operator's terminal sets one"
-                .into(),
-        );
     }
     let dashes = cmd.stdin_args().iter().filter(|id| p.raw(id).is_some_and(|v| v.iter().any(|x| x == "-"))).count();
     if dashes > 1 {
@@ -1035,7 +1015,7 @@ pub async fn serve(ws: &Path, from: &str, r: Request, runner: std::sync::Arc<dyn
     if !running().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
         return Served::InProgress;
     }
-    let token = match crate::approvals::random_hex(16) {
+    let token = match crate::operator_auth::random_hex(16) {
         Ok(t) => t,
         Err(e) => {
             running().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -1264,7 +1244,7 @@ pub async fn decide(ws: &Path, family: &str, args: &[String], tree: Option<clap:
             let wants_stdin = check(cmd, &p, &stated).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
             let stdin = if wants_stdin { Some(read_stdin().map_err(|why| ForwardError::NotForwardable { command: name(), why })?) } else { None };
             let term = super::role::load(ws).ok().flatten().map(|a| a.highest_term).unwrap_or(0);
-            let id = crate::approvals::random_hex(16).map_err(|e| ForwardError::NotForwardable { command: name(), why: format!("{e:#}") })?;
+            let id = crate::operator_auth::random_hex(16).map_err(|e| ForwardError::NotForwardable { command: name(), why: format!("{e:#}") })?;
             let r = Request { id, command: cmd, args: p.rest.clone().unwrap_or_default(), stdin, caller: stated, term };
             bounded(&r).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
             Ok(Start::Forward(Box::new(r)))

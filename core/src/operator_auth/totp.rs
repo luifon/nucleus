@@ -1,12 +1,10 @@
 //! TOTP codes (RFC 6238: HMAC-SHA1, 30-second steps, 6 digits) for the
-//! dashboard's operator confirmation (ADR-040 §6).
+//! dashboard's operator confirmation.
 //!
-//! The secret is created by `nucleus approvals totp-setup`, which only a
+//! The secret is created by `nucleus operator-auth totp-setup`, which only a
 //! terminal (no Claude session among its ancestors) may run, and is written
-//! with mode 0600 to `[approvals.dashboard] totp_secret_file`, outside the
-//! workspace. The dashboard reads it to check a code. See
-//! `docs/ADR-040-implementation-notes.md` for what protects the file from a
-//! session running as the same user (and what does not).
+//! with mode 0600 to `[operator_auth] totp_secret_file`, outside the
+//! workspace. The dashboard reads it to check a code.
 
 use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
@@ -147,7 +145,7 @@ pub const MAX_FAILURES: usize = 5;
 /// The first lockout lasts this long; each next one twice as long.
 pub const FIRST_LOCKOUT_SECS: u64 = 300;
 /// After this many lockouts in a row the code check stays locked until the
-/// operator runs `nucleus approvals totp-unlock` in a terminal.
+/// operator runs `nucleus operator-auth totp-unlock` in a terminal.
 pub const HARD_LOCK_AFTER: u32 = 4;
 
 /// The code-check state shared by the dashboard and the CLI

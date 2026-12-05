@@ -1,5 +1,5 @@
 pub mod agents;
-pub mod approvals;
+pub mod operator;
 pub mod operator_gate;
 pub mod broker;
 pub mod chat;

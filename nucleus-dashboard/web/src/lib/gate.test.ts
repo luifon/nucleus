@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { unlockBrowser, passkeyUnlock } from "./api/approvals";
+import { unlockBrowser, passkeyUnlock } from "./api/operator";
 import { unlockBroker } from "./api/broker";
 import { deleteChat } from "./api/chat";
 import { ApiError, jsonGet, jsonPost, textGet } from "./api/client";

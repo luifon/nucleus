@@ -204,10 +204,7 @@ pub enum ActionKind {
     BrokerRequest,
     TaskCommand,
     ReminderSchedule,
-    /// S3 fix round, S3-01: an outward tool call of a session Nucleus
-    /// started (the approvals hook takes it).
-    SessionToolCall,
-    /// S3 fix round, S3-06: a reminder's approved condition or fallback
+    /// S3 fix round, S3-06: a reminder's condition or fallback
     /// command (it can do anything): an act with its own limit as maximum.
     ReminderCommand,
     /// Package S4b: a command a worker forwarded, run on the primary.
@@ -575,15 +572,6 @@ fn explicit_swarm_is_off(settings: &Path) -> bool {
     crate::config::load_swarm_at(settings, true).is_ok_and(|(cfg, _, _)| !cfg.enabled)
 }
 
-/// An executable outside managed install paths can participate in standalone
-/// operation when its workspace has an explicit off setting.
-pub fn off_before_hooks() -> bool {
-    match process_binding() {
-        ProcessBinding::Off => true,
-        ProcessBinding::Bound(_, settings) => explicit_swarm_is_off(settings),
-        ProcessBinding::Unavailable => std::env::current_dir().is_ok_and(|ws| explicit_swarm_is_off(&ws)),
-    }
-}
 
 /// Authorize an act against the running executable's own installation.
 pub fn permit_for(action: &Action) -> Result<Permit, Refusal> {

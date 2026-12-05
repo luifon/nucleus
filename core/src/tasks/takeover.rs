@@ -583,10 +583,6 @@ pub(crate) async fn run_adopted(
     {
         sup.claimed_at = started.with_timezone(&chrono::Utc);
     }
-    let approvals = RemoteApprovals {
-        cfg: settings.approvals.clone(),
-        public_url: settings.public_urls.nucleus.clone(),
-    };
     let copy = ws
         .join("memory/logs/tasks")
         .join(format!("{id}.transcript.jsonl"));
@@ -597,7 +593,7 @@ pub(crate) async fn run_adopted(
         follow_remote_windowless(&pool, &mut sup, &client, sid).await
     } else {
         follow_remote(
-            ws, &approvals, &pool, &task, &mut sup, &client, sid, offset, &copy,
+            &pool, &task, &mut sup, &client, sid, offset, &copy,
         )
         .await
     };

@@ -1085,7 +1085,10 @@ impl<'e> Walker<'e> {
                     }
                 }
             }
-            "nucleus" => self.nucleus(rest, scope, what),
+            "nucleus" => {
+                self.nucleus(rest, scope, what);
+                self.writer_step(what);
+            }
             "rm" => self.rm(rest, scope, what),
             "rmdir" => self.rmdir(rest, scope, what),
             "unlink" => self.unlink(rest, scope, what),

@@ -1930,11 +1930,6 @@ pub async fn diff_text(mirror: &Path, base_sha: &str, sha: &str, max_bytes: usiz
     Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
 }
 
-/// The tree id of commit `sha`.
-pub async fn tree_of(mirror: &Path, sha: &str) -> Result<String> {
-    Ok(mirror_ok(mirror, &["rev-parse", &format!("{sha}^{{tree}}")]).await?.trim().to_string())
-}
-
 /// The file names and added lines of a `git diff -U0` text. `---` / `+++`
 /// are file headers only outside a hunk (after `diff --git`, before the
 /// first `@@`); inside a hunk every line starting with `+` is an added line,

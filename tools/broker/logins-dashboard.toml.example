@@ -5,9 +5,9 @@
 # the logins page and the broker routes; every other setting keeps its
 # default.
 
-[approvals.dashboard]
-# ADR-040 §6 confirmation with this dashboard's own TOTP secret, written by
-# `nucleus approvals totp-setup` run as the dashboard user (the deploy
+[operator_auth]
+# Operator confirmation with this dashboard's own TOTP secret, written by
+# `nucleus operator-auth totp-setup` run as the dashboard user (the deploy
 # script's `totp` step). It is a separate authenticator entry from the
 # workspace dashboard's: the workspace user can read that one's secret.
 confirmation = "totp"

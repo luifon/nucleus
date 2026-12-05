@@ -1,14 +1,14 @@
 //! Where a login step that needs the operator is announced (ADR-045 §6),
-//! with ADR-040 §4's routing rules for approvals:
+//! with two notification routes:
 //!
 //! - a login from a session the operator works in (the **chat** route,
-//!   decided from the process tree by `approvals::hook::CallerContext`):
+//!   decided from the process tree):
 //!   `nucleus broker login` tells that session, which tells the operator in
 //!   its chat ([`session_text`]); when the step has not ended after
-//!   `[approvals] chat_whatsapp_after_minutes` (10 by default), the operator
+//!   10 minutes, the operator
 //!   also gets a WhatsApp notice. The wait is at most the step's lifetime
 //!   minus 2 minutes ([`chat_wait_minutes`], review M3), so a larger setting
-//!   (it is shared with approvals) still reaches WhatsApp while the step
+//!   still reaches WhatsApp while the step
 //!   lives;
 //! - a login from background work (bots, reminder fires, tasks, pipeline
 //!   steps; the **background** route): the WhatsApp notice goes out at once.
@@ -38,7 +38,13 @@
 //! (review H2). The reference (which site) is never sent.
 //! Every step is also listed in "what needs you" (ADR-046).
 
-use crate::approvals::Route;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Chat,
+    Background,
+}
+
+pub const WHATSAPP_AFTER_MINUTES: u32 = 10;
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use sqlx::SqlitePool;

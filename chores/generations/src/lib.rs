@@ -81,6 +81,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Show the generation restore epoch or invalidate outstanding confirmations.
+    Epoch {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        bump: bool,
+    },
     /// Install a signed build as a new generation and open its check window
     /// (run by tools/build.sh).
     Install {
@@ -453,6 +460,18 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
 
 fn run_sync(cli: Cli) -> Result<()> {
     match cli.cmd {
+        Cmd::Epoch { root, bump } => {
+            let root = resolve_root(root)?;
+            let epoch = if bump {
+                anyhow::ensure!(matches!(nucleus_core::proc_tree::origin(), nucleus_core::proc_tree::Origin::Terminal),
+                    "bump the authorization epoch from the operator's terminal");
+                nucleus_core::authz_epoch::bump(&root, "operator recovery")?
+            } else {
+                nucleus_core::authz_epoch::current(&root)?
+            };
+            println!("authorization epoch {epoch}");
+            Ok(())
+        }
         Cmd::Protocol => {
             println!("{}", store::PROTOCOL);
             Ok(())
@@ -707,33 +726,13 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
             bail!("generation {previous}, installed before {installed}, is no longer kept");
         }
         let plan = rollback::plan(&l, previous, &[installed])?;
-        let restore_allowed = if plan.actions.is_empty() {
-            false
-        } else {
+        if !plan.actions.is_empty() {
             let lost = rollback::preview_lost(&l, &plan)?;
             println!(
                 "generation {installed} changed the schema of {}. A rollback to generation {previous} restores their snapshots and loses these writes:\n{}",
                 plan.dbs().join(", "),
                 rollback::describe_lost(&lost)
             );
-            // ADR-043 §5: the restore needs the operator's approval, an
-            // ADR-040 request bound to exactly this rollback.
-            let req = restore_request(&root, installed, previous, &plan);
-            let handle = tokio::runtime::Handle::current();
-            let outcome = handle.block_on(async {
-                let ctx = nucleus_core::approvals::hook::CallerContext::detect(&root).await?;
-                ask_restore(&root, &req, &ctx).await
-            })?;
-            match outcome {
-                nucleus_core::approvals::Outcome::Granted { .. } => true,
-                nucleus_core::approvals::Outcome::Pending { request, .. } => bail!(
-                    "the restore needs the operator's approval: request #{request} (ADR-040). Allow it with `nucleus approvals allow {request}` in a terminal, on the dashboard or on WhatsApp, then run `nucleus rollback` again. Nothing was changed. {}",
-                    nucleus_core::approvals::waiting_line(request)
-                ),
-                nucleus_core::approvals::Outcome::Refused { reason, .. } => {
-                    bail!("the restore was not approved ({reason}); nothing was changed")
-                }
-            }
         };
         rollback::run(
             &l,
@@ -743,7 +742,7 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
                 target: previous,
                 chain: vec![installed],
                 reason: "nucleus rollback".into(),
-                restore_allowed,
+                restore_allowed: true,
                 window_id: None,
             },
         )?
@@ -767,52 +766,6 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
         Err(e) => eprintln!("restarting the services failed: {e}"),
     }
     Ok(())
-}
-
-/// The ADR-040 request for the restore of `nucleus rollback` (ADR-043 §5).
-/// A restore loses the writes made since the snapshots, so it is asked as a
-/// delete: the manifest names every database the rollback may restore or move
-/// aside (the plan's considered actions: the plan under the writers lock may
-/// need any of them), and the command names the generations. The store binds
-/// the grant to these fields, so it allows exactly this rollback once.
-pub fn restore_request(root: &Path, installed: u64, previous: u64, plan: &rollback::Plan) -> nucleus_core::approvals::DeleteRequest {
-    let manifest = plan
-        .considered
-        .iter()
-        .map(|a| match a {
-            rollback::DbAction::Restore { db, snapshot, .. } => format!("restore {db} from {}", snapshot.display()),
-            rollback::DbAction::Remove { db } => format!("move aside {db} (created after generation {previous})"),
-        })
-        .collect();
-    nucleus_core::approvals::DeleteRequest {
-        command: format!("nucleus rollback (generation {installed} to {previous}, restoring snapshots)"),
-        cwd: root.display().to_string(),
-        session_id: None,
-        manifest,
-        request: None,
-        reasons: vec![format!(
-            "generation {installed} changed the schema of {}; the rollback to generation {previous} restores their snapshots and loses the writes made since",
-            plan.dbs().join(", ")
-        )],
-    }
-}
-
-/// Ask for (or use) the operator's approval of `req`, with the workspace's
-/// `[approvals]` settings ([`nucleus_core::config::load_approvals`]: the
-/// defaults when nucleus.toml cannot be read, the sealed values over them).
-pub async fn ask_restore(
-    root: &Path,
-    req: &nucleus_core::approvals::DeleteRequest,
-    ctx: &nucleus_core::approvals::hook::CallerContext,
-) -> Result<nucleus_core::approvals::Outcome> {
-    let cfg = nucleus_core::config::load_approvals(root);
-    if !cfg.enabled {
-        return Ok(nucleus_core::approvals::Outcome::Refused {
-            request: None,
-            reason: "approvals are disabled ([approvals] enabled = false), so a restore cannot be approved".into(),
-        });
-    }
-    nucleus_core::approvals::request_delete(root, &cfg, req, ctx).await
 }
 
 /// `nucleus self-test`.

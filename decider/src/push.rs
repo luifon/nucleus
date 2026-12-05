@@ -22,7 +22,6 @@ pub const PROBLEM_KINDS: &[&str] = &[
     "jobs",
     "ticks",
     "whatsapp",
-    "approvals",
     "blocked",
     "first-down",
     "no-primary",
@@ -85,12 +84,6 @@ fn problem(
             s.last_working_key
                 .clone()
                 .unwrap_or_else(|| format!("{node}:{seq}"))
-        } else if kind == "approvals" {
-            s.approval_review
-                .as_ref()
-                .filter(|r| r.primary == node)
-                .map(|r| format!("{node}:takeover:{}", r.term))
-                .unwrap_or_else(|| format!("{node}:{seq}"))
         } else {
             format!("{node}:{seq}")
         },
@@ -123,13 +116,8 @@ pub fn observe(s: &mut StateFile, r: &Report, now: i64, cfg: &crate::config::Con
         );
     }
     let mut problems = vec![];
-    let review_needed = s
-        .approval_review
-        .as_ref()
-        .is_some_and(|review| review.primary == r.node && review.pending != Some(0));
     for kind in swarm_proto::wire::ALERT_KINDS {
-        let active = r.operator.alerts.contains(kind)
-            && (*kind != swarm_proto::wire::AlertKind::Approvals || review_needed);
+        let active = r.operator.alerts.contains(kind);
         if r.operator.unknown_alerts.contains(kind) && !active {
             if let Some(p) = s
                 .notice_problems
@@ -206,17 +194,7 @@ pub fn observe(s: &mut StateFile, r: &Report, now: i64, cfg: &crate::config::Con
         }
     }
     let mut report = r.clone();
-    report
-        .operator
-        .alerts
-        .retain(|kind| *kind != swarm_proto::wire::AlertKind::Approvals || review_needed);
     report.operator.return_id = returning.as_ref().map(identity);
-    // This field is owned by the decider, never by the reporting node.
-    report.operator.approval_review = s
-        .approval_review
-        .as_ref()
-        .filter(|a| a.primary == r.node)
-        .cloned();
     s.observations.retain(|o| o.report.node != r.node);
     s.observations.push(Observation {
         report,

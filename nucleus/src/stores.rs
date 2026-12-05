@@ -49,10 +49,6 @@ async fn migrate(root: &Path) -> Result<()> {
     store!(core::agent_msg::SCHEMA, core::agent_msg::log_db(root));
     store!(core::attention::SCHEMA, core::attention::open(root));
     store!(
-        core::approvals::store::SCHEMA,
-        core::approvals::store::open(root)
-    );
-    store!(
         core::backup_offsite::SCHEMA,
         core::backup_offsite::open(root)
     );
@@ -87,9 +83,6 @@ async fn migrate(root: &Path) -> Result<()> {
         reminders::store::SCHEMA,
         reminders::store::open(&root.join(reminders::store::SCHEMA.db))
     );
-    store!(reminders::commands::SCHEMA, async {
-        Ok(reminders::commands::open(root).await?.pool)
-    });
     store!(discord::SCHEMA, discord::open_store(root));
     store!(
         gmail::SCHEMA,

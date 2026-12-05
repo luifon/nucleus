@@ -52,6 +52,7 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
         local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
+        code_writes: false,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         provider: None,
@@ -70,7 +71,6 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
         env: vec![],
         state_root: None,
         no_tools: false,
-        sandbox: None,
         trust_folder: None,
     })
     .await
@@ -153,6 +153,7 @@ async fn typing_time_64k() {
         local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
+        code_writes: false,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         provider: None,
@@ -171,7 +172,6 @@ async fn typing_time_64k() {
         env: vec![],
         state_root: None,
         no_tools: false,
-        sandbox: None,
         trust_folder: None,
     })
     .await

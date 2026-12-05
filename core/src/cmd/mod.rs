@@ -4,7 +4,7 @@
 //! ADR-033 task ledger, the ADR-036 work store, the ADR-038 skill
 //! suggestions) rather than on a service's state.
 
-pub mod approvals;
+pub mod operator_auth;
 pub mod actions;
 pub mod agents;
 mod agents_more;

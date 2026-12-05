@@ -18,7 +18,6 @@ use nucleus_core::migrate::Schema;
 pub const ALL: &[&Schema] = &[
     &nucleus_core::agent_msg::SCHEMA,
     &nucleus_core::attention::SCHEMA,
-    &nucleus_core::approvals::store::SCHEMA,
     &nucleus_core::backup_offsite::SCHEMA,
     &nucleus_core::broker::alert::SCHEMA,
     &nucleus_core::chore_state::SCHEMA,
@@ -36,7 +35,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::vault::sync::conflict::SCHEMA,
     &nucleus_core::work::store::SCHEMA,
     &reminders::store::SCHEMA,
-    &reminders::commands::SCHEMA,
     &discord::SCHEMA,
     &gmail::SCHEMA,
     &news_fetcher::store::SCHEMA,
@@ -110,7 +108,6 @@ mod tests {
         let root = t.path();
         std::fs::create_dir_all(root.join("memory")).unwrap();
         let opened = vec![
-            (nucleus_core::approvals::store::SCHEMA.db, nucleus_core::approvals::store::open(root).await.unwrap()),
             (nucleus_core::tasks::SCHEMA.db, nucleus_core::tasks::open(root).await.unwrap()),
             (nucleus_core::chore_state::SCHEMA.db, nucleus_core::chore_state::open(root).await.unwrap()),
             (nucleus_core::session_index::SCHEMA.db, nucleus_core::session_index::open(root).await.unwrap()),
@@ -124,7 +121,6 @@ mod tests {
             (nucleus_core::models::check::SCHEMA.db, nucleus_core::models::check::open(root).await.unwrap()),
             (nucleus_core::vault::sync::conflict::SCHEMA.db, nucleus_core::vault::sync::conflict::open(root).await.unwrap()),
             (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
-            (reminders::commands::SCHEMA.db, reminders::commands::open(root).await.unwrap().pool),
         ];
         for (db, pool) in opened {
             let s = ALL.iter().find(|s| s.db == db).unwrap_or_else(|| panic!("{db} is opened but not registered"));

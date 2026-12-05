@@ -15,6 +15,6 @@ export * from "./chat";
 export * from "./dashboard";
 export * from "./tasks";
 export * from "./work";
-export * from "./approvals";
+export * from "./operator";
 export * from "./needsYou";
 export * from "./broker";

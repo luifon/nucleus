@@ -27,8 +27,8 @@ fn write_settings(ws: &Path, root: &Path, secret: &Path, decider_key: &str) {
         .replacen("decider_key = \"\"", &format!("decider_key = \"{decider_key}\""), 1)
         .replacen("[nodes]\nenabled = false", "[nodes]\nenabled = false\nname = \"node-a\"", 1)
         .replacen(
-            "[approvals.dashboard]\n",
-            &format!("[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n", secret.display(), secret.with_file_name("operator-passkeys").display()),
+            "[operator_auth]\n",
+            &format!("[operator_auth]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n", secret.display(), secret.with_file_name("operator-passkeys").display()),
             1,
         );
     let toml = format!(
@@ -60,14 +60,14 @@ async fn worker_acts_name_the_primary_or_accept_home_forwarding_requests() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
     let ws = root.join("ws");
-    let secret = ws.join("claude-config/approvals/operator-totp");
+    let secret = ws.join("claude-config/operator-auth/operator-totp");
     std::fs::create_dir_all(ws.join("memory/documents")).unwrap();
     std::fs::create_dir_all(root.join("vault")).unwrap();
     std::fs::create_dir_all(root.join("web/assets")).unwrap();
     write(&root.join("web/index.html"), "<html></html>");
     write(&ws.join("personas/chat-test.md"), "---\ndisplay_name: Test\n---\nA test persona.\n");
     write(&ws.join("agents.toml"), "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"in-process\"\npersona_venue = \"whatsapp\"\n");
-    nucleus_core::approvals::totp::write_new_secret(&secret, false).unwrap();
+    nucleus_core::operator_auth::totp::write_new_secret(&secret, false).unwrap();
     // The replicas a clone would have brought (a worker cannot create a
     // shared database): made before the swarm is on.
     {
@@ -93,16 +93,16 @@ async fn worker_acts_name_the_primary_or_accept_home_forwarding_requests() {
     std::fs::create_dir_all(root.join("tmux")).unwrap();
     std::env::set_current_dir(&ws).unwrap();
     let settings = nucleus_core::config::Settings::load().unwrap();
-    assert_eq!(Path::new(&settings.approvals.dashboard.totp_secret_file), secret);
+    assert_eq!(Path::new(&settings.operator_auth.totp_secret_file), secret);
     let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
 
     // The unlock (both cookies): the class layer passes, the role decides.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let code = format!("{:06}", nucleus_core::approvals::totp::code_at(&nucleus_core::approvals::totp::read_secret(&secret).unwrap(), now / 30, 6));
+    let code = format!("{:06}", nucleus_core::operator_auth::totp::code_at(&nucleus_core::operator_auth::totp::read_secret(&secret).unwrap(), now / 30, 6));
     let resp = app
         .clone()
         .oneshot(
-            Request::post("/approvals/api/unlock")
+            Request::post("/operator/api/unlock")
                 .header("sec-fetch-site", "same-origin")
                 .header("content-type", "application/json")
                 .body(Body::from(format!("{{\"code\":\"{code}\"}}")))
@@ -122,7 +122,7 @@ async fn worker_acts_name_the_primary_or_accept_home_forwarding_requests() {
     let home_attention = "/api/home/attention";
     let home_edit = format!("{home_attention}/{{id}}");
     let home_writes = [home_attention, home_edit.as_str()];
-    for must in ["/work/api/reply", "/documents/files/{file}", "/approvals/api/decide", "/chat/api/chats"]
+    for must in ["/work/api/reply", "/documents/files/{file}", "/chat/api/chats"]
         .into_iter().chain(home_writes)
     {
         assert!(acts.iter().any(|e| e.path == must), "{must} is an act route of this app");

@@ -685,13 +685,6 @@ pub async fn find_revert(gh: &dyn GhRunner, repo: &str, number: u64, branch: &st
     Ok(pick(&by_head))
 }
 
-/// `PUBLIC`, `PRIVATE` or `INTERNAL`, as GitHub reports the repository's
-/// visibility.
-pub async fn repo_visibility(gh: &dyn GhRunner, repo: &str) -> Result<String> {
-    let v = gh_json(gh, args(&["repo", "view", repo, "--json", "visibility"])).await?;
-    v["visibility"].as_str().map(|s| s.to_ascii_uppercase()).context("gh repo view gave no visibility")
-}
-
 /// A comment on a pull request, before the collaborator filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrComment {

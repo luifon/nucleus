@@ -156,9 +156,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if let (Some("needs_operator"), Some(step)) = (r.error.as_deref(), r.step.clone()) {
                 // ADR-045 §6: the broker holds the page; the operator finishes
                 // the step in the dashboard's live login view and the login
-                // continues from there. The request is routed like an
-                // ADR-040 approval: this session's chat first (WhatsApp after
-                // the chat minutes), or WhatsApp at once for background work.
+                // continues from there. The operator's session sees the link first.
+                // WhatsApp follows after ten minutes, or immediately for background work.
                 record_operator_step(true).await;
                 let settings = crate::config::Settings::load().ok();
                 // The workspace even when the settings do not load, so the
@@ -174,13 +173,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 // workspace's `.env`, never from this process's environment,
                 // which the calling session sets (review H2).
                 let public_url = ws.as_deref().and_then(crate::config::logins_url_of);
-                let minutes = settings.as_ref().map(|s| s.approvals.chat_whatsapp_after_minutes).unwrap_or(10);
+                let minutes = broker::steps::WHATSAPP_AFTER_MINUTES;
                 let route = match &ws {
-                    Some(ws) => match crate::approvals::hook::CallerContext::detect(ws).await {
-                        Ok(c) => c.route,
-                        Err(_) => crate::approvals::Route::Background,
-                    },
-                    None => crate::approvals::Route::Background,
+                    Some(ws) if crate::caller::detect(ws).await.is_ok_and(|c| matches!(c.role, crate::caller::Role::Operator)) => broker::steps::Route::Chat,
+                    _ => broker::steps::Route::Background,
                 };
                 let announced = match &ws {
                     Some(ws) => broker::steps::announce(ws, &step, route, minutes).await,
@@ -191,7 +187,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     Ok(broker::steps::Announced::FellBack { error, .. }) => {
                         eprintln!("recording the login step failed ({error}); the operator was told on WhatsApp at once");
                     }
-                    Err(e) if route == crate::approvals::Route::Background => {
+                    Err(e) if route == broker::steps::Route::Background => {
                         // Nobody would learn of this step: end the login
                         // instead of waiting unseen (fail closed).
                         anyhow::bail!(

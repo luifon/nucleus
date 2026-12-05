@@ -1,6 +1,6 @@
 //! The "what needs you" sources whose stores core owns (ADR-046): work
 //! runs and their lead questions (ADR-036, ADR-049), skill suggestions
-//! (ADR-038), approval requests (ADR-040, ADR-041), and knowledge
+//! (ADR-038) and knowledge
 //! suggestions, monthly agent reviews and automatic edits (ADR-042). Each
 //! opens its store read-only and treats a store that does not exist yet as
 //! empty.
@@ -186,51 +186,6 @@ impl Source for SkillSuggestions {
             Ok(vec![Entry::new(Pending::SkillSuggestion { waiting: waiting.len() as i64, patches }).since(oldest)])
         });
         behind_is_empty(&self.workspace_root, behind, read).await
-    }
-}
-
-/// ADR-040 approval requests waiting for the operator now: the current
-/// epoch, not past their expiry, MAC-verified rows only
-/// (`approvals::store::open_requests`). A delete escalation of the ADR-041
-/// guard is marked as such. No marker or no store: nothing waits (a read
-/// never creates either).
-pub struct ApprovalRequests {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for ApprovalRequests {
-    fn name(&self) -> &'static str {
-        "approval requests"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        use crate::approvals::{self, ActionKind};
-        let Some(pool) = approvals::store::open_read_only(&self.workspace_root).await? else {
-            return Ok(Vec::new());
-        };
-        let path = self.workspace_root.join(approvals::epoch::EPOCH_PATH);
-        let result = async {
-            let epoch = match approvals::epoch::existing(&self.workspace_root) {
-                Some(e) => e,
-                // Requests exist but no marker: none was made in the current
-                // epoch. A marker that does not verify fails closed: the
-                // list may be missing requests, so the source is unreadable.
-                None if !path.exists() => return anyhow::Ok(Vec::new()),
-                None => anyhow::bail!("{} does not verify", path.display()),
-            };
-            Ok(approvals::store::open_requests(&pool, &epoch.token)
-                .await?
-                .into_iter()
-                .map(|r| {
-                    let delete = r.kind() == Some(ActionKind::Delete);
-                    Entry::new(Pending::Approval { request: r.id, delete }).since(r.created_at)
-                })
-                .collect())
-        }
-        .await;
-        pool.close().await;
-        result
     }
 }
 
@@ -646,73 +601,6 @@ mod connected_tests {
         d
     }
 
-    #[tokio::test]
-    async fn open_approval_requests_are_listed_until_decided_or_a_new_epoch() {
-        use crate::approvals::{hook::CallerContext, ActionIdentity, ActionKind, Delivery, DeleteRequest, Route};
-        let d = ws();
-        let src = ApprovalRequests { workspace_root: d.path().to_path_buf() };
-        assert!(src.pending().await.unwrap().is_empty(), "no store: nothing");
-        assert!(!d.path().join(crate::approvals::APPROVALS_DB_PATH).exists(), "a read creates no store");
-        let cfg = crate::config::ApprovalsConfig::default();
-        let ctx = CallerContext {
-            route: Route::Background,
-            agent: "tasks".into(),
-            delivery: Delivery::None,
-            operator: false,
-            automation: None,
-            tree_session: None,
-            terminal: false,
-        };
-        let push = ActionIdentity {
-            kind: ActionKind::GitPush,
-            tool: "Bash".into(),
-            input: serde_json::json!({ "command": "git push" }),
-            destinations: vec!["url https://secret-host.example.invalid/x.git".into()],
-            payload: vec![],
-            cwd: "/w".into(),
-            session_id: "s".into(),
-            agent: "tasks".into(),
-            site: None,
-            fields_hash: None,
-            notes: vec![],
-            automation: None,
-        };
-        crate::approvals::hook::submit(d.path(), &cfg, &push, None, None, &ctx).await.unwrap();
-        let del = DeleteRequest {
-            command: "rm -r big".into(),
-            cwd: "/w".into(),
-            session_id: Some("s".into()),
-            manifest: vec!["file /w/big/a".into()],
-            request: None,
-            reasons: vec!["more than 20 items".into()],
-        };
-        crate::approvals::request_delete(d.path(), &cfg, &del, &ctx).await.unwrap();
-        let list = collect(&crate::needs_you::core_sources(d.path()), &CredentialRules::default()).await;
-        let texts: Vec<&str> = list.lines.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(
-            texts,
-            ["approval #1 · request waits → approve or deny #1", "approval #2 · delete escalation waits → approve or deny #2"],
-            "{:?}",
-            list.unreadable
-        );
-        assert!(list.lines.iter().all(|l| l.kind == Kind::ApprovalRequest && l.since.is_some()));
-        assert!(!serde_json::to_string(&list).unwrap().contains("secret-host"), "no destination reaches a line");
-
-        // Denied: no longer waits.
-        let pool = crate::approvals::store::open(d.path()).await.unwrap();
-        let ep = crate::approvals::epoch::current(d.path()).unwrap();
-        let dec = crate::approvals::store::Decision { allow: false, expected_hash: None, via: "terminal", cause: "t", notify: false, chat_session: None };
-        crate::approvals::store::decide(&pool, &ep.token, &cfg, 1, &dec).await.unwrap().unwrap();
-        let left = src.pending().await.unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].pending, Pending::Approval { request: 2, delete: true });
-        // A restore's new epoch: nothing from before waits.
-        crate::authz_epoch::bump(d.path(), "restore").unwrap();
-        assert!(src.pending().await.unwrap().is_empty());
-        // A marker that does not verify: the source is unreadable, not empty.
-        std::fs::write(d.path().join(crate::approvals::epoch::EPOCH_PATH), "{\"epoch\":9}").unwrap();
-        assert!(src.pending().await.is_err());
-    }
 
     /// ADR-047 §5: open conflicts are listed by id, closed ones are not,
     /// and no path reaches a line.

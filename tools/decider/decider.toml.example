@@ -74,6 +74,6 @@ public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 
 # A problem ends after sustained fresh clear evidence. Every omitted kind is 1h.
 # Kinds: link-device, renew-tailnet-key, backup, offsite-backup, generations,
-# disk, jobs, ticks, whatsapp, approvals, blocked, first-down, no-primary.
+# disk, jobs, ticks, whatsapp, blocked, first-down, no-primary.
 # [problem_clear_hold]
 # disk = "1h"

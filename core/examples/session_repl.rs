@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
             local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
+        code_writes: false,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         provider: None,
@@ -47,7 +48,6 @@ async fn main() -> Result<()> {
         env: vec![],
         state_root: None,
         no_tools: false,
-        sandbox: None,
         trust_folder: None,
     })
     .await?;

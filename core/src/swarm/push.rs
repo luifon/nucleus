@@ -15,7 +15,7 @@ struct Private {
     subscriptions: Vec<PushSubscription>,
 }
 pub fn secret_dir(totp: &str) -> PathBuf {
-    crate::approvals::totp::expand(totp)
+    crate::operator_auth::totp::expand(totp)
         .parent()
         .unwrap_or(Path::new("."))
         .join("swarm-push")

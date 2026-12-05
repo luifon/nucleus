@@ -66,8 +66,6 @@ pub struct StateFile {
     #[serde(default)]
     pub notice_problems: Vec<NoticeProblem>,
     #[serde(default)]
-    pub approval_review: Option<swarm_proto::wire::ApprovalReview>,
-    #[serde(default)]
     pub last_working_wall: Option<i64>,
     #[serde(default)]
     pub last_working_key: Option<String>,
@@ -261,7 +259,6 @@ pub fn init(path: &Path, list: &[NodeKey], term_floor: u64, wall_ms: i64) -> Res
         new_nodes_until: None,
         observations: Vec::new(),
         notice_problems: Vec::new(),
-        approval_review: None,
         last_working_wall: None,
         last_working_key: None,
         seqs: BTreeMap::new(),

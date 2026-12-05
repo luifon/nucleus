@@ -1,43 +1,35 @@
-//! The authorization epoch (ADR-043 §4, ADR-040): one marker for every
-//! grant and confirmation.
-//!
-//! A restore of database snapshots brings back rows as they were when the
-//! snapshot was taken, including approval grants that were used after it
-//! and confirmations that were answered after it. Such rows must not be
-//! usable again. The epoch is a marker outside every snapshotted database:
-//! each restore starts a new epoch before it writes a database, and every
-//! ADR-040 request and every ADR-036 confirmation records the epoch it was
-//! created in.
+//! A generation snapshot restore starts a new authorization epoch before
+//! writing a database. Work confirmations store the epoch in which they
+//! were created, so a restored row cannot issue a decision again.
 //!
 //! The marker is `memory/authorization-epoch.json`, written only here:
 //!
 //! - `epoch`: a counter, one more at every new epoch. ADR-036
 //!   confirmations store it (`work.db` `confirmations.epoch`), the rollback
 //!   journal records it, `history` lists one entry per change.
-//! - `token`: 64 random hex characters, new at every epoch. ADR-040 requests
-//!   store it; a grant is used only in the epoch whose token it carries. A
-//!   random value never repeats, even when the marker file itself came back
-//!   from a backup.
+//! - `token`: a random value that changes each time the epoch is bumped.
 //! - `started_at`: when the epoch started. Confirmations created before it
 //!   are closed by the work pipeline.
-//! - `mac`: HMAC-SHA256 under the approvals key
-//!   ([`crate::approvals::seal`]) over the counter, the token and the start.
-//!   A marker a session wrote (to bring back an earlier epoch's grants) does
+//! - `mac`: HMAC-SHA256 under the epoch key
+//!   over the counter, the token and the start.
+//!   A marker a session wrote to forge an epoch does
 //!   not verify, and every check fails closed until the next [`bump`].
 //!
 //! A missing file is epoch 0. [`current`] and [`existing`] never create it;
-//! [`marker`] creates epoch 0 with a token on first use (an approval
-//! request needs a token). It is never part of a snapshot, so a restore
+//! [`marker`] creates epoch 0 with a token on first use. It is never part of a snapshot, so a restore
 //! cannot move it back. Writes are serialized with an exclusive lock on
 //! `memory/authorization-epoch.lock` and replace the file with a rename, so
 //! a reader sees the old or the new marker, never a partial file.
 //!
 //! [`bump`] is the one way to start an epoch: the rollback's restore (ADR-043
-//! §3.3, §5) and `nucleus approvals epoch bump` both call it. It works on a
+//! §3.3, §5) and `nucleus generations epoch --bump` both call it. It works on a
 //! marker that does not verify or does not parse (that is how the operator
 //! recovers one); the counter then continues from the larger of the last
 //! readable value plus one and the current Unix time in seconds, so it does
 //! not repeat a value an earlier marker had.
+
+mod key;
+pub use key::use_key_for_tests;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -96,10 +88,10 @@ fn valid_token(t: &str) -> bool {
 /// The marker of a parsed file, when its MAC verifies.
 fn verified(f: &EpochFile) -> Result<Marker> {
     if !valid_token(&f.token) || f.started_at.is_empty() {
-        bail!("the authorization epoch has no valid token; run `nucleus approvals epoch bump`");
+        bail!("the authorization epoch has no valid token; run `nucleus generations epoch --bump`");
     }
-    if !crate::approvals::seal::verify(DOMAIN, &mac_data(f.epoch, &f.token, &f.started_at), Some(&f.mac))? {
-        bail!("the authorization epoch does not verify (it was not written by Nucleus); run `nucleus approvals epoch bump`");
+    if !key::verify(DOMAIN, &mac_data(f.epoch, &f.token, &f.started_at), Some(&f.mac))? {
+        bail!("the authorization epoch does not verify (it was not written by Nucleus); run `nucleus generations epoch --bump`");
     }
     Ok(Marker { epoch: f.epoch, token: f.token.clone(), started_at: f.started_at.clone() })
 }
@@ -196,9 +188,9 @@ pub fn bump_marker(workspace_root: &Path, reason: &str) -> Result<Marker> {
 }
 
 fn fresh(epoch: u64, history: Vec<EpochChange>) -> Result<EpochFile> {
-    let token = crate::approvals::random_hex(32)?;
+    let token = crate::operator_auth::random_hex(32)?;
     let started_at = crate::timestamp::now();
-    let mac = crate::approvals::seal::mac(DOMAIN, &mac_data(epoch, &token, &started_at))?;
+    let mac = key::mac(DOMAIN, &mac_data(epoch, &token, &started_at))?;
     Ok(EpochFile { epoch, token, started_at, mac, history })
 }
 

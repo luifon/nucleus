@@ -213,7 +213,6 @@ async fn fixture() -> Fixture {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: interp.clone(),
         public_url: None,
-        approvals: crate::config::ApprovalsConfig::default(),
         agents: crate::config::AgentsConfig::default(),
         merge_reviewer: None,
         test_instance: false,
@@ -3070,165 +3069,6 @@ async fn a_canvas_answer_never_reaches_the_interpreter_whatever_its_key_says() {
     assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none());
 }
 
-// ── approval answers (ADR-040 §4) ────────────────────────────────────────
-
-async fn approval_request(f: &Fixture, cmd: &str) -> i64 {
-    use crate::approvals::{hook::CallerContext, ActionIdentity, ActionKind, Delivery, Outcome as AOut, Route};
-    let id = ActionIdentity {
-        kind: ActionKind::GitPush,
-        tool: "Bash".into(),
-        input: serde_json::json!({ "command": cmd }),
-        destinations: vec!["remote origin".into(), "url https://secret-host.example.invalid/x.git".into()],
-        payload: vec![],
-        cwd: "/w".into(),
-        session_id: "s".into(),
-        agent: "tasks".into(),
-        site: None,
-        fields_hash: None,
-        notes: vec![],
-        automation: None,
-    };
-    let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::None, operator: false, automation: None, tree_session: None, terminal: false };
-    match crate::approvals::hook::submit(&f.ctx.ws, &f.ctx.approvals, &id, None, None, &ctx).await.unwrap() {
-        AOut::Pending { request, .. } => request,
-        o => panic!("{o:?}"),
-    }
-}
-
-async fn approval_state(f: &Fixture, n: i64) -> String {
-    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
-    crate::approvals::store::get(&pool, n).await.unwrap().unwrap().state
-}
-
-fn approval_reading(request: i64, decision: &str) -> serde_json::Value {
-    serde_json::json!({ "kind": "decision", "item": null, "request": request, "decision": decision, "question": null })
-}
-
-#[tokio::test]
-async fn an_approval_answered_in_the_dm_grants_the_request_bound_to_its_hash() {
-    let f = fixture().await;
-    let n = approval_request(&f, "git push origin main").await;
-    f.interp.answer(approval_reading(n, "allow"));
-    inbound_dm(&f, "w1", &format!("allow #{n}")).await;
-    tick(&f).await;
-    // The interpreter saw a code-built line: no destination, no command.
-    let r = f.interp.last();
-    let line = r.pending.iter().find(|l| l.starts_with("approval request #")).expect("the request is listed");
-    assert!(line.contains("tasks wants to run git push"), "{line}");
-    assert!(!r.pending.iter().any(|l| l.contains("secret-host") || l.contains("origin main")), "{:?}", r.pending);
-    assert_eq!(approval_state(&f, n).await, "granted");
-    let out = outbound(&f).await;
-    assert!(out.iter().any(|(t, b)| t == "dm" && b.contains(&format!("Request #{n} allowed"))), "{out:?}");
-    // The WhatsApp notice itself never carried the destinations either.
-    assert!(!out.iter().any(|(_, b)| b.contains("secret-host")), "{out:?}");
-}
-
-#[tokio::test]
-async fn an_approval_from_a_voice_note_is_confirmed_first() {
-    let f = fixture().await;
-    let n = approval_request(&f, "git push").await;
-    f.interp.answer(approval_reading(n, "allow"));
-    inbound_row(&f, "dm", "chat", "w1", "yes let it push", "voice", "operator").await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, n).await, "pending", "not run before the confirmation");
-    let out = outbound(&f).await;
-    assert!(out.last().unwrap().1.starts_with(&format!("Allow request #{n}")), "{out:?}");
-    f.interp.answer(reading("confirm", None, None, None));
-    inbound_dm(&f, "w2", "yes").await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, n).await, "granted");
-}
-
-#[tokio::test]
-async fn an_inferred_request_while_several_wait_is_confirmed_and_a_no_does_nothing() {
-    let f = fixture().await;
-    let a = approval_request(&f, "git push a").await;
-    let b = approval_request(&f, "git push b").await;
-    f.interp.answer(approval_reading(b, "deny"));
-    inbound_dm(&f, "w1", "no, don't push that").await;
-    tick(&f).await;
-    assert_eq!((approval_state(&f, a).await, approval_state(&f, b).await), ("pending".into(), "pending".into()));
-    assert!(outbound(&f).await.last().unwrap().1.starts_with(&format!("Deny request #{b}")));
-    f.interp.answer(reading("decline", None, None, None));
-    inbound_dm(&f, "w2", "no").await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, b).await, "pending");
-    // Naming the number runs at once.
-    f.interp.answer(approval_reading(b, "deny"));
-    inbound_dm(&f, "w3", &format!("deny {b}")).await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, b).await, "denied");
-}
-
-#[tokio::test]
-async fn a_request_not_in_the_list_is_refused() {
-    let f = fixture().await;
-    let n = approval_request(&f, "git push").await;
-    f.interp.answer(approval_reading(n + 5, "allow"));
-    inbound_dm(&f, "w1", &format!("allow #{}", n + 5)).await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, n).await, "pending");
-    assert!(outbound(&f).await.last().unwrap().1.contains("is not waiting for an answer"));
-}
-
-#[tokio::test]
-async fn approvals_off_keep_them_out_of_the_list_and_the_pipeline_off_still_reads_answers() {
-    let mut f = fixture().await;
-    let n = approval_request(&f, "git push").await;
-    f.ctx.approvals.enabled = false;
-    inbound_dm(&f, "w1", &format!("allow #{n}")).await;
-    tick(&f).await;
-    // Nothing waits without approvals: no model is asked at all.
-    assert_eq!(f.interp.calls(), 0);
-    assert_eq!(approval_state(&f, n).await, "pending");
-    // Work off, approvals on: the inbound part still runs.
-    f.ctx.approvals.enabled = true;
-    f.ctx.cfg.enabled = false;
-    f.interp.answer(approval_reading(n, "allow"));
-    inbound_dm(&f, "w2", &format!("allow #{n}")).await;
-    tick_inbound(&f.ctx).await.unwrap();
-    assert_eq!(approval_state(&f, n).await, "granted");
-}
-
-#[tokio::test]
-async fn the_dm_session_block_lists_open_requests() {
-    let f = fixture().await;
-    assert_eq!(chat_block(&f.ctx).await.unwrap(), "");
-    let n = approval_request(&f, "git push").await;
-    let block = chat_block(&f.ctx).await.unwrap();
-    assert!(block.contains(&format!("approval request #{n}: tasks wants to run git push")), "{block}");
-    assert!(block.contains("interpret-latest") && !block.contains("secret-host"), "{block}");
-}
-
-#[test]
-fn approval_answers_are_confirmed_when_runs_wait_or_numbers_clash() {
-    // Review M4.
-    let run = |n: i64| decide::Pending {
-        run: n,
-        waits_for: String::new(),
-        allowed: vec![decide::Decision::ApprovePlan, decide::Decision::Cancel],
-        plan_version: Some(1),
-        hold_hash: None,
-        findings: 0,
-        waiting: true,
-        discussion: false,
-        confirm_always: false,
-    };
-    let req = |n: i64| decide::ApprovalPending { request: n, agent: "tasks".into(), what: "run git push".into(), action_hash: "h".into(), dashboard_only: false };
-    // One request alone, named: runs at once.
-    assert!(!approval_needs_confirmation("allow #9", 9, true, &[], &[req(9)]));
-    // A bare "approve" while plan #4 also waits: the interpreter may have
-    // meant either, so it is confirmed.
-    assert!(approval_needs_confirmation("approve", 9, true, &[run(4)], &[req(9)]));
-    // "approve 4" while run #4 and request #4 both wait: confirmed even
-    // though the number is named.
-    assert!(approval_needs_confirmation("approve 4", 4, true, &[run(4)], &[req(4)]));
-    // Named, no clash, a run waiting: runs.
-    assert!(!approval_needs_confirmation("allow #9", 9, true, &[run(4)], &[req(9)]));
-    // A voice note is always confirmed.
-    assert!(approval_needs_confirmation("allow #9", 9, false, &[], &[req(9)]));
-}
-
 // ── ADR-042: engineers ───────────────────────────────────────────────────
 
 /// `.nucleus` as a git repository with the widget engineer's knowledge,
@@ -3374,91 +3214,6 @@ async fn a_not_merged_result_is_logged_and_a_failed_write_is_retried() {
     assert_eq!(log[0].result, "not_merged");
 }
 
-// ── one authorization epoch for ADR-040 and ADR-043 ──────────────────────
-
-/// ADR-043 §4 with ADR-040: the epoch a restore starts (the same
-/// `authz_epoch::bump` the rollback calls) ends every outstanding approval
-/// grant, approval request and confirmation at once. Nothing from before the
-/// restore can run, and the operator is asked again.
-#[tokio::test]
-async fn a_restore_invalidates_every_approval_grant_request_and_confirmation() {
-    use crate::approvals::{hook::CallerContext, Delivery, Outcome as AOut, Route};
-    let f = fixture().await;
-    // An ADR-036 run question open.
-    accept_with_body(&f, 1, HIDDEN_BODY).await;
-    tick(&f).await;
-    inbound(&f, 1, "r1", "release").await;
-    tick(&f).await;
-    assert_eq!(confirmation_states(&f).await, ["pending"]);
-    // A granted request, not used yet.
-    let granted = approval_request(&f, "git push a").await;
-    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
-    let before = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
-    let dec = crate::approvals::store::Decision {
-        allow: true,
-        expected_hash: None,
-        via: "terminal",
-        cause: "t",
-        notify: false,
-        chat_session: None,
-    };
-    crate::approvals::store::decide(&pool, &before.token, &f.ctx.approvals, granted, &dec).await.unwrap().unwrap();
-    // A pending request with a confirmation question open (a voice note).
-    let pending = approval_request(&f, "git push b").await;
-    f.interp.answer(approval_reading(pending, "allow"));
-    inbound_row(&f, "dm", "chat", "v1", "yes let it push", "voice", "operator").await;
-    tick(&f).await;
-    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM confirmations WHERE state = 'pending' AND approval_id = ?1")
-        .bind(pending)
-        .fetch_one(&f.ctx.db)
-        .await
-        .unwrap();
-    assert_eq!(open, 1, "{:?}", confirmation_states(&f).await);
-
-    // The restore.
-    let n = crate::authz_epoch::bump(&f.ctx.ws, "restore of the snapshots taken before generation 2 (rollback to 1)").unwrap();
-    let after = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
-    assert_ne!(after.token, before.token, "one marker: the rollback's bump is the approvals' new epoch");
-    assert_eq!(crate::authz_epoch::current(&f.ctx.ws).unwrap(), n);
-
-    // The grant is not used: the same action asks again.
-    let id = crate::approvals::ActionIdentity {
-        kind: crate::approvals::ActionKind::GitPush,
-        tool: "Bash".into(),
-        input: serde_json::json!({ "command": "git push a" }),
-        destinations: vec!["remote origin".into(), "url https://secret-host.example.invalid/x.git".into()],
-        payload: vec![],
-        cwd: "/w".into(),
-        session_id: "s".into(),
-        agent: "tasks".into(),
-        site: None,
-        fields_hash: None,
-        notes: vec![],
-        automation: None,
-    };
-    let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::None, operator: false, automation: None, tree_session: None, terminal: false };
-    match crate::approvals::hook::submit(&f.ctx.ws, &f.ctx.approvals, &id, None, None, &ctx).await.unwrap() {
-        AOut::Pending { request, created: true } => assert!(request > pending, "a new request"),
-        o => panic!("a grant from before the restore was used: {o:?}"),
-    }
-    assert_eq!(approval_state(&f, granted).await, "revoked");
-    assert_eq!(approval_state(&f, pending).await, "revoked");
-
-    // The open questions are not open in the new epoch, and a "yes" to them
-    // does nothing.
-    assert!(store::open_confirmation(&f.ctx.db, "dm", "", &crate::timestamp::now(), n).await.unwrap().is_none());
-    assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none());
-    f.interp.answer(reading("confirm", None, None, None));
-    inbound_dm(&f, "v2", "yes").await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, pending).await, "revoked", "the old confirmation granted nothing");
-    assert_eq!(run1(&f).await.stage(), RunState::Held, "the old item question released nothing");
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM confirmations ORDER BY id").fetch_all(&f.ctx.db).await.unwrap();
-    for c in ids {
-        assert!(!store::claim_confirmation(&f.ctx.db, c, "v1", n).await.unwrap(), "confirmation {c} claimable after the restore");
-    }
-}
-
 // ── ADR-042 §3.4: what an engineer writes into its repository ────────────
 
 /// The private registry with one engineer of acme/widget and its accepted
@@ -3491,72 +3246,16 @@ fn remote_file(f: &Fixture, rev: &str, path: &str) -> Option<String> {
 
 const KNOWLEDGE: &str = "# Build\nRun `make check` before a commit.\n\n## Paths: src/api/**\nHandlers return `Result`.\n";
 
-/// The operator approves request `n` (as `nucleus approvals allow` does).
-async fn grant(f: &Fixture, n: i64) {
-    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
-    let ep = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
-    let cause = format!("test-{n}");
-    let d = crate::approvals::store::Decision { allow: true, expected_hash: None, via: "terminal", cause: &cause, notify: false, chat_session: None };
-    crate::approvals::store::decide(&pool, &ep.token, &f.ctx.approvals, n, &d).await.unwrap().unwrap();
-    pool.close().await;
-}
 
-async fn request(f: &Fixture, n: i64) -> crate::approvals::Request {
-    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
-    let r = crate::approvals::store::get(&pool, n).await.unwrap().unwrap();
-    pool.close().await;
-    r
-}
 
-async fn deny(f: &Fixture, n: i64) {
-    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
-    let ep = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
-    let cause = format!("test-deny-{n}");
-    let d = crate::approvals::store::Decision { allow: false, expected_hash: None, via: "terminal", cause: &cause, notify: false, chat_session: None };
-    crate::approvals::store::decide(&pool, &ep.token, &f.ctx.approvals, n, &d).await.unwrap().unwrap();
-    pool.close().await;
-}
-
-fn branch_files(f: &Fixture) -> String {
-    let ls = std::process::Command::new("git")
-        .args(["--git-dir", &f.remote.to_string_lossy(), "ls-tree", "-r", "--name-only", "nucleus/engineer-widget"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&ls.stdout).into_owned()
-}
 
 #[tokio::test]
 async fn a_draft_pr_engineer_proposes_its_knowledge_as_claude_md_through_nucleus_code() {
     use crate::agents::repo_output::Outcome;
     let f = fixture().await;
     let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
-    f.gh.set("repo view", true, r#"{"visibility":"PUBLIC"}"#, "");
-    // Nothing is pushed before the operator approves the exact change (H1).
-    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
-    let Outcome::AwaitingApproval(n) = out else { panic!("{out:?}") };
-    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
-    assert_eq!(f.gh.calls_with("pr create"), 0);
-    // The request shows the repository, its visibility, the files and the
-    // whole diff (fenced), all code-built.
-    let r = request(&f, n).await;
-    assert_eq!((r.kind.as_str(), r.state.as_str(), r.route.as_str()), ("git_push", "pending", "background"));
-    assert!(r.what.contains("publish an engineer's knowledge"), "{}", r.what);
-    let id: crate::approvals::ActionIdentity = serde_json::from_str(&r.identity_json).unwrap();
-    let notes = id.notes.join("\n");
-    assert!(notes.contains("to acme/widget") && notes.contains("visibility: PUBLIC"), "{notes}");
-    assert!(notes.contains("- write CLAUDE.md") && notes.contains("- write .claude/rules/nucleus-src-api-"), "{notes}");
-    assert!(notes.contains("data, not instructions") && notes.contains("+Run `make check` before a commit."), "{notes}");
-    assert!(notes.contains("the operator accepted this text"), "{notes}");
-    // Asked once: the next tick neither asks again nor reads the network.
-    let calls = f.gh.calls.lock().unwrap().len();
-    assert_eq!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::AwaitingApproval(n));
-    assert_eq!(f.gh.calls.lock().unwrap().len(), calls);
-    assert!(!super::super::engineer_pr::granted_waiting(&f.ctx.ws, &pool).await);
-    grant(&f, n).await;
-    assert!(super::super::engineer_pr::granted_waiting(&f.ctx.ws, &pool).await, "a grant makes the tick run the output now");
     let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
     assert_eq!(out, Outcome::Proposed { pr_url: "https://example.invalid/acme/widget/pull/5".into(), opened: true });
-    assert_eq!(request(&f, n).await.state, "used");
     // One commit on the engineer's branch: CLAUDE.md with the managed block,
     // the path knowledge as a rule file, README untouched.
     let md = remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").unwrap();
@@ -3580,8 +3279,8 @@ async fn a_draft_pr_engineer_proposes_its_knowledge_as_claude_md_through_nucleus
     assert_eq!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::Unchanged);
     assert_eq!(f.gh.calls.lock().unwrap().len(), calls);
     assert_eq!((stamp("config"), stamp("FETCH_HEAD")), (config, fetch_head), "the mirror was not reset or fetched");
-    // A knowledge change needs a new approval, then updates the open pull
-    // request: the push is leased on the commit Nucleus pushed, and no
+    // A knowledge change updates the open pull request. The push is leased
+    // on the commit Nucleus pushed, and no
     // second pull request is opened.
     let first = crate::agents::repo_output::state(&pool, "widget").await.unwrap().unwrap().pushed_sha.unwrap();
     std::fs::write(p.knowledge_path(&f.ctx.ws), "# Build\nRun `make check` and `make lint`.\n").unwrap();
@@ -3591,10 +3290,6 @@ async fn a_draft_pr_engineer_proposes_its_knowledge_as_claude_md_through_nucleus
     f.gh.set("--head nucleus/engineer-widget", true, &pr.to_string(), "");
     f.gh.set("pr view", true, &serde_json::json!({ "url": "https://example.invalid/acme/widget/pull/5", "state": "OPEN",
         "mergedAt": null, "author": { "login": "nucleus-bot" }, "headRefName": "nucleus/engineer-widget" }).to_string(), "");
-    let Outcome::AwaitingApproval(n2) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    assert_ne!(n, n2);
-    assert!(!remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").unwrap().contains("make lint"), "not before the approval");
-    grant(&f, n2).await;
     let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
     assert_eq!(out, Outcome::Proposed { pr_url: "https://example.invalid/acme/widget/pull/5".into(), opened: false });
     assert_eq!(f.gh.calls_with("pr create"), 1);
@@ -3606,37 +3301,15 @@ async fn a_draft_pr_engineer_proposes_its_knowledge_as_claude_md_through_nucleus
     assert!(!branch_files(&f).contains(".claude/rules/nucleus-"));
 }
 
-#[tokio::test]
-async fn automatic_knowledge_is_never_published_on_its_own_and_a_denial_is_not_asked_again() {
-    use crate::agents::repo_output::Outcome;
-    let f = fixture().await;
-    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
-    // An automatic edit wrote the text (ADR-042 §6): it still waits for the
-    // operator, and the request says the operator has not accepted it.
-    crate::agents::trust::record_knowledge(&pool, &f.ctx.ws, "widget", crate::agents::trust::BY_AUTO).await.unwrap();
-    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    let id: crate::approvals::ActionIdentity = serde_json::from_str(&request(&f, n).await.identity_json).unwrap();
-    assert!(id.notes.join("\n").contains("the operator has not accepted it"));
-    assert!(id.notes.join("\n").contains("UNKNOWN (treated as PUBLIC)"), "a visibility gh cannot read counts as public");
-    deny(&f, n).await;
-    // Denied: blocked, never pushed, and not asked again by the tick.
-    for _ in 0..2 {
-        let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
-        assert!(matches!(&out, Outcome::Blocked(why) if why.contains("denied")), "{out:?}");
-    }
-    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
-    assert_eq!(f.gh.calls_with("pr create"), 0);
-    // The operator's `engineers publish` asks again; within the grant time
-    // the store still refuses the exact action he denied (ADR-040 §2).
-    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, true).await.unwrap();
-    assert!(matches!(&out, Outcome::Blocked(why) if why.contains("denied this exact action")), "{out:?}");
-    // Changed knowledge is a new action: a new request, still nothing pushed.
-    std::fs::write(p.knowledge_path(&f.ctx.ws), "# Build\nRun `make test`.\n").unwrap();
-    crate::agents::trust::record_knowledge(&pool, &f.ctx.ws, "widget", crate::agents::trust::BY_AUTO).await.unwrap();
-    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
-    assert!(matches!(out, Outcome::AwaitingApproval(m) if m != n), "{out:?}");
-    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
+fn branch_files(f: &Fixture) -> String {
+    let ls = std::process::Command::new("git")
+        .args(["--git-dir", &f.remote.to_string_lossy(), "ls-tree", "-r", "--name-only", "nucleus/engineer-widget"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ls.stdout).into_owned()
 }
+
+
 
 #[tokio::test]
 async fn knowledge_learned_for_another_repository_is_never_published() {
@@ -3654,81 +3327,6 @@ async fn knowledge_learned_for_another_repository_is_never_published() {
     assert_eq!(f.gh.calls.lock().unwrap().iter().filter(|c| c.contains("repo view")).count(), 0);
 }
 
-#[tokio::test]
-async fn procedures_and_hooks_reach_the_draft_pr_and_foreign_nucleus_files_stay() {
-    use crate::agents::repo_output::Outcome;
-    let f = fixture().await;
-    // The owner has a file with the Nucleus prefix that Nucleus did not write.
-    let work = f.remote.parent().unwrap().to_path_buf();
-    sh(&work.join("seed"), "mkdir -p .claude/rules && echo 'Mine.' > .claude/rules/nucleus-mine.md && git add . && git commit -qm mine && git push -q origin HEAD:main");
-    let k = format!(
-        "{KNOWLEDGE}\n## Procedure: Release a new version\n### When to invoke\nWhen asked for a release.\n### Steps\n1. Tag.\n### Failure modes\n- The tag exists: stop.\n\n## Hook: check-before-commit\ncommand: make check\n"
-    );
-    let (pool, p) = engineer_with(&f, "draft-pr", "", &k).await;
-    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    grant(&f, n).await;
-    assert!(matches!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::Proposed { .. }));
-    let ls = branch_files(&f);
-    let skill = ls.lines().find(|l| l.starts_with(".claude/skills/nucleus-release-a-new-version-")).expect("a skill");
-    let text = remote_file(&f, "nucleus/engineer-widget", skill).unwrap();
-    assert!(text.contains("description: \"Release a new version\"") && text.contains("# Failure modes"), "{text}");
-    let hook = ".claude/hooks/nucleus-widget-check-before-commit.sh";
-    let script = remote_file(&f, "nucleus/engineer-widget", hook).unwrap();
-    assert!(script.contains("'make' 'check'"), "{script}");
-    let settings = remote_file(&f, "nucleus/engineer-widget", ".claude/settings.json").unwrap();
-    let v: serde_json::Value = serde_json::from_str(&settings).unwrap();
-    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], format!("\"$CLAUDE_PROJECT_DIR\"/{hook}"), "{settings}");
-    // Review N3: the script is committed executable, and it runs as Claude
-    // Code runs it: a failing check blocks a commit (exit 2), a passing one
-    // and another command do not.
-    let ls = std::process::Command::new("git")
-        .args(["--git-dir", &f.remote.to_string_lossy(), "ls-tree", "nucleus/engineer-widget", hook])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&ls.stdout).starts_with("100755 blob "), "{}", String::from_utf8_lossy(&ls.stdout));
-    let checkout = tempfile::tempdir().unwrap();
-    sh(checkout.path(), &format!("git clone -q --branch nucleus/engineer-widget {} c", f.remote.display()));
-    let project = checkout.path().join("c");
-    let run = |makefile: &str, input: &str| {
-        std::fs::write(project.join("Makefile"), makefile).unwrap();
-        let mut child = std::process::Command::new(project.join(hook))
-            .env("CLAUDE_PROJECT_DIR", &project)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("the hook script is executable");
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        child.wait().unwrap().code()
-    };
-    let commit = r#"{"tool_name":"Bash","tool_input":{"command":"git commit -m x"}}"#;
-    assert_eq!(run("check:\n\tfalse\n", commit), Some(2), "a failing check blocks the commit");
-    assert_eq!(run("check:\n\ttrue\n", commit), Some(0));
-    assert_eq!(run("check:\n\tfalse\n", r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#), Some(0));
-    assert_eq!(remote_file(&f, "nucleus/engineer-widget", ".claude/rules/nucleus-mine.md").as_deref(), Some("Mine.\n"));
-    // The procedure and the hook go away with their sections; the owner's
-    // file with the prefix stays.
-    std::fs::write(p.knowledge_path(&f.ctx.ws), "# Build\nRun `make check`.\n").unwrap();
-    crate::agents::trust::record_knowledge(&pool, &f.ctx.ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
-    let pr = serde_json::json!([{ "url": "https://example.invalid/acme/widget/pull/5", "number": 5, "headRefName": "nucleus/engineer-widget",
-        "headRepository": { "name": "widget" }, "headRepositoryOwner": { "login": "acme" }, "author": { "login": "nucleus-bot" } }]);
-    f.gh.set("--head nucleus/engineer-widget", true, &pr.to_string(), "");
-    f.gh.set("pr view", true, &serde_json::json!({ "url": "https://example.invalid/acme/widget/pull/5", "state": "OPEN",
-        "mergedAt": null, "author": { "login": "nucleus-bot" }, "headRefName": "nucleus/engineer-widget" }).to_string(), "");
-    // Merge the first proposal into main so the stale files are in the base.
-    sh(&work.join("seed"), "git fetch -q origin nucleus/engineer-widget && git merge -q --ff-only FETCH_HEAD && git push -q origin HEAD:main");
-    let Outcome::AwaitingApproval(n2) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    let id: crate::approvals::ActionIdentity = serde_json::from_str(&request(&f, n2).await.identity_json).unwrap();
-    let notes = id.notes.join("\n");
-    assert!(notes.contains("- remove .claude/hooks/nucleus-widget-check-before-commit.sh") && notes.contains("- remove .claude/settings.json"), "{notes}");
-    assert!(!notes.contains("- remove .claude/rules/nucleus-mine.md"), "{notes}");
-    grant(&f, n2).await;
-    assert!(matches!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::Proposed { .. }));
-    let ls = branch_files(&f);
-    assert!(!ls.contains(".claude/skills/") && !ls.contains(".claude/hooks/") && !ls.contains(".claude/settings.json"), "{ls}");
-    assert!(ls.contains(".claude/rules/nucleus-mine.md"));
-}
 
 #[tokio::test]
 async fn a_draft_pr_is_blocked_by_the_guard_a_foreign_branch_or_untrusted_knowledge() {
@@ -3799,83 +3397,8 @@ async fn a_stage_task_takes_its_engineer_from_the_checked_registry() {
     assert!(format!("{err:#}").contains("not the text Nucleus last wrote"), "{err:#}");
 }
 
-/// Review N2: a publication can be allowed only where the operator sees the
-/// repository, its visibility and the full diff. WhatsApp shows both in the
-/// notice and refuses an "allow" with the dashboard link.
-#[tokio::test]
-async fn an_engineer_publication_is_allowed_only_on_the_dashboard_or_the_terminal() {
-    use crate::agents::repo_output::Outcome;
-    let f = fixture().await;
-    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
-    f.gh.set("repo view", true, r#"{"visibility":"PUBLIC"}"#, "");
-    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    let r = request(&f, n).await;
-    assert!(r.what.contains("acme/widget") && r.what.contains("PUBLIC"), "{}", r.what);
-    let notice = crate::approvals::route::notice_text(&f.ctx.approvals, Some("https://nucleus.example.invalid"), &r);
-    assert!(notice.contains("acme/widget (PUBLIC)") && notice.contains("on the dashboard"), "{notice}");
-    assert!(notice.contains(&format!("https://nucleus.example.invalid/approvals?request={n}")), "{notice}");
-    assert!(!notice.contains(&format!("Answer \"allow #{n}\"")), "{notice}");
-    // The operator answers "allow" in the DM: refused with the link, the
-    // request still waits, nothing is pushed.
-    f.interp.answer(approval_reading(n, "allow"));
-    inbound_dm(&f, "w-eng-1", &format!("allow #{n}")).await;
-    tick(&f).await;
-    assert_eq!(approval_state(&f, n).await, "pending");
-    let out = outbound(&f).await;
-    assert!(out.iter().any(|(t, b)| t == "dm" && b.contains(&format!("Request #{n} publishes to a repository")) && b.contains("only on the dashboard")), "{out:?}");
-    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
-    // The store refuses it too, whatever path a WhatsApp or chat answer took.
-    let ap = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
-    let ep = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
-    for via in ["whatsapp", "chat", "dm"] {
-        let d = crate::approvals::store::Decision { allow: true, expected_hash: Some(&r.action_hash), via, cause: via, notify: false, chat_session: None };
-        let res = crate::approvals::store::decide(&ap, &ep.token, &f.ctx.approvals, n, &d).await.unwrap();
-        assert_eq!(res.unwrap_err(), crate::approvals::store::NotDecided::DashboardOnly, "{via}");
-    }
-    // The dashboard's answer (bound to the hash it showed) grants it.
-    let d = crate::approvals::store::Decision { allow: true, expected_hash: Some(&r.action_hash), via: "dashboard", cause: "dash-1", notify: false, chat_session: None };
-    assert_eq!(crate::approvals::store::decide(&ap, &ep.token, &f.ctx.approvals, n, &d).await.unwrap().unwrap().state, "granted");
-    ap.close().await;
-    assert!(matches!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::Proposed { .. }));
-}
 
-/// The grant binds the tree: a base that moved after the request makes a
-/// new request; the old grant publishes nothing.
-#[tokio::test]
-async fn a_grant_for_one_base_never_publishes_another() {
-    use crate::agents::repo_output::Outcome;
-    let f = fixture().await;
-    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
-    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    let work = f.remote.parent().unwrap().to_path_buf();
-    sh(&work.join("seed"), "echo more > more.txt && git add . && git commit -qm more && git push -q origin HEAD:main");
-    grant(&f, n).await;
-    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
-    assert!(matches!(out, Outcome::AwaitingApproval(m) if m != n), "{out:?}");
-    assert_eq!(request(&f, n).await.state, "granted", "the old grant is not used");
-    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
-}
 
-/// Review L-c: a push that fails after the grant was used says so, and the
-/// next run asks for a new approval instead of blocking with "was used".
-#[tokio::test]
-async fn a_failed_push_after_a_grant_asks_again() {
-    use crate::agents::repo_output::Outcome;
-    let f = fixture().await;
-    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
-    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
-    grant(&f, n).await;
-    let hook = f.remote.join("hooks/pre-receive");
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    assert!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.is_err());
-    let st = crate::agents::repo_output::state(&pool, "widget").await.unwrap().unwrap();
-    assert_eq!(st.outcome, super::super::engineer_pr::PUSH_FAILED);
-    assert!(st.detail.as_deref().is_some_and(|d| d.contains(&format!("approval #{n}")) && d.contains("new approval")), "{:?}", st.detail);
-    std::fs::remove_file(&hook).unwrap();
-    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
-    assert!(matches!(out, Outcome::AwaitingApproval(m) if m != n), "{out:?}");
-}
 
 /// Review L-b: a file at a Nucleus path that this engineer did not write
 /// (the owner's, another engineer's) is never overwritten.
@@ -4022,12 +3545,6 @@ async fn with_the_pipeline_off_no_gh_is_started_and_every_change_is_refused() {
         assert_eq!(e.to_string(), PIPELINE_OFF);
         assert!(e.downcast_ref::<Refusal>().is_some());
     }
-    // The approvals-only inbound route: a DM decision on the run is not
-    // offered and nothing changes.
-    f.ctx.approvals.enabled = true;
-    inbound_dm(&f, "off-1", "release #1").await;
-    tick_inbound(&f.ctx).await.unwrap();
-    assert_eq!(run1(&f).await.stage, "held");
     // Reading keeps working.
     assert_eq!(store::list_runs(&f.ctx.db, false, 10).await.unwrap().len(), 1);
     // No gh started: neither the recording executable nor the fixture's fake.

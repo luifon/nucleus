@@ -15,7 +15,7 @@ import { FOCUS_RING, focusId, useScrollIntoView, type AgentsFocus } from "@/lib/
 // ADR-042 on the agents page: every profile (venue, engineer, area) with
 // its track record, counted by the server from the stores, this month's
 // review recommendation, and the pending knowledge suggestions. Accept needs
-// ADR-040's operator confirmation: a browser unlocked on the approvals page
+// ADR-040's operator confirmation: a browser unlocked on the operator access page
 // (the unlock cookie covers every route). Otherwise the page shows the
 // server's refusal.
 

@@ -81,7 +81,7 @@ export function operatorIds(config: { operatorId: string | null; operatorLids: R
  *  or it is an `@lid` id whose digits are in WHATSAPP_OPERATOR_LIDS; or it
  *  is an `@lid` id whose phone number, from `pnForLid` (the bot's LID
  *  mapping), has the operator's digits. The one rule for every operator
- *  check: the DM gate, approvals, the DM routing, the stored `chat` rows
+ *  check: the DM gate, the DM routing, the stored `chat` rows
  *  and the decision block for the DM chat session. */
 export async function isOperatorId(
   jid: string,

@@ -9,7 +9,7 @@
 //!   EOF
 //!
 //! `run` starts an ADR-033 task that runs as the area agent: the area's
-//! agent label (usage, approvals and the track record count per agent), its
+//! agent label (usage and the track record count per agent), its
 //! accepted knowledge in the worker's system prompt, its permission
 //! (`read-only` or `code`) and its folder. From the WhatsApp DM session the
 //! result goes back to the DM.

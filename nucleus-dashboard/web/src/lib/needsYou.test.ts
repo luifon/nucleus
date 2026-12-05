@@ -16,10 +16,10 @@ const line = (kind: NeedsYouLine["kind"], number: number): NeedsYouLine => ({
 
 describe("groupByKind", () => {
   test("groups in kind order and leaves out empty kinds", () => {
-    const g = groupByKind([line("failed_fire", 2), line("work_item", 9), line("approval_request", 1), line("work_item", 3)]);
-    expect(g.map((x) => x.kind)).toEqual(["approval_request", "work_item", "failed_fire"]);
-    expect(g[1].lines.map((l) => l.number)).toEqual([9, 3]);
-    expect(g[2].label).toBe("failed reminder fires");
+    const g = groupByKind([line("failed_fire", 2), line("work_item", 9), line("work_item", 3)]);
+    expect(g.map((x) => x.kind)).toEqual(["work_item", "failed_fire"]);
+    expect(g[0].lines.map((l) => l.number)).toEqual([9, 3]);
+    expect(g[1].label).toBe("failed reminder fires");
   });
   test("a kind from a newer API still shows, last", () => {
     const g = groupByKind([line("new_kind" as NeedsYouLine["kind"], 1), line("work_item", 2)]);

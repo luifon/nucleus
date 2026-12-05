@@ -1,12 +1,12 @@
 //! The passkey (WebAuthn) confirmation of ADR-040 §6, next to the TOTP code.
 //!
 //! The dashboard is the relying party: its origin and relying-party id come
-//! from `[approvals.dashboard] passkey_origin` and `passkey_rp_id`, or, when
+//! from `[operator_auth] passkey_origin` and `passkey_rp_id`, or, when
 //! they are empty, from `NUCLEUS_PUBLIC_URL` ([`fill_from_public_url`]). Both
 //! are sealed with the other approval settings (`seal::SealedSettings`).
 //!
 //! **Registration** needs an enrollment code the operator's terminal issued
-//! (`nucleus approvals passkey-enroll`: the terminal checks of ADR-040 §7
+//! (`nucleus operator-auth passkey-enroll`: the terminal checks
 //! and a TOTP code typed on `/dev/tty`). There is no trust on first use
 //! (review H1): without a TOTP secret, passkeys are refused everywhere
 //! ([`totp_secret_ready`]). Opening an enrollment, removing a passkey and an
@@ -49,7 +49,7 @@
 //! under an exclusive lock on `<file>.lock` and replaced atomically through
 //! `<file>.tmp`. Reads open the file without following a symlink and check
 //! the open descriptor; the temporary file is removed first and created new
-//! without following a symlink (review L3). The approvals hook refuses reads and writes of all three
+//! without following a symlink (review L3). Keep the store and its sidecars private to the dashboard service
 //! (`seal::Protected`), as for the TOTP secret.
 
 pub mod cbor;
@@ -60,7 +60,7 @@ pub mod soft;
 #[cfg(test)]
 mod tests;
 
-use crate::config::ApprovalsDashboardConfig;
+use crate::config::OperatorAuthConfig;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
@@ -90,7 +90,7 @@ pub const DEFAULT_FILE: &str = "~/.config/nucleus/operator-passkeys";
 /// The code-owned WhatsApp notice sent when the terminal opens an enrollment
 /// (before the code is printed).
 pub const ENROLL_OPENED_TEXT: &str = "🔑 A passkey enrollment for the Nucleus dashboard was opened in a terminal \
-(nucleus approvals passkey-enroll). If it was not you, check your terminal sessions and run nucleus approvals \
+(nucleus operator-auth passkey-enroll). If it was not you, check your terminal sessions and run nucleus operator-auth \
 passkey-list.";
 
 /// The code-owned WhatsApp notice of an enrollment cancelled by wrong codes.
@@ -100,16 +100,16 @@ many wrong enrollment codes. If it was not you, something is guessing the code."
 /// The code-owned WhatsApp notice sent when the terminal removes a passkey
 /// (before it is removed).
 pub const PASSKEY_REMOVED_TEXT: &str = "🔑 A passkey is being removed from the Nucleus dashboard confirmations \
-(nucleus approvals passkey-remove). If it was not you, check your terminal sessions and run nucleus approvals \
+(nucleus operator-auth passkey-remove). If it was not you, check your terminal sessions and run nucleus operator-auth \
 passkey-list.";
 
 /// Why passkeys cannot be used without a TOTP secret (review H1).
 pub const NEEDS_TOTP: &str = "passkeys need a TOTP secret, which proves the operator when a passkey is enrolled or \
-removed: run `nucleus approvals totp-setup` in your terminal first";
+removed: run `nucleus operator-auth totp-setup` in your terminal first";
 
 /// Passkeys are usable only once a TOTP secret exists: enrolling and
 /// removing one needs a TOTP code, so no passkey is trusted on first use.
-pub fn totp_secret_ready(cfg: &ApprovalsDashboardConfig) -> Result<()> {
+pub fn totp_secret_ready(cfg: &OperatorAuthConfig) -> Result<()> {
     let path = super::totp::expand(&cfg.totp_secret_file);
     super::totp::read_secret(&path).map(|_| ()).map_err(|e| anyhow!("{NEEDS_TOTP} ({e:#})"))
 }
@@ -209,10 +209,10 @@ impl RelyingParty {
         Ok(RelyingParty { id, origin })
     }
 
-    /// From `[approvals.dashboard]`, after [`fill_from_public_url`].
-    pub fn from_config(cfg: &ApprovalsDashboardConfig) -> Result<RelyingParty> {
+    /// From `[operator_auth]`, after [`fill_from_public_url`].
+    pub fn from_config(cfg: &OperatorAuthConfig) -> Result<RelyingParty> {
         if cfg.passkey_origin.trim().is_empty() {
-            bail!("no passkey origin: set NUCLEUS_PUBLIC_URL or [approvals.dashboard] passkey_origin, then reseal");
+            bail!("no passkey origin: set NUCLEUS_PUBLIC_URL or [operator_auth] passkey_origin, then restart the dashboard");
         }
         let id = if cfg.passkey_rp_id.trim().is_empty() {
             parse_origin(&cfg.passkey_origin)?.1
@@ -226,7 +226,7 @@ impl RelyingParty {
 /// Take the passkey origin and relying-party id from the dashboard's public
 /// URL where `nucleus.toml` leaves them empty. Called by `Settings::load`
 /// before the seal overlay, so a seal records the resolved values.
-pub fn fill_from_public_url(cfg: &mut ApprovalsDashboardConfig, public_url: Option<&str>) {
+pub fn fill_from_public_url(cfg: &mut OperatorAuthConfig, public_url: Option<&str>) {
     if cfg.passkey_origin.trim().is_empty() {
         if let Some(u) = public_url.map(str::trim).filter(|u| !u.is_empty()) {
             let (scheme, rest) = u.split_once("://").unwrap_or(("https", u));
@@ -241,21 +241,6 @@ pub fn fill_from_public_url(cfg: &mut ApprovalsDashboardConfig, public_url: Opti
             cfg.passkey_rp_id = host;
         }
     }
-}
-
-/// What `nucleus approvals passkey-enroll` checks before it asks for the
-/// TOTP code (review H1 and L8): a TOTP secret exists, and the relying
-/// party is valid, with a reseal instruction when a seal left it empty.
-pub fn enroll_preconditions(cfg: &crate::config::ApprovalsConfig) -> Result<RelyingParty> {
-    totp_secret_ready(&cfg.dashboard)?;
-    if cfg.seal == super::seal::SealState::Sealed && cfg.dashboard.passkey_origin.trim().is_empty() {
-        bail!(
-            "the approval settings were sealed before passkeys had an origin, so the dashboard would refuse the \
-             passkey: set NUCLEUS_PUBLIC_URL (or [approvals.dashboard] passkey_origin), run `nucleus approvals seal`, \
-             then enroll"
-        );
-    }
-    RelyingParty::from_config(&cfg.dashboard).context("a passkey needs the dashboard's origin")
 }
 
 // ── the store ───────────────────────────────────────────────────────────
@@ -393,7 +378,7 @@ impl Store {
         Store { path: path.into() }
     }
 
-    pub fn from_config(cfg: &ApprovalsDashboardConfig) -> Store {
+    pub fn from_config(cfg: &OperatorAuthConfig) -> Store {
         let p = if cfg.passkey_file.trim().is_empty() { DEFAULT_FILE } else { cfg.passkey_file.as_str() };
         Store::new(super::totp::expand(p))
     }
@@ -539,11 +524,11 @@ impl std::error::Error for EnrollmentCancelled {}
 /// so the count and the cancellation are kept (review L2).
 fn check_enrollment(f: &mut PasskeyFile, code: &str, now: u64, consume: bool) -> Result<()> {
     let Some(e) = f.enrollment.as_mut() else {
-        bail!("no passkey enrollment is open: run `nucleus approvals passkey-enroll` in your terminal");
+        bail!("no passkey enrollment is open: run `nucleus operator-auth passkey-enroll` in your terminal");
     };
     if e.expires <= now {
         f.enrollment = None;
-        bail!("the enrollment code expired: run `nucleus approvals passkey-enroll` again");
+        bail!("the enrollment code expired: run `nucleus operator-auth passkey-enroll` again");
     }
     if !ct_eq(code_hash(code).as_bytes(), e.code_sha256.as_bytes()) {
         e.failures += 1;
@@ -992,7 +977,7 @@ pub fn finish_registration(
             bail!("this passkey is registered already");
         }
         if f.credentials.len() >= MAX_CREDENTIALS {
-            bail!("{MAX_CREDENTIALS} passkeys are registered; remove one first (`nucleus approvals passkey-remove`)");
+            bail!("{MAX_CREDENTIALS} passkeys are registered; remove one first (`nucleus operator-auth passkey-remove`)");
         }
         let c = Credential {
             id: id.clone(),

@@ -35,7 +35,7 @@ export function workerRefusalText(r: NodeRoleView): string {
 }
 
 /** The gate's own routes stay usable on a worker (unlocking reads there). */
-const GATE_OWN = ["/approvals/api/unlock", "/approvals/api/lock", "/approvals/api/passkey/"];
+const GATE_OWN = ["/operator/api/unlock", "/operator/api/lock", "/operator/api/passkey/"];
 
 /** The refusal of a request on a worker, or null when it may be sent. */
 export function workerRefusal(path: string, method: string): string | null {

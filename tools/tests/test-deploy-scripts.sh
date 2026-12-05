@@ -1129,31 +1129,6 @@ printf 'NUCLEUS_LAUNCHD_PREFIX=dev\n' > "$R/.env"
 run tools/launchd/install.sh --uninstall
 assert_eq "$RC" 2
 
-test_case "P2-04: in a test instance the approval hook goes only into the instance's own Claude folder"
-new_box
-mark_test
-mkdir -p "$R/memory" "$R/tools/hooks"
-cp "$REAL_REPO/tools/hooks/install-approvals-hook.sh" "$REAL_REPO/tools/hooks/approvals-hook.sh" "$REAL_REPO/tools/hooks/approvals-pre-push.sh" "$R/tools/hooks/"
-cp -R "$REAL_REPO/tools/lib" "$R/tools/lib"
-printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-mkdir -p "$H/.claude"; echo '{}' > "$H/.claude/settings.json"
-hook() { env -i HOME="$H" PATH="$B:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" NUCLEUS_BIN="$B/nucleus" NUCLEUS_TEST_REAL_BIN="$NUCLEUS_TEST_REAL_BIN" NUCLEUS_FAKE_SYSROOT="$BOX/sys" FAKE_LOG="$L" bash "$R/tools/hooks/install-approvals-hook.sh" --workspace "$R" "$@" 2>&1; }
-OUT="$(hook)"; RC=$?
-assert_eq "$RC" 0 "$OUT"
-assert_eq "$(cat "$H/.claude/settings.json")" "{}"
-[ -e "$H/.local/share/nucleus/hooks" ] && fail_test "the shared hook folder was written"
-assert_contains "$(cat "$R/claude-config/settings.json")" "approvals-hook.sh"
-[ -x "$R/claude-config/hooks/approvals-hook.sh" ] || fail_test "the hook is not in the instance's folder"
-OUT="$(hook --settings "$H/.claude/settings.json")"; RC=$?
-assert_eq "$RC" 1 "a destination outside the instance's folder"
-assert_eq "$(cat "$H/.claude/settings.json")" "{}"
-mv "$R/claude-config/hooks/approvals-hook.sh" "$BOX/wrapper"
-ln -s "$H/.claude" "$R/claude-config/hooks/approvals-hook.sh"
-OUT="$(hook)"; RC=$?
-assert_eq "$RC" 1 "$OUT"
-assert_contains "$OUT" "test hook destination is a symbolic link"
-assert_eq "$(ls "$H/.claude")" "settings.json"
-
 test_case "test instance delete-guard hook uses its installed config and token state"
 new_box
 mark_test
@@ -1174,12 +1149,10 @@ installed_cmd="$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$R/claude-config
 OUT="$(HOME="$H" NUCLEUS_DELETE_GUARD_CONFIG="$H/.config/nucleus/delete-guard.toml" NUCLEUS_DELETE_GUARD_STATE="$H/state" bash -c "$installed_cmd")"
 assert_eq "$?" 0 "$OUT"
 assert_contains "$OUT" "state: $R/claude-config/delete-guard-state"
-assert_contains "$OUT" "[approvals]"
 assert_not_contains "$OUT" "live fixture"
 OUT="$(HOME="$H" "$R/claude-config/hooks/delete-guard.sh")"
 assert_eq "$?" 0 "$OUT"
 assert_contains "$OUT" "state: $R/claude-config/delete-guard-state"
-assert_contains "$OUT" "[approvals]"
 assert_not_contains "$OUT" "live fixture"
 assert_eq "$(cat "$H/.config/nucleus/delete-guard.toml")" "live fixture"
 mv "$R/claude-config/hooks/delete-guard" "$BOX/guard"

@@ -26,7 +26,6 @@ use crate::claude_session::{
 };
 use crate::config::ClaudeConfig;
 use crate::runner::RunnerId;
-use crate::sandbox::{SandboxSpec, WriteProfile};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,18 +63,13 @@ fn resolve_permission_mode(claude: &ClaudeConfig) -> Option<PermissionMode> {
     }
 }
 
-/// The write sandbox (ADR-041 layer 2) a profile's sessions get: the
-/// Settings-derived `[sandbox]` with the profile's write lists.
-fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
-    SandboxSpec { sandbox: ctx.claude.sandbox.clone(), profile }
-}
-
-fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
+fn base_spawn(ctx: &ProfileContext) -> SpawnOptions {
     SpawnOptions {
         placed_by_primary: false,
             local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
+        code_writes: false,
         runner: RunnerId::ClaudeCode,
         provider: None,
         model: None,
@@ -97,7 +91,6 @@ fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
         env: vec![],
         state_root: None,
         no_tools: false,
-        sandbox: Some(sandbox_spec(ctx, write)),
         trust_folder: None,
     }
 }
@@ -107,7 +100,7 @@ impl SessionProfile {
     /// distiller passes). 180s ceiling, 3s quiescence, end_turn-gated.
     pub fn one_shot_utility(ctx: &ProfileContext) -> Self {
         Self {
-            spawn: base_spawn(ctx, WriteProfile::Utility),
+            spawn: base_spawn(ctx),
             ask: AskOptions {
                 max_wait: Duration::from_secs(180),
                 quiescent_window: Duration::from_secs(3),
@@ -123,7 +116,7 @@ impl SessionProfile {
     /// daily-report skill-fire failure mode, 2026-05-26).
     pub fn one_shot_agentic(ctx: &ProfileContext) -> Self {
         Self {
-            spawn: base_spawn(ctx, WriteProfile::Agentic),
+            spawn: base_spawn(ctx),
             ask: AskOptions {
                 max_wait: Duration::from_secs(300),
                 quiescent_window: Duration::from_secs(5),
@@ -152,7 +145,7 @@ impl SessionProfile {
     /// the argv ignore `add_dirs` and `allowed_tools`, so the chainable
     /// setters cannot widen it. 120s ceiling.
     pub fn one_shot_no_tools(ctx: &ProfileContext) -> Self {
-        let mut spawn = base_spawn(ctx, WriteProfile::NoBash);
+        let mut spawn = base_spawn(ctx);
         spawn.permission_mode = Some(PermissionMode::DontAsk);
         spawn.no_tools = true;
         Self {
@@ -249,13 +242,8 @@ impl SessionProfile {
         self
     }
 
-    /// The write lists of another kind of session (ADR-041 layer 2): the
-    /// task workers map their [`crate::tasks::WorkerProfile`] here. The
-    /// sandbox configuration itself stays the Settings-derived one.
-    pub fn sandbox_profile(mut self, profile: WriteProfile) -> Self {
-        if let Some(spec) = &mut self.spawn.sandbox {
-            spec.profile = profile;
-        }
+    pub(crate) fn code_writes(mut self, enabled: bool) -> Self {
+        self.spawn.code_writes = enabled;
         self
     }
 
@@ -434,7 +422,6 @@ pub fn interactive_pool(
             agent_label: Some(ctx.agent_label.to_string()),
             // Chat venues (Discord, the dashboard chat) write where skill
             // fires do.
-            sandbox: Some(sandbox_spec(ctx, WriteProfile::Agentic)),
             runner: RunnerId::ClaudeCode,
             model: None,
         },
@@ -457,7 +444,6 @@ mod tests {
                 binary: "claude".into(),
                 permission_mode: "auto".into(),
                 disallowed_tools: vec!["Bash(rm *)".into()],
-                sandbox: Default::default(),
             },
         )
     }

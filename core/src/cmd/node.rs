@@ -115,7 +115,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             crate::work::pipeline::register_live_folders(&ws, &settings.generations.dir_path(&ws), &settings.work);
             let identity: Arc<dyn identity::IdentityProvider> = Arc::from(identity::from_config(&cfg)?);
             let host = Arc::new(server::LiveHost::new(&settings, ws.clone()));
-            let state = server::NodeState::new(cfg.clone(), ws, host, identity).with_approvals(settings.approvals.clone())
+            let state = server::NodeState::new(cfg.clone(), ws, host, identity)
                 // The commands a clone may run come from this node's own
                 // settings (`[[work.repos]]`), never from a request.
                 .with_repo_commands(settings.work.repos.clone());
@@ -302,7 +302,6 @@ mod tests {
             scope: None,
             worker: Some("ab".into()),
             session_id: None,
-            automation: None,
             node: None, forwarded: None });
         let op_session = Origin::OperatorSession { session_id: None };
         assert!(authorize(&Origin::Terminal, &Cmd::Serve).is_ok());

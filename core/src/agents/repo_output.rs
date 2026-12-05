@@ -852,9 +852,6 @@ pub enum Outcome {
     Proposed { pr_url: String, opened: bool },
     /// Refused (the reason is stored).
     Blocked(String),
-    /// `draft-pr`: the change waits for the operator's ADR-040 approval
-    /// (the request number).
-    AwaitingApproval(i64),
     /// `draft-pr`: the push waits at the send gate (package S3; the
     /// refusal's words). Not a failure: nothing was attempted.
     Waits(String),
@@ -873,13 +870,11 @@ pub struct OutputState {
     pub outcome: String,
     pub detail: Option<String>,
     pub updated_at: String,
-    /// The ADR-040 request a `draft-pr` publication waits on.
-    pub approval_request: Option<i64>,
 }
 
 pub async fn state(pool: &SqlitePool, profile: &str) -> Result<Option<OutputState>> {
     Ok(sqlx::query_as(
-        "SELECT profile, output, knowledge_hash, target, branch, pushed_sha, pr_url, outcome, detail, updated_at, approval_request
+        "SELECT profile, output, knowledge_hash, target, branch, pushed_sha, pr_url, outcome, detail, updated_at
            FROM repo_outputs WHERE profile = ?1",
     )
     .bind(profile)
@@ -889,7 +884,7 @@ pub async fn state(pool: &SqlitePool, profile: &str) -> Result<Option<OutputStat
 
 pub async fn all_states(pool: &SqlitePool) -> Result<Vec<OutputState>> {
     Ok(sqlx::query_as(
-        "SELECT profile, output, knowledge_hash, target, branch, pushed_sha, pr_url, outcome, detail, updated_at, approval_request
+        "SELECT profile, output, knowledge_hash, target, branch, pushed_sha, pr_url, outcome, detail, updated_at
            FROM repo_outputs ORDER BY profile",
     )
     .fetch_all(pool)
@@ -898,12 +893,12 @@ pub async fn all_states(pool: &SqlitePool) -> Result<Vec<OutputState>> {
 
 pub async fn set_state(pool: &SqlitePool, s: &OutputState) -> Result<()> {
     sqlx::query(
-        "INSERT INTO repo_outputs (profile, output, knowledge_hash, target, branch, pushed_sha, pr_url, outcome, detail, updated_at, approval_request)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO repo_outputs (profile, output, knowledge_hash, target, branch, pushed_sha, pr_url, outcome, detail, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(profile) DO UPDATE SET output = excluded.output, knowledge_hash = excluded.knowledge_hash,
            target = excluded.target, branch = excluded.branch, pushed_sha = excluded.pushed_sha,
            pr_url = excluded.pr_url, outcome = excluded.outcome, detail = excluded.detail,
-           updated_at = excluded.updated_at, approval_request = excluded.approval_request",
+           updated_at = excluded.updated_at",
     )
     .bind(&s.profile)
     .bind(&s.output)
@@ -915,7 +910,6 @@ pub async fn set_state(pool: &SqlitePool, s: &OutputState) -> Result<()> {
     .bind(&s.outcome)
     .bind(&s.detail)
     .bind(crate::timestamp::now())
-    .bind(s.approval_request)
     .execute(pool)
     .await?;
     Ok(())

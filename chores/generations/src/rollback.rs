@@ -964,6 +964,6 @@ mod left_to_clone_tests {
         // The swarm on with no stored answer: not the writer.
         std::fs::write(root.join("nucleus.toml"), "[swarm]\nenabled = true\ndecider_key = \"\"\n[nodes]\nname = \"node-w\"\n").unwrap();
         assert!(super::left_to_clone(root, &root.join("memory/tasks.db")));
-        assert!(!super::left_to_clone(root, &root.join("memory/approvals.db")));
+        assert!(!super::left_to_clone(root, &root.join("memory/backup_offsite.db")));
     }
 }

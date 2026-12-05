@@ -13,8 +13,7 @@
 //! message never carries it.
 //!
 //! Sources read the work items (ADR-036), the skill suggestions (ADR-038),
-//! the lead questions of work runs in planning, the approval requests
-//! (ADR-040, ADR-041 delete escalations included), the knowledge
+//! the lead questions of work runs in planning, the knowledge
 //! suggestions that wait, monthly agent reviews and learned changes reverted
 //! after a failed item (ADR-042, ADR-049 C10); the reminders crate adds the failed reminder fires
 //! (ADR-006), and the ADR-045 login items come from the locked-broker store
@@ -45,8 +44,6 @@ pub const RETURN_TOOL_ROUTE: &str = "/swarm?return-tool";
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename = "NeedsYouKind")]
 pub enum Kind {
-    /// ADR-040 approval requests, ADR-041 delete escalations included.
-    ApprovalRequest,
     /// ADR-045 login steps and a locked broker with a waiting consumer.
     LoginStep,
     /// A session start that fails on a screen only the operator can clear
@@ -72,7 +69,6 @@ pub enum Kind {
     Backup,
     /// ADR-006 reminders whose last fire failed.
     FailedFire,
-    ReminderAuthorization,
     /// Job applications that need action.
     JobApplication,
     /// ADR-049 C2: a model that answered for an entry without `model` and
@@ -97,7 +93,6 @@ impl Kind {
     /// The kind's short label, the first word of its line.
     pub fn label(self) -> &'static str {
         match self {
-            Kind::ApprovalRequest => "approval",
             Kind::LoginStep => "login",
             Kind::SessionStart => "session start",
             Kind::WorkItem => "work",
@@ -108,7 +103,7 @@ impl Kind {
             Kind::AutoEdit => "learned change",
             Kind::VaultConflict => "vault conflict",
             Kind::Backup => "backup",
-            Kind::FailedFire | Kind::ReminderAuthorization => "reminder",
+            Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
             Kind::Model => "model",
             Kind::ModelPin => "model pin",
@@ -178,8 +173,6 @@ pub enum AutoEditTarget {
 /// ids (the work item number, the request number, the suggestion id …).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
-    /// ADR-040: an approval request; `delete` for an ADR-041 escalation.
-    Approval { request: i64, delete: bool },
     /// ADR-045: a login that needs the operator.
     Login { need: LoginNeed },
     /// ADR-036: plan version `version` waits for approval.
@@ -216,7 +209,6 @@ pub enum Pending {
     /// (a delivery that used up its retries, or a broken watcher), read from
     /// its fire log. `paused` when it was paused for it (a broken watcher of
     /// a one-shot); `one_shot` when it will not fire again on its own.
-    ReminderAuthorization { reminder: i64 },
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
@@ -287,7 +279,6 @@ fn plural(n: impl Into<i64>, one: &str, many: &str) -> String {
 impl Pending {
     pub fn kind(&self) -> Kind {
         match self {
-            Pending::Approval { .. } => Kind::ApprovalRequest,
             Pending::Login { .. } => Kind::LoginStep,
             Pending::WorkPlan { .. } | Pending::WorkHeld { .. } | Pending::WorkStopped { .. } => Kind::WorkItem,
             Pending::WorkQuestion { .. } => Kind::SessionQuestion,
@@ -298,7 +289,6 @@ impl Pending {
             Pending::VaultConflict { .. } => Kind::VaultConflict,
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
-            Pending::ReminderAuthorization { .. } => Kind::ReminderAuthorization,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
             Pending::ModelPin { .. } => Kind::ModelPin,
@@ -326,12 +316,6 @@ impl Pending {
             route,
         };
         match *self {
-            Pending::Approval { request, delete } => w(
-                request,
-                if delete { "delete escalation waits".into() } else { "request waits".into() },
-                format!("approve or deny #{request}"),
-                format!("/approvals?request={request}"),
-            ),
             Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed: 0 } } => w(
                 wait,
                 format!(
@@ -455,12 +439,6 @@ impl Pending {
                 };
                 w(id, state, recommendation, format!("/needs-you?backup={id}"))
             }
-            Pending::ReminderAuthorization { reminder } => w(
-                reminder,
-                "command authorization required".into(),
-                format!("run nucleus reminders authorize {reminder} in your terminal"),
-                format!("/reminders?reminder={reminder}"),
-            ),
             Pending::FailedFire { reminder, failures, paused, one_shot } => {
                 let state = if paused {
                     format!("paused after {}", plural(failures, "failed fire", "failed fires in a row"))
@@ -642,7 +620,6 @@ impl Pending {
             Pending::SkillSuggestion { .. } | Pending::KnowledgeSuggestion { .. } => {
                 Some("the suggestion's rationale (reviewer text)")
             }
-            Pending::ReminderAuthorization { .. } => Some("reminder title"),
             Pending::AgentReview { .. } => Some("the monthly review's recommendation (reviewer text)"),
             Pending::ModelRecommendation { .. } => Some("the model comparison's recommendation (model text)"),
             _ => None,
@@ -799,7 +776,6 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
 /// adds the failed-fire source (`reminders::needs_you::sources`).
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
-        Box::new(sources::ApprovalRequests { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::WorkRuns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
@@ -835,7 +811,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "approval requests",
                 "login steps",
                 "work items",
                 "skill suggestions",
@@ -866,11 +841,6 @@ mod tests {
     /// code-written recommendation.
     pub(crate) fn fixtures() -> Vec<(Pending, &'static str)> {
         vec![
-            (Pending::Approval { request: 4, delete: false }, "approval #4 · request waits → approve or deny #4"),
-            (
-                Pending::Approval { request: 5, delete: true },
-                "approval #5 · delete escalation waits → approve or deny #5",
-            ),
             (
                 Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2, failed: 0 } },
                 "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
@@ -1065,7 +1035,6 @@ mod tests {
                 Entry::new(Pending::WorkPlan { item: 9, version: 1 }),
                 Entry::new(Pending::WorkQuestion { item: 3 }),
                 Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }),
-                Entry::new(Pending::Approval { request: 30, delete: false }),
             ],
         ))];
         let list = collect(&sources, &CredentialRules::default()).await;
@@ -1073,7 +1042,6 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                (Kind::ApprovalRequest, 30),
                 (Kind::WorkItem, 2),
                 (Kind::WorkItem, 9),
                 (Kind::SessionQuestion, 3),

@@ -431,7 +431,7 @@ fn each_check_of_a_registration_refuses() {
 
 #[test]
 fn the_relying_party_comes_from_the_config_or_the_public_url() {
-    let mut cfg = crate::config::ApprovalsDashboardConfig::default();
+    let mut cfg = crate::config::OperatorAuthConfig::default();
     assert!(RelyingParty::from_config(&cfg).is_err(), "no origin: no passkey");
     fill_from_public_url(&mut cfg, Some("https://Dash.Example.test:8443/some/path"));
     assert_eq!(cfg.passkey_origin, "https://dash.example.test:8443");
@@ -440,7 +440,7 @@ fn the_relying_party_comes_from_the_config_or_the_public_url() {
     assert_eq!(rp.origin, "https://dash.example.test:8443");
 
     // nucleus.toml values win over the public URL.
-    let mut cfg = crate::config::ApprovalsDashboardConfig {
+    let mut cfg = crate::config::OperatorAuthConfig {
         passkey_origin: "https://ops.example.test".into(),
         passkey_rp_id: "example.test".into(),
         ..Default::default()
@@ -498,23 +498,3 @@ fn the_store_refuses_a_file_others_can_read_and_removes_by_id_or_label() {
     assert!(f.assert(&mut a).unwrap_err().to_string().contains("not registered"));
 }
 
-/// Review H1 and L8: no enrollment without a TOTP secret (no trust on first
-/// use), and a seal without an origin says to reseal.
-#[test]
-fn enrollment_needs_a_totp_secret_and_a_sealed_origin() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = crate::config::ApprovalsConfig::default();
-    cfg.dashboard.totp_secret_file = dir.path().join("operator-totp").to_string_lossy().into_owned();
-    cfg.dashboard.passkey_origin = ORIGIN.into();
-    cfg.dashboard.passkey_rp_id = RP.into();
-    let e = enroll_preconditions(&cfg).unwrap_err().to_string();
-    assert!(e.contains("totp-setup"), "{e}");
-    assert!(totp_secret_ready(&cfg.dashboard).is_err());
-    crate::approvals::totp::write_new_secret(std::path::Path::new(&cfg.dashboard.totp_secret_file), false).unwrap();
-    assert_eq!(enroll_preconditions(&cfg).unwrap().origin, ORIGIN);
-    // Sealed before passkeys had an origin.
-    cfg.seal = crate::approvals::seal::SealState::Sealed;
-    cfg.dashboard.passkey_origin.clear();
-    let e = enroll_preconditions(&cfg).unwrap_err().to_string();
-    assert!(e.contains("nucleus approvals seal"), "{e}");
-}

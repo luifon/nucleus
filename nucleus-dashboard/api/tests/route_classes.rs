@@ -76,9 +76,9 @@ async fn every_route_answers_by_its_class() {
     let toml = example
         .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", root.join("vault").display()), 1)
         .replacen(
-            "[approvals.dashboard]\n",
+            "[operator_auth]\n",
             &format!(
-                "[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n",
+                "[operator_auth]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n",
                 secret.display(),
                 root.join("secret/operator-passkeys").display()
             ),
@@ -93,7 +93,7 @@ async fn every_route_answers_by_its_class() {
         sqlx::query("CREATE TABLE documents (id INTEGER PRIMARY KEY)").execute(&pool).await.unwrap();
         pool.close().await;
     }
-    nucleus_core::approvals::totp::write_new_secret(&secret, false).unwrap();
+    nucleus_core::operator_auth::totp::write_new_secret(&secret, false).unwrap();
     std::fs::create_dir_all(root.join("web/assets")).unwrap();
     write(&root.join("web/index.html"), "<html></html>");
     // SAFETY: this test binary has one test; nothing else reads the
@@ -112,14 +112,14 @@ async fn every_route_answers_by_its_class() {
     std::env::set_current_dir(&ws).unwrap();
     let mut settings = nucleus_core::config::Settings::load().unwrap();
     use nucleus_core::config::DashboardReads;
-    settings.approvals.dashboard.reads = DashboardReads::Device;
+    settings.operator_auth.reads = DashboardReads::Device;
     let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
 
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
         "/api/swarm-push-worker.js", "/api/health", "/news/api", "/reminders/api", "/agents/api", "/usage/api", "/broker/api", "/vault/api", "/api/dashboard", "/api/home",
-        "/chat/api", "/skills/api", "/tasks/api", "/work/api", "/approvals/api", "/needs-you/api", "/diary/api", "/documents/api",
+        "/chat/api", "/skills/api", "/tasks/api", "/work/api", "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
         "/documents/files",
     ] {
         assert!(routes.iter().any(|e| e.path.starts_with(prefix)), "no route under {prefix}");
@@ -131,13 +131,13 @@ async fn every_route_answers_by_its_class() {
         ("/api/swarm-push-worker.js", "GET"),
         ("/api/swarm.webmanifest", "GET"),
         ("/api/health", "GET"),
-        ("/approvals/api/unlock", "GET"),
-        ("/approvals/api/unlock", "POST"),
-        ("/approvals/api/lock", "POST"),
-        ("/approvals/api/passkey/options", "POST"),
-        ("/approvals/api/passkey/unlock", "POST"),
-        ("/approvals/api/passkey/register/options", "POST"),
-        ("/approvals/api/passkey/register", "POST"),
+        ("/operator/api/unlock", "GET"),
+        ("/operator/api/unlock", "POST"),
+        ("/operator/api/lock", "POST"),
+        ("/operator/api/passkey/options", "POST"),
+        ("/operator/api/passkey/unlock", "POST"),
+        ("/operator/api/passkey/register/options", "POST"),
+        ("/operator/api/passkey/register", "POST"),
         ("/assets/{file}", "GET"),
         ("/{page}", "GET"),
     ]
@@ -152,11 +152,11 @@ async fn every_route_answers_by_its_class() {
     // The device cookie from an unlock (and the unlock cookie, not used
     // below).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let code = format!("{:06}", nucleus_core::approvals::totp::code_at(&nucleus_core::approvals::totp::read_secret(&secret).unwrap(), now / 30, 6));
+    let code = format!("{:06}", nucleus_core::operator_auth::totp::code_at(&nucleus_core::operator_auth::totp::read_secret(&secret).unwrap(), now / 30, 6));
     let resp = app
         .clone()
         .oneshot(
-            Request::post("/approvals/api/unlock")
+            Request::post("/operator/api/unlock")
                 .header("sec-fetch-site", "same-origin")
                 .header("content-type", "application/json")
                 .body(Body::from(format!("{{\"code\":\"{code}\"}}")))
@@ -198,8 +198,8 @@ async fn every_route_answers_by_its_class() {
         }
     }
     for mode in [DashboardReads::Open, DashboardReads::Device] {
-        settings.approvals.dashboard.reads = mode;
-        settings.approvals.dashboard.confirmation = "none".into();
+        settings.operator_auth.reads = mode;
+        settings.operator_auth.confirmation = "none".into();
         let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
         for e in &routes {
             let (status, body) = request(&app, e, None).await;

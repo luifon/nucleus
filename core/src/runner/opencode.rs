@@ -403,7 +403,7 @@ fn spawn(
     if pin.sha256.is_none() || pin.path.canonicalize().ok().as_ref() != Some(&pin.path) {
         bail!("task-runner-pin: a canonical pinned binary is required");
     }
-    anyhow::ensure!(opts.local_review.is_none(), "a local review must keep the approvals hook");
+    anyhow::ensure!(opts.local_review.is_none(), "a local review uses Claude Code");
     let permit = if opts.placed_by_primary {
         // The authenticated primary's node call supplies the placement permit.
         None
@@ -944,6 +944,7 @@ env > env
             local_review: None,
             recorded_choice: true,
             runner_sandbox: None,
+            code_writes: true,
             append_system_prompt: None,
             permission_mode: None,
             disallowed_tools: vec![],
@@ -960,10 +961,6 @@ env > env
                 ("LOGNAME".into(), "fixture-account".into()),
             ],
             no_tools: false,
-            sandbox: Some(crate::sandbox::SandboxSpec {
-                sandbox: std::sync::Arc::new(crate::sandbox::Sandbox::default()),
-                profile: crate::sandbox::WriteProfile::Code,
-            }),
             trust_folder: None,
         };
         (ws, work, bin, opts)

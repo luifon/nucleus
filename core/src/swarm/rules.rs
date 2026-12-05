@@ -281,7 +281,6 @@ pub const NOT_REFS: &[(&str, &str)] = &[
     ("revert_ref", "a git commit of a revert"),
     ("origin_ref", "the origin's own reference (a chat id)"),
     ("answer_ref", "the reference of the operator's answer message"),
-    ("approval_id", "a row of the per-machine approvals.db (each machine's own; never cloned)"),
     ("msg_ref", "the reference of an inbound message"),
     ("event_ref", "an event's external reference (source and id)"),
     ("dedup_key", "a deduplication key, not a row id"),

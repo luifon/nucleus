@@ -16,8 +16,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// A home folder for every binary these tests start: a restore starts a new
-/// authorization epoch, whose marker carries a MAC under the approvals key in
-/// `$HOME/.config/nucleus` (ADR-040). The operator's own key is never
+/// authorization epoch, whose marker carries a MAC under the epoch key in
+/// `$HOME/.config/nucleus`. The operator's own key is never
 /// created or read by a test.
 fn test_home() -> &'static Path {
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();

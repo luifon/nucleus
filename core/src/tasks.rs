@@ -297,8 +297,7 @@ impl WorkerProfile {
     /// Tool patterns the profile refuses, on top of the Settings denylist
     /// and the worker denylist. A denylist is not isolation: a `code`
     /// session can still write a script that opens a socket. The OS write
-    /// sandbox is ADR-041 layer 2 ([`Self::write_profile`], off until
-    /// `[sandbox] enabled`); these refusals stop the ordinary paths.
+    /// tool refusals are part of the worker posture.
     pub fn disallowed_tools(self) -> Vec<String> {
         match self {
             Self::Agentic => vec![],
@@ -334,16 +333,6 @@ impl WorkerProfile {
         }
     }
 
-    /// The write sandbox lists of the profile (ADR-041 layer 2): an
-    /// agentic worker writes where skill fires do, a code worker only in
-    /// its clone and the build tool folders, a read-only worker has no Bash.
-    pub fn write_profile(self) -> crate::sandbox::WriteProfile {
-        match self {
-            Self::Agentic => crate::sandbox::WriteProfile::Agentic,
-            Self::ReadOnly => crate::sandbox::WriteProfile::NoBash,
-            Self::Code => crate::sandbox::WriteProfile::Code,
-        }
-    }
 
     /// Profile-specific instructions appended to the worker prompt.
     fn prompt(self) -> &'static str {
@@ -1777,8 +1766,7 @@ async fn run_worker_steps(
                 record.save(ws)?;
             }
             let posture = WorkerProfile::parse(&task.profile).map(|p| worker_posture(settings, p)).unwrap_or_default();
-            let approvals = RemoteApprovals { cfg: settings.approvals.clone(), public_url: settings.public_urls.nucleus.clone() };
-            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture, &approvals).await
+            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture).await
         }
     };
     settle_worker_outcome(settings, workspace_root, &pool, &task, &mut sup, outcome).await
@@ -2070,8 +2058,7 @@ pub fn worker_profile_as(
         .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task_id.to_string());
-    // A node's worker asks the control plane for approvals through the
-    // daemon (ADR-040 on ADR-047): the hook reads this from the process tree.
+    // Keep the worker's node identity in its process tree.
     if let Some(n) = remote_node {
         p = p.env(crate::proc_tree::ENV_NODE_WORKER, n.to_string());
     }
@@ -2081,7 +2068,7 @@ pub fn worker_profile_as(
     p.state_root(workspace_root)
         .trust_folder(crate::runner::trust::TrustableFolder::of(settings, workspace_root, workdir))
         .extend_disallowed_tools(denied)
-        .sandbox_profile(profile.write_profile())
+        .code_writes(profile == WorkerProfile::Code)
 }
 
 /// Told to a worker that a node daemon runs for the control plane.
@@ -2289,7 +2276,7 @@ async fn drive_session(
     // A recorded choice's model is checked against the model that answers
     // (review C2-01).
     let requested = profile_recorded.then_some(model.as_str());
-    let result = follow(workspace_root, pool, task, sup, &mut session, offset, requested).await;
+    let result = follow(pool, task, sup, &mut session, offset, requested).await;
     let _ = session.close().await;
     result
 }
@@ -2430,21 +2417,11 @@ pub fn runner_sandbox(
 }
 
 pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Result<Vec<PathBuf>> {
-    #[derive(Deserialize)]
-    struct ApprovalSettings {
-        #[serde(default)]
-        approvals: crate::config::ApprovalsConfig,
-    }
-    let mut approvals = match std::fs::read_to_string(workspace_root.join("nucleus.toml")) {
-        Ok(text) => toml::from_str::<ApprovalSettings>(&text)?.approvals,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e.into()),
-    };
-    crate::approvals::seal::overlay(&mut approvals);
-    let protected = crate::approvals::seal::Protected::for_workspace(workspace_root, &approvals);
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let workspace_secrets = [".env", "nucleus.toml", ".nucleus", "claude-config"].map(|path| workspace_root.join(path));
-    let mut denied: Vec<_> = protected.secret_dirs.iter().cloned()
+    let auth = crate::config::load_operator_auth(workspace_root)?;
+    let authenticators = [crate::config::expand_home(&auth.totp_secret_file), crate::config::expand_home(&auth.passkey_file)];
+    let mut denied: Vec<_> = authenticators.into_iter().filter_map(|file| file.parent().map(Path::to_path_buf))
         .chain(workspace_secrets)
         .chain(crate::sandbox::command::runner_credentials(&home))
         .filter_map(|path| {
@@ -2459,7 +2436,7 @@ pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Resu
             masks.push(path);
         }
     }
-    anyhow::ensure!(!masks.iter().any(|path| path == checkout), "the runner checkout is an approvals secret directory");
+    anyhow::ensure!(!masks.iter().any(|path| path == checkout), "the runner checkout is an authentication secret directory");
     Ok(masks)
 }
 
@@ -2914,7 +2891,6 @@ async fn drive_remote(
     sup: &mut Supervisor,
     client: &crate::node::client::NodeClient,
     posture: String,
-    approvals: &RemoteApprovals,
 ) -> Result<Outcome> {
     let node = client.node().to_string();
     let copy = workspace_root.join("memory/logs/tasks").join(format!("{}.transcript.jsonl", task.id));
@@ -3004,7 +2980,7 @@ async fn drive_remote(
     let result = if windowless {
         follow_remote_windowless(pool, sup, client, &sid).await
     } else {
-        follow_remote(workspace_root, approvals, pool, task, sup, client, &sid, offset, &copy).await
+        follow_remote(pool, task, sup, client, &sid, offset, &copy).await
     };
     if let Err(e) = client.close(&sid).await {
         tracing::warn!(node = %node, session = %sid, err = %format!("{e:#}"), "tasks: closing the remote session failed");
@@ -3051,17 +3027,8 @@ async fn follow_remote_windowless(
     }
 }
 
-/// The control plane's approval settings, for a remote task's requests.
-#[derive(Debug, Clone, Default)]
-pub struct RemoteApprovals {
-    pub cfg: crate::config::ApprovalsConfig,
-    pub public_url: Option<String>,
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn follow_remote(
-    workspace_root: &Path,
-    approvals: &RemoteApprovals,
     pool: &SqlitePool,
     task: &Task,
     sup: &mut Supervisor,
@@ -3078,7 +3045,7 @@ async fn follow_remote(
         tokio::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).await?;
     }
     let mut tracker = TurnTracker::new();
-    let mut turns = Turns::new(sid);
+    let mut turns = Turns::new();
     // A recorded model's first-turn "model unavailable" (review C2F-01).
     turns.recorded = match crate::models::recorded(&choice_links(pool, &task.id).await?)? {
         Some((_, m)) => Some(m.unwrap_or_else(|| crate::models::DEFAULT_MODEL.into())),
@@ -3100,15 +3067,10 @@ async fn follow_remote(
                     out.flush().await?;
                     offset = c.end;
                     for ev in tracker.feed(&c.chunk) {
-                        if let Some(o) = turns.on(workspace_root, pool, task, ev, sup).await? {
+                        if let Some(o) = turns.on(pool, task, ev, sup).await? {
                             return Ok(o);
                         }
                     }
-                }
-                // ADR-040 on ADR-047: the session's hook waits on the node
-                // for this control plane to record and decide its request.
-                if c.pending_asks > 0 {
-                    answer_asks(workspace_root, approvals, pool, task, client, sid).await;
                 }
                 if !c.alive && c.chunk.is_empty() {
                     return Ok(Outcome::Failed(format!("the worker session window on node {} closed", client.node())));
@@ -3128,148 +3090,24 @@ async fn follow_remote(
         if let Some(o) = sup.check(pool).await? {
             return Ok(o);
         }
-        // The session ended its turn waiting: type the decision message
-        // (the tick cannot reach a node's session), then see whether the
-        // request closed.
-        if turns.waiting.is_some() && turns.last_wait_check.elapsed() >= WAIT_CHECK {
-            type_decisions(workspace_root, approvals, task, client, sid).await;
-        }
-        if let Some(o) = turns.recheck(workspace_root).await {
-            return Ok(o);
-        }
         tokio::time::sleep(REMOTE_POLL).await;
     }
 }
 
-/// Record and decide every approval ask of the remote session in this
-/// control plane's store, and answer each through the node. A failed list
-/// or answer is retried at the next poll; the hook on the node refuses its
-/// action when no answer comes in time.
-async fn answer_asks(
-    workspace_root: &Path,
-    approvals: &RemoteApprovals,
-    pool: &SqlitePool,
-    task: &Task,
-    client: &crate::node::client::NodeClient,
-    sid: &str,
-) {
-    let asks = match client.approvals(sid).await {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: reading the node's approval requests failed");
-            return;
-        }
-    };
-    let side = crate::approvals::remote::TaskSide {
-        task_id: &task.id,
-        session_id: sid,
-        node: client.node(),
-        // A node's worker never runs as an agent profile (ADR-042).
-        agent: TASKS_AGENT_LABEL,
-    };
-    for a in asks {
-        let answer =
-            crate::approvals::remote::decide(workspace_root, &approvals.cfg, approvals.public_url.as_deref(), &side, &a.ask).await;
-        let note = match (answer.outcome.as_str(), answer.request) {
-            ("pending", Some(n)) => format!("approval #{n} requested from node {}", client.node()),
-            ("granted", Some(n)) => format!("approval #{n} used on node {}", client.node()),
-            ("granted", None) => format!("an approved action ran on node {}", client.node()),
-            _ => format!("an action on node {} was refused (ADR-040)", client.node()),
-        };
-        if let Err(e) = client.answer(sid, &a.id, &answer).await {
-            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: answering the node's approval request failed");
-            // The decision was recorded here: a grant it used is spent and
-            // nothing ran (review L1). The task's log says so; the session's
-            // hook refuses its action, and a retry asks again.
-            if let Some(n) = answer.request {
-                let note = format!(
-                    "the answer to approval #{n} ({}) did not reach node {}: the action was not run{}",
-                    answer.outcome,
-                    client.node(),
-                    if answer.outcome == "granted" { ", and the one-time grant was used" } else { "" }
-                );
-                let _ = add_event(pool, &task.id, "progress", &note).await;
-            }
-            continue;
-        }
-        let _ = add_event(pool, &task.id, "progress", &note).await;
-    }
-}
-
-/// Type the due decision messages of this task's requests into its remote
-/// session (`Delivery::Task`).
-async fn type_decisions(
-    workspace_root: &Path,
-    approvals: &RemoteApprovals,
-    task: &Task,
-    client: &crate::node::client::NodeClient,
-    sid: &str,
-) {
-    let due = match crate::approvals::remote::due_messages(workspace_root, &approvals.cfg, &task.id).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: reading due approval messages failed");
-            return;
-        }
-    };
-    for (n, text) in due {
-        let typed = client.submit(sid, &text).await;
-        let err = typed.as_ref().err().map(|e| format!("{e:#}"));
-        if let Err(e) = crate::approvals::remote::mark_typed(workspace_root, n, err.as_deref()).await {
-            tracing::warn!(task = task.short_id(), request = n, err = %format!("{e:#}"), "tasks: recording a typed approval message failed");
-        }
-    }
-}
-
-/// What a worker keeps across the turns of its session, local or remote:
-/// the approval the session waits on (ADR-040) and the tool failures of
-/// every turn (ADR-044: the task's result answers the brief across all its
-/// turns).
 struct Turns {
-    session_id: String,
     /// The recorded model of a run task's choice (review C2F-01): a "model
     /// unavailable" reply then ends the task with `task-model-unavailable`.
     recorded: Option<String>,
-    /// The text of the turn that ended waiting for an approval, re-checked
-    /// until the answer arrives or the request closes.
-    waiting: Option<String>,
-    last_wait_check: Instant,
     failures: Vec<String>,
 }
 
-/// How often a waiting worker re-reads its request.
-const WAIT_CHECK: Duration = Duration::from_secs(5);
-
 impl Turns {
-    fn new(session_id: &str) -> Self {
-        Self { session_id: session_id.to_string(), recorded: None, waiting: None, last_wait_check: Instant::now(), failures: Vec::new() }
+    fn new() -> Self {
+        Self { recorded: None, failures: Vec::new() }
     }
 
     /// One transcript event. `Some(outcome)` ends the task.
-    async fn on(&mut self, workspace_root: &Path, pool: &SqlitePool, task: &Task, ev: TrackEvent, sup: &Supervisor) -> Result<Option<Outcome>> {
-        if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0, tool_failures } = &ev {
-            match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
-                Ok(Some(crate::approvals::route::SessionWait::Waiting { request: n, tool })) => {
-                    // The hook's refusal of the call that waits is not a
-                    // failure: the session runs that call again after the
-                    // answer (ADR-040). The turn's other failures count
-                    // (ADR-044).
-                    collect_failures(&mut self.failures, tool_failures.iter().filter(|f| **f != tool));
-                    worker_write(Some(sup), add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}"))).await?;
-                    self.waiting = Some(text.clone());
-                    self.last_wait_check = Instant::now();
-                    return Ok(None);
-                }
-                Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
-                    return Ok(Some(Outcome::Failed(format!("approval #{request} {why}"))));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Ok(Some(Outcome::Failed(format!("the approval state could not be read: {e:#}"))));
-                }
-            }
-        }
-        self.waiting = None;
+    async fn on(&mut self, pool: &SqlitePool, task: &Task, ev: TrackEvent, sup: &Supervisor) -> Result<Option<Outcome>> {
         if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
             collect_failures(&mut self.failures, tool_failures.iter());
         }
@@ -3279,25 +3117,9 @@ impl Turns {
         }))
     }
 
-    /// While the session waits: every [`WAIT_CHECK`], whether its request
-    /// closed without a way forward (`Some`: fail the task).
-    async fn recheck(&mut self, workspace_root: &Path) -> Option<Outcome> {
-        let text = self.waiting.as_ref()?;
-        if self.last_wait_check.elapsed() < WAIT_CHECK {
-            return None;
-        }
-        self.last_wait_check = Instant::now();
-        match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
-            Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
-                Some(Outcome::Failed(format!("approval #{request} {why}")))
-            }
-            _ => None,
-        }
-    }
 }
 
 async fn follow(
-    workspace_root: &Path,
     pool: &SqlitePool,
     task: &Task,
     sup: &mut Supervisor,
@@ -3309,7 +3131,7 @@ async fn follow(
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
-    let mut turns = Turns::new(session.session_id());
+    let mut turns = Turns::new();
     turns.recorded = requested.map(str::to_string);
     let mut answered = false;
     loop {
@@ -3326,7 +3148,7 @@ async fn follow(
                     }
                 }
                 for ev in tracker.feed(&chunk) {
-                    if let Some(o) = turns.on(workspace_root, pool, task, ev, sup).await? {
+                    if let Some(o) = turns.on(pool, task, ev, sup).await? {
                         return Ok(o);
                     }
                 }
@@ -3342,9 +3164,6 @@ async fn follow(
         }
 
         if let Some(o) = sup.check(pool).await? {
-            return Ok(o);
-        }
-        if let Some(o) = turns.recheck(workspace_root).await {
             return Ok(o);
         }
         if last_alive_check.elapsed() >= Duration::from_secs(10) {
@@ -4350,7 +4169,6 @@ mod tests {
             binary: "claude".into(),
             permission_mode: "auto".into(),
             disallowed_tools: vec![],
-            sandbox: Default::default(),
         };
         let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
         let start = |id: String| {
@@ -4392,7 +4210,7 @@ mod tests {
         let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "m-hard".to_string())];
         let t = create_dispatched(&pool, nt, &choice).await.unwrap();
         let ws = std::path::PathBuf::from("/tmp/ws");
-        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
         let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
         let p = with_recorded_choice(&pool, &t.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap();
         assert_eq!(start_record(&p), ("claude-code", "m-hard".to_string(), true));
@@ -4467,9 +4285,9 @@ mod tests {
         let choice = vec![("runner".to_string(), "codex".to_string()), ("model".to_string(), "m-x".to_string())];
         let t = create_dispatched(pool, nt, &choice).await.unwrap();
         assert!(matches!(claim(pool, &t.id, std::process::id(), 5).await.unwrap(), Claim::Claimed));
-        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
         let ctx = crate::session_profile::ProfileContext { workspace_root: dir, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        let p = with_recorded_choice(pool, &t.id, SessionProfile::one_shot_utility(&ctx).sandbox_profile(crate::sandbox::WriteProfile::Code))
+        let p = with_recorded_choice(pool, &t.id, SessionProfile::one_shot_utility(&ctx).code_writes(true))
             .await
             .unwrap()
             .program(program);
@@ -4524,9 +4342,9 @@ mod tests {
             let t=create_dispatched(&db,nt,&links).await.unwrap();
             assert!(matches!(claim(&db,&t.id,std::process::id(),5).await.unwrap(),Claim::Claimed));
             let t=get(&db,&t.id,&Scope::Operator).await.unwrap();
-            let claude=crate::config::ClaudeConfig {binary:"claude".into(),permission_mode:"auto".into(),disallowed_tools:vec![],sandbox:Default::default()};
+            let claude=crate::config::ClaudeConfig {binary:"claude".into(),permission_mode:"auto".into(),disallowed_tools:vec![]};
             let ctx=crate::session_profile::ProfileContext{workspace_root:work.path(),claude:&claude,tmux_session:"nucleus-test",agent_label:"test"};
-            let profile=with_recorded_choice(&db,&t.id,SessionProfile::one_shot_utility(&ctx).sandbox_profile(crate::sandbox::WriteProfile::Code).state_root(ws.path())).await.unwrap().program(opts.program.unwrap());
+            let profile=with_recorded_choice(&db,&t.id,SessionProfile::one_shot_utility(&ctx).code_writes(true).state_root(ws.path())).await.unwrap().program(opts.program.unwrap());
             let mut sup=Supervisor::new(&cfg(),&t.id,std::process::id());
             let outcome=drive_windowless(ws.path(),&db,&t,&mut sup,profile,"brief").await.unwrap();
             let Outcome::Done{text,..}=outcome else{panic!("{outcome:?}")};
@@ -5000,7 +4818,7 @@ mod tests {
         let t = create_dispatched(&pool, nt, &choice).await.unwrap();
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let o = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap();
+        let o = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
         let Outcome::Failed(why) = o else { panic!("{o:?}") };
         assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::OnNode), "{why}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -5048,7 +4866,7 @@ mod tests {
         assert_eq!(t.host.as_deref(), Some("homelab"));
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture.clone(), &RemoteApprovals::default()).await.unwrap();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture.clone()).await.unwrap();
         assert!(matches!(outcome, Outcome::Done { .. }));
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -5062,7 +4880,7 @@ mod tests {
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("on the node");
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let r = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await;
+        let r = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await;
         assert!(r.is_err() || !matches!(r, Ok(Outcome::Done { .. })), "a start outside the roots must not run");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -5098,7 +4916,7 @@ mod tests {
 
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
         let Outcome::Done { text, .. } = outcome else { panic!("not done") };
         assert!(text.starts_with("echo: [Nucleus background task"), "{text}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -5208,142 +5026,6 @@ mod tests {
         assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host, None);
     }
 
-    /// ADR-040 on ADR-047 with ADR-044: a worker on a node whose push git's
-    /// pre-push check stops waits for the operator exactly as a local
-    /// worker (review M2: it used to end the task "done"): the request is
-    /// recorded in the control plane's store (never the node's) for the
-    /// task's session, the decision message reaches the session through the
-    /// node, the approval covers the push once, and a tool failure of an
-    /// earlier turn still reaches the result.
-    #[tokio::test]
-    async fn a_remote_worker_waits_for_an_approval_through_the_node() {
-        use crate::approvals::remote::{HookAsk, NodeAsk};
-        use crate::node::sign::Signer;
-        use std::sync::atomic::Ordering;
-        let (d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 2);
-        host.quiet.store(true, Ordering::SeqCst);
-        let addr = crate::node::client::tests::start(state.clone()).await;
-        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-        let mut nt = new_task("remote push");
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap().expect("remote");
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        let worker = {
-            let (pool, t, c, ws) = (pool.clone(), t.clone(), c.clone(), d.path().to_path_buf());
-            tokio::spawn(async move {
-                let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-                let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-                drive_remote(&ws, &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await
-            })
-        };
-        async fn until<F: Fn() -> bool>(what: &str, f: F) {
-            for _ in 0..1500 {
-                if f() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            panic!("timed out waiting for {what}");
-        }
-        until("the brief", || host.typed.lock().unwrap().len() == 1).await;
-        let (sid, _, transcript) = state.sessions_for_tests().await.pop().unwrap();
-        let append = |lines: Vec<serde_json::Value>| {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
-            for l in lines {
-                writeln!(f, "{l}").unwrap();
-            }
-        };
-        let asker = crate::node::server::Asker { task_id: t.id.clone(), session_id: sid.clone() };
-        let push = || HookAsk {
-            ask: NodeAsk::PrePush {
-                remote: "origin".into(),
-                url: "https://example.invalid/acme/widget.git".into(),
-                repo: "/srv/work/widget".into(),
-                updates: vec![format!("refs/heads/main {} refs/heads/main {}", "a".repeat(40), crate::approvals::prepush::ZERO)],
-            },
-            wait_secs: 20,
-        };
-
-        // 1. git's pre-push check of the session's push asks: the control
-        //    plane records request #1 for this task's session and answers
-        //    "waiting for approval #1".
-        let a = state.handle_ask(&asker, push()).await;
-        assert_eq!((a.outcome.as_str(), a.request), ("pending", Some(1)), "{a:?}");
-        assert!(a.message.contains("waiting for approval #1"));
-        let ap = crate::approvals::store::open(d.path()).await.unwrap();
-        let r = crate::approvals::store::get(&ap, 1).await.unwrap().unwrap();
-        assert_eq!(r.session_id, sid);
-        assert_eq!(r.delivery(), crate::approvals::Delivery::Task(t.id.clone()));
-        assert!(!node_dir.path().join("memory/approvals.db").exists(), "the node holds no approval state");
-
-        // 2. The session's turn: a failed Read, the refused push, and the
-        //    waiting line.
-        append(vec![
-            serde_json::json!({"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/srv/work/missing"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"no such file"}]}}),
-            serde_json::json!({"type":"assistant","message":{"id":"m2","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"git push origin main"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":a.message}]}}),
-            serde_json::json!({"type":"assistant","message":{"id":"m3","stop_reason":"end_turn","content":[{"type":"text","text":"waiting for approval #1"}]}}),
-            serde_json::json!({"type":"system","subtype":"turn_duration"}),
-        ]);
-        for _ in 0..1500 {
-            let ev = events(&pool, &t.id).await.unwrap();
-            if ev.iter().any(|e| e.message.contains("waiting for the operator's approval #1")) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!worker.is_finished(), "the worker keeps the task while the request waits");
-
-        // 3. The operator allows #1: the worker types the decision message
-        //    through the node.
-        let ep = crate::approvals::epoch::current(d.path()).unwrap();
-        let dec = crate::approvals::store::Decision {
-            allow: true,
-            expected_hash: None,
-            via: "terminal",
-            cause: "t",
-            notify: true,
-            chat_session: None,
-        };
-        crate::approvals::store::decide(&ap, &ep.token, &crate::config::ApprovalsConfig::default(), 1, &dec).await.unwrap().unwrap();
-        until("the decision message", || {
-            host.typed.lock().unwrap().iter().any(|p| p.starts_with(crate::approvals::route::TYPED_PREFIX) && p.contains("#1"))
-        })
-        .await;
-        for _ in 0..500 {
-            if crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().notify == "sent" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().notify, "sent");
-
-        // 4. The session runs the same push again: granted, once.
-        let g = state.handle_ask(&asker, push()).await;
-        assert_eq!(g.outcome.as_str(), "granted", "{g:?}");
-        assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().state, "used");
-
-        // 5. The final turn: the result keeps the earlier turn's failure,
-        //    not the refusal that waited.
-        append(vec![
-            serde_json::json!({"type":"assistant","message":{"id":"m4","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git push origin main"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"ok"}]}}),
-            serde_json::json!({"type":"assistant","message":{"id":"m5","stop_reason":"end_turn","content":[{"type":"text","text":"Pushed the branch."}]}}),
-            serde_json::json!({"type":"system","subtype":"turn_duration"}),
-        ]);
-        let o = tokio::time::timeout(Duration::from_secs(20), worker).await.unwrap().unwrap().unwrap();
-        let Outcome::Done { text, tool_failures } = o else { panic!("not done: {o:?}") };
-        assert_eq!(text, "Pushed the branch.");
-        assert_eq!(tool_failures, vec!["Read".to_string()]);
-        ap.close().await;
-    }
 
     /// Review L9 + M2 at the worker: a remote window that closes fails the
     /// task at the next poll, and the sweep's close reaches the node.
@@ -5374,7 +5056,7 @@ mod tests {
         host.alive.store(false, Ordering::SeqCst);
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let copy = d.path().join("copy.jsonl");
-        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(d.path(), &RemoteApprovals::default(), &pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
+        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(&pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
             .await
             .unwrap()
             .unwrap();

@@ -55,7 +55,7 @@ const SITES: Record<string, { count: number; class: Class }> = {
   'claude_session.ts|"new-window"': { count: 1, class: { gated: ["requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS)", "permit.maxMs"] } },
   "claude_session.ts|promisify(exec)": { count: 1, class: { local: "tmux has-session/new-session on this machine" } },
   "claude_session.ts|spawn(": { count: 2, class: { local: "tmux on this machine; Session.spawn's window is gated in launchWindow" } },
-  "claude_session.ts|spawnSync(": { count: 2, class: { local: "the Nucleus binary and the local Claude Code version check" } },
+  "claude_session.ts|spawnSync(": { count: 1, class: OWN_BINARY },
   "discord_alert.ts|fetch(": { count: 1, class: { gated: ["const permit = await gate(ALERT_MAX_MS)", "AbortSignal.timeout(permit.maxMs)"] } },
   "index.ts|.sendMessage(": { count: 1, class: { gated: ["gate: (maxMs, longKey) => swarmPermit("] } },
   "index.ts|spawn(": { count: 3, class: { local: "tmux kill-session, this Nucleus binary, the QR viewer on this machine" } },
@@ -64,7 +64,6 @@ const SITES: Record<string, { count: number; class: Class }> = {
   // S4: `nucleus swarm writes <db>` and `nucleus swarm mark` (the role
   // rule and the write mark of this machine).
   "restore_gate.ts|execFileSync(": { count: 2, class: OWN_BINARY },
-  "sandbox.ts|execFileSync(": { count: 1, class: OWN_BINARY },
   "restore_gate.ts|exec(": { count: 1, class: { local: "a SQLite statement of the guarded database (not a program)" } },
   "claude_session.ts|promisified exec call": { count: 2, class: { local: "tmux has-session/new-session on this machine" } },
   "transcribe.ts|promisified exec call": { count: 2, class: { local: "local speech-to-text and audio conversion programs" } },

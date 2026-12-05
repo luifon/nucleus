@@ -471,7 +471,7 @@ mod tests {
             workspace: root.path().to_owned(),
             vault: root.path().to_owned(),
         });
-        let gate = Arc::new(OperatorGate::new(nucleus_core::config::ApprovalsDashboardConfig {
+        let gate = Arc::new(OperatorGate::new(nucleus_core::config::OperatorAuthConfig {
             reads: nucleus_core::config::DashboardReads::Open,
             ..Default::default()
         }));

@@ -21,8 +21,7 @@ pub fn test_instance(ws: &Path, toml: &str) -> String {
         format!("NUCLEUS_LAUNCHD_PREFIX={PREFIX}\nNUCLEUS_TIER2_DIR={}\nNUCLEUS_DECIDER_URL=http://127.0.0.1:9\n", ws.join("memory/tier2").display()),
     )
     .unwrap();
-    let out = toml.replacen("[sandbox]\nenabled = false", "[sandbox]\nenabled = true", 1)
-        .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", vault.display()), 1);
+    let out = toml.replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", vault.display()), 1);
     assert!(out.contains(&vault.display().to_string()), "the example's vault_path moved");
     format!("{out}\n[instance]\ntest = true\n")
 }

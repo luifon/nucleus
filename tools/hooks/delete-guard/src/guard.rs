@@ -5,10 +5,7 @@
 //!    a request to rewrite it.
 //! 3. No delete action, or an empty list: the command passes untouched.
 //! 4. List each action (the dry run) and build one sorted list.
-//! 5. A list that needs the operator goes to ADR-040 (`approval`): it runs
-//!    once the operator approved exactly this command, folder, session and
-//!    list; otherwise it is refused, and the request waits for him.
-//! 6. Otherwise the first attempt is refused with the list and a token. An
+//! 5. The first attempt is refused with the list and a token. An
 //!    attempt that carries a token passes only when the guard issued that
 //!    token for the same session, folder, command and list, less than ten
 //!    minutes ago, and it was not used before (`tokens.rs`).

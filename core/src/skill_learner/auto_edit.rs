@@ -121,6 +121,7 @@ impl Reviewer for CodexReviewer {
             local_review: None,
             recorded_choice: false,
             runner_sandbox: Some(rs),
+            code_writes: false,
             runner: RunnerId::Codex,
             provider: None,
             model: None,
@@ -139,7 +140,6 @@ impl Reviewer for CodexReviewer {
             env: self.extra_env.clone(),
             state_root: Some(self.workspace_root.clone()),
             no_tools: true,
-            sandbox: None,
             trust_folder: None,
         };
         let mut session = match Session::spawn(opts).await {

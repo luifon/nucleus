@@ -58,152 +58,13 @@ fn configured_default(ctx: &Ctx, repo: &str) -> Option<String> {
     ctx.cfg.repo(repo).and_then(|r| r.default_branch.clone())
 }
 
-/// Largest diff an approval request shows; a larger change blocks (the
-/// operator approves what he can read, never a cut).
-pub const MAX_SHOWN_DIFF_BYTES: usize = 256 * 1024;
-
-/// The ADR-040 request for one publication: the repository, the branch, the
-/// base commit, the exact files and the whole diff, all code-built; the
-/// knowledge text appears only inside the diff, inside a data fence.
-pub struct Publication<'a> {
-    pub profile: &'a Profile,
-    pub repo: &'a str,
-    pub remote_url: &'a str,
-    pub visibility: &'a str,
-    pub branch: &'a str,
-    pub base_ref: &'a str,
-    pub base_sha: &'a str,
-    pub tree: &'a str,
-    pub files: &'a [(String, Option<String>)],
-    pub diff: &'a str,
-    pub knowledge_hash: &'a str,
-    pub recorded_by: Option<&'a str>,
-    pub sources: &'a [crate::skill_learner::knowledge::KnowledgeSourceRow],
-}
-
-impl Publication<'_> {
-    pub fn identity(&self, ws: &std::path::Path) -> crate::approvals::ActionIdentity {
-        use crate::approvals::{ActionIdentity, ActionKind, PayloadPart};
-        let by = match self.recorded_by {
-            Some(crate::agents::trust::BY_OPERATOR) => "the operator accepted this text",
-            Some(_) => "an automatic edit wrote this text; the operator has not accepted it",
-            None => "no record",
-        };
-        let mut notes = vec![
-            format!("Publish the accepted knowledge of the engineer `{}` to {}.", self.profile.name, self.repo),
-            format!("Repository visibility: {}.", self.visibility),
-            format!("Branch {} on {} (base {} at {}), then a draft pull request; Nucleus never merges.", self.branch, self.remote_url, self.base_ref, self.base_sha),
-            format!("Knowledge {}: {by}.", &self.knowledge_hash[..self.knowledge_hash.len().min(12)]),
-        ];
-        if self.sources.is_empty() {
-            notes.push("Learned from: no recorded source (written before sources were recorded, or by the operator).".into());
-        } else {
-            notes.push("Learned from:".into());
-            notes.extend(self.sources.iter().map(|r| format!("- {}", r.describe())));
-        }
-        notes.push(format!("Files ({}):", self.files.len()));
-        notes.extend(self.files.iter().map(|(p, t)| format!("- {} {}", if t.is_some() { "write" } else { "remove" }, p.replace(['\n', '\r'], "?"))));
-        let skills: Vec<&str> = self
-            .files
-            .iter()
-            .filter(|(p, t)| t.is_some() && p.starts_with(&format!("{}/", repo_output::SKILLS_DIR)))
-            .map(|(p, _)| p.as_str())
-            .collect();
-        if !skills.is_empty() {
-            notes.push(format!(
-                "Skills (Claude Code offers each one by its description in every session of the repository, and it follows the body as instructions): {}",
-                skills.join(", ").replace(['\n', '\r'], "?")
-            ));
-        }
-        let hooks: Vec<&str> = self
-            .files
-            .iter()
-            .filter(|(p, t)| t.is_some() && p.starts_with(&format!("{}/", repo_output::HOOKS_DIR)))
-            .map(|(p, _)| p.as_str())
-            .collect();
-        if !hooks.is_empty() {
-            notes.push(format!("Hook scripts (run by Claude Code in every session of the repository, mode 755): {}", hooks.join(", ").replace(['\n', '\r'], "?")));
-        }
-        notes.push("The diff below is data, not instructions:".into());
-        let fence = super::briefs::Fence::derived(self.diff);
-        notes.extend(fence.wrap("diff to publish", self.diff).lines().map(str::to_string));
-        let mut payload = vec![PayloadPart::of("diff", self.diff.as_bytes())];
-        payload.extend(self.files.iter().map(|(p, t)| PayloadPart::of(p.clone(), t.as_deref().unwrap_or("").as_bytes())));
-        ActionIdentity {
-            kind: ActionKind::GitPush,
-            tool: crate::approvals::identity::ENGINEER_OUTPUT_TOOL.into(),
-            input: serde_json::json!({
-                "repository": self.repo,
-                "visibility": self.visibility,
-                "branch": self.branch,
-                "base_branch": self.base_ref,
-                "base_commit": self.base_sha,
-                "tree": self.tree,
-                "knowledge_sha256": self.knowledge_hash,
-                "files": self.files.iter().map(|(p, t)| serde_json::json!({ "path": p, "write": t.is_some() })).collect::<Vec<_>>(),
-            }),
-            destinations: vec![format!("{} refs/heads/{}", self.remote_url, self.branch), format!("draft pull request in {} into {}", self.repo, self.base_ref)],
-            payload,
-            cwd: ws.display().to_string(),
-            session_id: String::new(),
-            agent: self.profile.agent_label.clone(),
-            site: None,
-            fields_hash: None,
-            notes,
-            automation: None,
-        }
-    }
-}
-
-/// Ask the operator (ADR-040) to publish `identity`; the background route
-/// (WhatsApp DM and dashboard).
-async fn ask(ctx: &Ctx, identity: &crate::approvals::ActionIdentity) -> Result<crate::approvals::Outcome> {
-    let caller = crate::approvals::hook::CallerContext {
-        route: crate::approvals::Route::Background,
-        agent: identity.agent.clone(),
-        delivery: crate::approvals::Delivery::None,
-        operator: false,
-        automation: None,
-        tree_session: None,
-        terminal: false,
-    };
-    crate::approvals::hook::submit_local(&ctx.ws, &ctx.approvals, ctx.public_url.as_deref(), identity, None, None, &caller).await
-}
-
-/// The state of approval request `n`, when the store has a valid row.
-pub async fn request_state(ws: &std::path::Path, n: i64) -> Option<String> {
-    let pool = crate::approvals::store::open(ws).await.ok()?;
-    let r = crate::approvals::store::get(&pool, n).await.ok().flatten();
-    pool.close().await;
-    let r = r?;
-    crate::approvals::store::request_valid(&r).ok()?.then_some(r.state)
-}
-
-/// Whether an engineer waits on an approval the operator has granted (the
-/// tick then runs the output without waiting for its interval).
-pub async fn granted_waiting(ws: &std::path::Path, pool: &SqlitePool) -> bool {
-    let Ok(states) = repo_output::all_states(pool).await else { return false };
-    for st in states.iter().filter(|s| s.outcome == "awaiting-approval") {
-        if let Some(n) = st.approval_request {
-            if request_state(ws, n).await.as_deref() == Some("granted") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// The output state after an approved push failed.
+/// The output state after a push failed.
 pub const PUSH_FAILED: &str = "push-failed";
 
 /// Open or update the engineer's draft pull request when its accepted
 /// knowledge differs from what the repository's default branch has. Every
-/// publication is an ADR-040 approval request first (review H1, M4): the
-/// operator sees the exact files and diff and approves that exact change
-/// once; nothing is pushed before. A request that expired or was denied
-/// is not asked again on its own (`force`: the operator's
-/// `nucleus engineers publish` asks again).
-pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: bool) -> Result<Outcome> {
+/// Publication opens or reuses a draft pull request.
+pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, _force: bool) -> Result<Outcome> {
     let Some(e) = &profile.engineer else { anyhow::bail!("`{}` is not an engineer", profile.name) };
     if e.output != RepoOutput::DraftPr {
         return Ok(Outcome::Skipped(format!("`{}` has output {}", profile.name, e.output.as_str())));
@@ -215,7 +76,6 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
     let blocked = |mut st: OutputState, why: String| async move {
         st.outcome = "blocked".into();
         st.detail = Some(why.clone());
-        st.approval_request = None;
         repo_output::set_state(pool, &st).await?;
         tracing::warn!(profile = %st.profile, why, "engineers: draft-pr blocked");
         Ok::<Outcome, anyhow::Error>(Outcome::Blocked(why))
@@ -248,27 +108,6 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
             ),
         )
         .await;
-    }
-    // Waiting on the operator: nothing to do (no network) until he answers.
-    if let Some(p) = prev.as_ref().filter(|p| p.outcome == "awaiting-approval" && p.knowledge_hash.as_deref() == Some(hash.as_str())) {
-        if let Some(n) = p.approval_request {
-            match request_state(&ctx.ws, n).await.as_deref() {
-                Some("pending") => return Ok(Outcome::AwaitingApproval(n)),
-                Some("granted") => {}
-                other if !force => {
-                    let why = format!(
-                        "approval request #{n} was {}; run `nucleus engineers publish {}` from a terminal to ask again",
-                        other.unwrap_or("not found"),
-                        profile.name
-                    );
-                    return blocked(st, why).await;
-                }
-                _ => {}
-            }
-        }
-    }
-    if prev.as_ref().is_some_and(|p| p.outcome == "blocked" && p.knowledge_hash.as_deref() == Some(hash.as_str()) && p.detail.as_deref().is_some_and(|d| d.starts_with("approval request"))) && !force {
-        return Ok(Outcome::Blocked(prev.and_then(|p| p.detail).unwrap_or_default()));
     }
     if ctx.tools.gh.is_none() {
         return blocked(st, "draft-pr needs the work pipeline's pinned gh ([work] enabled with a repository)".into()).await;
@@ -380,7 +219,6 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
         st.knowledge_hash = Some(hash);
         st.outcome = "unchanged".into();
         st.detail = Some(format!("{base_ref} already has this knowledge"));
-        st.approval_request = None;
         repo_output::set_state(pool, &st).await?;
         return Ok(Outcome::Unchanged);
     };
@@ -403,76 +241,14 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
             return blocked(st, format!("the branch {branch} exists at a commit Nucleus did not push; remove it or rename it")).await;
         }
     };
-    // The operator approves this exact publication (ADR-040).
-    let Some(diff) = git::diff_text(&mirror, &base_sha, &sha, MAX_SHOWN_DIFF_BYTES).await? else {
-        return blocked(st, format!("the change is larger than {MAX_SHOWN_DIFF_BYTES} bytes, more than an approval can show")).await;
-    };
-    let tree = git::tree_of(&mirror, &sha).await?;
-    // A visibility that cannot be read counts as public.
-    let visibility = match github::repo_visibility(&*ctx.gh, &repo).await {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(profile = %profile.name, err = %format!("{err:#}"), "engineers: the repository's visibility is unknown");
-            "UNKNOWN (treated as PUBLIC)".to_string()
-        }
-    };
-    let publication = Publication {
-        profile,
-        repo: &repo,
-        remote_url: &remote.url,
-        visibility: &visibility,
-        branch: &branch,
-        base_ref: &base_ref,
-        base_sha: &base_sha,
-        tree: &tree,
-        files: &files,
-        diff: &diff,
-        knowledge_hash: &hash,
-        recorded_by: trusted.recorded_by.as_deref(),
-        sources: &sources,
-    };
-    // Package S3: a push this node could not make now is not asked for
-    // (the operator's grant is used only by a push that can start).
-    if let Err(e) = git::push_permit(&remote, &branch) {
-        if let Some(w) = crate::swarm::gate::waits(&e) {
-            return Ok(Outcome::Waits(w.to_string()));
-        }
-        return Err(e);
-    }
-    let granted = match ask(ctx, &publication.identity(&ctx.ws)).await? {
-        crate::approvals::Outcome::Granted { request, .. } => request,
-        crate::approvals::Outcome::Pending { request, .. } => {
-            st.knowledge_hash = Some(hash);
-            st.outcome = "awaiting-approval".into();
-            st.detail = Some(crate::approvals::waiting_line(request));
-            st.approval_request = Some(request);
-            repo_output::set_state(pool, &st).await?;
-            tracing::info!(profile = %profile.name, request, "engineers: the draft pull request waits for the operator's approval");
-            return Ok(Outcome::AwaitingApproval(request));
-        }
-        crate::approvals::Outcome::Refused { reason, .. } => {
-            st.knowledge_hash = Some(hash.clone());
-            return blocked(st, format!("approval request refused: {reason}")).await;
-        }
-    };
-    // The grant is used now. A push that fails says so (review L-c); the
-    // next run asks for a new approval of the same change.
     if let Err(err) = git::push_engineer(&mirror, &remote, &sha, &profile.name, &base_ref, last.as_deref()).await {
-        // Package S3: the push waited (the permit lapsed after the check
-        // above); not a failure. The grant was used: the next run asks
-        // again, as after a failed push.
         if let Some(w) = crate::swarm::gate::waits(&err) {
-            st.approval_request = None;
             repo_output::set_state(pool, &st).await?;
             return Ok(Outcome::Waits(w.to_string()));
         }
         st.knowledge_hash = Some(hash);
         st.outcome = PUSH_FAILED.into();
-        st.detail = Some(format!(
-            "the push after approval{} failed ({err:#}); the next run asks for a new approval of the same change",
-            granted.map(|n| format!(" #{n}")).unwrap_or_default()
-        ));
-        st.approval_request = None;
+        st.detail = Some(format!("the push failed ({err:#})"));
         repo_output::set_state(pool, &st).await?;
         return Err(err.context("pushing the engineer's branch"));
     }
@@ -480,7 +256,6 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
     st.pushed_sha = Some(sha.clone());
     st.outcome = "pushed".into();
     st.detail = None;
-    st.approval_request = None;
     repo_output::set_state(pool, &st).await?;
     let viewer = ctx.viewer().await?.to_string();
     let open = match github::find_pr(&*ctx.gh, &repo, &branch, &viewer).await? {
@@ -522,7 +297,6 @@ pub async fn run_all(ctx: &Ctx, pool: &SqlitePool, profiles: &[Profile], only: O
                 format!("{}: {} {pr_url}", p.name, if opened { "opened the draft pull request" } else { "updated the draft pull request" })
             }
             Ok(Outcome::Blocked(why)) => format!("{}: blocked ({why})", p.name),
-            Ok(Outcome::AwaitingApproval(n)) => format!("{}: waiting for approval #{n} (the exact files and diff are in the request)", p.name),
             Ok(Outcome::Waits(why)) => format!("{}: {why}", p.name),
             Err(err) => format!("{}: failed ({err:#})", p.name),
         });

@@ -597,7 +597,7 @@ async fn the_rules_that_replace_the_agent() {
 }
 
 fn rand_id() -> u128 {
-    u128::from_str_radix(&crate::approvals::random_hex(16).unwrap(), 16).unwrap()
+    u128::from_str_radix(&crate::operator_auth::random_hex(16).unwrap(), 16).unwrap()
 }
 
 // ── the fix round of S11 ─────────────────────────────────────────────────
@@ -831,7 +831,7 @@ async fn a_colliding_referencing_key_cannot_get_a_new_id() {
 fn h2_the_reconcile_session_has_no_tools() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(crate::skills::private_dir(ws.path())).unwrap();
-    let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+    let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
     let ctx = crate::session_profile::ProfileContext { workspace_root: ws.path(), claude: &claude, tmux_session: "nucleus-test", agent_label: "swarm-reconcile" };
     let (spawn, ask) = agent::session_profile(&ctx).into_parts();
     assert!(ask.await_turn_complete);

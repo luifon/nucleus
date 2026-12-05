@@ -1082,9 +1082,6 @@ async fn f14_a_damaged_subscription_does_not_block_healthy_phones_and_gone_is_re
 #[test]
 fn f1_state_and_producer_actions_end_only_after_their_clear_hold() {
     for kind in wire::ALERT_KINDS {
-        if *kind == wire::AlertKind::Approvals {
-            continue;
-        } // F2 binds this kind to its promotion, never later counts.
         let f = fixture();
         let d = f.start();
         let mut r: Report = wire::open(
@@ -1121,83 +1118,6 @@ fn f1_state_and_producer_actions_end_only_after_their_clear_hold() {
         r.operator.alerts = vec![*kind];
         let a = f.answer(&d.report(&wire::seal(&f.a.key, &r)).unwrap());
         assert_ne!(a.observations[0].problems[0].key, key, "{}", kind.word());
-    }
-}
-#[test]
-fn f2_approvals_are_snapshotted_once_at_promotion_not_at_a_later_report() {
-    for count in [0, 5] {
-        let f = fixture();
-        let d = f.start();
-        let mut a: Report = wire::open(
-            &f.a.key.public_key_b64(),
-            InstanceKind::Test,
-            &f.a.report(&f.clock, true),
-        )
-        .unwrap();
-        a.operator.pending_approvals = count;
-        d.report(&wire::seal(&f.a.key, &a)).unwrap();
-        f.clock.advance(121 * S);
-        let mut b: Report = wire::open(
-            &f.b.key.public_key_b64(),
-            InstanceKind::Test,
-            &f.b.report(&f.clock, true),
-        )
-        .unwrap();
-        b.operator.alerts = vec![wire::AlertKind::Approvals]; // stale flag from the former episode
-        let answer = f.answer(&d.report(&wire::seal(&f.b.key, &b)).unwrap());
-        assert_eq!(answer.primary.as_deref(), Some("node-b"));
-        if count == 0 {
-            assert!(
-                !answer.observations.iter().any(|o| o.report.node == "node-b"
-                    && o.problems
-                        .iter()
-                        .any(|p| p.kind == wire::AlertKind::Approvals))
-            );
-        }
-        let snapshot = answer
-            .observations
-            .iter()
-            .find(|o| o.report.node == "node-b")
-            .unwrap()
-            .report
-            .operator
-            .approval_review
-            .clone()
-            .unwrap();
-        assert_eq!(snapshot.pending, Some(count));
-        a.seq += 1;
-        a.sent_at_wall = f.clock.wall_ms();
-        a.operator.pending_approvals = 99;
-        d.report(&wire::seal(&f.a.key, &a)).unwrap();
-        // Refresh the primary's report; its promotion record cannot be replaced by node text.
-        let answer = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
-        assert_eq!(
-            answer
-                .observations
-                .iter()
-                .find(|o| o.report.node == "node-b")
-                .unwrap()
-                .report
-                .operator
-                .approval_review
-                .as_ref(),
-            Some(&snapshot)
-        );
-        drop(d);
-        let d = f.restart();
-        let answer = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
-        assert_eq!(
-            answer
-                .observations
-                .iter()
-                .find(|o| o.report.node == "node-b")
-                .unwrap()
-                .report
-                .operator
-                .approval_review
-                .as_ref(),
-            Some(&snapshot)
-        );
     }
 }
 #[tokio::test]
@@ -1434,77 +1354,6 @@ async fn f1_no_primary_key_is_immutable_even_when_a_node_is_named_decider() {
     );
 }
 
-#[test]
-fn f2_approval_notice_keys_are_bound_to_the_episode_even_across_clear_holds() {
-    let f = fixture();
-    let d = f.start();
-    let mut a: Report = wire::open(
-        &f.a.key.public_key_b64(),
-        InstanceKind::Test,
-        &f.a.report(&f.clock, true),
-    )
-    .unwrap();
-    a.operator.pending_approvals = 5;
-    d.report(&wire::seal(&f.a.key, &a)).unwrap();
-    {
-        let mut g = d.inner.lock().unwrap();
-        let s = g.state.as_mut().unwrap();
-        s.notice_problems.push(crate::state::NoticeProblem {
-            node: "node-b".into(),
-            kind: "approvals".into(),
-            seq: 0,
-            key: "node-b:0".into(),
-            since_wall: f.clock.wall_ms(),
-            clear_since_wall: Some(f.clock.wall_ms()),
-            last_clear_wall: Some(f.clock.wall_ms()),
-        });
-    }
-    f.clock.advance(121 * S);
-    let mut b: Report = wire::open(
-        &f.b.key.public_key_b64(),
-        InstanceKind::Test,
-        &f.b.report(&f.clock, true),
-    )
-    .unwrap();
-    b.operator.alerts = vec![wire::AlertKind::Approvals];
-    let answer = f.answer(&d.report(&wire::seal(&f.b.key, &b)).unwrap());
-    let key = answer
-        .observations
-        .iter()
-        .find(|o| o.report.node == "node-b")
-        .unwrap()
-        .problems[0]
-        .key
-        .clone();
-    assert_ne!(
-        key, "node-b:0",
-        "a genuinely different promotion must not be suppressed by a previous episode"
-    );
-    assert_eq!(key, format!("node-b:takeover:{}", answer.term));
-    b.operator.alerts.clear();
-    b.seq += 1;
-    d.report(&wire::seal(&f.b.key, &b)).unwrap();
-    for _ in 0..60 {
-        f.clock.advance(60 * S);
-        b.seq += 1;
-        b.sent_at_wall = f.clock.wall_ms();
-        d.report(&wire::seal(&f.b.key, &b)).unwrap();
-    }
-    b.seq += 1;
-    b.operator.alerts = vec![wire::AlertKind::Approvals];
-    let answer = f.answer(&d.report(&wire::seal(&f.b.key, &b)).unwrap());
-    assert_eq!(
-        answer
-            .observations
-            .iter()
-            .find(|o| o.report.node == "node-b")
-            .unwrap()
-            .problems[0]
-            .key,
-        key,
-        "later counts or a lost acknowledgement cannot create another notice for the same takeover"
-    );
-}
 
 #[tokio::test]
 async fn f3_an_incomplete_saved_hold_uses_the_same_full_bound_as_naming() {

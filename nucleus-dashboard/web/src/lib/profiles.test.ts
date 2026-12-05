@@ -20,7 +20,6 @@ const track = (over: Partial<TrackRecord>): TrackRecord => ({
   reverted_prs: null,
   tasks_done: null,
   tasks_failed: null,
-  approvals_denied: null,
   corrections: null,
   turns: null,
   failed_turns: null,

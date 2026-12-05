@@ -9,13 +9,12 @@ import { workspaceChildEnv } from "./workspace_env.js";
 import { spawn, spawnSync, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
-import { accessSync, constants, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import * as runlog from "./runlog.js";
-import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import {
   MCP_SCREEN_KEYS,
@@ -73,9 +72,6 @@ export interface SpawnOptions {
    *  the default `agent`. The operator CLIs and the send scripts decide
    *  what a caller may do from it. */
   sessionKind?: string;
-  /** The write sandbox profile (ADR-041 layer 2); default `agentic`. The
-   *  `--settings` value comes from `sandboxSettings` (sandbox.ts). */
-  sandboxProfile?: WriteProfile;
 }
 
 /** `env K='v' … ` for the launch command, or "" when there is nothing to
@@ -741,7 +737,7 @@ export function addDirsWithPrivateSkills(
 }
 
 /** The `claude` arguments of a session: every spawn and resume builds them
- *  here. Throws when the sandbox settings cannot be produced. */
+ *  here. */
 export function buildClaudeArgs(
   opts: SpawnOptions,
   sessionId: string,
@@ -759,12 +755,6 @@ export function buildClaudeArgs(
   if (model) args.push("--model", model);
   if (opts.permissionMode) args.push("--permission-mode", opts.permissionMode);
   if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
-  // ADR-041 layer 2: off while `[sandbox] enabled` is false; throws (no
-  // window is created) when it is on and the settings cannot be produced.
-  // ADR-049 C4: the binary's answer also carries Nucleus's status line, the
-  // skill-use hook and the file-tool deny rules when the session cannot
-  // write that binary (sandbox.ts; built by the Rust side).
-  args.push("--settings", sandboxSettings(opts.workspaceRoot, opts.sandboxProfile ?? "agentic"));
   for (const d of addDirsWithPrivateSkills(opts.workspaceRoot, opts.addDirs)) {
     args.push("--add-dir", d);
   }
@@ -873,25 +863,6 @@ export function sessionConfigEnv(workspaceRoot: string): Record<string, string> 
  *  caller can retry with the fallback). Throws on hard spawn failure
  *  (window killed). `modelOverride` passes --model; undefined uses the
  *  configured/default model. */
-function swarmClaudeProgram(): string {
-  const program = (process.env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute)
-    .map(dir => path.join(dir, "claude")).find(candidate => {
-      try {
-        accessSync(candidate, constants.X_OK);
-        return statSync(candidate).isFile();
-      } catch { return false; }
-    });
-  if (!program) throw new Error("swarm-session-sandbox-version: cannot resolve Claude Code");
-  const bin = realpathSync(program);
-  const version = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5_000 });
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:\s|$)/.exec(version.stdout?.trim() ?? "");
-  const [major, minor, patch] = match?.slice(1).map(Number) ?? [];
-  if (version.status !== 0 || !(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 295))))) {
-    throw new Error("swarm-session-sandbox-version: Claude Code 2.1.295 or later is required");
-  }
-  return bin;
-}
-
 async function launchWindow(
   opts: SpawnOptions,
   sessionId: string,
@@ -904,14 +875,8 @@ async function launchWindow(
   // provider from its own process); the permit covers the window's
   // creation, which gets SESSION_START_MAX_MS. A refusal throws
   // SendGateWaits before any window exists.
-  const initial = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
-  let bin = "claude";
-  let permit = initial;
-  if (readSettings(opts.workspaceRoot)?.enabled) {
-    initial.release();
-    bin = swarmClaudeProgram();
-    permit = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
-  }
+  const permit = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
+  const bin = "claude";
   // Target the window by its server-unique id (`@N`), never by
   // `session:name` — stale windows share chat-key names and tmux refuses
   // ambiguous matches (2026-06-11 DM outage). The name is cosmetic.

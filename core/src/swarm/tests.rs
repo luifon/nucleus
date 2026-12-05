@@ -1035,7 +1035,7 @@ async fn s4_each_database_kind_on_a_worker_and_a_primary() {
         let ws = f.ws.path();
         store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
         let shared = ws.join("memory/reminders.db");
-        let machine = ws.join("memory/approvals.db");
+        let machine = ws.join("memory/backup_offsite.db");
         // Primary: both writable.
         let pool = crate::db::open(&shared).await.unwrap();
         sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
@@ -1138,7 +1138,7 @@ fn s5_the_receiver_refuses_each_case() {
     store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 2, InstanceKind::Test), &f.clock, 4, Some(3));
     assert_eq!(c("tasks.db", "node-b", 4), Ok("tasks.db"));
     assert_eq!(c("tasks.db", "node-b", 9), Ok("tasks.db"), "a higher term is not refused");
-    assert_eq!(c("approvals.db", "node-b", 4), Err(R::NotShared));
+    assert_eq!(c("backup_offsite.db", "node-b", 4), Err(R::NotShared));
     assert_eq!(c("../tasks.db", "node-b", 4), Err(R::NotShared));
     assert_eq!(c("tasks.db", "node-c", 4), Err(R::NotThePrimary { sender: "node-c".into(), primary: Some("node-b".into()) }));
     // A receiver that gets a lower term than the highest it has seen.
@@ -1565,7 +1565,6 @@ mod s4b {
                             scope: None,
                             worker: None,
                             session_id: None,
-                            automation: None,
                             node: None,
                             forwarded: s,
                         })
@@ -2361,17 +2360,6 @@ async fn f7_a_broken_notice_input_never_stops_the_report_round() {
     assert!(role::load(f.ws.path()).unwrap().is_some(),"the new answer repairs the old answer");
 }
 
-#[tokio::test]
-async fn f7_an_approvals_read_error_is_unknown_and_does_not_stop_the_report() {
-    let f=fx();let d=fake(&f);
-    std::fs::create_dir_all(f.ws.path().join("memory")).unwrap();
-    crate::approvals::epoch::current(f.ws.path()).unwrap();
-    std::fs::write(f.ws.path().join(crate::approvals::APPROVALS_DB_PATH),"broken sqlite").unwrap();
-    assert!(matches!(reporter(&f,&d).round(true).await.unwrap(),Round::Stored{..}));
-    let status=super::notices::local_status(f.ws.path(),&f.local,&wire::NodeState{working:true,may_be_primary:true,why:vec![],copy:None}).await.unwrap();
-    assert!(status.approval_count_error);
-    assert!(super::notices::input_error_count("approvals-count")>0);
-}
 
 #[test]
 fn f1_decider_outage_recurrences_keep_the_key_until_the_clear_hold() {

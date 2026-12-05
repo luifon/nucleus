@@ -60,7 +60,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // ADR-045 §6 (review H1, M1, M5): the proxy socket makes this the
     // dashboard of its own OS user, the logins dashboard (Part 7, "Logins
     // dashboard deployment"), which the broker may accept for the lock, the
-    // live view and (when enabled) the unlock. It reads only `[approvals]`.
+    // live view and (when enabled) the unlock. It reads only `[operator_auth]`.
     if let Some(socket) = std::env::var_os("NUCLEUS_DASHBOARD_PROXY_SOCKET").map(PathBuf::from) {
         return run_logins(socket).await;
     }
@@ -115,13 +115,17 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     // ADR-040 §6: one operator gate for every route that changes state (the
     // dashboard ruling on state-changing routes) or returns secret material.
     let operator_gate = Arc::new(
-        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone())
+        handlers::operator_gate::OperatorGate::new(settings.operator_auth.clone())
             .with_workspace(workspace_root.clone())
             .with_dashboards(&settings.nodes.peers),
     );
 
     let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
-    app = app.nest(handlers::swarm::PREFIX, handlers::swarm::router(workspace_root.clone(), settings.approvals.dashboard.totp_secret_file.clone(), operator_gate.clone()));
+    app = app.nest(handlers::operator::PREFIX, handlers::operator::router(Arc::new(handlers::operator::OperatorState {
+        gate: operator_gate.clone(),
+        unlock_minutes: settings.operator_auth.unlock_minutes,
+    })));
+    app = app.nest(handlers::swarm::PREFIX, handlers::swarm::router(workspace_root.clone(), settings.operator_auth.totp_secret_file.clone(), operator_gate.clone()));
 
     if let Some(pool) = news_pool.clone() {
         let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
@@ -132,7 +136,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     // (The retired /cron surface's upcoming + fire-history views were folded
     // in here; its launchd list is superseded by /agents. ADR-016.)
     if let Some(pool) = reminders_pool.clone() {
-        let state = Arc::new(handlers::reminders::RemindersState { pool, workspace_root: workspace_root.clone(), gate: operator_gate.clone() });
+        let state = Arc::new(handlers::reminders::RemindersState { pool, gate: operator_gate.clone() });
         app = app.nest(handlers::reminders::PREFIX, handlers::reminders::router(state));
     }
 
@@ -298,7 +302,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         work: settings.work.clone(),
         tasks: settings.tasks.clone(),
         public_url: settings.public_urls.nucleus.clone(),
-        approvals: settings.approvals.clone(),
         test_instance: settings.instance.test,
         interpreter: Arc::new(nucleus_core::work::decide::SessionInterpreter {
             workspace_root: workspace_root.clone(),
@@ -312,14 +315,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     });
     app = app.nest(handlers::work::PREFIX, handlers::work::router(work_state));
 
-    // Approvals (ADR-040) — the request list and Allow / Deny behind the
-    // operator confirmation. approvals.db is opened per request.
-    let approvals_state = Arc::new(handlers::approvals::ApprovalsState {
-        workspace_root: workspace_root.clone(),
-        cfg: settings.approvals.clone(),
-        gate: operator_gate.clone(),
-    });
-    app = app.nest(handlers::approvals::PREFIX, handlers::approvals::router(approvals_state));
     // What needs you (ADR-046) — the code-built list of what waits on the
     // operator, from every source's store. Read-only; always mounted (a
     // missing store is an empty source).
@@ -383,7 +378,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
 /// The logins dashboard: hardened (no core dump, no debugger), serving only
 /// a page the workspace user cannot rewrite, only on the proxy socket. Its
 /// workspace (`NUCLEUS_WORKSPACE_ROOT`, a root-owned folder) holds a
-/// nucleus.toml with `[approvals]` only, read strictly; the confirmation
+/// nucleus.toml with `[operator_auth]` only, read strictly; the confirmation
 /// must be `totp`.
 async fn run_logins(socket: PathBuf) -> Result<()> {
     nucleus_core::broker::harden::harden().context("hardening the dashboard process")?;
@@ -395,16 +390,16 @@ async fn run_logins(socket: PathBuf) -> Result<()> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .context("NUCLEUS_WORKSPACE_ROOT must name the logins dashboard's configuration folder (absolute)")?;
-    let approvals = nucleus_core::config::load_approvals_strict(&ws)?;
-    if approvals.dashboard.confirmation != "totp" {
+    let operator_auth = nucleus_core::config::load_operator_auth(&ws)?;
+    if operator_auth.confirmation != "totp" {
         anyhow::bail!(
-            "the logins dashboard needs [approvals.dashboard] confirmation = \"totp\" in {}",
+            "the logins dashboard needs [operator_auth] confirmation = \"totp\" in {}",
             ws.join("nucleus.toml").display()
         );
     }
     // NUCLEUS_BROKER_SOCKET, else a test instance's own (ADR-049), else the default.
     let broker_socket = nucleus_core::instance::broker_socket_of_this_process();
-    let app = logins_router(approvals.dashboard, broker_socket, proxy_uids()?, &web_dist);
+    let app = logins_router(operator_auth, broker_socket, proxy_uids()?, &web_dist);
     let unix = bind_proxy_socket(&socket)?;
     tracing::info!(
         "nucleus-dashboard: logins dashboard on the proxy socket {} only (serving the page from {})",
@@ -424,7 +419,7 @@ async fn run_logins(socket: PathBuf) -> Result<()> {
 /// opens the item and sends the alert. A code lockout queues no notice for
 /// the same reason.
 fn logins_router(
-    gate: nucleus_core::config::ApprovalsDashboardConfig,
+    gate: nucleus_core::config::OperatorAuthConfig,
     broker_socket: PathBuf,
     proxy_uids: Vec<u32>,
     web_dist: &std::path::Path,
@@ -708,7 +703,7 @@ mod logins_tests {
         assert_eq!(get("/api/health").await.0, axum::http::StatusCode::OK);
         let (status, body) = get("/logins?step=x").await;
         assert_eq!((status, body.as_str()), (axum::http::StatusCode::OK, "<!doctype html>logins"));
-        for path in ["/chat/api/sessions", "/work/api/items", "/approvals/api/requests", "/vault/api/recent", "/needs-you/api/list", "/skills/api/list"] {
+        for path in ["/chat/api/sessions", "/work/api/items", "/vault/api/recent", "/needs-you/api/list", "/skills/api/list"] {
             let (status, body) = get(path).await;
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
             assert!(body.contains("no such API route"), "{path}: {body}");

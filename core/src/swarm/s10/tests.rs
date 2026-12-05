@@ -174,7 +174,7 @@ fn rec(db: &str, table: &str, op: Op, key: Value, after: Option<Value>) -> Chang
 }
 
 fn rand_u128() -> u128 {
-    let b = crate::approvals::random_hex(16).unwrap();
+    let b = crate::operator_auth::random_hex(16).unwrap();
     u128::from_str_radix(&b, 16).unwrap()
 }
 

@@ -223,21 +223,6 @@ pub(crate) fn gate_binding() -> Option<(PathBuf, PathBuf)> {
         return Some((root.clone(), root));
     }
 
-    if exe.file_name()? == "nucleus-approvals" {
-        use std::os::unix::fs::MetadataExt;
-        let owner_file = dir.join("instance-root");
-        let owner = std::fs::symlink_metadata(&owner_file).ok()?;
-        let owner_mode = owner.mode();
-        if !owner.is_file() || owner.uid() != std::fs::metadata(&exe).ok()?.uid() || owner_mode & 0o022 != 0 {
-            return None;
-        }
-        let root = PathBuf::from(std::fs::read_to_string(owner_file).ok()?.trim_end_matches('\n'));
-        if !root.is_absolute() {
-            return None;
-        }
-        let root = root.canonicalize().ok()?;
-        return Some((root.clone(), root));
-    }
 
     if exe.file_name()? == "nucleus" && dir.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
         name == "supervisor" || name.strip_prefix("gen-").is_some_and(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1422,12 +1407,12 @@ fn own_paths(settings: &crate::config::Settings) -> Vec<(&'static str, PathBuf)>
     if settings.nodes.enabled {
         out.extend(settings.nodes.clone_root_paths().into_iter().map(|p| ("[nodes] clone_roots", p)));
     }
-    let methods = settings.approvals.dashboard.confirmation.to_ascii_lowercase();
+    let methods = settings.operator_auth.confirmation.to_ascii_lowercase();
     if methods.contains("totp") {
-        out.push(("[approvals.dashboard] totp_secret_file", crate::config::expand_home(&settings.approvals.dashboard.totp_secret_file)));
+        out.push(("[operator_auth] totp_secret_file", crate::config::expand_home(&settings.operator_auth.totp_secret_file)));
     }
     if methods.contains("passkey") {
-        out.push(("[approvals.dashboard] passkey_file", crate::config::expand_home(&settings.approvals.dashboard.passkey_file)));
+        out.push(("[operator_auth] passkey_file", crate::config::expand_home(&settings.operator_auth.passkey_file)));
     }
     if settings.swarm.enabled {
         out.push(("[swarm] key_file", crate::config::expand_home(&settings.swarm.key_file)));
@@ -1513,14 +1498,6 @@ pub fn check(jobs: &[String], dashboard_chat: bool) -> Result<Report> {
     let mut report = report(&inputs);
     add_persona_rows(&mut report, &settings.identity, jobs, inputs.discord_token, dashboard_chat);
     if settings.swarm.enabled {
-        if cfg!(target_os = "linux") {
-            let sockets = crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real);
-            report.paths.push(PathRule {
-                name: "Swarm Linux socket isolation",
-                ok: sockets.is_ok(),
-                detail: sockets.unwrap_or_else(|error| format!("{error:#}")),
-            });
-        }
         // Rule A (operator decision of 2026-11-23): this node's confirmed
         // copy, and whether any node may serve.
         add_copy_state(&mut report, &inputs.workspace_root);
@@ -1642,12 +1619,6 @@ pub fn refused_in_test(command: &str, args: &[OsString]) -> Option<&'static str>
         "gmail-metabolism" => Some("the mail sweep works only through the Claude account's connector tools"),
         "backup" if a.as_deref() == Some("offsite") && b.as_deref() == Some("run") => {
             Some("the off-site copy uploads to the real bucket from a root-owned configuration")
-        }
-        // Review of the first real run, M4: the approvals key and seal are
-        // fixed files of the OS user (`~/.config/nucleus`), shared with the
-        // live instance; a test seal would replace the live one.
-        "approvals" if a.as_deref() == Some("seal") => {
-            Some("the approvals seal and key live in ~/.config/nucleus, which the live instance of this OS user uses")
         }
         _ => None,
     }
@@ -1891,7 +1862,7 @@ pub(crate) mod tests {
         let base = |own: Vec<(&'static str, PathBuf)>| Inputs { home: Some(home.clone()), own_paths: own, ..passing(&ws) };
         let ok = report(&base(vec![
             ("[work] clones_dir", home.join("nucleus-test-work-clones")),
-            ("[approvals.dashboard] totp_secret_file", home.join(".config/test.nucleus/operator-totp")),
+            ("[operator_auth] totp_secret_file", home.join(".config/test.nucleus/operator-totp")),
         ]));
         assert!(ok.passes(), "{}", ok.render());
         for (name, p) in [
@@ -1899,7 +1870,7 @@ pub(crate) mod tests {
             ("[work] clones_dir", home.join("nucleus-work/sub")),
             ("[nodes] clone_roots", home.clone()),
             ("[work] clones_dir", home.join(".config")),
-            ("[approvals.dashboard] totp_secret_file", home.join(".config/nucleus/operator-totp")),
+            ("[operator_auth] totp_secret_file", home.join(".config/nucleus/operator-totp")),
             ("[swarm] key_file", home.join(".config/nucleus/swarm/report.key")),
             ("[work] clones_dir", home.join(".claude/clones")),
         ] {
@@ -2163,7 +2134,6 @@ pub(crate) mod tests {
             ("engineers", a(&["publish"])),
             ("reminders", a(&["add", "--at", "now"])),
             ("dashboard", a(&[])),
-            ("approvals", a(&["hook"])),
         ] {
             assert!(!exempt(cmd, &args), "{cmd} {args:?} must be gated");
         }
@@ -2173,8 +2143,6 @@ pub(crate) mod tests {
         assert!(refused_in_test("gmail-metabolism", &a(&[])).is_some());
         assert!(refused_in_test("backup", &a(&["offsite", "run"])).is_some());
         assert!(refused_in_test("backup", &a(&["run"])).is_none());
-        assert!(refused_in_test("approvals", &a(&["seal"])).is_some(), "review M4: the seal is the OS user's");
-        assert!(refused_in_test("approvals", &a(&["list"])).is_none());
         assert!(runs_from_its_own_folder("node", &a(&["serve"])));
         assert!(!runs_from_its_own_folder("dashboard", &a(&[])));
         assert_eq!(override_root(&a(&["--workspace-root", "/w", "tick"])), Some(PathBuf::from("/w")));

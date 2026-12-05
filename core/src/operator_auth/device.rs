@@ -1,17 +1,17 @@
 //! The dashboard's device cookie (ADR-049 dashboard access, ruled
 //! 2026-11-20): the READ level of the dashboard. A device gets it when it
-//! completes an unlock (a TOTP code or a passkey); it lasts `[approvals.dashboard]
+//! completes an unlock (a TOTP code or a passkey); it lasts `[operator_auth]
 //! device_days` (default 30) and never allows a state change.
 //!
 //! The cookie is `v1.<epoch>.<expiry>.<mac>`: an HMAC-SHA256 over the
 //! instance (the canonical workspace root), the epoch and the expiry, with a
 //! key that lives where the unlock's own secret lives: the folder of
-//! `[approvals.dashboard] totp_secret_file` (`~/.config/nucleus/` by
+//! `[operator_auth] totp_secret_file` (`~/.config/nucleus/` by
 //! default), file `dashboard-device-key` (mode 0600). Every session kind's
 //! sandbox denies that folder, the runner sandbox reads nothing outside its
-//! clone and private folder, and the approvals hook refuses reads of the key.
+//! clone and private folder, and stays private to the service.
 //! A process cannot make a cookie: it needs the one-time code or the
-//! passkey. `nucleus approvals lock-devices` (the operator's terminal) and
+//! passkey. `nucleus operator-auth lock-devices` (the operator's terminal) and
 //! the dashboard's "lock all devices" raise the epoch in
 //! `dashboard-device-epoch`: every cookie issued before is void.
 

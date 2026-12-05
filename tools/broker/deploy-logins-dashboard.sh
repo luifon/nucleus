@@ -22,7 +22,7 @@
 #              one is created by the user (sudo -u USER mkdir)
 #   web        a root-owned copy of the built page
 #   config     the dashboard's nucleus.toml (root, 0644)
-#   totp       `nucleus approvals totp-setup` as the dashboard user; prints
+#   totp       `nucleus operator-auth totp-setup` as the dashboard user; prints
 #              the otpauth URI for a new authenticator entry (skipped when the
 #              secret exists)
 #   daemon     the LaunchDaemon (macOS) or system unit (Linux), root-owned,
@@ -522,7 +522,7 @@ step_totp() {
   echo "  the URI it prints goes into a new authenticator entry (not the workspace dashboard's)"
   run sudo -u "$user" env -i HOME="$state_dir" PATH=/usr/bin:/bin NUCLEUS_WORKSPACE_ROOT="$config_dir" \
     NUCLEUS_USER_NAME=logins-dashboard NUCLEUS_TIER2_DIR="$state_dir/tier2" \
-    sh -c 'cd "$1" && exec "$2" approvals totp-setup' sh "$config_dir" "$binary"
+    sh -c 'cd "$1" && exec "$2" operator-auth totp-setup' sh "$config_dir" "$binary"
 }
 
 step_daemon() {

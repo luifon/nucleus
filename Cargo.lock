@@ -2020,7 +2020,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
- "brush-parser",
  "cbc",
  "chrono",
  "chrono-tz",

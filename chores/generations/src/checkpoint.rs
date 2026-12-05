@@ -61,23 +61,15 @@ pub fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
     let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty())
         .map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
-    let approval = nucleus_core::config::load_approvals_strict(root)?;
-    let dashboard = &approval.dashboard;
-    let totp = nucleus_core::approvals::totp::expand(&dashboard.totp_secret_file);
-    let passkeys = nucleus_core::approvals::passkey::Store::from_config(dashboard).path;
+    let dashboard = &nucleus_core::config::load_operator_auth(root)?;
+    let totp = nucleus_core::operator_auth::totp::expand(&dashboard.totp_secret_file);
+    let passkeys = nucleus_core::operator_auth::passkey::Store::from_config(dashboard).path;
     let mut paths: Vec<_> = [
         ".claude/settings.json",
-        ".local/share/nucleus/hooks/approvals-hook.sh",
-        ".local/share/nucleus/hooks/approvals-pre-push",
-        ".local/share/nucleus/hooks/nucleus-approvals",
-        ".local/share/nucleus/hooks/instance-root",
         ".local/share/nucleus/hooks/delete-guard.sh",
         ".local/share/nucleus/hooks/delete-guard",
         ".config/nucleus/approvals-key",
-        ".config/nucleus/approvals-settings.seal",
-        ".config/nucleus/approved-files",
         ".config/nucleus/delete-guard.toml",
-        ".config/nucleus/sandbox/interactive.json",
     ].into_iter().map(|path| home.join(path)).chain([state.join("nucleus/delete-guard")]).collect();
     // Record per-user authenticator state used by resealing. A separate
     // login service's system-owned enrollment belongs to that service.
@@ -91,8 +83,8 @@ pub fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
     for path in [totp.clone(), passkeys.clone()]
         .into_iter().chain(sidecars(&totp, &["state"])).chain(sidecars(&passkeys, &["lock", "tmp"]))
         .chain([
-            nucleus_core::approvals::device::key_path(&dashboard.totp_secret_file),
-            nucleus_core::approvals::device::epoch_path(&dashboard.totp_secret_file),
+            nucleus_core::operator_auth::device::key_path(&dashboard.totp_secret_file),
+            nucleus_core::operator_auth::device::epoch_path(&dashboard.totp_secret_file),
         ]) {
         if path.starts_with(&home) && !path.starts_with(root) {
             paths.push(path);

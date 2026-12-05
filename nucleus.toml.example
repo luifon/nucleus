@@ -727,66 +727,25 @@ max_runtime_hours = 12
 # hours_left = 12
 # share = 100
 
-# ADR-040 "ask me first" approvals. The PreToolUse hook
-# (tools/hooks/install-approvals-hook.sh) holds these actions until you answer:
-# sending email, moving or deleting many mail messages at once, calendar
-# invites to anyone but you, form submissions on form_sites, git push outside
-# the work pipeline, and deletes the ADR-041 delete guard escalates.
-# After `nucleus approvals seal` (terminal, with a TOTP code once one is set
-# up) the values of [approvals] and [approvals.dashboard] below, and the
-# operator addresses from .env, come from the seal in ~/.config/nucleus/:
-# edits here take effect only after sealing again.
-[approvals]
-# enabled = true
-# An approval allows that exact action once within this many minutes.
-# grant_minutes = 10
-# A request from background work (bots, reminder fires, tasks, pipeline
-# steps) closes after this many minutes without an answer.
-# background_expiry_minutes = 30
-# A request from your own interactive session also goes to WhatsApp after
-# this many minutes without an answer in its chat.
-# chat_whatsapp_after_minutes = 10
-# Optional narrow hook policy. This holds git push and mail sent to multiple
-# recipients or to an address listed as a shared mailbox/distribution list.
-# hook_scope = "push_and_shared_mail"
-# shared_mail_addresses = ["team@example.invalid"]
-# For large-only deletion prompts, set large_only = true in the separate
-# ~/.config/nucleus/delete-guard.toml file, above its [approvals] table.
-
-# One mail tool call moving or deleting at least this many messages.
-# bulk_mail_threshold = 10
-# Origins whose form submissions need your approval. They name the services
-# you use, so set them in your own nucleus.toml only.
-# form_sites = ["https://forms.example.invalid"]
-
-# ADR-040 §6: Allow and Deny on the dashboard (and accepting a skill
-# suggestion) need a fresh confirmation. "totp" after
-# `nucleus approvals totp-setup` in a terminal; "none" refuses those routes.
-[approvals.dashboard]
-# How the operator confirms on the dashboard (ADR-040 §6): "totp",
+[operator_auth]
+# How the operator confirms on the dashboard: "totp",
 # "passkey", "totp,passkey" or "none" (every covered route refused).
 # confirmation = "none"
 # unlock_minutes = 15
 # totp_secret_file = "~/.config/nucleus/operator-totp"
 # secure_cookie = false
 # Passkeys (WebAuthn): registered with a code from
-# `nucleus approvals passkey-enroll`, which needs a TOTP code, so run
-# `nucleus approvals totp-setup` first (also for "passkey" alone). The origin and relying-party id default
+# `nucleus operator-auth passkey-enroll`, which needs a TOTP code, so run
+# `nucleus operator-auth totp-setup` first (also for "passkey" alone). The origin and relying-party id default
 # to NUCLEUS_PUBLIC_URL (from .env); set them here only to override it.
 # passkey_file = "~/.config/nucleus/operator-passkeys"
 # passkey_origin = ""
 # passkey_rp_id = ""
 # Dashboard reads are open to the tailnet by default. Set reads = "device"
 # to require an unlocked device for private routes. Acting requires the fresh
-# unlock above in either mode. `nucleus approvals lock-devices` revokes device cookies.
+# unlock above in either mode. `nucleus operator-auth lock-devices` revokes device cookies.
 # reads = "open"
 # device_days = 30
-
-# Code-owned WhatsApp texts. {n} = request number, {agent} = the agent's
-# registry name, {what} = a code-written phrase (kind and counts only),
-# {minutes}, {link} = the dashboard page (empty without NUCLEUS_PUBLIC_URL).
-[approvals.texts]
-# notice_background = "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here within {minutes} minutes. {link}"
 
 # ADR-043 update generations and rollback. tools/build.sh keeps the last 3
 # signed builds in `dir` (outside target/), snapshots the databases whose
@@ -1060,58 +1019,6 @@ git_bin = "git"
 # name = "homelab"
 # device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
 # primary = true
-
-# ADR-041 layer 2: the Claude Code write sandbox. Every Nucleus session is
-# started with `--settings` holding its profile's write lists (see
-# `nucleus sandbox show`). While `enabled` is false that is
-# {"sandbox":{"enabled":false}}. The operator's interactive sessions get the
-# `interactive` profile through tools/claude-wrapper.zsh after
-# tools/sandbox/install-sandbox-settings.sh has run; no allowWrite list goes
-# into the user settings file. Entries are absolute paths or `~/` paths; only a
-# trailing `/**` wildcard is allowed.
-[sandbox]
-enabled = false
-# With swarm enabled, set enabled = true. Package network access for its
-# sessions is limited to exact DNS names in this list. Empty denies all.
-swarm_build_domains = []
-# Must stay true: false (commands run unsandboxed when the sandbox cannot
-# start) is refused.
-fail_if_unavailable = true
-# Nucleus sessions; must stay false: true (a blocked command may run outside
-# the sandbox) is refused.
-allow_unsandboxed_commands = false
-# To sandbox only sessions started by Nucleus, set enabled = true,
-# interactive_enabled = false and user_fallback = false.
-# interactive_enabled = true
-# The operator's interactive sessions (during the first week of ADR-041 §3
-# the retry outside the sandbox stays allowed).
-interactive_allow_unsandboxed_commands = true
-# The interactive and code profiles (defaults shown; Linux uses
-# ~/.cache/sccache for sccache). CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR,
-# SCCACHE_DIR and npm_config_cache from the environment are added.
-toolchain_write = ["~/.cargo", "~/.rustup", "~/.npm", "~/Library/Caches/Mozilla.sccache"]
-# The npm global prefix for the interactive profile (its lib/node_modules,
-# bin and share/man); a folder below the home folder, e.g. "~/.npm-global".
-# Empty: global installs are not part of the sandboxed workflow.
-npm_prefix = ""
-# Extra denyWrite entries for every profile.
-extra_deny = []
-# The user-level fallback: the installer puts sandbox.enabled = true, the
-# denyWrite list every profile has and no allowWrite into the user settings
-# file, so a Claude Code session that no launcher gives --settings (a deep
-# link, the desktop app, an IDE extension, bash) runs sandboxed to its
-# working folder and the temp folder. false: the installer removes it.
-user_fallback = true
-# Entries of the workspace root that agentic sessions may write besides
-# memory/ and .nucleus/ (names, no path). Every other entry (the source
-# folders, target/, .git, generations/) is denied to them.
-agentic_workspace_write = []
-
-[sandbox.extra_write]
-interactive = []
-utility = []
-agentic = []
-code = []
 
 # ADR-049 S13: short operator-owned templates; only code-owned placeholders.
 [swarm.texts]

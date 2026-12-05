@@ -5,7 +5,7 @@
 //! process that reaches it (a worker machine, an injected session) can call
 //! its routes. A covered route also needs an unlock cookie of this browser:
 //! a random token the dashboard issued after a fresh operator confirmation
-//! and keeps in memory with its expiry (`[approvals.dashboard]
+//! and keeps in memory with its expiry (`[operator_auth]
 //! unlock_minutes`, default 15). The cookie is `HttpOnly` and
 //! `SameSite=Strict` (and `Secure` with `secure_cookie`); a request without a
 //! valid one is refused and the page asks for a new confirmation.
@@ -13,12 +13,12 @@
 //! **Confirmation methods** (`confirmation = "totp"`, `"passkey"` or
 //! `"totp,passkey"`). A TOTP code, checked against the secret `nucleus
 //! approvals totp-setup` wrote; one code unlocks once (a code is not
-//! accepted twice). A passkey (WebAuthn, `nucleus_core::approvals::passkey`):
+//! accepted twice). A passkey (WebAuthn, `nucleus_core::operator_auth::passkey`):
 //! the page runs `navigator.credentials.get` with a challenge from
 //! [`OperatorGate::passkey_request_options`] and [`OperatorGate::unlock_passkey`]
 //! checks the assertion (origin, relying-party id, user verification,
 //! signature, counter). A passkey is registered with an enrollment code the
-//! operator's terminal issued (`nucleus approvals passkey-enroll`, with a
+//! operator's terminal issued (`nucleus operator-auth passkey-enroll`, with a
 //! TOTP code); every registration, every enrollment cancelled by wrong codes
 //! and every counter that went backwards sends the operator a WhatsApp
 //! notice. Passkeys are not usable while no TOTP secret exists (review H1:
@@ -36,11 +36,11 @@
 //! refused: the confirmation fails closed.
 //!
 //! **Wrong codes (review M6).** The code check shares its state with the
-//! terminal's (`nucleus_core::approvals::totp::check_code`, a file next to
+//! terminal's (`nucleus_core::operator_auth::totp::check_code`, a file next to
 //! the secret): a code is accepted once on either path. Five wrong codes in
 //! five minutes lock code checks for five minutes; each further lockout lasts
 //! twice as long; the fourth in a row holds until the operator runs
-//! `nucleus approvals totp-unlock` in a terminal. Every lockout sends the
+//! `nucleus operator-auth totp-unlock` in a terminal. Every lockout sends the
 //! operator a WhatsApp notice. The counter is global, so a device that keeps
 //! sending wrong codes can keep the dashboard locked: the notice tells the
 //! operator, and WhatsApp, the session chat and the terminal still work.
@@ -48,8 +48,8 @@
 //! A dashboard restart drops every unlock (they live in memory only).
 
 use axum::http::{header, HeaderMap, HeaderValue};
-use nucleus_core::approvals::passkey::{self, AssertionResponse, Ceremony, Challenges, RegistrationResponse, RelyingParty};
-use nucleus_core::config::ApprovalsDashboardConfig;
+use nucleus_core::operator_auth::passkey::{self, AssertionResponse, Ceremony, Challenges, RegistrationResponse, RelyingParty};
+use nucleus_core::config::OperatorAuthConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::path::PathBuf;
@@ -85,11 +85,11 @@ impl std::fmt::Display for GateError {
 
 /// The code-owned WhatsApp notice of a new passkey.
 pub const PASSKEY_REGISTERED_TEXT: &str = "🔑 A new passkey was registered for confirmations on the Nucleus dashboard. \
-If it was not you, remove it in your terminal with nucleus approvals passkey-remove.";
+If it was not you, remove it in your terminal with nucleus operator-auth passkey-remove.";
 
 /// The code-owned WhatsApp notice of a passkey whose counter went back.
 pub const PASSKEY_COUNTER_TEXT: &str = "⚠️ A passkey confirmation on the Nucleus dashboard was refused: the passkey's \
-signature counter went back, so it may have been copied. Check with nucleus approvals passkey-list in your terminal.";
+signature counter went back, so it may have been copied. Check with nucleus operator-auth passkey-list in your terminal.";
 
 /// The confirmation methods and their state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub struct Methods {
 }
 
 pub struct OperatorGate {
-    cfg: ApprovalsDashboardConfig,
+    cfg: OperatorAuthConfig,
     rp: Result<RelyingParty, String>,
     passkeys: passkey::Store,
     challenges: Challenges,
@@ -127,7 +127,7 @@ pub struct OperatorGate {
 }
 
 impl OperatorGate {
-    pub fn new(cfg: ApprovalsDashboardConfig) -> OperatorGate {
+    pub fn new(cfg: OperatorAuthConfig) -> OperatorGate {
         OperatorGate {
             rp: RelyingParty::from_config(&cfg).map_err(|e| format!("{e:#}")),
             passkeys: passkey::Store::from_config(&cfg),
@@ -148,7 +148,7 @@ impl OperatorGate {
     /// Queue lockout notices through this workspace's outbound queue; the
     /// device cookie is bound to this workspace (the instance).
     pub fn with_workspace(mut self, ws: PathBuf) -> OperatorGate {
-        self.instance = nucleus_core::approvals::device::instance_of(&ws);
+        self.instance = nucleus_core::operator_auth::device::instance_of(&ws);
         self.role = Some(Arc::new(nucleus_core::swarm::switch::RoleWatch::new(&ws)));
         self.workspace_root = Some(ws);
         self
@@ -177,7 +177,7 @@ impl OperatorGate {
     /// about the gate.
     #[cfg(test)]
     pub fn open_for_tests() -> OperatorGate {
-        OperatorGate { open_for_tests: true, ..OperatorGate::new(ApprovalsDashboardConfig::default()) }
+        OperatorGate { open_for_tests: true, ..OperatorGate::new(OperatorAuthConfig::default()) }
     }
 
     /// A gate of a device that holds its device cookie and no unlock: every
@@ -185,7 +185,7 @@ impl OperatorGate {
     /// method set up (403).
     #[cfg(test)]
     pub fn device_for_tests() -> OperatorGate {
-        OperatorGate::new(ApprovalsDashboardConfig {
+        OperatorGate::new(OperatorAuthConfig {
             reads: nucleus_core::config::DashboardReads::Device,
             ..Default::default()
         }).with_device_for_tests()
@@ -219,19 +219,19 @@ impl OperatorGate {
         let configured = self.configured();
         if configured.is_empty() {
             out.reasons.push(
-                "no operator confirmation is set up: set [approvals.dashboard] confirmation = \"totp\" (and run \
-                 `nucleus approvals totp-setup` in a terminal) or \"passkey\" (and run `nucleus approvals passkey-enroll`)"
+                "no operator confirmation is set up: set [operator_auth] confirmation = \"totp\" (and run \
+                 `nucleus operator-auth totp-setup` in a terminal) or \"passkey\" (and run `nucleus operator-auth passkey-enroll`)"
                     .into(),
             );
         }
         for m in configured {
             match m.as_str() {
                 "totp" => {
-                    let path = nucleus_core::approvals::totp::expand(&self.cfg.totp_secret_file);
-                    match nucleus_core::approvals::totp::read_secret(&path) {
+                    let path = nucleus_core::operator_auth::totp::expand(&self.cfg.totp_secret_file);
+                    match nucleus_core::operator_auth::totp::read_secret(&path) {
                         Ok(_) => out.usable.push("totp"),
                         Err(e) => out.reasons.push(format!(
-                            "the TOTP secret is not usable ({e:#}); run `nucleus approvals totp-setup` in a terminal"
+                            "the TOTP secret is not usable ({e:#}); run `nucleus operator-auth totp-setup` in a terminal"
                         )),
                     }
                 }
@@ -243,7 +243,7 @@ impl OperatorGate {
                         out.passkey_registration = true;
                         if f.credentials.is_empty() {
                             out.reasons.push(
-                                "no passkey is registered: run `nucleus approvals passkey-enroll` in a terminal, then \
+                                "no passkey is registered: run `nucleus operator-auth passkey-enroll` in a terminal, then \
                                  register one here"
                                     .into(),
                             );
@@ -298,7 +298,7 @@ impl OperatorGate {
         if let Some(b) = Self::ceremony_binding(headers) {
             return Ok((b, None));
         }
-        let b = nucleus_core::approvals::random_hex(16).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        let b = nucleus_core::operator_auth::random_hex(16).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
         let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
         let v = format!("{CEREMONY_COOKIE}={b}; Path={CEREMONY_PATH}; Max-Age={CEREMONY_MAX_AGE}; HttpOnly; SameSite=Strict{secure}");
         let v = HeaderValue::from_str(&v).map_err(|e| GateError::Unavailable(e.to_string()))?;
@@ -331,13 +331,13 @@ impl OperatorGate {
         }
         if let Err(why) = self.method() {
             return Err(GateError::Unavailable(format!(
-                "Dashboard action refused: {why}. You can give an approval decision on WhatsApp."
+                "Dashboard action refused: {why}."
             )));
         }
         match self.remaining(headers) {
             Some(_) => Ok(()),
             None => Err(GateError::Locked(
-                "this action needs a fresh operator confirmation (ADR-040 §6): confirm with a code or a passkey to unlock this browser".into(),
+                "this action needs a fresh operator confirmation: confirm with a code or a passkey to unlock this browser".into(),
             )),
         }
     }
@@ -366,12 +366,12 @@ impl OperatorGate {
         if self.remaining(headers).is_some() {
             return Ok(());
         }
-        let key = std::fs::read(nucleus_core::approvals::device::key_path(&self.cfg.totp_secret_file)).ok().filter(|k| k.len() == 32);
+        let key = std::fs::read(nucleus_core::operator_auth::device::key_path(&self.cfg.totp_secret_file)).ok().filter(|k| k.len() == 32);
         if let (Some(key), Some(token)) = (key, Self::cookie_named(headers, DEVICE_COOKIE)) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             // L-7: no authenticated epoch, no device cookie.
-            let epoch = nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file);
-            if epoch.is_some_and(|epoch| nucleus_core::approvals::device::verify(&key, &self.instance, epoch, &token, now)) {
+            let epoch = nucleus_core::operator_auth::device::epoch(&self.cfg.totp_secret_file);
+            if epoch.is_some_and(|epoch| nucleus_core::operator_auth::device::verify(&key, &self.instance, epoch, &token, now)) {
                 return Ok(());
             }
         }
@@ -385,19 +385,19 @@ impl OperatorGate {
 
     /// The device cookie's `Set-Cookie` value, given with every unlock.
     pub fn device_cookie(&self) -> Option<HeaderValue> {
-        let key = nucleus_core::approvals::device::load_or_create_key(&self.cfg.totp_secret_file)
+        let key = nucleus_core::operator_auth::device::load_or_create_key(&self.cfg.totp_secret_file)
             .map_err(|e| tracing::warn!("operator gate: the device key cannot be read or made ({e:#}); no device cookie"))
             .ok()?;
         let days = self.cfg.device_days.max(1) as u64;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         // L-7: an unlock with no authenticated epoch writes a new one first.
-        let epoch = match nucleus_core::approvals::device::epoch(&self.cfg.totp_secret_file) {
+        let epoch = match nucleus_core::operator_auth::device::epoch(&self.cfg.totp_secret_file) {
             Some(e) => e,
-            None => nucleus_core::approvals::device::lock_all(&self.cfg.totp_secret_file)
+            None => nucleus_core::operator_auth::device::lock_all(&self.cfg.totp_secret_file)
                 .map_err(|e| tracing::warn!("operator gate: the device epoch cannot be written ({e:#}); no device cookie"))
                 .ok()?,
         };
-        let token = nucleus_core::approvals::device::issue(&key, &self.instance, epoch, now + days * 86_400);
+        let token = nucleus_core::operator_auth::device::issue(&key, &self.instance, epoch, now + days * 86_400);
         let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
         HeaderValue::from_str(&format!("{DEVICE_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}", days * 86_400)).ok()
     }
@@ -405,7 +405,7 @@ impl OperatorGate {
     /// Lock every device (the epoch rises: every device cookie is void) and
     /// this browser's short unlock; the clearing `Set-Cookie` values.
     pub fn lock_devices(&self, headers: &HeaderMap) -> Result<[HeaderValue; 2], GateError> {
-        nucleus_core::approvals::device::lock_all(&self.cfg.totp_secret_file).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        nucleus_core::operator_auth::device::lock_all(&self.cfg.totp_secret_file).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
         Ok([self.lock(headers), HeaderValue::from_static("nucleus_device=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
     }
 
@@ -415,7 +415,7 @@ impl OperatorGate {
             return Err(GateError::CrossSite(why));
         }
         self.require(headers, "totp")?;
-        use nucleus_core::approvals::totp::{self, CodeCheck};
+        use nucleus_core::operator_auth::totp::{self, CodeCheck};
         let path = totp::expand(&self.cfg.totp_secret_file);
         match totp::check_code(&path, code, unix_now).map_err(|e| GateError::Unavailable(format!("{e:#}")))? {
             CodeCheck::Accepted => {}
@@ -423,16 +423,16 @@ impl OperatorGate {
             CodeCheck::Locked { .. } => return Err(GateError::Locked("too many wrong codes; code checks are locked for now".into())),
             CodeCheck::HardLocked => {
                 return Err(GateError::Locked(
-                    "too many wrong codes; code checks stay locked until `nucleus approvals totp-unlock` runs in your terminal".into(),
+                    "too many wrong codes; code checks stay locked until `nucleus operator-auth totp-unlock` runs in your terminal".into(),
                 ))
             }
             CodeCheck::LockedNow { until, lockout, hard } => {
                 if let Some(ws) = self.workspace_root.clone() {
-                    let body = nucleus_core::approvals::route::lockout_text("dashboard", lockout, hard, until);
+                    let body = nucleus_core::operator_auth::lockout_text("dashboard", lockout, hard, until);
                     tokio::spawn(async move {
-                        let key = format!("approvals:lockout:dashboard:{lockout}:{until}");
-                        if let Err(e) = nucleus_core::approvals::route::notify_operator(&ws, &body, &key).await {
-                            tracing::warn!(err = %format!("{e:#}"), "approvals: queuing the lockout notice failed");
+                        let key = format!("operator-auth:lockout:dashboard:{lockout}:{until}");
+                        if let Err(e) = nucleus_core::operator_auth::notify_operator(&ws, &body, &key).await {
+                            tracing::warn!(err = %format!("{e:#}"), "operator-auth: queuing the lockout notice failed");
                         }
                     });
                 }
@@ -445,7 +445,7 @@ impl OperatorGate {
     /// A new unlock token and its `Set-Cookie` value: the same cookie for
     /// every method.
     fn issue_cookie(&self) -> Result<HeaderValue, GateError> {
-        let token = nucleus_core::approvals::random_hex(32).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        let token = nucleus_core::operator_auth::random_hex(32).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
         let until = Instant::now() + self.lifetime();
         self.tokens.lock().unwrap().insert(token.clone(), until);
         let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
@@ -456,8 +456,8 @@ impl OperatorGate {
     fn notify(&self, body: &'static str, key: String) {
         if let Some(ws) = self.workspace_root.clone() {
             tokio::spawn(async move {
-                if let Err(e) = nucleus_core::approvals::route::notify_operator(&ws, body, &key).await {
-                    tracing::warn!(err = %format!("{e:#}"), "approvals: queuing a passkey notice failed");
+                if let Err(e) = nucleus_core::operator_auth::notify_operator(&ws, body, &key).await {
+                    tracing::warn!(err = %format!("{e:#}"), "operator-auth: queuing a passkey notice failed");
                 }
             });
         }
@@ -488,7 +488,7 @@ impl OperatorGate {
             Ok(_) => self.issue_cookie(),
             Err(e) => {
                 if let Some(c) = e.downcast_ref::<passkey::CounterRegressed>() {
-                    self.notify(PASSKEY_COUNTER_TEXT, format!("approvals:passkey-counter:{}:{}", c.stored, c.received));
+                    self.notify(PASSKEY_COUNTER_TEXT, format!("operator-auth:passkey-counter:{}:{}", c.stored, c.received));
                 }
                 Err(GateError::Locked(format!("the passkey confirmation was refused: {e:#}")))
             }
@@ -513,8 +513,8 @@ impl OperatorGate {
     /// cancelled the enrollment (review M2).
     fn enrollment_refused(&self, e: anyhow::Error, prefix: &str) -> GateError {
         if e.downcast_ref::<passkey::EnrollmentCancelled>().is_some() {
-            let id = nucleus_core::approvals::random_hex(6).unwrap_or_default();
-            self.notify(passkey::ENROLL_CANCELLED_TEXT, format!("approvals:passkey-enroll-cancelled:{id}"));
+            let id = nucleus_core::operator_auth::random_hex(6).unwrap_or_default();
+            self.notify(passkey::ENROLL_CANCELLED_TEXT, format!("operator-auth:passkey-enroll-cancelled:{id}"));
         }
         GateError::Locked(format!("{prefix}{e:#}"))
     }
@@ -550,7 +550,7 @@ impl OperatorGate {
         let binding = Self::ceremony_required(headers)?;
         let c = passkey::finish_registration(rp, &self.passkeys, &self.challenges, &binding, code, resp, label, unix_now)
             .map_err(|e| self.enrollment_refused(e, "the passkey was not registered: "))?;
-        self.notify(PASSKEY_REGISTERED_TEXT, format!("approvals:passkey-registered:{}", c.id));
+        self.notify(PASSKEY_REGISTERED_TEXT, format!("operator-auth:passkey-registered:{}", c.id));
         Ok(c)
     }
 
@@ -670,9 +670,9 @@ pub async fn require(
 pub fn locked_for_tests(dir: &std::path::Path) -> OperatorGate {
     let secret = dir.join("secret/operator-totp");
     if !secret.exists() {
-        nucleus_core::approvals::totp::write_new_secret(&secret, false).unwrap();
+        nucleus_core::operator_auth::totp::write_new_secret(&secret, false).unwrap();
     }
-    OperatorGate::new(ApprovalsDashboardConfig {
+    OperatorGate::new(OperatorAuthConfig {
         confirmation: "totp".into(),
         totp_secret_file: secret.to_string_lossy().to_string(),
         passkey_file: dir.join("secret/passkeys").to_string_lossy().to_string(),

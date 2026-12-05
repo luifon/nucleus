@@ -526,6 +526,13 @@ crate::migrate::Migration {
     version: 20,
     name: "adr049-backfill-identifiable-auto-edit-reviews",
     step: crate::migrate::Step::Rust(auto_edit::backfill_review_ids),
+}, crate::migrate::Migration {
+    version: 21,
+    name: "remove tool approval publication references",
+    step: crate::migrate::Step::Sql(
+        "UPDATE repo_outputs SET outcome = 'pending', detail = NULL WHERE outcome = 'awaiting-approval';
+         ALTER TABLE repo_outputs DROP COLUMN approval_request;",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

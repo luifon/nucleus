@@ -235,6 +235,9 @@ impl Config {
         }
         let mut problem_clear_hold = std::collections::BTreeMap::new();
         for (kind, value) in &raw.problem_clear_hold {
+            if kind == "approvals" {
+                continue;
+            }
             if !crate::push::PROBLEM_KINDS.contains(&kind.as_str()) {
                 return Err(format!("problem_clear_hold: unknown kind {kind:?}"));
             }

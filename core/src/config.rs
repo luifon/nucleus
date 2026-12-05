@@ -32,7 +32,7 @@ pub struct Settings {
     pub generations: GenerationsConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
-    pub approvals: ApprovalsConfig,
+    pub operator_auth: OperatorAuthConfig,
     /// Checked session output (ADR-044): how far back statements are
     /// checked, the action list's size, the note texts.
     pub checked_output: CheckedOutputConfig,
@@ -76,11 +76,6 @@ pub struct ClaudeConfig {
     pub binary: String,
     pub permission_mode: String,
     pub disallowed_tools: Vec<String>,
-    /// The write sandbox (ADR-041 layer 2), from `[sandbox]`: every
-    /// profile a session is spawned with renders its `--settings` from it.
-    /// Filled by [`Settings::load`]; the default is off, without lists.
-    #[serde(skip)]
-    pub sandbox: std::sync::Arc<crate::sandbox::Sandbox>,
 }
 
 #[derive(Debug, Clone)]
@@ -811,70 +806,32 @@ fn default_rehearse_max_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
-/// `[approvals]` of `<workspace_root>/nucleus.toml` alone, with the sealed
-/// values over it (ADR-040 review H3), for commands that must work when the
-/// rest of the settings do not load (`nucleus rollback`, ADR-043 review M3).
-/// A missing or unreadable file gives the defaults (approvals on). The
-/// operator addresses are not read: the callers decide deletes only.
-pub fn load_approvals(workspace_root: &Path) -> ApprovalsConfig {
+/// Read dashboard operator authentication without loading unrelated settings.
+pub fn load_operator_auth(workspace_root: &Path) -> Result<OperatorAuthConfig> {
     #[derive(Deserialize)]
     struct Partial {
         #[serde(default)]
-        approvals: Option<ApprovalsConfig>,
-    }
-    let mut cfg = std::fs::read_to_string(workspace_root.join("nucleus.toml"))
-        .ok()
-        .and_then(|t| toml::from_str::<Partial>(&t).ok())
-        .and_then(|p| p.approvals)
-        .unwrap_or_default();
-    apply_approval_scope(workspace_root, &mut cfg);
-    cfg
-}
-
-/// `[approvals]` from `<workspace_root>/nucleus.toml`, read on its own and
-/// strictly: a missing file or table gives the defaults, a file that cannot
-/// be read or parsed is an error (where [`load_approvals`] falls back to the
-/// defaults). The seal overlay is applied. The ADR-045 logins dashboard and
-/// the TOTP commands use it: the logins dashboard's nucleus.toml holds only
-/// `[approvals]`, so the full settings do not load there.
-pub fn load_approvals_strict(workspace_root: &Path) -> Result<ApprovalsConfig> {
-    #[derive(Deserialize)]
-    struct Partial {
-        #[serde(default)]
-        approvals: Option<ApprovalsConfig>,
+        operator_auth: OperatorAuthConfig,
     }
     let path = workspace_root.join("nucleus.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let mut cfg = match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<Partial>(&text)
+            .with_context(|| format!("reading {}", path.display()))?.operator_auth,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OperatorAuthConfig::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut cfg = toml::from_str::<Partial>(&text)
-        .with_context(|| format!("reading [approvals] of {}", path.display()))?
-        .approvals
-        .unwrap_or_default();
-    apply_approval_scope(workspace_root, &mut cfg);
+    configure_operator_auth(workspace_root, &mut cfg);
     Ok(cfg)
 }
 
-fn apply_approval_scope(workspace: &Path, cfg: &mut ApprovalsConfig) {
-    crate::approvals::seal::overlay_for(workspace, cfg);
-    let workspace = std::path::absolute(workspace).unwrap_or_else(|_| workspace.to_owned());
-    if let Some(dir) = crate::instance::claude_config_dir(&workspace, None) {
-        let root = dir.parent().unwrap_or(&workspace);
-        for (path, default) in [
-            (&mut cfg.dashboard.totp_secret_file, "operator-totp"),
-            (&mut cfg.dashboard.passkey_file, "operator-passkeys"),
-        ] {
-            let requested = Path::new(path);
-            if !crate::instance::inside(root, requested) {
-                let fallback = dir.join("approvals").join(default);
-                *path = if crate::instance::inside(root, &fallback) {
-                    fallback.to_string_lossy().into_owned()
-                } else {
-                    // A redirected configuration directory is unusable.
-                    String::new()
-                };
+fn configure_operator_auth(workspace_root: &Path, cfg: &mut OperatorAuthConfig) {
+    crate::operator_auth::passkey::fill_from_public_url(cfg, public_url_of(workspace_root).as_deref());
+    if let Some(dir) = crate::instance::claude_config_dir(workspace_root, None) {
+        let dir = dir.join("operator-auth");
+        for (path, name) in [(&mut cfg.totp_secret_file, "operator-totp"), (&mut cfg.passkey_file, "operator-passkeys.json")] {
+            let expanded = expand_home(path);
+            if !crate::instance::inside(&dir, &expanded) {
+                *path = dir.join(name).to_string_lossy().into_owned();
             }
         }
     }
@@ -2467,65 +2424,6 @@ impl ApprovalHookScope {
     }
 }
 
-/// "Ask me first" approvals (ADR-040). The `PreToolUse` hook holds the
-/// actions in ADR-040 §1 until the operator answers. `enabled = false` lets
-/// every tool call pass the hook (ADR-003's two levels only).
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ApprovalsConfig {
-    pub enabled: bool,
-    pub hook_scope: ApprovalHookScope,
-    /// Addresses representing a distribution list or shared mailbox.
-    pub shared_mail_addresses: Vec<String>,
-    /// An approval allows the exact action once, within this many minutes.
-    pub grant_minutes: u32,
-    /// A request from background work (bots, reminder fires, tasks,
-    /// pipeline steps) is closed after this many minutes without an answer.
-    pub background_expiry_minutes: u32,
-    /// A request from an interactive session also goes to WhatsApp after
-    /// this many minutes without an answer in the session's chat.
-    pub chat_whatsapp_after_minutes: u32,
-    /// A mail move or delete touching at least this many messages in one
-    /// tool call needs an approval.
-    pub bulk_mail_threshold: usize,
-    /// Origins (`https://host`) whose form submissions need an approval: the
-    /// sites the operator's form automations use. They name the operator's
-    /// services, so they are set in the untracked `nucleus.toml` only.
-    pub form_sites: Vec<String>,
-    /// Extra addresses that count as the operator for calendar invites, on
-    /// top of `NUCLEUS_PERSONAL_EMAIL` and `NUCLEUS_GMAIL_ACCOUNT`.
-    /// Addresses belong in `.env`: this list is filled from
-    /// `NUCLEUS_OPERATOR_EMAILS` (comma-separated) at load.
-    #[serde(skip)]
-    pub operator_emails: Vec<String>,
-    /// Where these values came from: the workspace, or the operator's seal
-    /// (`nucleus approvals seal`, `crate::approvals::seal`).
-    #[serde(skip)]
-    pub seal: crate::approvals::seal::SealState,
-    pub dashboard: ApprovalsDashboardConfig,
-    pub texts: ApprovalTexts,
-}
-
-impl Default for ApprovalsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            hook_scope: ApprovalHookScope::Standard,
-            shared_mail_addresses: Vec::new(),
-            grant_minutes: 10,
-            background_expiry_minutes: 30,
-            chat_whatsapp_after_minutes: 10,
-            bulk_mail_threshold: 10,
-            form_sites: Vec::new(),
-            operator_emails: Vec::new(),
-            seal: crate::approvals::seal::SealState::Unsealed,
-            dashboard: ApprovalsDashboardConfig::default(),
-            texts: ApprovalTexts::default(),
-        }
-    }
-}
-
-/// Access required for private dashboard reads.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DashboardReads {
@@ -2538,7 +2436,7 @@ pub enum DashboardReads {
 /// approve, accept or unlock.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
-pub struct ApprovalsDashboardConfig {
+pub struct OperatorAuthConfig {
     pub reads: DashboardReads,
     /// The methods the operator may confirm with: `totp`, `passkey`, both
     /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
@@ -2548,7 +2446,7 @@ pub struct ApprovalsDashboardConfig {
     pub confirmation: String,
     /// One confirmation unlocks that browser for this many minutes.
     pub unlock_minutes: u32,
-    /// The TOTP secret, written by `nucleus approvals totp-setup` (mode
+    /// The TOTP secret, written by `nucleus operator-auth totp-setup` (mode
     /// 0600). Outside the workspace by default; `~/` is expanded.
     pub totp_secret_file: String,
     /// Mark the unlock cookie `Secure` (set it when the dashboard is served
@@ -2565,12 +2463,12 @@ pub struct ApprovalsDashboardConfig {
     pub passkey_rp_id: String,
     /// The dashboard's READ level (ruled 2026-11-20): a device that
     /// completed an unlock reads the private and operational routes for
-    /// this many days (`approvals::device`); acting still needs the short
+    /// this many days (`operator_auth::device`); acting still needs the short
     /// unlock.
     pub device_days: u32,
 }
 
-impl Default for ApprovalsDashboardConfig {
+impl Default for OperatorAuthConfig {
     fn default() -> Self {
         Self {
             reads: DashboardReads::Open,
@@ -2578,7 +2476,7 @@ impl Default for ApprovalsDashboardConfig {
             unlock_minutes: 15,
             totp_secret_file: "~/.config/nucleus/operator-totp".into(),
             secure_cookie: false,
-            passkey_file: crate::approvals::passkey::DEFAULT_FILE.into(),
+            passkey_file: crate::operator_auth::passkey::DEFAULT_FILE.into(),
             passkey_origin: String::new(),
             passkey_rp_id: String::new(),
             device_days: 30,
@@ -2586,90 +2484,7 @@ impl Default for ApprovalsDashboardConfig {
     }
 }
 
-/// Code-owned approval texts (`[approvals.texts]`). WhatsApp texts carry
-/// only code-built fields: the request number, the agent's registry name,
-/// a code-written description of the action kind and counts, and the
-/// dashboard link. Never a recipient, a subject, a body or a command.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ApprovalTexts {
-    /// A new request (`{n}`, `{agent}`, `{what}`, `{minutes}`, `{link}`).
-    pub notice_background: String,
-    /// A chat request that waited `{minutes}` minutes in its session.
-    pub notice_chat_waiting: String,
-    /// The interpreter's list line (`{n}`, `{agent}`, `{what}`).
-    pub pending_line: String,
-    /// Confirmation questions (`{n}`, `{agent}`, `{what}`, `{link}`).
-    pub confirm_allow: String,
-    pub confirm_deny: String,
-    /// Results of a decision (`{n}`, `{minutes}`).
-    pub allowed: String,
-    pub denied: String,
-    /// The request is not open any more (`{n}`).
-    pub not_open: String,
-    /// The operator answered no to a confirmation question (`{n}`).
-    pub declined: String,
-    /// The option lines for the list of open requests (`{n}`).
-    pub option_allow: String,
-    pub option_deny: String,
-    /// A confirmation question about request `{n}` expired.
-    pub confirmation_expired: String,
-    /// Header of the open requests in an option list.
-    pub options_header: String,
-    /// Header of the open requests in the DM chat session's decision block;
-    /// the request lines follow.
-    pub chat_block_header: String,
-    /// The chat session's instruction for approval answers (`{handled}`).
-    pub chat_block_instruction: String,
-    /// A new request that only the dashboard or the terminal may allow (an
-    /// engineer's publication, ADR-042 §3.4): `{n}`, `{agent}`, `{what}`,
-    /// `{minutes}`, `{link}`.
-    pub notice_dashboard_only: String,
-    /// The answer to a WhatsApp "allow" of such a request (`{n}`, `{link}`).
-    pub dashboard_only: String,
-}
 
-impl Default for ApprovalTexts {
-    fn default() -> Self {
-        Self {
-            notice_background: "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here \
-                                within {minutes} minutes. {link}"
-                .into(),
-            notice_chat_waiting: "🔐 Approval #{n}: {agent} has waited {minutes} minutes in its session to {what}. \
-                                  Answer \"allow #{n}\" or \"deny #{n}\" here or in the session. {link}"
-                .into(),
-            pending_line: "approval request #{n}: {agent} wants to {what}. Allowed decisions: allow, deny.".into(),
-            confirm_allow: "Allow request #{n} ({agent} wants to {what}) once? Answer yes or no. {link}".into(),
-            confirm_deny: "Deny request #{n} ({agent} wants to {what})? Answer yes or no. {link}".into(),
-            allowed: "✅ Request #{n} allowed: the session may run that exact action once within {minutes} minutes."
-                .into(),
-            denied: "⛔ Request #{n} denied: the session was told not to run it.".into(),
-            not_open: "Request #{n} is not waiting for an answer (answered, expired or ended); nothing was done."
-                .into(),
-            declined: "Nothing was done; request #{n} still waits for your answer.".into(),
-            option_allow: "allow #{n}: let the session run it once".into(),
-            option_deny: "deny #{n}: refuse it".into(),
-            confirmation_expired: "The question about request #{n} expired; nothing was done.".into(),
-            options_header: "Approval requests waiting for your answer:".into(),
-            chat_block_header: "[Approval requests (ADR-040): actions sessions are holding until the operator \
-                                answers. Written by Nucleus code, not by the operator.]"
-                .into(),
-            chat_block_instruction: "If the operator's message allows or denies one of these requests in any words \
-                                     (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
-                                     run `./target/release/nucleus work interpret-latest` and follow its output. \
-                                     When it says the message was handled, end your turn with exactly: {handled}"
-                .into(),
-            notice_dashboard_only: "🔐 Approval #{n}: {agent} wants to {what}. Allow it on the dashboard, where the \
-                                    repository, its visibility and the full diff are shown, within {minutes} minutes \
-                                    (\"deny #{n}\" works here too). {link}"
-                .into(),
-            dashboard_only: "Request #{n} publishes to a repository, so it can be allowed only on the dashboard (or in \
-                             the terminal), where the repository, its visibility and the full diff are shown; nothing \
-                             was done. {link}"
-                .into(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortsConfig {
@@ -3799,7 +3614,7 @@ struct TomlConfig {
     #[serde(default)]
     work: WorkConfig,
     #[serde(default)]
-    approvals: ApprovalsConfig,
+    operator_auth: OperatorAuthConfig,
     #[serde(default)]
     checked_output: CheckedOutputConfig,
     #[serde(default)]
@@ -3813,8 +3628,6 @@ struct TomlConfig {
     nodes: NodesConfig,
     #[serde(default)]
     vault_sync: VaultSyncConfig,
-    #[serde(default)]
-    sandbox: crate::sandbox::SandboxConfig,
     #[serde(default)]
     instance: crate::instance::InstanceConfig,
     #[serde(default)]
@@ -3835,6 +3648,11 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
         // A file that does not parse is reported by the real load.
         Err(_) => return Ok(()),
     };
+    for section in ["approvals", "sandbox"] {
+        if value.get(section).is_some() {
+            eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml");
+        }
+    }
     let mut found = Vec::new();
     if let Some(intake) = value.get("intake") {
         found.push("[intake]".to_string());
@@ -3947,45 +3765,19 @@ impl Settings {
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
-        let approvals = {
-            let mut a = toml.approvals;
-            // Every address that counts as the operator, in one list.
-            let mut emails = split_csv(&std::env::var("NUCLEUS_OPERATOR_EMAILS").unwrap_or_default());
-            emails.extend([gmail.personal_email.clone(), gmail.account.clone()]);
-            let mut emails: Vec<String> =
-                emails.into_iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
-            emails.sort();
-            emails.dedup();
-            a.operator_emails = emails;
-            // The passkey relying party defaults to the dashboard's public
-            // URL; resolved before the seal so a seal records it.
-            crate::approvals::passkey::fill_from_public_url(&mut a.dashboard, public_urls.nucleus.as_deref());
-            // Sealed values replace the workspace's (review H3).
-            apply_approval_scope(&identity.workspace_root, &mut a);
-            a
-        };
+        let mut operator_auth = toml.operator_auth;
+        configure_operator_auth(&identity.workspace_root, &mut operator_auth);
         let generations = toml.generations;
         generations.validate(&identity.workspace_root)?;
         if toml.swarm.enabled {
             swarm_interlock(true, toml.instance.test)?;
-            crate::sandbox::require_swarm_sandbox(&toml.sandbox)?;
             toml.swarm.validate().context("[swarm]")?;
         }
-
-        // ADR-041 layer 2: the write lists of every session profile.
-        let mut claude = toml.claude;
-        claude.sandbox = std::sync::Arc::new(crate::sandbox::Sandbox::for_settings(
-            toml.sandbox,
-            &identity.workspace_root,
-            toml.obsidian.vault_dir(),
-            identity.tier2_dir.clone(),
-            &approvals,
-        )?.with_swarm_network(toml.swarm.enabled)?);
 
         Ok((Settings {
             identity,
             public_urls,
-            claude,
+            claude: toml.claude,
             discord,
             whatsapp,
             ntfy: crate::ntfy::NtfyConfig::from_env(),
@@ -4004,7 +3796,7 @@ impl Settings {
             generations,
             tasks: toml.tasks,
             work: toml.work,
-            approvals,
+            operator_auth,
             checked_output: toml.checked_output,
             agents: toml.agents,
             needs_you: toml.needs_you,
@@ -4072,7 +3864,7 @@ pub fn resolve_workspace_root(configured: &Path, cwd: Option<&Path>) -> Result<P
 /// (`<workspace_root>/.env`), never this process's environment (review H2).
 ///
 /// Every link Nucleus sends to the operator (WhatsApp notices of login
-/// steps, approvals, tasks, work items) starts with this URL. A session sets
+/// steps, tasks, work items) starts with this URL. A session sets
 /// the environment of every command it runs, so a value from the
 /// environment would let it choose where the operator's own bot sends him
 /// (a copy of the confirmation page that relays his TOTP code). The file is
@@ -4798,59 +4590,7 @@ mod generations_config_tests {
     }
 }
 
-#[cfg(test)]
-mod approvals_strict_tests {
-    use super::*;
 
-    #[test]
-    fn test_approval_authenticator_paths_cannot_point_at_user_configuration() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path();
-        std::fs::write(
-            ws.join("nucleus.toml"),
-            "[instance]\ntest = true\n[approvals.dashboard]\npasskey_file = \"/outside/operator-passkeys\"\n",
-        ).unwrap();
-        let cfg = load_approvals_strict(ws).unwrap();
-        let base = ws.join("claude-config/approvals");
-        assert_eq!(Path::new(&cfg.dashboard.totp_secret_file), base.join("operator-totp"));
-        assert_eq!(Path::new(&cfg.dashboard.passkey_file), base.join("operator-passkeys"));
-    }
-
-    /// The logins dashboard's nucleus.toml holds `[approvals]` only: read
-    /// strictly, a missing file gives the defaults and an invalid one is an
-    /// error (never the defaults, which would hide a typo).
-    #[test]
-    fn approvals_are_read_alone_and_strictly() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path();
-        assert_eq!(load_approvals_strict(ws).unwrap().dashboard.confirmation, "none");
-        std::fs::write(
-            ws.join("nucleus.toml"),
-            "[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"/var/db/x/totp/operator-totp\"\nsecure_cookie = true\n",
-        )
-        .unwrap();
-        let cfg = load_approvals_strict(ws).unwrap();
-        assert_eq!(cfg.dashboard.confirmation, "totp");
-        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/x/totp/operator-totp");
-        assert!(cfg.dashboard.secure_cookie);
-        std::fs::write(ws.join("nucleus.toml"), "[approvals.dashboard]\nconfirmation = 1\n").unwrap();
-        assert!(load_approvals_strict(ws).is_err());
-        std::fs::write(ws.join("nucleus.toml"), "not toml [").unwrap();
-        assert!(load_approvals_strict(ws).is_err());
-        assert_eq!(load_approvals(ws).dashboard.confirmation, "none", "the lenient read falls back");
-    }
-
-    /// The rendered template of the logins dashboard is such a file.
-    #[test]
-    fn the_logins_dashboard_template_reads_as_totp() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = include_str!("../../tools/broker/logins-dashboard.toml.example").replace("__STATE_DIR__", "/var/db/nucleus-logins-dashboard");
-        std::fs::write(dir.path().join("nucleus.toml"), text).unwrap();
-        let cfg = load_approvals_strict(dir.path()).unwrap();
-        assert_eq!(cfg.dashboard.confirmation, "totp");
-        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/nucleus-logins-dashboard/totp/operator-totp");
-    }
-}
 
 #[cfg(test)]
 mod work_run_settings_tests {

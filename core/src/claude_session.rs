@@ -311,9 +311,10 @@ pub struct SpawnOptions {
     /// applies only to sessions without a level.
     pub recorded_choice: bool,
     /// A runner without a window runs inside Nucleus's own command sandbox
-    /// (ADR-049 C3 fix round, review C3-03); `None` for Claude Code, whose
-    /// session sandbox is `sandbox`.
+    /// (ADR-049 C3 fix round, review C3-03); `None` for Claude Code.
     pub runner_sandbox: Option<crate::sandbox::command::RunnerSandbox>,
+    /// The code worker's windowless runner can write its checkout.
+    pub code_writes: bool,
     /// The program's binary, with the SHA-256 it must have right before it
     /// starts. `None` = the runner's default (`NUCLEUS_CLAUDE_BIN` or
     /// `claude` on PATH; `codex` on PATH).
@@ -377,7 +378,6 @@ pub struct SpawnOptions {
     /// settings files alone (examples and tests). Every profile sets it:
     /// while `[sandbox] enabled` is false it renders
     /// `{"sandbox":{"enabled":false}}`.
-    pub sandbox: Option<crate::sandbox::SandboxSpec>,
     /// The working folder's Claude Code trust screen may be confirmed only
     /// when this is the folder (a folder Nucleus created for its sessions,
     /// [`crate::runner::trust`]); `None` = never: the screen fails the start
@@ -476,37 +476,7 @@ impl Session {
     /// it can take its first prompt. A start that fails returns a named
     /// [`crate::runner::StartError`] in the error chain and leaves nothing
     /// running.
-    pub async fn spawn(mut opts: SpawnOptions) -> Result<Self> {
-        if opts.runner == RunnerId::ClaudeCode {
-            let root = crate::session_settings::instance_root(opts.state_root.as_deref().unwrap_or(&opts.workspace_root));
-            let (swarm, _, _) = crate::config::load_swarm(&root)?;
-            if swarm.enabled {
-                // A refused role opens no window. The final start still
-                // takes its own permit immediately before the actual spawn.
-                session_permit(&opts, crate::swarm::gate::ActionKind::SessionStart, SESSION_START_MAX)?;
-            }
-            anyhow::ensure!(
-                !swarm.enabled || opts.sandbox.as_ref().is_some_and(|spec| spec.profile.is_bot() && spec.sandbox.has_swarm_network()),
-                "swarm-session-sandbox-required: this Claude session has no enforced network sandbox"
-            );
-            if swarm.enabled {
-                if cfg!(target_os = "linux") {
-                    crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real)?;
-                }
-                let dir = session_config_dir(&opts)?.or_else(|| {
-                    opts.env.iter().find(|(key, _)| key == "CLAUDE_CONFIG_DIR").map(|(_, dir)| PathBuf::from(dir))
-                }).or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from))
-                    .unwrap_or_else(|| crate::instance::claude_home(&root));
-                anyhow::ensure!(dir.is_absolute(), "swarm-session-policy: CLAUDE_CONFIG_DIR must be absolute");
-                opts.sandbox.as_ref().expect("enforced above").sandbox.check_swarm_claude_policy(&dir)?;
-                opts.env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
-                opts.env.push(("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()));
-                let effective = c4_settings(&opts).and_then(|settings| serde_json::from_str::<serde_json::Value>(&settings).ok());
-                anyhow::ensure!(opts.no_tools || effective.as_ref().is_some_and(|settings| settings.pointer("/hooks/PreToolUse/0/hooks/0").is_some()),
-                    "swarm-session-hook-required: this Claude session can change the connector gate executable");
-
-            }
-        }
+    pub async fn spawn(opts: SpawnOptions) -> Result<Self> {
         let run = match opts.runner {
             // A start that fails on a screen only the operator can clear
             // is recorded once and not retried; a start that passes clears
@@ -1050,10 +1020,7 @@ async fn launch_window(
     model_override: Option<&str>,
 ) -> Result<Option<String>> {
     let env = session_env(opts)?;
-    let mut bin = claude_program(opts)?;
-    if opts.sandbox.as_ref().is_some_and(|spec| spec.sandbox.has_swarm_network()) {
-        bin = swarm_claude_program(&bin).await?;
-    }
+    let bin = claude_program(opts)?;
     // Target the window by its server-unique id (`@N`), never by
     // `session:name`. Window names aren't unique — a stale window left
     // by a previous process (or a failed spawn) shares the chat-key
@@ -1161,7 +1128,6 @@ pub struct PoolConfig {
     /// session this pool spawns. `None` = no run-log.
     pub agent_label: Option<String>,
     /// The write sandbox every session of the pool gets (ADR-041 layer 2).
-    pub sandbox: Option<crate::sandbox::SandboxSpec>,
     /// The runner the pool's sessions start in (ADR-049 §4.2). A pool keeps
     /// sessions across messages and compacts them, so it needs a runner
     /// that has every operation (Claude Code).
@@ -1185,7 +1151,6 @@ impl Default for PoolConfig {
             tmux_session: "nucleus".into(),
             idle_timeout: Duration::from_secs(60 * 60 * 4), // 4h
             agent_label: None,
-            sandbox: None,
         }
     }
 }
@@ -1285,6 +1250,7 @@ impl SessionPool {
             local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
+            code_writes: false,
             runner: self.config.runner,
             model: self.config.model.clone(),
             program: None,
@@ -1303,7 +1269,6 @@ impl SessionPool {
             env: vec![],
             state_root: None,
             no_tools: false,
-            sandbox: self.config.sandbox.clone(),
             trust_folder: None,
         }
     }
@@ -1941,14 +1906,11 @@ pub(crate) fn c4_settings(opts: &SpawnOptions) -> Option<String> {
         .map(|(_, v)| PathBuf::from(v))
         .unwrap_or_else(|| crate::instance::claude_home(&root));
     crate::session_settings::build(crate::session_settings::Session {
-        sandbox: opts.sandbox.as_ref().map(|spec| spec.sandbox.settings_value(spec.profile)),
         program: program.as_deref(),
         root: &root,
-        cwd: &opts.workspace_root,
         no_tools: opts.no_tools,
         claude_dir: Some(&claude_dir),
     })
-    .settings
 }
 
 /// True when the session's working folder is not its Nucleus workspace:
@@ -2140,7 +2102,7 @@ pub const SESSION_START_MAX: Duration = Duration::from_secs(10);
 /// session the node daemon starts for the primary (reason (b)).
 pub(crate) fn session_permit(opts: &SpawnOptions, kind: crate::swarm::gate::ActionKind, max: Duration) -> Result<Option<crate::swarm::gate::Permit>> {
     if opts.local_review.is_some() {
-        anyhow::ensure!(opts.no_tools && opts.runner == RunnerId::ClaudeCode, "a local review must have no tools and keep the approvals hook");
+        anyhow::ensure!(opts.no_tools && opts.runner == RunnerId::ClaudeCode, "a local review must be a tool-free Claude Code session");
         return Ok(None);
     }
     if opts.placed_by_primary {
@@ -2158,33 +2120,7 @@ fn claude_program(opts: &SpawnOptions) -> Result<String> {
     }
 }
 
-fn supports_swarm_sandbox(version: &str) -> bool {
-    let Some(version) = version.split_whitespace().next() else { return false };
-    let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
-    parts.is_some_and(|parts| parts.len() == 3 && parts.as_slice() >= &[2, 1, 295])
-}
 
-async fn swarm_claude_program(name: &str) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = Path::new(name);
-    let path = if path.is_absolute() {
-        path.canonicalize().ok()
-    } else if path.components().count() == 1 {
-        std::env::var_os("PATH").into_iter().flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .filter(|dir| dir.is_absolute()).map(|dir| dir.join(path))
-            .find(|candidate| candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-            .and_then(|candidate| candidate.canonicalize().ok())
-    } else {
-        None
-    }.context("swarm-session-sandbox-version: cannot resolve the Claude Code executable")?;
-    let output = tokio::time::timeout(Duration::from_secs(5),
-        Command::new(&path).arg("--version").kill_on_drop(true).output()).await
-        .context("swarm-session-sandbox-version: Claude Code version check timed out")?
-        .context("swarm-session-sandbox-version: Claude Code version check failed")?;
-    anyhow::ensure!(output.status.success() && supports_swarm_sandbox(&String::from_utf8_lossy(&output.stdout)),
-        "swarm-session-sandbox-version: Claude Code 2.1.295 or later is required");
-    Ok(path.to_string_lossy().into_owned())
-}
 
 /// The `tmux new-window` arguments that start `claude` for a session: the
 /// shell command `cd <root> && env <vars> <claude> <args>`.
@@ -3889,6 +3825,7 @@ mod tests {
             local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
+            code_writes: false,
             runner: RunnerId::ClaudeCode,
             model: None,
             program: None,
@@ -3906,7 +3843,6 @@ mod tests {
             env: vec![],
             state_root: None,
             no_tools: false,
-            sandbox: None,
             trust_folder: None,
         }
     }
@@ -4106,10 +4042,6 @@ mod tests {
         if let Some(ref prompt) = opts.append_system_prompt {
             args.push("--append-system-prompt".into());
             args.push(prompt.clone());
-        }
-        if let Some(spec) = &opts.sandbox {
-            args.push("--settings".into());
-            args.push(spec.settings_arg());
         }
         if opts.no_tools {
             args.extend(["--tools".into(), String::new(), "--strict-mcp-config".into(), "--disable-slash-commands".into()]);
@@ -4667,23 +4599,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_swarm_session_start_refuses_before_tmux_when_sandbox_settings_are_missing() {
-        let w = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
-        let mut o = args_test_opts(w.path(), vec![]);
-        o.placed_by_primary = true;
-        o.sandbox = None;
-        let error = Session::spawn(o).await.err().expect("must refuse a swarm start before launching tmux");
-        assert!(format!("{error:#}").contains("swarm-session-sandbox-required"), "{error:#}");
-    }
 
-    #[test]
-    fn the_required_sandbox_version_includes_repository_locks() {
-        assert!(!supports_swarm_sandbox("2.1.284 (Claude Code)"));
-        assert!(!supports_swarm_sandbox("2.1.294 (Claude Code)"));
-        assert!(supports_swarm_sandbox("2.1.295 (Claude Code)"));
-        assert!(!supports_swarm_sandbox("2.1.295-dev"));
-    }
 
     #[test]
     fn local_reviews_are_text_only_and_outward_tools_still_need_a_permit() {
@@ -4698,7 +4614,6 @@ mod tests {
             o.local_review = Some(kind);
             assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
             assert!(session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap().is_none());
-            assert!(crate::approvals::outward::authorize(w.path()).is_err());
         }
         o.local_review = None;
         assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "other jobs still wait");

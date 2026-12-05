@@ -24,7 +24,6 @@ function line(kind: NeedsYouKind, number: number, route: string, source?: { labe
 
 const FIXTURE: NeedsYouList = {
   lines: [
-    line("approval_request", 30, "/approvals?request=30"),
     line("login_step", 31, "/logins?request=31"),
     line("work_item", 9, "/work?item=9"),
     line("session_question", 3, "/work?item=3"),
@@ -61,7 +60,6 @@ describe("NeedsYouView", () => {
       expect(html).toContain(l.recommendation);
     }
     expect(hrefs(html)).toEqual([
-      "/approvals?request=30",
       "/logins?request=31",
       "/work?item=9",
       "/needs-you", // an off-origin route lands on the view itself
@@ -73,7 +71,7 @@ describe("NeedsYouView", () => {
       "/reminders?reminder=21",
       "/needs-you?application=8",
     ]);
-    for (const h of ["approval requests", "login steps", "work items <span class=\"opacity-70\">(2)</span>", "questions from sessions", "failed reminder fires"]) {
+    for (const h of ["login steps", "work items <span class=\"opacity-70\">(2)</span>", "questions from sessions", "failed reminder fires"]) {
       expect(html).toContain(h);
     }
   });

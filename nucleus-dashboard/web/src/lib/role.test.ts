@@ -16,7 +16,7 @@ describe("the dashboard on a worker (ADR-049 S7, D-S7.1)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     // Reads and the gate's own unlock still go out.
     expect(workerRefusal("/work/api/list", "GET")).toBeNull();
-    expect(workerRefusal("/approvals/api/unlock", "POST")).toBeNull();
+    expect(workerRefusal("/operator/api/unlock", "POST")).toBeNull();
     // On the primary (or with no swarm) nothing is refused here.
     setNodeRole({ role: "primary", primary: null, primary_url: null });
     expect(workerRefusal("/work/api/reply", "POST")).toBeNull();

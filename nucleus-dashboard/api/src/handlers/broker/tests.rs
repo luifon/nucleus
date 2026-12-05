@@ -5,7 +5,7 @@
 
 use super::*;
 use axum::http::Request as HttpRequest;
-use nucleus_core::config::ApprovalsDashboardConfig;
+use nucleus_core::config::OperatorAuthConfig;
 use std::sync::Mutex;
 use tower::ServiceExt;
 
@@ -136,9 +136,9 @@ impl Fixture {
 
     fn gate_for_reads(&self, totp: bool, reads: nucleus_core::config::DashboardReads) -> Arc<OperatorGate> {
         if totp && !self.secret_file.exists() {
-            nucleus_core::approvals::totp::write_new_secret(&self.secret_file, false).unwrap();
+            nucleus_core::operator_auth::totp::write_new_secret(&self.secret_file, false).unwrap();
         }
-        Arc::new(OperatorGate::new(ApprovalsDashboardConfig {
+        Arc::new(OperatorGate::new(OperatorAuthConfig {
             reads,
             confirmation: if totp { "totp".into() } else { "none".into() },
             unlock_minutes: 15,
@@ -152,9 +152,9 @@ impl Fixture {
 
     /// The cookie of a browser that entered the current TOTP code.
     fn confirmed_cookie(&self, gate: &OperatorGate) -> String {
-        let secret = nucleus_core::approvals::totp::read_secret(&self.secret_file).unwrap();
+        let secret = nucleus_core::operator_auth::totp::read_secret(&self.secret_file).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let code = format!("{:06}", nucleus_core::approvals::totp::code_at(&secret, now / 30, 6));
+        let code = format!("{:06}", nucleus_core::operator_auth::totp::code_at(&secret, now / 30, 6));
         let mut h = HeaderMap::new();
         h.insert("sec-fetch-site", "same-origin".parse().unwrap());
         let set = gate.unlock(&h, &code, now).unwrap();

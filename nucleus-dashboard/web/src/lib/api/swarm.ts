@@ -15,6 +15,3 @@ import type { PushSubscriptionReq } from "./generated/PushSubscriptionReq";
 export const getSwarm = (signal?:AbortSignal)=>jsonGet<SwarmSnapshot>("/swarm/api/status",signal);
 export const preparePush = ()=>jsonPost<PushKey, Record<string, never>>("/swarm/api/push/key",{});
 export const storePush = (q:PushSubscriptionReq)=>jsonPost("/swarm/api/push-subscription",q);
-
-import type {ApprovalsReviewedReq} from "./generated/ApprovalsReviewedReq";
-export const reviewedApprovals=(q:ApprovalsReviewedReq)=>jsonPost("/swarm/api/approvals-reviewed",q);

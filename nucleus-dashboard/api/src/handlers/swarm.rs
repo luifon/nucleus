@@ -14,7 +14,6 @@ pub fn router(ws: PathBuf, totp: String, gate: Arc<super::operator_gate::Operato
     Routes::new(PREFIX, gate)
         .read(Get, "/status", status)
         .act(Post, "/push/key", push_key)
-        .act(Post, "/approvals-reviewed", approvals_reviewed)
         .act(Post, "/push-subscription", subscribe)
         .read(Get, "/returns", list)
         .read(Get, "/whatsapp-backlog", whatsapp_backlog)
@@ -161,7 +160,6 @@ struct SwarmNotice {
 #[ts(export)]
 struct SwarmSnapshot {
     #[ts(type = "number | null")]
-    approval_review_term: Option<u64>,
     enabled: bool,
     state: String,
     nodes: Vec<SwarmNode>,
@@ -187,7 +185,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
     use swarm_proto::clock::{Clock, SystemClock};
     let local = Local::load(&s.ws).map_err(error)?;
     let mut result = SwarmSnapshot {
-        approval_review_term: None,
         enabled: local.cfg.enabled,
         state: if local.cfg.enabled {
             "No primary permit is confirmed on this dashboard."
@@ -231,10 +228,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
         } else {
             "The decider answer has expired. This dashboard shows the last known state; check every node. WhatsApp waits without a permit.".into()
         };
-        result.approval_review_term = nucleus_core::swarm::notices::input_or_default(
-            "dashboard-approvals-review",
-            nucleus_core::swarm::notices::approval_review_term(&s.ws, &local, &a),
-        );
         for receipt in &a.push_receipts {
             result.messages.push(SwarmNotice {
                 node: "decider".into(),
@@ -395,19 +388,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
     Ok(Json(result))
 }
 
-#[derive(Deserialize, ts_rs::TS)]
-#[ts(export)]
-struct ApprovalsReviewedReq {
-    #[ts(type = "number")]
-    term: u64,
-}
-async fn approvals_reviewed(
-    State(s): State<Arc<SwarmState>>,
-    Json(q): Json<ApprovalsReviewedReq>,
-) -> Result<Json<serde_json::Value>, Error> {
-    nucleus_core::swarm::notices::acknowledge_approvals(&s.ws, q.term).map_err(error)?;
-    Ok(Json(serde_json::json!({"ok":true})))
-}
 
 #[cfg(test)]
 mod s13_tests {

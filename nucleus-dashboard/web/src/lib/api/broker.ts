@@ -3,7 +3,7 @@
 // types are ts-rs-generated from the Rust structs (./generated/).
 //
 // Everything but `getBrokerState` needs this browser's operator
-// confirmation (ADR-040 §6, the same unlock as the approvals page) and is
+// confirmation (ADR-040 §6, the same unlock as the operator access page) and is
 // refused from an agent session. The master password goes out once, in the
 // unlock request body, and is not kept by this module.
 
