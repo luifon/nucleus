@@ -215,6 +215,8 @@ export class ChatSessionStore {
       );
       CREATE INDEX IF NOT EXISTS idx_chat_inbound_chat_status
         ON chat_inbound(chat_id, status, received_at);
+      CREATE INDEX IF NOT EXISTS idx_chat_inbound_turn
+        ON chat_inbound(turn_id);
 
       -- ADR-033: WhatsApp message ids already handled, per chat. A message
       -- Baileys delivers again (after a reconnect) is dropped before any

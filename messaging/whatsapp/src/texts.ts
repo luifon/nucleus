@@ -132,7 +132,7 @@ export const DEFAULT_TEXTS: BotTexts = {
     "⚠️ The session stopped while this background work was running, so its result will not arrive:\n{commands}\nSend the request again if you still want it.",
   backgroundUnnamed: "a background command",
   sessionDied: "⚠️ The session closed before replying. Send it again if you still want it.",
-  noFinal: "⚠️ The session ended its turn without a reply.",
+  noFinal: "⚠️ The session produced no reply. Please send your request again.",
   noAnswer: "⚠️ No answer arrived within the safety limit. Send it again if you still want it.",
   transcriptReset:
     "⚠️ The session's transcript was reset, so this message's reply cannot be followed. Send it again if you still want it.",

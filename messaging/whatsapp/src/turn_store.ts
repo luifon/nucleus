@@ -460,6 +460,41 @@ export class TurnStore {
       .run(e.status, now(), e.finalOutboundId ?? null, e.replyChars ?? null, e.error ?? null, id);
   }
 
+  finishWithoutReply(turnId: string, noteRefs: ReadonlySet<string> | undefined, body: string): void {
+    this.tx(() => {
+      const refs = this.inboundOfTurn(turnId).filter((row) => row.status === "consumed");
+      const coveredByKey = this.db.prepare(
+        `SELECT 1 FROM outbound_queue WHERE dedup_key IN (?, ?) LIMIT 1`,
+      );
+      const coveredByFinal = this.db.prepare(
+        `SELECT 1 FROM outbound_queue
+          WHERE id = (SELECT final_outbound_id FROM chat_turns WHERE id = ?)
+            AND status IN ('pending', 'in_flight', 'sent')`,
+      );
+      const coveredByQuote = this.db.prepare(
+        `SELECT 1 FROM outbound_queue
+          WHERE target = ? AND quoted_json = ? AND (
+            (status IN ('pending', 'in_flight', 'sent') AND (source = 'chat-reply' OR source LIKE 'task:%'))
+            OR source IN ('chat-note', 'chat-interrupted')
+          )
+          LIMIT 1`,
+      );
+      let firstNote: number | undefined;
+      for (const row of refs) {
+        if (!noteRefs?.has(row.ref)) continue;
+        const key = `no-reply:${row.ref}`;
+        if (coveredByKey.get(key, `interrupted:message:${row.ref}`) || coveredByFinal.get(turnId)) continue;
+        if (coveredByQuote.get(row.chatId, row.quotedJson)) continue;
+        const id = this.enqueueNote(row.chatId, body, row, key, "chat-no-reply");
+        firstNote ??= id;
+      }
+      this.endTurn(turnId, refs.length > 0
+        ? { status: "failed", finalOutboundId: firstNote, error: "no final text" }
+        : { status: "silent" });
+      this.markAnswered(refs.map((row) => row.ref));
+    });
+  }
+
   /** The most recent activity of `chatId` (a message received or a turn
    *  started) and the pool it ran in; null when the chat has neither. */
   chatActivity(chatId: string): { at: string; pool: string } | null {
@@ -584,14 +619,14 @@ export class TurnStore {
 
   /** Queue one note in outbound_queue under delivery key `key`; a second
    *  call with the same key returns the first row's id. */
-  private enqueueNote(chatId: string, body: string, quote: InboundRow | null, key: string): number {
+  private enqueueNote(chatId: string, body: string, quote: InboundRow | null, key: string, source = "chat-interrupted"): number {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO outbound_queue
            (target, body, source, enqueued_at, status, attempts, kind, quoted_json, dedup_key)
-         VALUES (?, ?, 'chat-interrupted', ?, 'pending', 0, 'text', ?, ?)`,
+         VALUES (?, ?, ?, ?, 'pending', 0, 'text', ?, ?)`,
       )
-      .run(chatId, body, now(), quote?.quotedJson ?? null, key);
+      .run(chatId, body, source, now(), quote?.quotedJson ?? null, key);
     const row = this.db.prepare(`SELECT id FROM outbound_queue WHERE dedup_key = ?`).get(key) as { id: number };
     return row.id;
   }

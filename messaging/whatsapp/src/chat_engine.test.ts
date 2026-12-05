@@ -24,6 +24,7 @@ import {
   neutralizeMarkers,
   readNew,
   summaryPrompt,
+  type EngineDeps,
   type EngineSession,
   type TurnsConfig,
 } from "./chat_engine.js";
@@ -161,7 +162,7 @@ function setup(
   script: Script,
   cfg: TurnsConfig = CFG,
   at?: { dir: string },
-  extra: { actions?: ActionStores; actionList?: boolean; isOperatorChat?: (chatId: string) => Promise<boolean> } = {},
+  extra: Partial<EngineDeps> & { actionList?: boolean } = {},
 ) {
   const dir = at?.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), "nucleus-engine-"));
   const dbPath = path.join(dir, "whatsapp.db");
@@ -196,8 +197,7 @@ function setup(
       transcriptPath: (_root, id) => path.join(dir, `${id}.jsonl`),
       apiRetryDelayMs: 50,
       compactionPollMs: 25,
-      actions: extra.actions,
-      isOperatorChat: extra.isOperatorChat,
+      ...extra,
     },
     {
       dm: {
@@ -209,6 +209,7 @@ function setup(
         appendSystemPrompt: "PERSONA",
         actionList: extra.actionList,
       },
+      group: { name: "group", workspaceRoot: dir, tmuxSession: "nucleus-test-group", idleTimeoutMs: 60_000 },
     },
   );
   const sent = () =>
@@ -249,6 +250,216 @@ const msg = (text: string, id: string) => ({
   quotedJson: JSON.stringify({ key: { id, remoteJid: CHAT } }),
 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const SECRET_FIXTURE = "fixture-credential-for-redaction";
+const settlementDeps = {
+  secretRules: () => ({ credentials: [SECRET_FIXTURE], identifiers: [], words: [] }),
+};
+
+for (const [chat, chatId, pool, operatorDm] of [
+  ["operator DM", CHAT, "dm", true],
+  ["another allowed contact", CHAT.replace("9999@", "9998@"), "dm", false],
+  ["group", CHAT.replace("s.whatsapp.net", "g.us"), "group", false],
+] as const) {
+  for (const [ending, final] of [
+    ["phantom", "No response requested."],
+    ["empty", null],
+    ["whitespace", "   "],
+    ["fully redacted", SECRET_FIXTURE],
+  ] as const) {
+    test(`a ${ending} final settles a ref in ${chat}`, async () => {
+      const t = setup(async (s, payload) => {
+        s.prompt(payload);
+        if (final !== null) s.say(final, "end_turn");
+        s.end();
+      }, { ...CFG, ackAfterMs: Infinity }, undefined, settlementDeps);
+      const { ref } = t.engine.receive({ ...msg("hello", "M1"), chatId, pool, operatorDm });
+      await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+      await t.engine.tick();
+      assert.deepEqual(t.sent().map(({ body, source, quoted }) => ({ body, source, quoted })), operatorDm ? [{
+        body: "⚠️ The session produced no reply. Please send your request again.",
+        source: "chat-no-reply",
+        quoted: msg("hello", "M1").quotedJson,
+      }] : []);
+      if (operatorDm) assert.equal(t.outbound.pending(1)[0].target, chatId);
+    });
+  }
+}
+
+test("a missing final uses the configured note text", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.end();
+  }, { ...CFG, ackAfterMs: Infinity, texts: { ...CFG.texts, noFinal: "Custom note" } });
+  const { ref } = t.engine.receive({ ...msg("hello", "M1"), operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+  assert.deepEqual(t.sent().map(({ body, source }) => ({ body, source })), [
+    { body: "Custom note", source: "chat-no-reply" },
+  ]);
+});
+
+test("a missing final stays quiet while tracked background work can reply", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.tool("bg1", true);
+    s.end();
+  }, { ...CFG, ackAfterMs: Infinity });
+  const inbound = msg("run the job", "M1");
+  const { ref } = t.engine.receive({ ...inbound, operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+  assert.equal(t.turns.getBackground("bg1")?.state, "running");
+  assert.deepEqual(t.sent(), []);
+
+  const session = t.sessions[0];
+  session.prompt("<task-notification>\n<tool-use-id>bg1</tool-use-id>\n</task-notification>", "task-notification");
+  session.say("Job finished.", "end_turn");
+  session.end();
+  await t.until(() => t.sent().some((row) => row.source === "chat-reply"));
+  assert.deepEqual(t.sent(), [{ body: "Job finished.", source: "chat-reply", quoted: inbound.quotedJson, target: CHAT }]);
+});
+
+test("a phantom settles both refs absorbed by one turn", async () => {
+  const t = setup(async (s, payload) => {
+    if (s.submitted.length === 1) s.prompt(payload);
+    else s.append({ type: "attachment", attachment: { type: "queued_command", prompt: payload } });
+  }, { ...CFG, ackAfterMs: Infinity });
+  const first = t.engine.receive({ ...msg("first", "M1"), operatorDm: true });
+  await t.until(() => t.turns.getInbound(first.ref)?.status === "consumed");
+  const second = t.engine.receive({ ...msg("second", "M2"), operatorDm: true });
+  await t.until(() => t.turns.getInbound(second.ref)?.status === "consumed");
+  assert.equal(t.turns.getInbound(first.ref)?.turnId, t.turns.getInbound(second.ref)?.turnId);
+  t.sessions[0].say("No response requested.", "end_turn");
+  t.sessions[0].end();
+  await t.engine.tick();
+  assert.deepEqual(t.turns.unanswered(CHAT), []);
+  assert.deepEqual(t.sent().map((row) => row.quoted), [msg("first", "M1").quotedJson, msg("second", "M2").quotedJson]);
+});
+
+test("an unavailable model relaunches once on the fallback before replying", async () => {
+  const fallback = "sonnet";
+  const models: string[] = [];
+  const t = setup(async (s, payload) => {
+    s.fallback = () => fallback;
+    s.respawnOnFallback = async (model = "") => { models.push(model); };
+    s.prompt(payload);
+    s.say(s.submitted.length === 1
+      ? "Claude Fable 5 is currently unavailable. Please use Opus 4.8 or another available model."
+      : "Fallback reply", "end_turn");
+    s.end();
+  }, { ...CFG, ackAfterMs: Infinity });
+  const inbound = msg("hello", "M1");
+  const { ref } = t.engine.receive({ ...inbound, operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+  assert.deepEqual(models, [fallback]);
+  assert.equal(t.turns.getInbound(ref)?.retried, 1);
+  assert.deepEqual(t.sent(), [{ body: "Fallback reply", source: "chat-reply", quoted: inbound.quotedJson, target: CHAT }]);
+});
+
+test("a context-only phantom closes silently", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.say("No response requested.", "end_turn");
+    s.end();
+  });
+  t.engine.injectContext(CHAT, "dm", { sender: "worker", enqueuedAt: new Date().toISOString(), body: "context" }, 7, () => {});
+  const db = new DatabaseSync(t.dbPath);
+  await t.until(() => !!db.prepare("SELECT 1 FROM chat_turns WHERE kind = 'context' AND status = 'silent'").get());
+  assert.deepEqual(t.turns.unanswered(CHAT), []);
+  assert.deepEqual(t.sent(), []);
+  db.close();
+});
+
+test("a normal operator DM reply settles without a no-reply note", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.say("Actual reply", "end_turn");
+    s.end();
+  }, CFG, undefined, settlementDeps);
+  const inbound = msg("hello", "M1");
+  const { ref } = t.engine.receive({ ...inbound, operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+  assert.deepEqual(t.sent(), [{ body: "Actual reply", source: "chat-reply", quoted: inbound.quotedJson, target: CHAT }]);
+});
+
+test("an already queued or sent reply suppresses the no-reply note", async () => {
+  for (const status of ["pending", "sent"]) {
+    const t = setup(async (s, payload) => {
+      s.prompt(payload);
+      s.end();
+    });
+    const inbound = msg("hello", "M1");
+    const id = t.outbound.enqueue({ target: CHAT, body: "Actual reply", source: "chat-reply", quotedJson: inbound.quotedJson });
+    if (status === "sent") t.outbound.markSent(id, "outbound");
+    const { ref } = t.engine.receive({ ...inbound, operatorDm: true });
+    await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+    const db = new DatabaseSync(t.dbPath);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM outbound_queue").get()?.count, 1);
+    db.close();
+  }
+});
+
+test("a rejected inbound update rolls back the no-reply note and turn end", async () => {
+  const errors: object[] = [];
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+  }, CFG, undefined, {
+    log: { info() {}, warn() {}, error: (fields) => errors.push(fields) },
+  });
+  const { ref } = t.engine.receive({ ...msg("hello", "M1"), operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "consumed");
+  const db = new DatabaseSync(t.dbPath);
+  db.exec(`CREATE TRIGGER reject_settlement BEFORE UPDATE OF status ON chat_inbound
+    WHEN NEW.status = 'answered' BEGIN SELECT RAISE(ABORT, 'test rejection'); END`);
+  t.sessions[0].end();
+  await t.engine.tick();
+  assert.deepEqual(errors, [{ chatId: CHAT, event: "turn_end", err: "test rejection" }]);
+  assert.equal(t.turns.getInbound(ref)?.status, "consumed");
+  assert.equal(db.prepare("SELECT status FROM chat_turns").get()?.status, "running");
+  assert.deepEqual(t.sent(), []);
+  db.close();
+});
+
+test("stale consumed refs stop composing and log once when there is no live turn", async () => {
+  let now = Date.now();
+  const presence: string[] = [];
+  const logs: string[] = [];
+  const t = setup(async () => {}, { ...CFG, ackAfterMs: Infinity }, undefined, {
+    now: () => now,
+    presence: (_chat, state) => presence.push(state),
+    log: { info: (_fields, message) => logs.push(message), warn() {}, error() {} },
+  });
+  const { ref } = t.engine.receive(msg("hello", "M1"));
+  await t.until(() => t.turns.getInbound(ref)?.status === "typed");
+  t.turns.markConsumed(ref, "old-turn");
+  presence.length = 0;
+  now = Date.parse(t.turns.getInbound(ref)!.receivedAt) + 10 * 60_000;
+  await t.engine.tick();
+  now += 10_000;
+  await t.engine.tick();
+  assert.deepEqual(presence, []);
+  assert.equal(logs.filter((message) => message.includes("stale consumed ref")).length, 1);
+  assert.equal(t.turns.getInbound(ref)?.status, "consumed");
+});
+
+test("a turn that is still open after ten minutes keeps composing", async () => {
+  let now = Date.now();
+  const presence: string[] = [];
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.tool("still-running");
+  }, { ...CFG, ackAfterMs: Infinity }, undefined, {
+    now: () => now,
+    presence: (_chat, state) => presence.push(state),
+  });
+  const { ref } = t.engine.receive(msg("hello", "M1"));
+  await t.until(() => t.turns.getInbound(ref)?.status === "consumed");
+  presence.length = 0;
+  now = Date.parse(t.turns.getInbound(ref)!.receivedAt) + 10 * 60_000;
+  await t.engine.tick();
+  now += 10_000;
+  await t.engine.tick();
+  assert.deepEqual(presence, ["composing", "composing"]);
+});
 
 test("the work decision block follows the operator's message; a turn the pipeline handled sends no reply", async () => {
   const block = "[Issue pipeline: decisions waiting for the operator.]\n- item #1: plan v1 is waiting for your approval.";
