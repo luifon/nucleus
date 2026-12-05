@@ -472,8 +472,11 @@ fn run_sync(cli: Cli) -> Result<()> {
             let root = resolve_root(root)?;
             let cfg = nucleus_core::config::load_generations(&root)?;
             let l = layout(&root, &cfg);
-            if cfg!(target_os = "macos") && without_window && l.installed_bin().exists() && return_checkpoint.is_none() {
-                bail!("a Mac cutover without automatic rollback requires --return-checkpoint outside the workspace");
+            // The operator can state that the way back is his own verified backup
+            // (NUCLEUS_EXTERNAL_RETURN_BACKUP=1): the checkpoint is then not required.
+            let external_backup = std::env::var("NUCLEUS_EXTERNAL_RETURN_BACKUP").is_ok_and(|v| v == "1");
+            if cfg!(target_os = "macos") && without_window && l.installed_bin().exists() && return_checkpoint.is_none() && !external_backup {
+                bail!("a Mac cutover without automatic rollback requires --return-checkpoint outside the workspace, or NUCLEUS_EXTERNAL_RETURN_BACKUP=1 with the operator's own verified backup");
             }
             let manual_checkpoint = return_checkpoint.map(|path| checkpoint_request(&root, &cfg, path, &return_store, stop_return_tmux)).transpose()?;
             let p = Production::new(&l, &cfg)?;
