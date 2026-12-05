@@ -965,7 +965,7 @@ class ChatActor {
       const open_ = new Set(this.e.turns.unanswered(this.chatId).map((r) => r.ref));
       const late = open.refs.filter((r) => open_.has(r));
       if (late.length > 0 && missing) {
-        this.settleMissing(open);
+        this.settleMissing(open, pendingBg);
       } else if (late.length > 0 && finalText !== null && infra === null) {
         const q = this.e.turns.getInbound(late[0]);
         this.send(finalText, q?.quotedJson ?? null, "chat-reply");
@@ -1003,7 +1003,7 @@ class ChatActor {
 
     if (missing || finalText === null) {
       noDigest(infra === "no-turn" ? `infra: ${infra}` : "no final text");
-      this.settleMissing(open);
+      this.settleMissing(open, pendingBg);
       return;
     }
 
@@ -1066,9 +1066,9 @@ class ChatActor {
     return filtered.withheld || (filtered.hits.length > 0 && filtered.text.replaceAll("[redacted]", "").trim() === "");
   }
 
-  private settleMissing(open: OpenTurn): void {
-    const noteRefs = open.kind === "operator" && !open.reply ? this.operatorDmRefs : undefined;
-    this.e.turns.finishWithoutReply(open.id, noteRefs, this.e.format(DEFAULT_TEXTS.noFinal));
+  private settleMissing(open: OpenTurn, pendingBg: number): void {
+    const noteRefs = open.kind === "operator" && !open.reply && pendingBg === 0 ? this.operatorDmRefs : undefined;
+    this.e.turns.finishWithoutReply(open.id, noteRefs, this.e.format(this.texts.noFinal));
     if (open.refs.length > 0) this.afterAnswered(open.refs);
   }
 

@@ -420,21 +420,28 @@ export class TurnStore {
   finishWithoutReply(turnId: string, noteRefs: ReadonlySet<string> | undefined, body: string): void {
     this.tx(() => {
       const refs = this.inboundOfTurn(turnId).filter((row) => row.status === "consumed");
-      const covered = this.db.prepare(
+      const coveredByKey = this.db.prepare(
+        `SELECT 1 FROM outbound_queue WHERE dedup_key IN (?, ?) LIMIT 1`,
+      );
+      const coveredByFinal = this.db.prepare(
         `SELECT 1 FROM outbound_queue
-          WHERE dedup_key IN (?, ?) OR
-            (status IN ('pending', 'in_flight', 'sent') AND (
-              id = (SELECT final_outbound_id FROM chat_turns WHERE id = ?) OR
-              (target = ? AND quoted_json = ? AND (source = 'chat-reply' OR source LIKE 'task:%'))
-            )) OR (target = ? AND quoted_json = ? AND source IN ('chat-note', 'chat-interrupted'))
+          WHERE id = (SELECT final_outbound_id FROM chat_turns WHERE id = ?)
+            AND status IN ('pending', 'in_flight', 'sent')`,
+      );
+      const coveredByQuote = this.db.prepare(
+        `SELECT 1 FROM outbound_queue
+          WHERE target = ? AND quoted_json = ? AND (
+            (status IN ('pending', 'in_flight', 'sent') AND (source = 'chat-reply' OR source LIKE 'task:%'))
+            OR source IN ('chat-note', 'chat-interrupted')
+          )
           LIMIT 1`,
       );
       let firstNote: number | undefined;
       for (const row of refs) {
         if (!noteRefs?.has(row.ref)) continue;
         const key = `no-reply:${row.ref}`;
-        const quote = [row.chatId, row.quotedJson] as const;
-        if (covered.get(key, `interrupted:message:${row.ref}`, turnId, ...quote, ...quote)) continue;
+        if (coveredByKey.get(key, `interrupted:message:${row.ref}`) || coveredByFinal.get(turnId)) continue;
+        if (coveredByQuote.get(row.chatId, row.quotedJson)) continue;
         const id = this.enqueueNote(row.chatId, body, row, key, "chat-no-reply");
         firstNote ??= id;
       }

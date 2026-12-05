@@ -245,6 +245,38 @@ for (const [chat, chatId, pool, operatorDm] of [
   }
 }
 
+test("a missing final uses the configured note text", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.end();
+  }, { ...CFG, ackAfterMs: Infinity, texts: { ...CFG.texts, noFinal: "Custom note" } });
+  const { ref } = t.engine.receive({ ...msg("hello", "M1"), operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+  assert.deepEqual(t.sent().map(({ body, source }) => ({ body, source })), [
+    { body: "Custom note", source: "chat-no-reply" },
+  ]);
+});
+
+test("a missing final stays quiet while tracked background work can reply", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.tool("bg1", true);
+    s.end();
+  }, { ...CFG, ackAfterMs: Infinity });
+  const inbound = msg("run the job", "M1");
+  const { ref } = t.engine.receive({ ...inbound, operatorDm: true });
+  await t.until(() => t.turns.getInbound(ref)?.status === "answered");
+  assert.equal(t.turns.getBackground("bg1")?.state, "running");
+  assert.deepEqual(t.sent(), []);
+
+  const session = t.sessions[0];
+  session.prompt("<task-notification>\n<tool-use-id>bg1</tool-use-id>\n</task-notification>", "task-notification");
+  session.say("Job finished.", "end_turn");
+  session.end();
+  await t.until(() => t.sent().some((row) => row.source === "chat-reply"));
+  assert.deepEqual(t.sent(), [{ body: "Job finished.", source: "chat-reply", quoted: inbound.quotedJson }]);
+});
+
 test("a phantom settles both refs absorbed by one turn", async () => {
   const t = setup(async (s, payload) => {
     if (s.submitted.length === 1) s.prompt(payload);
