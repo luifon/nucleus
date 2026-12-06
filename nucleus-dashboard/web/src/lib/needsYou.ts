@@ -19,8 +19,6 @@ export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "failed_fire", label: "failed reminder fires" },
   { kind: "job_application", label: "job applications" },
   { kind: "model", label: "models" },
-  { kind: "model_pin", label: "model pins to review" },
-  { kind: "model_fallback", label: "levels on their fallback" },
   { kind: "swarm", label: "swarm" },
   { kind: "swarm_return", label: "node returns" },
   { kind: "learner_skipped", label: "skipped learner windows" },

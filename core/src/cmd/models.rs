@@ -8,12 +8,12 @@
 //! the condition of its reminder), `recommendation dismiss`. None of them
 //! edits `nucleus.toml`.
 
-use crate::models::{ModelsConfig, LEVELS};
+use crate::models::ModelsConfig;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "models", about = "The table of models per level and the latest choice per level (ADR-049)")]
+#[command(name = "models", about = "Model provider settings and recent work sessions (ADR-049)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -21,8 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print the table (providers, levels with their entries, the Claude
-    /// Code fallback) and the latest choice per level.
+    /// Print providers, the Claude Code fallback and recent work choices.
     Show,
     /// The Claude Code fallback model of the table in the current folder's
     /// nucleus.toml, as JSON `{"fallback": …, "refused": …}`: the model only
@@ -215,23 +214,7 @@ pub fn render(t: &ModelsConfig, latest: &[crate::work::store::LevelChoice]) -> S
             ));
         }
     }
-    s.push_str("\nLevels:\n");
-    for level in LEVELS {
-        match t.levels.iter().find(|l| l.level == level) {
-            None => s.push_str(&format!("  {level}: claude-code, the program's default model (no [[models.level]] table)\n")),
-            Some(l) => {
-                s.push_str(&format!("  {level}:\n"));
-                for (i, u) in l.entries.iter().enumerate() {
-                    let what = if i == 0 { "first".to_string() } else { format!("fallback {i}") };
-                    let pin = match (&u.model, &u.reason, &u.review_on) {
-                        (Some(m), r, d) => format!("{m} — {}, review on {}", r.as_deref().unwrap_or("?"), d.as_deref().unwrap_or("?")),
-                        (None, ..) => "the program's default model".into(),
-                    };
-                    s.push_str(&format!("    {what}: {} — {pin}\n", u.provider));
-                }
-            }
-        }
-    }
+    s.push_str("\nNew sessions use the configured Claude Code account’s default model.\n");
     s.push_str("\nLatest choice per level:\n");
     if latest.is_empty() {
         s.push_str("  none yet\n");

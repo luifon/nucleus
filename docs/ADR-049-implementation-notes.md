@@ -4367,6 +4367,8 @@ pull request, which a person opens before anything is merged.
 
 ## Package C2: the model table
 
+On 2026-12-06 the operator removed model-level selection. The package notes below describe its original implementation. New work sessions use the configured Claude Code default. Provider list checks and the Claude Code fallback still use [models]. The model pin and level fallback notices were removed.
+
 One table says which runner and model each level uses (ADR-049 §4.1,
 §4.2). Built from the capacity plan's C2 with rulings D2.1–D2.4.
 

@@ -378,23 +378,16 @@ blocked, the run is finished.
 
 ### 4.1 Levels
 
-Each item names one level:
-
-| Level | Work | Runs on |
-|---|---|---|
-| lead | splitting, joining, deciding | the two main vendors only |
-| hard | difficult or risky items, and every review | the two main vendors only |
-| simple | the rest | a low-cost provider when one is configured, otherwise a main vendor |
+The work pipeline still records the difficulty of plan items and uses it in
+the plan approval rule. Every new session uses the configured Claude Code
+account's default model.
 
 ### 4.2 One table of models
 
-One table says which runner and model each level uses, with its fallbacks.
-Nothing else in Nucleus names a model: no bot, no job, no profile.
-
-- Every pin in the table has a reason and a review date. On that date it
-  becomes one needs-you item.
-- A level that has run on its fallback for more than 7 days becomes one
-  needs-you item.
+On 2026-12-06 the operator decided to remove the model-level mappings.
+Nucleus ignores legacy `[[models.level]]` entries with a warning. The
+`[models]` table still configures the optional Claude Code fallback and
+lists providers for the daily model check.
 - Each provider's model list is read once a day. A full comparison (the lists,
   public benchmark entries, Nucleus's own record of which items passed the
   join and the review per model) runs once a month and when a provider adds a
@@ -405,10 +398,8 @@ Nothing else in Nucleus names a model: no bot, no job, no profile.
 coding agents, and a third program that reaches low-cost providers. The same
 interface is where a harness of Nucleus's own would be put later.
 
-**Providers.** A provider or model whose terms allow training on the
-operator's content is never used. The table lists the allowed models per
-provider. The number of sessions at once per low-cost provider is a setting
-that starts at one.
+**Providers.** The table lists the allowed models per provider and records
+when its terms were reviewed.
 
 ### 4.3 Usage guard
 

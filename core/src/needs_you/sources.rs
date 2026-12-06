@@ -851,23 +851,6 @@ impl Source for ModelTable {
     async fn pending(&self) -> Result<Vec<Entry>> {
         use crate::models::check;
         let mut out = Vec::new();
-        let now = chrono::Utc::now();
-        let today = now.with_timezone(&crate::claude_session::nucleus_tz()).date_naive();
-        let table = crate::models::table_at(&self.workspace_root)?;
-        for p in check::pins_due(&table, today) {
-            out.push(Entry::new(Pending::ModelPin { level: p.level, position: p.position, days_over: p.days_over }));
-        }
-        if let Some(pool) = store::open_existing_read_only(&self.workspace_root).await? {
-            if store::schema_ready(&pool).await {
-                let r = check::levels_on_fallback(&pool, now).await;
-                pool.close().await;
-                for (level, days) in r? {
-                    out.push(Entry::new(Pending::ModelFallback { level, days }));
-                }
-            } else {
-                pool.close().await;
-            }
-        }
         if let Some(pool) = check::open_read_only(&self.workspace_root).await? {
             let r = check::open_recommendation(&pool).await;
             pool.close().await;

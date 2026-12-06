@@ -1,27 +1,11 @@
-//! The one table of models (ADR-049 §4.1, §4.2; package C2): which runner
-//! and model each level (`lead`, `hard`, `simple`) uses, with its
-//! fallbacks, the providers and their allowed models, and the Claude Code
-//! runner's fallback model. Nothing else in Nucleus names a model: the
-//! test `no_source_outside_the_table_names_a_model` keeps it so.
-//!
-//! The table is `[models]` in `nucleus.toml` (ruling D2.3). Without
-//! `[[models.level]]` entries every level starts in Claude Code with the
-//! program's default model, as before the table existed (ruling D2.1).
-//! Sessions without a level (the bots, reminder fires, the learners'
-//! reviews, interpreters) keep the program's default model; only the
-//! fallback model comes from here (ruling D2.2).
-//!
-//! The choice is made at dispatch ([`choose`]) by the run driver, which
-//! writes it into the task's links ([`RUNNER_LINK`], [`MODEL_LINK`],
-//! [`PROVIDER_LINK`] and the level); the task worker starts exactly the
-//! recorded runner and model ([`recorded`]) and refuses one it cannot run.
-
-pub mod check;
+//! Session model defaults, provider settings, and model records.
 
 use crate::runner::RunnerId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+
+pub mod check;
 
 /// The task link with the runner the task's session starts in.
 pub const RUNNER_LINK: &str = "runner";
@@ -36,7 +20,7 @@ pub const DEFAULT_MODEL: &str = "default";
 
 /// A run task's recorded model could not start (review C2-01): the task
 /// ends with this reason, the item does not lose an attempt, and the
-/// dispatcher chooses the level's next entry.
+/// dispatcher waits for the operator to retry or cancel the work.
 pub const MODEL_UNAVAILABLE: &str = "task-model-unavailable";
 /// The model that answered is not the recorded one (review C2-01),
 /// detected at the start: handled as [`MODEL_UNAVAILABLE`].
@@ -143,8 +127,8 @@ pub struct ModelsConfig {
     pub claude_code_fallback: Option<String>,
     #[serde(default, rename = "provider")]
     pub providers: Vec<Provider>,
-    #[serde(default, rename = "level")]
-    pub levels: Vec<LevelEntry>,
+    #[serde(default, rename = "level", skip_serializing, deserialize_with = "ignore_legacy_levels")]
+    _legacy_levels: (),
 }
 
 /// `[[models.provider]]`: one provider per runner program account.
@@ -212,29 +196,11 @@ pub struct NoTraining {
     pub source: String,
 }
 
-/// `[[models.level]]`: the entries of one level, first choice first.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct LevelEntry {
-    pub level: String,
-    #[serde(rename = "use")]
-    pub entries: Vec<Use>,
-}
-
-/// One entry of a level. An entry that names a model is a pin: it has a
-/// `reason` and a `review_on` date (ruling D2.4).
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Use {
-    pub provider: String,
-    /// `None`: the program's default model.
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-    /// `YYYY-MM-DD`.
-    #[serde(default)]
-    pub review_on: Option<String>,
+fn ignore_legacy_levels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| eprintln!("warning: ignoring removed [[models.level]] entries in nucleus.toml"));
+    Ok(())
 }
 
 /// Why a table is refused. Code-owned texts; each starts with its rule's
@@ -242,22 +208,13 @@ pub struct Use {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
     ThirdRunner(String),
-    LevelMissing(String),
-    LevelUnknown(String),
-    LevelTwice(String),
-    LevelEmpty(String),
     ProviderUnnamed,
     ProviderTwice(String),
-    ProviderUnknown { level: String, provider: String },
     RunnerUnknown { provider: String, runner: String },
     RunnerNoTasks { provider: String, runner: String },
     NoTraining(String),
     BadDate { what: String, value: String },
-    ModelNotAllowed { level: String, provider: String, model: String },
-    PinWithoutReason { level: String, model: String },
-    NotMainVendor { level: String, provider: String },
     FallbackNotAllowed(String),
-    DefaultNotAllowed { level: String, provider: String },
     GuardWithoutReading(String),
     ModelListBad { provider: String, why: String },
 }
@@ -267,22 +224,13 @@ impl std::fmt::Display for TableError {
         use TableError::*;
         match self {
             ThirdRunner(why) => write!(f, "models-opencode: {why}"),
-            LevelMissing(l) => write!(f, "models-level-missing: [[models.level]] has no entry for level {l}; every level (lead, hard, simple) needs one"),
-            LevelUnknown(l) => write!(f, "models-level-unknown: [[models.level]] names the level {l:?}; the levels are lead, hard and simple"),
-            LevelTwice(l) => write!(f, "models-level-twice: level {l} has two [[models.level]] entries"),
-            LevelEmpty(l) => write!(f, "models-level-empty: level {l} has no `use` entry"),
             ProviderUnnamed => write!(f, "models-provider-unnamed: a [[models.provider]] has an empty name"),
             ProviderTwice(p) => write!(f, "models-provider-twice: two [[models.provider]] entries are named {p}"),
-            ProviderUnknown { level, provider } => write!(f, "models-provider-unknown: level {level} names the provider {provider}, which no [[models.provider]] defines"),
             RunnerUnknown { provider, runner } => write!(f, "models-runner-unknown: provider {provider} names the runner {runner:?}; the runners are claude-code, codex and opencode"),
             RunnerNoTasks { provider, runner } => write!(f, "models-runner-no-tasks: provider {provider} uses the runner {runner}, which cannot run task sessions in this build"),
             NoTraining(p) => write!(f, "models-no-training: provider {p} has no no_training = {{ checked_on, source }}: a provider is used only after its terms were read and exclude training on the operator's content"),
             BadDate { what, value } => write!(f, "models-bad-date: {what} is {value:?}, not a date YYYY-MM-DD"),
-            ModelNotAllowed { level, provider, model } => write!(f, "models-model-not-allowed: level {level} names the model {model} of provider {provider}, which is not in its `allowed` list"),
-            PinWithoutReason { level, model } => write!(f, "models-pin-without-reason: level {level} names the model {model} without both `reason` and `review_on`"),
-            NotMainVendor { level, provider } => write!(f, "models-not-main-vendor: level {level} names the provider {provider}, which has main_vendor = false; lead and hard run only on a main vendor"),
             FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
-            DefaultNotAllowed { level, provider } => write!(f, "models-default-not-allowed: level {level} has an entry of provider {provider} without `model` (the account's default model), and the provider does not state allow_default = true"),
             GuardWithoutReading(p) => write!(f, "models-guard-without-reading: provider {p} states usage_guard = true, but only a claude-code provider has a reading of its weekly limit"),
             ModelListBad { provider, why } => write!(f, "models-list-bad: provider {provider}'s model_list {why}"),
         }
@@ -337,47 +285,6 @@ impl ModelsConfig {
                 Some(_) => {}
             }
         }
-        if !self.levels.is_empty() {
-            for l in &self.levels {
-                if !LEVELS.contains(&l.level.as_str()) {
-                    return Err(TableError::LevelUnknown(l.level.clone()));
-                }
-            }
-            for level in LEVELS {
-                let found: Vec<&LevelEntry> = self.levels.iter().filter(|l| l.level == level).collect();
-                match found.as_slice() {
-                    [] => return Err(TableError::LevelMissing(level.into())),
-                    [_] => {}
-                    _ => return Err(TableError::LevelTwice(level.into())),
-                }
-                if found[0].entries.is_empty() {
-                    return Err(TableError::LevelEmpty(level.into()));
-                }
-                for u in &found[0].entries {
-                    let p = by_name
-                        .get(u.provider.as_str())
-                        .ok_or_else(|| TableError::ProviderUnknown { level: level.into(), provider: u.provider.clone() })?;
-                    if matches!(level, "lead" | "hard") && !p.main_vendor {
-                        return Err(TableError::NotMainVendor { level: level.into(), provider: p.name.clone() });
-                    }
-                    if u.model.is_none() && !p.allow_default {
-                        return Err(TableError::DefaultNotAllowed { level: level.into(), provider: p.name.clone() });
-                    }
-                    if let Some(m) = &u.model {
-                        if !p.allowed.contains(m) {
-                            return Err(TableError::ModelNotAllowed { level: level.into(), provider: p.name.clone(), model: m.clone() });
-                        }
-                        let reason = u.reason.as_deref().is_some_and(|r| !r.trim().is_empty());
-                        let Some(on) = u.review_on.as_deref().filter(|_| reason) else {
-                            return Err(TableError::PinWithoutReason { level: level.into(), model: m.clone() });
-                        };
-                        if !is_date(on) {
-                            return Err(TableError::BadDate { what: format!("review_on of {m} for level {level}"), value: on.into() });
-                        }
-                    }
-                }
-            }
-        }
         if let Some(fb) = &self.claude_code_fallback {
             let ok = self.providers.iter().any(|p| RunnerId::parse(&p.runner) == Some(RunnerId::ClaudeCode) && p.allowed.contains(fb));
             if !ok {
@@ -388,24 +295,10 @@ impl ModelsConfig {
     }
 }
 
-/// What code knows at dispatch about the providers: the sessions of each
-/// that run now (tasks queued or running with its provider link).
-#[derive(Debug, Clone, Default)]
-pub struct Facts {
-    pub sessions: HashMap<String, u32>,
-    pub outside_goal: bool,
-    /// The usage guard for this session (ADR-049 §4.3, C5): `Some` with a
-    /// verdict that holds skips every guarded provider (and the built-in
-    /// default, the operator's Claude Code account) as one at its session
-    /// limit is skipped. `None`: the session is not guarded (not a run
-    /// task, or a dispatch the guard lets continue).
-    pub guard: Option<crate::usage::guard::Verdict>,
-}
-
-/// The choice for one session of a level.
+/// The runner and model recorded for a work session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
-    /// `None`: the built-in default (no `[[models.level]]` table).
+    /// `None` uses the configured Claude Code account.
     pub provider: Option<String>,
     pub runner: RunnerId,
     /// `None`: the program's default model.
@@ -436,15 +329,11 @@ impl Choice {
     }
 }
 
-/// The result of [`choose`].
+/// The result of [`choose_default`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Chosen {
     Use(Choice),
-    /// Every entry not skipped has its provider at `max_sessions`: the
-    /// session waits for a later tick.
-    Wait,
-    /// Every entry of the level was skipped (its model could not start for
-    /// this session): the session waits and a needs-you line says so.
+    /// The default model failed to start for this work step.
     UsedUp,
     /// No entry can start and at least one was passed over by the usage
     /// guard (C5): the session waits; the text is the guard's code-owned
@@ -460,129 +349,21 @@ pub fn skip_key(provider: Option<&str>, model: Option<&str>) -> (String, String)
 
 pub const OUTSIDE_GOAL_RESTRICTION: &str = "windowless credentials are not used for work from outside text";
 
-/// The choice for a session of `level`: the level's first entry that is not
-/// in `skip` (entries whose model could not start for this session, review
-/// C2-01) and whose provider has a free session (`max_sessions`), else the
-/// next. A table without levels gives the built-in default: Claude Code,
-/// the program's default model. `table` must have passed
-/// [`ModelsConfig::validate`].
-pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String, String)]) -> Chosen {
-    let held = facts.guard.as_ref().filter(|v| v.holds());
-    let Some(entry) = table.levels.iter().find(|l| l.level == level) else {
-        if skip.contains(&skip_key(None, None)) {
-            return Chosen::UsedUp;
-        }
-        if let Some(v) = held {
-            return Chosen::Held(v.text());
-        }
-        return Chosen::Use(Choice {
-            provider: None,
-            runner: RunnerId::ClaudeCode,
-            model: None,
-            position: 0,
-            why: "no [[models.level]] table: Claude Code with the program's default model".into(),
-        });
-    };
-    let mut passed: Vec<String> = Vec::new();
-    let mut any_left = false;
-    let mut guarded: Option<String> = None;
-    for (i, u) in entry.entries.iter().enumerate() {
-        let Some(p) = table.providers.iter().find(|p| p.name == u.provider) else { continue };
-        if p.runner == "opencode" && (level != "simple" || p.main_vendor || crate::runner::opencode::validate_provider(p).is_err()) { continue; }
-        if matches!(level, "lead" | "hard") && !p.main_vendor { continue; }
-        if facts.outside_goal && RunnerId::parse(&p.runner).is_some_and(|runner| !runner.supports(crate::runner::Operation::Window)) {
-            passed.push(format!("{}: {OUTSIDE_GOAL_RESTRICTION}", p.name));
-            continue;
-        }
-        if skip.contains(&skip_key(Some(&p.name), u.model.as_deref())) {
-            passed.push(format!("{} could not start", u.model.as_deref().unwrap_or(DEFAULT_MODEL)));
-            continue;
-        }
-        any_left = true;
-        let running = facts.sessions.get(&p.name).copied().unwrap_or(0);
-        if p.max_sessions > 0 && running >= p.max_sessions {
-            passed.push(format!("{} at its session limit", p.name));
-            continue;
-        }
-        if let Some(v) = held.filter(|_| p.guarded()) {
-            passed.push(format!("{} held by the usage guard", p.name));
-            guarded = Some(v.text());
-            continue;
-        }
-        let Some(runner) = RunnerId::parse(&p.runner) else { continue };
-        let why = if i == 0 { format!("the first entry of level {level}") } else { format!("entry {i} of level {level}: {}", passed.join(", ")) };
-        return Chosen::Use(Choice { provider: Some(p.name.clone()), runner, model: u.model.clone(), position: i, why });
+/// New work uses the configured Claude Code account and its default model.
+pub fn choose_default(guard: Option<&crate::usage::guard::Verdict>, skip: &[(String, String)]) -> Chosen {
+    if skip.contains(&skip_key(None, None)) {
+        return Chosen::UsedUp;
     }
-    match (any_left, guarded) {
-        (true, Some(t)) => Chosen::Held(t),
-        (true, None) => Chosen::Wait,
-        (false, _) => Chosen::UsedUp,
+    if let Some(verdict) = guard.filter(|verdict| verdict.holds()) {
+        return Chosen::Held(verdict.text());
     }
-}
-
-/// The reviewer's choice (ADR-049 §3.3, C3): "the reviewer is not the
-/// vendor that built". Among the `hard` entries (all of main vendors), the
-/// first whose runner differs from every runner in `builders` (the run's
-/// builders' recorded runners) is used; while such an entry exists but its
-/// provider is at its session limit, the review waits for it. With no such
-/// entry left (none in the table, or every one skipped) the review is by the
-/// same vendor, and the stored fact says it is not independent
-/// (`store::gate_facts().independent_high` stays `None`), as before.
-pub fn choose_reviewer(table: &ModelsConfig, facts: &Facts, skip: &[(String, String)], builders: &[String]) -> Chosen {
-    let Some(entry) = table.levels.iter().find(|l| l.level == "hard") else {
-        return choose(table, "hard", facts, skip);
-    };
-    let other = |u: &Use| {
-        table
-            .providers
-            .iter()
-            .find(|p| p.name == u.provider)
-            .is_some_and(|p| !builders.iter().any(|b| *b == p.runner))
-    };
-    if entry.entries.iter().any(other) {
-        let mut only = table.clone();
-        for l in only.levels.iter_mut().filter(|l| l.level == "hard") {
-            l.entries.retain(other);
-        }
-        match choose(&only, "hard", facts, skip) {
-            Chosen::Use(mut c) => {
-                // The position in the level's own list.
-                c.position = entry
-                    .entries
-                    .iter()
-                    .position(|u| Some(u.provider.as_str()) == c.provider.as_deref() && u.model == c.model)
-                    .unwrap_or(c.position);
-                c.why = format!("{}; the reviewer is not the vendor that built ({})", c.why, builders.join(", "));
-                return Chosen::Use(c);
-            }
-            Chosen::Wait => return Chosen::Wait,
-            Chosen::Held(t) => return Chosen::Held(t),
-            Chosen::UsedUp => {}
-        }
-    }
-    match choose(table, "hard", facts, skip) {
-        Chosen::Use(mut c) => {
-            c.why = format!("{}; no other vendor than the builders' is available: the review is not independent", c.why);
-            Chosen::Use(c)
-        }
-        other => other,
-    }
-}
-
-/// Whether `level` has an entry the usage guard holds (ADR-049 C5): a
-/// guarded provider's entry, or the built-in default (no level table).
-pub fn level_has_guarded(table: &ModelsConfig, level: &str) -> bool {
-    let Some(entry) = table.levels.iter().find(|l| l.level == level) else { return true };
-    entry.entries.iter().any(|u| table.providers.iter().any(|p| p.name == u.provider && p.guarded()))
-}
-
-/// Whether every entry `level` can choose is of a main-vendor provider
-/// (review C2-07: a plan approved by code). The built-in default (no
-/// level table) is the operator's own Claude Code account and counts as
-/// one.
-pub fn level_on_main_vendors(table: &ModelsConfig, level: &str) -> bool {
-    let Some(entry) = table.levels.iter().find(|l| l.level == level) else { return true };
-    entry.entries.iter().all(|u| table.providers.iter().any(|p| p.name == u.provider && p.main_vendor && p.runner != "opencode"))
+    Chosen::Use(Choice {
+        provider: None,
+        runner: RunnerId::ClaudeCode,
+        model: None,
+        position: 0,
+        why: "Claude Code with the configured account's default model".into(),
+    })
 }
 
 /// The provider's allowed list, for the answered-model check (review

@@ -2536,14 +2536,7 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
     })
 }
 
-/// The runner and model for a run session of `level` (ADR-049 C2): the
-/// workspace's table of models (`[models]` in `nucleus.toml`) over the
-/// sessions each provider runs now, without the entries whose model could
-/// not start for this session slot (`role`, the run, the item; review
-/// C2-01). Made at dispatch; the task's links record it and the worker
-/// starts exactly it. `None`: the session waits for a later tick, because
-/// every provider left is at its session limit, or because no entry is
-/// left (then `choice_waits` holds it for the needs-you line).
+/// Choose the configured default model when the work step can start.
 pub(super) async fn choose_session(
     ctx: &Ctx,
     run_id: i64,
@@ -2551,31 +2544,12 @@ pub(super) async fn choose_session(
     role: store::ChoiceRole,
     level: &str,
 ) -> Result<Option<crate::models::Choice>> {
-    let table = crate::models::table_at(&ctx.ws)?;
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
-          WHERE l.rel = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND t.status IN ('queued','running') GROUP BY l.target",
-    )
-    .bind(crate::models::PROVIDER_LINK)
-    .fetch_all(&ctx.tasks_db)
-    .await?;
-    let guard_level = if role == store::ChoiceRole::Reviewer { "hard" } else { level };
-    let guard = session_guard(ctx, run_id, item_id, role, &table, guard_level).await?;
-    let outside_goal = restrict_windowless_for_run(&ctx.ws, &ctx.db, run_id).await?;
-    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard, outside_goal };
+    let guard = session_guard(ctx, run_id, item_id, role).await?;
     let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
-    // The reviewer is not the vendor that built, when the table allows it
-    // (ADR-049 §3.3, C3): decided from the builders' recorded choices.
-    let chosen = if role == store::ChoiceRole::Reviewer {
-        let builders = store::builder_runners(&ctx.db, run_id).await?;
-        crate::models::choose_reviewer(&table, &facts, &skip, &builders)
-    } else {
-        crate::models::choose(&table, level, &facts, &skip)
-    };
-    match chosen {
+    match crate::models::choose_default(guard.as_ref(), &skip) {
         crate::models::Chosen::Use(c) => {
             store::clear_choice_wait(&ctx.db, run_id, item_id, role).await?;
-            if facts.guard.is_some() {
+            if guard.is_some() {
                 store::clear_usage_wait(&ctx.db, run_id).await?;
             }
             Ok(Some(c))
@@ -2585,7 +2559,7 @@ pub(super) async fn choose_session(
             // no attempt); one row per run carries the reason for the run
             // page and one needs-you line. No WhatsApp notice.
             tracing::info!(run = run_id, level, why, "work: the usage guard holds the session");
-            let cause = match &facts.guard {
+            let cause = match &guard {
                 Some(crate::usage::guard::Verdict::Unknown { cause, .. }) => cause.map(|c| c.as_str()),
                 Some(crate::usage::guard::Verdict::PeriodUnclear { .. }) => Some(crate::usage::guard::ProbeCause::PeriodUnclear.as_str()),
                 _ => None,
@@ -2593,15 +2567,8 @@ pub(super) async fn choose_session(
             store::set_usage_wait(&ctx.db, run_id, &why, cause).await?;
             Ok(None)
         }
-        crate::models::Chosen::Wait => {
-            tracing::info!(level, "work: every provider of the level is at its session limit; the session waits");
-            Ok(None)
-        }
         crate::models::Chosen::UsedUp => {
-            tracing::warn!(run = run_id, level, "work: no entry of the level can start for this session; it waits for the operator");
-            if outside_goal {
-                tracing::info!(run = run_id, level, reason = crate::models::OUTSIDE_GOAL_RESTRICTION);
-            }
+            tracing::warn!(run = run_id, level, "work: the default model could not start; the session waits for the operator");
             store::set_choice_wait(&ctx.db, run_id, item_id, role, level).await?;
             Ok(None)
         }
@@ -2636,8 +2603,6 @@ pub(super) async fn session_guard(
     run_id: i64,
     item_id: Option<i64>,
     role: store::ChoiceRole,
-    table: &crate::models::ModelsConfig,
-    level: &str,
 ) -> Result<Option<crate::usage::guard::Verdict>> {
     let going = store::run(&ctx.db, run_id).await?.approved_version.is_some();
     match role {
@@ -2668,12 +2633,10 @@ pub(super) async fn session_guard(
         return Ok(None);
     }
     if let Some(every) = probe_every {
-        if crate::models::level_has_guarded(table, level) {
-            match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, every, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
-                Ok(crate::usage::guard::ProbeRun::Ran(_)) => v = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?.1,
-                Ok(crate::usage::guard::ProbeRun::Skipped) => {}
-                Err(e) => tracing::warn!(err = %format!("{e:#}"), "work: the usage probe failed"),
-            }
+        match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, every, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
+            Ok(crate::usage::guard::ProbeRun::Ran(_)) => v = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?.1,
+            Ok(crate::usage::guard::ProbeRun::Skipped) => {}
+            Err(e) => tracing::warn!(err = %format!("{e:#}"), "work: the usage probe failed"),
         }
     }
     Ok(Some(v))

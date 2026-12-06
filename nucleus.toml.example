@@ -83,20 +83,9 @@ exclude_title_regex = ""
 root = "memory/diaries"
 retain_days = 7
 
-# ADR-049 §4.1–§4.2 (package C2): the one table of models. Which runner and
-# model each level (lead, hard, simple) uses, with its fallbacks. Nothing else
-# in Nucleus names a model. Without [[models.level]] entries every level
-# starts in Claude Code with the account's default model. Sessions without a
-# level (the bots, reminder fires, reviews by the learners) keep the
-# program's default model. Model ids are examples. Checked at load; `nucleus
-# instance check` names a broken rule; `nucleus models show` prints the table.
+# Model provider lists and the optional Claude Code fallback (ADR-049).
 [models]
-# The Claude Code runner's fallback: a session without a level whose model
-# cannot serve is started again once with it. A run session (a level) never
-# changes its model: it ends, and the next dispatch takes the level's next
-# entry. Must be an allowed model of a claude-code provider. Unset: no
-# fallback retry. The WhatsApp bot reads it through `nucleus models
-# fallback`, so a table that breaks a rule gives no fallback anywhere.
+# The optional fallback model for a Claude Code session that can retry.
 claude_code_fallback = "claude-opus-4-8"
 
 # One provider per runner program account. no_training: when its terms were
@@ -131,28 +120,7 @@ allow_default = true
 max_sessions = 0
 model_list = { url = "https://platform.claude.com/docs/en/models/overview.md", format = "markdown-code", prefix = "claude-" }
 
-# Each level's entries, first choice first; the next is used while a
-# provider is at its session limit, or when an entry's model could not start
-# for that session (with none left the session waits and a needs-you line
-# says so). An entry without `model` uses the account's default and needs
-# the provider's allow_default = true. An entry that names a model is a pin: it needs `reason`
-# and `review_on` (YYYY-MM-DD), e.g.
-#   { provider = "anthropic", model = "claude-opus-4-8", reason = "plans", review_on = "2027-02-20" }
-[[models.level]]
-level = "lead"
-use = [{ provider = "anthropic" }]
-
-[[models.level]]
-level = "hard"
-use = [{ provider = "anthropic" }]
-
-[[models.level]]
-level = "simple"
-use = [{ provider = "anthropic" }]
-
 # Optional third runner (Linux only), no actual provider is selected here.
-# Add this provider and put a pinned allowed model first in simple.use;
-# lead and hard never use it; plans using it wait for the operator.
 # [[models.provider]]
 # name = "fictional"
 # runner = "opencode"

@@ -435,7 +435,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
             set.push(("plan_version", next.into()));
             set.push(("plan_refused_chars", Val::Int(None)));
             set.push(("plan_refusals", 0i64.into()));
-            let auto = code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence, &crate::models::table_at(&ctx.ws)?);
+            let auto = code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence);
             let n = (!auto).then_some(());
             let notice = match n {
                 Some(()) => Some(plan_ready_notice(ctx, run, task, crate::work::notice::WaitKind::Plan).await),
@@ -501,7 +501,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
         return Ok(());
     }
     if let Some((plan, text, _)) = accepted {
-        if code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence, &crate::models::table_at(&ctx.ws)?) {
+        if code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence) {
             let run = store::run(&ctx.db, run.id).await?;
             if approve_version(ctx, &run, next, &plan, &text, Who::Code, "the auto-start rule", None).await? {
                 note(ctx, run.id, &fill(&t.run_plan_approved_by_code, &[("version", &next.to_string())]), None).await?;

@@ -19,9 +19,6 @@
 //!   one open recommendation. It is model text: shown on the dashboard
 //!   only, as plain bounded source text, never sent to WhatsApp, never
 //!   applied. C6 never edits `nucleus.toml`.
-//! - **The needs-you conditions**: a pin whose review date has come
-//!   ([`pins_due`]); a level whose choices have all been fallback entries
-//!   for more than [`FALLBACK_DAYS`] days ([`levels_on_fallback`]).
 //!
 //! A fetched list is outside text. The reader fetches only the URL of the
 //! table entry, with [`FETCH_LIMIT`], at most [`MAX_LIST_BYTES`] bytes, no
@@ -31,7 +28,7 @@
 //! only a localhost URL; a live instance only `https`.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
@@ -39,10 +36,6 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const DB_PATH: &str = "memory/models.db";
-/// A level on its fallback longer than this many days is a needs-you item.
-pub const FALLBACK_DAYS: i64 = 7;
-/// Ruling D6.2: the default review period of a pin.
-pub const DEFAULT_PIN_REVIEW_DAYS: i64 = 90;
 pub const FETCH_LIMIT: Duration = Duration::from_secs(20);
 pub const MAX_LIST_BYTES: usize = 2 * 1024 * 1024;
 /// Most ids kept from one list.
@@ -618,65 +611,6 @@ pub async fn dismiss_recommendation(pool: &SqlitePool) -> Result<bool> {
         .await?
         .rows_affected()
         > 0)
-}
-
-// ─── the needs-you conditions ───────────────────────────────────────────────
-
-/// A pin whose review date has come.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PinDue {
-    pub level: &'static str,
-    /// The entry's position in its level (0 = first).
-    pub position: i64,
-    /// Days since the review date (0 on the date).
-    pub days_over: i64,
-}
-
-/// Every pin (an entry that names a model) of `table` whose `review_on` is
-/// `today` or earlier.
-pub fn pins_due(table: &super::ModelsConfig, today: NaiveDate) -> Vec<PinDue> {
-    let mut out = Vec::new();
-    for l in &table.levels {
-        let Some(level) = super::LEVELS.into_iter().find(|x| *x == l.level) else { continue };
-        for (i, u) in l.entries.iter().enumerate() {
-            let Some(d) = u.model.as_ref().and(u.review_on.as_deref()).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) else { continue };
-            if d <= today {
-                out.push(PinDue { level, position: i as i64, days_over: (today - d).num_days() });
-            }
-        }
-    }
-    out
-}
-
-/// Levels whose choices since the last first-entry choice are all fallback
-/// entries (position ≥ 1), the oldest of them more than [`FALLBACK_DAYS`]
-/// days before `now`: (level, days on the fallback).
-pub async fn levels_on_fallback(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<(&'static str, i64)>> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        // Review C6R-1: only choices whose task actually started on their
-        // model count (not one refused as unavailable or on a node, nor one
-        // whose model has not answered yet).
-        "SELECT l.level,
-                (SELECT MIN(c.chosen_at) FROM level_choices c WHERE c.level = l.level AND c.position >= 1
-                    AND (c.outcome IS NULL OR c.outcome NOT IN ('unavailable', 'on_node', 'waited'))
-                    AND c.id > COALESCE((SELECT MAX(z.id) FROM level_choices z WHERE z.level = l.level AND z.position = 0
-                        AND (z.outcome IS NULL OR z.outcome NOT IN ('unavailable', 'on_node', 'waited'))
-                        AND (z.answered_model IS NOT NULL OR z.outcome IN ('done', 'ended'))), 0))
-           FROM (SELECT DISTINCT level FROM level_choices) l",
-    )
-    .fetch_all(pool)
-    .await?;
-    let mut out = Vec::new();
-    for (level, since) in rows {
-        let Some(level) = super::LEVELS.into_iter().find(|x| *x == level) else { continue };
-        let Some(since) = since.and_then(|s| DateTime::parse_from_rfc3339(&s).ok()) else { continue };
-        let days = (now - since.with_timezone(&Utc)).num_days();
-        if now - since.with_timezone(&Utc) > chrono::Duration::days(FALLBACK_DAYS) {
-            out.push((level, days));
-        }
-    }
-    out.sort();
-    Ok(out)
 }
 
 #[cfg(test)]

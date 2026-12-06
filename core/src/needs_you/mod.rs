@@ -75,10 +75,6 @@ pub enum Kind {
     /// is not in its provider's `allowed` list; ADR-049 C6: the monthly
     /// comparison's open recommendation.
     Model,
-    /// ADR-049 C6: a pin of the table whose review date has come.
-    ModelPin,
-    /// ADR-049 C6: a level that has run on its fallback for more than 7 days.
-    ModelFallback,
     /// ADR-049 S11: records of a node's return that wait for the operator
     /// (one line per return).
     SwarmReturn,
@@ -106,8 +102,6 @@ impl Kind {
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
             Kind::Model => "model",
-            Kind::ModelPin => "model pin",
-            Kind::ModelFallback => "model fallback",
             Kind::Swarm => "swarm",
             Kind::SwarmReturn => "node return",
             Kind::LearnerSkipped => "learner window",
@@ -216,12 +210,6 @@ pub enum Pending {
     /// entry of its level can start (`level`: a level name of the closed
     /// list).
     WorkModelWait { item: i64, level: &'static str },
-    /// ADR-049 C6: the pin at `position` of `level` reached its review
-    /// date `days_over` days ago (one line per pin).
-    ModelPin { level: &'static str, position: i64, days_over: i64 },
-    /// ADR-049 C6: `level` has chosen only fallback entries for `days` days
-    /// (one line per level).
-    ModelFallback { level: &'static str, days: i64 },
     /// ADR-049 C6: the monthly comparison's open recommendation `id` (its
     /// text is source text, dashboard only).
     ModelRecommendation { id: i64 },
@@ -291,8 +279,6 @@ impl Pending {
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
-            Pending::ModelPin { .. } => Kind::ModelPin,
-            Pending::ModelFallback { .. } => Kind::ModelFallback,
             Pending::Swarm { .. } | Pending::ReturnTool { .. } => Kind::Swarm,
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
@@ -462,36 +448,12 @@ impl Pending {
                 format!("act on application #{id}"),
                 format!("/needs-you?application={id}"),
             ),
-            Pending::WorkModelWait { item, level } => w(
+            Pending::WorkModelWait { item, .. } => w(
                 item,
-                format!("no model of level {level} can start for it"),
-                format!("change the [models] entries of level {level}, or cancel #{item}"),
+                "the default model could not start".into(),
+                format!("check the session’s model and retry or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
-            Pending::ModelPin { level, position, days_over } => Written {
-                numbered: false,
-                ..w(
-                    position,
-                    format!(
-                        "the pin at entry {position} of level {level} reached its review date{}",
-                        if days_over == 0 { " today".to_string() } else { format!(" {} ago", plural(days_over, "day", "days")) }
-                    ),
-                    format!(
-                        "review it in [models] of nucleus.toml: keep it with a new review_on (the default period is {} days) or remove the pin",
-                        crate::models::check::DEFAULT_PIN_REVIEW_DAYS
-                    ),
-                    "/needs-you".into(),
-                )
-            },
-            Pending::ModelFallback { level, days } => Written {
-                numbered: false,
-                ..w(
-                    days,
-                    format!("level {level} has run only on fallback entries for {}", plural(days, "day", "days")),
-                    format!("check why its first entry cannot start (`nucleus models show`) and fix or change the [models] entries of level {level}"),
-                    "/needs-you".into(),
-                )
-            },
             Pending::ModelRecommendation { id } => w(
                 id,
                 "the monthly model comparison recommends a change".into(),
@@ -501,13 +463,13 @@ impl Pending {
             Pending::WorkUsageWait { item, cause: Some(c) } => w(
                 item,
                 format!("waits for the weekly usage guard, which has no reading: {}", c.text()),
-                format!("fix that (`nucleus usage limits` shows it), set usage_guard = false on the provider, add an entry of another provider, or cancel #{item}"),
+                format!("fix that (`nucleus usage limits` shows it), adjust [usage.guard], or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
             Pending::WorkUsageWait { item, cause: None } => w(
                 item,
                 "waits for the weekly usage guard".into(),
-                format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
+                format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard] or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
             Pending::ReturnTool { cause, minutes } => Written {
@@ -918,14 +880,6 @@ mod tests {
                 "job application #3 · needs action → act on application #3",
             ),
             (
-                Pending::ModelPin { level: "hard", position: 1, days_over: 3 },
-                "model pin · the pin at entry 1 of level hard reached its review date 3 days ago → review it in [models] of nucleus.toml: keep it with a new review_on (the default period is 90 days) or remove the pin",
-            ),
-            (
-                Pending::ModelFallback { level: "simple", days: 8 },
-                "model fallback · level simple has run only on fallback entries for 8 days → check why its first entry cannot start (`nucleus models show`) and fix or change the [models] entries of level simple",
-            ),
-            (
                 Pending::ModelRecommendation { id: 4 },
                 "model #4 · the monthly model comparison recommends a change → read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`",
             ),
@@ -935,7 +889,7 @@ mod tests {
             ),
             (
                 Pending::WorkUsageWait { item: 17, cause: None },
-                "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #17",
+                "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard] or cancel #17",
             ),
         ]
     }
