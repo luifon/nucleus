@@ -521,31 +521,7 @@ operator's own surface on the tailnet.
 
 ### WhatsApp notice
 
-**Removed by [[ADR-046]] (2026-11-11).** The nightly notice below, its
-`[skill_learner.texts]` and `[skill_learner] notify` are gone; pending
-suggestions are reported in ADR-046's daily "what needs you" message. A
-`nucleus.toml` that still sets those keys loads (serde ignores them). The
-text below records what the notice did.
-
-Once per nightly `learn` run, at its end, when its passes (sweep,
-backfill, candidate promotion, gap pass, curator) filed or revised
-suggestions that are still pending, one message is queued to the
-operator's DM; a step that failed does not prevent it: `[skill_learner.texts] notice_one` or `notice_many`, with
-`{count}` and `{link}` filled by code. The link is
-`NUCLEUS_PUBLIC_URL/skills`, or `/skills?suggestion=<id>` when there is
-one suggestion; without `NUCLEUS_PUBLIC_URL` there is no link. The URL
-stays bare (WhatsApp breaks a link inside `*` markers). Names, rationales,
-drafts and quotes are model output and session text and never go into the
-message. The row goes through `outbound_queue` with the target `dm`, so
-the bot's target policy sends it only to the operator and its secret
-filter reads it. The dedup key is the store's random id (`store_meta`,
-created with the database by migration 3) and the set of suggestion ids,
-so a run repeated with nothing new queues nothing, and a recreated
-`memory/skill_learner.db`, whose ids restart, still gets its notices. A
-pass that stops on an error keeps the ids it filed before the error, and
-they get the notice too. Nothing new pending: no
-message. `[skill_learner] notify = false` turns it off. A failure to
-queue is logged and does not stop the run.
+The 04:30 skill learner logs its results. Pending suggestions appear on the dashboard and can be included in the separate ADR-046 digest. Legacy notice settings are ignored with a warning.
 
 ### Removed
 

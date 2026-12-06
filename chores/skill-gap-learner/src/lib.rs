@@ -16,9 +16,8 @@
 //!
 //! Every model pass files skill suggestions for the operator; none writes a
 //! skill. The operator accepts or rejects them (`nucleus skills
-//! suggestions`, the dashboard). Pending suggestions reach WhatsApp only in
-//! the daily "what needs you" message (ADR-046), which replaced the nightly
-//! notice of ADR-038.
+//! suggestions`, the dashboard). The 04:30 job logs its results. The
+//! separate daily digest may include pending suggestions (ADR-046).
 //!
 //! `sweep`, `backfill` and `promote` run steps 1, 2 and 3 alone, with
 //! `--limit` and `--dry-run` for a manual check (a dry run works on a

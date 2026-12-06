@@ -3614,6 +3614,11 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
             eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml");
         }
     }
+    if value.get("skill_learner").is_some_and(|settings| {
+        settings.get("notify").is_some() || settings.get("texts").is_some()
+    }) {
+        eprintln!("warning: ignoring the removed skill learner WhatsApp notice settings in nucleus.toml");
+    }
     let mut found = Vec::new();
     if let Some(intake) = value.get("intake") {
         found.push("[intake]".to_string());
