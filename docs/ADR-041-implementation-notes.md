@@ -378,10 +378,10 @@ yet):
   checkout) instead of adding a second;
 - follows a symlinked settings file and changes the file it points to;
 - changes the settings file under a lock, and only if its content did not
-  change since it was read; keeps other hooks, keys and the file mode;
-- writes the configuration once (mode 600), with the main checkout's
-  `memory/` allowed (`--nucleus-root`, else `$NUCLEUS_WORKSPACE_ROOT`, else
-  the repository's main work tree).
+  change since it was read. It keeps other hooks, keys and the file mode.
+
+The guard no longer reads `~/.config/nucleus/delete-guard.toml`. The
+installer leaves any existing copy in place.
 
 ## Known gaps
 
@@ -514,9 +514,9 @@ git at `/usr/bin/git`, bash) on 2026-11-11. What was Linux-specific:
   that does not name the checkout), a second run, the wrapper passing input
   and output, the wrapper's own time limit, a missing binary, a missing
   wrapper, existing hooks kept and an old checkout entry replaced, a
-  symlinked settings file, invalid JSON, an existing configuration (exit
-  status checked), a held lock, `--uninstall`, a relative folder and a
-  missing binary.
+  symlinked settings file, invalid JSON, an existing legacy configuration
+  left in place, a held lock, `--uninstall`, and refusal of a retired
+  option, relative destination or missing binary.
 - A live check of the wrapper with the built binary and PreToolUse JSON in a
   scratch folder: first attempt refused with a token, second attempt passes,
   the same token again is refused, a token from another session is refused.

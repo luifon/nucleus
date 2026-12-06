@@ -70,8 +70,9 @@ formed command.
    (crate `tools/hooks/delete-guard/`, wrapper `tools/hooks/delete-guard.sh`;
    `nucleus delete-guard hook|check` runs the same code), so a machine
    without a Nucleus build can use it. `tools/hooks/install-delete-guard.sh`
-   copies the binary and the wrapper to `~/.local/share/nucleus/hooks/`,
-   adds one entry to the user-level Claude Code settings file.
+   copies the binary and the wrapper to `~/.local/share/nucleus/hooks/`
+   and adds one entry to the user-level Claude Code settings file. The
+   guard no longer reads `~/.config/nucleus/delete-guard.toml`.
 
 7. **Reminder commands.** The parser reads the shell command supplied to
    `nucleus reminders add --condition` or `--fallback-cmd`. A deletion it can

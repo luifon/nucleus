@@ -1,35 +1,23 @@
 #!/usr/bin/env bash
 # Install the delete guard (ADR-041 layer 1): copy the hook wrapper and the
-# guard binary to a per-user folder that does not depend on a checkout, add
-# the hook to the user-level Claude Code settings file, and write the
-# machine's guard configuration if it has none.
+# guard binary to a per-user folder that does not depend on a checkout and
+# add the hook to the user-level Claude Code settings file. The guard lists
+# the targets and requires a single-use token for each enumerable delete.
+# It no longer reads ~/.config/nucleus/delete-guard.toml.
 #
 # Usage:
-#   tools/hooks/install-delete-guard.sh [--settings FILE] [--config FILE]
-#        [--dest DIR] [--binary FILE] [--nucleus-root DIR]
-#        [--protect DIR]... [--allow DIR]...
+#   tools/hooks/install-delete-guard.sh [--settings FILE] [--dest DIR]
+#        [--binary FILE]
 #   tools/hooks/install-delete-guard.sh --uninstall [--settings FILE]
 #
 #   --settings FILE  the settings file (default ~/.claude/settings.json). A
 #                    symlink is followed: the file it points to is changed.
-#   --config FILE    the guard configuration (default
-#                    ~/.config/nucleus/delete-guard.toml); written only when
-#                    it does not exist
 #   --dest DIR       where the wrapper and the binary are copied (default
 #                    ~/.local/share/nucleus/hooks)
 #   --binary FILE    the guard binary to copy (default
 #                    target/release/delete-guard of this checkout; build it
 #                    with `cargo build --release -p delete-guard`)
-#   --nucleus-root DIR  the Nucleus checkout whose memory/ folder is allowed
-#                    (default $NUCLEUS_WORKSPACE_ROOT, else the main checkout
-#                    of this repository, never a worktree)
-#   --protect DIR    a top-level folder no delete may remove without the
-#                    operator (the vault root, the repositories folder). The
-#                    home folder is always protected. Repeatable.
-#   --allow DIR      a folder where deletes need no operator, besides the
-#                    working folder and /tmp. Repeatable.
-#   --uninstall      remove the hook entry; the copied files and the
-#                    configuration stay.
+#   --uninstall      remove the hook entry and leave the copied files.
 #
 # The settings entry runs the copied wrapper through a guard that refuses
 # every Bash command (exit 2) when the wrapper is missing, has
@@ -47,12 +35,8 @@ repo="$(cd "$here/../.." && pwd -P)"
 wrapper_src="$here/delete-guard.sh"
 
 settings="$HOME/.claude/settings.json"
-config="$HOME/.config/nucleus/delete-guard.toml"
 dest="$HOME/.local/share/nucleus/hooks"
 binary="$repo/target/release/delete-guard"
-nucleus_root=""
-protect=()
-allow=()
 uninstall=0
 
 die() { echo "install-delete-guard: $*" >&2; exit 1; }
@@ -60,14 +44,10 @@ die() { echo "install-delete-guard: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; shift 2 ;;
-    --config) [ $# -ge 2 ] || die "--config needs a file"; config="$2"; shift 2 ;;
     --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
-    --nucleus-root) [ $# -ge 2 ] || die "--nucleus-root needs a folder"; nucleus_root="$2"; shift 2 ;;
-    --protect) [ $# -ge 2 ] || die "--protect needs a folder"; protect+=("$2"); shift 2 ;;
-    --allow) [ $# -ge 2 ] || die "--allow needs a folder"; allow+=("$2"); shift 2 ;;
     --uninstall) uninstall=1; shift ;;
-    -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -75,27 +55,11 @@ done
 command -v jq >/dev/null || die "jq is required"
 
 case "$dest" in /*) ;; *) die "--dest must be an absolute path: $dest" ;; esac
-for d in "${protect[@]+"${protect[@]}"}" "${allow[@]+"${allow[@]}"}" ${nucleus_root:+"$nucleus_root"}; do
-  case "$d" in /*) ;; *) die "folders must be absolute paths: $d" ;; esac
-done
 
 if [ "$uninstall" -eq 0 ]; then
   [ -x "$wrapper_src" ] || die "$wrapper_src is missing or not executable"
   [ -x "$binary" ] || die "the guard binary $binary is missing; build it with: cargo build --release -p delete-guard"
 fi
-
-# The main checkout, never a worktree: its memory/ folder is the one the bots
-# write.
-if [ -z "$nucleus_root" ]; then
-  if [ -n "${NUCLEUS_WORKSPACE_ROOT:-}" ]; then
-    nucleus_root="$NUCLEUS_WORKSPACE_ROOT"
-  elif common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
-    nucleus_root="$(dirname "$common")"
-  else
-    nucleus_root="$repo"
-  fi
-fi
-allow=("$nucleus_root/memory" "${allow[@]+"${allow[@]}"}")
 
 # SHA-256 of standard input: shasum (macOS, Perl on Linux) or GNU sha256sum.
 sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; }
@@ -196,32 +160,4 @@ fi
 
 [ "$uninstall" -eq 1 ] && exit 0
 
-# --- guard configuration ---------------------------------------------------
-
-
-if [ -e "$config" ]; then
-  echo "config: $config exists; not changed"
-else
-  mkdir -p "$(dirname "$config")"
-  toml_list() {
-    local first=1
-    printf '['
-    for d in "$@"; do
-      [ $first -eq 1 ] || printf ', '
-      first=0
-      printf '%s' "$(jq -nc --arg d "$d" '$d')"
-    done
-    printf ']'
-  }
-  umask 077
-  {
-    echo "# Delete guard (ADR-041) configuration for this machine. Not committed."
-    echo "# Top-level folders no delete may remove without the operator; the"
-    echo "# home folder is always one of them."
-    echo "protected = $(toml_list "${protect[@]+"${protect[@]}"}")"
-    echo "# Folders where deletes need no operator, besides the session's"
-    echo "# working folder and /tmp."
-    echo "allowed = $(toml_list "${allow[@]}")"
-  } > "$config"
-  echo "config: wrote $config"
-fi
+echo "config: the delete guard no longer reads or writes ~/.config/nucleus/delete-guard.toml"

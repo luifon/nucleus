@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for tools/hooks/install-delete-guard.sh and tools/hooks/delete-guard.sh.
 # Every run uses a scratch folder as HOME and passes --settings,
-# --config, --dest and --binary inside it; the real user settings are never
+# --dest and --binary inside it; the real user settings are never
 # read or written, and nothing is installed. The "binary" is a small script
 # that stands in for the guard.
 # Usage: ./tools/tests/test-install-delete-guard.sh
@@ -31,7 +31,7 @@ EOS
 chmod 755 "$FAKE"
 
 run() {
-  OUT="$(HOME="$SCRATCH/home" NUCLEUS_WORKSPACE_ROOT="$SCRATCH/nucleus" "$INSTALL" --settings "$SETTINGS" --config "$CONFIG" --dest "$DEST" --binary "$FAKE" "$@" 2>&1)"
+  OUT="$(HOME="$SCRATCH/home" "$INSTALL" --settings "$SETTINGS" --dest "$DEST" --binary "$FAKE" "$@" 2>&1)"
   RC=$?
 }
 
@@ -48,9 +48,9 @@ hook_cmd() { jq -r '[.hooks.PreToolUse[]?.hooks[]? | select(.command | contains(
 # GNU stat first (on Linux `stat -f` is file-system status and succeeds).
 mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
-case_ "no settings file: creates it with one Bash entry, copies the files, writes the config"
+case_ "no settings file: creates it with one Bash entry and copies the files"
 fresh
-run --protect /tmp/vault-root --protect /tmp/dev-root
+run
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 [ "$(entries)" = 1 ] || fail "entries: $(entries)"
 [ "$(jq -r '.hooks.PreToolUse[0].matcher' "$SETTINGS")" = Bash ] || fail "matcher"
@@ -59,9 +59,8 @@ run --protect /tmp/vault-root --protect /tmp/dev-root
 [ -x "$DEST/delete-guard" ] && [ -x "$DEST/delete-guard.sh" ] || fail "files not copied"
 case "$(hook_cmd)" in *"$DEST/delete-guard.sh"*) ;; *) fail "command: $(hook_cmd)" ;; esac
 case "$(hook_cmd)" in *"$REAL_REPO"*) fail "command names the checkout" ;; esac
-grep -q '^protected = \["/tmp/vault-root", "/tmp/dev-root"\]$' "$CONFIG" || fail "protected line: $(cat "$CONFIG")"
-grep -q "^allowed = \[\"$SCRATCH/nucleus/memory\"\]$" "$CONFIG" || fail "allowed line: $(cat "$CONFIG")"
-[ "$(mode "$CONFIG")" = 600 ] || fail "config mode"
+[ ! -e "$CONFIG" ] || fail "legacy config created"
+case "$OUT" in *"no longer reads or writes ~/.config/nucleus/delete-guard.toml"*) ;; *) fail "output: $OUT" ;; esac
 
 case_ "second run: still one entry, settings not written"
 before="$(cksum < "$SETTINGS")"
@@ -69,7 +68,7 @@ run
 [ "$RC" -eq 0 ] || fail "exit $RC"
 [ "$(entries)" = 1 ] || fail "entries: $(entries)"
 [ "$(cksum < "$SETTINGS")" = "$before" ] || fail "settings changed"
-case "$OUT" in *"already up to date"*"not changed"*) ;; *) fail "output: $OUT" ;; esac
+case "$OUT" in *"already up to date"*) ;; *) fail "output: $OUT" ;; esac
 
 case_ "the hook command runs the wrapper, which passes the input and the answer"
 printf '{"probe":2}' | sh -c "$(hook_cmd)" > "$SCRATCH/answer"; rc=$?
@@ -139,7 +138,7 @@ case_ "existing config: not changed, exit 0"
 fresh
 mkdir -p "$(dirname "$CONFIG")"
 echo 'protected = ["/keep"]' > "$CONFIG"
-run --protect /other
+run
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 [ "$(cat "$CONFIG")" = 'protected = ["/keep"]' ] || fail "config changed"
 
@@ -165,12 +164,15 @@ run --uninstall
 [ "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$SETTINGS")" = /x/write-guard.sh ] || fail "other hook lost"
 [ "$(jq '.hooks.PreToolUse | length' "$SETTINGS")" = 1 ] || fail "empty matcher group left behind"
 
-case_ "relative folder or missing binary: refused before any change"
+case_ "retired option, relative destination or missing binary: refused before any change"
 fresh
-run --protect relative/dir
+run --protect /tmp/retired
 [ "$RC" -eq 1 ] || fail "exit $RC"
 [ ! -e "$SETTINGS" ] || fail "settings written"
-OUT="$(HOME="$SCRATCH/home" "$INSTALL" --settings "$SETTINGS" --config "$CONFIG" --dest "$DEST" --binary "$SCRATCH/none" 2>&1)"; RC=$?
+run --dest relative/dir
+[ "$RC" -eq 1 ] || fail "exit $RC"
+[ ! -e "$SETTINGS" ] || fail "settings written"
+run --binary "$SCRATCH/none"
 [ "$RC" -eq 1 ] || fail "exit $RC"
 [ ! -e "$SETTINGS" ] || fail "settings written without a binary"
 
