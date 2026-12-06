@@ -11,7 +11,7 @@
 //! the path is on before restic runs, and refuses on any mismatch.
 
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// An `sftp:[user@]host:/absolute/path` restic repository.
@@ -493,17 +493,13 @@ mod tests {
         assert!(probe_command("/srv/x").contains("--target '/srv/x'"));
     }
 
-    // ── ADR-049 §6 step 2: a test instance's scratch repository ───────────
-
     #[test]
     fn live_instance_is_refused_on_the_root_filesystem() {
-        // The same path a test instance may use: a live instance gets the
-        // ADR-039 rule and needs the UUID.
         assert!(policy_for(None).is_err());
         let policy = policy_for(Some(HDD)).unwrap();
         let root = m(ROOT, "/dev/nvme0n1p6[/@]", "/");
         let home = m(ROOT, "/dev/nvme0n1p6[/@/home]", "/home");
-        assert!(matches!(evaluate_for(&policy, &repo, Some(&home), &root), Verdict::RootFilesystem(_)));
+        assert!(matches!(evaluate_for(&policy, "/home/backups", Some(&home), &root), Verdict::RootFilesystem(_)));
     }
 
     #[test]
