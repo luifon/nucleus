@@ -1,5 +1,5 @@
 //! ADR-043: the window supervisor runs from the previous generation and
-//! rolls back a candidate that cannot run.
+//! reports a failing candidate for the operator to handle.
 //!
 //! The previous generation is this crate's real `nucleus` binary; the
 //! candidate is a shell script that answers the install's questions
@@ -157,18 +157,24 @@ fn run_case(window: &str, timeout: &str, service_body: &str) {
         assert!(Instant::now() < deadline, "the supervisor did not exit");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let out = bin_cmd(&sup_bin).args(["rollback", "--root"]).arg(root).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(sha(&root.join("target/release/nucleus")), known_good, "the operator restored the previous generation");
+    let out = bin_cmd(&sup_bin)
+        .args(["rollback", "--yes", "--root"])
+        .arg(root)
+        .env("NUCLEUS_SESSION", "whatsapp")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("operator's own terminal"), "{stderr}");
+    assert_eq!(sha(&root.join("target/release/nucleus")), sha(&cand), "a session cannot roll the candidate back");
 }
 
 #[test]
-fn a_candidate_that_exits_at_once_stays_installed_until_manual_rollback() {
+fn a_candidate_that_exits_at_once_stays_installed_after_checks_fail() {
     run_case("4s", "2s", "exit 1");
 }
 
 #[test]
-fn a_candidate_that_hangs_stays_installed_until_manual_rollback() {
+fn a_candidate_that_hangs_stays_installed_after_checks_fail() {
     run_case("4s", "1s", "sleep 600");
 }
 
