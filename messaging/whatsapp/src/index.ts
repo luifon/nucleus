@@ -1494,6 +1494,17 @@ async function dispatchInbound(
     }
   }
 
+  // 2026-12-06, the operator's order: while the marker file
+  // `memory/whatsapp-dm-chat.off` exists, his DM messages start no chat
+  // session turn at all (no model use). The message is already stored in
+  // `work_inbound` above, where another session of his reads it and answers
+  // through the outbound queue. The file is checked per message, so creating
+  // or removing it needs no restart.
+  if (operatorDm && fs.existsSync(path.join(config.workspaceRoot, "memory", "whatsapp-dm-chat.off"))) {
+    log.info({ chatId, kind: inputKind, len: text.length }, "whatsapp: DM chat session is off; message stored only");
+    return;
+  }
+
   log.info({ chatId, role, kind: inputKind, len: text.length }, "whatsapp: processing message");
 
   // Brain-dump capture is structurally group-only: a JID only carries the
