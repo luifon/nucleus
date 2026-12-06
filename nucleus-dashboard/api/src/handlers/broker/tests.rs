@@ -279,7 +279,7 @@ async fn covered_routes_refuse_without_the_confirmation() {
     for (method, path, body) in covered() {
         let r = call(&device_mode, method, &path, body.as_deref(), None, "same-origin").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.text);
-        assert!(r.text.contains("WhatsApp"), "{path}: {}", r.text);
+        assert_eq!(r.json["needs_confirmation"], true, "{path}: {}", r.text);
     }
     let device = app(Arc::new(OperatorGate::device_for_tests()), broker.clone(), peer(false));
     let r = call(&device, "GET", "/state", None, None, "same-origin").await;

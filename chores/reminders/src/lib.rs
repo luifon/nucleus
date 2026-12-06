@@ -2829,7 +2829,7 @@ mod command_cli_tests {
         std::fs::create_dir(root.join("memory")).unwrap();
         let pool = open_pool(root).await.unwrap();
         let id = store::insert_with_channels(
-            &pool, None, "", "*/5 * * * *", false, Utc::now(), &[], "test",
+            &pool, None, "", "*/5 * * * *", false, Utc::now(), &[store::CHANNEL_DISCORD_HOME.into()], "test",
             Some("run"), Some(("true", "while-true")), None, Some("echo fallback"),
         ).await.unwrap();
         let reminder = store::get(&pool, id).await.unwrap().unwrap();
