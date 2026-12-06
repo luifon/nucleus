@@ -103,8 +103,10 @@ fi
 # linked worktree (which has no .nucleus/ of its own) still sees the private
 # tree. A tiny allowlist covers generic/functional markers that legitimately
 # appear as constants in infra code, plus machine-wide skill names that are
-# ordinary words used throughout the codebase.
-SKILL_ALLOW="test-skill handoff orchestration synced computer-use"
+# ordinary words used throughout the codebase. needs-me is the public name of
+# the committed command `nucleus needs-me` (ADR-051); a private skill has the
+# same name.
+SKILL_ALLOW="test-skill handoff orchestration synced computer-use needs-me"
 if [ "$NO_GIT" = 1 ]; then
   MAIN_CHECKOUT="${NUCLEUS_GUARD_MAIN_CHECKOUT:-}"
 else
