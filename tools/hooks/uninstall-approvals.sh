@@ -109,4 +109,3 @@ for dir in "$active_hooks" "$global_hooks"; do
   strip_pre_push "$hook"
   seen="$hook"
 done
-

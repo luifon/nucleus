@@ -497,4 +497,3 @@ fn the_store_refuses_a_file_others_can_read_and_removes_by_id_or_label() {
     // A removed passkey no longer confirms.
     assert!(f.assert(&mut a).unwrap_err().to_string().contains("not registered"));
 }
-

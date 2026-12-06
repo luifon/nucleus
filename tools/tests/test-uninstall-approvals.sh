@@ -50,4 +50,3 @@ grep -Fq '/fixture/orca' "$prepush"
 env HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 "$script" > "$scratch/repeat"
 [ ! -s "$scratch/repeat" ]
 echo "Approval hook uninstall checks passed"
-
