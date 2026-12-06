@@ -170,6 +170,19 @@ export function sandboxSettings(
     }
   }
   if (JSON.stringify(parsed) === SANDBOX_OFF) return SANDBOX_OFF;
+  // 2026-12-05: with the switch off the binary still prints the file-tool
+  // deny rules of the secrets folders next to `{"enabled": false}`. That
+  // answer was refused here, so no chat session could start with the
+  // sandbox off. Accept exactly that shape: the off sandbox plus Read deny
+  // rules, nothing else.
+  if (parsed && typeof parsed === "object" && JSON.stringify(parsed.sandbox) === '{"enabled":false}') {
+    const { sandbox: _off, permissions, ...rest } = parsed;
+    const deny = permissions?.deny;
+    if (Object.keys(rest).length === 0 && permissions && Object.keys(permissions).join(",") === "deny"
+      && isStringArray(deny) && deny.every((r) => /^Read\(\/\/.+\/\*\*\)$/.test(r))) {
+      return JSON.stringify(parsed);
+    }
+  }
   // ADR-049 C4: the keys come only with a complete sandbox, and only in the
   // shape the Rust builder gives.
   if (parsed && typeof parsed === "object" && C4_KEYS.some((k) => k in parsed)) {

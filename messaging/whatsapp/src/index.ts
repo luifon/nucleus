@@ -1548,7 +1548,11 @@ async function dispatchInbound(
       text,
       quotedItem: quoted ? bot.workStore.itemForSentMessage(quoted) : null,
       hasDmThread: (n) => bot.workStore.hasDmThread(n),
-      expectingAnswer: bot.workStore.expectsDmAnswer(),
+      // 2026-12-05, the operator's order: a pipeline question must never
+      // take his next DM messages away from the chat session (it did, for
+      // 15 minutes, and his messages reached nobody). Only a `#n` marker or
+      // a reply to a pipeline message routes to the pipeline.
+      expectingAnswer: false,
       inputKind: storedInputKind(inputKind === "voice", typedKind(msg) === "forwarded"),
     });
     if (routed) {

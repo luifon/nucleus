@@ -9,7 +9,7 @@ import { workspaceChildEnv } from "./workspace_env.js";
 import { spawn, spawnSync, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
-import { accessSync, constants, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -916,7 +916,7 @@ async function launchWindow(
   // `session:name` — stale windows share chat-key names and tmux refuses
   // ambiguous matches (2026-06-11 DM outage). The name is cosmetic.
   const { stdout: windowIdRaw } = await Promise.race([
-    tmux(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env, bin)),
+    tmux(viaLaunchFile(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env, bin), opts.workspaceRoot, sessionId)),
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error("tmux new-window did not return within the session start's limit")), permit.maxMs).unref()),
   ]);
   const target = windowIdRaw.trim();
@@ -975,6 +975,22 @@ export function newWindowArgs(
   const clean=process.env.NUCLEUS_DECIDER_URL!==undefined&&inherited.NUCLEUS_DECIDER_URL===undefined&&env.NUCLEUS_DECIDER_URL===undefined?"env -u NUCLEUS_DECIDER_URL ":"";
   const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}${clean}${bin === "claude" ? bin : shellQuote(bin)} ${args.map(shellQuote).join(" ")}`;
   return ["new-window", "-t", opts.tmuxSession, "-n", windowName, "-P", "-F", "#{window_id}", inner];
+}
+
+/** tmux refuses a command longer than its message limit ("command too
+ *  long", seen at about 24 000 bytes on 2026-12-05: no DM session could
+ *  start). A long start command is written to a private file under
+ *  `memory/session-launch/` and the window runs that file instead; a short
+ *  one is passed unchanged. */
+export const LAUNCH_FILE_THRESHOLD = 8_000;
+export function viaLaunchFile(args: string[], workspaceRoot: string, sessionId: string): string[] {
+  const inner = args[args.length - 1];
+  if (Buffer.byteLength(inner, "utf8") <= LAUNCH_FILE_THRESHOLD) return args;
+  const dir = path.join(workspaceRoot, "memory", "session-launch");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${sessionId.replace(/[^A-Za-z0-9_-]/g, "_")}.sh`);
+  writeFileSync(file, `${inner}\n`, { mode: 0o600 });
+  return [...args.slice(0, -1), `exec sh ${shellQuote(file)}`];
 }
 
 /** The session's `.claude.json` text ($CLAUDE_CONFIG_DIR/.claude.json with

@@ -967,7 +967,12 @@ impl Sandbox {
         let secret_dirs: Vec<_> = self.paths.iter().flat_map(|paths| paths.secret_dirs.iter()).map(|dir| path_str(dir)).collect();
         let protect_secrets = profile.is_bot() && !secret_dirs.is_empty();
         let enabled = if profile.is_bot() {
-            self.config.enabled || protect_secrets
+            // 2026-12-05: the operator's switch decides. Forcing the sandbox
+            // on whenever a secrets folder exists kept it on with `[sandbox]
+            // enabled = false` and cut the WhatsApp session off from Orca and
+            // tmux.
+            let _ = protect_secrets;
+            self.config.enabled
         } else {
             self.config.interactive_enabled
         };
