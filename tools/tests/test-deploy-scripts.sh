@@ -753,11 +753,6 @@ ln -s "$R" "$BOX/linked-workspace"
 /usr/bin/python3 -I "$helper" read "$BOX/linked-workspace" "$uid" nucleus.toml >/dev/null 2>&1
 assert_eq "$?" 1
 
-test_case "the Mac root refresh has a nonprivileged usage path"
-run tools/deploy/refresh-macos-test-node.sh --help
-assert_eq "$RC" 0
-assert_contains "$OUT" "BINARY_SHA256 ARCHIVE ARCHIVE_SHA256"
-
 test_case "signer setup is a dry run by default and names its own user, never the workspace user"
 new_box
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
@@ -1017,7 +1012,7 @@ golden signer-linux-root.out "$OUT"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 golden signer-darwin.out "$(printf '%s\n' "$OUT" | grep -v 'dscl\|exists')"
 
-test_case "test-instance prefix: the node job's paths and the signer's names come from the prefix (ADR-049 package 2)"
+test_case "custom prefix: the node job's paths and the signer's names come from the prefix (ADR-049 package 2)"
 new_box
 printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"

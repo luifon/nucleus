@@ -120,7 +120,7 @@ pub fn names_lines(
             return Err(why);
         }
     }
-    Ok(n::names_for(prefix.as_deref(), os).shell_lines("live"))
+    Ok(n::names_for(prefix.as_deref(), os).shell_lines())
 }
 
 #[cfg(test)]
