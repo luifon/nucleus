@@ -144,11 +144,15 @@ authorization epoch:
 ### 5. Rollback after the window
 
 `nucleus rollback` restores the target of an open or failed check window,
-or the previous generation after a successful window.
+or the previous generation after a successful window. Run it from the
+operator's own terminal. Bot sessions, skill-fires, and other Nucleus
+sessions are refused, including if they pass `--yes`.
 
 - When the current build changed no schema, it restores the binary only.
 - When the current build changed schema, it prints the affected databases
   and the writes the selected snapshots will replace before restoring them.
+- Type `rollback` at the terminal prompt to proceed. An explicit `--yes`
+  confirms without a prompt from the operator's terminal.
 
 ### 6. Configuration
 
@@ -239,8 +243,8 @@ or the previous generation after a successful window.
 - **Operator answers:** "keep it" closes the window; "roll back now"
   rolls back before the window ends.
 - **Rollback after the window:** `nucleus rollback` without a schema change
-  restores the binary only; with a schema change it shows the writes that
-  would be lost and does nothing without approval.
+  restores the binary only. With a schema change it shows the writes that
+  would be lost. Both paths require confirmation from the operator's terminal.
 - **Supervisor:** a candidate that exits at once or hangs stays installed
   and prompts one notice from the previous generation's supervisor.
 - **Authorization epoch:** a snapshot taken while an approval grant is

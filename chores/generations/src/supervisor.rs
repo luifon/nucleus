@@ -481,6 +481,11 @@ fn installed_mismatch(l: &Layout, w: &Window) -> Option<String> {
 /// Record an operator answer for the open window. The supervisor applies it.
 pub fn answer(l: &Layout, decision: crate::window::Decision) -> Result<Window> {
     let _lock = store::FileLock::acquire(&l.lock_path())?;
+    answer_locked(l, decision)
+}
+
+/// Record an answer with the generations lock already held.
+pub(crate) fn answer_locked(l: &Layout, decision: crate::window::Decision) -> Result<Window> {
     store::check_owner(l)?;
     let Some(mut w) = store::load_window(l)? else {
         anyhow::bail!("no check window is open");

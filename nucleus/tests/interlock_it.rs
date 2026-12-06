@@ -69,3 +69,19 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         assert_eq!(out.matches(warning).count(), 1, "{out}");
     }
 }
+
+#[test]
+fn sessions_cannot_bypass_rollback_confirmation_with_yes() {
+    let temp = tempfile::tempdir().unwrap();
+    for session in ["whatsapp", "skill-fire", "worker"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+            .args(["rollback", "--yes", "--root"])
+            .arg(temp.path())
+            .env("NUCLEUS_SESSION", session)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{session}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("operator's own terminal"), "{session}: {out:?}");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}

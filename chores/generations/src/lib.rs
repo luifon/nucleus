@@ -69,6 +69,7 @@ use deps::{ChannelAlerter, DetachedLauncher, Deps, NoRestart, NoVerify};
 use nucleus_core::config::GenerationsConfig;
 use nucleus_core::migrate::Schema;
 use std::ffi::OsString;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use store::Layout;
 
@@ -693,12 +694,38 @@ pub async fn run_rollback(args: Vec<OsString>) -> Result<()> {
         /// finds it (works with a broken nucleus.toml).
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Confirm the rollback without prompting, from the operator's terminal.
+        #[arg(long)]
+        yes: bool,
     }
     let cli = RollbackCli::parse_from(args);
-    tokio::task::spawn_blocking(move || rollback_sync(cli.root, cli.dir)).await?
+    require_rollback_terminal(nucleus_core::proc_tree::origin())?;
+    tokio::task::spawn_blocking(move || rollback_sync(cli.root, cli.dir, || {
+        if cli.yes {
+            return Ok(());
+        }
+        let stdin = io::stdin();
+        anyhow::ensure!(stdin.is_terminal(), "type the rollback confirmation at your terminal or pass --yes there");
+        confirm_rollback(stdin.lock(), io::stdout().lock())
+    })).await?
 }
 
-fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
+fn require_rollback_terminal(origin: nucleus_core::proc_tree::Origin) -> Result<()> {
+    anyhow::ensure!(matches!(origin, nucleus_core::proc_tree::Origin::Terminal),
+        "run nucleus rollback from the operator's own terminal; sessions and background jobs cannot use this command");
+    Ok(())
+}
+
+fn confirm_rollback(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+    write!(output, "Type rollback to continue: ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "rollback", "rollback cancelled");
+    Ok(())
+}
+
+fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
     let root = resolve_root(root)?;
     // Review M3: the same location and settings fallback as the other
     // recovery commands, so a broken nucleus.toml does not stop it.
@@ -709,35 +736,36 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
         let _lock = store::FileLock::acquire(&l.lock_path())?;
         txn::recover(&l, &p.deps()).context("an earlier install or rollback is not finished, and completing it failed")?;
         let window = store::load_window(&l)?;
-        if let Some(w) = window.as_ref().filter(|w| w.is_open()) {
-            drop(_lock);
-            supervisor::answer(&l, window::Decision::RollBackNow)?;
-            println!(
-                "generation {} is inside its check window: the window supervisor rolls it back to {} now (\"roll back now\")",
-                w.candidate, w.target
-            );
-            return Ok(());
-        }
+        let open = window.as_ref().filter(|w| w.is_open());
         let state = store::load_state(&l)?;
         let installed = store::identify_installed(&l, &state)?
             .context("target/release/nucleus is not one of the kept generations; nothing to roll back to")?;
         let rec = store::load_record(&l, installed)?;
-        let (previous, chain, window_id) = match window.filter(|w| w.candidate == installed && w.checks_failed()) {
-            Some(w) => (w.target, w.chain, Some(w.id)),
+        let (previous, chain, window_id) = match window.as_ref().filter(|w| w.is_open() || (w.candidate == installed && w.checks_failed())) {
+            Some(w) => (w.target, w.chain.clone(), Some(w.id.clone())),
             None => (rec.installed_over.context("the installed generation has no previous generation")?, vec![installed], None),
         };
         if !l.gen_dir(previous).exists() {
             bail!("generation {previous}, installed before {installed}, is no longer kept");
         }
         let plan = rollback::plan(&l, previous, &chain)?;
-        if !plan.actions.is_empty() {
+        println!("Rollback from generation {installed} to {previous}.");
+        if plan.considered.is_empty() {
+            println!("Only the binary will change.");
+        } else {
+            let databases: Vec<_> = plan.considered.iter().map(|action| action.db()).collect();
+            println!("The rollback may discard writes in {}. The preview reflects the current database contents.", databases.join(", "));
             let lost = rollback::preview_lost(&l, &plan)?;
-            println!(
-                "generation {installed} changed the schema of {}. A rollback to generation {previous} restores their snapshots and loses these writes:\n{}",
-                plan.dbs().join(", "),
-                rollback::describe_lost(&lost)
-            );
-        };
+            if !lost.is_empty() {
+                println!("{}", rollback::describe_lost(&lost));
+            }
+        }
+        confirm()?;
+        if open.is_some() {
+            supervisor::answer_locked(&l, window::Decision::RollBackNow)?;
+            println!("The window supervisor will roll back to generation {previous}.");
+            return Ok(());
+        }
         rollback::run(
             &l,
             &cfg,
@@ -770,6 +798,85 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
         Err(e) => eprintln!("restarting the services failed: {e}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod manual_rollback_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Cursor;
+
+    #[test]
+    fn manual_rollback_requires_the_operators_terminal() {
+        use nucleus_core::proc_tree::Origin;
+        assert!(require_rollback_terminal(Origin::Terminal).is_ok());
+        for origin in [Origin::Detached, Origin::OperatorSession { session_id: None }, Origin::Unknown("test".into())] {
+            let err = require_rollback_terminal(origin).unwrap_err();
+            assert!(err.to_string().contains("operator's own terminal"));
+        }
+    }
+
+    #[test]
+    fn only_the_typed_confirmation_continues() {
+        for answer in ["", "no\n", "yes\n"] {
+            assert!(confirm_rollback(Cursor::new(answer), Vec::new()).is_err());
+        }
+        let mut prompt = Vec::new();
+        confirm_rollback(Cursor::new("rollback\n"), &mut prompt).unwrap();
+        assert_eq!(prompt, b"Type rollback to continue: ");
+    }
+
+    #[test]
+    fn declined_rollback_keeps_writes_and_confirmed_rollback_restores_them() {
+        nucleus_core::authz_epoch::use_key_for_tests(b"manual rollback test key");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("nucleus.toml"), "[generations]\nverify_signature = false\nrestart_services = false\n").unwrap();
+        let l = Layout::new(root, &root.join("generations"));
+        store::claim_owner(&l).unwrap();
+        let db = "memory/fixture.db";
+        let snapshots = l.snapshot_dir(1, 2);
+        fs::create_dir_all(&snapshots).unwrap();
+        fs::create_dir_all(root.join("memory")).unwrap();
+        {
+            let live = rusqlite::Connection::open(root.join(db)).unwrap();
+            live.execute_batch("CREATE TABLE items (value TEXT); INSERT INTO items VALUES ('before');").unwrap();
+            backup::sqlite::snapshot(&root.join(db), &snapshots.join("fixture.db")).unwrap();
+            live.execute_batch("ALTER TABLE items ADD COLUMN added TEXT; INSERT INTO items VALUES ('after', 'new');").unwrap();
+        }
+        store::write_json(&snapshots.join("snapshot.json"), &store::SnapshotSet {
+            format: store::FORMAT, taken_at: store::now(), stored_with: 1, for_generation: 2,
+            databases: vec![store::SnapshotDb { db: db.into(), file: "fixture.db".into(), ledger: vec![], pending: vec![], bytes: 0 }],
+        }).unwrap();
+        for number in [1, 2] {
+            fs::create_dir_all(l.gen_dir(number)).unwrap();
+            fs::write(l.gen_bin(number), format!("generation {number}")).unwrap();
+            store::write_json(&l.gen_record(number), &store::GenerationRecord {
+                format: store::FORMAT, number, version: number.to_string(), built_at: None, source_rev: None,
+                created_at: store::now(), sha256: store::sha256_file(&l.gen_bin(number)).unwrap(), migrations: None,
+                adopted: false, installed_over: (number == 2).then_some(1), rolled_back_at: None, absent_before: vec![],
+                snapshots: (number == 2).then(|| store::SnapshotRef { stored_with: 1, databases: vec![db.into()] }),
+            }).unwrap();
+        }
+        fs::create_dir_all(l.installed_bin().parent().unwrap()).unwrap();
+        fs::copy(l.gen_bin(2), l.installed_bin()).unwrap();
+        store::write_json(&l.state_path(), &store::State {
+            format: store::FORMAT, last_number: 2, installed: Some(2), known_good: Some(2),
+        }).unwrap();
+
+        let run = |answer| rollback_sync(Some(root.to_path_buf()), Some(l.dir.clone()), || {
+            confirm_rollback(Cursor::new(answer), Vec::new())
+        });
+        let rows = || rusqlite::Connection::open(root.join(db)).unwrap()
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert!(run("no\n").unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(rows(), 2);
+        assert!(!l.txn_path().exists());
+        assert_eq!(store::load_state(&l).unwrap().installed, Some(2));
+        run("rollback\n").unwrap();
+        assert_eq!(rows(), 1);
+        assert_eq!(store::load_state(&l).unwrap().installed, Some(1));
+    }
 }
 
 /// `nucleus self-test`.

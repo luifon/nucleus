@@ -586,7 +586,7 @@ async fn a_failing_build_alerts_once_and_only_the_operator_rolls_it_back() {
     assert!(text.contains("self-test: config broken") && text.contains("Fix the failing checks or roll back to generation 1") && text.contains(" rollback --root "), "{text}");
     assert!(r.installed_text().contains("build bad-fix"));
     assert!(!r.layout().txn_path().exists());
-    generations::run_rollback(vec!["nucleus rollback".into(), "--root".into(), r.root.as_os_str().to_owned()]).await.unwrap();
+    r.rollback(&rec).unwrap();
     assert!(r.installed_text().contains("build good"));
     let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
     assert_eq!(n, 1, "binary only: the database keeps its writes");
@@ -733,8 +733,7 @@ async fn manual_rollback_restores_snapshots_and_advances_the_epoch() {
     fixture.install(&recording, &fixture.build("two", &[("memory/a.db", &[1])], PASS));
     fixture.keep(&recording);
 
-    let args = || vec!["nucleus rollback".into(), "--root".into(), fixture.root.as_os_str().to_owned()];
-    generations::run_rollback(args()).await.unwrap();
+    fixture.rollback(&recording).unwrap();
     assert!(fixture.installed_text().contains("build one"));
     assert_eq!(nucleus_core::authz_epoch::current(&fixture.root).unwrap(), 0);
 
@@ -744,7 +743,7 @@ async fn manual_rollback_restores_snapshots_and_advances_the_epoch() {
         "INSERT INTO schema_migrations VALUES (2, 'm', 'now'); INSERT INTO items (v) VALUES ('new');"
     ).unwrap();
 
-    generations::run_rollback(args()).await.unwrap();
+    fixture.rollback(&recording).unwrap();
     assert!(fixture.installed_text().contains("build one"));
     let count: i64 = fixture.db("a.db").query_row("SELECT count(*) FROM items", [], |row| row.get(0)).unwrap();
     assert_eq!(count, 0);
@@ -1651,16 +1650,16 @@ fn r2_m2_space_is_counted_per_file_system_and_reserved_for_the_window() {
 }
 
 #[tokio::test]
-async fn r2_m3_bare_rollback_works_with_broken_settings_and_follows_the_open_window() {
-    // Reproduction H: broken TOML during the window, then `nucleus rollback`.
+async fn r2_m3_rollback_now_works_with_broken_settings_and_follows_the_open_window() {
+    // Broken TOML during the window, then the operator's window answer.
     let r = Root::new("1h");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
     r.install(&rec, &r.build("bad", &[], FAIL));
     let good_toml = std::fs::read_to_string(r.root.join("nucleus.toml")).unwrap();
     std::fs::write(r.root.join("nucleus.toml"), "[generations\nbroken = ").unwrap();
-    let args = vec!["nucleus rollback".into(), "--root".into(), r.root.as_os_str().to_owned()];
-    generations::run_rollback(args).await.unwrap();
+    let args = vec!["nucleus generations".into(), "rollback-now".into(), "--root".into(), r.root.as_os_str().to_owned()];
+    generations::run(args).await.unwrap();
     assert_eq!(r_window_at(&r, None).decision, Some(Decision::RollBackNow));
 
     // A valid but changed `dir` while the window is open: the recovery

@@ -807,6 +807,13 @@ the list, then send the same command again with `# delete-guard: <token>` at
 its end. A changed list or command needs a new token. Rewrite commands the
 guard cannot read in plain form, or move the files to the Trash.
 
+## Rule 16 — Generation rollback (ADR-043)
+
+Run `nucleus rollback` from the operator's own terminal. Read the preview
+of the database writes that may be lost, then type `rollback` to confirm.
+Pass `--yes` from that terminal to confirm without a prompt. Bot sessions,
+skill-fires, and other Nucleus sessions cannot use this command.
+
 ## When in doubt
 
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
