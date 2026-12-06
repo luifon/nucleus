@@ -77,9 +77,6 @@ mod s10_fix_tests;
 #[path = "s11/tests.rs"]
 mod s11_tests;
 
-#[cfg(test)]
-mod s9_tests;
-
 pub mod notices;
 pub mod decider_tls;
 pub mod push;

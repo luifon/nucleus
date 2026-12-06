@@ -1,16 +1,10 @@
-//! `nucleus instance check` — the outward actions of this instance and
-//! their state (ADR-049 §6 step 2, `crate::instance`).
-//!
-//! Prints every outward action as off, file or ON, and the path rules of a
-//! test instance. Exits 1 in a test instance when an action is ON or a path
-//! is refused; outside a test instance it only prints. Run it from the
-//! workspace root (where `nucleus.toml` and `.env` are).
+//! Deployment diagnostics and machine-wide job names.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "instance", about = "This instance's outward actions and the test-instance check (ADR-049)")]
+#[command(name = "instance", about = "Deployment diagnostics and job names")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -18,8 +12,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print every outward action with its state; exit 1 in a test instance
-    /// when one is ON or a path rule is refused.
+    /// Print outward action states and configuration findings.
     Check {
         /// Exact install selection. With no list, use the full job selection.
         #[arg(long, value_delimiter = ',')]
@@ -34,10 +27,7 @@ enum Cmd {
         workspace_root: std::path::PathBuf,
     },
     /// Print the machine-wide names of this workspace's instance as
-    /// `KEY=value` lines (for the install scripts; ADR-049 package 2). A
-    /// test instance whose prefix is missing or invalid, or whose names
-    /// already exist on the machine without its install marker, is refused
-    /// (exit 2).
+    /// `KEY=value` lines for install scripts.
     Names {
         /// The workspace (default NUCLEUS_WORKSPACE_ROOT, else the current folder).
         #[arg(long)]
@@ -115,8 +105,7 @@ fn settings_refused(e: &anyhow::Error) -> String {
     format!("Settings refused: nucleus.toml does not load: {e:#}")
 }
 
-/// The `instance names` answer for `root`: the live names, or a test
-/// instance's names after the prefix rule and the machine check.
+/// Resolve the workspace's configured deployment prefix and system paths.
 pub fn names_lines(
     root: &std::path::Path,
     os: crate::instance_names::Os,

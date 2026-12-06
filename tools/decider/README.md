@@ -12,7 +12,7 @@ notes ("Package S1: the decider").
 - `decider.toml.example`: the settings (instance kind, listen address, the
   ordered list with each node's public key, the timing values, the request
   limits). The real file is `/etc/nucleus-decider/decider.toml`
-  (`/etc/<prefix>-decider/` for a test instance);
+  (`/etc/<prefix>-decider/` for a custom deployment prefix);
   `tools/deploy/setup-decider.sh --print-config-template` prints it with this
   instance's paths.
 
