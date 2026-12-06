@@ -50,7 +50,7 @@ fn retired_settings_are_ignored_with_one_warning_each() {
     let example = include_str!("../../nucleus.toml.example")
         .replacen("[skill_learner]", "[skill_learner]\nnotify = true", 1);
     std::fs::write(ws.join("nucleus.toml"), format!(
-        "{example}\n[approvals]\nenabled = 'obsolete'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\n"
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\n"
     )).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
@@ -61,6 +61,7 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
     for warning in [
+        "warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth]",
         "warning: ignoring legacy [[service]] entries",
         "warning: ignoring removed [[models.level]] entries",
         "warning: ignoring the removed skill learner WhatsApp notice settings",

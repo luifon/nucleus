@@ -806,16 +806,30 @@ pub fn load_operator_auth(workspace_root: &Path) -> Result<OperatorAuthConfig> {
     struct Partial {
         #[serde(default)]
         operator_auth: OperatorAuthConfig,
+        approvals: Option<toml::Value>,
     }
     let path = workspace_root.join("nucleus.toml");
     let mut cfg = match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str::<Partial>(&text)
-            .with_context(|| format!("reading {}", path.display()))?.operator_auth,
+        Ok(text) => {
+            let settings: Partial = toml::from_str(&text)
+                .with_context(|| format!("reading {}", path.display()))?;
+            warn_removed_dashboard_auth(settings.approvals.as_ref());
+            settings.operator_auth
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => OperatorAuthConfig::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     configure_operator_auth(workspace_root, &mut cfg);
     Ok(cfg)
+}
+
+fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
+    if approvals.and_then(|v| v.get("dashboard")).and_then(toml::Value::as_table)
+        .is_some_and(|dashboard| !dashboard.is_empty())
+    {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| eprintln!("warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth] in nucleus.toml"));
+    }
 }
 
 fn configure_operator_auth(workspace_root: &Path, cfg: &mut OperatorAuthConfig) {
@@ -3557,6 +3571,7 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
             warn.call_once(|| eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml"));
         }
     }
+    warn_removed_dashboard_auth(value.get("approvals"));
     if value.get("skill_learner").is_some_and(|settings| {
         settings.get("notify").is_some() || settings.get("texts").is_some()
     }) {
