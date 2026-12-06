@@ -68,7 +68,7 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
     if [ -z "$prefix" ] && [ -f "$root/.env" ]; then
       prefix="$(sed -n 's/^\(export \)\{0,1\}NUCLEUS_LAUNCHD_PREFIX=//p' "$root/.env" | tail -1 | tr -d "\"'" | tr -d '[:space:]')"
     fi
-    if { [ -z "$prefix" ] || [ "$prefix" = dev.nucleus ]; } && ! { [ -e "$root/nucleus.toml" ] && grep -q instance "$root/nucleus.toml" 2>/dev/null; }; then
+    if { [ -z "$prefix" ] || [ "$prefix" = dev.nucleus ]; }; then
       _instance_live_defaults "$os"
       return 0
     fi
@@ -89,7 +89,7 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
     keys=$((keys + 1))
   done <<< "$out"
   [ "$keys" = 19 ] || { echo "instance names: incomplete answer ($keys of 19 names)" >&2; return 1; }
-  case "$INSTANCE_KIND" in test|live) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
+  case "$INSTANCE_KIND" in live|test) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
   if [ "$INSTANCE_PREFIX" = dev.nucleus ]; then INSTANCE_DEFAULT=1; else INSTANCE_DEFAULT=""; fi
   return 0
 }
@@ -158,9 +158,9 @@ check_other_kind_signer() {
       [ -n "$c" ] && [ "$c" != "$uid" ] && continue
     fi
     local what="the live instance's signer"
-    [ -n "$marker" ] && what="the signer of the test instance $marker"
+    [ -n "$marker" ] && what="the signer for prefix $marker"
     [ -r "$f" ] || what="$what (its configuration cannot be read)"
-    echo "refused: one signer per workspace OS user (P2-08): $what is installed at $d for this workspace user. Each instance, live or test, needs its own OS user: use a separate OS user for this instance, or remove that signer first." >&2
+    echo "refused: one signer per workspace OS user (P2-08): $what is installed at $d for this workspace user. Each signer needs its own OS user: use a separate OS user for this instance, or remove that signer first." >&2
     return 1
   done
   return 0
@@ -190,46 +190,6 @@ installed_for_this_instance() {
 # True when <path> is <folder> or inside it, after the deepest existing
 # ancestor of <path> is resolved (pwd -P); false for a <path> that is a
 # symbolic link itself.
-path_inside() {  # <path> <folder>
-  local p="$1" f="$2" up rest="" real
-  [ -L "$p" ] && return 1
-  f="$(cd "$f" 2>/dev/null && pwd -P)" || return 1
-  up="$p"
-  while [ ! -d "$up" ]; do rest="/$(basename "$up")$rest"; up="$(dirname "$up")"; done
-  real="$(cd "$up" && pwd -P)$rest"
-  case "$real" in "$f"|"$f"/*) return 0 ;; *) return 1 ;; esac
-}
-
-# P2-04: the installers that write a Claude settings file, a hook or a hook
-# configuration. In a test instance they write only into the instance's own
-# Claude folder, <workspace>/claude-config (the CLAUDE_CONFIG_DIR of its
-# sessions), and refuse any other destination; a script run from a checkout
-# of the other kind than the workspace it resolves is refused. Sets
-# INSTANCE_CLAUDE_HOME to that folder in a test instance, to "" otherwise.
-#   instance_claude_home <workspace> <checkout of the script>
-instance_claude_home() {
-  local ws="$1" checkout="$2" ws_kind
-  INSTANCE_CLAUDE_HOME=""
-  instance_names "$ws" "" --skip-user-launch-agents || return 1
-  ws_kind="$INSTANCE_KIND"
-  if [ -e "$checkout/nucleus.toml" ] && [ "$checkout" != "$ws" ]; then
-    instance_names "$checkout" "" --skip-user-launch-agents || return 1
-    if [ "$INSTANCE_KIND" != "$ws_kind" ]; then
-      echo "refused: this script's checkout $checkout is a $INSTANCE_KIND instance and the workspace $ws a $ws_kind one" >&2
-      return 1
-    fi
-    instance_names "$ws" "" --skip-user-launch-agents || return 1
-  fi
-  if [ "$ws_kind" = test ]; then
-    INSTANCE_CLAUDE_HOME="$ws/claude-config"
-    if [ -L "$INSTANCE_CLAUDE_HOME" ]; then
-      echo "refused: $INSTANCE_CLAUDE_HOME is a symbolic link" >&2
-      return 1
-    fi
-  fi
-  return 0
-}
-
 # A file root runs, copies or trusts (review H3, M7): prints its resolved
 # path (use that path, not the given one), or refuses with the reason. The
 # file and every folder above it up to / must be owned by root and not

@@ -4,7 +4,6 @@ import { importWorkspaceEnv } from "./workspace_env.js";
 import path from "node:path";
 import { resolvePersona } from "./persona.js";
 import { textsFrom } from "./texts.js";
-import { markedTest, readInstanceWhatsApp, type InstanceWhatsApp } from "./instance.js";
 
 /** Minimal TOML reader — supports tables (dotted names nest), arrays of
  * tables (`[[a.b]]`), scalars, single-line AND multi-line string arrays.
@@ -228,14 +227,7 @@ export interface Config {
   /** ADR-036: NUCLEUS_PUBLIC_URL, the dashboard's public address, for item
    *  links in issue-pipeline notices; null when unset. */
   publicUrl: string | null;
-  /** ADR-049 §6 step 2: `[instance] test = true` in nucleus.toml. The bot
-   *  defaults to no WhatsApp connection and writes outbound messages to a file
-   *  (instance.ts). */
-  testInstance: boolean;
-  /** S9: local scripted transport, allowed only in a marked test instance. */
-  fakeScript?:string;
-  /** Closed-by-default, explicit test-group transport (ADR-049 S14). */
-  testWhatsApp: InstanceWhatsApp;
+
 }
 
 export type { Config as default };
@@ -247,6 +239,9 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
   let parsed: Record<string, any> = {};
   if (fs.existsSync(tomlPath)) {
     parsed = parseToml(fs.readFileSync(tomlPath, "utf-8"));
+  }
+  if (parsed.instance !== undefined || parsed.whatsapp?.transport === "fake" || parsed.whatsapp?.fake_script !== undefined) {
+    console.warn("warning: ignoring the removed test copy settings in nucleus.toml");
   }
   const claude = parsed.claude ?? {};
   const diary = parsed.diary ?? { root: "memory/diaries" };
@@ -263,14 +258,6 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     ? path.join(process.env.HOME ?? "", rawVault.slice(2))
     : rawVault;
 
-  const testInstance=markedTest(workspaceRoot);
-  const testWhatsApp = readInstanceWhatsApp(workspaceRoot);
-  let fakeScript:string|undefined;
-  if(parsed.whatsapp?.transport==="fake"){
-    if(!testInstance)throw Error("the fake WhatsApp transport requires a test instance");
-    if(typeof parsed.whatsapp.fake_script!=="string"||!parsed.whatsapp.fake_script.trim())throw Error("[whatsapp] fake_script is required for fake transport");
-    fakeScript=path.resolve(workspaceRoot,parsed.whatsapp.fake_script);
-  }
   return {
     workspaceRoot,
     userName,
@@ -320,9 +307,6 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     publicUrl: process.env.NUCLEUS_PUBLIC_URL?.trim() || null,
     // The same decision as every other reader (instance.ts markedTest, TOML
     // 1.0 parsing, fail closed), not this file's minimal parser (review F1).
-    testInstance,
-    ...(fakeScript?{fakeScript}:{}),
-    testWhatsApp,
   };
 }
 

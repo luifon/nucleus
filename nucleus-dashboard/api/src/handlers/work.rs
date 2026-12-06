@@ -64,7 +64,6 @@ pub struct WorkState {
     pub interpreter: Arc<dyn Interpreter>,
     /// `[instance] test`: the work context enters the test-instance spawn
     /// guard.
-    pub test_instance: bool,
     /// Intake's model for the "new work" field (ADR-049 C12;
     /// `intake::model::SessionInterpreter` in production).
     pub intake_interpreter: Arc<dyn nucleus_core::intake::model::Interpreter>,
@@ -621,7 +620,7 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         return Err(WorkError::Conflict("work is disabled ([work] enabled = false)".into()));
     }
     let ws = &s.workspace_root;
-    let (tools, gh) = pipeline::work_tools(ws, &s.work, s.test_instance).map_err(WorkError::other)?;
+    let (tools, gh) = pipeline::work_tools(ws, &s.work).map_err(WorkError::other)?;
     Ok(Ctx {
         ws: ws.clone(),
         cfg: s.work.clone(),
@@ -640,7 +639,6 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         // runs in `nucleus work tick`.
         agents: Default::default(),
         merge_reviewer: None,
-        test_instance: s.test_instance,
         // The dashboard dispatches no run session: `nucleus work tick` does.
         usage_probe: Arc::new(nucleus_core::usage::guard::NoProbe),
         // No node clients: the dashboard's actions start `nucleus work
@@ -900,7 +898,6 @@ mod tests {
             tasks: Default::default(),
             public_url: None,
             interpreter: Arc::new(Rules::default()),
-            test_instance: false,
             intake_interpreter: Arc::new(NoIntake),
             gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })
@@ -955,7 +952,6 @@ mod tests {
                 tasks: base.tasks.clone(),
                 public_url: None,
                 interpreter: Arc::new(Rules::default()),
-                    test_instance: false,
                 intake_interpreter: Arc::new(NoIntake),
                 gate: Arc::new(crate::handlers::operator_gate::OperatorGate::new(cfg)),
             })
@@ -1067,7 +1063,6 @@ mod tests {
             tasks: Default::default(),
             public_url: None,
             interpreter,
-            test_instance: false,
             intake_interpreter: Arc::new(NoIntake),
             gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })

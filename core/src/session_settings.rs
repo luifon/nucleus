@@ -20,7 +20,7 @@ pub fn program() -> Option<PathBuf> {
 /// The root of the instance this process belongs to; `fallback` (the
 /// session's state root or folder) before the start gate ran.
 pub fn instance_root(fallback: &Path) -> PathBuf {
-    crate::instance::current().and_then(|c| c.root.clone()).unwrap_or_else(|| fallback.to_path_buf())
+    crate::instance::command_root().unwrap_or(fallback).to_path_buf()
 }
 
 /// The status line command.

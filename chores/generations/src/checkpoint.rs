@@ -54,10 +54,6 @@ struct Manifest {
 }
 
 pub fn user_files(root: &Path) -> Result<Vec<PathBuf>> {
-    if nucleus_core::instance::marked_test(root) {
-        // The isolated equivalents all live in the captured workspace.
-        return Ok(Vec::new());
-    }
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
     let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty())
         .map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
@@ -396,7 +392,7 @@ fn validate_live_links(root: &Path, external: &[PathBuf]) -> Result<()> {
 
 pub fn recheck(l: &Layout, request: &Request) -> Result<()> {
     #[cfg(target_os = "macos")]
-    check_tmux(nucleus_core::instance::marked_test(&l.root), &request.prefix, false)?;
+    check_tmux(&request.prefix, false)?;
     check_stopped_writers(&l.root, &request.external_stores, &request.user_files)
 }
 
@@ -829,17 +825,14 @@ fn open_files(root: &Path, external: &[PathBuf], user_files: &[PathBuf]) -> Resu
 }
 
 #[cfg(target_os = "macos")]
-fn check_tmux(test_instance: bool, prefix: &str, stop: bool) -> Result<()> {
+fn check_tmux(prefix: &str, stop: bool) -> Result<()> {
     use std::collections::BTreeMap;
-    if !test_instance && prefix != "dev.nucleus" {
+    if prefix != "dev.nucleus" {
         bail!("cannot determine the tmux namespace for an unmarked workspace with prefix {prefix}");
     }
     let tmux = || {
         let mut cmd = Command::new("tmux");
         cmd.env_remove("TMUX").env_remove("TMUX_PANE").env_remove("TMUX_TMPDIR");
-        if test_instance {
-            cmd.env("TMUX_TMPDIR", nucleus_core::instance::tmux_tmpdir(prefix));
-        }
         cmd
     };
     let out = match tmux().args(["list-panes", "-a", "-F", "#{session_id}\t#{session_name}\t#{pane_pid}\t#{pane_current_command}"]).output() {
@@ -857,7 +850,7 @@ fn check_tmux(test_instance: bool, prefix: &str, stop: bool) -> Result<()> {
         let fields: Vec<_> = line.splitn(4, '\t').collect();
         ensure!(fields.len() == 4, "unrecognized tmux pane record");
         let [id, name, pid, command] = fields.as_slice() else { unreachable!() };
-        if test_instance || *name == "nucleus" || name.starts_with("nucleus-") {
+        if *name == "nucleus" || name.starts_with("nucleus-") {
             sessions.entry(id.to_string()).or_default().push(format!("session {name}, pid {pid} {command}"));
         }
     }
@@ -884,7 +877,6 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     );
     let checkpoint = location(&l.root, checkpoint)?;
     let parent = checkpoint.parent().unwrap();
-    let test_instance = nucleus_core::instance::marked_test(&l.root);
     for path in user_files {
         check_destination(path)?;
         if path.is_dir() {
@@ -897,7 +889,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     check_capture_space(l, request, &generations.join("generations"), recovery, user_files)?;
     #[cfg(target_os = "macos")]
     if recovery.is_some() {
-        check_tmux(test_instance, prefix, *stop_tmux)?;
+        check_tmux(prefix, *stop_tmux)?;
     }
     #[cfg(not(target_os = "macos"))]
     let _ = stop_tmux;
@@ -906,7 +898,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     std::thread::sleep(Duration::from_secs(2));
     #[cfg(target_os = "macos")]
     if recovery.is_some() {
-        check_tmux(test_instance, prefix, false)?;
+        check_tmux(prefix, false)?;
     }
     check_stopped_writers(&l.root, external_stores, user_files)?;
     validate_live_links(&l.root, external_stores)?;
@@ -965,7 +957,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
         contents_sha256: Some(contents_sha256),
         user_files: user_files.clone(),
         recovery_sha256,
-        test_instance,
+        test_instance: false,
         disabled_overrides: if recovery.is_some() {
             #[cfg(target_os = "macos")]
             { crate::deps::macos::LaunchdServices::disabled_overrides(prefix)? }
@@ -988,7 +980,7 @@ pub fn capture(l: &Layout, request: &Request, loaded: &[String], generations: &P
     }
     #[cfg(target_os = "macos")]
     if recovery.is_some() {
-        check_tmux(test_instance, prefix, false)?;
+        check_tmux(prefix, false)?;
     }
     check_stopped_writers(&l.root, external_stores, &manifest.user_files)?;
     ensure!(source_stamps(&l.root, external_stores, &manifest.user_files)? == before,
@@ -1177,7 +1169,7 @@ fn restore(
 
     #[cfg(target_os = "macos")]
     if manifest.recovery_sha256.is_some() {
-        check_tmux(manifest.test_instance, prefix, stop_tmux)?;
+        check_tmux(prefix, stop_tmux)?;
     }
     #[cfg(not(target_os = "macos"))]
     let _ = stop_tmux;
@@ -1186,7 +1178,7 @@ fn restore(
     std::thread::sleep(Duration::from_secs(2));
     #[cfg(target_os = "macos")]
     if manifest.recovery_sha256.is_some() {
-        check_tmux(manifest.test_instance, prefix, false)?;
+        check_tmux(prefix, false)?;
     }
     check_stopped_writers(&l.root, paths, &manifest.user_files)?;
 

@@ -144,7 +144,11 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        Self::parse(&text)
+        let config = Self::parse(&text)?;
+        if config.instance != InstanceKind::Live {
+            return Err("test-copy decider mode was removed".into());
+        }
+        Ok(config)
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {

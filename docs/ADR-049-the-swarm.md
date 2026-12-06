@@ -450,34 +450,9 @@ own sessions are never held back.
 - No person reviews a change before a merge. The three gates of §3.5 and the
   generation install carry that weight.
 
-## 6. Build order
+## 6. Test copy
 
-Nothing is installed on the live system before step 5.
-
-1. The network watchdog on the homelab (§2.8), with its own acceptance test.
-2. A test instance of this branch on the homelab: its own folder and settings,
-   a copy of the live databases taken once, and no real outward action
-   (messages go to a file; mail, GitHub, backups, the vault and DNS are off or
-   point at scratch targets). Its checks, fixed in advance: the units install
-   and start from the job manifest; a reminder fires; a reminder that starts a
-   session works; the dashboard loads; a backup and a restore into a scratch
-   folder work; the node daemon gives a task to the Mac and gets the result;
-   the delete guard lists a deletion and checks its token on retry. The operator decides from a report
-   that the list is passed.
-3. The capacity half (§3, §4) on the test instance.
-4. The takeover (§2) on the test instance. Automated runs use a fake WhatsApp
-   endpoint. The acceptance test uses a muted group with the operator's real
-   number: remove the primary's network, see the takeover, send a message,
-   bring the primary back, see the reconciliation and the return, with no
-   outage and at most one notice. It must pass three times in a row.
-5. The live move: the homelab becomes primary and the Mac a worker.
-
-Each work package gets one review and one fix round. After that the acceptance
-test decides, not another review.
-
-Later, each as its own project: repairs with root actions, automatic rollouts
-across nodes, a join procedure for a new node, a computed usage reserve, the
-cleanup of build folders, a second decider, a harness of Nucleus's own.
+On 2026-12-06 the operator decided to remove the test-copy mode. Nucleus ignores legacy `[instance]` settings with a warning. The incomplete-swarm interlock applies to every installation.
 
 ## 7. Open facts at the time of writing
 

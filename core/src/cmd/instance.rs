@@ -120,29 +120,12 @@ fn settings_refused(e: &anyhow::Error) -> String {
 pub fn names_lines(
     root: &std::path::Path,
     os: crate::instance_names::Os,
-    sysroot: &std::path::Path,
-    home: &std::path::Path,
-    skip_user_launch_agents: bool,
+    _sysroot: &std::path::Path,
+    _home: &std::path::Path,
+    _skip_user_launch_agents: bool,
 ) -> std::result::Result<String, String> {
     use crate::instance_names as n;
-    let test = crate::instance::marked_test(root);
     let prefix = crate::instance::instance_prefix(root).filter(|p| p != n::DEFAULT_PREFIX);
-    if test {
-        if let Some(why) = n::test_prefix_problem(prefix.as_deref()) {
-            return Err(format!("{} is a test instance: {why}", root.display()));
-        }
-        let names = n::names_for(prefix.as_deref(), os);
-        let machine = n::RealMachine { root: sysroot.to_path_buf() };
-        let found = if skip_user_launch_agents {
-            n::machine_collisions_scoped(&names, &machine, home, false)
-        } else {
-            n::machine_collisions(&names, &machine, home)
-        };
-        if !found.is_empty() {
-            return Err(format!("these names exist and are not this instance's: {}", found.join("; ")));
-        }
-        return Ok(names.shell_lines("test"));
-    }
     if let Some(p) = prefix.as_deref() {
         if let Some(why) = n::pattern_problem(p) {
             return Err(why);
@@ -156,9 +139,9 @@ mod settings_tests {
     /// ADR-049 C2: a refused table of models is reported by its rule.
     #[test]
     fn a_refused_table_is_reported_with_its_rule() {
-        let table: crate::models::ModelsConfig = toml::from_str("[[level]]\nlevel = \"hard\"\nuse = [{ provider = \"p\" }]\n").unwrap();
+        let table: crate::models::ModelsConfig = toml::from_str("[[provider]]\nname = \"p\"\nrunner = \"unknown\"\n").unwrap();
         let e = anyhow::Error::new(table.validate().unwrap_err()).context("loading nucleus.toml");
         let line = super::settings_refused(&e);
-        assert!(line.starts_with("Settings refused: nucleus.toml does not load: loading nucleus.toml: models-level-missing:"), "{line}");
+        assert!(line.starts_with("Settings refused: nucleus.toml does not load: loading nucleus.toml: models-runner-unknown:"), "{line}");
     }
 }

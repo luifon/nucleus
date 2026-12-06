@@ -1063,27 +1063,6 @@ assert_not_contains "$OUT" "sh -c sed"
 # ── package 2 fix round ────────────────────────────────────────────────────
 mark_test() { printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; }
 
-test_case "P2-01: a test instance's install refuses a missing, default or unsafe prefix before any root step"
-new_box
-mark_test
-mkdir -p "$R/memory"
-for pfx in "" dev.nucleus dev DEV.NUCLEUS n.uc.leus "../escape" "test';id;#" "a b" "-x"; do
-  printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=%s\n' "$R" "$pfx" > "$R/.env"
-  EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
-  assert_eq "$RC" 2 "signer, prefix [$pfx]"
-  assert_not_contains "$OUT" "+ sudo"
-  run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
-  assert_eq "$RC" 2 "node binary, prefix [$pfx]"
-  assert_not_contains "$OUT" "+ sudo"
-  run tools/systemd/install.sh --dry-run
-  [ "$RC" != 0 ] || fail_test "systemd, prefix [$pfx] was accepted"
-done
-[ -e "$BOX/sys" ] && [ -n "$(find "$BOX/sys" -mindepth 1 2>/dev/null)" ] && fail_test "something was written under the system root"
-printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
-assert_eq "$RC" 0
-assert_contains "$OUT" "signer user:      test-copy-signer"
-
 test_case "P2-02: the root installers refuse a destination that is a symbolic link or a folder of another install"
 new_box
 mark_test
@@ -1128,53 +1107,6 @@ mark_test
 printf 'NUCLEUS_LAUNCHD_PREFIX=dev\n' > "$R/.env"
 run tools/launchd/install.sh --uninstall
 assert_eq "$RC" 2
-
-test_case "test instance delete-guard hook uses its installed config and token state"
-new_box
-mark_test
-printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-mkdir -p "$R/tools/hooks" "$H/.config/nucleus"
-cp "$REAL_REPO/tools/hooks/"{install-delete-guard.sh,delete-guard.sh} "$R/tools/hooks/"
-cp -R "$REAL_REPO/tools/lib" "$R/tools/lib"
-printf 'live fixture\n' > "$H/.config/nucleus/delete-guard.toml"
-cat > "$B/guard" <<'EOF'
-#!/bin/bash
-cat "${NUCLEUS_DELETE_GUARD_CONFIG:-$HOME/.config/nucleus/delete-guard.toml}"
-printf 'state: %s\n' "${NUCLEUS_DELETE_GUARD_STATE:-unset}"
-EOF
-chmod +x "$B/guard"
-EXTRA_ENV="PATH=$B:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" run tools/hooks/install-delete-guard.sh --nucleus-root "$R" --binary "$B/guard"
-assert_eq "$RC" 0 "$OUT"
-installed_cmd="$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$R/claude-config/settings.json")"
-OUT="$(HOME="$H" NUCLEUS_DELETE_GUARD_CONFIG="$H/.config/nucleus/delete-guard.toml" NUCLEUS_DELETE_GUARD_STATE="$H/state" bash -c "$installed_cmd")"
-assert_eq "$?" 0 "$OUT"
-assert_contains "$OUT" "state: $R/claude-config/delete-guard-state"
-assert_not_contains "$OUT" "live fixture"
-OUT="$(HOME="$H" "$R/claude-config/hooks/delete-guard.sh")"
-assert_eq "$?" 0 "$OUT"
-assert_contains "$OUT" "state: $R/claude-config/delete-guard-state"
-assert_not_contains "$OUT" "live fixture"
-assert_eq "$(cat "$H/.config/nucleus/delete-guard.toml")" "live fixture"
-mv "$R/claude-config/hooks/delete-guard" "$BOX/guard"
-ln -s "$H/.config/nucleus" "$R/claude-config/hooks/delete-guard"
-EXTRA_ENV="PATH=$B:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" run tools/hooks/install-delete-guard.sh --nucleus-root "$R" --binary "$B/guard"
-assert_eq "$RC" 1 "$OUT"
-assert_contains "$OUT" "test guard destination is a symbolic link"
-assert_eq "$(ls "$H/.config/nucleus")" "delete-guard.toml"
-
-test_case "P2-05: the secret guard of a test instance reads its own skill trees, not the OS user's"
-new_box
-mark_test
-mkdir -p "$H/.claude/skills/liveprivname" "$R/claude-config/skills/ownprivname"
-printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-cp "$REAL_REPO/tools/check-secrets.sh" "$R/tools/check-secrets.sh"
-guard() { (cd "$R" && printf '%s\n' "$1" | env -i HOME="$H" PATH="$B:/usr/bin:/bin" NUCLEUS_BIN="$B/nucleus" NUCLEUS_TEST_REAL_BIN="$NUCLEUS_TEST_REAL_BIN" bash "$R/tools/check-secrets.sh" >/dev/null 2>&1); }
-guard "mentions ownprivname here"; [ "$?" != 0 ] || fail_test "the instance's own private skill name is not blocked"
-guard "mentions liveprivname here"; assert_eq "$?" 0 "the OS user's skill names are not read"
-
-# P2-06 (the skill-use hook of a test worktree uses its own workspace) is
-# tested in tools/tests/test-skill-use-hook.sh since the record of skill use
-# replaced the frontmatter stamp (ADR-049 §4.4).
 
 test_case "prefixed signer apply can resume after every interrupted root step"
 for os in Linux Darwin; do
@@ -1322,20 +1254,6 @@ for os in Linux Darwin; do
   esac
   [ "$OUT" = "$(cat "$GOLDEN/$g")" ] || fail_test "$os manifest differs from $g: $(diff <(cat "$GOLDEN/$g") <(printf '%s\n' "$OUT") | head -5)"
 done
-
-test_case "a test instance's Claude folder is ignored by git, and a force-staged login file is refused by the secret guard"
-new_box
-g="$BOX/gitrepo"
-mkdir -p "$g/tools" "$g/claude-config"
-cp "$REAL_REPO/.gitignore" "$g/.gitignore"
-cp "$REAL_REPO/tools/check-secrets.sh" "$g/tools/check-secrets.sh"
-git -C "$g" init -q && git -C "$g" add .gitignore tools && git -C "$g" -c user.name=t -c user.email=t@example.invalid commit -q -m init
-printf '{"claudeAiOauth":{"accessToken":"x"}}\n' > "$g/claude-config/.credentials.json"
-assert_eq "$(git -C "$g" status --porcelain)" ""
-git -C "$g" add -f claude-config/.credentials.json
-OUT="$(cd "$g" && git diff --cached --no-color | env -i HOME="$H" PATH=/usr/bin:/bin bash tools/check-secrets.sh 2>&1)"; RC=$?
-assert_eq "$RC" 2
-assert_contains "$OUT" "claude-config/.credentials.json"
 
 test_case "systemd check fails a disabled job and daily recycle keeps it paused"
 new_box

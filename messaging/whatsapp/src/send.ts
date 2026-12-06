@@ -19,14 +19,14 @@ import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
-import { enterInstance, exitIfTestInstance, whatsappAuthDir, requireInstanceCheck } from "./instance.js";
+import { enterInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
 import { SentMessageStore } from "./sent_store.js";
 import path from "node:path";
 import { findNucleusBin, loadConfig } from "./config.js";
 import { refuseUnlessAllowed } from "./caller_guard.js";
-import { enqueueRefusal, GroupAllowlist, isOperatorDm, resolveTarget, sendToAllowedTarget, testGroupSocketOptions } from "./target_policy.js";
+import { enqueueRefusal, GroupAllowlist, isOperatorDm, resolveTarget, sendToAllowedTarget } from "./target_policy.js";
 import { enterScriptGate, requirePermit } from "./swarm_gate.js";
 import { withTimeout } from "./outbound_drain.js";
 
@@ -54,29 +54,26 @@ async function main() {
     process.exit(2);
   }
   // `dm` is the operator's DM (the first WHATSAPP_ALLOWED_DM_JIDS entry).
-  const target = args[0] === "dm" && config.testWhatsApp.mode !== "group" ? ([...config.allowedDmSenders][0] ?? "") : args[0];
+  const target = args[0] === "dm" ? ([...config.allowedDmSenders][0] ?? "") : args[0];
   const message = args.slice(1).join(" ");
   // Only the operator's DM or a configured group, whoever the caller is. A
   // group JID that is not configured by JID may still be a configured group
   // by name: that is decided from the group list once connected.
-  const early = config.testWhatsApp.mode === "group" ? enqueueRefusal(target, config) : target.endsWith("@g.us") ? null : enqueueRefusal(target, config);
+  const early = target.endsWith("@g.us") ? null : enqueueRefusal(target, config);
   if (early) refuseTarget(target, early);
   // Direct sends are for the operator's own terminal only (ADR-033).
   refuseUnlessAllowed("send", "send", config.dbPath);
 
   exitWhileGateClosed(workspaceRoot, "send");
   // ADR-049 §6 step 2: file is the default; S14 allows one confirmed group.
-  if (config.testWhatsApp.mode === "group") requireInstanceCheck(true, config.nucleusBin, workspaceRoot);
-  else exitIfTestInstance(instance, "send");
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.
   await enterScriptGate("send", workspaceRoot, findNucleusBin(workspaceRoot));
-  const authDir = whatsappAuthDir(workspaceRoot, config.testWhatsApp);
+  const authDir = path.join(workspaceRoot, "messaging", "whatsapp", "auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), maxAgeMs: config.link.waVersionMaxAgeMs, log });
 
   const sock = await wa.openScriptSocket({
-    ...testGroupSocketOptions(config),
     version,
     auth: {
       creds: state.creds,
@@ -94,7 +91,7 @@ async function main() {
       const { connection } = update;
       if (connection === "open") {
         try {
-          const groups = config.testWhatsApp.mode === "group" || isOperatorDm(target, config)
+          const groups = isOperatorDm(target, config)
             ? new GroupAllowlist(config)
             : new GroupAllowlist(
                 config,

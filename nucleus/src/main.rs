@@ -212,17 +212,7 @@ async fn run_main() -> Result<()> {
             }
         }
     }
-    // ADR-049 §6 step 2: every command but a few read-only ones resolves its
-    // workspace root here; a mix of a test and a live root is refused, and in
-    // a test instance the command runs only when `nucleus instance check`
-    // passes (core/src/instance.rs start_gate).
-    if let Err(e) = nucleus_core::instance::start_gate(&name, &argv[1..]) {
-        if status_line {
-            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
-            std::process::exit(0);
-        }
-        return Err(e);
-    }
+    nucleus_core::instance::configure_root(&argv[1..])?;
     // ADR-049 S4b (ruling D-S4.1): on a worker, a command of a family that
     // writes a shared database runs on the replica (reading), is forwarded
     // to the primary (its output and exit status come back), or stays

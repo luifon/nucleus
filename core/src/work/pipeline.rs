@@ -89,10 +89,6 @@ pub struct Ctx {
     /// A merge by code needs its review of the exact integration commit;
     /// `None` (not recorded or changed): no run is merged.
     pub merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>>,
-    /// `[instance] test`: this process entered the test-instance spawn guard
-    /// ([`super::tools::TestInstanceGuard`]); the tick reads no GitHub source
-    /// and only runs `nucleus work start` created are stepped.
-    pub test_instance: bool,
     /// The nodes an item's clone and builder may be placed on (ADR-049 P8).
     /// Disabled (the default): every item builds on the control plane.
     pub nodes: NodeAccess,
@@ -136,38 +132,15 @@ impl NodeAccess {
     }
 }
 
-/// The pinned tools and the gh client of a work context. In a test instance
-/// the process first enters the spawn guard: every repository's remote must
-/// be a scratch repository inside the workspace root, gh is never started,
-/// and git talks only to those remotes and the work clones folder.
-pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(super::tools::ToolPins, Arc<dyn GhRunner>)> {
-    if test_instance {
-        let mut remotes = Vec::new();
-        for r in &work.repos {
-            let url = work.github.remote_url.replace("{repo}", &r.repo);
-            if !crate::instance::scratch_repository(ws, &url) {
-                bail!("work cannot start in a test instance: the remote of {} is not a scratch repository inside the workspace root", r.repo);
-            }
-            let real = crate::instance::resolve(Path::new(&url)).context("resolving a scratch remote")?;
-            let git = super::tools::git_pin()?;
-            if let Err(why) = super::tools::verify_local_remote(git, &real, ws) {
-                bail!("work cannot start in a test instance: the scratch remote of {}: {why}", r.repo);
-            }
-            remotes.push(real);
-        }
-        let clones = work.clones_dir_path();
-        std::fs::create_dir_all(&clones).with_context(|| format!("creating {}", clones.display()))?;
-        let clones_dir = crate::instance::resolve(&clones).context("resolving the work clones folder")?;
-        let workspace_root = crate::instance::resolve(ws).context("resolving the workspace root")?;
-        super::tools::enter_test_instance(super::tools::TestInstanceGuard { remotes, clones_dir, workspace_root })?;
-    }
+/// The pinned tools and the gh client of a work context.
+pub fn work_tools(ws: &Path, work: &WorkConfig) -> Result<(super::tools::ToolPins, Arc<dyn GhRunner>)> {
     // With the pipeline off no gh client exists at all, whether or not gh is
     // installed (review P2-01): nothing of the pipeline runs then.
     if !work.enabled {
         super::tools::git_pin()?;
         return Ok((super::tools::ToolPins { gh: None }, Arc::new(github::NoGh)));
     }
-    let need_gh = !test_instance && !work.repos.is_empty();
+    let need_gh = !work.repos.is_empty();
     let tools = super::tools::ToolPins::pin(&work.github.gh_bin, need_gh)?;
     let gh: Arc<dyn GhRunner> = match &tools.gh {
         Some(pin) => Arc::new(github::GhCli { pin: pin.clone(), gate_root: ws.to_path_buf() }),
@@ -187,7 +160,7 @@ impl Ctx {
     /// The production context: the configured `gh`, detached workers.
     pub async fn open(ws: &Path, settings: &Settings) -> Result<Ctx> {
         // Pinned first, before this process reads anything a worker wrote.
-        let (tools, gh) = work_tools(ws, &settings.work, settings.instance.test)?;
+        let (tools, gh) = work_tools(ws, &settings.work)?;
         // The folders git never runs in (ADR-049 P10).
         register_live_folders(ws, &settings.generations.dir_path(ws), &settings.work);
         let merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>> = match crate::skill_learner::open(ws).await {
@@ -218,7 +191,6 @@ impl Ctx {
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
             agents: settings.agents.clone(),
-            test_instance: settings.instance.test,
             nodes: NodeAccess::from_settings(settings),
             usage_probe: Arc::new(crate::usage::guard::SessionProbe { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
         })
@@ -372,7 +344,7 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         ends(why);
         return Ok(r);
     }
-    let poll_lock = if ctx.test_instance { None } else { try_lock(&ctx.ws, "poll")? };
+    let poll_lock = try_lock(&ctx.ws, "poll")?;
     if let Some(_l) = poll_lock {
         poll_sources(ctx, force_poll, &mut r).await;
         if let Err(e) = admit_events(ctx, &mut r).await {
@@ -448,9 +420,6 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         // state's step, a few times at most. A test instance steps no
         // issue run (one from a copied database needs GitHub).
         let first = store::run(&ctx.db, id).await?;
-        if ctx.test_instance && store::event(&ctx.db, first.event_id).await?.source == "github" {
-            continue;
-        }
         // A finished run's items are reconciled first (review P5-04).
         if first.run_state().is_some_and(|s| s.is_terminal()) {
             if let Err(e) = run::reconcile_finished(ctx, &first).await {

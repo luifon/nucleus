@@ -2,23 +2,6 @@
 # anything that uniquely identifies a user, channel, account, or path lives
 # in `.env` (gitignored). See `.env.example`.
 
-# A test instance (ADR-049 §6 step 2): a second, complete instance on another
-# machine with a copy of the live databases, which defaults to acting on nothing real.
-# With `test = true` by default: the WhatsApp bot opens no connection and writes each
-# outbound message to memory/whatsapp-outbound.jsonl; every session starts
-# with the Claude account's connector tools disallowed; and every
-# long-running entry point (bot, dashboard, ticks, node daemon) refuses to
-# start unless `nucleus instance check` passes (every outward action off,
-# NUCLEUS_TIER2_DIR and [obsidian] vault_path inside NUCLEUS_WORKSPACE_ROOT).
-# Leave it out (or false) on the live instance.
-# [instance]
-# test = true
-# The S14 acceptance-only exception connects a separate test device and sends
-# only to NUCLEUS_TEST_WHATSAPP_GROUP_JID in this instance's own .env. The
-# WhatsApp check row is ON for that one confirmed group; all other checks apply.
-# whatsapp_transport = "group"
-# allow_real_whatsapp_to_test_group = true
-
 [claude]
 binary = "claude"
 # auto = per-call classifier (recommended). Other choices:
@@ -104,8 +87,7 @@ claude_code_fallback = "claude-opus-4-8"
 # or { url, format, prefix }. format: "json" (an array of ids, or an object
 # whose data/models array holds ids or objects with id), "lines" (one id per
 # line) or "markdown-code" (inline code spans that start with prefix; the
-# public model pages list ids that way). Only https on a live instance, only
-# localhost on a test instance; no key or account value is ever sent. Pages
+# public model pages list ids that way). Only HTTPS URLs are accepted. Pages
 # read 2026-11-19 (both answer without a key):
 #   claude-code: https://platform.claude.com/docs/en/models/overview.md, prefix "claude-"
 #   codex:       https://learn.chatgpt.com/docs/models.md, prefix "gpt-"

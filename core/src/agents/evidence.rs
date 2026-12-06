@@ -141,7 +141,7 @@ pub fn operator_turns(transcript: &str) -> Vec<String> {
 /// engineer have their own).
 fn find_transcript(session_id: &str) -> Option<PathBuf> {
     // `~/.claude/projects`, or a test instance's own (ADR-049 package 2).
-    let root = crate::instance::claude_home_of_this_process().join("projects");
+    let root = crate::instance::claude_home().join("projects");
     for d in std::fs::read_dir(root).ok()?.flatten() {
         let p = d.path().join(format!("{session_id}.jsonl"));
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {

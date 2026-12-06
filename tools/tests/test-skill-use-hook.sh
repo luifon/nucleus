@@ -124,7 +124,7 @@ pid="$(cat "$WS/recorder.pid" 2>/dev/null)"
 [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && { fail "the recorder still runs"; kill -9 "$pid"; }
 log_is "$WS" timeout
 
-case_ "a live worktree records in its main checkout; a test-instance worktree in itself"
+case_ "a linked worktree records in its main checkout"
 MAIN="$SCRATCH/main"; WT="$SCRATCH/wt"
 make_ws "$MAIN" ok
 git init -q "$MAIN" && git -C "$MAIN" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
@@ -133,12 +133,6 @@ make_ws "$WT" ok
 hook "$WT" "$PAYLOAD"
 [ -e "$MAIN/recorder.log" ] || fail "a live worktree did not use the main checkout's recorder"
 [ -e "$WT/recorder.log" ] && fail "a live worktree used its own recorder"
-rm -f "$MAIN/recorder.log"
-printf '[instance]\ntest = true\n' > "$WT/nucleus.toml"
-hook "$WT" "$PAYLOAD"
-[ -e "$WT/recorder.log" ] || fail "a test worktree did not use its own recorder"
-[ -e "$MAIN/recorder.log" ] && fail "a test worktree used the main checkout's recorder"
-
 case_ "the --settings entry (--workspace) records in the named workspace from any folder; the project entry does nothing in a Nucleus session (C4)"
 WS="$SCRATCH/ws-named"; make_ws "$WS" ok
 OTHER="$SCRATCH/clone"; mkdir -p "$OTHER"

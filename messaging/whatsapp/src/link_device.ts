@@ -10,7 +10,7 @@ import * as wa from "./wa_socket.js";
 import { enterScriptGate, binaryClock, permit, readSettings } from "./swarm_gate.js";
 import { findNucleusBin } from "./config.js";
 import { clearDeviceUnlinked, deviceDirectory } from "./device_guard.js";
-import { enterInstance, exitIfTestInstance } from "./instance.js";
+import { enterInstance } from "./instance.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
@@ -18,7 +18,7 @@ import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 export async function linkDevice(workspace:string):Promise<void> {
   installConsoleKeyFilter();
   const instance=enterInstance("whatsapp-link",workspace);const ws=instance.root;
-  exitWhileGateClosed(ws,"whatsapp-link");exitIfTestInstance(instance,"whatsapp-link");
+  exitWhileGateClosed(ws,"whatsapp-link");
   const settings=readSettings(ws);if(!settings)throw Error("the [swarm] settings cannot be read");
   const bin=findNucleusBin(ws);await enterScriptGate("whatsapp-link",ws,bin,settings.whatsappLinkTimeoutMs);
   let live:Awaited<ReturnType<typeof wa.openSocket>>|null=null;

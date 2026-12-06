@@ -13,18 +13,9 @@
 // evades caller detection (caller_guard.ts) still cannot reach another chat.
 
 import { normalizeSenderId } from "./config.js";
-import { prefixProblem, validTestGroupJid, type InstanceWhatsApp } from "./instance.js";
 
-/** The configuration the policy reads (a subset of Config). */
-export interface TestGroupConfig {
-  testInstance?: boolean;
-  testWhatsApp?: InstanceWhatsApp;
-  operatorId?: string | null;
-  operatorLids?: ReadonlySet<string>;
-  allowedDmSenders?: ReadonlySet<string>;
-}
-
-export interface TargetConfig extends TestGroupConfig {
+/** The configuration the policy reads. */
+export interface TargetConfig {
   allowedDmSenders: ReadonlySet<string>;
   /** The operator's LIDs (WHATSAPP_OPERATOR_LIDS, and in the bot also the
    *  LIDs its mapping resolved to the operator): sendable `@lid` DMs. */
@@ -35,78 +26,14 @@ export interface TargetConfig extends TestGroupConfig {
   brainDumpGroupNames: readonly string[];
 }
 
-/** The single test-group redirect. A DM is only the primary operator's
- *  phone or one of his known LIDs, never another allowed contact. */
-export function redirectTestTarget(target: string, config: TestGroupConfig): string | null {
-  const g = config.testWhatsApp;
-  if (!config.testInstance || g?.mode !== "group" || g.confirmed !== true ||
-      !validTestGroupJid(g.group) || prefixProblem(g.instanceName) !== null) return null;
-  if (target === "dm" || target === g.group) return g.group;
-  if (target.endsWith("@g.us")) return null;
-  if (!target.endsWith("@lid") && !target.endsWith("@s.whatsapp.net") && !/^\d{1,20}$/.test(target)) return null;
-  const digits = normalizeSenderId(target);
-  if (target.endsWith("@lid")) return digits && config.operatorLids?.has(digits) ? g.group : null;
-  const operator = config.operatorId ?? config.allowedDmSenders?.values().next().value;
-  return digits && digits === operator ? g.group : null;
-}
-
-/** Prefix every visible outgoing message in the one test group. Every
- *  currently supported drain kind is text, image or document with caption. */
-export function prepareTestGroupSend<T extends object>(target: string, content: T, config: TestGroupConfig): { jid: string; content: T } {
-  if (config.testWhatsApp?.mode !== "group") return { jid: target, content };
-  const jid = redirectTestTarget(target, config);
-  if (!jid) throw new Error("test group transport refused this target");
-  const prefix = `[Nucleus test ${config.testWhatsApp.instanceName}] `;
-  const body = content as Record<string, unknown>;
-  if (typeof body.text === "string") return { jid, content: { ...content, text: prefix + body.text } };
-  if ("image" in body || "document" in body || "video" in body) {
-    return { jid, content: { ...content, caption: prefix + (typeof body.caption === "string" ? body.caption : "") } };
-  }
-  throw new Error("test group transport requires visibly labelled text or media");
-}
-
-/** Direct sends use the same resolution and prefix as the drain; a fake
- *  send function can exercise this boundary without opening a socket. */
+/** Resolve the target before making a direct send. */
 export async function sendToAllowedTarget<T extends object, R>(
   target: string, content: T, config: TargetConfig, groups: GroupAllowlist,
   send: (jid: string, content: T) => Promise<R>,
 ): Promise<R> {
   const jid = resolveTarget(target, config, groups);
   if (!jid) throw new Error("target policy refused this target");
-  const prepared = prepareTestGroupSend(jid, content, config);
-  return send(prepared.jid, prepared.content);
-}
-
-/** Drop foreign chats before lookup, logging or durable input storage.
- *  All instances' code-owned prefixes are ignored to prevent self/cross-
- *  device reply loops when test devices share the operator's account. */
-export function acceptsInboundTarget(config: TestGroupConfig, jid: string | null | undefined, text = ""): boolean {
-  if (config.testWhatsApp?.mode === "group") {
-    return !!jid && jid === redirectTestTarget("dm", config) && !/^\[Nucleus test [A-Za-z0-9.-]+\] /.test(text);
-  }
-  return !config.testInstance;
-}
-
-/** The socket drops foreign chat stanzas before message decoding. The
- *  application guard still filters labelled echoes before any storage. */
-export function testGroupSocketOptions(config: TestGroupConfig): { shouldIgnoreJid?: (jid: string) => boolean } {
-  return config.testWhatsApp?.mode === "group"
-    ? { shouldIgnoreJid: (jid) => !acceptsInboundTarget(config, jid) }
-    : {};
-}
-
-/** Retry content must belong to the requested chat. In group mode only
- *  visibly labelled output from a test device can be re-encrypted. */
-export function acceptsRetryTarget(config: TestGroupConfig, requested: string | null | undefined, stored: string, text: string): boolean {
-  if (config.testWhatsApp?.mode !== "group") return !config.testInstance;
-  return !!requested && requested === redirectTestTarget("dm", config) && stored === requested &&
-    /^\[Nucleus test [A-Za-z0-9.-]+\] /.test(text);
-}
-
-/** Linked test devices share the operator's account: his own group input
- *  is fromMe too. Only the selected group can use that exception. */
-export function isTestGroupSelfMessage(config: TestGroupConfig, jid: string | null | undefined, fromMe: boolean | null | undefined, text = ""): boolean {
-  return config.testWhatsApp?.mode === "group" && fromMe === true && acceptsInboundTarget(config, jid, text);
+  return send(jid, content);
 }
 
 /** A group the paired account participates in. */
@@ -125,11 +52,6 @@ export class GroupAllowlist {
   readonly byName = new Map<string, string>();
 
   constructor(config: TargetConfig, groups: readonly GroupInfo[] = []) {
-    if (config.testWhatsApp?.mode === "group") {
-      const group = redirectTestTarget("dm", config);
-      if (group) this.roles.set(group, "whatsapp-group");
-      return;
-    }
     for (const jid of config.allowedChatIds) this.roles.set(jid, "whatsapp-group");
     for (const jid of config.brainDumpChatIds) this.roles.set(jid, "braindump");
     const wantGroup = new Set(config.allowedGroupNames.map((n) => n.toLowerCase()));
@@ -216,12 +138,6 @@ export async function resolveQueuedTarget(input: {
   onStaleLid?: (lid: string, to: string) => void;
 }): Promise<string | null> {
   const { target, config, groups } = input;
-  if (config.testWhatsApp?.mode === "group") {
-    const direct = redirectTestTarget(target, config);
-    if (direct) return direct;
-    if (target.endsWith("@lid") && await input.isOperator(target)) return redirectTestTarget("dm", config);
-    return null;
-  }
   const phone = () => (input.operatorPhone ? resolveTarget(input.operatorPhone, config, groups) : null);
   const stale = (lid: string): string | null => {
     const to = phone();
@@ -269,7 +185,6 @@ export function resolveTarget(
   groups: GroupAllowlist,
   operatorDm: () => string | null = () => null,
 ): string | null {
-  if (config.testWhatsApp?.mode === "group") return redirectTestTarget(target, config);
   if (target === "dm") {
     const chat = operatorDm();
     return chat && chat !== "dm" ? resolveTarget(chat, config, groups) : null;
@@ -288,9 +203,6 @@ export function resolveTarget(
  *  group JID, or a configured group name. The drain resolves it again.
  *  Returns the refusal reason, or null. Pure. */
 export function enqueueRefusal(target: string, config: TargetConfig): string | null {
-  if (config.testWhatsApp?.mode === "group") {
-    return redirectTestTarget(target, config) ? null : "test group mode permits only the operator's DM and its one group";
-  }
   if (target === "dm" || isOperatorDm(target, config)) return null;
   if (target.endsWith("@g.us")) {
     return config.allowedChatIds.includes(target) || config.brainDumpChatIds.includes(target)

@@ -149,7 +149,6 @@ export function readSettings(ws: string): SwarmSettings | null {
   }
   const sw = (parsed.swarm ?? {}) as Record<string, unknown>;
   const nodes = (parsed.nodes ?? {}) as Record<string, unknown>;
-  const inst = (parsed.instance ?? {}) as Record<string, unknown>;
   const dur = (k: string, d: string): number | null => parseDuration(typeof sw[k] === "string" ? (sw[k] as string) : d);
   const values = {
     sendMarginMs: dur("send_margin", "5s"),
@@ -172,7 +171,7 @@ export function readSettings(ws: string): SwarmSettings | null {
     enabled: sw.enabled === true,
     deciderKey: typeof sw.decider_key === "string" ? sw.decider_key : "",
     node: typeof nodes.name === "string" ? nodes.name : "local",
-    test: inst.test === true,
+    test: false,
     outagePath: sw.outage_path !== false,
     ...(values as Record<keyof typeof values, number>),
   };

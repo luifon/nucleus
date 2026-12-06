@@ -215,7 +215,6 @@ async fn fixture() -> Fixture {
         public_url: None,
         agents: crate::config::AgentsConfig::default(),
         merge_reviewer: None,
-        test_instance: false,
         nodes: Default::default(),
         usage_probe: probe.clone(),
     };
@@ -3525,7 +3524,7 @@ async fn with_the_pipeline_off_no_gh_is_started_and_every_change_is_refused() {
     let mut cfg = f.ctx.cfg.clone();
     cfg.enabled = false;
     cfg.github.gh_bin = gh_file.to_string_lossy().into_owned();
-    let (tools, gh) = work_tools(&f.ctx.ws, &cfg, false).unwrap();
+    let (tools, gh) = work_tools(&f.ctx.ws, &cfg).unwrap();
     assert!(tools.gh.is_none(), "no gh pin while the pipeline is off");
     f.ctx.gh = gh;
     f.ctx.tools = Arc::new(tools);

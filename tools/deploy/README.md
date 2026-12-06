@@ -9,8 +9,7 @@ WhatsApp device or dashboard secrets between nodes.
 machine capabilities and placement. The node daemon, signer broker,
 per-machine pins, vault sync and tailnet restrictions of ADR-047 remain.
 `setup-signer-user.sh` and `install-node-binary.sh` print a plan by default;
-read it before their explicit `--apply` root step. A test instance uses its
-own safe prefix and OS identity as those tools require.
+read it before their explicit `--apply` root step.
 
 On macOS, the signer installer boots out the loaded LaunchDaemon, waits
 for it to unload, and bootstraps the installed plist. It checks that the
@@ -38,12 +37,6 @@ identity until the job is unloaded.
 
 ### Verify the installed macOS signer
 
-Use a dedicated test instance. Stage the generation and deploy archive
-first, then run the committed `tools/deploy/refresh-macos-test-node.sh`
-from an operator-verified root-owned copy. Compare its SHA-256 with
-`git show <commit>:tools/deploy/refresh-macos-test-node.sh` before
-execution and supply the independently checked binary and archive hashes.
-
 1. Find the signer PID in `launchctl print system/<prefix>.signer` and
    its inspector child with `pgrep -P <signer-pid> -f node-signer-inspect`.
    Check both with `ps -o pid,ppid,uid,ruid,svuid,gid,rgid,svgid,command -p <signer-pid> -p <inspector-pid>`.
@@ -62,16 +55,16 @@ execution and supply the independently checked binary and archive hashes.
    workspace account should fail. Check that the installed generation
    still satisfies the previous designated requirement and that
    FDA-dependent jobs run from the generation path.
-3. On the test instance, suspend the inspector with
+3. On a node being verified, suspend the inspector with
    `kill -STOP <inspector-pid>` from the workspace account. A forward
    must time out without a signature. Resume it with
    `kill -CONT <inspector-pid>` and verify the next benign forward.
-   Terminate the test inspector and check that the signer logs its loss,
+   Terminate the inspector and check that the signer logs its loss,
    exits 76, and launchd replaces both PIDs. A second loss within five
    minutes should yield one signer-inspector notice through the existing
    swarm notice queue. Additional losses keep the same episode until
    an hour passes without another loss.
-4. With the test node a worker, check a benign ledger forward from a
+4. With the node a worker, check a benign ledger forward from a
    terminal, an operator-started Claude session, and a detached
    launchd job. The corresponding roles are operator, operator in a
    session, and detached. Bot chat and task-worker forwards should be
@@ -207,19 +200,6 @@ On every node:
    root-owned settings that include the URL. The node refuses to start
    if the sealed settings still contain the previous URL.
 
-A test decider beside the live one: the same steps with
-`NUCLEUS_LAUNCHD_PREFIX=<test prefix>` in the environment (or the
-checkout's `.env`), `--nucleus-bin <root-owned nucleus>` for the names,
-another port and another `listen` port (the live ones are refused), and
-`instance = "test"`; every name, folder and unit is the prefix's own.
-On a host with only the deploy scripts, create a `nucleus.toml` alongside
-them with `[instance]` and `test = true` on separate lines. Put
-`NUCLEUS_LAUNCHD_PREFIX=<test prefix>` in the `.env` in the same
-directory. Pass that directory as `--workspace-root` so the installer
-reads these two files, and pass `--nucleus-bin` as above. Apply this
-configuration on both hosts when the decider front and certificate issuer
-are separate.
-
 ### Verification after an install
 
 Run these once after the first install (and after a rebuild of either
@@ -288,10 +268,6 @@ are the live instance's.
     timer (hourly) on the token machine and the installer timer on the
     public server; reboot the token machine once and check that
     `status.json` is fresh within the hour.
-16. **Test instance.** If one is installed beside the live one,
-    `ss -ltn | grep -E ':(<its port>|<its listen port>) '` before the install
-    shows nothing, and its ports differ from the live instance's.
-
 ### Renewal test
 
 On the machine with the token: `tools/deploy/setup-decider-cert.sh

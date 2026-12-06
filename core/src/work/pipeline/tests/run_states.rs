@@ -260,7 +260,6 @@ pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
         public_url: None,
         agents: Default::default(),
         merge_reviewer: None,
-        test_instance: false,
         nodes: Default::default(),
         usage_probe: f.ctx.usage_probe.clone(),
     }

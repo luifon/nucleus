@@ -54,15 +54,14 @@ nucleus_root=""
 protect=()
 allow=()
 uninstall=0
-settings_set="" config_set="" dest_set=""
 
 die() { echo "install-delete-guard: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; settings_set=1; shift 2 ;;
-    --config) [ $# -ge 2 ] || die "--config needs a file"; config="$2"; config_set=1; shift 2 ;;
-    --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; dest_set=1; shift 2 ;;
+    --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; shift 2 ;;
+    --config) [ $# -ge 2 ] || die "--config needs a file"; config="$2"; shift 2 ;;
+    --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
     --nucleus-root) [ $# -ge 2 ] || die "--nucleus-root needs a folder"; nucleus_root="$2"; shift 2 ;;
     --protect) [ $# -ge 2 ] || die "--protect needs a folder"; protect+=("$2"); shift 2 ;;
@@ -98,35 +97,12 @@ if [ -z "$nucleus_root" ]; then
 fi
 allow=("$nucleus_root/memory" "${allow[@]+"${allow[@]}"}")
 
-# ADR-049 package 2 fix round, P2-04: a test instance's guard goes only into
-# its own Claude folder, never into ~/.claude or the shared hook folder.
-# shellcheck source=tools/deploy/instance-names.sh
-. "$repo/tools/deploy/instance-names.sh"
-instance_claude_home "$nucleus_root" "$repo" || die "the workspace's instance is refused (see above); nothing changed"
-if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
-  [ -n "$settings_set" ] || settings="$INSTANCE_CLAUDE_HOME/settings.json"
-  [ -n "$config_set" ] || config="$INSTANCE_CLAUDE_HOME/delete-guard.toml"
-  [ -n "$dest_set" ] || dest="$INSTANCE_CLAUDE_HOME/hooks"
-  mkdir -p "$INSTANCE_CLAUDE_HOME"
-  for p in "$settings" "$config" "$dest"; do
-    path_inside "$p" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the guard only into $INSTANCE_CLAUDE_HOME; $p is outside it (or a symbolic link); nothing changed"
-  done
-fi
-
 # SHA-256 of standard input: shasum (macOS, Perl on Linux) or GNU sha256sum.
 sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; }
 
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 wrapper="$dest/delete-guard.sh"
-guard_state=""
-if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
-  guard_state="$INSTANCE_CLAUDE_HOME/delete-guard-state"
-  path_inside "$guard_state" "$INSTANCE_CLAUDE_HOME" || die "the test guard state points outside the instance"
-  for file in "$wrapper" "$dest/delete-guard"; do
-    [ ! -L "$file" ] || die "the test guard destination is a symbolic link: $file"
-  done
-fi
 # The command Claude Code runs. When the wrapper is missing it refuses.
 hook_cmd="[ -x $(sq "$wrapper") ] && exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
 
@@ -137,17 +113,7 @@ if [ "$uninstall" -eq 0 ]; then
   for pair in "$binary:delete-guard" "$wrapper_src:delete-guard.sh"; do
     src="${pair%:*}"; name="${pair##*:}"
     tmp="$(mktemp "$dest/.$name.XXXXXX")"
-    if [ "$name" = delete-guard.sh ] && [ -n "$guard_state" ]; then
-      {
-        IFS= read -r shebang
-        printf '%s\n' "$shebang"
-        printf 'export NUCLEUS_DELETE_GUARD_CONFIG=%s\n' "$(sq "$config")"
-        printf 'export NUCLEUS_DELETE_GUARD_STATE=%s\n' "$(sq "$guard_state")"
-        cat
-      } < "$src" > "$tmp"
-    else
-      cp "$src" "$tmp"
-    fi
+    cp "$src" "$tmp"
     chmod 755 "$tmp"
     mv -f "$tmp" "$dest/$name"
   done

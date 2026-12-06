@@ -70,7 +70,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Check { json } => {
             let settings = crate::config::Settings::load()?;
             let ws = settings.workspace_root()?;
-            let reads = crate::models::check::check(&ws, &settings.models, settings.instance.test, chrono::Utc::now()).await?;
+            let reads = crate::models::check::check(&ws, &settings.models, false, chrono::Utc::now()).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&reads)?);
                 return Ok(());

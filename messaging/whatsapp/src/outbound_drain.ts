@@ -138,7 +138,6 @@ export interface DrainDeps {
    *  (a media row's file is neither read nor deleted: the file line records
    *  its path), and no staged file is ever deleted, whatever path a copied
    *  row names. */
-  fileMode?: boolean;
 }
 
 export class OutboundDrain {
@@ -200,7 +199,7 @@ export class OutboundDrain {
 
   /** Delete a row's staged media file, except in file mode. */
   private cleanup(r: OutboundRow): void {
-    if (!this.d.fileMode) cleanupMedia(r);
+    cleanupMedia(r);
   }
 
   /** A server acknowledgement for one of our message ids. */
@@ -245,9 +244,7 @@ export class OutboundDrain {
         this.d.log.warn({ id: r.id, target: r.target }, "whatsapp: outbound target not in allowlist — failed");
         continue;
       }
-      const content: AnyMessageContent | { error: string } = this.d.fileMode
-        ? { text: r.body }
-        : buildOutboundContent(r, this.d.mediaMaxBytes);
+      const content: AnyMessageContent | { error: string } = buildOutboundContent(r, this.d.mediaMaxBytes);
       if ("error" in content) {
         this.d.store.markFailedTerminal(r.id, content.error);
         this.cleanup(r);

@@ -643,7 +643,7 @@ async fn a_joining_node_without_a_copy_starts_takes_its_clones_and_becomes_eligi
     std::fs::write(f.ws.path().join(super::BEATS_DIR).join("generations"), (f.clock.wall_ms() - 10_000).to_string()).unwrap();
     let _ = std::fs::remove_file(f.ws.path().join(super::copy::COPY_FILE));
     // It may start.
-    let mut check = crate::instance::report(&crate::instance::tests::passing(f.ws.path()));
+    let mut check = crate::instance::Report { paths: vec![], states: vec![], warnings: vec![] };
     crate::instance::add_copy_state(&mut check, f.ws.path());
     assert!(check.passes(), "{}", check.render());
     assert!(check.render().contains("waiting") && !check.render().contains("REFUSED"), "{}", check.render());
@@ -668,22 +668,9 @@ async fn a_joining_node_without_a_copy_starts_takes_its_clones_and_becomes_eligi
     r.round(true).await.unwrap();
     let sent = cap.0.lock().unwrap().clone();
     assert!(sent[1].state.working && sent[1].state.copy == Some(wire::CopyState::Confirmed), "{:?}", sent[1].state);
-    let mut check = crate::instance::report(&crate::instance::tests::passing(f.ws.path()));
+    let mut check = crate::instance::Report { paths: vec![], states: vec![], warnings: vec![] };
     crate::instance::add_copy_state(&mut check, f.ws.path());
     assert!(check.passes() && check.render().contains("copy: confirmed (clone from node-b, term 3"), "{}", check.render());
-}
-
-/// The test instance's decider URL comes only from its own .env.
-#[test]
-fn a_test_instance_reports_only_to_the_decider_its_env_names() {
-    let d = tempfile::tempdir().unwrap();
-    assert!(report::decider_url(d.path(), true).is_err());
-    std::fs::write(d.path().join(".env"), "NUCLEUS_DECIDER_URL=http://127.0.0.1:7390\n").unwrap();
-    assert_eq!(report::decider_url(d.path(), true).unwrap(), "http://127.0.0.1:7390");
-    std::fs::write(d.path().join(".env"), "NUCLEUS_DECIDER_URL=ftp://x.example.invalid\n").unwrap();
-    assert!(report::decider_url(d.path(), true).is_err());
-    std::fs::write(d.path().join(".env"), "NUCLEUS_DECIDER_URL=http://decider.example.invalid\n").unwrap();
-    assert!(report::decider_url(d.path(), false).is_err(), "a live instance needs https");
 }
 
 /// The status output: code-owned lines.
@@ -809,21 +796,6 @@ async fn two_reporters_and_the_decider_agree() {
     })
     .await
     .expect("time limit");
-}
-
-/// The instance row "Decider": off with [swarm] off; a test instance with
-/// the switch on needs the test decider of its own .env (ON refuses it).
-#[test]
-fn the_instance_row_names_the_decider() {
-    use crate::instance::{report as instance_report, Inputs, State};
-    let row = |i: &Inputs| instance_report(i).actions.into_iter().find(|a| a.name == "Decider").unwrap();
-    let mut i = Inputs { test: true, ..Inputs::default() };
-    assert_eq!(row(&i).state, State::Off);
-    i.swarm_enabled = true;
-    i.decider_url = Err("NUCLEUS_DECIDER_URL is not set in this test instance's .env".into());
-    assert_eq!(row(&i).state, State::On);
-    i.decider_url = Ok("http://127.0.0.1:7390".into());
-    assert_eq!(row(&i).state, State::Scratch);
 }
 
 /// The example's [swarm] parses, is off and has the plan's values.
@@ -2342,7 +2314,7 @@ fn the_swarm_is_refused_on_a_live_instance_until_the_takeover_half_is_complete()
     let e = crate::config::load_swarm(d.path()).unwrap_err().to_string();
     assert!(e.contains("refused on a live instance"), "{e}");
     std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n").unwrap();
-    assert!(crate::config::load_swarm(d.path()).unwrap().0.enabled);
+    assert!(crate::config::load_swarm(d.path()).is_err());
     std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
     assert!(crate::config::load_swarm(d.path()).is_ok(), "off: no refusal");
 }

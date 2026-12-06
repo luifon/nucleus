@@ -28,19 +28,7 @@ pub fn key_path() -> Result<PathBuf> {
     private_path(KEY_FILE, Path::new("."))
 }
 
-fn private_path(relative: &str, workspace: &Path) -> Result<PathBuf> {
-    let workspace = std::path::absolute(workspace)?;
-    if let Some(dir) = crate::instance::claude_config_dir(&workspace, None) {
-        let path = dir
-            .join("approvals")
-            .join(Path::new(relative).file_name().unwrap());
-        let root = dir.parent().context("test instance has no workspace")?;
-        anyhow::ensure!(
-            crate::instance::inside(root, &dir) && crate::instance::inside(&dir, &path),
-            "epoch key files must stay inside the test instance's Claude configuration"
-        );
-        return Ok(path);
-    }
+fn private_path(relative: &str, _workspace: &Path) -> Result<PathBuf> {
     Ok(home()?.join(relative))
 }
 

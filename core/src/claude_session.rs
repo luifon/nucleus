@@ -1738,11 +1738,7 @@ pub(crate) fn build_claude_args(
     opts: &SpawnOptions,
     model_override: Option<&str>,
 ) -> Vec<String> {
-    // ADR-049 §6 step 2: in a test instance every session starts without
-    // the Claude account's connector tools. Added here, where the arguments
-    // of every session are built, so no caller can leave it out.
-    let disallowed_tools =
-        crate::instance::session_deny_rules(&opts.disallowed_tools, &opts.workspace_root, opts.state_root.as_deref());
+    let disallowed_tools = &opts.disallowed_tools;
     let mut args: Vec<String> = if resuming {
         vec!["--resume".into(), session_id.into()]
     } else {
@@ -1815,10 +1811,7 @@ pub(crate) fn build_claude_args(
         args.push(disallowed_tools.join(" "));
     }
     // ADR-049 package 2: a test instance's allow list holds no MCP tool.
-    let allowed = crate::instance::session_allowed_tools(
-        &opts.allowed_tools,
-        crate::instance::session_instance(&opts.workspace_root, opts.state_root.as_deref()).test,
-    );
+    let allowed = &opts.allowed_tools;
     if !allowed.is_empty() {
         args.push("--allowed-tools".into());
         args.push(allowed.join(" "));
@@ -1840,7 +1833,7 @@ pub(crate) fn c4_settings(opts: &SpawnOptions) -> Option<String> {
         .iter()
         .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
         .map(|(_, v)| PathBuf::from(v))
-        .unwrap_or_else(|| crate::instance::claude_home(&root));
+        .unwrap_or_else(|| crate::instance::claude_home());
     crate::session_settings::build(crate::session_settings::Session {
         program: program.as_deref(),
         root: &root,
@@ -1870,7 +1863,7 @@ fn start_place(opts: &SpawnOptions) -> (PathBuf, crate::runner::start_problems::
         .iter()
         .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
         .map(|(_, v)| PathBuf::from(v))
-        .unwrap_or_else(|| crate::instance::claude_home(&root));
+        .unwrap_or_else(|| crate::instance::claude_home());
     let mut added = opts.add_dirs.clone();
     added.extend(private_add_dir(opts));
     (root, crate::runner::start_problems::StartPlace { config_dir, cwd: opts.workspace_root.clone(), added })
@@ -1904,7 +1897,7 @@ pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> Pa
     let encoded = project_dir_name(workspace_root);
     // `~/.claude/projects`, or a test instance's own configuration folder
     // (ADR-049 package 2, crate::instance::claude_home).
-    crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
+    crate::instance::claude_projects_dir().join(encoded).join(format!("{}.jsonl", session_id))
 }
 
 /// The variable that keeps Claude Code from updating itself during a
@@ -1921,14 +1914,7 @@ pub(crate) fn session_env(opts: &SpawnOptions) -> Result<Vec<(String, String)>> 
 /// [`session_env`] with the account variables this process lacks given
 /// (tests inject them).
 pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String)>) -> Result<Vec<(String, String)>> {
-    // ADR-049 package 2: a test instance's sessions use their own Claude
-    // Code configuration folder inside the workspace root (settings, hooks,
-    // login, transcripts, skills, CLAUDE.md, .claude.json), whatever the
-    // caller passed. A live session's environment is not touched (P2-07).
-    let mut runner_vars = match session_config_dir(opts)? {
-        Some(dir) => vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned())],
-        None => vec![],
-    };
+    let mut runner_vars = Vec::new();
     // Review of the first real run, M4/M5: a Nucleus session never updates
     // the shared program mid-run (2.1.327 updated itself to 2.1.330 during
     // the first run and every workspace-root start failed afterwards).
@@ -1938,19 +1924,6 @@ pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String
     // only"). The operator updates by hand (implementation notes, runbook).
     runner_vars.push((NO_AUTO_UPDATE.0.to_string(), NO_AUTO_UPDATE.1.to_string()));
     Ok(crate::runner::session_env(opts, runner_vars, account))
-}
-
-/// The `CLAUDE_CONFIG_DIR` of a session (a test instance only), created
-/// with mode 0700. None for a live instance.
-pub(crate) fn session_config_dir(opts: &SpawnOptions) -> Result<Option<PathBuf>> {
-    let Some(dir) = crate::instance::claude_config_dir(&opts.workspace_root, opts.state_root.as_deref()) else {
-        return Ok(None);
-    };
-    if !dir.is_dir() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    }
-    Ok(Some(dir))
 }
 
 /// True when a window with id `target` (`@N`) exists on the tmux server.
@@ -3893,73 +3866,6 @@ mod tests {
         args.windows(2).find(|w| w[0] == "--disallowed-tools").map(|w| w[1].clone())
     }
 
-    #[test]
-    fn test_instance_sessions_start_without_connector_tools() {
-        // ADR-049 §6 step 2: a working folder marked as a test instance.
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let mut opts = args_test_opts(ws.path(), vec![]);
-        opts.disallowed_tools = vec!["WebFetch".into()];
-        for no_tools in [false, true] {
-            opts.no_tools = no_tools;
-            for resuming in [false, true] {
-                let args = build_claude_args("sid", resuming, &opts, None);
-                assert_eq!(deny_value(&args).as_deref(), Some("WebFetch mcp__claude_ai_* mcp__*"), "no_tools={no_tools} resuming={resuming}");
-            }
-        }
-        // A worktree session whose Nucleus state folder is the test instance.
-        let worktree = tempfile::tempdir().unwrap();
-        let mut opts = args_test_opts(worktree.path(), vec![]);
-        opts.state_root = Some(ws.path().to_path_buf());
-        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)).as_deref(), Some("mcp__claude_ai_* mcp__*"));
-    }
-
-    /// ADR-049 package 2, change 4: every MCP tool is denied, and a
-    /// profile's allow list cannot name one.
-    #[test]
-    fn test_instance_sessions_deny_every_mcp_tool() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let mut opts = args_test_opts(ws.path(), vec![]);
-        opts.allowed_tools = vec!["mcp__playwright__browser_navigate".into(), "Bash(nucleus tasks:*)".into()];
-        let args = build_claude_args("sid", false, &opts, None);
-        assert!(deny_value(&args).unwrap().split(' ').any(|r| r == "mcp__*"));
-        let allowed = args.windows(2).find(|w| w[0] == "--allowed-tools").map(|w| w[1].clone());
-        assert_eq!(allowed.as_deref(), Some("Bash(nucleus tasks:*)"));
-        // A live instance keeps its allow list.
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
-        let args = build_claude_args("sid", false, &opts, None);
-        let allowed = args.windows(2).find(|w| w[0] == "--allowed-tools").map(|w| w[1].clone());
-        assert_eq!(allowed.as_deref(), Some("mcp__playwright__browser_navigate Bash(nucleus tasks:*)"));
-    }
-
-    /// ADR-049 package 2, change 5: a test instance's session gets its own
-    /// CLAUDE_CONFIG_DIR inside the root, and every transcript reader looks
-    /// there; a live one gets none.
-    #[test]
-    fn test_instance_sessions_use_their_own_claude_config_folder() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let opts = args_test_opts(ws.path(), vec![]);
-        let dir = session_config_dir(&opts).unwrap().unwrap();
-        assert_eq!(dir, ws.path().join("claude-config"));
-        assert!(dir.is_dir());
-        let conf = ws.path().join("claude-config/projects");
-        assert!(transcript_path_for(ws.path(), "sid").starts_with(&conf));
-        assert!(crate::session_index::transcripts_dir(ws.path()).starts_with(&conf));
-        let cfg = crate::config::UsageConfig::default();
-        assert_eq!(crate::usage::claude_projects_dir(ws.path(), &cfg), conf);
-        let roots = crate::skills::LibraryRoots::for_workspace(ws.path());
-        assert_eq!(roots.global.as_deref(), Some(ws.path().join("claude-config/skills").as_path()));
-        // Live: no folder, the transcripts under ~/.claude.
-        let live = tempfile::tempdir().unwrap();
-        std::fs::write(live.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
-        let opts = args_test_opts(live.path(), vec![]);
-        assert_eq!(session_config_dir(&opts).unwrap(), None);
-        let home = std::env::var("HOME").unwrap_or_default();
-        assert!(transcript_path_for(live.path(), "sid").starts_with(std::path::Path::new(&home).join(".claude/projects")));
-    }
-
     /// P2-07: the arguments and the environment of a live session as the
     /// commit before package 2 built them (copied from 05214ff9, where the
     /// deny list of a live session was the configured one).
@@ -4150,19 +4056,6 @@ mod tests {
                 None => assert!(real.contains(&(var.to_string(), name.clone()))),
             }
         }
-    }
-
-    /// P2-10: the environment the launcher starts `claude` with carries the
-    /// test instance's folder, replacing a caller's value.
-    #[test]
-    fn test_instance_launch_environment_carries_its_config_folder() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let mut opts = args_test_opts(ws.path(), vec![]);
-        opts.env = vec![("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into())];
-        let env = session_env(&opts).unwrap();
-        let dirs: Vec<&String> = env.iter().filter(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v).collect();
-        assert_eq!(dirs, vec![&ws.path().join("claude-config").to_string_lossy().into_owned()]);
     }
 
     #[test]

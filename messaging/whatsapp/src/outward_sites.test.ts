@@ -58,7 +58,6 @@ const SITES: Record<string, { count: number; class: Class }> = {
   "discord_alert.ts|fetch(": { count: 1, class: { gated: ["const permit = await gate(ALERT_MAX_MS)", "AbortSignal.timeout(permit.maxMs)"] } },
   "index.ts|.sendMessage(": { count: 1, class: { gated: ["gate: (maxMs, longKey) => swarmPermit("] } },
   "index.ts|spawn(": { count: 3, class: { local: "tmux kill-session, this Nucleus binary, the QR viewer on this machine" } },
-  "instance.ts|spawnSync(": { count: 1, class: OWN_BINARY },
   "proc_tree.ts|execFileSync(": { count: 1, class: { local: "ps: reads this machine's process table" } },
   // S4: `nucleus swarm writes <db>` and `nucleus swarm mark` (the role
   // rule and the write mark of this machine).

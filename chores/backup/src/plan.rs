@@ -421,20 +421,4 @@ mod tests {
         assert!(out.starts_with("x$$y\n/w/a$$b.db\n/w/a$$b.db-wal\n"), "{out}");
     }
 
-    /// P2-05: a test instance reads its own Claude folder for `~/.claude`
-    /// entries and `{claude_project}`; other `~/` entries are unchanged.
-    #[test]
-    fn test_instance_claude_entries_come_from_its_own_folder() {
-        let d = tempfile::tempdir().unwrap();
-        let mut c = ctx(d.path());
-        assert_eq!(expand_entry("~/.claude/settings.json", &c).unwrap(), d.path().join("home/.claude/settings.json"));
-        c.claude_home = d.path().join("ws/claude-config");
-        c.claude_project = d.path().join("ws/claude-config/projects/-ws");
-        assert_eq!(expand_entry("~/.claude/settings.json", &c).unwrap(), d.path().join("ws/claude-config/settings.json"));
-        assert_eq!(expand_entry("~/.claude/skills", &c).unwrap(), d.path().join("ws/claude-config/skills"));
-        assert_eq!(expand_entry("~/.claude", &c).unwrap(), d.path().join("ws/claude-config"));
-        assert_eq!(expand_entry("{claude_project}", &c).unwrap(), d.path().join("ws/claude-config/projects/-ws"));
-        assert_eq!(expand_entry("~/.cloudflared", &c).unwrap(), d.path().join("home/.cloudflared"));
-    }
-
 }

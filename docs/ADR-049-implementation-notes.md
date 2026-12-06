@@ -1,5 +1,7 @@
 # ADR-049 implementation notes
 
+The entries about test instances describe the original deployment. On 2026-12-06 the operator removed test-copy mode and its WhatsApp transports.
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

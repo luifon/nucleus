@@ -153,7 +153,7 @@ pub enum OwnershipDecision {
 impl TranscriptOwnership {
     pub fn load(workspace: &Path) -> Result<Self> {
         let (swarm, machine, _) = crate::config::load_swarm(workspace)?;
-        let projects = crate::instance::claude_projects_dir(workspace);
+        let projects = crate::instance::claude_projects_dir();
         let detected = swarm.enabled && foreign_machine_marker(&projects, &machine);
         if detected && !swarm.transcripts_shared {
             tracing::warn!("shared projects directory detected; treating transcripts as shared");
@@ -381,7 +381,7 @@ pub async fn session_turns(pool: &SqlitePool, session_id: &str, from_seq: i64) -
 pub fn transcripts_dir(workspace_root: &Path) -> PathBuf {
     let encoded = crate::claude_session::project_dir_name(workspace_root);
     // A test instance's own configuration folder (ADR-049 package 2).
-    crate::instance::claude_projects_dir(workspace_root).join(encoded)
+    crate::instance::claude_projects_dir().join(encoded)
 }
 
 /// The agent labels in the local runner log.
@@ -424,7 +424,7 @@ pub(crate) fn record_session_start(workspace: &Path, input: &crate::agents::sess
     if !swarm.enabled {
         return Ok(());
     }
-    let projects = crate::instance::claude_projects_dir(workspace);
+    let projects = crate::instance::claude_projects_dir();
     if let Err(error) = mark_projects(&projects, &machine) {
         tracing::warn!(%error, "could not record this machine in the projects folder");
     }

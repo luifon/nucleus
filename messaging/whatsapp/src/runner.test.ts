@@ -27,7 +27,6 @@ import {
   type SpawnOptions,
   type StartOptions,
 } from "./claude_session.js";
-import { sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import {
   StartError,
   assess,
@@ -326,9 +325,9 @@ function previousArgs(opts: SpawnOptions, sessionId: string, resuming: boolean, 
   if (opts.permissionMode) args.push("--permission-mode", opts.permissionMode);
   if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
   for (const d of addDirsWithPrivateSkills(opts.workspaceRoot, opts.addDirs)) args.push("--add-dir", d);
-  const disallowed = sessionDenyRules(opts.disallowedTools, opts.workspaceRoot);
+  const disallowed = opts.disallowedTools ?? [];
   if (disallowed.length) args.push("--disallowed-tools", disallowed.join(" "));
-  const allowed = sessionAllowedTools(opts.allowedTools, sessionTestRoot(opts.workspaceRoot) !== null);
+  const allowed = opts.allowedTools ?? [];
   if (allowed.length) args.push("--allowed-tools", allowed.join(" "));
   return args;
 }

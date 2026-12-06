@@ -387,11 +387,10 @@ async fn a_run_from_a_model_reading_waits_for_the_operators_approval() {
     assert_eq!(run1(&g).await.approved_version, Some(1), "a rule's run keeps approval by code");
 }
 
-/// Review C11-07: the work tick runs intake on a test instance too.
+/// The work tick runs intake.
 #[tokio::test]
-async fn the_work_tick_runs_intake_on_a_test_instance() {
-    let mut f = fixture().await;
-    f.ctx.test_instance = true;
+async fn the_work_tick_runs_intake() {
+    let f = fixture().await;
     registry(&f).await;
     alert_event(&f, "d1", "disk-watch", true).await;
     tick(&f).await;

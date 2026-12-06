@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import * as runlog from "./runlog.js";
-import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
+import { claudeHome } from "./instance.js";
 import {
   MCP_SCREEN_KEYS,
   StartError,
@@ -498,7 +498,7 @@ export function transcriptPathFor(workspaceRoot: string, sessionId: string): str
   const encoded = projectDirName(workspaceRoot);
   // ~/.claude, or a test instance's own configuration folder (ADR-049
   // package 2, instance.ts claudeHome).
-  return path.join(claudeHome(workspaceRoot), "projects", encoded, `${sessionId}.jsonl`);
+  return path.join(claudeHome(), "projects", encoded, `${sessionId}.jsonl`);
 }
 
 /** The variables that identify a Nucleus session (core proc_tree::SESSION_VARS). */
@@ -761,12 +761,12 @@ export function buildClaudeArgs(
   // ADR-049 §6 step 2: in a test instance every session starts without the
   // Claude login's connector tools. Added here, where every session's
   // arguments are built, so no caller can leave it out.
-  const disallowed = sessionDenyRules(opts.disallowedTools, opts.workspaceRoot);
+  const disallowed = [...(opts.disallowedTools ?? [])];
   if (disallowed.length) {
     args.push("--disallowed-tools", disallowed.join(" "));
   }
   // ADR-049 package 2: a test instance's allow list holds no MCP tool.
-  const allowed = sessionAllowedTools(opts.allowedTools, sessionTestRoot(opts.workspaceRoot) !== null);
+  const allowed = opts.allowedTools ?? [];
   if (allowed.length) {
     args.push("--allowed-tools", allowed.join(" "));
   }
@@ -843,18 +843,10 @@ function launchEnvBase(opts: SpawnOptions): Record<string, string> {
   return env;
 }
 
-/** ADR-049 package 2: `{ CLAUDE_CONFIG_DIR }` for a test instance's session
- *  (the folder created, mode 0700); `{}` for a live one. */
+/** Pin the session configuration path when the swarm checks it. */
 export function sessionConfigEnv(workspaceRoot: string): Record<string, string> {
-  const dir = claudeConfigDir(workspaceRoot);
-  if (dir === null) {
-    if (!readSettings(workspaceRoot)?.enabled) return {};
-    // Pin the same path the Rust settings command checked, independently
-    // of a previously started tmux server's environment.
-    return { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude") };
-  }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return { CLAUDE_CONFIG_DIR: dir };
+  if (!readSettings(workspaceRoot)?.enabled) return {};
+  return { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR || claudeHome() };
 }
 
 /** Create one tmux window running claude, dismiss the trust prompt, wait for

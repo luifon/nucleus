@@ -25,8 +25,7 @@ that hook (its sandbox could write the binary) is not recorded.
 Without `--workspace` the workspace is `$CLAUDE_PROJECT_DIR` (else the payload's `cwd`). In a linked
 worktree of a live checkout it is the main checkout, resolved through git's
 common dir, because the worktree has no `.nucleus/` and no `memory/` of its
-own; in a test instance (`nucleus.toml` `[instance] test`, ADR-049
-package 2, fail closed) it is the worktree itself.
+own.
 
 Bounds: it never blocks or fails the session. git gets at most GIT_LIMIT
 seconds, the recorder at most RECORD_LIMIT seconds (it is killed after that;
@@ -128,8 +127,6 @@ def main() -> int:
         if not isinstance(repo, str) or not repo:
             return 0
         workspace = main_checkout(repo)
-        if workspace != repo and (marked_test(repo) or marked_test(workspace)):
-            workspace = repo
     if not os.path.isabs(workspace):
         return 0
     binary = os.path.join(workspace, "target", "release", "nucleus")
@@ -165,35 +162,6 @@ def workspace_argument(argv):
         if a.startswith("--workspace="):
             return a.split("=", 1)[1]
     return None
-
-
-def marked_test(root: str) -> bool:
-    """True unless <root>/nucleus.toml is missing, or is TOML whose
-    instance.test is false or absent (core/src/instance.rs marked_test, fail
-    closed). Without a TOML reader (Python before 3.11), any mention of
-    `instance` counts as a test instance."""
-    path = os.path.join(root, "nucleus.toml")
-    try:
-        with open(path, "rb") as f:
-            raw = f.read()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    try:
-        import tomllib  # Python 3.11+
-    except ImportError:
-        return b"instance" in raw
-    try:
-        doc = tomllib.loads(raw.decode("utf-8"))
-    except Exception:
-        return True
-    inst = doc.get("instance")
-    if inst is None:
-        return False
-    if not isinstance(inst, dict):
-        return True
-    return inst.get("test", False) is not False
 
 
 def main_checkout(repo: str) -> str:
