@@ -204,7 +204,7 @@ backfill_max_new_per_night = 5  # stop the backfill for the night above this man
 candidate_min_days = 2
 candidate_expire_days = 14
 promotions_per_night = 5     # promotion reviews per run
-# Pending suggestions are reported in the daily "what needs you" message
+# Pending suggestions are reported in the daily "Blocked" message
 # ([needs_you], ADR-046); the nightly notice (notify, [skill_learner.texts]) was removed.
 
 [needs_you]
@@ -218,8 +218,8 @@ days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 # {count} = number of items, {source} = a source that could not be read.
 [needs_you.texts]
-header = "📋 What needs you ({count}):"
-continued = "📋 What needs you (continued):"
+header = "📋 Blocked ({count}):"
+continued = "📋 Blocked (continued):"
 unreadable = "⚠️ Could not read {source}; check the dashboard."
 
 [gmail]

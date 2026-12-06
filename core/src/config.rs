@@ -227,7 +227,7 @@ pub struct SkillLearnerConfig {
     pub promotions_per_night: u32,
     // The nightly WhatsApp notice (`notify`, `[skill_learner.texts]`) was
     // removed by ADR-046: pending suggestions are reported in the daily
-    // "what needs you" message. Serde ignores the old keys, so a
+    // "Blocked" message. Serde ignores the old keys, so a
     // nucleus.toml that still sets them loads.
 }
 
@@ -947,7 +947,7 @@ fn default_vault_exclude() -> Vec<String> {
     ]
 }
 
-/// ADR-046 "what needs you": when the daily WhatsApp message is due. All
+/// ADR-046 "Blocked": when the daily WhatsApp message is due. All
 /// defaulted, so a nucleus.toml without a `[needs_you]` table loads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -1018,8 +1018,8 @@ pub struct NeedsYouTexts {
 impl Default for NeedsYouTexts {
     fn default() -> Self {
         Self {
-            header: "📋 What needs you ({count}):".into(),
-            continued: "📋 What needs you (continued):".into(),
+            header: "📋 Blocked ({count}):".into(),
+            continued: "📋 Blocked (continued):".into(),
             unreadable: "⚠️ Could not read {source}; check the dashboard.".into(),
         }
     }
@@ -3678,7 +3678,7 @@ impl Settings {
             reject_pre_rename_work_config(text)?;
         }
 
-        let (toml, ignored): (TomlConfig, Vec<String>) = match (&text, lenient) {
+        let (mut toml, ignored): (TomlConfig, Vec<String>) = match (&text, lenient) {
             (Some(text), true) => extract_ignoring_unknown(text, None).context("loading nucleus.toml")?,
             _ => (
                 figment::Figment::new()
@@ -3688,6 +3688,14 @@ impl Settings {
                 Vec::new(),
             ),
         };
+        let texts = &mut toml.needs_you.texts;
+        let default_texts = NeedsYouTexts::default();
+        if texts.header == "📋 What needs you ({count}):" {
+            texts.header = default_texts.header;
+        }
+        if texts.continued == "📋 What needs you (continued):" {
+            texts.continued = default_texts.continued;
+        }
         toml.home.validate()?;
 
         let identity = Identity {

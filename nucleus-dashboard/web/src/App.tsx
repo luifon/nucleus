@@ -69,7 +69,7 @@ const STATUS_PATH = "/status";
 
 export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
-  { path: "/needs-you", label: "needs you", icon: BellDot,         group: "daily",         impl: "scaffolded" },
+  { path: "/needs-you", label: "Blocked", icon: BellDot,         group: "daily",         impl: "scaffolded" },
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/work",      label: "work",      icon: Inbox,           group: "daily",         impl: "scaffolded" },
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
@@ -187,7 +187,7 @@ export default function App() {
   );
 }
 
-/** How often the always-visible "needs you" count refreshes. */
+/** How often the always-visible "Blocked" count refreshes. */
 const NEEDS_YOU_POLL_MS = 60_000;
 
 function Sidebar({ open, onClose, waiting }: { open: boolean; onClose: () => void; waiting: number }) {

@@ -1,4 +1,4 @@
-# ADR-046 — "What needs you" view
+# ADR-046 — "Blocked" view
 
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
@@ -89,7 +89,9 @@ item's page or from this view; one confirmation unlocks that browser for
 
 ### 4. Daily WhatsApp message
 
-- One message per day, sent only when the list is not empty.
+- One digest per day, sent only when the list has at least one blocked item.
+  If a source cannot be read, the tick retries for up to an hour. Source
+  warnings accompany items that are available after the retry period.
 - Default: every day at 09:00, in `NUCLEUS_TZ`. The days and the time are
   `nucleus.toml` settings.
 - It carries the item lines, built only from code-owned fields: the item

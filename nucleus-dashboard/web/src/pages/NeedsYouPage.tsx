@@ -44,11 +44,7 @@ export function NeedsYouView({
 
   return (
     <PageShell
-      title={
-        <>
-          needs you <span className="text-[var(--color-nucleus-faint)]">/ what waits on you</span>
-        </>
-      }
+      title="Blocked"
       subtitle="Built by code from every source; each line links to the page where you act on it."
       actions={
         <button

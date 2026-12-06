@@ -6,7 +6,7 @@ the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
 
 
-Notes on how the "what needs you" view was built (2026-11-11), the
+Notes on how the "Blocked" view was built (2026-11-11), the
 decisions ADR-046 left to build time, and how a source is added.
 
 ## Where the code is
@@ -125,7 +125,7 @@ applications `/needs-you?application=N`.
 
 Each page reads its parameter (`web/src/lib/focus.ts`): it scrolls to the
 named item and marks it, or says that the item is not in its list (for
-example, it was resolved after the "what needs you" list was read).
+example, it was resolved after the "Blocked" list was read).
 `/vault?conflict=N` opens the vault page's conflicts tab, which lists the
 open rows of `vault_sync.db` (`GET /vault/api/conflicts`; a conflict on an
 excluded note keeps its number and shows no paths). `/needs-you?backup=N`
