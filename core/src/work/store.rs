@@ -473,7 +473,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
         version: 30,
         name: "remove tool approval confirmations",
         step: crate::migrate::Step::Sql(
-            "DELETE FROM confirmations WHERE approval_id IS NOT NULL;
+            "DELETE FROM confirmations WHERE approval_id IS NOT NULL OR decision IN ('allow', 'deny');
              ALTER TABLE confirmations DROP COLUMN approval_id;",
         ),
     },
@@ -793,7 +793,7 @@ UPDATE items SET state = 'collected', current_task_id = NULL
 /// The highest migration of work.db (review P11F-02): a reader (the
 /// dashboard) treats a database below it as not ready.
 /// `schema_version_is_the_highest_migration` keeps it equal to the ledger.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.

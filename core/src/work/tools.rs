@@ -444,6 +444,7 @@ mod tests {
                 let text = std::fs::read_to_string(p).unwrap();
                 // Test modules at the end of a file are not production code.
                 let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                let code = code.split("#[cfg(test)]\nmod group_tests").next().unwrap();
                 for (i, line) in code.lines().enumerate() {
                     let l = line.trim_start();
                     if l.starts_with("//") {
@@ -491,14 +492,11 @@ mod tests {
                 "git.rs:Command::new(",
                 // The secret guard script (`bash`), not git or gh.
                 "publish.rs:Command::new(",
-                // The scratch remote's verification (review P10-02) and the
-                // push target's symbolic-ref check (review P10-08): the
-                // pinned git with fixed arguments, the configured scratch
-                // path and the code-owned run branch name.
+                // The push target's symbolic-ref check uses pinned git.
                 "tools.rs:Command::new(",
                 "tools.rs:std::process::Command",
+                // The PID namespace contains timed outward commands.
                 "tools.rs:Command::new(",
-                "tools.rs:std::process::Command",
                 // Pin::command (other features) and Pin::start (work).
                 "tools.rs:Command::new(",
                 "tools.rs:Command::new(",
