@@ -1,8 +1,7 @@
 //! ADR-049 fix round of S10, H7: the interlock in the binary that a build
 //! with every target produces (this test's own build: `cargo test` builds
 //! the binary together with the test targets and their dev-dependencies).
-//! A workspace that is not a test instance refuses `[swarm] enabled = true`;
-//! a test instance accepts it.
+//! The binary refuses `[swarm] enabled = true` while takeover is incomplete.
 
 use std::path::Path;
 use std::process::Command;
@@ -48,9 +47,10 @@ fn retired_settings_are_ignored_with_one_warning_each() {
     let temp = tempfile::tempdir().unwrap();
     let ws = temp.path().canonicalize().unwrap();
     std::fs::create_dir_all(ws.join("memory")).unwrap();
-    let example = include_str!("../../nucleus.toml.example");
+    let example = include_str!("../../nucleus.toml.example")
+        .replacen("[skill_learner]", "[skill_learner]\nnotify = true", 1);
     std::fs::write(ws.join("nucleus.toml"), format!(
-        "{example}\n[approvals]\nenabled = 'obsolete'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n"
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\n"
     )).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
@@ -59,5 +59,13 @@ fn retired_settings_are_ignored_with_one_warning_each() {
     for section in ["approvals", "sandbox", "checked_output", "instance"] {
         let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
+    }
+    for warning in [
+        "warning: ignoring legacy [[service]] entries",
+        "warning: ignoring removed [[models.level]] entries",
+        "warning: ignoring the removed skill learner WhatsApp notice settings",
+        "warning: ignoring the removed agent profile settings",
+    ] {
+        assert_eq!(out.matches(warning).count(), 1, "{out}");
     }
 }

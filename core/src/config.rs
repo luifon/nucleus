@@ -3545,15 +3545,23 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
         // A file that does not parse is reported by the real load.
         Err(_) => return Ok(()),
     };
-    for section in ["approvals", "sandbox", "checked_output", "instance"] {
-        if value.get(section).is_some() {
-            eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml");
+    use std::sync::Once;
+    static REMOVED_SECTIONS: [(&str, Once); 4] = [
+        ("approvals", Once::new()),
+        ("sandbox", Once::new()),
+        ("checked_output", Once::new()),
+        ("instance", Once::new()),
+    ];
+    for (section, warn) in &REMOVED_SECTIONS {
+        if value.get(*section).is_some() {
+            warn.call_once(|| eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml"));
         }
     }
     if value.get("skill_learner").is_some_and(|settings| {
         settings.get("notify").is_some() || settings.get("texts").is_some()
     }) {
-        eprintln!("warning: ignoring the removed skill learner WhatsApp notice settings in nucleus.toml");
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner WhatsApp notice settings in nucleus.toml"));
     }
     if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
         [
@@ -3562,7 +3570,8 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
             "session_review_max_chars", "output_check_secs", "session_review_exclude_dirs",
         ].iter().any(|key| agents.contains_key(*key))
     }) {
-        eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml");
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml"));
     }
     let mut found = Vec::new();
     if let Some(intake) = value.get("intake") {
