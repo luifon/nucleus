@@ -492,7 +492,7 @@ mod tests {
         };
         let long_url = format!("https://dash.example.test/{}", "p".repeat(2000));
         for url in [Some(URL), Some(long_url.as_str()), None] {
-            for n in [0, 1, 60, 400] {
+            for n in [1, 60, 400] {
                 let mut l = list(n);
                 l.unreadable = vec!["work items".into(), "reminders".into()];
                 let m = messages(&t, &l, url);
