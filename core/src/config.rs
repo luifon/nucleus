@@ -993,7 +993,7 @@ impl NeedsYouConfig {
             bail!("[needs_you] days is empty while daily = true: list the days (mon … sun) or set daily = false");
         }
         for (name, text) in
-            [("header", &self.texts.header), ("continued", &self.texts.continued), ("unreadable", &self.texts.unreadable)]
+            [("header", &self.texts.header), ("continued", &self.texts.continued)]
         {
             let n = text.chars().count();
             if n > NEEDS_YOU_TEXT_MAX {
@@ -1014,8 +1014,6 @@ pub struct NeedsYouTexts {
     pub header: String,
     /// The first line of each further message of a split list.
     pub continued: String,
-    /// A line for a source that could not be read (`{source}`).
-    pub unreadable: String,
 }
 
 impl Default for NeedsYouTexts {
@@ -1023,7 +1021,6 @@ impl Default for NeedsYouTexts {
         Self {
             header: "📋 Blocked ({count}):".into(),
             continued: "📋 Blocked (continued):".into(),
-            unreadable: "⚠️ Could not read {source}; check the dashboard.".into(),
         }
     }
 }
@@ -4338,8 +4335,8 @@ mod needs_you_config_tests {
         long.texts.header = "x".repeat(NEEDS_YOU_TEXT_MAX + 1);
         bad(long, "header is 201 characters");
         let mut long = NeedsYouConfig::default();
-        long.texts.unreadable = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
-        bad(long, "unreadable is 201");
+        long.texts.continued = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
+        bad(long, "continued is 201");
     }
 }
 

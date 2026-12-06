@@ -160,16 +160,16 @@ promotions_per_night = 5     # promotion reviews per run
 # ADR-046: one WhatsApp message to the operator's DM listing what waits on him
 # (work items, logins, suggestions, failed reminder fires),
 # sent only on a day whose list is not empty. Code-owned lines only; split at
-# 1 500 characters. The dashboard page /needs-you shows the same list.
+# 1 500 characters. The dashboard page /needs-you also shows source read
+# problems, which are logged as warnings.
 daily = true
 time = "09:00"   # local time in NUCLEUS_TZ; a later tick the same day still sends it
 days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
-# {count} = number of items, {source} = a source that could not be read.
+# {count} = number of items.
 [needs_you.texts]
 header = "📋 Blocked ({count}):"
 continued = "📋 Blocked (continued):"
-unreadable = "⚠️ Could not read {source}; check the dashboard."
 
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.

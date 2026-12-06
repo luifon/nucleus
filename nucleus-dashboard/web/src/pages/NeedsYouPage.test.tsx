@@ -86,7 +86,8 @@ describe("NeedsYouView", () => {
     const html = render({ lines: [], unreadable: ["work items"] });
     expect(html).toContain("could not read work items");
     expect(html).toContain("Blocked");
-    expect(html).toContain("Nothing waits on you.");
+    expect(html).not.toContain("Nothing waits on you.");
+    expect(render({ lines: [], unreadable: [] })).toContain("Nothing waits on you.");
     expect(render(null, { loading: true })).toContain("loading…");
   });
 

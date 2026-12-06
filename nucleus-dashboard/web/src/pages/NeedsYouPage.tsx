@@ -76,8 +76,10 @@ export function NeedsYouView({
 
       {list.loading && !list.data ? (
         <div className="text-sm text-[var(--color-nucleus-faint)]">loading…</div>
-      ) : count === 0 && !list.error ? (
-        <div className="text-sm text-[var(--color-nucleus-faint)]">Nothing waits on you.</div>
+      ) : count === 0 ? (
+        !list.error && !list.data?.unreadable.length && (
+          <div className="text-sm text-[var(--color-nucleus-faint)]">Nothing waits on you.</div>
+        )
       ) : (
         <div className="space-y-6">
           {groups.map((g) => (

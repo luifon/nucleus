@@ -69,9 +69,8 @@ its plan line nor a question line is listed.
 `intake.db` before its rename) read-only without renaming anything.
 
 A store that does not exist yet is an empty source, never created by a
-read. A store that cannot be read is named in `unreadable`; the dashboard
-shows a warning and the daily message gets a code-owned line
-(`[needs_you.texts] unreadable`).
+read. A store that cannot be read is logged at warning level and named
+in `unreadable`. The dashboard shows a warning on the Blocked page.
 
 Footnote 2 (unanswered questions from sessions): the only store that
 records a session's open question to the operator is the work item
@@ -157,21 +156,20 @@ to any action added to this view later.
   day's message. When a source cannot be read, the day stays open: later
   ticks read the list again for 60 minutes from the first failed read
   (`UNREADABLE_RETRY_MINUTES`, `needs-you:daily:unreadable-since`); after
-  that the message goes out with the warning line.
+  that the message goes out if there is at least one blocked item.
 - `[needs_you]` is checked when settings load: `time` must be `HH:MM`, each
   day `mon` … `sun` or its full name, `days` not empty while `daily` is on,
   and each `[needs_you.texts]` line at most 200 characters
   (`NEEDS_YOU_TEXT_MAX`). A bad value refuses to start instead of failing
   every tick.
-- Lines: the configured header (`{count}`), one `• <line>` per item, a
-  code-owned line per unreadable source, and the bare link
+- Lines: the configured header (`{count}`), one `• <line>` per item, and the bare link
   `NUCLEUS_PUBLIC_URL/needs-you` on its own line (none when unset).
 - Split like the ADR-036 reports: at most 1 500 characters per message, at
   most 5 messages, the rest counted as "… and N more, see the dashboard"
   in the last one, which also carries the link. Further messages start with
   `[needs_you.texts] continued`.
 - The 1 500 limit is a hard bound: the header lines are cut at 200
-  characters, each item or warning line at 375 (`LINE_MAX`), and a link
+  characters, each item line at 375 (`LINE_MAX`), and a link
   over 500 characters is left out, so a first line always fits beside the
   closing lines.
 - Queued to `outbound_queue` with target `dm` (operator-only in the target

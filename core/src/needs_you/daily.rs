@@ -93,7 +93,7 @@ fn more_line(n: usize) -> String {
     format!("… and {n} more, see the dashboard")
 }
 
-/// Longest item or warning line; a longer one is cut with `…`.
+/// Longest item line; a longer one is cut with `…`.
 pub const LINE_MAX: usize = MAX_CHARS / 4;
 /// Longest dashboard link; a longer `NUCLEUS_PUBLIC_URL` gives no link.
 pub const LINK_MAX: usize = 500;
@@ -119,10 +119,7 @@ pub fn messages(texts: &NeedsYouTexts, list: &List, public_url: Option<&str>) ->
     if list.lines.is_empty() {
         return Vec::new();
     }
-    let mut lines: Vec<String> = list.lines.iter().map(|l| clip(&format!("• {}", l.text), LINE_MAX)).collect();
-    lines.extend(
-        list.unreadable.iter().map(|s| clip(&crate::work::fill_once(&texts.unreadable, &[("source", s)]), LINE_MAX)),
-    );
+    let lines: Vec<String> = list.lines.iter().map(|l| clip(&format!("• {}", l.text), LINE_MAX)).collect();
     let link = dashboard_link(public_url);
     let link = if link.chars().count() > LINK_MAX { String::new() } else { link };
     let count = list.lines.len().to_string();
@@ -175,8 +172,7 @@ pub enum Outcome {
 }
 
 /// How long, from the first tick of the day that could not read a source,
-/// later ticks read the list again before sending any items found with
-/// the warning line.
+/// later ticks read the list again before sending any items found.
 pub const UNREADABLE_RETRY_MINUTES: i64 = 60;
 /// Chore state: `<date>|<unix seconds>` of the day's first unreadable read.
 pub const UNREADABLE_SINCE_KEY: &str = "needs-you:daily:unreadable-since";
@@ -184,7 +180,7 @@ pub const UNREADABLE_SINCE_KEY: &str = "needs-you:daily:unreadable-since";
 /// One tick: when the day's message is due, build the list from `sources`
 /// and queue it to the operator's DM, then record the day. A source that
 /// cannot be read keeps the day open for [`UNREADABLE_RETRY_MINUTES`]; after
-/// that the message goes out with the warning line. All parts of the day's
+/// that the message goes out if there are items. All parts of the day's
 /// message are queued in one transaction, keyed by the date, so a retry
 /// never mixes two versions of the list.
 pub async fn tick<Tz: TimeZone>(
@@ -346,14 +342,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_source_is_reported_only_when_there_is_an_item() {
+    fn an_unreadable_source_never_adds_a_message_line() {
         let t = NeedsYouTexts::default();
         let l = List { lines: vec![], unreadable: vec!["reminders".into()] };
         let m = messages(&t, &l, None);
         assert!(m.is_empty());
         let mut l = list(1);
         l.unreadable.push("reminders".into());
-        assert!(messages(&t, &l, None)[0].contains("⚠️ Could not read reminders; check the dashboard."));
+        assert_eq!(messages(&t, &l, None), messages(&t, &list(1), None));
     }
 
     #[test]
@@ -469,7 +465,7 @@ mod tests {
         assert!(body.contains("work #4 · plan v2 ready") && !body.contains("Could not read"), "{body}");
 
         // The next day it stays unreadable: after the hour the message goes
-        // out with the warning line. The window starts again each day.
+        // out with the item. The window starts again each day.
         assert!(matches!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "09:10")).await.unwrap(), Outcome::Retrying(_)));
         assert!(matches!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "10:09")).await.unwrap(), Outcome::Retrying(_)));
         let Outcome::Queued(rows) = tick(ws, &cfg, None, &failing, &at("2026-11-13", "10:10")).await.unwrap() else {
@@ -477,8 +473,14 @@ mod tests {
         };
         let body: String =
             sqlx::query_scalar("SELECT body FROM outbound_queue WHERE id = ?1").bind(rows[0]).fetch_one(&wa).await.unwrap();
-        assert!(body.contains("work #4") && body.contains("⚠️ Could not read work items"), "{body}");
+        assert!(body.contains("work #4") && !body.contains("Could not read"), "{body}");
         assert_eq!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "11:00")).await.unwrap(), Outcome::NotDue);
+
+        let broken_only: Vec<Box<dyn Source>> = vec![Box::new(Broken)];
+        assert!(matches!(tick(ws, &cfg, None, &broken_only, &at("2026-11-14", "09:00")).await.unwrap(), Outcome::Retrying(_)));
+        assert_eq!(tick(ws, &cfg, None, &broken_only, &at("2026-11-14", "10:00")).await.unwrap(), Outcome::Empty);
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_queue").fetch_one(&wa).await.unwrap();
+        assert_eq!(total, 2);
     }
 
     /// Review L3: configured texts and the URL cannot push a message over
@@ -488,7 +490,6 @@ mod tests {
         let t = NeedsYouTexts {
             header: "H".repeat(3000),
             continued: "C".repeat(3000),
-            unreadable: format!("{} {{source}}", "U".repeat(3000)),
         };
         let long_url = format!("https://dash.example.test/{}", "p".repeat(2000));
         for url in [Some(URL), Some(long_url.as_str()), None] {
