@@ -11,6 +11,15 @@ use swarm_proto::wire::{self, Answer, InstanceKind, NodeKey};
 
 use super::role::{self, StoredAnswer};
 
+#[cfg(all(not(test), feature = "test-soft"))]
+static FIXTURE_ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(all(not(test), feature = "test-soft"))]
+pub(crate) fn is_fixture(ws: &Path) -> bool {
+    ws.canonicalize().is_ok_and(|root| FIXTURE_ROOTS.lock().unwrap().contains(&root))
+}
+
 /// How the gate of a test workspace answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -35,6 +44,8 @@ pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
 
 /// A control-permit fixture with the caller's node name and swarm settings.
 pub fn set_named_gate(ws: &Path, gate: Gate, node: &str, swarm_extra: &str, extra: &str) {
+    #[cfg(all(not(test), feature = "test-soft"))]
+    FIXTURE_ROOTS.lock().unwrap().insert(ws.canonicalize().unwrap());
     let der = SigningKey::generate().unwrap();
     let k = SigningKey::from_pkcs8(&der).unwrap();
     let enabled = gate != Gate::Off;

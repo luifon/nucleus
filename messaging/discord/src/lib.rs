@@ -681,7 +681,10 @@ mod gate_tests {
         polled.store(false, Ordering::SeqCst);
         std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\ninternet_probe = \"127.0.0.1:9\"\n[instance]\ntest = true\n").unwrap();
         let e = super::post(d.path(), ran()).await.unwrap_err();
-        assert!(format!("{e:#}").contains("swarm-incomplete"), "{e:#}");
+        assert_eq!(
+            nucleus_core::swarm::gate::waits(&e).map(|wait| &wait.refusal),
+            Some(&nucleus_core::swarm::gate::Refusal::Settings),
+        );
         assert!(!polled.load(Ordering::SeqCst), "the request was not made");
     }
 }

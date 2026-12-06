@@ -3398,14 +3398,22 @@ pub(crate) fn load_swarm_at(workspace_root: &Path, required: bool) -> Result<(Sw
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    swarm_interlock(p.swarm.enabled)?;
+    // Linked test crates register their fixtures in memory. Reading a
+    // settings file, including a legacy [instance] table, cannot register one.
+    #[cfg(all(not(test), feature = "test-soft"))]
+    let registered_fixture = crate::swarm::test_support::is_fixture(workspace_root);
+    #[cfg(not(all(not(test), feature = "test-soft")))]
+    let registered_fixture = false;
+    if !registered_fixture {
+        swarm_interlock(p.swarm.enabled)?;
+    }
     // The protocol tests still exercise both historical signature domains.
     #[cfg(test)]
     let fixture_test_domain = toml::from_str::<toml::Value>(&text).ok()
         .and_then(|settings| settings.get("instance")?.get("test")?.as_bool())
         .unwrap_or(false);
     #[cfg(not(test))]
-    let fixture_test_domain = false;
+    let fixture_test_domain = registered_fixture;
     Ok((p.swarm, p.nodes.name, fixture_test_domain))
 }
 
