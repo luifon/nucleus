@@ -246,6 +246,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let memory = d.path().join("memory");
         std::fs::create_dir(&memory).unwrap();
+        // A temporary folder can inherit its parent's group on macOS.
+        let gid = rustix::fs::Gid::from_raw(unsafe { libc::getegid() });
+        rustix::fs::chown(&memory, None, Some(gid)).unwrap();
         for f in ["backup_offsite.db", "backup_offsite.db-wal", "tasks.db", "node.log"] {
             std::fs::write(memory.join(f), b"x").unwrap();
             std::fs::set_permissions(memory.join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
