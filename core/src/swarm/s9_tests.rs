@@ -114,8 +114,8 @@ async fn fake_devices_follow_both_takeovers_through_the_test_decider_and_fault_p
         let server=tokio::spawn(async move{axum::serve(listener,nucleus_decider::server::router(decider)).await.unwrap()});
         let controls=[root.path().join("proxy-a"),root.path().join("proxy-b")];
         for control in &controls {std::fs::create_dir_all(control).unwrap();}
-        let pa=swarm_fault_proxy::start("127.0.0.1:0".parse().unwrap(),address,&controls[0],&swarm_fault_proxy::Allowed::TestInstance(paths[0].clone())).await.unwrap();
-        let pb=swarm_fault_proxy::start("127.0.0.1:0".parse().unwrap(),address,&controls[1],&swarm_fault_proxy::Allowed::TestInstance(paths[1].clone())).await.unwrap();
+        let pa=swarm_fault_proxy::start("127.0.0.1:0".parse().unwrap(),address,&controls[0]).await.unwrap();
+        let pb=swarm_fault_proxy::start("127.0.0.1:0".parse().unwrap(),address,&controls[1]).await.unwrap();
         let ha=Http::new(&format!("http://{}",pa.addr),Duration::from_secs(1)).unwrap();
         let hb=Http::new(&format!("http://{}",pb.addr),Duration::from_secs(1)).unwrap();
         let(mut sa,mut sb)=(0,0);

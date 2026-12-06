@@ -3,7 +3,7 @@
 # own TLS front and the receiver of its certificate. Run it as root there.
 # It is a DRY RUN unless --apply is given: it prints every command it would
 # run and changes nothing. Every step can be run again after a failure at
-# any step: folders of a test prefix get their marker first, accounts and
+# any step: folders of a custom prefix get their marker first, accounts and
 # keys are created only when missing, and every other step is idempotent.
 #
 # What it sets up (names from `nucleus instance names`: <base> is
@@ -142,12 +142,9 @@ UNIT_DIR=/etc/systemd/system
 for u in "$DEC_USER" "$TLS_USER" "$IN_USER"; do
   [ "${#u}" -le 32 ] || { echo "refused: the account name $u is longer than 32 characters; use a shorter prefix" >&2; exit 2; }
 done
-KIND_WORD=live
-[ "$INSTANCE_KIND" = test ] && KIND_WORD=test
-
 # ── the settings template ──────────────────────────────────────────────────
 render_config_template() {
-  sed -e "s|__DEC_STATE__|$DEC_STATE|g" -e "s|^instance = \"[a-z]*\"|instance = \"$KIND_WORD\"|" "$ROOT/tools/decider/decider.toml.example"
+  sed -e "s|__DEC_STATE__|$DEC_STATE|g" "$ROOT/tools/decider/decider.toml.example"
 }
 if [ "$PRINT_TEMPLATE" = 1 ]; then render_config_template; exit 0; fi
 
@@ -190,7 +187,7 @@ user_step() {  # [--quiet] <user> <command…>  (--quiet: its output is not show
 }
 account_exists() { getent passwd "$1" >/dev/null 2>&1; }
 
-# A folder of a test prefix: created with its marker first, by rename, so a
+# A folder of a custom prefix: created with its marker first, by rename, so a
 # failed run leaves it absent or complete (the signer's review finding).
 prepare_dir() {
   [ -z "$INSTANCE_DEFAULT" ] || return 0
@@ -212,7 +209,7 @@ prepare_dir() {
 }
 
 # A unit as installed: the template with this instance's names and, for a
-# test prefix, the install marker line.
+# custom prefix, the install marker line.
 render() {  # <template> [extra sed args…]
   local tmpl="$1"; shift
   sed -e "s|__DEC_USER__|$DEC_USER|g" -e "s|__DEC_LIB__|$DEC_LIB|g" -e "s|__DEC_ETC__|$DEC_ETC|g" \
@@ -333,15 +330,15 @@ case "$LISTEN" in
 esac
 LISTEN_PORT="${LISTEN##*:}"
 [ "$LISTEN_PORT" != "$PORT" ] || fail "--port $PORT is the decider's own loopback port; give the front another one"
-[ "$CFG_KIND" = "$KIND_WORD" ] || fail "instance = \"$CFG_KIND\" in $CONFIG: this is the $KIND_WORD instance (prefix $INSTANCE_PREFIX)"
-# Review L8: a test instance beside the live one shares none of its ports.
+[ "$CFG_KIND" = live ] || fail "instance = \"$CFG_KIND\" in $CONFIG: only live is supported (prefix $INSTANCE_PREFIX)"
+# A custom deployment must use different ports from the default one.
 if [ -z "$INSTANCE_DEFAULT" ]; then
   LIVE_CFG="$(sys_path /etc/nucleus-decider/decider.toml)" LIVE_CF="$(sys_path /etc/nucleus-decider-tls/Caddyfile)"
   LIVE_LISTEN="$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$LIVE_CFG" 2>/dev/null | head -1 || true)"
   LIVE_PORT="$(sed -n 's/^https:\/\/[^:]*:\([0-9]*\) {$/\1/p' "$LIVE_CF" 2>/dev/null | head -1 || true)"
   for p in "${LIVE_LISTEN##*:}" "$LIVE_PORT"; do
     [ -n "$p" ] || continue
-    [ "$p" != "$PORT" ] && [ "$p" != "${LISTEN##*:}" ] || fail "port $p is the live decider's (its listen ${LIVE_LISTEN:-none}, its front ${LIVE_PORT:-none}): give the test instance other ports"
+    [ "$p" != "$PORT" ] && [ "$p" != "${LISTEN##*:}" ] || fail "port $p is the live decider's (its listen ${LIVE_LISTEN:-none}, its front ${LIVE_PORT:-none}): use different ports for this prefix"
   done
 fi
 for v in "$STATE_FILE" "$KEY_FILE"; do

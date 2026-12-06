@@ -170,6 +170,9 @@ EOF
 echo "nucleus $*" >> "$FAKE_LOG/nucleus.log"
 # The instance's names come from the real code (core/src/instance_names.rs):
 # NUCLEUS_TEST_REAL_BIN is a built nucleus binary (ADR-049 package 2).
+if [ "$1 $2" = "instance job-switches" ] && [ "${FAKE_SWARM:-off}" = on ]; then
+  echo "true true"; exit 0
+fi
 if [ "$1 $2" = "instance names" ] || [ "$1 $2" = "instance job-switches" ]; then
   [ -x "${NUCLEUS_TEST_REAL_BIN:-}" ] || { echo "the deploy tests need NUCLEUS_TEST_REAL_BIN (a built nucleus)" >&2; exit 2; }
   exec "$NUCLEUS_TEST_REAL_BIN" "$@"
@@ -374,7 +377,7 @@ assert_matches "$OUT" '^\{"context":"homelab services: .*nucleus-whatsapp.*\}$'
 test_case "systemd installs every supported job without reading deployment state"
 new_box
 printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-printf '[instance]\ntest = true\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
+printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 export FAKE_SWARM=on FAKE_LIVE=7   # a state that cannot be read: not asked
 run tools/systemd/install.sh
 assert_eq "$RC" 0
@@ -392,7 +395,7 @@ unset FAKE_SWARM FAKE_LIVE
 test_case "launchd installs every supported job without reading deployment state"
 new_box
 printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-printf '[instance]\ntest = true\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
+printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 export FAKE_SWARM=on FAKE_LIVE=3
 run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0
@@ -406,8 +409,9 @@ test_case "launchd validates every rendered job template with an XML-sensitive h
 new_box
 mv "$H" "$BOX/home&fixture"
 H="$BOX/home&fixture"
+export FAKE_SWARM=on
 printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=xml.fixture\n' > "$R/.env"
-printf '[instance]\ntest = true\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
+printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh
 assert_eq "$RC" 0 "$OUT"
 for template in "$R/tools/launchd/"*.plist.example; do
@@ -421,6 +425,7 @@ for template in "$R/tools/launchd/"*.plist.example; do
       fail_test "malformed rendered $job"
   fi
 done
+unset FAKE_SWARM
 if [ "$(uname -s)" = Darwin ]; then
   for template in "$REAL_REPO/tools/"{broker/logins-dashboard,caddy/caddy,deploy/signer}.plist.example; do
     rendered="$BOX/$(basename "$template" .example)"
@@ -429,10 +434,10 @@ if [ "$(uname -s)" = Darwin ]; then
   done
 fi
 
-test_case "test-prefix launchd adoption requires a matching template or exact reviewed digest"
+test_case "custom-prefix launchd adoption requires a matching template or exact reviewed digest"
 new_box
 printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-printf '[instance]\ntest = true\n' > "$R/nucleus.toml"
+: > "$R/nucleus.toml"
 run tools/launchd/install.sh --jobs whatsapp
 assert_eq "$RC" 0 "$OUT"
 agents="$H/Library/LaunchAgents"
@@ -936,7 +941,7 @@ assert_eq "$(stat -c %a "$plist" 2>/dev/null || stat -f %Lp "$plist")" 600
 assert_not_contains "$(logf argv)" "t0ken"
 
 # ── review round 3 ─────────────────────────────────────────────────────────
-test_case "systemd install of a test instance (ADR-049 review F7): units under its own prefix, the live units untouched"
+test_case "systemd installation under a custom prefix leaves the default units alone"
 new_box
 printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
 FAKE_LIVE=0 run tools/systemd/install.sh
@@ -1061,11 +1066,11 @@ assert_contains "$rendered" "ExecStart=/usr/local/lib/test.copy-signer/nucleus n
 assert_not_contains "$OUT" "sh -c sed"
 
 # ── package 2 fix round ────────────────────────────────────────────────────
-mark_test() { printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; }
+write_empty_settings() { : > "$R/nucleus.toml"; }
 
 test_case "P2-02: the root installers refuse a destination that is a symbolic link or a folder of another install"
 new_box
-mark_test
+write_empty_settings
 mkdir -p "$R/memory" "$BOX/outside" "$BOX/sys/usr/local/lib" "$BOX/sys/etc"
 printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"
 ln -s "$BOX/outside" "$BOX/sys/usr/local/lib/test.copy-node"
@@ -1102,12 +1107,6 @@ run tools/launchd/install.sh --uninstall
 printf '<plist/>\n<!-- nucleus-instance: dev -->\n' > "$H/Library/LaunchAgents/dev.node.plist"
 run tools/launchd/install.sh --uninstall
 [ -f "$H/Library/LaunchAgents/dev.node.plist" ] && fail_test "this prefix's marked plist was kept"
-# A test instance's prefix that overlaps the live one is refused outright.
-mark_test
-printf 'NUCLEUS_LAUNCHD_PREFIX=dev\n' > "$R/.env"
-run tools/launchd/install.sh --uninstall
-assert_eq "$RC" 2
-
 test_case "prefixed signer apply can resume after every interrupted root step"
 for os in Linux Darwin; do
   fail_at=0
@@ -1115,7 +1114,7 @@ for os in Linux Darwin; do
     new_box
     mkdir -p "$R/memory"
     : > "$R/memory/tasks.db"
-    printf '[instance]\ntest = true\n' > "$R/nucleus.toml"
+    : > "$R/nucleus.toml"
     printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
     cat > "$B/sudo" <<'FAKE'
 #!/usr/bin/env bash
@@ -1211,7 +1210,7 @@ done
 
 test_case "P2-08: one OS user does not get signers of both kinds"
 new_box
-mark_test
+write_empty_settings
 mkdir -p "$R/memory" "$BOX/sys/etc/nucleus-signer"
 printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"
 printf '[nodes]\nsigner_client_uid = %s\n' "$(id -u)" > "$BOX/sys/etc/nucleus-signer/nucleus.toml"
@@ -1231,13 +1230,13 @@ printf 'test.copy\n' > "$BOX/sys/etc/test.copy-signer/.nucleus-instance"
 printf '[nodes]\nsigner_client_uid = %s\n' "$(id -u)" > "$BOX/sys/etc/test.copy-signer/nucleus.toml"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 2
-assert_contains "$OUT" "the signer of the test instance test.copy is installed at"
+assert_contains "$OUT" "the signer for prefix test.copy is installed at"
 # A second test prefix is not "another kind": the text names the prefix
 # (F-F; the acceptance runs two test instances under two OS users).
 printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.other\n' "$R" > "$R/.env"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 2
-assert_contains "$OUT" "the signer of the test instance test.copy is installed at"
+assert_contains "$OUT" "the signer for prefix test.copy is installed at"
 assert_contains "$OUT" "one signer per workspace OS user"
 
 test_case "P2-10: the rendered default signer manifests are byte-identical to the recorded templates"
@@ -1527,7 +1526,7 @@ assert_access() {
   done
 }
 decider_config() {  # <state folder> [instance kind] → $BOX/decider.toml
-  sed -e "s|__DEC_STATE__|$1|g" -e "s|^instance = \"test\"|instance = \"${2:-live}\"|" "$REAL_REPO/tools/decider/decider.toml.example" > "$BOX/decider.toml"
+  sed -e "s|__DEC_STATE__|$1|g" -e "s|^instance = \"live\"|instance = \"${2:-live}\"|" "$REAL_REPO/tools/decider/decider.toml.example" > "$BOX/decider.toml"
   [ -f "$BOX/delivery.pub" ] || ssh-keygen -q -t ed25519 -N '' -C job -f "$BOX/delivery" </dev/null
 }
 DEC_ARGS() { echo "--config $BOX/decider.toml --binary $BOX/fake-decider --caddy $BOX/fake-caddy --name decider.example.com --port 8443"; }
@@ -1583,22 +1582,22 @@ run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contain
 decider_config /var/lib/elsewhere
 run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "must be in /var/lib/nucleus-decider"
 decider_config /var/lib/nucleus-decider test
-run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "this is the live instance"
+run tools/deploy/setup-decider.sh $(DEC_ARGS); assert_eq "$RC" 2; assert_contains "$OUT" "only live is supported"
 decider_config /var/lib/nucleus-decider
 printf 'command="x" ssh-ed25519 AAAA\n' > "$BOX/bad.pub"
 run tools/deploy/setup-decider.sh $(DEC_ARGS) --delivery-key "$BOX/bad.pub"; assert_eq "$RC" 2 "a key with options"
 
-test_case "decider setup: the settings template and a test prefix's own names"
+test_case "decider setup: the settings template and a custom prefix"
 new_box; decider_fakes
 run tools/deploy/setup-decider.sh --print-config-template
 assert_eq "$RC" 0
 assert_contains "$OUT" 'state_file = "/var/lib/nucleus-decider/state.json"'
 assert_contains "$OUT" 'instance = "live"'
-printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
 run tools/deploy/setup-decider.sh --print-config-template
 assert_contains "$OUT" 'key_file = "/var/lib/test.copy-decider/decider.key"'
-assert_contains "$OUT" 'instance = "test"'
-decider_config /var/lib/test.copy-decider test
+assert_contains "$OUT" 'instance = "live"'
+decider_config /var/lib/test.copy-decider
 run tools/deploy/setup-decider.sh $(DEC_ARGS)
 assert_eq "$RC" 0 "$OUT"
 assert_contains "$OUT" "prepare-decider-dir /var/lib/test.copy-decider .nucleus-instance test.copy"
@@ -1727,12 +1726,12 @@ check_test_decider() {
   [ ! -e "$BOX/sys/var/lib/nucleus-decider" ] || fail_test "the live state folder was written"
   public_server_access test.copy-decider test-copy-decider
 }
-test_case "decider setup --apply of a test prefix: markers first, repeatable after every step, beside the live names"
+test_case "decider setup --apply of a custom prefix: markers first, repeatable after every step, beside the live names"
 new_box; decider_fakes
-printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-decider_config /var/lib/test.copy-decider test
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+decider_config /var/lib/test.copy-decider
 sed -i 's|^listen = .*|listen = "127.0.0.1:7391"|' "$BOX/decider.toml"
-decider_apply_loop test tools/deploy/setup-decider.sh check_test_decider $(DEC_ARGS) --delivery-key "$BOX/delivery.pub"
+decider_apply_loop custom tools/deploy/setup-decider.sh check_test_decider $(DEC_ARGS) --delivery-key "$BOX/delivery.pub"
 
 test_case "decider setup: the firewall rule only with --apply-firewall, and the removal keeps the key"
 new_box; decider_fakes; decider_config /var/lib/nucleus-decider
@@ -1764,7 +1763,7 @@ assert_contains "$OUT" "+ systemctl disable --now nucleus-decider-certin.timer"
 assert_contains "$OUT" "AllowUsers/AllowGroups entry for"
 assert_contains "$OUT" "/usr/local/bin/nucleus-decider"
 
-test_case "decider setup refuses files root would run that others can change (review H3), a wrong pin, and a test instance on the live ports (L8)"
+test_case "decider setup refuses files root would run that others can change (review H3), a wrong pin, and a prefixed deployment on the default ports (L8)"
 new_box; decider_fakes; decider_config /var/lib/nucleus-decider
 EXTRA_ENV="$(ROOTENV 0)" run tools/deploy/setup-decider.sh $(DEC_ARGS) --caddy-sha256 "$(printf '0%.0s' $(seq 64))" --apply
 assert_eq "$RC" 2; assert_contains "$OUT" "does not have the SHA-256 given by --caddy-sha256"
@@ -1782,10 +1781,10 @@ assert_eq "$RC" 2; assert_contains "$OUT" "run this from a root-owned copy of th
 chmod g-w "$R/tools/deploy"
 EXTRA_ENV="$(ROOTENV 0) NUCLEUS_FAKE_ROOT_UID=4242" run tools/deploy/setup-decider.sh $(DEC_ARGS) --apply
 assert_eq "$RC" 2; assert_contains "$OUT" "is not owned by root or is writable by others"
-# A test instance on the live decider's front port is refused.
+# A prefixed deployment on the default decider's front port is refused.
 mkdir -p "$BOX/sys/etc/nucleus-decider-tls"; printf 'https://decider.example.com:8443 {\n}\n' > "$BOX/sys/etc/nucleus-decider-tls/Caddyfile"
-printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
-decider_config /var/lib/test.copy-decider test
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+decider_config /var/lib/test.copy-decider
 sed -i 's|^listen = .*|listen = "127.0.0.1:7391"|' "$BOX/decider.toml"
 run tools/deploy/setup-decider.sh $(DEC_ARGS)
 assert_eq "$RC" 2; assert_contains "$OUT" "port 8443 is the live decider's"

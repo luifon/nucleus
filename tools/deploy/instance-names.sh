@@ -1,27 +1,9 @@
-# Machine-wide names of an instance (ADR-049 §6 step 2), for the install
-# scripts. Source it; do not run it.
+# Resolve a deployment prefix and system paths through
+# `nucleus instance names`. Source this file from install scripts.
 #
-# The names and the rule for a test instance's prefix live in one place, the
-# Rust code (core/src/instance_names.rs), reached through
-# `nucleus instance names`. This file only asks it and checks the answer.
-#
-# instance_names <workspace root> [linux|macos] sets
-#   INSTANCE_KIND     test or live
-#   INSTANCE_PREFIX   NUCLEUS_LAUNCHD_PREFIX, dev.nucleus for the live default
-#   INSTANCE_DEFAULT  1 for the default prefix, else empty
-#   NAME_BASE UNIT_PREFIX NODE_LIB NODE_ETC NODE_USER_UNIT NODE_LABEL
-#   SIGNER_USER SIGNER_LIB SIGNER_ETC SIGNER_STATE SIGNER_SOCKET SIGNER_KEY
-#   SIGNER_UNIT SIGNER_LABEL DECIDER_BASE DECIDER_UNIT DECIDER_CERT_STATUS
-# and returns 1, with the reason on stderr, when the names are refused (a
-# test instance with a missing or invalid prefix, or names that exist on the
-# machine without its install marker). It never falls back to the live names
-# for a test instance.
-#
-# The binary is $NUCLEUS_BIN, else <root>/target/release/nucleus. Only when it
-# gives no answer (not built yet, or older than this file), and the
-# workspace's nucleus.toml cannot mark a test instance (it does not contain
-# the word `instance`) and the prefix is unset or the default, are the live
-# names used without it.
+# instance_names <workspace root> [linux|macos] sets INSTANCE_PREFIX,
+# INSTANCE_DEFAULT (1 for dev.nucleus), and the node, signer and decider
+# paths. An older or missing binary can use the default names only.
 
 # The file an install script writes into each folder it creates for a
 # non-default prefix (instance_names::MARKER_FILE).
@@ -89,7 +71,7 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
     keys=$((keys + 1))
   done <<< "$out"
   [ "$keys" = 19 ] || { echo "instance names: incomplete answer ($keys of 19 names)" >&2; return 1; }
-  case "$INSTANCE_KIND" in live|test) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
+  case "$INSTANCE_KIND" in live) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
   if [ "$INSTANCE_PREFIX" = dev.nucleus ]; then INSTANCE_DEFAULT=1; else INSTANCE_DEFAULT=""; fi
   return 0
 }
@@ -134,8 +116,8 @@ check_dest() {
   return 0
 }
 
-# P2-08: one signer per workspace OS user and kind. Refused when a signer of
-# the other kind (live default names, or a folder with another prefix's
+# P2-08: one signer per workspace OS user. Refused when a signer of
+# another deployment (default names, or a folder with another prefix's
 # marker) is installed whose configuration names the same workspace uid, or
 # whose configuration cannot be read.
 #   check_other_kind_signer <workspace uid> <os>

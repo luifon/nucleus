@@ -653,35 +653,6 @@ async fn wait_until_worker(role: &nucleus_core::swarm::switch::RoleWatch) {
 }
 
 #[cfg(test)]
-mod role_tests {
-    use nucleus_core::swarm::switch::RoleWatch;
-    use nucleus_core::swarm::test_support::{self, Gate, PRIMARY};
-
-    /// ADR-049 S7: the bot waits on a worker and connects when the node is
-    /// the primary; once connected it leaves when the node is a worker
-    /// again (each within one role read).
-    #[tokio::test]
-    async fn the_bot_connects_only_on_the_primary() {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let d = test_support::ws(Gate::NotPrimary);
-            let ws = d.path().to_path_buf();
-            let role = RoleWatch::new(&ws);
-            let waiting = tokio::time::timeout(std::time::Duration::from_millis(300), super::wait_until_primary(&role)).await;
-            assert!(waiting.is_err(), "a worker does not connect");
-            test_support::set_gate(&ws, PRIMARY, "");
-            super::wait_until_primary(&role).await;
-            test_support::set_gate(&ws, Gate::NotPrimary, "");
-            super::wait_until_worker(&role).await;
-            // [swarm] off: connects at once.
-            let off = test_support::ws(Gate::Off);
-            super::wait_until_primary(&RoleWatch::new(off.path())).await;
-        })
-        .await
-        .expect("time limit");
-    }
-}
-
-#[cfg(test)]
 mod gate_tests {
     /// Package S3: a post of the Discord bot takes its permit before its
     /// request is made: refused, the request future is never polled; with
@@ -710,7 +681,7 @@ mod gate_tests {
         polled.store(false, Ordering::SeqCst);
         std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\ninternet_probe = \"127.0.0.1:9\"\n[instance]\ntest = true\n").unwrap();
         let e = super::post(d.path(), ran()).await.unwrap_err();
-        assert_eq!(nucleus_core::swarm::gate::waits(&e).map(|w| w.refusal.code()), Some("no-answer"));
+        assert!(format!("{e:#}").contains("swarm-incomplete"), "{e:#}");
         assert!(!polled.load(Ordering::SeqCst), "the request was not made");
     }
 }

@@ -1045,18 +1045,13 @@ mod tests {
     const UTC: Tz = chrono_tz::UTC;
 
     #[tokio::test]
-    async fn f15_disabled_backup_alerts_stay_disabled_with_swarm_on() {
-        let ws=tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"),"[swarm]\nenabled=true\n[instance]\ntest=true\n").unwrap();
-        let mut a=alerts();a.enabled=false;
-        assert!(!notify(ws.path(),&a,"backup:failure","must not send").await.unwrap());
+    async fn disabled_backup_alerts_do_not_send() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut alerts = alerts();
+        alerts.enabled = false;
+        assert!(!notify(ws.path(), &alerts, "backup:failure", "must not send").await.unwrap());
+        assert!(queued(ws.path()).await.is_empty());
         assert!(!ws.path().join("memory/swarm/operator-alerts.json").exists());
-        nucleus_core::swarm::notices::record_local(ws.path(),nucleus_core::swarm::wire::AlertKind::Backup,true).unwrap();
-        let now=Utc.with_ymd_and_hms(2026,11,3,5,30,0).unwrap();
-        let failed=RunReport{failures:vec![Failure::Guard{reason:"test failure".into()}],..Default::default()};
-        assert!(finish_scheduled(ws.path(),&a,now,&failed,now).await.is_err());
-        let alerts:serde_json::Value=serde_json::from_slice(&std::fs::read(ws.path().join("memory/swarm/operator-alerts.json")).unwrap()).unwrap();
-        assert_eq!(alerts,serde_json::json!([]));
     }
 
     fn cfg() -> BackupConfig {

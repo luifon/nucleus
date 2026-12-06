@@ -22,11 +22,10 @@
 //!   clone scenario).
 //!
 //! After binding it writes the port to `fault-proxy.port` in the same
-//! folder. It refuses to start outside a test instance (`[instance] test =
-//! true` in the workspace's `nucleus.toml`) unless `--unit-test` is given.
+//! folder. This library is used by tests.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,23 +94,6 @@ pub fn set_mode(dir: &Path, mode: Mode) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(MODE_FILE))
 }
 
-/// Whether the workspace at `root` is a test instance (`[instance] test =
-/// true` in its `nucleus.toml`).
-pub fn is_test_instance(root: &Path) -> Result<bool, String> {
-    let text = std::fs::read_to_string(root.join("nucleus.toml")).map_err(|e| format!("reading {}/nucleus.toml: {e}", root.display()))?;
-    let v: toml::Value = text.parse().map_err(|e| format!("nucleus.toml: {e}"))?;
-    Ok(v.get("instance").and_then(|i| i.get("test")).and_then(|t| t.as_bool()) == Some(true))
-}
-
-/// Where the proxy may run.
-#[derive(Debug, Clone)]
-pub enum Allowed {
-    /// A test instance's workspace root (checked).
-    TestInstance(PathBuf),
-    /// The `--unit-test` flag: no workspace.
-    UnitTest,
-}
-
 /// A started proxy. Dropping it stops the listener and closes every open
 /// connection.
 pub struct Proxy {
@@ -129,12 +111,7 @@ impl Drop for Proxy {
 
 /// Start the proxy: listen on `listen` (loopback only) and forward to
 /// `upstream`, controlled by the files in `control`.
-pub async fn start(listen: SocketAddr, upstream: SocketAddr, control: &Path, allowed: &Allowed) -> Result<Proxy, String> {
-    if let Allowed::TestInstance(root) = allowed {
-        if !is_test_instance(root)? {
-            return Err(format!("{} is not a test instance ([instance] test = true); the fault proxy runs only there", root.display()));
-        }
-    }
+pub async fn start(listen: SocketAddr, upstream: SocketAddr, control: &Path) -> Result<Proxy, String> {
     if !listen.ip().is_loopback() {
         return Err(format!("listen = {listen}: the fault proxy listens on a loopback address only"));
     }
@@ -293,7 +270,7 @@ mod tests {
                 }
             });
             let dir = tempfile::tempdir().unwrap();
-            let p = start("127.0.0.1:0".parse().unwrap(), upstream, dir.path(), &Allowed::UnitTest).await.unwrap();
+            let p = start("127.0.0.1:0".parse().unwrap(), upstream, dir.path()).await.unwrap();
             assert_eq!(std::fs::read_to_string(dir.path().join(PORT_FILE)).unwrap().trim(), p.addr.port().to_string());
             let roundtrip = |wait: Duration| async move {
                 let mut s = TcpStream::connect(p.addr).await.unwrap();
@@ -338,18 +315,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn it_refuses_outside_a_test_instance_and_off_loopback() {
+    async fn it_refuses_off_loopback() {
         let dir = tempfile::tempdir().unwrap();
-        let up: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        std::fs::write(dir.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
-        let live = Allowed::TestInstance(dir.path().to_path_buf());
-        let e = start("127.0.0.1:0".parse().unwrap(), up, dir.path(), &live).await.err().unwrap();
-        assert!(e.contains("not a test instance"), "{e}");
-        std::fs::write(dir.path().join("nucleus.toml"), "[nodes]\nname = \"x\"\n").unwrap();
-        assert!(start("127.0.0.1:0".parse().unwrap(), up, dir.path(), &live).await.is_err(), "no [instance] table: not a test instance");
-        std::fs::write(dir.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        assert!(start("127.0.0.1:0".parse().unwrap(), up, dir.path(), &live).await.is_ok());
-        let e = start("0.0.0.0:0".parse().unwrap(), up, dir.path(), &Allowed::UnitTest).await.err().unwrap();
+        let up = "127.0.0.1:9".parse().unwrap();
+        let e = start("0.0.0.0:0".parse().unwrap(), up, dir.path()).await.err().unwrap();
         assert!(e.contains("loopback"), "{e}");
     }
 }

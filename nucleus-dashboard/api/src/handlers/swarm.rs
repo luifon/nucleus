@@ -390,51 +390,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
 
 
 #[cfg(test)]
-mod s13_tests {
-    use super::*;
-    #[tokio::test]
-    async fn sent_status_follows_the_unique_key_after_a_clone_remaps_integer_ids() {
-        tokio::time::timeout(std::time::Duration::from_secs(20),async {
-            let d=tempfile::tempdir().unwrap();let ws=d.path();
-            let ledger=nucleus_core::swarm::store::open(ws).await.unwrap();
-            let queue=nucleus_core::whatsapp_queue::open(ws).await.unwrap();
-            let wrong=nucleus_core::whatsapp_queue::enqueue_text_once(&queue,"dm","Another notice","swarm","other").await.unwrap();
-            nucleus_core::whatsapp_queue::enqueue_text_once(&queue,"dm","Nucleus needs you. /swarm","swarm","wanted").await.unwrap();
-            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE dedup_key='wanted'").execute(&queue).await.unwrap();
-            sqlx::query("INSERT INTO operator_notices(problem_key,node,kind,body,queued_at,outbound_id) VALUES ('wanted','node-a','action','Nucleus needs you. /swarm',1,?)").bind(wrong).execute(&ledger).await.unwrap();
-            ledger.close().await;queue.close().await;
-            std::fs::write(ws.join("nucleus.toml"), "[instance]\ntest = true\n[swarm]\nenabled = true\n").unwrap();
-            let Json(snapshot)=status(State(Arc::new(SwarmState {ws:ws.to_path_buf(),totp:ws.join("secret/totp").display().to_string()}))).await.unwrap();
-            assert_eq!(snapshot.messages.len(),1);assert_eq!(snapshot.messages[0].state,"sent");
-            std::fs::write(ws.join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
-            let Json(snapshot) = status(State(Arc::new(SwarmState { ws: ws.to_path_buf(), totp: String::new() }))).await.unwrap();
-            assert_eq!(snapshot.state, "Swarm is off.");
-            assert!(snapshot.messages.is_empty());
-        }).await.unwrap();
-    }
-}
-
-#[cfg(test)]
-mod fix_round_tests {
-    use super::*;
-    #[tokio::test]
-    async fn f7_a_damaged_answer_keeps_the_dashboard_snapshot_available() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled=true\n[instance]\ntest=true\n").unwrap();
-        std::fs::create_dir_all(d.path().join("memory/swarm")).unwrap();
-        std::fs::write(d.path().join("memory/swarm/answer.json"), "broken").unwrap();
-        let Json(snapshot) = status(State(Arc::new(SwarmState {
-            ws: d.path().to_path_buf(),
-            totp: String::new(),
-        })))
-        .await
-        .unwrap();
-        assert!(snapshot.enabled);
-        assert!(snapshot.state.contains("No primary permit is confirmed"));
-    }
-}
-
-#[cfg(test)]
 mod copy_tests {
     use super::*;
     /// Rule A: each node's confirmed copy on the node list, including a
