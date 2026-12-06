@@ -637,7 +637,6 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         public_url: s.public_url.clone(),
         // The dashboard decides items; the engineers' repository output
         // runs in `nucleus work tick`.
-        agents: Default::default(),
         merge_reviewer: None,
         // The dashboard dispatches no run session: `nucleus work tick` does.
         usage_probe: Arc::new(nucleus_core::usage::guard::NoProbe),

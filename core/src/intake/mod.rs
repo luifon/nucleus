@@ -1,27 +1,10 @@
-//! Intake (ADR-049 §3.1, package C11): everything that arrives is
-//! recorded, assigned at most once, and started at most once.
-//!
-//! - Rules ([`rules`]) assign everything that states its origin: an issue
-//!   or `nucleus work start` to the repository's engineer (a run), an
-//!   `alert` event to the profile that owns its service, a scheduled job to
-//!   the agent it names.
-//! - The model ([`model`]) reads only the operator's own free words, from
-//!   a code-built request, and returns a closed-form reading; code accepts
-//!   it only when the profile exists and the kind is in its allowed list
-//!   (`allowed` in the private registry; default: `reply` for areas,
-//!   `reply` and `run` for engineers, ruling D11.1). A run it starts begins
-//!   in planning, and its plan always waits for the operator's approval
-//!   (review C11-06; approval by code is only for runs a rule assigned).
-//! - [`run_once`] is the single entry point the work tick calls, behind
-//!   [`is_primary`] (ADR-049 §3.8: only the primary runs intake).
-//! - `memory/intake.db` ([`store`]) has one writer, this module (D11.3).
+//! Record arrivals and dispatch runs for configured repositories.
 
 pub mod model;
 pub mod rules;
 pub mod store;
 pub mod surfaces;
 
-use crate::agents::profiles::{Profile, ProfileKind};
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -31,12 +14,11 @@ use store::{Arrival, Assignment, NewArrival, Origin};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    /// An answer: a read-only session of the profile.
+    /// A historical assignment for a read-only reply.
     Reply,
-    /// One piece of background work: a session with the profile's
-    /// permission (area agents).
+    /// A historical assignment for an area agent task.
     Task,
-    /// A run of the repository's engineer (it starts in planning).
+    /// A run that starts in planning for a configured repository.
     Run,
 }
 
@@ -54,25 +36,6 @@ impl Kind {
     }
 }
 
-/// The kinds a profile accepts from the model by default (ruling D11.1).
-pub fn default_allowed(kind: ProfileKind) -> Vec<String> {
-    match kind {
-        ProfileKind::Engineer => vec!["reply".into(), "run".into()],
-        ProfileKind::Area => vec!["reply".into()],
-        ProfileKind::Venue => vec![],
-    }
-}
-
-/// The kinds a profile of `kind` may list at all: engineers change a
-/// repository only through a run; area agents have no repository.
-pub fn possible(kind: ProfileKind) -> &'static [&'static str] {
-    match kind {
-        ProfileKind::Engineer => &["reply", "run"],
-        ProfileKind::Area => &["reply", "task"],
-        ProfileKind::Venue => &[],
-    }
-}
-
 /// Whether this process runs intake now (ADR-049 §3.8: only the primary
 /// runs intake and dispatch). A permit of a control tick (review S2-01):
 /// with `[swarm]` off always given, as before; with it on, only while this
@@ -86,10 +49,6 @@ pub fn control_permit(ws: &std::path::Path) -> std::result::Result<crate::swarm:
 pub struct IntakeCtx<'a> {
     pub work: &'a crate::work::pipeline::Ctx,
     pub db: SqlitePool,
-    /// `skill_learner.db`: the registry's recorded hash and the profiles'
-    /// trusted knowledge.
-    pub learner: SqlitePool,
-    pub profiles: Vec<Profile>,
     /// The intake model; `None` in the work tick: the operator's words wait
     /// for a surface that gives one (`nucleus intake --words`; C12's
     /// surfaces).
@@ -97,17 +56,12 @@ pub struct IntakeCtx<'a> {
 }
 
 impl<'a> IntakeCtx<'a> {
-    /// The context for `work`: intake.db, the learner's database, the
-    /// trusted profiles, no interpreter.
+    /// Open intake.db for work without a model interpreter.
     pub async fn open(work: &'a crate::work::pipeline::Ctx) -> Result<IntakeCtx<'a>> {
         let ws = &work.ws;
-        let learner = crate::skill_learner::open(ws).await?;
-        let profiles = crate::work::pipeline::trusted_agent_profiles(work, &learner).await?;
         Ok(IntakeCtx {
             work,
             db: store::open(ws).await?,
-            learner,
-            profiles,
             interpreter: None,
         })
     }
@@ -268,103 +222,52 @@ fn texts<'c>(ctx: &'c IntakeCtx<'_>) -> &'c crate::config::WorkTexts {
 /// when nothing takes it. `None` when it was assigned (the start follows).
 async fn assign(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<Option<Outcome>> {
     let t = texts(ctx);
-    match rules::rule_for(a, &ctx.profiles) {
+    match rules::rule_for(a, &ctx.work.cfg.repos) {
         rules::Ruled::Assign(s, rule) => {
             store::assign(&ctx.db, a.id, &s, &format!("rule:{rule}"), None).await?;
             Ok(None)
         }
         rules::Ruled::Unassigned(why) => {
             let text = match why {
-                rules::Unassigned::NoEngineer => &t.intake_no_engineer,
+                rules::Unassigned::NoRepository => &t.intake_no_engineer,
                 rules::Unassigned::NoOwner => &t.intake_no_owner,
                 rules::Unassigned::NoAgent => &t.intake_no_agent,
                 rules::Unassigned::EmitterNotAllowed => &t.intake_alert_not_allowed,
-                rules::Unassigned::KindNotAllowed => &t.intake_kind_not_allowed,
             };
             store::settle(&ctx.db, a.id, "unassigned", text).await?;
             Ok(Some(Outcome::Unassigned { arrival: a.id, text: text.clone() }))
         }
         rules::Ruled::Model => {
             let Some(interpreter) = &ctx.interpreter else { return Ok(None) };
-            let request = request_for(&ctx.profiles, a);
+            let request = request_for(&ctx.work.cfg.repos, a);
             let raw = interpreter.interpret(&request).await.context("the intake interpreter")?;
-            match model::parse_reading(&raw, &request) {
-                model::Reading::Assign { kind, profile, level, repo } => {
-                    let s = Assignment { kind, profile, level, repo };
-                    // The reading is stored as the validated fields only.
-                    let json = serde_json::json!({ "kind": kind.as_str(), "profile": s.profile, "level": s.level, "repo": s.repo }).to_string();
-                    store::assign(&ctx.db, a.id, &s, "model", Some(&json)).await?;
-                    Ok(None)
-                }
-                model::Reading::Unclear => {
-                    store::settle(&ctx.db, a.id, "unclear", &t.intake_unclear).await?;
-                    Ok(Some(Outcome::Unclear { arrival: a.id, text: t.intake_unclear.clone() }))
-                }
-            }
+            let Some(repo) = model::selected_repo(&raw, &request) else {
+                store::settle(&ctx.db, a.id, "unclear", &t.intake_unclear).await?;
+                return Ok(Some(Outcome::Unclear { arrival: a.id, text: t.intake_unclear.clone() }));
+            };
+            let assignment = Assignment {
+                kind: Kind::Run,
+                profile: repo.into(),
+                level: "lead".into(),
+                repo: Some(repo.into()),
+            };
+            let json = serde_json::json!({ "kind": "run", "repo": repo }).to_string();
+            store::assign(&ctx.db, a.id, &assignment, "model", Some(&json)).await?;
+            Ok(None)
         }
     }
 }
 
-/// The request for the operator's words of `a`: his text, its origin, and
-/// the profiles he may give work to with their allowed kinds and the
-/// levels. Nothing else.
-pub fn request_for(profiles: &[Profile], a: &Arrival) -> model::Request {
+pub fn request_for(repos: &[crate::config::WorkRepo], a: &Arrival) -> model::Request {
     model::Request {
         text: crate::work::clip(a.words.as_deref().unwrap_or_default(), model::MAX_WORDS_CHARS),
         origin: a.source.clone(),
-        profiles: offers(profiles),
-        levels: crate::work::levels::LEVELS.iter().map(|l| l.to_string()).collect(),
+        repositories: repos.iter().map(|repo| repo.repo.clone()).collect(),
     }
 }
 
-/// The code-built list of profiles for a request: engineers and area
-/// agents with their allowed kinds; descriptions cut.
-pub fn offers(profiles: &[Profile]) -> Vec<model::Offer> {
-    profiles
-        .iter()
-        .filter(|p| matches!(p.kind, ProfileKind::Engineer | ProfileKind::Area) && !p.allowed.is_empty())
-        .map(|p| model::Offer {
-            name: p.name.clone(),
-            kind: p.kind.as_str().to_string(),
-            description: p.description.as_deref().map(|d| crate::work::clip(&crate::work::one_line(d), model::DESCRIPTION_CHARS)),
-            allowed: p.allowed.clone(),
-            repo: p.engineer.as_ref().and_then(|e| e.github.clone()),
-        })
-        .collect()
-}
-
-/// The link target of arrival `id`'s task (`intake = arrival-<id>`); only
-/// intake writes the link (`tasks::create_for_intake`, review C11-03).
-fn task_target(id: i64) -> String {
-    format!("arrival-{id}")
-}
-
-/// The task intake created for arrival `id`, if any.
-async fn linked_task(ctx: &IntakeCtx<'_>, id: i64) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT task_id FROM task_links WHERE rel = ?1 AND target = ?2")
-        .bind(crate::tasks::INTAKE_LINK)
-        .bind(task_target(id))
-        .fetch_optional(&ctx.work.tasks_db)
-        .await?)
-}
-
-/// Launch task `id` when it is still queued and no worker claimed it.
-async fn relaunch_if_unclaimed(ctx: &IntakeCtx<'_>, id: &str) -> Result<()> {
-    let row: Option<(String, Option<i64>)> = sqlx::query_as("SELECT status, runner_pid FROM tasks WHERE id = ?1").bind(id).fetch_optional(&ctx.work.tasks_db).await?;
-    if let Some((status, None)) = row {
-        if status == "queued" {
-            ctx.work.launcher.launch(&ctx.work.ws, &ctx.work.tasks_db, id).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Start the assigned work of `a` once. A run goes through
-/// `pipeline::start_run_as` with the arrival's own event reference
-/// (`intake:<id>`), which returns the existing run on a second call; a task
-/// is looked up by its `intake:arrival-<id>` link before it is created. So
-/// a crash between the start and the `started` record starts nothing twice:
-/// the next tick finds the work and records it.
+/// Start a run using the arrival's `intake:<id>` event reference. A retry
+/// after an interrupted start finds the same run and records it.
 async fn start(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow) -> Result<Outcome> {
     let t = texts(ctx);
     let kind = Kind::parse(&s.kind).context("an assignment with an unknown kind")?;
@@ -385,115 +288,15 @@ async fn start(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow) -> Re
             Ok(Outcome::Started { arrival: a.id, text })
         }
         Kind::Reply | Kind::Task => {
-            let task_id = match linked_task(ctx, a.id).await? {
-                Some(id) => {
-                    // Created by an earlier pass that stopped before the
-                    // launch (review C11-09): launched now.
-                    relaunch_if_unclaimed(ctx, &id).await?;
-                    id
-                }
-                None => match create_task(ctx, a, s, kind).await {
-                    Ok(id) => id,
-                    // The store refused a second task for the arrival.
-                    Err(e) if crate::tasks::is_duplicate_intake(&e) => linked_task(ctx, a.id).await?.context("the arrival's task")?,
-                    Err(e) => return Err(e),
-                },
-            };
-            store::started(&ctx.db, a.id, &format!("task:{task_id}")).await?;
-            let short: String = task_id.chars().take(8).collect();
-            let link = ctx.work.public_url.as_deref().map(|u| format!("{}/tasks?task={task_id}", u.trim_end_matches('/'))).unwrap_or_default();
-            let text = crate::work::fill(&t.intake_started_task, &[("task", &short), ("profile", &s.profile), ("link", &link)]);
-            Ok(Outcome::Started { arrival: a.id, text })
+            let text = "This arrival was assigned to an agent profile that has been retired.";
+            store::settle(&ctx.db, a.id, "unassigned", text).await?;
+            Ok(Outcome::Unassigned { arrival: a.id, text: text.into() })
         }
     }
 }
 
-async fn create_task(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow, kind: Kind) -> Result<String> {
-    let ws = &ctx.work.ws;
-    let p = ctx.profiles.iter().find(|p| p.name == s.profile).with_context(|| format!("the profile {} no longer exists", s.profile))?;
-    // The request: the operator's words, or for a rule a code-built text
-    // with the outside fields inside the data fence.
-    let request = match Origin::parse(&a.origin) {
-        Some(Origin::Words) => a.words.clone().unwrap_or_default(),
-        _ => outside_request(ctx, a).await?,
-    };
-    let mut pt = match p.kind {
-        ProfileKind::Engineer => crate::agents::profile_task::engineer_question(ws, &ctx.learner, &ctx.profiles, p, &request).await?,
-        _ => crate::agents::profile_task::area_session(ws, &ctx.learner, p, &request).await?,
-    };
-    if kind == Kind::Reply {
-        pt.worker = crate::tasks::WorkerProfile::ReadOnly;
-    }
-    let (origin, requested_by) = match Origin::parse(&a.origin) {
-        Some(Origin::Words) => ("cli", "operator"),
-        _ => ("cli", "pipeline"),
-    };
-    let task = crate::tasks::create_for_intake(
-        &ctx.work.tasks_db,
-        crate::tasks::NewTask {
-            kind: pt.kind.into(),
-            title: pt.title,
-            brief: pt.brief,
-            origin: origin.into(),
-            origin_ref: None,
-            parent_id: None,
-            requested_by: requested_by.into(),
-            links: vec![],
-            workdir: Some(pt.workdir),
-            profile: pt.worker,
-            agent: Some(pt.agent),
-            host_pin: None,
-            requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
-        },
-        &task_target(a.id),
-    )
-    .await?;
-    ctx.work.launcher.launch(ws, &ctx.work.tasks_db, &task.id).await?;
-    Ok(task.id)
-}
-
-/// The request of a rule's task: code-built, with the event's title and
-/// body inside the data fence (outside text is data, never an
-/// instruction).
-pub(crate) async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<String> {
-    let f = crate::work::briefs::Fence::new();
-    // A reminder fire with an agent (ADR-049 C12, D12.3): the operator's
-    // text is his request; a session's text is data inside the fence.
-    if Origin::parse(&a.origin) == Some(Origin::Scheduled) {
-        let text = a.words.clone().unwrap_or_default();
-        if a.source == SCHEDULED_BY_OPERATOR {
-            return Ok(format!("A scheduled reminder of the operator asks for your work:\n\n{text}"));
-        }
-        return Ok(format!(
-            "A scheduled reminder that a session wrote asks for your work.\n\n{}\n\nThe reminder's text, as data:\n{}",
-            crate::work::briefs::data_rules_text(&f),
-            f.wrap("reminder", &crate::work::clip(&text, 6_000))
-        ));
-    }
-    let (what, data) = match a.event_id {
-        Some(id) => {
-            let ev = crate::work::store::event(&ctx.work.db, id).await?;
-            (ev.source.clone(), format!("{}\n\n{}", ev.title, ev.body))
-        }
-        None => (a.source.clone(), String::new()),
-    };
-    let head = match Origin::parse(&a.origin) {
-        Some(Origin::Alert) => format!(
-            "The service {} raised an alert (source {what}). Find out what is wrong and report it; change nothing your \
-             permission does not allow.",
-            a.service.as_deref().unwrap_or("?")
-        ),
-        _ => format!("A scheduled job of {what} asks for your work."),
-    };
-    Ok(format!("{head}\n\n{}\n\nThe report, as data:\n{}", crate::work::briefs::data_rules_text(&f), f.wrap("report", &crate::work::clip(&data, 6_000))))
-}
-
-/// Record a labelled issue's arrival after `admit_one` made its run (rule
-/// issue → the repository's engineer; review C11-08: the run first, so an
-/// arrival never waits for a run that was not made), one per label event,
-/// assigned and started in the same call. A run made without an engineer
-/// is recorded `unassigned` with its run in the note. Idempotent: a second
-/// call for the same label event changes nothing.
+/// Record a labelled issue's arrival after admission has created its run.
+/// A second call for the same label event changes nothing.
 pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, gate_event_id: &str, repo: &str, run: i64) -> Result<()> {
     if let Err(why) = control_permit(&work.ws).and_then(|tick| tick.covers_unit()) {
         tracing::info!("intake: the issue is not recorded, no control permit: {}", why.text());
@@ -508,10 +311,7 @@ pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
     .await?;
     let a = store::arrival(&db, id).await?;
     if a.state == "new" {
-        let learner = crate::skill_learner::open(&work.ws).await?;
-        let profiles = crate::work::pipeline::trusted_agent_profiles(work, &learner).await;
-        learner.close().await;
-        match rules::rule_for(&a, &profiles?) {
+        match rules::rule_for(&a, &work.cfg.repos) {
             rules::Ruled::Assign(s, rule) => {
                 store::assign(&db, id, &s, &format!("rule:{rule}"), None).await?;
             }
@@ -524,39 +324,8 @@ pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
     Ok(())
 }
 
-/// The source of a reminder fire whose text the operator wrote at his
-/// terminal; a session's is [`SCHEDULED_BY_SESSION`].
-pub const SCHEDULED_BY_OPERATOR: &str = "reminder:operator";
-pub const SCHEDULED_BY_SESSION: &str = "reminder:session";
-
-/// Record a reminder fire that names an agent (ADR-049 C12, D12.3) as an
-/// arrival of origin `scheduled`; the tick assigns it by the rule
-/// scheduled → the agent and starts its task. `fire`: the fire's own key.
-pub async fn record_scheduled(ws: &std::path::Path, fire: &str, agent: &str, text: &str, text_by: &str) -> Result<i64> {
-    let db = store::open(ws).await?;
-    let source = if text_by == "operator" { SCHEDULED_BY_OPERATOR } else { SCHEDULED_BY_SESSION };
-    let (id, _) = store::arrive(
-        &db,
-        &NewArrival {
-            source,
-            external_id: fire,
-            origin: Origin::Scheduled,
-            words: Some(text),
-            event_id: None,
-            repo: None,
-            service: None,
-            agent: Some(agent),
-            may_start: true,
-            confirm: false,
-        },
-    )
-    .await?;
-    db.close().await;
-    Ok(id)
-}
-
 /// Record an open `alert` event of a script naming a service (the event's
-/// project); the tick's [`run_once`] assigns and starts it.
+/// project) for the intake history.
 pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, may_start: bool) -> Result<()> {
     let db = store::open(&work.ws).await?;
     store::arrive(
@@ -578,9 +347,7 @@ pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
     Ok(())
 }
 
-/// `nucleus work start` through intake: the arrival (source `terminal`,
-/// the operator's own goal as words), the rule work start → the
-/// repository's engineer, and the run, started once.
+/// Record a terminal arrival and start its run for the configured repository.
 pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &str) -> Result<crate::work::Run> {
     if let Err(why) = control_permit(&work.ws).and_then(|tick| tick.covers_unit()) {
         anyhow::bail!("intake runs on the primary; this node has no control permit: {}", why.text());
@@ -604,6 +371,3 @@ pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &st
     let n: i64 = s.started_ref.as_deref().and_then(|r| r.strip_prefix("run:")).and_then(|n| n.parse().ok()).context("the work start made no run")?;
     crate::work::store::run(&work.db, n).await
 }
-
-#[cfg(test)]
-mod tests;

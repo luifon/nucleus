@@ -78,7 +78,6 @@ pub const SITES: &[Site] = &[
     s("core/src/swarm/receive.rs", "Command::new(exe)", 1, Local("the clone receiver starts this binary's `swarm receive` (S5); the sender holds the transfer's permit")),
     s("news/fetcher/src/feed.rs", "reqwest::Client::builder(", 1, Local("the feeds' HTTP client; each GET takes a read permit in news/fetcher/src/lib.rs (GATED_CALLS)")),
     s("news/fetcher/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
-    s("tools/hooks/delete-guard/src/policy.rs", "Command::new(&link.program)", 1, Local("the delete guard identifies its caller in the local process tree")),
     s("tools/hooks/delete-guard/src/docker.rs", "UnixStream::connect(", 1, Local("the local Docker socket: lists this machine's containers")),
     s("tools/hooks/delete-guard/src/gitro.rs", "Command::new(&bin)", 1, LOCAL_GIT),
     s("tools/swarm-test/fault-proxy/src/lib.rs", "TcpStream::connect(", 1, Local("the test fault proxy's upstream on loopback (a test tool)")),
@@ -106,7 +105,6 @@ pub const SITES: &[Site] = &[
     s("chores/skill-gap-learner/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
     s("core/src/agent_msg.rs", "Command::new(\"tmux\")", 1, TMUX),
     s("core/src/agents/private_git.rs", "Command::new(&pin.path)", 2, LOCAL_GIT),
-    s("core/src/agents/repo_key.rs", "Command::new(&pin.path)", 1, LOCAL_GIT),
     s("core/src/agents/trust.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
     s("core/src/broker/chrome/cdp.rs", ".send_message(", 2, Local("the broker's DevTools pipe to its own browser process")),
     s("core/src/broker/chrome/mod.rs", "Command::new(&self.executable)", 1, Local("the login broker's browser; every request to the broker is gated in the workspace-side client (Q4 i)")),
@@ -139,7 +137,6 @@ pub const SITES: &[Site] = &[
     s("core/src/runner/opencode.rs", "Command::new(&wrapper)", 1, Gated {gate:"crate::swarm::gate::act_long(",limit:"SESSION_START_MAX"}),
     s("core/src/runner/codex.rs", "Command::new(&program)", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "SESSION_START_MAX" }),
     s("core/src/sandbox/command.rs", "Command::new(&prog)", 1, Local("the command sandbox's probe with a fixed probe command")),
-    s("core/src/sandbox/doctor.rs", "Command::new(program)", 1, Local("the sandbox doctor's probes on this machine")),
     s("core/src/skill_learner/auto_edit.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh on a text")),
     s("core/src/swarm/forward.rs", "Command::new(&self.exe)", 1, Local("the node daemon starts this binary's `swarm-forwarded` for a forwarded command (S4b); its acts take their own permits")),
     s("core/src/swarm/forward.rs", "Command::new(exe)", 1, OWN_BINARY),
@@ -155,7 +152,7 @@ pub const SITES: &[Site] = &[
     s("core/src/vault/sync/syncthing.rs", "reqwest::Client::builder(", 1, Local("the file-sync tool's API on localhost (Q4 iii)")),
     s("core/src/work/git.rs", "Command::new(&program)", 1, Local("a repository's test command in the command sandbox; what it does inside the sandbox is the sandbox's matter")),
     s("core/src/work/publish.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh in no-git mode")),
-    s("core/src/work/tools.rs", "Command::new(&git.path)", 2, LOCAL_GIT),
+    s("core/src/work/tools.rs", "Command::new(&git.path)", 1, LOCAL_GIT),
     s("core/src/work/tools.rs", "Command::new(&runner)", 1, Local("the pinned PID-namespace launcher for a permitted command")),
     s("core/src/work/tools.rs", "Command::new(&self.path)", 2, Local("Pin::command and Pin::start, the pinned git and gh: their network commands take the permit in work::git (git_command_net, mirror_git_remote) and work::github (GhCli::run), checked in GATED_CALLS")),
     s("messaging/discord/src/lib.rs", ".create_followup(", 1, Gated { gate: "post(&self.workspace_root, cmd.create_followup(", limit: "tokio::time::timeout(permit.max(), f)" }),
@@ -183,7 +180,6 @@ pub const SITES: &[Site] = &[
 /// outside effect; the primary gates that effect. The hook still gates tools.
 pub const LOCAL_REVIEW_CALLERS: &[(&str, Class)] = &[
     ("chores/skill-gap-learner/src/lib.rs", Reason("(f) the every-node learner's no-tools transcript sweep")),
-    ("core/src/agents/knowledge_review.rs", Reason("(f) the every-node no-tools operator-session knowledge review")),
 ];
 
 /// Every gated site that is not found by a form (it is a call through a

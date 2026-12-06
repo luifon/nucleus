@@ -366,7 +366,6 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
         if !source_unchanged(ctx, run, &what, &first).await? {
             return anyhow::Ok(false);
         }
-        let agent = engineer_agent(ctx, run).await?;
         let task = tasks::create_dispatched(
             &ctx.tasks_db,
             NewTask {
@@ -388,7 +387,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 // task gets it before it starts (P8).
                 workdir: if node.is_some() { None } else { Some(wt.clone()) },
                 profile: WorkerProfile::Code,
-                agent,
+                agent: None,
                 host_pin: node.clone(),
                 requirements: Default::default(),
             },
@@ -1637,7 +1636,6 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
         if !source_unchanged(ctx, run, "the review", &first).await? {
             return anyhow::Ok(Some(None));
         }
-        let agent = engineer_agent(ctx, run).await?;
         let task = tasks::create_dispatched(
             &ctx.tasks_db,
             NewTask {
@@ -1656,7 +1654,7 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
                 ],
                 workdir: Some(dir.clone()),
                 profile: WorkerProfile::ReadOnly,
-                agent,
+                agent: None,
                 host_pin: None,
                 requirements: Default::default(),
             },

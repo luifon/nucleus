@@ -1,6 +1,6 @@
 # ADR-049 implementation notes
 
-The entries about test instances describe the original deployment. On 2026-12-06 the operator removed test-copy mode and its WhatsApp transports.
+**2026-12-06 update.** The operator removed test copies and their WhatsApp transports, model levels, the service watch, and the engineer and area profiles. Runtime intake uses configured repositories. Skill suggestions remain available on the dashboard. Entries that describe the removed features record the original deployment.
 
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and

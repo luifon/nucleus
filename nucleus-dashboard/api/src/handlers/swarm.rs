@@ -159,7 +159,6 @@ struct SwarmNotice {
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct SwarmSnapshot {
-    #[ts(type = "number | null")]
     enabled: bool,
     state: String,
     nodes: Vec<SwarmNode>,

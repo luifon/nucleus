@@ -534,7 +534,7 @@ nucleus/
 - `docs/ADR-039-backup-to-homelab.md` — daily encrypted restic backup of Nucleus's state to the homelab HDD: what is backed up, SQLite copies with the backup API, the HDD guard, Keychain password, retention, alerts, restore (`nucleus backup`). Amended 2026-11-11 with a nightly off-site encrypted copy of the homelab's repositories (`nucleus backup offsite`), and the homelab's own backup under ADR-047
 - `docs/ADR-040-operator-approvals.md` — withdrawn operator approvals
 - `docs/ADR-041-delete-guard-and-write-sandbox.md` — the global delete guard lists targets and issues a single-use token
-- `docs/ADR-042-agent-profiles-and-engineers.md` — one profile format for venue, engineer and area agents; per-repo engineers with knowledge corrected from review outcomes; automatic edits after a second review; a track record for every agent
+- `docs/ADR-042-agent-profiles-and-engineers.md` records the withdrawal of agent profiles.
 - `docs/ADR-043-update-generations-and-rollback.md` — build generations, database snapshots before schema changes, a 30-minute check window run by a supervisor from the previous build, and rollback (`nucleus generations`, `nucleus rollback`)
 - `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins done by a memory-only broker per machine in its own browser, which hands the session only the resulting session state; one operational account per machine; credential cleanup first (`nucleus secrets`); a live browser view for steps that need the operator (`nucleus broker`; amends ADR-028)
 - `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message (`nucleus needs-you`)

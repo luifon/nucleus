@@ -356,7 +356,6 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
         return Err(anyhow::Error::new(SlotTaken));
     };
     let links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
-    let agent = engineer_agent(ctx, run).await?;
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Planning.as_str()).await? else {
         return Err(anyhow::Error::new(SlotTaken));
     };
@@ -373,7 +372,7 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
             links,
             workdir: Some(workdir.to_path_buf()),
             profile: WorkerProfile::ReadOnly,
-            agent,
+            agent: None,
             host_pin: None,
             requirements: Default::default(),
         },

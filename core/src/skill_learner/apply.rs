@@ -9,15 +9,12 @@
 //!
 //! | change | applies by itself when | where it goes | else |
 //! |---|---|---|---|
-//! | knowledge of a profile, from its work log | the code checks pass | the profile's automatic knowledge, loaded only by its own pipeline sessions | waits |
-//! | knowledge of a profile, from the operator's own sessions | `[agents] auto_apply_operator_session_knowledge` is on, the code checks pass and the second review accepts | the same | waits |
-//! | knowledge: a first file, the size review, a session's or the operator's filing, a draft that changes accepted text | never | — | waits |
 //! | private skill, patch | `[agents] auto_apply_private_skills` is on (default off), the source rule ([`super::provenance::allows_auto`]), the code checks and the second review | the skill | waits |
 //! | private skill, create; consolidation | never | — | waits |
 //!
 //! The code checks ([`super::auto_edit::code_checks`], the stores' accept
 //! checks and [`super::line_check`]): the SKILL.md contract with `# Failure
-//! modes` or the knowledge size limit, `tools/check-secrets.sh`, the
+//! modes`, `tools/check-secrets.sh`, the
 //! diff-size limit (for a change of an existing file), no heading removed,
 //! no frontmatter change and no added command or import line. At most
 //! `[agents] auto_daily_limit` automatic changes per target per day: over
@@ -42,10 +39,9 @@
 
 use super::auto_edit::{self, Reviewers, Verdict};
 use super::auto::{self, TargetKind};
-use super::knowledge::{self, KnowledgeKind, KnowledgeOrigin};
 use super::provenance::{self, SourceRecord};
 use super::suggestions::{self, SuggestionKind, SuggestionOrigin, SuggestionStatus};
-use crate::agents::{private_git, profiles::{self, Profile}};
+use crate::agents::private_git;
 use crate::config::AgentsConfig;
 use crate::skills::LibraryRoots;
 use anyhow::{Context, Result};
@@ -79,11 +75,9 @@ pub enum WaitReason {
     Caller,
     /// The target had a change reverted.
     Reverted,
-    /// Knowledge from the operator's own sessions while
-    /// `auto_apply_operator_session_knowledge` is off (rule 5).
+    /// Historical reason stored before profile knowledge was retired.
     OperatorSessions,
-    /// A kind of change that always waits: a first knowledge file, a size
-    /// review, a filing by a session or the operator, a consolidation.
+    /// A creation or consolidation that always waits for review.
     Always,
     /// Filed before learned changes applied by themselves (C10 migration).
     Earlier,
@@ -157,14 +151,12 @@ pub enum Decision {
 
 enum Table {
     Skill,
-    Knowledge,
 }
 
 impl Table {
     fn name(&self) -> &'static str {
         match self {
             Table::Skill => "suggestions",
-            Table::Knowledge => "knowledge_suggestions",
         }
     }
 }
@@ -232,18 +224,13 @@ pub async fn held_by_revert(pool: &SqlitePool, kind: TargetKind, name: &str, dra
 
 /// The private repository and the committed check script (and, for
 /// knowledge, the registry) are what code recorded: `Some(reason)` when not.
-async fn inputs_ready(ws: &Path, pool: &SqlitePool, kind: TargetKind) -> Option<String> {
+async fn inputs_ready(ws: &Path) -> Option<String> {
     let private = crate::skills::private_dir(ws);
     if !private_git::is_repo(&private) {
         return Some(format!("{} is not a git repository; an automatic change must be a commit there", private.display()));
     }
     if let Err(e) = crate::agents::trust::check_secrets_script_committed(ws).await {
         return Some(format!("{e:#}"));
-    }
-    if kind == TargetKind::Knowledge {
-        if let Err(e) = crate::agents::trust::check_registry(pool, ws).await {
-            return Some(format!("{e:#}"));
-        }
     }
     None
 }
@@ -322,7 +309,7 @@ pub async fn decide_skill(
     if auto_edit::edits_today(pool, k, &s.name).await? >= cfg.auto_daily_limit as i64 {
         return Ok(Decision::Later(format!("the daily limit of {} automatic changes is reached", cfg.auto_daily_limit)));
     }
-    if let Some(why) = inputs_ready(ws, pool, k).await {
+    if let Some(why) = inputs_ready(ws).await {
         return wait(pool, Table::Skill, id, WaitReason::Check, &why).await;
     }
     let review = suggestions::review(pool, ws, roots, id).await?.context("vanished")?;
@@ -365,7 +352,7 @@ pub async fn decide_skill(
         other => {
             // No commit, no change: the file and the suggestion go back. Only
             // a patch gets here (a create always waits).
-            let _ = profiles::write_atomic(Path::new(&out.path), &current);
+            let _ = suggestions::write_atomic(Path::new(&out.path), &current);
             // The index entry the failed commit staged goes too, and the
             // suggestions this accept marked superseded are pending again
             // (review C10-8).
@@ -417,117 +404,12 @@ pub async fn decide_skill(
     Ok(Decision::Applied(edit))
 }
 
-/// Decide the knowledge suggestion `id` of `profile`.
-pub async fn decide_knowledge(
-    ws: &Path,
-    pool: &SqlitePool,
-    cfg: &AgentsConfig,
-    profile: &Profile,
-    id: i64,
-    reviewers: Option<&Reviewers<'_>>,
-) -> Result<Decision> {
-    let k = TargetKind::Knowledge;
-    let Some(s) = knowledge::get(pool, id).await? else { anyhow::bail!("there is no knowledge suggestion #{id}") };
-    if s.status != SuggestionStatus::Pending || s.profile != profile.name || !undecided(pool, Table::Knowledge, id).await? {
-        return Ok(Decision::Later("not an undecided pending suggestion of this profile".into()));
-    }
-    if let Some(n) = filed_from(pool, Table::Knowledge, id).await? {
-        return wait(pool, Table::Knowledge, id, WaitReason::Forwarded, &format!("filed from node {n}; its claims are not verified")).await;
-    }
-    let needs_review = match (s.kind, s.origin) {
-        (KnowledgeKind::First, _) => return wait(pool, Table::Knowledge, id, WaitReason::Always, "a first knowledge file").await,
-        (_, KnowledgeOrigin::Worklog) => false,
-        (_, KnowledgeOrigin::Learner) if cfg.auto_apply_operator_session_knowledge => true,
-        (_, KnowledgeOrigin::Learner) => {
-            return wait(pool, Table::Knowledge, id, WaitReason::OperatorSessions, "[agents] auto_apply_operator_session_knowledge is off").await;
-        }
-        (_, o) => return wait(pool, Table::Knowledge, id, WaitReason::Always, &format!("origin {}", o.as_str())).await,
-    };
-    if auto_edit::edits_today(pool, k, &profile.name).await? >= cfg.auto_daily_limit as i64 {
-        return Ok(Decision::Later(format!("the daily limit of {} automatic changes is reached", cfg.auto_daily_limit)));
-    }
-    if let Some(why) = inputs_ready(ws, pool, k).await {
-        return wait(pool, Table::Knowledge, id, WaitReason::Check, &why).await;
-    }
-    let (live, old_auto) = match crate::agents::trust::pipeline_knowledge(ws, Some(pool), profile).await {
-        Ok(k) => (k.accepted.text.clone(), k.automatic),
-        Err(e) => return wait(pool, Table::Knowledge, id, WaitReason::Check, &format!("{e:#}")).await,
-    };
-    // Ruling C10-4: an automatic change writes only the automatic file and
-    // never changes accepted text; its new lines are appended there.
-    let Some(part) = knowledge::auto_part(&live, &s.draft) else {
-        return wait(pool, Table::Knowledge, id, WaitReason::Check, "the change changes or removes knowledge you accepted").await;
-    };
-    let new_auto = knowledge::merge_auto(&old_auto, &part);
-    if held_by_revert(pool, k, &profile.name, &new_auto).await? {
-        return wait(pool, Table::Knowledge, id, WaitReason::Reverted, "a change of this knowledge was reverted").await;
-    }
-    let review = knowledge::review(pool, ws, cfg.knowledge_max_chars, Some(profile), id).await?.context("vanished")?;
-    let mut issues = review.accept_blockers.clone();
-    issues.extend(auto_edit::code_checks(ws, cfg, &live, &s.draft, true).await);
-    issues.extend(super::line_check::check_knowledge(&live, &s.draft).into_iter().map(|r| r.text()));
-    issues.extend(super::line_check::check_knowledge(&old_auto, &new_auto).into_iter().map(|r| r.text()));
-    if !issues.is_empty() {
-        return wait(pool, Table::Knowledge, id, WaitReason::Check, &issues.join("; ")).await;
-    }
-    // The evidence is resolved by code for every path (a work-log entry
-    // the store does not have is a failed check).
-    let evidence = match crate::agents::evidence::resolve_knowledge(ws, pool, &s, reviewers.and_then(|r| r.transcript_override.as_deref())).await {
-        Ok(e) => e,
-        Err(why) => return wait(pool, Table::Knowledge, id, WaitReason::Check, &format!("the evidence cannot be verified by code: {why}")).await,
-    };
-    let (who, answer, review_id) = if needs_review {
-        let Some(reviewers) = reviewers else { return Ok(Decision::Later("no trusted second reviewer".into())) };
-        let rendered: Vec<String> = evidence.iter().map(|e| e.render()).collect();
-        let prompt = auto_edit::review_prompt(k, &profile.name, &live, &s.draft, &s.rationale, &rendered);
-        match reviewed(pool, k, id, &review.draft_hash, reviewers, &prompt).await? {
-            Ok(x) => x,
-            Err(why) => return wait(pool, Table::Knowledge, id, WaitReason::Review, &why).await,
-        }
-    } else {
-        let review_id = auto_edit::record_review(pool, k, id, "code", "Accept", "accepted", "{}", &review.draft_hash).await?;
-        ("code".to_string(), "{}".to_string(), review_id)
-    };
-    let _lock = auto::lock(ws).await?;
-    if !undecided(pool, Table::Knowledge, id).await? {
-        return Ok(Decision::Later("decided while the checks ran".into()));
-    }
-    let a = match knowledge::accept(pool, ws, cfg.knowledge_max_chars, profile, id, &review.draft_hash, knowledge::DecidedBy::Auto).await {
-        Ok(a) => a,
-        Err(e) => return wait(pool, Table::Knowledge, id, WaitReason::Check, &format!("{e:#}")).await,
-    };
-    let Some(commit) = a.commit.clone() else {
-        anyhow::bail!("knowledge suggestion #{id} was written without a commit");
-    };
-    let sources = serde_json::json!({ "origin": s.origin.as_str(), "evidence": knowledge::evidence_sources(pool, id).await? });
-    let edit = auto_edit::insert_edit(
-        pool,
-        &auto_edit::NewEdit {
-            kind: k,
-            name: &profile.name,
-            suggestion: id,
-            review_id,
-            path: &profile.auto_knowledge_path(ws),
-            previous: Some(&a.previous),
-            new_text: &new_auto,
-            commit: Some(&commit),
-            reviewer: &who,
-            review_json: &answer,
-            provenance: &sources.to_string(),
-            repository: profile.engineer.as_ref().and_then(|e| e.github.as_deref()).map(str::to_ascii_lowercase).as_deref(),
-        },
-    )
-    .await?;
-    Ok(Decision::Applied(edit))
-}
-
 /// The nightly pass (and `nucleus agents auto run`): decide every
 /// undecided pending suggestion. One line per decision.
 pub async fn run(
     ws: &Path,
     pool: &SqlitePool,
     cfg: &AgentsConfig,
-    profiles: &[Profile],
     roots: &LibraryRoots,
     reviewers: Option<&Reviewers<'_>>,
 ) -> Vec<String> {
@@ -545,19 +427,6 @@ pub async fn run(
         .unwrap_or_default();
     for id in skills {
         lines.extend(line("skill suggestion".into(), id, decide_skill(ws, pool, cfg, roots, id, reviewers).await));
-    }
-    for p in profiles {
-        let pending: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM knowledge_suggestions WHERE profile = ?1 AND status = 'pending' AND wait_reason IS NULL",
-        )
-        .bind(&p.name)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-        if let Some(id) = pending {
-            lines.extend(line(format!("knowledge of {}", p.name), id, decide_knowledge(ws, pool, cfg, p, id, reviewers).await));
-        }
     }
     lines
 }
@@ -591,7 +460,7 @@ async fn builder_sessions(tasks: &SqlitePool, f: &FailedItem<'_>) -> Result<Vec<
 /// before now and used (C8 record, at least one distinct builder session or
 /// task of the item, after the change applied); a knowledge change of a
 /// profile of the item's repository applied within the window.
-pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<String>)], repo: &str) -> Result<Vec<i64>> {
+pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<String>)]) -> Result<Vec<i64>> {
     let since = (chrono::Utc::now() - chrono::Duration::days(FAILURE_WINDOW_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut out = Vec::new();
     let skills: Vec<(i64, String, String)> = sqlx::query_as(
@@ -622,15 +491,6 @@ pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<Strin
             out.push(id);
         }
     }
-    let knowledge: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM auto_edits WHERE review_id IS NOT NULL AND target_kind = 'knowledge' AND reverted_at IS NULL AND accepted_at IS NULL
-           AND applied_at >= ?1 AND repository = ?2 ORDER BY id",
-    )
-    .bind(&since)
-    .bind(repo.to_ascii_lowercase())
-    .fetch_all(pool)
-    .await?;
-    out.extend(knowledge);
     Ok(out)
 }
 
@@ -650,7 +510,7 @@ pub async fn revert_on_failure(ws: &Path, tasks: &SqlitePool, f: FailedItem<'_>)
     let reference = format!("run {} item {}", f.run_id, f.item_seq);
     let mut lines = Vec::new();
     // Newest first (review C10-6): each revert then finds its own text.
-    let mut ids = linked_changes(&pool, &builders, f.repo).await?;
+    let mut ids = linked_changes(&pool, &builders).await?;
     ids.sort_unstable_by(|a, b| b.cmp(a));
     for id in ids {
         match auto_edit::revert_as(ws, &pool, id, auto_edit::RevertBy::Failure(reference.clone())).await {

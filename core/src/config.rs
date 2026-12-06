@@ -1431,17 +1431,6 @@ impl Default for TasksConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentsConfig {
-    /// Largest knowledge file of one profile, in characters. A knowledge
-    /// suggestion whose result is longer is refused.
-    pub knowledge_max_chars: usize,
-    /// A knowledge file at or above this share of its limit (percent) gets
-    /// a size review before the monthly one.
-    pub size_review_percent: u32,
-    /// ADR-049 C10 rule 5: knowledge changes learned from the operator's
-    /// own sessions (ADR-042 §3.8, "support not checked") apply without his
-    /// accept, after the code checks and the second review. Off: they wait
-    /// for him.
-    pub auto_apply_operator_session_knowledge: bool,
     /// ADR-049 C10 fix round (ruling C10-1/C10-2): a learned patch of a
     /// private skill applies without the operator's accept (after the
     /// source rule, the code checks and the second review). Off (the
@@ -1456,8 +1445,6 @@ pub struct AgentsConfig {
     /// Largest change an automatic edit may make: the characters removed
     /// plus the characters added, counted per changed line.
     pub auto_max_diff_chars: usize,
-    /// Largest CLAUDE.md a `draft-pr` engineer may propose, in characters.
-    pub claude_md_max_chars: usize,
     /// The Codex binary of the second review (`codex exec`). launchd has no
     /// shell PATH (Rule 5); use an absolute path there.
     pub codex_bin: String,
@@ -1483,45 +1470,20 @@ pub struct AgentsConfig {
     pub windowless_runners_on_macos: bool,
     /// The second review is stopped after this many seconds.
     pub reviewer_timeout_secs: u64,
-    /// Most sessions of the operator in other repositories (and area
-    /// folders) the nightly learner reviews per run (ADR-042 §3.8.2).
-    pub session_reviews_per_night: u32,
-    /// A session is reviewed only when its transcript has not changed for
-    /// this many minutes (its turns are complete).
-    pub session_review_idle_mins: u32,
-    /// Most characters of one session part a review reads (the newest part
-    /// when the new text is longer).
-    pub session_review_max_chars: usize,
-    /// How often the work tick checks whether an engineer's repository
-    /// output (§3.4) is out of date, in seconds.
-    pub output_check_secs: u64,
-    /// Folders whose Claude Code sessions the nightly review never reads
-    /// (`~/` is expanded): sessions other automation drives through the
-    /// interactive CLI there are not the operator's typing.
-    pub session_review_exclude_dirs: Vec<String>,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
         Self {
-            knowledge_max_chars: 12_000,
-            size_review_percent: 80,
-            auto_apply_operator_session_knowledge: false,
             auto_apply_private_skills: false,
             auto_daily_limit: 3,
             auto_max_diff_chars: 2_000,
-            claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
             opencode_bin: String::new(),
             opencode_sha256: String::new(),
             codex_env: Vec::new(),
             windowless_runners_on_macos: false,
             reviewer_timeout_secs: 600,
-            session_reviews_per_night: 10,
-            session_review_idle_mins: 30,
-            session_review_max_chars: 40_000,
-            output_check_secs: 3_600,
-            session_review_exclude_dirs: Vec::new(),
         }
     }
 }
@@ -2108,12 +2070,10 @@ impl Default for WorkTexts {
                                      an item's group were not handled: {messages}. If one of them was a decision or a \
                                      message for the agent, send it again here, starting with the item's #n."
                 .into(),
-            intake_unclear: "I could not tell which of your agents should take this. Name the agent and say whether you want \
-                             an answer, a task or a change to a repository."
-                .into(),
-            intake_no_engineer: "No engineer takes this repository; nothing was started.".into(),
-            intake_no_owner: "No agent owns this service (services in the registry); nothing was started.".into(),
-            intake_no_agent: "No agent has that name; nothing was started.".into(),
+            intake_unclear: "I could not tell which repository to use. Name a configured repository and the change you want.".into(),
+            intake_no_engineer: "No configured repository matches. Nothing was started.".into(),
+            intake_no_owner: "Service alerts do not start work.".into(),
+            intake_no_agent: "The assigned profile was retired. Nothing was started.".into(),
             intake_started_run: "Run #{n} started for {profile}. Its plan waits for your approval. {link}".into(),
             intake_started_task: "Task {task} started for {profile}. {link}".into(),
             intake_retry: "I could not read that just now; nothing was started. Please say it again.".into(),
@@ -3586,6 +3546,15 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
         settings.get("notify").is_some() || settings.get("texts").is_some()
     }) {
         eprintln!("warning: ignoring the removed skill learner WhatsApp notice settings in nucleus.toml");
+    }
+    if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
+        [
+            "knowledge_max_chars", "size_review_percent", "auto_apply_operator_session_knowledge",
+            "claude_md_max_chars", "session_reviews_per_night", "session_review_idle_mins",
+            "session_review_max_chars", "output_check_secs", "session_review_exclude_dirs",
+        ].iter().any(|key| agents.contains_key(*key))
+    }) {
+        eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml");
     }
     let mut found = Vec::new();
     if let Some(intake) = value.get("intake") {

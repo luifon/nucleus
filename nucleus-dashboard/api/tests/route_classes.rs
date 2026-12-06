@@ -211,7 +211,7 @@ async fn every_route_answers_by_its_class() {
                 Class::Read => assert_eq!(status, StatusCode::FORBIDDEN, "{}: {body}", e.path),
                 Class::Act => {
                     assert_eq!(status, StatusCode::FORBIDDEN, "{} {}: {body}", e.method.as_str(), e.path);
-                    assert!(body.contains("WhatsApp") || body.contains("not_through_proxy"), "{}: {body}", e.path);
+                    assert!(body.contains("\"needs_confirmation\":true") || body.contains("not_through_proxy"), "{}: {body}", e.path);
                 }
                 Class::Open => {}
             }

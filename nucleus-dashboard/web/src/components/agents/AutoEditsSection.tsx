@@ -29,7 +29,7 @@ export function AutoEditsView({ list, focus }: { list: AutoEdit[]; focus: number
     <section className="space-y-2">
       <div className="flex items-baseline gap-2">
         <h2 className="text-sm text-[var(--color-nucleus-accent)]">┌── automatic edits</h2>
-        <span className={`text-[11px] opacity-70 ${FAINT}`}>skill and knowledge edits applied without you (ADR-042 §6)</span>
+        <span className={`text-[11px] opacity-70 ${FAINT}`}>automatic skill edits</span>
       </div>
       {focus !== null && !found && <div className={`${BOX} ${FAINT}`}>automatic edit #{focus} is not among the newest edits</div>}
       {list.map((e) => (

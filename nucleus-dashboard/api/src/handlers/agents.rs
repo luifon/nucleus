@@ -31,22 +31,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::Command;
 
-mod profiles;
-#[cfg(test)]
-mod profiles_tests;
-
 pub struct AgentsState {
     pub workspace_root: PathBuf,
     pub registry: Registry,
     /// For resolving persona display names (ADR-009).
     pub identity: Identity,
-    /// The ADR-036 repositories: each has an engineer (ADR-042).
-    pub pipeline_repos: Vec<String>,
-    pub agents: nucleus_core::config::AgentsConfig,
-    /// The ADR-040 §6 operator confirmation a knowledge accept needs (the
-    /// dashboard's one gate, shared with the approvals and skills routes).
     pub gate: Arc<super::operator_gate::OperatorGate>,
-    pub write_lock: tokio::sync::Mutex<()>,
 }
 
 /// Where this router is mounted.
@@ -54,18 +44,12 @@ pub const PREFIX: &str = "/agents/api";
 
 /// The routes, each with its class (`crate::route_policy`).
 pub fn router(state: Arc<AgentsState>) -> Router {
-    use crate::route_policy::{Method::{Get, Post}, Routes};
+    use crate::route_policy::{Method::Get, Routes};
     Routes::new(PREFIX, state.gate.clone())
         .read(Get, "/list", list_agents)
         .read(Get, "/runs", list_runs)
         .read(Get, "/log", get_log)
-        .read(Get, "/profiles", profiles::list_profiles)
-        .read(Get, "/knowledge", profiles::list_knowledge)
-        .read(Get, "/auto-edits", profiles::list_auto_edits)
-        .read(Get, "/knowledge/detail", profiles::knowledge_detail)
-        .act(Post, "/knowledge/reject", profiles::knowledge_reject)
-        .act(Post, "/knowledge/accept", profiles::knowledge_accept)
-        .act(Post, "/knowledge/accept-auto", profiles::knowledge_accept_auto)
+        .read(Get, "/auto-edits", list_auto_edits)
         .finish()
         .with_state(state)
 }
@@ -376,4 +360,16 @@ impl IntoResponse for AgentsError {
         };
         (code, Json(serde_json::json!({ "error": msg }))).into_response()
     }
+}
+
+async fn list_auto_edits(
+    State(state): State<Arc<AgentsState>>,
+) -> Result<Json<Vec<nucleus_core::skill_learner::auto_edit::AutoEdit>>, AgentsError> {
+    use nucleus_core::skill_learner::{auto_edit, open_read_only};
+    let Some(pool) = open_read_only(&state.workspace_root).await.map_err(|e| AgentsError::Io(format!("{e:#}")))? else {
+        return Ok(Json(Vec::new()));
+    };
+    let edits = auto_edit::list_edits(&pool, 50).await;
+    pool.close().await;
+    Ok(Json(edits.map_err(|e| AgentsError::Io(format!("{e:#}")))?))
 }

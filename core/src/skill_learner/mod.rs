@@ -38,7 +38,6 @@ pub mod auto;
 pub mod auto_edit;
 pub mod candidates;
 pub mod filing;
-pub mod knowledge;
 pub mod line_check;
 pub mod ledger;
 pub mod provenance;

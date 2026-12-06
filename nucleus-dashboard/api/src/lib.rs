@@ -151,10 +151,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
                 workspace_root: workspace_root.clone(),
                 registry,
                 identity: settings.identity.clone(),
-                pipeline_repos: nucleus_core::agents::pipeline_repos(&settings),
-                agents: settings.agents.clone(),
                 gate: operator_gate.clone(),
-                write_lock: tokio::sync::Mutex::new(()),
             });
             app = app.nest(handlers::agents::PREFIX, handlers::agents::router(agents_state));
         }

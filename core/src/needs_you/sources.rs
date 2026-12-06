@@ -5,7 +5,7 @@
 //! opens its store read-only and treats a store that does not exist yet as
 //! empty.
 
-use super::{AutoEditTarget, Entry, Pending, ReviewVerdict, Source, WorkStop};
+use super::{AutoEditTarget, Entry, Pending, Source, WorkStop};
 use crate::work::{hidden, run_state::RunState, store};
 use anyhow::Result;
 use std::path::PathBuf;
@@ -273,70 +273,6 @@ impl Source for BrokerLogins {
     }
 }
 
-/// ADR-042 pending knowledge suggestions, with their rationale as source
-/// text (dashboard only).
-pub struct KnowledgeSuggestions {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for KnowledgeSuggestions {
-    fn name(&self) -> &'static str {
-        "knowledge suggestions"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        use crate::skill_learner::{knowledge, suggestions::SuggestionStatus};
-        let Some((pool, behind)) = skill_learner_store(&self.workspace_root).await? else {
-            return Ok(Vec::new());
-        };
-        let list = knowledge::list(&pool, &[SuggestionStatus::Pending]).await;
-        let waits = wait_reasons(&pool, "knowledge_suggestions").await;
-        pool.close().await;
-        let read = list.map_err(anyhow::Error::from).and_then(|l| {
-            let waits = waits?;
-            let waiting: Vec<_> = l.into_iter().filter(|k| waits.contains_key(&k.id)).collect();
-            let Some(oldest) = waiting.iter().map(|k| k.created_at.clone()).min() else { return Ok(Vec::new()) };
-            Ok(vec![Entry::new(Pending::KnowledgeSuggestion { waiting: waiting.len() as i64 }).since(oldest)])
-        });
-        behind_is_empty(&self.workspace_root, behind, read).await
-    }
-}
-
-/// ADR-042 §8 monthly review items waiting for the operator's decision,
-/// with code's reasons as source text (dashboard only).
-pub struct AgentReviews {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for AgentReviews {
-    fn name(&self) -> &'static str {
-        "agent reviews"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        use crate::agents::track_record::{self, Recommendation};
-        let Some((pool, behind)) = skill_learner_store(&self.workspace_root).await? else {
-            return Ok(Vec::new());
-        };
-        let items = track_record::items(&pool, true).await;
-        pool.close().await;
-        Ok(behind_is_empty(&self.workspace_root, behind, items.map_err(Into::into)).await?
-            .into_iter()
-            .map(|i| {
-                let verdict = match i.recommendation {
-                    Recommendation::Keep => ReviewVerdict::Keep,
-                    Recommendation::Split => ReviewVerdict::Split,
-                    Recommendation::Merge => ReviewVerdict::Merge,
-                    Recommendation::Retire => ReviewVerdict::Retire,
-                };
-                Entry::new(Pending::AgentReview { id: i.id, verdict }).with_source_text(i.reasons.join("; ")).since(i.created_at)
-            })
-            .collect())
-    }
-}
-
 /// How long a learned change reverted after a failed item stays on the
 /// list (it is reported once, as one line on these days).
 pub const AUTO_EDIT_HOURS: i64 = 72;
@@ -390,7 +326,6 @@ impl Source for AutoEdits {
             .filter_map(|(id, kind, at, reverted)| {
                 let target = match kind.as_str() {
                     "skill" => AutoEditTarget::Skill,
-                    "knowledge" => AutoEditTarget::Knowledge,
                     _ => return None,
                 };
                 let e = Entry::new(Pending::AutoEdit { id, target, reverted });
@@ -699,22 +634,6 @@ mod connected_tests {
         pool.close().await;
     }
 
-    fn area(name: &str) -> crate::agents::profiles::Profile {
-        crate::agents::profiles::Profile {
-            allowed: vec![],
-            services: vec![],
-            name: name.into(),
-            kind: crate::agents::profiles::ProfileKind::Area,
-            source: crate::agents::profiles::ProfileSource::Registry,
-            agent_label: format!("area-{name}"),
-            description: None,
-            skills: vec![],
-            permission: None,
-            workdir: None,
-            engineer: None,
-        }
-    }
-
     /// Found by the first install of the test instance: a copied
     /// skill_learner.db at an older version made every tick warn and hold
     /// the daily message. It now reads as empty and warns once.
@@ -744,93 +663,6 @@ mod connected_tests {
         assert!(behind_is_empty(d.path(), None, r).await.is_err());
     }
 
-    #[tokio::test]
-    async fn waiting_knowledge_reviews_and_reverted_learned_changes_are_listed() {
-        use crate::skill_learner::knowledge::{self, KnowledgeKind, KnowledgeOrigin, NewKnowledgeSuggestion};
-        let d = ws();
-        let sources = crate::needs_you::core_sources(d.path());
-        assert!(collect(&sources, &CredentialRules::default()).await.is_empty(), "no skill_learner.db: nothing");
-        let pool = crate::skill_learner::open(d.path()).await.unwrap();
-        let cfg = crate::config::AgentsConfig::default();
-        let p = area("errands");
-        let k = knowledge::create(
-            &pool,
-            d.path(),
-            cfg.knowledge_max_chars,
-            &p,
-            &NewKnowledgeSuggestion {
-                profile: p.name.clone(),
-                kind: KnowledgeKind::First,
-                draft: "Use the shared calendar.\n".into(),
-                rationale: "KNOWLEDGE-RATIONALE".into(),
-                origin: KnowledgeOrigin::Manual,
-                expected_base: None,
-                evidence: vec![],
-            },
-        )
-        .await
-        .unwrap();
-        sqlx::query("UPDATE knowledge_suggestions SET wait_reason = 'always' WHERE id = ?1").bind(k).execute(&pool).await.unwrap();
-        let reviews =
-            crate::agents::track_record::monthly_review(d.path(), &pool, &cfg, std::slice::from_ref(&p), "2026-11").await.unwrap();
-        assert_eq!(reviews.len(), 1);
-        // ADR-049 C10: a change applied today (not listed), one reverted by
-        // the operator (not listed), one reverted after a failed item
-        // (listed), one a failure could not revert (listed), and one
-        // reverted after a failure four days ago (no longer listed).
-        let now = crate::timestamp::now();
-        let old = (chrono::Utc::now() - chrono::Duration::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        for (kind, reverted, reason, error) in [
-            ("knowledge", None, None, None),
-            ("skill", Some(now.as_str()), Some("operator"), None),
-            ("knowledge", Some(now.as_str()), Some("failure"), None),
-            ("skill", None, None, Some("changed by hand")),
-            ("skill", Some(old.as_str()), Some("failure"), None),
-        ] {
-            sqlx::query(
-                "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, new_text, reviewer, review_json, local_day, applied_at, reverted_at, revert_reason, revert_error)
-                 VALUES (?1, 'TARGET-NAME', 1, 'p', 'NEW-TEXT', 'codex', '{}', '2026-11-11', ?2, ?3, ?4, ?5)",
-            )
-            .bind(kind)
-            .bind(&now)
-            .bind(reverted)
-            .bind(reason)
-            .bind(error)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        pool.close().await;
-
-        let list = collect(&sources, &CredentialRules::default()).await;
-        assert!(list.unreadable.is_empty(), "{:?}", list.unreadable);
-        let by = |kind: Kind| list.lines.iter().filter(|l| l.kind == kind).collect::<Vec<_>>();
-        let ks = by(Kind::KnowledgeSuggestion);
-        assert_eq!(ks.len(), 1);
-        let _ = k;
-        assert_eq!(ks[0].number, 1, "the number of waiting knowledge changes");
-        assert_eq!(ks[0].source_text, None);
-        let rs = by(Kind::AgentReview);
-        assert_eq!(rs.len(), 1);
-        assert_eq!(rs[0].number, reviews[0]);
-        assert!(rs[0].text.starts_with(&format!("agent review #{} · monthly review recommends ", reviews[0])), "{}", rs[0].text);
-        let ae = by(Kind::AutoEdit);
-        assert_eq!(ae.len(), 2, "{ae:?}");
-        assert_eq!(
-            ae[0].text,
-            "learned change #3 · a learned knowledge change was reverted after a failed item → nothing to do; a new change of it will wait for you"
-        );
-        assert_eq!(
-            ae[1].text,
-            "learned change #4 · a learned skill change linked to a failed item could not be reverted → check the file, then undo it with `nucleus skills revert 4`"
-        );
-        assert!(ae[0].source_text.is_none());
-        let all = serde_json::to_string(&list).unwrap();
-        assert!(!all.contains("TARGET-NAME") && !all.contains("NEW-TEXT"), "no target name or edit text reaches a line");
-        // The daily message carries the code-written lines, never source text.
-        let msg = list.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
-        assert!(!msg.contains("KNOWLEDGE-RATIONALE"));
-    }
 }
 
 /// ADR-049 C6: the table's upkeep. One line per pin whose review date has

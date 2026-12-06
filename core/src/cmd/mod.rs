@@ -7,8 +7,6 @@
 pub mod operator_auth;
 pub mod agents;
 mod agents_more;
-pub mod engineers;
-pub mod areas;
 pub mod broker;
 pub mod attention;
 pub mod events;

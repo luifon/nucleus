@@ -153,7 +153,7 @@ pub enum OwnershipDecision {
 impl TranscriptOwnership {
     pub fn load(workspace: &Path) -> Result<Self> {
         let (swarm, machine, _) = crate::config::load_swarm(workspace)?;
-        let projects = crate::instance::claude_projects_dir();
+        let projects = project_root(workspace);
         let detected = swarm.enabled && foreign_machine_marker(&projects, &machine);
         if detected && !swarm.transcripts_shared {
             tracing::warn!("shared projects directory detected; treating transcripts as shared");
@@ -165,10 +165,6 @@ impl TranscriptOwnership {
             starts: if shared { load_session_starts_for_machine(workspace, &machine) } else { Default::default() },
             machine,
         })
-    }
-
-    pub(crate) fn is_shared(&self) -> bool {
-        self.shared
     }
 
     pub fn local(&self, path: &Path, session: &str, indexed_owner: Option<&str>) -> Option<bool> {
@@ -380,8 +376,17 @@ pub async fn session_turns(pool: &SqlitePool, session_id: &str, from_seq: i64) -
 /// (`$HOME/.claude/projects/<encoded-cwd>/`).
 pub fn transcripts_dir(workspace_root: &Path) -> PathBuf {
     let encoded = crate::claude_session::project_dir_name(workspace_root);
-    // A test instance's own configuration folder (ADR-049 package 2).
-    crate::instance::claude_projects_dir().join(encoded)
+    project_root(workspace_root).join(encoded)
+}
+
+#[cfg(not(test))]
+fn project_root(_workspace: &Path) -> PathBuf {
+    crate::instance::claude_projects_dir()
+}
+
+#[cfg(test)]
+fn project_root(workspace: &Path) -> PathBuf {
+    workspace.join("fixture-claude-projects")
 }
 
 /// The agent labels in the local runner log.
@@ -402,42 +407,6 @@ fn foreign_machine_marker(projects: &Path, machine: &str) -> bool {
     std::fs::read_dir(projects.join(PROJECT_MACHINES)).is_ok_and(|entries| {
         entries.flatten().any(|entry| entry.file_name() != machine && entry.file_type().is_ok_and(|kind| kind.is_file()))
     })
-}
-
-fn mark_projects(projects: &Path, machine: &str) -> Result<()> {
-    anyhow::ensure!(!machine.is_empty() && machine.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')), "invalid machine ID");
-    let markers = projects.join(PROJECT_MACHINES);
-    std::fs::create_dir_all(&markers)?;
-    let selected = markers.join(machine);
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(selected) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-
-pub(crate) fn record_session_start(workspace: &Path, input: &crate::agents::session_hook::HookInput) -> Result<()> {
-    let Some(id) = input.session_id.as_deref().filter(|_| input.source.as_deref() == Some("startup")) else { return Ok(()) };
-    anyhow::ensure!(uuid::Uuid::parse_str(id).is_ok(), "invalid startup session ID");
-    let (swarm, machine, _) = crate::config::load_swarm(workspace)?;
-    if !swarm.enabled {
-        return Ok(());
-    }
-    let projects = crate::instance::claude_projects_dir();
-    if let Err(error) = mark_projects(&projects, &machine) {
-        tracing::warn!(%error, "could not record this machine in the projects folder");
-    }
-    let dir = workspace.join(SESSION_STARTS);
-    std::fs::create_dir_all(&dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(file.as_file_mut(), &serde_json::json!({"session_id": id, "machine": machine}))?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(dir.join(id)) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.error.into()),
-    }
 }
 
 fn load_session_starts_for_machine(workspace: &Path, machine: &str) -> std::collections::HashSet<String> {
@@ -802,6 +771,7 @@ mod tests {
         std::fs::write(workspace.join("nucleus.toml"), "[instance]
 test = true
 ").unwrap();
+        std::fs::create_dir_all(workspace.join("fixture-claude-projects")).unwrap();
         let dir = transcripts_dir(&workspace);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -875,33 +845,13 @@ test = true
         assert!(pending.is_empty());
         assert_eq!(unowned_transcripts(&workspace).await.unwrap(), 0);
     }
-    #[test]
-    fn a_terminal_start_identifies_its_machine_and_shared_folders_are_detected() {
-        use crate::swarm::test_support::{self, PRIMARY};
-        let root = tempfile::tempdir().unwrap();
-        let ws = root.path();
-        test_support::set_named_gate(ws, PRIMARY, "node-a", "transcripts_shared = true", "");
-        let id = "db818ea2-9fd0-4ecb-941b-0010cda2b7ab";
-        let input = crate::agents::session_hook::HookInput {
-            session_id: Some(id.into()), source: Some("startup".into()), ..Default::default()
-        };
-        record_session_start(ws, &input).unwrap();
-        let path = ws.join("transcript.jsonl");
-        assert_eq!(TranscriptOwnership::load(ws).unwrap().local(&path, id, None), Some(true));
-
-        test_support::set_named_gate(ws, PRIMARY, "node-b", "", "");
-        assert_eq!(TranscriptOwnership::load(ws).unwrap().local(&path, id, None), None);
-        let resumed = crate::agents::session_hook::HookInput { source: Some("resume".into()), ..input };
-        record_session_start(ws, &resumed).unwrap();
-        assert_eq!(TranscriptOwnership::load(ws).unwrap().local(&path, id, None), None);
-    }
-
     #[tokio::test]
     async fn a_legacy_row_without_evidence_needs_an_owner_in_a_shared_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path();
         std::fs::create_dir(workspace.join("memory")).unwrap();
         std::fs::write(workspace.join("nucleus.toml"), "[instance]\ntest = true\n[swarm]\nenabled = true\ntranscripts_shared = true\n").unwrap();
+        std::fs::create_dir_all(workspace.join("fixture-claude-projects")).unwrap();
         let dir = transcripts_dir(workspace);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("legacy.jsonl");

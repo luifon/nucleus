@@ -57,9 +57,7 @@ Operator tools:
   events <sub>          report and list pipeline events (emit|list)
   operator-auth <sub>   dashboard operator authentication
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
-  engineers <sub>       per-repository engineers (list|add|resolve|show|ask|publish|output)
-  areas <sub>           area agents (list|run)
-  agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
+  agents <sub>          learned skill edits and reviewer trust
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
   broker <sub>          login broker (serve|status|unlock|lock|login)
@@ -263,8 +261,6 @@ async fn run_main() -> Result<()> {
             | "rollback"
             | "self-test"
             | "schema-versions"
-            | "engineers"
-            | "areas"
             | "agents"
             | "secrets"
             | "sandbox"
@@ -325,8 +321,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "print the migration versions of every database as JSON")?;
             generations::print_schema_versions(schemas::ALL)
         }
-        "engineers" => nucleus_core::cmd::engineers::run(sub).await,
-        "areas" => nucleus_core::cmd::areas::run(sub).await,
         "agents" => nucleus_core::cmd::agents::run(sub).await,
         "node" => nucleus_core::cmd::node::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,

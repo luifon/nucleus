@@ -258,7 +258,6 @@ pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: f.interp.clone(),
         public_url: None,
-        agents: Default::default(),
         merge_reviewer: None,
         nodes: Default::default(),
         usage_probe: f.ctx.usage_probe.clone(),

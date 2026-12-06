@@ -690,20 +690,6 @@ fn validate(t: &mut NewTask) -> Result<()> {
     if t.brief.is_empty() {
         bail!("a task needs a brief");
     }
-    if let Some(a) = &t.agent {
-        // A label is a profile name with its kind prefix (`engineer-`), so
-        // it has its own limit: a valid name always gives a valid label.
-        if !crate::agents::profiles::valid_label(&a.label) {
-            bail!(
-                "the agent label {:?} is not lowercase kebab-case of at most {} characters",
-                a.label,
-                crate::agents::profiles::MAX_LABEL_CHARS
-            );
-        }
-        if a.context.chars().count() > MAX_AGENT_CONTEXT_CHARS {
-            bail!("the agent context is longer than {MAX_AGENT_CONTEXT_CHARS} characters");
-        }
-    }
     let n = t.brief.chars().count();
     if n > MAX_BRIEF_CHARS {
         bail!(
@@ -756,7 +742,7 @@ pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task
         bail!("task-link-reserved: the link {rel} records a run session's choice and is written only by the run dispatcher");
     }
     if t.links.iter().any(|(r, _)| r == INTAKE_LINK) {
-        bail!("task-link-reserved: the link {INTAKE_LINK} records an intake arrival's task and is written only by intake's start");
+        bail!("task-link-reserved: the link {INTAKE_LINK} is reserved for historical intake assignments");
     }
     create_with(pool, t, scope, &[]).await
 }
@@ -764,21 +750,6 @@ pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task
 /// The task link intake's start writes (`intake = arrival-<id>`, ADR-049
 /// C11 fix round, review C11-03): reserved like the choice links.
 pub const INTAKE_LINK: &str = "intake";
-
-/// Intake's task for arrival `target` (`arrival-<id>`): the link is written
-/// in the task's own transaction, and the unique index of tasks.db
-/// migration 12 refuses a second task for the same arrival (review C11-01).
-pub(crate) async fn create_for_intake(pool: &SqlitePool, t: NewTask, target: &str) -> Result<Task> {
-    if t.links.iter().any(|(r, _)| r == INTAKE_LINK || CHOICE_LINKS.contains(&r.as_str())) {
-        bail!("task-link-reserved: intake's task carries only its own link");
-    }
-    create_with(pool, t, &Scope::Operator, &[(INTAKE_LINK.to_string(), target.to_string())]).await
-}
-
-/// Whether `e` is the store's refusal of a second task for one arrival.
-pub fn is_duplicate_intake(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.to_string().contains("UNIQUE constraint failed: task_links.target"))
-}
 
 /// The run dispatcher's task (ADR-049 C2): a pipeline task with the level
 /// and the choice recorded in its links (`choice` from
@@ -884,21 +855,6 @@ pub(crate) async fn transfer_hides(conn: &mut sqlx::SqliteConnection, path: &Pat
     }
     let work = crate::work::store::open_read_only(workspace).await?;
     Ok(crate::work::store::run(&work, run_id).await.is_err())
-}
-
-pub(crate) async fn session_hidden_by_transfer(workspace: &Path, sid: &str) -> Result<bool> {
-    let path = workspace.join(TASKS_DB_PATH);
-    if !path.exists() {
-        return Ok(false);
-    }
-    let pool = open_read_only(workspace).await?;
-    let mut conn = pool.acquire().await?;
-    let id: Option<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE session_id=?1")
-        .bind(sid).fetch_optional(&mut *conn).await?;
-    match id {
-        Some(id) => transfer_hides(&mut conn, &path, &id).await,
-        None => Ok(false),
-    }
 }
 
 async fn task_transfer_visibility(pool: &SqlitePool, rows: Vec<Task>) -> Result<Vec<Task>> {
@@ -1902,47 +1858,20 @@ pub fn worker_profile(
     profile: WorkerProfile,
     remote_node: Option<&str>,
 ) -> SessionProfile {
-    worker_profile_as(settings, workspace_root, workdir, task_id, profile, remote_node, None)
-}
-
-/// The agent profile a worker runs as (ADR-042): its label and the text
-/// appended to its system prompt (an engineer's knowledge, in a data fence).
-#[derive(Debug, Clone, Copy)]
-pub struct WorkerAgent<'a> {
-    pub label: &'a str,
-    pub context: Option<&'a str>,
-}
-
-/// [`worker_profile`] for a worker that runs as an agent profile (ADR-042):
-/// its label, its knowledge in the system prompt, and the file tools denied
-/// under `.nucleus/agents/`. A remote worker (ADR-047) never carries one:
-/// pipeline tasks run where their clone is.
-pub fn worker_profile_as(
-    settings: &Settings,
-    workspace_root: &Path,
-    workdir: &Path,
-    task_id: &str,
-    profile: WorkerProfile,
-    remote_node: Option<&str>,
-    agent: Option<WorkerAgent<'_>>,
-) -> SessionProfile {
     let ctx = ProfileContext {
         workspace_root: workdir,
         claude: &settings.claude,
         tmux_session: &settings.tasks.tmux_session,
-        agent_label: agent.map(|a| a.label).unwrap_or(TASKS_AGENT_LABEL),
+        agent_label: TASKS_AGENT_LABEL,
     };
     let mut denied = worker_denylist();
     denied.extend(profile.disallowed_tools());
-    if agent.is_some() {
-        denied.extend(crate::agents::profiles::worker_denied_paths(workspace_root));
-    }
     let remote = match remote_node {
         Some(n) => format!("{REMOTE_WORKER_NOTE}{n}.\n"),
         None => String::new(),
     };
     let mut p = SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!("{}{remote}", worker_system_prompt(profile, agent.and_then(|a| a.context))))
+        .system_prompt(format!("{}{remote}", worker_system_prompt(profile, None)))
         .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task_id.to_string());
@@ -2083,18 +2012,7 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
-    // An engineer's question folder must be as Nucleus made it (empty,
-    // this user's alone) at every start, not only when the task was
-    // created (review H1).
-    if workdir.parent().is_some_and(|p| p == crate::runner::trust::question_root(workspace_root)) {
-        if let Some(why) = crate::runner::trust::question_folder_problem(&workdir) {
-            bail!("question-folder-not-clean: {why}");
-        }
-    }
-    let agent_context: Option<String> =
-        sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
-    let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });
-    let mut profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
+    let mut profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture, None);
     profile = with_recorded_choice(pool, &task.id, profile).await?;
     let brief = worker_message(task);
     // A runner without a window (ADR-049 C3): one ask, no transcript.
@@ -4911,19 +4829,6 @@ mod tests {
             host_pin: None,
             requirements: Default::default(),
         }
-    }
-
-    /// Review M4: the label of an engineer with the longest valid name
-    /// (`engineer-` + 40 characters = 49) is accepted by task validation.
-    #[test]
-    fn the_longest_engineer_label_is_a_valid_task_label() {
-        let mut t = new_task("t");
-        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(40)), context: String::new() });
-        validate(&mut t).unwrap();
-        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(crate::agents::profiles::MAX_NAME_CHARS)), context: String::new() });
-        validate(&mut t).unwrap();
-        t.agent = Some(TaskAgent { label: "Not Kebab".into(), context: String::new() });
-        assert!(validate(&mut t).is_err());
     }
 
     /// Another contact on the DM allowlist (not the operator).

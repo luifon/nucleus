@@ -1,4 +1,4 @@
-// Page tests for "what needs you" (ADR-046). The dashboard has no DOM test
+// Page tests for Blocked (ADR-046). The dashboard has no DOM test
 // environment, so the view renders to static HTML with react-dom/server for
 // a fixture list, one line per source kind, and the markup is read.
 
@@ -28,8 +28,6 @@ const FIXTURE: NeedsYouList = {
     line("work_item", 9, "/work?item=9"),
     line("session_question", 3, "/work?item=3"),
     line("skill_suggestion", 5, "/skills?suggestion=5", { label: "the learner's rationale", text: "<b>RATIONALE</b> [redacted]" }),
-    line("knowledge_suggestion", 6, "/agents?knowledge=6"),
-    line("agent_review", 7, "/agents?review=7"),
     line("failed_fire", 21, "/reminders?reminder=21"),
     line("job_application", 8, "/needs-you?application=8"),
     line("backup", 4, "/needs-you?backup=4"),
@@ -65,8 +63,6 @@ describe("NeedsYouView", () => {
       "/needs-you", // an off-origin route lands on the view itself
       "/work?item=3",
       "/skills?suggestion=5",
-      "/agents?knowledge=6",
-      "/agents?review=7",
       "/needs-you?backup=4",
       "/reminders?reminder=21",
       "/needs-you?application=8",
@@ -89,6 +85,7 @@ describe("NeedsYouView", () => {
   test("an unreadable source is a warning; an empty list says nothing waits", () => {
     const html = render({ lines: [], unreadable: ["work items"] });
     expect(html).toContain("could not read work items");
+    expect(html).toContain("Blocked");
     expect(html).toContain("Nothing waits on you.");
     expect(render(null, { loading: true })).toContain("loading…");
   });

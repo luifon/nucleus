@@ -498,66 +498,11 @@ of a personal one (written as edits, stored as the full result). Work it
 sees repeated on two or more days becomes a suggestion through a
 candidate workflow. The diary gap pass and the curator file suggestions
 too; a curator consolidation names the agent-created skills it retires.
-The same nightly run reviews the operator's own sessions in repositories
-that have an engineer and in area agents' folders and files **knowledge
-suggestions** for that profile (ADR-042), and the work log of each
-profile files knowledge suggestions from its pipeline results.
+The learner logs its 04:30 run. Pending suggestions appear in the dashboard’s Blocked list. The 09:00 digest sends only when the list has at least one item.
 
-**Learned changes (ADR-049 C10 and its fix round).** The source of a
-learned change cannot be proven (its provenance is read from files sessions
-can write, and every kind of session can read text from outside the
-operator), so by default **every skill change waits for the operator**,
-and only a profile's own knowledge applies by itself, where only its own
-pipeline uses it. The learner's last pass decides each new suggestion once
-(`skill_learner::apply`):
+Every skill change waits for the operator by default. With `[agents] auto_apply_private_skills = true`, an eligible patch may apply automatically after the code checks and the second review. A new skill and a consolidation always wait. The code checks cover changes to executable or loading lines, the SKILL.md contract, the secret scanner, the diff size, removed headings and the daily limit. Within 14 days, a failed pipeline item can revert a change to a skill its builder used. The operator can run `nucleus skills revert <id>`.
 
-- **knowledge of a profile learned from its own pipeline results** (the
-  work log) applies on the code checks; with `[agents]
-  auto_apply_operator_session_knowledge = true` (default off) knowledge
-  from the operator's own sessions does too, after the second review. It
-  is written to the profile's automatic knowledge file
-  (`.nucleus/agents/<profile>/knowledge-auto.md`, its own trust record),
-  never to the accepted `knowledge.md`, and a draft that changes or removes
-  accepted text waits. Only that profile's pipeline sessions (its lead,
-  builders and reviewer) load it, in a data fence labelled as not reviewed
-  by the operator; the operator's own sessions (the SessionStart hook),
-  `CLAUDE.local.md`, generated skills in his checkout, draft PR proposals,
-  engineer question tasks, the bots, interpreters and other profiles never
-  do. The operator's accept (of any knowledge suggestion of the profile, or
-  `nucleus agents knowledge accept-auto <profile>` / the dashboard route)
-  moves it into `knowledge.md`;
-- **a patch of a private skill** applies by itself only with `[agents]
-  auto_apply_private_skills = true` (default off; the setting's
-  documentation states the risk), when the stored source rule, the code
-  checks and the second review (Codex, Claude as fallback; its answer
-  validated as data) all pass. A new skill and a consolidation always wait.
-
-No automatic change may change a skill's frontmatter or add a line Claude
-Code runs or that changes loading (`` !`cmd` ``, a ```` ```! ```` block, an
-`@path` import); a line the check cannot classify waits
-(`skill_learner::line_check`). The code checks also cover the SKILL.md
-contract with `# Failure modes` or the knowledge size limit,
-`tools/check-secrets.sh`, the diff size, no heading removed and `[agents]
-auto_daily_limit`. Everything that waits is listed on the dashboard with
-its reason and the stored provenance (labelled not verified); the
-needs-you list has one line per kind with the number waiting.
-**Revert:** within 14 days after a change applied, a failed pipeline item
-whose builder session used that skill, or for knowledge a failed item of
-that profile's repository, reverts the automatic text only (newest first;
-with later automatic changes on top it removes its own lines; otherwise it
-waits for the operator), records the result as automatic and reports it
-once; text the operator accepted is never reverted, and a reverted
-target's later change waits. The operator decides waiting changes with
-`nucleus skills suggestions list|show|accept|reject|edit`, `nucleus agents
-knowledge …` or on the dashboard, and undoes an applied one with `nucleus
-skills revert <id>`. Accept writes into `.nucleus/.claude/skills/` with
-`flavor: learned` + `created_by: agent` after the contract check and moves
-retired skills to `.archive/` (never deletes). The learner also archives
-agent-created, unpinned skills idle past `archive_after_days`. `nucleus
-skill-gap-learner backlog` lists sessions whose completed turns wait too
-long for review.
-`/skill-creator` remains the operator's *manual* path. The authoring
-discipline below governs all of them.
+Use `nucleus skills suggestions list|show|accept|reject|edit` or the dashboard to decide suggestions. Accepted skills are written into `.nucleus/.claude/skills/`. The learner archives idle unpinned skills it created after `archive_after_days`. Use `nucleus skill-gap-learner backlog` to list sessions awaiting review.
 
 **When a skill you loaded turns out wrong or incomplete**, file a patch
 suggestion before the session ends: take `shasum -a 256` of its SKILL.md
@@ -756,8 +701,8 @@ JSON-parsed numbers.
   and `nucleus intake --words` are forwarded to the primary or fail with a
   named `forward-…` error; `work interpret-latest` and `work tick` are
   refused there.
-  A `#n` message, a quote of a pipeline message or an answer within 15
-  minutes of a DM question goes straight to the interpreter; any other DM
+  A `#n` message or a quote of a pipeline message goes straight to the
+  interpreter. Any other DM
   message goes to the DM chat session, which gets a code-built block of
   the waiting decisions (no issue text) with each operator message and runs
   `nucleus work interpret-latest` when he asks for one. That command takes

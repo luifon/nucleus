@@ -97,12 +97,6 @@ enum Cmd {
         /// the content has a deterministic source the fire merely dresses up.
         #[arg(long = "fallback-cmd", requires = "system_prompt")]
         fallback_cmd: Option<String>,
-        /// ADR-049 C12: the agent (an engineer or area profile) whose task
-        /// each fire becomes, through intake's rule for scheduled jobs,
-        /// instead of a skill-fire session. Its allowed list must contain
-        /// the kind the rule starts (task for an area, reply for an engineer).
-        #[arg(long, requires = "system_prompt")]
-        agent: Option<String>,
     },
     /// Set the condition watcher command of reminder ID (empty string
     /// clears it).
@@ -191,12 +185,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             condition_mode,
             condition_timeout,
             fallback_cmd,
-            agent,
         } => {
             let recommendation = channels.iter().any(|c| c == store::CHANNEL_MODEL_RECOMMENDATION);
-            let caller = if agent.is_some() || recommendation { Some(nucleus_core::caller::detect(&workspace_root).await?) } else { None };
+            let caller = if recommendation { Some(nucleus_core::caller::detect(&workspace_root).await?) } else { None };
             let req = AddRequest::new(
-                AddFields { title, at, cron, body, system_prompt, channels, condition, condition_mode, condition_timeout, fallback_cmd, agent },
+                AddFields { title, at, cron, body, system_prompt, channels, condition, condition_mode, condition_timeout, fallback_cmd },
                 caller.as_ref(),
             )?;
             add(&settings, &workspace_root, req).await
@@ -240,16 +233,6 @@ async fn open_pool(workspace_root: &Path) -> Result<sqlx::SqlitePool> {
     Ok(pool)
 }
 
-/// Review C12-03: who may add an agent fire (`--agent`): the operator at his
-/// own terminal (no Claude session in the process tree, no agent message
-/// read).
-pub fn agent_fire_caller(c: &nucleus_core::caller::Caller) -> Result<()> {
-    if !c.is_human_terminal() {
-        bail!("--agent gives another agent a task with that agent's permissions; only the operator adds it from his own terminal (ask him)");
-    }
-    Ok(())
-}
-
 /// The arguments of `reminders add`.
 pub struct AddFields {
     pub title: Option<String>,
@@ -262,7 +245,6 @@ pub struct AddFields {
     pub condition_mode: Option<String>,
     pub condition_timeout: Option<u64>,
     pub fallback_cmd: Option<String>,
-    pub agent: Option<String>,
 }
 
 /// A checked `reminders add` request (review B-02): built only by
@@ -272,9 +254,6 @@ pub struct AddRequest(AddFields);
 
 impl AddRequest {
     pub fn new(fields: AddFields, caller: Option<&nucleus_core::caller::Caller>) -> Result<AddRequest> {
-        if fields.agent.is_some() {
-            agent_fire_caller(caller.context("an agent fire needs its caller checked")?)?;
-        }
         // Review C6R-3: the model comparison's channel, only from the
         // operator's terminal and only for a skill-fire.
         if fields.channels.iter().any(|c| c == store::CHANNEL_MODEL_RECOMMENDATION) {
@@ -293,8 +272,8 @@ impl AddRequest {
 async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Result<()> {
     let f = &req.0;
     let (title, at, cron, body, system_prompt) = (f.title.as_deref(), f.at.as_deref(), f.cron.as_deref(), f.body.as_deref(), f.system_prompt.as_deref());
-    let (condition, condition_mode, condition_timeout, fallback_cmd, agent) =
-        (f.condition.as_deref(), f.condition_mode.as_deref(), f.condition_timeout, f.fallback_cmd.as_deref(), f.agent.as_deref());
+    let (condition, condition_mode, condition_timeout, fallback_cmd) =
+        (f.condition.as_deref(), f.condition_mode.as_deref(), f.condition_timeout, f.fallback_cmd.as_deref());
     let channels = f.channels.clone();
     // ADR-024: validate the watcher args before touching the DB.
     let condition = match (condition, condition_mode) {
@@ -386,13 +365,6 @@ async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Res
         fallback_cmd,
     )
     .await?;
-    // ADR-049 C12 (D12.3), C12 fix round (review C12-03): an agent fire,
-    // added only from the operator's terminal (checked above), so its text
-    // is his request. A process that writes reminders.db directly is
-    // outside what this check covers (ADR-033).
-    if let Some(agent) = agent {
-        store::set_agent(&pool, id, agent, "operator").await?;
-    }
     let local = next_fire_at.with_timezone(&Local);
     let kind = if system_prompt_stored.is_some() { "skill-fire" } else { "body" };
     tracing::info!(
@@ -1391,18 +1363,8 @@ async fn deliver_skill_fire(
         .as_deref()
         .ok_or_else(|| anyhow!("reminder #{} has no system_prompt", r.id))?;
 
-    // ADR-049 C12 (D12.3): a fire with an agent becomes that agent's task
-    // through intake's rule for scheduled jobs; the channels get a
-    // code-owned line, the task's result is on the dashboard.
-    if let Some(agent) = r.agent.as_deref() {
-        let fire = format!("reminder:{}:{}", r.id, Utc::now().format("%Y%m%dT%H%M"));
-        let text_by = r.text_by.as_deref().unwrap_or("session");
-        let arrival = nucleus_core::intake::record_scheduled(workspace_root, &fire, agent, system_prompt, text_by).await?;
-        let link = settings.public_urls.nucleus.as_deref().map(|u| format!(" {}/needs-you", u.trim_end_matches('/'))).unwrap_or_default();
-        return Ok(SkillFireResult {
-            msg_id: format!("intake:arrival-{arrival}"),
-            reply: format!("Reminder #{}: its work went to the agent {agent} (intake arrival #{arrival}); the task's result is on the dashboard.{link}", r.id),
-        });
+    if r.agent.is_some() {
+        bail!("reminder #{} targets a retired agent profile; recreate it with a skill-fire or a message", r.id);
     }
 
     let persona_path = workspace_root.join("chores/reminders/persona.md");
@@ -2291,58 +2253,6 @@ fn first_csv_entry(env_var: &str) -> Option<String> {
         .next()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-#[cfg(test)]
-mod agent_fire_tests {
-    /// Review C12-03: only the operator at his own terminal adds an agent
-    /// fire; a chat session, a session he started, a worker, a detached
-    /// process and a turn that read an agent message are refused.
-    #[test]
-    fn only_the_operators_terminal_adds_an_agent_fire() {
-        use nucleus_core::caller::{Caller, Role};
-        let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None };
-        assert!(super::agent_fire_caller(&me).is_ok());
-        // Review B-02: the request `add` takes is built only with the check.
-        let fields = |agent: Option<&str>| super::AddFields {
-            title: None,
-            at: Some("now".into()),
-            cron: None,
-            body: None,
-            system_prompt: Some("x".into()),
-            channels: vec![],
-            condition: None,
-            condition_mode: None,
-            condition_timeout: None,
-            fallback_cmd: None,
-            agent: agent.map(String::from),
-        };
-        let session = Caller { in_session: true, ..me.clone() };
-        assert!(super::AddRequest::new(fields(Some("garden")), Some(&session)).is_err());
-        assert!(super::AddRequest::new(fields(Some("garden")), None).is_err(), "no caller, no agent fire");
-        assert!(super::AddRequest::new(fields(Some("garden")), Some(&me)).is_ok());
-        assert!(super::AddRequest::new(fields(None), None).is_ok(), "a fire without an agent needs no check");
-        // Review C6R-3: the recommendation channel from the operator's
-        // terminal, for a skill-fire only.
-        let rec = |prompt: bool| super::AddFields {
-            channels: vec![crate::store::CHANNEL_MODEL_RECOMMENDATION.into()],
-            system_prompt: prompt.then(|| "Run the comparison.".into()),
-            body: (!prompt).then(|| "text".into()),
-            ..fields(None)
-        };
-        assert!(super::AddRequest::new(rec(true), Some(&session)).is_err());
-        assert!(super::AddRequest::new(rec(false), Some(&me)).is_err());
-        assert!(super::AddRequest::new(rec(true), Some(&me)).is_ok());
-        for c in [
-            Caller { in_session: true, ..me.clone() },
-            Caller { inbound_hop: 1, ..me.clone() },
-            Caller { role: Role::Worker { task_id: None }, ..me.clone() },
-            Caller { role: Role::Detached, ..me.clone() },
-            Caller { role: Role::UnscopedChat, ..me.clone() },
-        ] {
-            assert!(super::agent_fire_caller(&c).is_err(), "{:?}", c.role);
-        }
-    }
 }
 
 #[cfg(test)]

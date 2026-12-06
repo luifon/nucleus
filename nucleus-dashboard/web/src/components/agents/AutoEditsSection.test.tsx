@@ -9,7 +9,7 @@ import { AutoEditsView } from "./AutoEditsSection";
 
 const edit = (id: number): AutoEdit => ({
   id,
-  kind: "knowledge",
+  kind: "skill",
   name: `TARGET-${id}`,
   suggestion_id: 40 + id,
   review_identified: true,

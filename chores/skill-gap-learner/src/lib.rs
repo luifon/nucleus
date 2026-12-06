@@ -152,7 +152,7 @@ pub fn filing_caller(caller: &nucleus_core::caller::Caller) -> Result<String> {
     Ok(from)
 }
 
-async fn file_filing(workspace_root: &Path, settings: &Settings, arg: &str) -> Result<()> {
+async fn file_filing(workspace_root: &Path, arg: &str) -> Result<()> {
     use nucleus_core::skill_learner::filing;
     let caller = nucleus_core::caller::detect(workspace_root).await?;
     let from = filing_caller(&caller)?;
@@ -168,8 +168,7 @@ async fn file_filing(workspace_root: &Path, settings: &Settings, arg: &str) -> R
     let f: filing::Filing = serde_json::from_str(&text).context("the filing is not one")?;
     let pool = skill_learner::open(workspace_root).await?;
     let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    let registry = nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings))?;
-    let r = filing::apply_filing(&pool, workspace_root, &roots, &registry.profiles, settings.agents.knowledge_max_chars, &f, &from).await?;
+    let r = filing::apply_filing(&pool, workspace_root, &roots, &f, &from).await?;
     pool.close().await;
     if matches!(f.writes.as_slice(), [filing::Write::WindowSkipped { .. }]) && r.applied != 1 {
         bail!("the skipped window could not be recorded: {}", r.failed.join(", "));
@@ -249,28 +248,6 @@ async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
             break;
         }
     }
-    if failed.is_none() {
-        if let (Ok(registry), Some(root)) = (
-            nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)),
-            nucleus_core::agents::repo_sessions::projects_root(),
-        ) {
-            let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf(), local_machine: true };
-            for line in nucleus_core::agents::knowledge_review::run_session_reviews(
-                workspace_root,
-                &pool,
-                filing::Writer { pool: &pool, filer: Some(&filer) },
-                &settings.agents,
-                &registry.profiles,
-                &root,
-                &nucleus_core::agents::knowledge_review::excluded_session_dirs(workspace_root, &settings.work.clones_dir, &settings.agents),
-                &model,
-            )
-            .await
-            {
-                println!("{line}");
-            }
-        }
-    }
     pool.close().await;
     match failed {
         Some(e) => bail!("skill-learner-machine: {e}"),
@@ -325,7 +302,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Ok(());
         }
         Cmd::Backlog { hours } => return backlog(&workspace_root, &settings, *hours).await,
-        Cmd::File { filing } => return file_filing(&workspace_root, &settings, filing).await,
+        Cmd::File { filing } => return file_filing(&workspace_root, filing).await,
         _ => {}
     }
     let dry_run = matches!(
@@ -847,15 +824,8 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         }
     };
 
-    // 6. ADR-042 knowledge reviews of every engineer and area profile:
-    // the work-log review when there are new results, the size review when
-    // it is due. Each files at most one knowledge suggestion; none writes a
-    // knowledge file.
-    if cfg.enabled {
-        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
-            return Ok(());
-        }
-        knowledge_reviews(workspace_root, settings, &mut run).await;
+    if cfg.enabled && nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
+        decide_learned_skills(workspace_root, settings, &mut run).await;
     }
 
     // The operator hears about pending suggestions in the daily "what
@@ -890,71 +860,14 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     }
 }
 
-async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut Nightly) {
-    let registry = match nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)) {
-        Ok(r) => r,
-        Err(e) => {
-            run.fail(format!("knowledge reviews: loading the agent profiles failed: {e:#}"));
-            return;
-        }
-    };
+async fn decide_learned_skills(workspace_root: &Path, settings: &Settings, run: &mut Nightly) {
     let pool = match skill_learner::open(workspace_root).await {
         Ok(p) => p,
         Err(e) => {
-            run.fail(format!("knowledge reviews: opening the store failed: {e:#}"));
+            run.fail(format!("learned skill changes: opening the store failed: {e:#}"));
             return;
         }
     };
-    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf(), local_machine: false };
-    let lines =
-        nucleus_core::agents::knowledge_review::run_due(workspace_root, &pool, &settings.agents, &registry.profiles, &model).await;
-    for line in lines {
-        tracing::info!("learn: {line}");
-        run.lines.push(line);
-    }
-    // ADR-042 §3.8.2: the operator's own sessions in the repositories that
-    // have an engineer and in the area agents' folders.
-    if let Some(root) = nucleus_core::agents::repo_sessions::projects_root() {
-        let lines = nucleus_core::agents::knowledge_review::run_session_reviews(
-            workspace_root,
-            &pool,
-            nucleus_core::skill_learner::filing::Writer::direct(&pool),
-            &settings.agents,
-            &registry.profiles,
-            &root,
-            &nucleus_core::agents::knowledge_review::excluded_session_dirs(workspace_root, &settings.work.clones_dir, &settings.agents),
-            &model,
-        )
-        .await;
-        for line in lines {
-            tracing::info!("learn: {line}");
-            run.lines.push(line);
-        }
-    }
-
-    // ADR-042 §8: this month's track-record review items (once a month:
-    // a month that has them is left as it is).
-    match nucleus_core::agents::track_record::monthly_review(
-        workspace_root,
-        &pool,
-        &settings.agents,
-        &registry.profiles,
-        &nucleus_core::agents::track_record::this_month(),
-    )
-    .await
-    {
-        Ok(ids) if !ids.is_empty() => run.lines.push(format!("agent review: {} item(s) for this month", ids.len())),
-        Ok(_) => {}
-        Err(e) => run.fail_or_wait(&e, format!("the monthly agent review failed: {e:#}")),
-    }
-
-    // ADR-049 C10: every undecided pending suggestion is applied when its
-    // rule allows it and its checks pass, or marked to wait for the
-    // operator (`skill_learner::apply`). The second reviewer is chosen by
-    // code: the Codex binary the operator recorded (`nucleus agents trust
-    // reviewer`), Claude as its fallback. Without a recorded reviewer, skill
-    // changes are not decided this run (knowledge from pipeline results
-    // needs no review).
     use nucleus_core::skill_learner::{apply, auto_edit};
     let codex = auto_edit::CodexReviewer::trusted(
         &pool,
@@ -972,7 +885,7 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
     if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
         return;
     }
-    for line in apply::run(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, reviewers.as_ref()).await {
+    for line in apply::run(workspace_root, &pool, &settings.agents, &roots, reviewers.as_ref()).await {
         tracing::info!("learn: {line}");
         run.lines.push(line);
     }

@@ -1,5 +1,7 @@
 # ADR-049 — The swarm: intake, runs, and takeover by a public decider
 
+**2026-12-06 update.** The operator removed test copies, model levels, and the engineer and area profiles. Intake now starts runs for configured repositories, and new sessions use the configured default model. The service watch was also removed. References to those features below describe the earlier design.
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

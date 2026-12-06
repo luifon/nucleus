@@ -2,9 +2,6 @@ act DELETE /chat/api/chats/{id}
 act GET /broker/api/live-view/{step}/frame
 act GET /broker/api/steps
 act GET /documents/files/{file}
-act POST /agents/api/knowledge/accept
-act POST /agents/api/knowledge/accept-auto
-act POST /agents/api/knowledge/reject
 act POST /api/home/attention
 act POST /api/home/attention/{id}
 act POST /broker/api/live-view/{step}/input
@@ -53,11 +50,8 @@ open POST /operator/api/passkey/register/options
 open POST /operator/api/passkey/unlock
 open POST /operator/api/unlock
 read GET /agents/api/auto-edits
-read GET /agents/api/knowledge
-read GET /agents/api/knowledge/detail
 read GET /agents/api/list
 read GET /agents/api/log
-read GET /agents/api/profiles
 read GET /agents/api/runs
 read GET /api/dashboard/docker
 read GET /api/dashboard/glances

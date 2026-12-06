@@ -22,7 +22,7 @@
 //!   `.nucleus/`), and the digest of changes and reverts ([`digest`]).
 
 use super::auto::{self, TargetKind};
-use crate::agents::{private_git, profiles};
+use crate::agents::private_git;
 use crate::config::AgentsConfig;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -653,30 +653,28 @@ pub async fn revert(ws: &Path, pool: &SqlitePool, edit_id: i64) -> Result<String
     revert_as(ws, pool, edit_id, RevertBy::Operator).await
 }
 
-/// The text of `current` without the lines `new_text` added to `previous`
-/// (one occurrence each): `None` when one of them is no longer there.
-/// Review C10-6: an automatic knowledge change with later automatic
-/// changes on top is reverted by removing its own lines.
-pub fn without_own_lines(previous: &str, new_text: &str, current: &str) -> Option<String> {
-    let mut before: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for l in previous.lines() {
-        *before.entry(l).or_default() += 1;
+/// Read a regular file without following a symlink at its last component,
+/// at most `max` bytes. `None` when it does not exist.
+pub(crate) fn read_regular(path: &Path, max: u64) -> Result<Option<String>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path);
+    let f = match f {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("{} is a symlink; Nucleus reads only real files", path.display()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
     }
-    let mut added: Vec<&str> = Vec::new();
-    for l in new_text.lines() {
-        match before.get_mut(l) {
-            Some(n) if *n > 0 => *n -= 1,
-            _ => added.push(l),
-        }
+    if meta.len() > max {
+        bail!("{} is {} bytes; at most {max} are read", path.display(), meta.len());
     }
-    let mut out: Vec<&str> = current.lines().collect();
-    for a in added.iter().filter(|a| !a.trim().is_empty()) {
-        let i = out.iter().position(|l| l == a)?;
-        out.remove(i);
-    }
-    let text = out.join("\n");
-    let text = text.trim();
-    Some(if text.is_empty() { String::new() } else { format!("{text}\n") })
+    let mut s = String::new();
+    f.take(max).read_to_string(&mut s).with_context(|| format!("reading {} as UTF-8", path.display()))?;
+    Ok(Some(s))
 }
 
 /// Revert learned change `edit_id`. Only automatic text is touched: for
@@ -691,7 +689,7 @@ pub fn without_own_lines(previous: &str, new_text: &str, current: &str) -> Optio
 pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy) -> Result<String> {
     let _auto = auto::lock(ws).await?;
     let row: Option<(String, String, String, Option<String>, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT target_kind, name, path, previous_text, new_text, reverted_at, accepted_at FROM auto_edits WHERE id = ?1 AND review_id IS NOT NULL",
+        "SELECT target_kind, name, path, previous_text, new_text, reverted_at, accepted_at FROM auto_edits WHERE id = ?1 AND review_id IS NOT NULL AND target_kind = 'skill'",
     )
     .bind(edit_id)
     .fetch_optional(pool)
@@ -706,10 +704,7 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
     let kind = TargetKind::parse(&kind).context("unknown target kind")?;
     let path = PathBuf::from(path);
     // The path must be the target's own automatic file under .nucleus/.
-    let expected = match kind {
-        TargetKind::Knowledge => profiles::profile_dir(ws, &name).join(profiles::AUTO_KNOWLEDGE_FILE),
-        TargetKind::Skill => crate::skills::personal_skills_root(ws).join(&name).join(crate::skills::SKILL_FILE),
-    };
+    let expected = crate::skills::personal_skills_root(ws).join(&name).join(crate::skills::SKILL_FILE);
     if path != expected {
         bail!("automatic edit {edit_id} names {} instead of {}", path.display(), expected.display());
     }
@@ -717,31 +712,24 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
     if !private_git::is_repo(&private) {
         bail!("{} is not a git repository; a revert is a commit there", private.display());
     }
-    let current = profiles::read_regular(&path, 1 << 20)?.unwrap_or_default();
+    let current = read_regular(&path, 1 << 20)?.unwrap_or_default();
     let created = previous.as_deref().is_some_and(str::is_empty) && kind == TargetKind::Skill;
     let previous = previous.unwrap_or_default();
     let restored = if current == new_text {
         previous.clone()
-    } else if kind == TargetKind::Knowledge {
-        match without_own_lines(&previous, &new_text, &current) {
-            Some(t) => t,
-            None => bail!("{} changed after automatic edit {edit_id} and no longer has its lines; it waits for you", path.display()),
-        }
     } else {
         bail!("{} changed after automatic edit {edit_id}; it waits for you (a later change is not undone)", path.display());
     };
     let created = created && current == new_text;
-    let (rel, lock) = match kind {
-        TargetKind::Knowledge => (format!("{}/{name}/{}", profiles::AGENTS_DIR, profiles::AUTO_KNOWLEDGE_FILE), None),
-        TargetKind::Skill => (format!(".claude/skills/{name}"), Some(super::library_lock(ws, Duration::from_secs(10)).await?)),
-    };
+    let rel = format!(".claude/skills/{name}");
+    let lock = super::library_lock(ws, Duration::from_secs(10)).await?;
     if created {
         // A new skill: its folder goes (it is in the git history).
         if let Some(dir) = path.parent() {
             std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
         }
     } else {
-        profiles::write_atomic(&path, &restored)?;
+        super::suggestions::write_atomic(&path, &restored)?;
     }
     let commit = match private_git::commit_paths(&private, &[&rel], &format!("revert learned change {edit_id} of {} `{name}`", kind.as_str())) {
         Ok(private_git::Committed::Sha(s)) => s,
@@ -749,21 +737,11 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
             if let Some(dir) = path.parent().filter(|_| created) {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = profiles::write_atomic(&path, &current);
+            let _ = super::suggestions::write_atomic(&path, &current);
             bail!("the revert of learned change {edit_id} was not committed ({other:?}); the file is unchanged");
         }
     };
     drop(lock);
-    if kind == TargetKind::Knowledge {
-        // The restored text is automatic knowledge too (review C10-7).
-        crate::agents::trust::record(
-            pool,
-            &crate::agents::trust::auto_knowledge_key(&name),
-            &crate::agents::trust::sha256_hex(restored.as_bytes()),
-            crate::agents::trust::BY_AUTO,
-        )
-        .await?;
-    }
     let (reason, reference) = match &by {
         RevertBy::Operator => ("operator", None),
         RevertBy::Failure(r) => ("failure", Some(r.as_str())),
@@ -785,7 +763,7 @@ pub async fn revert_as(ws: &Path, pool: &SqlitePool, edit_id: i64, by: RevertBy)
 /// `mark`, the edits are recorded as sent.
 pub async fn digest(pool: &SqlitePool, mark: bool) -> Result<Option<(String, Vec<i64>)>> {
     let rows: Vec<(i64, String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, target_kind, name, suggestion_id, revert_reason FROM auto_edits WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL) AND digest_sent_at IS NULL ORDER BY id",
+        "SELECT id, target_kind, name, suggestion_id, revert_reason FROM auto_edits WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers t WHERE t.head = auto_edits.id AND t.completed_at IS NULL) AND target_kind = 'skill' AND digest_sent_at IS NULL ORDER BY id",
     )
     .fetch_all(pool)
     .await?;

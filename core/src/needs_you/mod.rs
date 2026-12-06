@@ -55,10 +55,6 @@ pub enum Kind {
     SessionQuestion,
     /// ADR-038 skill suggestions.
     SkillSuggestion,
-    /// ADR-042 knowledge suggestions.
-    KnowledgeSuggestion,
-    /// ADR-042 monthly agent track-record reviews.
-    AgentReview,
     /// ADR-049 C10: learned changes reverted after a failed item (or that
     /// could not be reverted), for a few days.
     AutoEdit,
@@ -94,8 +90,6 @@ impl Kind {
             Kind::WorkItem => "work",
             Kind::SessionQuestion => "question",
             Kind::SkillSuggestion => "skill suggestion",
-            Kind::KnowledgeSuggestion => "knowledge suggestion",
-            Kind::AgentReview => "agent review",
             Kind::AutoEdit => "learned change",
             Kind::VaultConflict => "vault conflict",
             Kind::Backup => "backup",
@@ -136,31 +130,10 @@ pub enum LoginNeed {
     OperatorStep,
 }
 
-/// An ADR-042 monthly review's recommendation for one agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewVerdict {
-    Keep,
-    Split,
-    Merge,
-    Retire,
-}
-
-impl ReviewVerdict {
-    fn as_str(self) -> &'static str {
-        match self {
-            ReviewVerdict::Keep => "keep",
-            ReviewVerdict::Split => "split",
-            ReviewVerdict::Merge => "merge",
-            ReviewVerdict::Retire => "retire",
-        }
-    }
-}
-
 /// What an ADR-042 automatic edit changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoEditTarget {
     Skill,
-    Knowledge,
 }
 
 /// One thing that waits, as code-owned facts. Numbers are the source's own
@@ -183,11 +156,6 @@ pub enum Pending {
     /// patch an existing skill). Before C10 the list had one line per
     /// pending suggestion; now it has one line in all.
     SkillSuggestion { waiting: i64, patches: i64 },
-    /// ADR-042, ADR-049 C10 fix round: the learned knowledge changes that
-    /// wait, as one line with their number.
-    KnowledgeSuggestion { waiting: i64 },
-    /// ADR-042: a monthly review recommendation waiting for a decision.
-    AgentReview { id: i64, verdict: ReviewVerdict },
     /// ADR-049 C10 (rule D10.3): learned change `id` was reverted after a
     /// failed item (`reverted`), or a failure is linked to it and the
     /// revert could not be done (`!reverted`). Shown for a few days, once
@@ -271,8 +239,6 @@ impl Pending {
             Pending::WorkPlan { .. } | Pending::WorkHeld { .. } | Pending::WorkStopped { .. } => Kind::WorkItem,
             Pending::WorkQuestion { .. } => Kind::SessionQuestion,
             Pending::SkillSuggestion { .. } => Kind::SkillSuggestion,
-            Pending::KnowledgeSuggestion { .. } => Kind::KnowledgeSuggestion,
-            Pending::AgentReview { .. } => Kind::AgentReview,
             Pending::AutoEdit { .. } => Kind::AutoEdit,
             Pending::VaultConflict { .. } => Kind::VaultConflict,
             Pending::OffsiteBackup { .. } => Kind::Backup,
@@ -375,28 +341,11 @@ impl Pending {
                     "/skills".into(),
                 )
             },
-            Pending::KnowledgeSuggestion { waiting } => Written {
-                numbered: false,
-                ..w(
-                    waiting,
-                    format!("{} {} for you", plural(waiting, "learned knowledge change", "learned knowledge changes"), if waiting == 1 { "waits" } else { "wait" }),
-                    "accept or reject them on the agents page".into(),
-                    "/agents".into(),
-                )
-            },
-            Pending::AgentReview { id, verdict } => w(
-                id,
-                format!("monthly review recommends {}", verdict.as_str()),
-                format!("decide on review #{id}"),
-                format!("/agents?review={id}"),
-            ),
             Pending::AutoEdit { id, target, reverted } => w(
                 id,
                 match (target, reverted) {
                     (AutoEditTarget::Skill, true) => "a learned skill change was reverted after a failed item".into(),
-                    (AutoEditTarget::Knowledge, true) => "a learned knowledge change was reverted after a failed item".into(),
                     (AutoEditTarget::Skill, false) => "a learned skill change linked to a failed item could not be reverted".into(),
-                    (AutoEditTarget::Knowledge, false) => "a learned knowledge change linked to a failed item could not be reverted".into(),
                 },
                 if reverted { "nothing to do; a new change of it will wait for you".to_string() } else { format!("check the file, then undo it with `nucleus skills revert {id}`") },
                 format!("/agents?auto_edit={id}"),
@@ -579,10 +528,9 @@ impl Pending {
     /// The label of the source text this kind may carry on the dashboard.
     fn source_label(&self) -> Option<&'static str> {
         match self {
-            Pending::SkillSuggestion { .. } | Pending::KnowledgeSuggestion { .. } => {
+            Pending::SkillSuggestion { .. } => {
                 Some("the suggestion's rationale (reviewer text)")
             }
-            Pending::AgentReview { .. } => Some("the monthly review's recommendation (reviewer text)"),
             Pending::ModelRecommendation { .. } => Some("the model comparison's recommendation (model text)"),
             _ => None,
         }
@@ -741,8 +689,6 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::WorkRuns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::AgentReviews { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
@@ -776,8 +722,6 @@ mod tests {
                 "login steps",
                 "work items",
                 "skill suggestions",
-                "knowledge suggestions",
-                "agent reviews",
                 "learned changes",
                 "vault conflicts",
                 "off-site backup",
@@ -840,20 +784,8 @@ mod tests {
                 "skill suggestion · 3 learned skill changes wait for you (2 patches, 1 new skill) → accept or reject them on the skills page",
             ),
             (
-                Pending::KnowledgeSuggestion { waiting: 1 },
-                "knowledge suggestion · 1 learned knowledge change waits for you → accept or reject them on the agents page",
-            ),
-            (
-                Pending::AgentReview { id: 9, verdict: ReviewVerdict::Merge },
-                "agent review #9 · monthly review recommends merge → decide on review #9",
-            ),
-            (
                 Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill, reverted: true },
                 "learned change #11 · a learned skill change was reverted after a failed item → nothing to do; a new change of it will wait for you",
-            ),
-            (
-                Pending::AutoEdit { id: 12, target: AutoEditTarget::Knowledge, reverted: false },
-                "learned change #12 · a learned knowledge change linked to a failed item could not be reverted → check the file, then undo it with `nucleus skills revert 12`",
             ),
             (
                 Pending::VaultConflict { id: 6 },
@@ -952,13 +884,13 @@ mod tests {
         let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
             "s",
             vec![
-                Entry::new(Pending::AgentReview { id: 3, verdict: ReviewVerdict::Merge }).with_source_text(long),
+                Entry::new(Pending::ModelRecommendation { id: 3 }).with_source_text(long),
                 // A kind without a source label never shows source text.
                 Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }).with_source_text("MODEL TEXT"),
             ],
         ))];
         let list = collect(&sources, &rules).await;
-        let skill = list.lines.iter().find(|l| l.kind == Kind::AgentReview).unwrap();
+        let skill = list.lines.iter().find(|l| l.kind == Kind::Model).unwrap();
         let text = skill.source_text.as_deref().unwrap();
         assert!(!text.contains("supersecretvalue123"));
         assert!(text.contains("[redacted]"));
@@ -1003,7 +935,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            list.lines[4].text,
+            list.lines[3].text,
             "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"
         );
     }

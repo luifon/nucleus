@@ -91,7 +91,6 @@ claude_code_fallback = "claude-opus-4-8"
 # read 2026-11-19 (both answer without a key):
 #   claude-code: https://platform.claude.com/docs/en/models/overview.md, prefix "claude-"
 #   codex:       https://learn.chatgpt.com/docs/models.md, prefix "gpt-"
-# A pin's review_on: the default review period is 90 days (ruling D6.2).
 [[models.provider]]
 name = "anthropic"
 runner = "claude-code"
@@ -159,7 +158,7 @@ promotions_per_night = 5     # promotion reviews per run
 
 [needs_you]
 # ADR-046: one WhatsApp message to the operator's DM listing what waits on him
-# (work items, approvals, logins, suggestions, reviews, failed reminder fires),
+# (work items, logins, suggestions, failed reminder fires),
 # sent only on a day whose list is not empty. Code-owned lines only; split at
 # 1 500 characters. The dashboard page /needs-you shows the same list.
 daily = true
@@ -506,10 +505,10 @@ max_runtime_hours = 12
 # Intake (ADR-049 C11). Its texts live here: a nucleus.toml with an
 # [intake] table is refused at start. intake_started_run takes {n} and
 # {profile}; intake_started_task takes {task} and {profile}.
-# intake_unclear = "I could not tell which of your agents should take this. Name the agent and say whether you want an answer, a task or a change to a repository."
-# intake_no_engineer = "No engineer takes this repository; nothing was started."
-# intake_no_owner = "No agent owns this service (services in the registry); nothing was started."
-# intake_no_agent = "No agent has that name; nothing was started."
+# intake_unclear = "I could not tell which repository to use. Name a configured repository and the change you want."
+# intake_no_engineer = "No configured repository matches. Nothing was started."
+# intake_no_owner = "Service alerts do not start work."
+# intake_no_agent = "The assigned profile was retired. Nothing was started."
 # intake_started_run = "Run #{n} started for {profile}. Its plan waits for your approval. {link}"
 # intake_started_task = "Task {task} started for {profile}. {link}"
 # The C11 fix round and C12: intake_retry, intake_alert_not_allowed,
@@ -525,31 +524,15 @@ max_runtime_hours = 12
 # takeover_join_lost = "the new primary could not reconstruct the join"
 # repo_config = "the change adds or changes Claude Code or Nucleus settings; read it, then retry or cancel"
 
-# ADR-042 agent profiles. Engineers and area agents live in the private
-# registry .nucleus/agents/registry.toml (never in a tracked file); each
-# repository in [[work.repos]] gets an engineer without an entry there.
-# A registry entry may set `allowed` (the kinds of work intake's model may
-# give it: reply and run for an engineer, default both; reply and task for
-# an area, default reply) and `services` (the services it owns: an `alert`
-# event with `--service <id>` becomes its work). The format is in
-# core/src/agents/profiles.rs. Every value below is optional.
+# Optional runner and automatic skill edit settings.
 # [agents]
 # opencode_bin = ""       # operator: canonical absolute executable path (V2)
 # opencode_sha256 = ""    # operator: lowercase SHA-256, checked before each start
-# knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
-# size_review_percent = 80      # a file at this share of its limit gets a size review
-# auto_apply_operator_session_knowledge = false  # knowledge learned from your own sessions is applied without your accept (after the checks and the second review) into the profile's automatic knowledge, which only its pipeline sessions load; off: it waits for you
 # auto_apply_private_skills = false  # RISK: on, a learned patch of a private skill is applied without your accept (after the checks and the second review). The source of a learned change cannot be proven, so text a session read from outside you (a web page, a mail, a contact's message, an issue) can become instructions in your own sessions. Off: every learned skill change waits for you. A new skill always waits.
 # auto_daily_limit = 3          # learned changes applied by themselves per target per day
 # auto_max_diff_chars = 2000    # largest change of an existing file a learned change may make by itself
-# claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose
 # codex_bin = "/opt/homebrew/bin/codex"   # the second review; launchd has no PATH (Rule 5)
 # reviewer_timeout_secs = 600
-# session_reviews_per_night = 10  # operator sessions in other repositories / area folders reviewed per night
-# session_review_idle_mins = 30   # a session is reviewed once its transcript was quiet this long
-# session_review_max_chars = 40000
-# output_check_secs = 3600        # how often the work tick checks engineers' repository output (draft-pr, local)
-# session_review_exclude_dirs = []  # folders whose Claude Code sessions the nightly review never reads (other automation's worktrees)
 
 # ADR-027 WhatsApp connection circuit breaker. Defaults are sane; every
 # value is optional. ladder_ms = reconnect backoff per consecutive quick

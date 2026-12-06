@@ -83,7 +83,6 @@ pub struct Ctx {
     /// link in every WhatsApp notice. `None`: notices carry no link.
     pub public_url: Option<String>,
     /// `[agents]` (ADR-042): the limits of the engineers' repository output.
-    pub agents: crate::config::AgentsConfig,
     /// The reviewer of another vendor (review P9-04): the Codex runner with
     /// the binary the operator recorded (`nucleus agents trust reviewer`).
     /// A merge by code needs its review of the exact integration commit;
@@ -190,7 +189,6 @@ impl Ctx {
             viewer: tokio::sync::OnceCell::new(),
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
-            agents: settings.agents.clone(),
             nodes: NodeAccess::from_settings(settings),
             usage_probe: Arc::new(crate::usage::guard::SessionProbe { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
         })
@@ -353,7 +351,6 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = poll_reverts(ctx, &mut r).await {
             r.errors.push(format!("looking for reverted pull requests: {e:#}"));
         }
-        engineer_outputs(ctx, force_poll, &mut r).await;
     }
     if let Err(why) = tick.covers_unit() {
         ends(why);
@@ -439,9 +436,6 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             }
         }
         let run = store::run(&ctx.db, id).await?;
-        if let Err(e) = record_work_log(ctx, &run).await {
-            r.errors.push(format!("#{id} work log: {e:#}"));
-        }
         if let Err(e) = flush_whatsapp(ctx, &run).await {
             r.errors.push(format!("#{id} WhatsApp delivery: {e:#}"));
         }
@@ -2637,127 +2631,6 @@ impl std::fmt::Display for SlotTaken {
 }
 impl std::error::Error for SlotTaken {}
 
-fn agent_profiles(ctx: &Ctx) -> Result<Vec<crate::agents::profiles::Profile>> {
-    let path = ctx.ws.join("agents.toml");
-    let registry =
-        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
-    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
-    crate::agents::profiles::load(&ctx.ws, &registry, &repos)
-}
-
-/// [`agent_profiles`] from the private registry bytes whose hash was
-/// checked (review M1): what decides where an engineer writes.
-pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Result<Vec<crate::agents::profiles::Profile>> {
-    let path = ctx.ws.join("agents.toml");
-    let registry =
-        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
-    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
-    crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
-}
-
-/// The engineer of the run's repository, from the registry bytes whose
-/// hash was checked (review L5), like every other path the registry
-/// decides.
-async fn run_engineer(ctx: &Ctx, run: &Run) -> Result<Option<crate::agents::profiles::Profile>> {
-    let pool = crate::skill_learner::open(&ctx.ws).await?;
-    let profiles = trusted_agent_profiles(ctx, &pool).await;
-    pool.close().await;
-    let profiles = profiles.context("loading the agent profiles (ADR-042)")?;
-    Ok(crate::agents::profiles::engineer_for_repo(&profiles, &run.repo).cloned())
-}
-
-/// The agent a stage task runs as: the engineer of the run's repository,
-/// with its knowledge appended to the worker's system prompt (ADR-042
-/// §3.6), inside a data fence. Every pipeline repository has an engineer
-/// (a retired one's repository runs without). An error (a broken private
-/// registry, a knowledge file changed outside Nucleus, a directory of
-/// another repository) fails the step: knowledge that code cannot vouch
-/// for never reaches a worker.
-async fn engineer_agent(ctx: &Ctx, run: &Run) -> Result<Option<tasks::TaskAgent>> {
-    let Some(p) = run_engineer(ctx, run).await? else { return Ok(None) };
-    let pool = crate::skill_learner::open(&ctx.ws).await?;
-    // The accepted knowledge and, only here (the profile's own pipeline
-    // sessions), its automatic knowledge (ADR-049 C10 fix round, C10-4).
-    let k = crate::agents::trust::pipeline_knowledge(&ctx.ws, Some(&pool), &p).await;
-    pool.close().await;
-    let k = k?;
-    let context = crate::agents::profiles::pipeline_context(&p, &k).unwrap_or_default();
-    Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
-}
-
-/// Append the run's result to its engineer's work log once (ADR-042
-/// §3.5): run, plan version, result, and the review comments of
-/// collaborators on its pull request. The entry is recorded in work.db's
-/// meta so it is written once per result, and retried on the next tick
-/// when it fails.
-async fn record_work_log(ctx: &Ctx, run: &Run) -> Result<()> {
-    let result = match run.run_state() {
-        Some(RS::Merged) => "merged",
-        Some(RS::NotMerged) => "not_merged",
-        _ => return Ok(()),
-    };
-    let key = format!("worklog:{}:{result}", run.id);
-    if store::meta(&ctx.db, &key).await?.is_some() {
-        return Ok(());
-    }
-    let Some(profile) = run_engineer(ctx, run).await? else {
-        store::set_meta(&ctx.db, &key, "no-engineer").await?;
-        return Ok(());
-    };
-    let mut comments = Vec::new();
-    if let Some(url) = &run.pr_url {
-        let number: u64 = pr_number(url).parse().with_context(|| format!("no pull request number in {url}"))?;
-        let viewer = ctx.viewer().await?.to_string();
-        let gate = ctx.cfg.repo(&run.repo).map(|r| github_adapter(ctx, r)).context("the item's repository is not configured")?;
-        for c in github::pr_comments(&*ctx.gh, &run.repo, number).await? {
-            // Nucleus's own comments are code-owned text; anyone who is not
-            // a collaborator never reaches a profile (ADR-042 §3.7).
-            if c.author.eq_ignore_ascii_case(&viewer) || !gate.is_collaborator(&c.author, true).await.unwrap_or(false) {
-                continue;
-            }
-            comments.push(crate::agents::worklog::ReviewComment {
-                author: c.author,
-                body: c.body,
-                kind: c.kind.to_string(),
-                url: c.url,
-                at: c.at,
-            });
-        }
-    }
-    let entry = crate::agents::worklog::WorkLogEntry {
-        key: crate::agents::worklog::WorkLogEntry::key_for(run.id, result),
-        at: crate::timestamp::now(),
-        item: run.id,
-        repo: run.repo.clone(),
-        plan_version: run.approved_version,
-        result: result.into(),
-        pr_url: run.pr_url.clone(),
-        tests: run.tests_status.clone(),
-        classification: match &run.classification {
-            Some(c) => Some(c.clone()),
-            None => plan_classification(ctx, run).await,
-        },
-        review_comments: comments,
-    };
-    let pool = crate::skill_learner::open(&ctx.ws).await?;
-    let appended = crate::agents::worklog::append(&pool, &ctx.ws, &profile, entry).await;
-    pool.close().await;
-    appended?;
-    store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
-    Ok(())
-}
-
-/// A run's classification for the work log when it has no stored one (a
-/// run since ADR-049 P11, review P11-10): from its approved plan, its item
-/// levels and its result mode (`2 items (hard, simple), draft_pr`).
-async fn plan_classification(ctx: &Ctx, run: &Run) -> Option<String> {
-    let json = store::plan_json(&ctx.db, run.id, run.approved_version?).await.ok().flatten()?;
-    let plan: super::planning::Plan = serde_json::from_str(&json).ok()?;
-    let levels: Vec<&str> = plan.items.iter().map(|i| i.level.as_str()).collect();
-    let n = levels.len();
-    Some(format!("{n} item{} ({}), {}", if n == 1 { "" } else { "s" }, levels.join(", "), plan.result_mode.as_str()))
-}
-
 /// The configured remote of the run's repo (never read from a clone).
 fn remote_for(ctx: &Ctx, repo: &str) -> Result<git::Remote> {
     git::Remote::for_repo(&ctx.cfg.github.remote_url, repo, ctx.tools.gh.as_ref(), &ctx.ws)
@@ -2990,56 +2863,6 @@ async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The engineers' repository output (ADR-042 §3.4), at most once per
-/// `[agents] output_check_secs` (every tick with `--force`): each engineer
-/// whose accepted knowledge changed gets its draft pull request or its
-/// `CLAUDE.local.md` ([`super::engineer_pr::run_all`]).
-async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
-    let key = "engineer-output:last";
-    // An approval the operator just granted is used before it expires.
-    if !force {
-        if let Ok(Some(t)) = store::meta(&ctx.db, key).await {
-            if chrono::DateTime::parse_from_rfc3339(&t)
-                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < ctx.agents.output_check_secs as i64)
-            {
-                return;
-            }
-        }
-    }
-    let _ = store::set_meta(&ctx.db, key, &crate::timestamp::now()).await;
-    // A cheap look first: most workspaces have no engineer with output.
-    match agent_profiles(ctx) {
-        Ok(p) if !p.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) => {
-            return;
-        }
-        _ => {}
-    }
-    let pool = match crate::skill_learner::open(&ctx.ws).await {
-        Ok(p) => p,
-        Err(e) => {
-            r.errors.push(format!("engineers' output: {e:#}"));
-            return;
-        }
-    };
-    // The profiles used are parsed from the registry bytes that were checked.
-    let profiles = match trusted_agent_profiles(ctx, &pool).await {
-        Ok(p) => p,
-        Err(e) => {
-            r.errors.push(format!("engineers' output: {e:#}"));
-            pool.close().await;
-            return;
-        }
-    };
-    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None, false).await {
-        if line.contains(": failed (") || line.contains(": blocked (") {
-            r.errors.push(format!("engineer output {line}"));
-        } else if !line.ends_with(": unchanged") {
-            r.steps.push(format!("engineer output {line}"));
-        }
-    }
-    pool.close().await;
 }
 
 /// How long the review poll keeps reading a pull request closed without a

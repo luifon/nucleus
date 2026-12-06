@@ -22,9 +22,6 @@ exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
   `notice_one` / `notice_many`, `[skill_learner] notify`) is removed in the
   same change that adds the daily message of this ADR. Pending suggestions
   are reported through that daily message.
-- ADR-042 (agent profiles) — the monthly agent track-record review,
-  knowledge suggestions and the automatic edits of the last 24 hours are
-  listed.
 - ADR-039 (off-site amendment), ADR-047 (vault sync) — a failed, overdue or
   nearly full off-site copy and a sync conflict the resolver left are
   listed.
@@ -66,11 +63,8 @@ labelled as that source's text, after the secret filter and a length cap.
 
 - Work items waiting for a decision (ADR-036).
 - Login steps that need the operator (ADR-045).
-- Skill suggestions (ADR-038) and knowledge suggestions (ADR-042).
-- Agent track-record reviews (ADR-042): the monthly keep / split / merge /
-  retire recommendations.
-- Automatic edits of a skill or an agent's knowledge in the last 24 hours
-  (ADR-042 §6), each with the command that reverts it.
+- Skill suggestions (ADR-038).
+- Automatic skill edits reverted after a failed work item, and edits that could not be reverted (ADR-049 C10).
 - Failed reminder fires (ADR-006).
 - Off-site backup problems (ADR-039 amendment) and vault sync conflicts
   (ADR-047 §5).

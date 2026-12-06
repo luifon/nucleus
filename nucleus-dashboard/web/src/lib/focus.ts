@@ -1,5 +1,5 @@
-// Deep links from "what needs you" (ADR-046): `/reminders?reminder=N`,
-// `/agents?knowledge=N`, `/agents?review=N`, `/agents?auto_edit=N`,
+// Deep links from Blocked (ADR-046): `/reminders?reminder=N`,
+// `/agents?auto_edit=N`,
 // `/vault?conflict=N`, `/needs-you?backup=N`, `/needs-you?application=N`.
 // The page finds the named row, makes it visible, scrolls to it and marks
 // it, or says that it is not in the list.
@@ -45,12 +45,10 @@ export function reminderFocus(
 }
 
 /** The rows the agents page links to. */
-export type AgentsFocus = { knowledge: number | null; review: number | null; autoEdit: number | null };
+export type AgentsFocus = { autoEdit: number | null };
 
 export function agentsFocus(params: URLSearchParams): AgentsFocus {
   return {
-    knowledge: linkedNumber(params.get("knowledge")),
-    review: linkedNumber(params.get("review")),
     autoEdit: linkedNumber(params.get("auto_edit")),
   };
 }

@@ -95,14 +95,8 @@ pub enum Command {
     SkillsAccept,
     SkillsReject,
     SkillsEdit,
-    AgentsKnowledgeAccept,
-    AgentsKnowledgeReject,
-    AgentsKnowledgeEdit,
-    AgentsKnowledgeSuggest,
-    AgentsReviewDecide,
     EventsEmit,
     ModelsRecommendationDismiss,
-    AgentsKnowledgeAcceptAuto,
     /// Fix round of S6 (N3 b): one reviewed window of a worker's learner
     /// sweep or session review (`core::skill_learner::filing`).
     LearnerFile,
@@ -122,8 +116,6 @@ impl Command {
             WorkStart | WorkReply | WorkApprovePlan | WorkCancel | WorkRetry | WorkRelease => "nucleus work list",
             IntakeWords => "nucleus intake latest",
             SkillsSuggest | SkillsRevert | SkillsAccept | SkillsReject | SkillsEdit => "nucleus skills suggestions list",
-            AgentsKnowledgeAccept | AgentsKnowledgeReject | AgentsKnowledgeEdit | AgentsKnowledgeSuggest | AgentsKnowledgeAcceptAuto => "nucleus agents knowledge list",
-            AgentsReviewDecide => "nucleus agents review list",
             EventsEmit => "nucleus events list",
             ModelsRecommendationDismiss => "nucleus models recommendation show",
             LearnerFile => "nucleus skill-gap-learner backlog",
@@ -162,7 +154,6 @@ const fn refused(family: &'static str, path: &'static [&'static str], why: &'sta
 
 const CONTROL_JOB: &str = "a control job of the primary's machine (package S6 decides where control jobs run)";
 const OWN_FILE: &str = "records the SHA-256 of a file on the machine that runs the agents; run it on the primary";
-const CHECKOUT: &str = "works on a checkout of this machine and its knowledge files; run it on the primary";
 
 /// Every subcommand of every family that writes a shared database. A test
 /// walks each family's command tree and fails on a subcommand not listed.
@@ -228,26 +219,9 @@ pub const TABLE: &[Entry] = &[
         &["record-use"],
         "the skill-use hook runs in every tool call of a session; a worker does not record its sessions' skill use until a later package decides it (a forward per tool call would make each call wait on the network)",
     ),
-    local("agents", &["list"]),
-    local("agents", &["knowledge", "list"]),
-    local("agents", &["knowledge", "show"]),
-    fwd("agents", &["knowledge", "accept"], Command::AgentsKnowledgeAccept),
-    fwd("agents", &["knowledge", "reject"], Command::AgentsKnowledgeReject),
-    fwd("agents", &["knowledge", "accept-auto"], Command::AgentsKnowledgeAcceptAuto),
-    fwd("agents", &["knowledge", "edit"], Command::AgentsKnowledgeEdit),
-    fwd("agents", &["knowledge", "suggest"], Command::AgentsKnowledgeSuggest),
-    refused("agents", &["knowledge", "draft"], CHECKOUT),
-    refused("agents", &["knowledge", "size-review"], CHECKOUT),
-    refused("agents", &["reviews"], CONTROL_JOB),
     local("agents", &["auto", "list"]),
     refused("agents", &["auto", "run"], CONTROL_JOB),
     refused("agents", &["auto", "digest"], CONTROL_JOB),
-    local("agents", &["track-record"]),
-    refused("agents", &["review", "run"], CONTROL_JOB),
-    local("agents", &["review", "list"]),
-    fwd("agents", &["review", "decide"], Command::AgentsReviewDecide),
-    refused("agents", &["trust", "knowledge"], OWN_FILE),
-    refused("agents", &["trust", "registry"], OWN_FILE),
     refused("agents", &["trust", "reviewer"], OWN_FILE),
     local("agents", &["trust", "list"]),
     fwd("events", &["emit"], Command::EventsEmit),
@@ -309,7 +283,7 @@ impl Command {
             Command::WorkReply => &["text"],
             Command::IntakeWords => &["words"],
             Command::SkillsSuggest => &["file", "edits"],
-            Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
+            Command::SkillsEdit => &["file"],
             Command::EventsEmit => &["body"],
             Command::LearnerFile => &["filing"],
             _ => &[],
@@ -320,7 +294,7 @@ impl Command {
     fn file_args(self) -> &'static [&'static str] {
         match self {
             Command::SkillsSuggest => &["file", "edits"],
-            Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
+            Command::SkillsEdit => &["file"],
             _ => &[],
         }
     }
