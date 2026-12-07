@@ -573,8 +573,9 @@ async fn backup_steps(job: &Job, run_check: bool, r: &mut RunReport) -> Result<(
     let staging_sqlite = work.join(STAGING_SQLITE);
 
     let (roots_v, excludes, staging_c) = (roots.roots.clone(), job.excludes.clone(), staging_sqlite.clone());
+    let workspace = job.ctx.workspace.clone();
     let (copied, failed) = tokio::task::spawn_blocking(move || {
-        let dbs = plan::find_databases(&roots_v, &excludes);
+        let dbs = plan::find_databases(&roots_v, &excludes, &workspace);
         let mut copied = Vec::new();
         let mut failed = Vec::new();
         for db in dbs {
@@ -823,11 +824,6 @@ async fn finish_scheduled(
 ) -> Result<()> {
     use nucleus_core::chore_state::{set_watermark, watermark};
     let key = occurrence.to_rfc3339();
-    if nucleus_core::swarm::notices::record_local(ws, nucleus_core::swarm::wire::AlertKind::Backup, alerts.enabled && !report.ok())? {
-        if report.ok() { set_watermark(ws, WM_SCHEDULED, &now.to_rfc3339()).await?; return Ok(()); }
-        set_watermark(ws, WM_LAST_FAILED_ATTEMPT, &now.to_rfc3339()).await?;
-        bail!("backup failed: {}", report.reason());
-    }
     if report.backup_ok() {
         set_watermark(ws, WM_SCHEDULED, &now.to_rfc3339()).await?;
         set_watermark(ws, WM_LAST_FAILED_ATTEMPT, "").await?;
@@ -861,10 +857,8 @@ async fn finish_scheduled(
 /// through ntfy there).
 async fn notify(ws: &Path, alerts: &Alerts, source: &str, text: &str) -> Result<bool> {
     if !alerts.enabled {
-        nucleus_core::swarm::notices::record_local(ws, if source.starts_with("backup-offsite:") {nucleus_core::swarm::wire::AlertKind::OffsiteBackup} else {nucleus_core::swarm::wire::AlertKind::Backup}, false)?;
         return Ok(false);
     }
-    if nucleus_core::swarm::notices::record_local(ws, if source.starts_with("backup-offsite:") {nucleus_core::swarm::wire::AlertKind::OffsiteBackup} else {nucleus_core::swarm::wire::AlertKind::Backup}, !source.ends_with(":recovered"))? {return Ok(true)}
     let mut sent = false;
     for ch in alerts.channels.iter().fold(Vec::new(), |mut out, ch| { if !out.contains(ch) { out.push(ch.clone()); } out }) {
         let r = match ch.as_str() {
@@ -945,7 +939,7 @@ fn print_plan(cfg: &BackupConfig, ctx: &ExpandContext) -> Result<()> {
     }
     println!("excluded names: {}", excludes.patterns().join(", "));
     println!("SQLite databases (copied with the backup API):");
-    for db in plan::find_databases(&roots.roots, &excludes) {
+    for db in plan::find_databases(&roots.roots, &excludes, &ctx.workspace) {
         let size = std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
         println!("  {} ({})", db.display(), restic::bytes(size));
     }

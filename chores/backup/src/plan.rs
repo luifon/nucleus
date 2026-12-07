@@ -198,16 +198,21 @@ pub const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// Every SQLite database under the roots (a regular file whose first 16
 /// bytes are SQLite's header), skipping excluded names and never following
 /// symbolic links. Unreadable entries are skipped: restic reports them.
-pub fn find_databases(roots: &[PathBuf], excludes: &Excludes) -> Vec<PathBuf> {
+/// Restic copies the retired work and intake stores as ordinary files.
+pub fn find_databases(roots: &[PathBuf], excludes: &Excludes, workspace: &Path) -> Vec<PathBuf> {
+    let retired = [workspace.join("memory/work.db"), workspace.join("memory/intake.db")];
     let mut out = Vec::new();
     for root in roots {
-        walk(root, excludes, &mut out);
+        walk(root, excludes, &retired, &mut out);
     }
     out.sort();
     out
 }
 
-fn walk(path: &Path, excludes: &Excludes, out: &mut Vec<PathBuf>) {
+fn walk(path: &Path, excludes: &Excludes, retired: &[PathBuf], out: &mut Vec<PathBuf>) {
+    if retired.iter().any(|db| db == path) {
+        return;
+    }
     if path.file_name().is_some_and(|n| excludes.excludes(&n.to_string_lossy())) {
         return;
     }
@@ -215,7 +220,7 @@ fn walk(path: &Path, excludes: &Excludes, out: &mut Vec<PathBuf>) {
     if meta.is_dir() {
         let Ok(entries) = std::fs::read_dir(path) else { return };
         for e in entries.flatten() {
-            walk(&e.path(), excludes, out);
+            walk(&e.path(), excludes, retired, out);
         }
     } else if meta.is_file() && meta.len() >= SQLITE_MAGIC.len() as u64 && is_sqlite(path) {
         out.push(path.to_path_buf());
@@ -388,13 +393,16 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("a.db"), root.join("link.db")).unwrap();
         let ex = Excludes::new(&["node_modules".into()]).unwrap();
-        let found = find_databases(std::slice::from_ref(&root), &ex);
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        mk(&root.join("memory/work.db"));
+        mk(&root.join("memory/intake.db"));
+        let found = find_databases(std::slice::from_ref(&root), &ex, &root);
         assert_eq!(
             found,
             vec![root.join("a.db"), root.join("reminders.db.bak-2026"), root.join("sub/c.sqlite")]
         );
         // A root that is itself a database file.
-        assert_eq!(find_databases(&[root.join("a.db")], &ex), vec![root.join("a.db")]);
+        assert_eq!(find_databases(&[root.join("a.db")], &ex, &root), vec![root.join("a.db")]);
     }
 
     #[test]

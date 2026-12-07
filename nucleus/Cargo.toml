@@ -33,7 +33,4 @@ sqlx = { workspace = true }
 nucleus-core = { workspace = true, features = ["test-soft"] }
 serde_json = { workspace = true }
 tempfile = "3"
-swarm-proto = { path = "../swarm/proto" }
-nucleus-decider = { path = "../decider" }
-swarm-fault-proxy = { path = "../tools/swarm-test/fault-proxy" }
 axum = { workspace = true }

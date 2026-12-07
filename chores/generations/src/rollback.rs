@@ -58,7 +58,6 @@
 //!    a database changes;
 //! 4. the target binary is moved into the fixed path;
 //! 5. each database is restored or moved aside;
-//! 6. every confirmation still open in `work.db` is closed;
 //! 7. the restored queues are reconciled with the saved live copies
 //!    ([`crate::reconcile`]);
 //! 8. `state.json`, the generation records and the window are updated, the
@@ -765,15 +764,6 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                 continue;
             }
             let live = l.root.join(r.steps[i].action.db());
-            // ADR-049 S5 fix round M4: on a node that may not write the
-            // shared databases, a rollback restores only per-machine stores;
-            // the shared ones come from the primary's next clone.
-            if left_to_clone(&l.root, &live) {
-                tracing::info!(db = %r.steps[i].action.db(), "rollback: a shared database is left to the clone on this worker");
-                r.steps[i].done = true;
-                save(l, t, r)?;
-                continue;
-            }
             match &r.steps[i].action {
                 DbAction::Restore { db, snapshot, .. } => {
                     snapshot::restore(snapshot, &live).with_context(|| format!("restoring {db}"))?;
@@ -790,7 +780,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
         if changes_dbs {
             // Every confirmation still open, whichever database it came from.
             if r.confirmations_invalidated.is_none() {
-                r.confirmations_invalidated = Some(invalidate_confirmations(l).context("closing the open confirmations after the restore")?);
+                r.confirmations_invalidated = Some(0);
                 save(l, t, r)?;
             }
             if r.reconciled.is_none() {
@@ -898,29 +888,6 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
     })
 }
 
-/// Close every confirmation still open in `work.db` (ADR-043 §4). A
-/// `work.db` without the confirmations table has none.
-fn invalidate_confirmations(l: &Layout) -> Result<u64> {
-    let path = l.root.join(nucleus_core::work::WORK_DB_PATH);
-    if !path.exists() {
-        return Ok(0);
-    }
-    let has_table: bool = crate::schema::open_existing(&path)?.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'confirmations')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_table {
-        return Ok(0);
-    }
-    crate::deps::run_async(async move {
-        let pool = nucleus_core::db::open(&path).await?;
-        let n = nucleus_core::work::store::invalidate_open_confirmations(&pool).await;
-        pool.close().await;
-        n
-    })
-}
-
 /// The lost writes as text lines, one per table.
 pub fn describe_lost(lost: &[DbDiff]) -> String {
     let mut lines = Vec::new();
@@ -949,32 +916,4 @@ pub fn describe_lost(lost: &[DbDiff]) -> String {
         }
     }
     lines.join("\n")
-}
-
-/// ADR-049 S5 fix round M4: whether a rollback leaves the database at
-/// `live` to the clone: a shared database on a node that may not write the
-/// shared databases.
-pub fn left_to_clone(root: &std::path::Path, live: &std::path::Path) -> bool {
-    nucleus_core::swarm::shared::is_shared(live) && nucleus_core::swarm::role::shared_writes(root).is_err()
-}
-
-#[cfg(test)]
-mod left_to_clone_tests {
-    /// On a worker a shared database is left to the clone and a per-machine
-    /// one is restored; with the swarm off everything is restored.
-    #[test]
-    fn a_worker_restores_only_per_machine_stores() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path();
-        std::fs::create_dir_all(root.join("memory")).unwrap();
-        std::fs::write(root.join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
-        assert!(!super::left_to_clone(root, &root.join("memory/tasks.db")));
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path();
-        std::fs::create_dir_all(root.join("memory")).unwrap();
-        // The swarm on with no stored answer: not the writer.
-        std::fs::write(root.join("nucleus.toml"), "[swarm]\nenabled = true\ndecider_key = \"\"\n[nodes]\nname = \"node-w\"\n").unwrap();
-        assert!(super::left_to_clone(root, &root.join("memory/tasks.db")));
-        assert!(!super::left_to_clone(root, &root.join("memory/backup_offsite.db")));
-    }
 }

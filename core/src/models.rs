@@ -240,7 +240,7 @@ impl std::fmt::Display for TableError {
 impl std::error::Error for TableError {}
 
 /// The levels of the table, in order.
-pub const LEVELS: [&str; 3] = crate::work::levels::LEVELS;
+pub const LEVELS: [&str; 3] = ["simple", "medium", "hard"];
 
 fn is_date(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
@@ -313,7 +313,7 @@ impl Choice {
     /// The task links that record this choice (with the level's link).
     pub fn links(&self, level: &str) -> Vec<(String, String)> {
         let mut l = vec![
-            (crate::work::levels::LEVEL_LINK.to_string(), level.to_string()),
+            ("level".to_string(), level.to_string()),
             (RUNNER_LINK.to_string(), self.runner.as_str().to_string()),
             (MODEL_LINK.to_string(), self.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into())),
         ];
@@ -402,7 +402,7 @@ impl std::error::Error for RecordedError {}
 pub fn recorded(links: &[(String, String)]) -> Result<Option<(RunnerId, Option<String>)>, RecordedError> {
     let get = |rel: &str| links.iter().find(|(r, _)| r == rel).map(|(_, t)| t.as_str());
     let Some(runner) = get(RUNNER_LINK) else {
-        return Ok(get(crate::work::levels::LEVEL_LINK).map(|_| (RunnerId::ClaudeCode, None)));
+        return Ok(get("level").map(|_| (RunnerId::ClaudeCode, None)));
     };
     let id = RunnerId::parse(runner).ok_or_else(|| RecordedError::RunnerUnknown(runner.to_string()))?;
     if !id.runs_task_sessions() {

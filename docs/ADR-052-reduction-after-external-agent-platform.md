@@ -118,7 +118,14 @@ when the list has at least one item. The list title shown to the operator is
 
 ## Decision 3 — What moves to the platform in later rounds
 
-This section is a plan. None of it is done in this round.
+Round 2 removed the ADR-036 work pipeline and the ADR-047 and ADR-049
+cluster code on 2026-12-06. The Work page, the Work API, work-related bot
+routing, forwarding, placement and the role-based job checks are gone. Old
+`work.db` and `intake.db` files remain in `memory/` and continue to be
+backed up. The WhatsApp bot still records every operator DM in
+`work_inbound`. Jobs run on the one machine.
+
+These functions remain in Nucleus pending a future decision.
 
 - **Agent sessions and agent-to-agent messages (ADR-021, ADR-033 tasks).**
   The platform runs agent sessions and passes messages between them.
@@ -126,30 +133,6 @@ This section is a plan. None of it is done in this round.
   The platform runs these as routines. Plain text reminders move with them
   when the platform delivers them to the same places.
 - **The chat venues (the WhatsApp and Discord bots).**
-- **The issue-to-pull-request work pipeline (ADR-036).** Its dependencies
-  are: the dashboard Work page and the `/work/api` routes; work items in the
-  Blocked list, task links and activity; the WhatsApp work interpreter and
-  decision routing; the `work-tick` job, `nucleus work`, `nucleus intake`
-  and `nucleus events`; the pipeline origin of tasks; the skill learner's
-  revert of skill changes after failed runs; and the tables in `work.db`,
-  `intake.db`, `tasks.db` and the WhatsApp store. The removal plan has seven
-  steps: (1) record active runs, queued tasks and unsent notices; (2) stop
-  producing new pipeline work while old rows stay readable until settled;
-  (3) remove the Work page and routes and the pipeline sources of the
-  Blocked list, activity and task links; (4) remove the WhatsApp work
-  interpreter and its decision routing, and keep ordinary chat, outbound
-  delivery and the operator's identity check; (5) remove `work-tick`, the
-  work and intake CLIs and their swarm registrations, and detach event
-  ingestion, the model check and skill-change monitoring from the pipeline
-  tables; (6) archive the pipeline state with the generation backup and
-  remove the tables in a versioned migration when rollback no longer needs
-  them; (7) verify tasks, reminders, the Blocked list, the model check,
-  WhatsApp, the dashboard and manual generations with old and new settings.
-- **The swarm (ADR-047, ADR-049).** The swarm work was paused. Its design is
-  replaced by a simpler one: one always-on machine is the primary and runs
-  the platform; the laptop is a client and still works when the primary is
-  offline.
-
 The operator set this rule for the migration: a function is removed from
 Nucleus only after the same capability works on the platform. Each removal is
 a new commit. History is not rewritten.
@@ -170,11 +153,15 @@ first install across the generations protocol change follows the order in
 [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md). The
 README section "Remove features retired by ADR-052" lists the steps.
 
+**At install after round 2.** Remove the jobs `work-tick`, `node`,
+`vault-sync`, `swarm-report`, `swarm-clone`, `machine-upkeep` and
+`skill-learner-machine` if installed. Old `[work]`, `[intake]`,
+`[swarm]`, `[nodes]` and `[vault_sync]` sections load with one warning
+each and can be removed from the settings.
+
 **Protection lost, and what replaces it.**
 
-- A `git push` outside the work pipeline is no longer checked by Nucleus.
-  The pipeline's own pushes keep their checks (ADR-036). The commit guard
-  still scans every commit.
+- The commit guard still scans every commit.
 - A session can write anywhere its user account can write. The delete
   guard still lists and confirms every delete and overwrite.
 - A failed check after an install no longer rolls back by itself. The
@@ -191,7 +178,7 @@ with 4,239 lines added and 62,139 lines removed
 
 | ADR | Status line after this round |
 | --- | --- |
-| ADR-036 | Amended 2026-12-05: approval references describe the earlier implementation. Planned for removal in a later round (ADR-052). |
+| ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-038 | Amended 2026-12-06: the nightly learner sends no WhatsApp message; suggestions appear on the dashboard. |
 | ADR-040 | Withdrawn 2026-12-05. |
 | ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
@@ -199,7 +186,9 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-043 | Revised 2026-12-05: no automatic rollback; manual rollback from the operator's terminal only. |
 | ADR-044 | Withdrawn 2026-12-05. |
 | ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. |
-| ADR-049 | Paused 2026-12-06. Model levels, test copies, the service watch and the profiles removed; the design is replaced by the plan in ADR-052. |
+| ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
+| ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
+| ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |
 
 ## Where the full earlier code is kept
 

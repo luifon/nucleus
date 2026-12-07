@@ -339,7 +339,6 @@ pub async fn migrate_steps(pool: &SqlitePool, migrations: &[Migration]) -> Resul
     // are dropped at each hand-out (a step that renames or drops a table
     // would leave a temporary trigger on it, which fails a later ALTER);
     // the first hand-out after the migration creates them again.
-    let _migrating = crate::swarm::forward::migrating(pool.connect_options().get_filename());
     for w in migrations.windows(2) {
         if w[1].version <= w[0].version {
             return Err(anyhow!(
@@ -379,7 +378,6 @@ pub async fn migrate_steps(pool: &SqlitePool, migrations: &[Migration]) -> Resul
                 let mut conn = pool.acquire().await?;
                 // ADR-049 fix round of S6: no request-id trigger is on the
                 // connection during a migration step (see `migrate_steps`).
-                crate::swarm::forward::drop_record_triggers(&mut conn).await?;
                 sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
                 // Re-check inside the write transaction — closes the race
                 // where another process applied it between our check and

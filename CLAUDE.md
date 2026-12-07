@@ -110,9 +110,7 @@ The same holds for the systemd user units on Linux (ADR-047). Both sets of
 templates are generated from `tools/jobs.toml`: edit a job there, run
 `./target/release/nucleus deploy units write`, and never edit a
 `tools/launchd/*.plist.example` or generated `tools/systemd/nucleus-*`
-template by hand (`cargo test -p deploy` fails on drift). Every job names `swarm = "control" | "every-node"` and every supported job
-is installed on every node. A control job's command exits 0 at once on a
-node without a control permit (ADR-049 S6); there is no fixed machine role.
+template by hand (`cargo test -p deploy` fails on drift). Jobs run on the local machine.
 
 
 `USER` and `LOGNAME`: launchd and systemd set `USER` for their jobs; a
@@ -342,12 +340,9 @@ Other subcommands:
 - `reminders history [--days N] [--channel c] [--reminder id]` — audit
   log of fire attempts (per channel, success/error)
 
-Delivery is once-per-minute by the `reminders-tick` job (`tools/jobs.toml`:
-a launchd plist on the Mac, a systemd timer on Linux), on the machine that
-runs the control plane (ADR-047); a node refuses `reminders`. With `[swarm]`
-on (ADR-049 S4b), on a worker `reminders add|cancel|pause|resume|set-title`
-are forwarded to the primary and run there, or fail with a named
-`forward-…` error; `list|show|history` read the local replica. A reminder due at 16:45:00 fires somewhere in
+Delivery is once per minute by the local `reminders-tick` job
+(`tools/jobs.toml`), via launchd on macOS or a systemd timer on Linux.
+A reminder due at 16:45:00 fires somewhere in
 [16:45:00, 16:45:59]. **Fire-late policy:** if `next_fire_at` is in
 the past (laptop closed, missed minute, whatever) the next tick fires
 it anyway — one delivery, then advance to the next future match.
@@ -500,7 +495,7 @@ candidate workflow. The diary gap pass and the curator file suggestions
 too; a curator consolidation names the agent-created skills it retires.
 The learner logs its 04:30 run. Pending suggestions appear in the dashboard’s Blocked list. The 09:00 digest sends only when the list has at least one item.
 
-Every skill change waits for the operator by default. With `[agents] auto_apply_private_skills = true`, an eligible patch may apply automatically after the code checks and the second review. A new skill and a consolidation always wait. The code checks cover changes to executable or loading lines, the SKILL.md contract, the secret scanner, the diff size, removed headings and the daily limit. Within 14 days, a failed pipeline item can revert a change to a skill its builder used. The operator can run `nucleus skills revert <id>`.
+Every skill change waits for the operator by default. With `[agents] auto_apply_private_skills = true`, an eligible patch may apply automatically after the code checks and the second review. A new skill and a consolidation always wait. The code checks cover changes to executable or loading lines, the SKILL.md contract, the secret scanner, the diff size, removed headings and the daily limit. The operator can run `nucleus skills revert <id>`.
 
 Use `nucleus skills suggestions list|show|accept|reject|edit` or the dashboard to decide suggestions. Accepted skills are written into `.nucleus/.claude/skills/`. The learner archives idle unpinned skills it created after `archive_after_days`. Use `nucleus skill-gap-learner backlog` to list sessions awaiting review.
 
@@ -511,12 +506,8 @@ before you write the draft, then `nucleus skills suggest --kind patch
 <<'EOF'` followed by the complete corrected SKILL.md, or `--edits -` followed
 by a JSON array of edits (`{"old": …, "new": …}` or
 `{"append_to_section": "<heading line>", "new": …}`; use this for a large
-skill). `--kind create` without `--base` for a missing skill. It follows the
-rule above: from a pipeline worker or a turn that read an agent message it
-waits for the operator. With `[swarm]` on (ADR-049 S4b), on a worker `skills suggest`,
-`skills revert` and `skills suggestions accept|reject|edit` are forwarded
-to the primary or fail with a named `forward-…` error; give file contents
-on standard input (`--file -`), since a path names this machine's file.
+skill). `--kind create` without `--base` for a missing skill. A suggestion from a turn that read an agent
+message waits for the operator.
 
 When invoking `/skill-creator create`, **name the destination path in
 the prompt** rather than letting the model infer it. Example:
@@ -587,13 +578,7 @@ JSON-parsed numbers.
   <venue>` outside a chat session; inside the WhatsApp DM session the origin
   comes from the session's task scope). Inspect or stop tasks with
   `tasks list|status|output|cancel`. The result is delivered to the origin
-  automatically; do not message the operator about it yourself. With
-  `[nodes] enabled` (ADR-047) a task the operator starts may be placed with
-  `--host <node>` or `--requires <key>` (`app:Mail`, `needs:mac`, …); a
-  chat session cannot pass them, and its tasks stay on the control plane.
-  With `[swarm]` on (ADR-049 S4b), on a worker `tasks start|cancel` are
-  forwarded to the primary under the caller this machine detects, or fail
-  with a named `forward-…` error; nothing is queued.
+  automatically; do not message the operator about it yourself.
 - The tasks CLI, `session-send` and the WhatsApp send scripts decide what a
   caller may do from the process tree: the start environment of the
   outermost ancestor that carries `NUCLEUS_SESSION` (`core/src/caller.rs`,
@@ -615,189 +600,6 @@ JSON-parsed numbers.
 - To give the WhatsApp DM session context, use
   `nucleus session-send --to whatsapp-dm`; `session-send` refuses raw tmux
   injection into the `nucleus-whatsapp` and `nucleus-whatsapp-dm` sessions.
-
-## Rule 14 — Work items (ADR-036)
-
-- In `memory/work.db` and the Rust code a work item is a run (ADR-049 §1.1):
-  the `runs` and `run_*` tables, the `Run` and `RunState` types, and `#n` is
-  the run's number. The texts, the dashboard, the WhatsApp bot and the names
-  on GitHub (the markers, and `nucleus/item-<n>` of pull requests opened
-  before ADR-049 P11) still say item. Every run, from an issue or from the
-  terminal, moves on the run states (`core/src/work/run_state.rs`):
-  queued → planning (the lead) → building (builders, one per item) →
-  testing → reviewing → publishing → in_review / finished / merged.
-- Sources become events through adapters (`core/src/work/event.rs`) or
-  `nucleus events emit`; the store deduplicates by `(source, external_id)`.
-  A new source is a new adapter, not a change to the core.
-- An issue becomes an item only with the configured label, on a repo listed
-  in the untracked `nucleus.toml`. Repo names of the operator's projects
-  never go in a committed file; examples use `owner/repo`, tests use
-  `acme/widget`.
-- Agent steps are ADR-033 tasks (`origin = pipeline`) with a working
-  directory and a profile (`read-only` for the lead and the reviewer,
-  `code` for builders). Network steps — fetch, push, `gh pr create`,
-  `gh issue comment` — are Nucleus code in `core/src/work/`, never an
-  agent. An issue run is published in the result mode of its approved plan:
-  a draft PR (the default), a branch, or a merge only where the repository
-  allows it and every merge condition holds (ADR-049 P10); Nucleus never
-  runs `gh pr merge`. After the draft PR
-  is open it posts one code-owned comment on the issue with the PR link
-  (`[work.texts] pr_comment`), without approval, and the item goes to
-  `in_review`. That comment must never carry model output or issue text.
-  The poll reads an in-review item's PR state (`gh pr view`, pinned gh,
-  the item's own PR opened by the authenticated account) once per repo
-  poll interval and moves it to `merged` or `not_merged` (terminal); a
-  failed read never fails the item, and the issue closing, the label or
-  an edit do not move it. A `not_merged` item is still read for 30 days:
-  a reopened PR moves it back to `in_review`, a merge to `merged`.
-- Issue text and comments go into briefs only between the nonce data
-  markers of `briefs::Fence`; only collaborator comments are included.
-- Before the clone and before every agent task that carries issue text
-  (each lead turn, each builder, a resolve lead, the reviewer and the
-  independent reviewer), `core/src/work/hidden.rs`
-  scans the bound issue title,
-  body and used collaborator comments for content GitHub's page does not
-  show. Markdown structure comes from comrak's GFM syntax tree (code,
-  fences, tables, links, images, math, raw HTML nodes, in any container),
-  never from hand-written rules; the source text is read only where the
-  tree has no node (reference definitions, entities). Invisible characters
-  are scanned on the raw text, code included, with character references
-  decoded into the same stream exactly as each range's renderer does:
-  CommonMark in Markdown text (only references ending in `;`), the WHATWG
-  rules in raw HTML nodes (`hidden/charref.rs`, the full named table, the
-  attribute-value rule in tags), both for an HTML node of unknown
-  position. A finding moves the item to `held` (`[work]
-  hidden_content_hold`, default true) with the complete findings and raw
-  sources stored; no agent runs until the operator releases it or cancels
-  it. Every release names the hold the operator reviewed (`nucleus work
-  release <n> --hold <code>` from the terminal, the dashboard's rendered
-  fingerprint, or the fingerprint a WhatsApp release was confirmed for); a release
-  of an earlier hold is refused, checked again in the transaction that
-  changes the stage, and a changed issue or used comment refuses it and
-  makes the item stale. The hidden content is never stripped; released
-  briefs carry `briefs::RELEASED_NOTE` outside the fence.
-- The operator decides in plain words on WhatsApp (approve the plan,
-  release a held item, cancel). Each of his messages that reaches the
-  pipeline is read by an interpreter: a one-shot `Session` with
-  `SessionProfile::one_shot_no_tools`, which receives only his text, where
-  it came from, and a code-built list of pending decisions (never issue
-  text, titles, plans, thread messages or agent output) and returns JSON
-  that `decide::parse_reading` validates. Code decides: a decision runs only
-  for an item and decision the list allows, bound to the plan version or
-  hold fingerprint the list showed. Releases, cancels, decisions from voice
-  notes or forwards, and items inferred in the DM while several wait are
-  confirmed first (stored in `confirmations`, 15 minutes). Replies are
-  `[work.texts]` texts; the interpreter's question is cut, stripped of
-  Markdown and passed through the secret guard. Only the operator's exact
-  identity counts, decided by one function (`isOperatorId` in
-  `messaging/whatsapp/src/work.ts`: his phone digits, a LID listed in
-  `WHATSAPP_OPERATOR_LIDS`, or a LID the connection maps to his phone) for
-  the DM gate, the DM fast paths, the stored `chat` rows
-  and the block. Other `WHATSAPP_ALLOWED_DM_JIDS` entries are contacts the
-  bot chats with, never the operator.
-  The terminal keeps explicit commands; the dashboard has its board and
-  explicit routes too (see the dashboard bullet below). With `[swarm]` on
-  (ADR-049 S4b), on a worker `work start|reply|approve-plan|cancel|retry|release`
-  and `nucleus intake --words` are forwarded to the primary or fail with a
-  named `forward-…` error; `work interpret-latest` and `work tick` are
-  refused there.
-  A `#n` message or a quote of a pipeline message goes straight to the
-  interpreter. Any other DM
-  message goes to the DM chat session, which gets a code-built block of
-  the waiting decisions (no issue text) with each operator message and runs
-  `nucleus work interpret-latest` when he asks for one. That command takes
-  no text: it interprets the stored DM rows (`item_key = chat`, `sender =
-  operator`) that the session's current turn covers, in order, every one,
-  each row once, and prints which ones it handled. A message answers only
-  a question sent before it arrived (the arrival is stamped before the
-  message is handled, and WhatsApp's timestamps must agree); a decision after a question asked in
-  the same turn is not run but reported under the question; only the
-  DM chat session and the operator's terminal may run it. Operator-only
-  outbound (the pipeline, reminders, `dm`) reaches only the operator's
-  identities, checked live at send time (`resolveQueuedTarget`). A chat
-  session may list and show items and trigger that interpretation; it
-  never cancels, approves or releases.
-- Every item's WhatsApp surface is the operator's DM; there are no per-item
-  groups (the bot leaves the old ones once at start and then drops their
-  tables). WhatsApp gets only short, code-owned `[work.texts] notice_*`
-  texts through `outbound_queue` (target policy, secret filter), each with
-  the run's dashboard link (`NUCLEUS_PUBLIC_URL/work?run=<n>`, none when
-  unset). Never send a plan, an agent reply, issue text, a finding list or
-  another long body to WhatsApp. The dashboard thread keeps the full text.
-  There are three notices (ADR-049 P13): `plan_ready` (the run waits for
-  the operator in planning, a plan or a lead question; one per lead turn),
-  `blocked` (held, failed or blocked; one per stop, keyed by the stop's
-  transition) and `finished` (a branch pushed, a draft PR open, or merged;
-  one per run). The unique index on `run_messages (run_id, notice_kind,
-  notice_key)` makes each at most once; never check in code first. A
-  notice holds only code-owned words: the run number, the link and one
-  text per kind from a closed list (`work::notice`: stop reasons, results,
-  waits; texts in `[work.texts]`); never a title, a command's output, a
-  file, path or branch name, or an error of git, gh or a task. While the item's page was open on the dashboard in the last 2
-  minutes (`last_viewed_at`, `POST /work/api/viewed`) a notice waits
-  (`wa_hold`) and goes out once the page has not been viewed for 2
-  minutes, unless the operator acted on its event meanwhile (the stage or
-  plan version changed, or he wrote after it): then it is dropped.
-  Confirmation questions for WhatsApp decisions still go to WhatsApp.
-  Reports about unhandled operator messages are split into messages of at
-  most 1 500 characters, at most 5, the rest counted. A `nucleus.toml`
-  that still has `[intake]` or `work_dir` is refused at start. Plans live in `plan_versions` and the plan panel: a
-  lead reply is stored without its plan, and Nucleus notes are one
-  short line plus collapsed `details`.
-- A plan reaches an agent whole or not at all: a proposed plan over
-  `briefs::PLAN_LIMIT` never becomes a version (the agent is asked to
-  shorten it), briefs carry the latest or approved plan whole, and a brief
-  over `tasks::MAX_BRIEF_CHARS` blocks the item. Never add a clip of plan
-  text. Every accepted version is kept in `plan_versions`.
-- While an item waits on the operator, the dashboard's item page shows a
-  decision board of code-derived options (`boardFor` in
-  `nucleus-dashboard/web/src/lib/work.ts`: approve plan vN, release,
-  retry, continue discussing, cancel with a second step), never options
-  from model text. Text typed on the page (`POST /work/api/reply`,
-  `pipeline::dashboard_message`) is the operator's, as his DM is: while the
-  item's pending entry is waiting or a question of the page is open, it
-  goes through the same interpreter path, limited to that item, with the
-  same binding and confirmation rules (questions in scope `dashboard:<n>`,
-  answered by words or `POST /work/api/answer`, ordered by stored times,
-  never by WhatsApp timestamps). Otherwise it is discussion and no
-  interpreter starts. Every text from a lead, a builder or a reviewer
-  (replies, plans, item titles, findings) is shown as literal text, never
-  as Markdown, a link or an option; a canvas block in it is text. A reply
-  sent with `kind: "canvas"` is discussion only, and as a second guard any
-  text with a canvas-response tag (parsed by `decide::canvas_text` with a
-  real JSON payload, or malformed) never reaches the interpreter.
-- Every write to `memory/work.db` goes through `nucleus_core::work`.
-  Nucleus keeps one bare mirror per repo and one clone per item under
-  `[work] clones_dir`, outside this checkout. Nucleus's own git commands
-  run with no global or system config (`GIT_CONFIG_GLOBAL=/dev/null`,
-  `GIT_CONFIG_NOSYSTEM=1`), hooks disabled, the mirror's config rewritten,
-  an HTTPS remote URL from `nucleus.toml` and gh as the only credential
-  helper. `git` and `gh` run from canonical paths pinned by SHA-256 and started
-  only through one function that checks the hash immediately before each
-  spawn.
-  Nucleus never runs git against an item clone: it imports the
-  clone's file tree into the mirror as one commit with the configured
-  identity and a code-owned message. The import reads a private snapshot
-  built by Nucleus's own no-follow, descriptor-relative walk (no git command
-  reads the clone; ignore rules come from bounded private copies of each
-  `.gitignore`, decided by `git check-ignore --no-index` with the letter-case rule of
-  the clone's file system; every directory entry counts against
-  `[work] import_max_entries` as it is read) under enforced
-  byte and file-count limits (`[work] import_max_*`), refuses hard links and
-  special files, keeps base submodules and `.gitmodules` unchanged, and
-  installs new objects as one pack. Before pushing, Nucleus reads the remote
-  run branch: a commit it already pushed is recorded, an unknown one blocks
-  the run. The first push only creates `nucleus/run-<n>`; later pushes
-  lease on the recorded commit. PR and comment lookups match only Nucleus's
-  own (the run branch in the configured repo, the authenticated account, a
-  random per-comment marker). Do not add a git step that breaks this.
-- Nucleus reads the issue live (open, label added by a collaborator, no
-  edit since) before preparing and again right before every write: each
-  lead turn, each builder start, the reviewer, the push, PR creation (after
-  the PR lookup) and comment (after the comments lookup). The last read is the authorization point; a difference
-  from the first read fails closed. Task titles and branch names are code-owned;
-  issue text reaches a session only inside the data fence. The PR body is built from code-owned fields, and the
-  diff and all public text pass `tools/check-secrets.sh` first.
 
 ## Rule 15 — Delete guard (ADR-041)
 

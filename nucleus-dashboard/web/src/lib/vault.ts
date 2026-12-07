@@ -91,12 +91,9 @@ export function formatDelta(d: number): string {
   return "±0";
 }
 
-export type VaultTab = "recent" | "search" | "check" | "conflicts";
+export type VaultTab = "recent" | "search" | "check";
 
-/** The vault page's tab. Tabs map to routes so the WhatsApp summary can
- *  link straight to the check (`/vault/check`); a "what needs you" link
- *  (`/vault?conflict=N`, ADR-046) opens the conflicts tab. */
-export function vaultTab(path: string | undefined, query: URLSearchParams): VaultTab {
-  if (path === "search" || path === "check" || path === "conflicts") return path;
-  return query.has("conflict") ? "conflicts" : "recent";
+export function vaultTab(path: string | undefined): VaultTab {
+  if (path === "search" || path === "check") return path;
+  return "recent";
 }

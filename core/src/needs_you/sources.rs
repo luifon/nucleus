@@ -1,103 +1,8 @@
-//! The "what needs you" sources whose stores core owns (ADR-046): work
-//! runs and their lead questions (ADR-036, ADR-049), skill suggestions
-//! (ADR-038) and knowledge
-//! suggestions, monthly agent reviews and automatic edits (ADR-042). Each
-//! opens its store read-only and treats a store that does not exist yet as
-//! empty.
+//! Read-only sources for the operator's Blocked list.
 
-use super::{AutoEditTarget, Entry, Pending, Source, WorkStop};
-use crate::work::{hidden, run_state::RunState, store};
+use super::{AutoEditTarget, Entry, Pending, Source};
 use anyhow::Result;
 use std::path::PathBuf;
-
-/// ADR-036 work runs that wait for the operator: a plan to approve, a hold
-/// to release, a failed or blocked step to retry or cancel, and the lead's
-/// question (reported as a session question). A run whose agent is running,
-/// that waits for the lead's next turn, or that is in a state Nucleus
-/// advances on its own, waits for nobody.
-pub struct WorkRuns {
-    pub workspace_root: PathBuf,
-}
-
-/// What `run` waits for from the operator, if anything. `waits_for_operator`
-/// is [`store::lead_waits_for_operator`] of the run's thread; it is read
-/// only in planning.
-pub fn work_pending(run: &store::Run, waits_for_operator: bool) -> Option<Pending> {
-    let n = run.id;
-    match run.run_state()? {
-        RunState::Planning if run.current_task_id.is_some() || !waits_for_operator => None,
-        RunState::Planning if run.plan_version > 0 && run.plan_draft.is_some() => Some(Pending::WorkPlan { item: n, version: run.plan_version }),
-        RunState::Planning => Some(Pending::WorkQuestion { item: n }),
-        RunState::Held => {
-            let findings = run
-                .hold_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str::<hidden::Hold>(j).ok())
-                .map(|h| h.findings.len())
-                .unwrap_or(0);
-            Some(Pending::WorkHeld { item: n, findings })
-        }
-        RunState::Failed => Some(Pending::WorkStopped { item: n, stop: WorkStop::Failed }),
-        RunState::Blocked => Some(Pending::WorkStopped { item: n, stop: WorkStop::Blocked }),
-        _ => None,
-    }
-}
-
-#[async_trait::async_trait]
-impl Source for WorkRuns {
-    fn name(&self) -> &'static str {
-        "work items"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        // Opened without the legacy rename: a reader never moves files.
-        let Some(pool) = store::open_existing_read_only(&self.workspace_root).await? else {
-            return Ok(Vec::new());
-        };
-        if !store::schema_ready(&pool).await {
-            pool.close().await;
-            return Ok(Vec::new());
-        }
-        let result = async {
-            let mut out = Vec::new();
-            for it in store::runs_in_operator_stages(&pool).await? {
-                let waits = it.stage == "planning"
-                    && it.current_task_id.is_none()
-                    && store::lead_waits_for_operator(&store::messages(&pool, it.id).await?);
-                if let Some(p) = work_pending(&it, waits) {
-                    out.push(Entry::new(p).since(it.updated_at.clone()));
-                }
-            }
-            // ADR-049 C2 fix round: sessions with no model left, and models
-            // outside the allowed lists (both tables exist from work.db 28).
-            for w in store::choice_waits(&pool).await? {
-                let level = crate::models::LEVELS.into_iter().find(|l| *l == w.level).unwrap_or("hard");
-                out.push(Entry::new(Pending::WorkModelWait { item: w.run_id, level }).since(w.since));
-            }
-            // ADR-049 C5: runs waiting for the usage guard, one line each.
-            for u in store::usage_waits(&pool).await? {
-                let cause = u.cause.as_deref().and_then(crate::usage::guard::ProbeCause::parse);
-                out.push(Entry::new(Pending::WorkUsageWait { item: u.run_id, cause }).since(u.since));
-            }
-            for m in store::unlisted_models(&pool).await? {
-                out.push(Entry::new(Pending::UnlistedModel { id: m.id }).since(m.seen_at));
-            }
-            // ADR-049 C11 fix round: arrivals that failed for good.
-            if self.workspace_root.join(crate::intake::store::INTAKE_DB_PATH).exists() {
-                if let Ok(db) = crate::db::open_read_only(&self.workspace_root.join(crate::intake::store::INTAKE_DB_PATH)).await {
-                    for a in crate::intake::store::failed_arrivals(&db).await.unwrap_or_default() {
-                        out.push(Entry::new(Pending::IntakeFailed { id: a.id }).since(a.received_at));
-                    }
-                    db.close().await;
-                }
-            }
-            anyhow::Ok(out)
-        }
-        .await;
-        pool.close().await;
-        result
-    }
-}
 
 /// `skill_learner.db` opened read-only, and how far it is behind this
 /// build's schema: `Some((applied, known))` when its highest applied
@@ -186,33 +91,6 @@ impl Source for SkillSuggestions {
             Ok(vec![Entry::new(Pending::SkillSuggestion { waiting: waiting.len() as i64, patches }).since(oldest)])
         });
         behind_is_empty(&self.workspace_root, behind, read).await
-    }
-}
-
-/// ADR-047 §5 vault sync conflicts the resolver reported and could not
-/// merge (`vault_sync.db` `conflicts`, state `open`). The line carries the
-/// row id only; the note's path and the reason stay in
-/// `nucleus vault-sync conflicts`.
-pub struct VaultConflicts {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for VaultConflicts {
-    fn name(&self) -> &'static str {
-        "vault conflicts"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        use crate::vault::sync::conflict;
-        let path = self.workspace_root.join(conflict::DB_PATH);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let pool = crate::db::open_read_only(&path).await?;
-        let rows = conflict::list_open(&pool).await;
-        pool.close().await;
-        Ok(rows?.into_iter().map(|c| Entry::new(Pending::VaultConflict { id: c.id }).since(c.detected_at)).collect())
     }
 }
 
@@ -341,15 +219,13 @@ impl Source for AutoEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::needs_you::{collect, Kind};
+    use crate::needs_you::collect;
     use crate::secret_filter::CredentialRules;
     use crate::skill_learner::{
         self,
         suggestions::{self, EvidenceSource, NewEvidence, NewSuggestion, SuggestionKind, SuggestionOrigin},
     };
     use crate::skills::LibraryRoots;
-    use crate::work::store::tests::{issue, new_run};
-    use sqlx::SqlitePool;
 
     const DRAFT: &str = "---\nname: x\ndescription: \"Deploy a service\"\n---\n\n# When to invoke\nWhen deploying.\n\n# Steps\n1. Build.\n\n# Failure modes\n- The push fails: retry once.\n";
 
@@ -380,112 +256,7 @@ mod tests {
     async fn missing_stores_report_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().to_path_buf();
-        assert!(WorkRuns { workspace_root: ws.clone() }.pending().await.unwrap().is_empty());
         assert!(SkillSuggestions { workspace_root: ws.clone() }.pending().await.unwrap().is_empty());
-        assert!(!ws.join(crate::work::WORK_DB_PATH).exists(), "a read never creates the store");
-    }
-
-    async fn say(pool: &SqlitePool, id: i64, author: &'static str, pending_agent: bool) {
-        let m = store::NewMessage { author, via: "pipeline", body: "THREAD-TEXT", external_ref: None, pending_agent, notice: None };
-        store::add_message(pool, id, m).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn work_items_waiting_for_a_decision_give_one_line_each_without_issue_text() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().to_path_buf();
-        let pool = store::open(&ws).await.unwrap();
-        let mut ids = Vec::new();
-        for n in 1..=12u32 {
-            let mut ev = issue(n, &["nucleus"], "open");
-            ev.title = format!("ISSUE-TITLE-{n}");
-            ev.body = format!("ISSUE-BODY-{n}");
-            let (e, _, _) = store::upsert_event(&pool, &ev).await.unwrap();
-            ids.push(new_run(&pool, &e, &format!("labeled:{n}")).await.unwrap().id);
-        }
-        // Fixture stages, written directly into the temporary store.
-        let set = |id: i64, sql: &'static str| {
-            let pool = pool.clone();
-            async move {
-                sqlx::query(sql).bind(id).execute(&pool).await.unwrap();
-            }
-        };
-        set(ids[0], "UPDATE runs SET stage='planning', plan_version=2, plan_draft='PLAN-TEXT' WHERE id=?1").await;
-        say(&pool, ids[0], "agent", false).await;
-        set(ids[1], "UPDATE runs SET stage='planning', current_task_id='t-1' WHERE id=?1").await;
-        say(&pool, ids[1], "agent", false).await;
-        set(ids[2], "UPDATE runs SET stage='planning' WHERE id=?1").await;
-        say(&pool, ids[2], "agent", false).await;
-        set(ids[3], "UPDATE runs SET stage='held', hold_json='{\"findings\":[],\"sources\":[]}' WHERE id=?1").await;
-        set(ids[4], "UPDATE runs SET stage='failed', error='MODEL-ERROR-TEXT' WHERE id=?1").await;
-        set(ids[5], "UPDATE runs SET stage='building' WHERE id=?1").await;
-        set(ids[6], "UPDATE runs SET stage='cancelled' WHERE id=?1").await;
-        set(ids[7], "UPDATE runs SET stage='blocked', error='MODEL-ERROR-TEXT' WHERE id=?1").await;
-        // The agent asked, and the operator has answered; the turn that reads
-        // the answer has not started yet (review M1, scenario A).
-        set(ids[8], "UPDATE runs SET stage='planning' WHERE id=?1").await;
-        say(&pool, ids[8], "agent", false).await;
-        say(&pool, ids[8], "operator", true).await;
-        // Refinement opened, before the first turn: the agent asked nothing
-        // (scenario B).
-        set(ids[9], "UPDATE runs SET stage='planning' WHERE id=?1").await;
-        // A Nucleus note asks the agent to shorten a refused plan (scenario B).
-        set(ids[10], "UPDATE runs SET stage='planning', plan_version=1, plan_draft='PLAN-TEXT' WHERE id=?1").await;
-        say(&pool, ids[10], "agent", false).await;
-        say(&pool, ids[10], "nucleus", true).await;
-        // A plan to approve, but the operator wrote after it: the agent's turn
-        // comes first, so the plan line waits too.
-        set(ids[11], "UPDATE runs SET stage='planning', plan_version=1, plan_draft='PLAN-TEXT' WHERE id=?1").await;
-        say(&pool, ids[11], "agent", false).await;
-        say(&pool, ids[11], "operator", true).await;
-        pool.close().await;
-
-        let sources: Vec<Box<dyn Source>> = vec![Box::new(WorkRuns { workspace_root: ws })];
-        let list = collect(&sources, &CredentialRules::default()).await;
-        let got: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
-        assert_eq!(
-            got,
-            vec![
-                (Kind::WorkItem, ids[0]),
-                (Kind::WorkItem, ids[3]),
-                (Kind::WorkItem, ids[4]),
-                (Kind::WorkItem, ids[7]),
-                (Kind::SessionQuestion, ids[2])
-            ]
-        );
-        assert!(list.lines[0].text.contains("plan v2 ready"));
-        assert!(list.lines[1].text.contains("held for 0 hidden-content findings"));
-        assert!(list.lines[2].text.contains("failed") && list.lines[2].text.contains("retry or cancel"));
-        assert!(list.lines[3].text.contains("blocked") && list.lines[3].text.contains("retry or cancel"), "{}", list.lines[3].text);
-        for l in &list.lines {
-            assert_eq!(l.route, format!("/work?item={}", l.number));
-            for outside in ["ISSUE-TITLE", "ISSUE-BODY", "PLAN-TEXT", "MODEL-ERROR-TEXT", "THREAD-TEXT"] {
-                assert!(!l.text.contains(outside), "{outside} in {}", l.text);
-            }
-            assert!(l.source_text.is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn a_legacy_work_db_is_read_without_renaming_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().to_path_buf();
-        let pool = store::open(&ws).await.unwrap();
-        let (e, _, _) = store::upsert_event(&pool, &issue(1, &["nucleus"], "open")).await.unwrap();
-        let id = new_run(&pool, &e, "labeled:1").await.unwrap().id;
-        sqlx::query("UPDATE runs SET stage='failed' WHERE id=?1").bind(id).execute(&pool).await.unwrap();
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await.unwrap();
-        pool.close().await;
-        let work = ws.join(crate::work::WORK_DB_PATH);
-        let legacy = ws.join(store::LEGACY_DB_PATH);
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", work.display()));
-        }
-        std::fs::rename(&work, &legacy).unwrap();
-
-        let got = WorkRuns { workspace_root: ws.clone() }.pending().await.unwrap();
-        assert_eq!(got.len(), 1, "the legacy store is read");
-        assert!(legacy.exists() && !work.exists(), "a read renames nothing");
     }
 
     #[tokio::test]
@@ -537,37 +308,6 @@ mod connected_tests {
     }
 
 
-    /// ADR-047 §5: open conflicts are listed by id, closed ones are not,
-    /// and no path reaches a line.
-    #[tokio::test]
-    async fn open_vault_conflicts_are_listed_without_their_paths() {
-        let d = ws();
-        let src = VaultConflicts { workspace_root: d.path().to_path_buf() };
-        assert!(src.pending().await.unwrap().is_empty());
-        assert!(!d.path().join(crate::vault::sync::conflict::DB_PATH).exists(), "a read creates no store");
-        let pool = crate::vault::sync::conflict::open(d.path()).await.unwrap();
-        for (path, state) in [("NOTE-PATH-A.sync-conflict-x.md", "open"), ("NOTE-PATH-B.sync-conflict-y.md", "closed")] {
-            sqlx::query(
-                "INSERT INTO conflicts (conflict_path, note_path, device, stamp, reason, state, detected_at)
-                 VALUES (?1, 'NOTE-PATH.md', 'DEV', '20261111-100000', 'REASON-TEXT', ?2, '2026-11-11T10:00:00.000Z')",
-            )
-            .bind(path)
-            .bind(state)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        pool.close().await;
-        let list = collect(&[Box::new(src) as Box<dyn Source>], &CredentialRules::default()).await;
-        assert_eq!(list.lines.len(), 1);
-        assert_eq!(list.lines[0].kind, Kind::VaultConflict);
-        assert_eq!(
-            list.lines[0].text,
-            "vault conflict #1 · a sync conflict the resolver could not merge → merge it by hand; `nucleus vault-sync conflicts` shows #1"
-        );
-        let json = serde_json::to_string(&list).unwrap();
-        assert!(!json.contains("NOTE-PATH") && !json.contains("REASON-TEXT") && !json.contains("DEV"), "{json}");
-    }
 
     fn locked(episode: &str, waiting: u64) -> crate::broker::protocol::BrokerState {
         crate::broker::protocol::BrokerState {
@@ -665,11 +405,7 @@ mod connected_tests {
 
 }
 
-/// ADR-049 C6: the table's upkeep. One line per pin whose review date has
-/// come (from the workspace's `[models]`), one per level on its fallback
-/// for more than 7 days (work.db `level_choices`, read only), and the
-/// monthly comparison's open recommendation with its text as source text
-/// (models.db, read only). Each line goes when its condition ends.
+/// Recommendations from the model comparison store.
 pub struct ModelTable {
     pub workspace_root: PathBuf,
 }
@@ -694,74 +430,11 @@ impl Source for ModelTable {
     }
 }
 
-/// ADR-049 S11: the records of a node's return held on this node (the
-/// primary) that wait for the operator: one entry per return, whatever the
-/// number of records or of agent runs.
-pub struct SwarmReturns {
-    pub workspace_root: PathBuf,
-}
 
-#[async_trait::async_trait]
-impl Source for SwarmReturns {
-    fn name(&self) -> &'static str {
-        "node returns"
-    }
 
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        let mut out = Vec::new();
-        for (id, node, opened_at, records, kept, problems) in crate::swarm::agent::waiting_returns(&self.workspace_root).await? {
-            let since = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(opened_at).map(|t| t.to_rfc3339()).unwrap_or_default();
-            out.push(Entry::new(Pending::SwarmReturn { id, records, kept, problems }).with_source_text(node).since(since));
-        }
-        Ok(out)
-    }
-}
 
-/// ADR-049 fix round of S11, M7: the learner windows of other nodes this node
-/// refused three times and recorded as skipped (one line).
-pub struct LearnerSkipped {
-    pub workspace_root: PathBuf,
-}
 
-#[async_trait::async_trait]
-impl Source for LearnerSkipped {
-    fn name(&self) -> &'static str {
-        "skipped learner windows"
-    }
 
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        let path = self.workspace_root.join(crate::skill_learner::DB_PATH);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let pool = crate::db::open_read_only(&path).await?;
-        let since = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM learner_skipped_windows WHERE skipped_at >= ?1")
-            .bind(since)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(0);
-        pool.close().await;
-        Ok(if n > 0 { vec![Entry::new(Pending::LearnerSkipped { windows: n })] } else { Vec::new() })
-    }
-}
-
-/// One daily needs-you entry for transcripts whose origin could not be established.
-pub struct UnownedTranscripts {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for UnownedTranscripts {
-    fn name(&self) -> &'static str {
-        "unowned session transcripts"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        let count = crate::session_index::unowned_transcripts(&self.workspace_root).await?;
-        Ok((count > 0).then(|| Entry::new(Pending::UnownedTranscripts { count })).into_iter().collect())
-    }
-}
 
 /// Review of the first real run, M5: one line per standing session start
 /// problem (`runner::start_problems`), until a start passes.
@@ -784,79 +457,4 @@ impl Source for StartProblems {
             })
             .collect())
     }
-}
-
-/// Review M3: one line while this node's return has failed for at least
-/// the bound on a schema tool that cannot run.
-pub struct ReturnTool {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for ReturnTool {
-    fn name(&self) -> &'static str {
-        "return tool"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        let now = chrono::Utc::now().timestamp_millis();
-        Ok(crate::swarm::base_schema::stuck_past_bound(&self.workspace_root, now)
-            .map(|(s, age)| {
-                let since = chrono::DateTime::from_timestamp_millis(s.since_wall).map(|t| t.to_rfc3339()).unwrap_or_default();
-                Entry::new(Pending::ReturnTool { cause: s.cause, minutes: (age.as_secs() / 60) as i64 }).since(since)
-            })
-            .into_iter()
-            .collect())
-    }
-}
-
-/// S13: one line per problem, including one private-network key expiry item.
-pub struct SwarmProblems { pub workspace_root: PathBuf }
-#[async_trait::async_trait]
-impl Source for SwarmProblems {
-    fn name(&self)->&'static str { "swarm" }
-    async fn pending(&self)->Result<Vec<Entry>> {
-        let notices = crate::swarm::notices::pending(&self.workspace_root).await?;
-        let detailed_returns = if notices.iter().any(|notice| notice.kind == "blocked") {
-            crate::swarm::agent::waiting_returns(&self.workspace_root).await?
-                .into_iter().map(|item| item.0).collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-        Ok(notices.into_iter().filter(|notice| !return_already_listed(notice, &detailed_returns))
-            .map(|notice| Entry::new(Pending::Swarm { state: notice.text }).with_source_text(notice.node))
-            .collect())
-    }
-}
-
-fn return_already_listed(
-    notice: &crate::swarm::notices::Pending,
-    detailed: &std::collections::HashSet<i64>,
-) -> bool {
-    if notice.kind != "blocked" {
-        return false;
-    }
-    notice.key.strip_prefix(&format!("swarm:blocked:{}:", notice.node))
-        .and_then(|key| key.split_once('-'))
-        .and_then(|(term, _)| term.parse().ok())
-        .is_some_and(|term| detailed.contains(&crate::swarm::agent::stable_return_id(&notice.node, term)))
-}
-
-#[cfg(test)]
-#[test]
-fn a_detailed_return_replaces_only_the_notice_for_the_same_return() {
-    let detailed = [crate::swarm::agent::stable_return_id("node-a", 5)].into_iter().collect();
-    let mut notice = crate::swarm::notices::Pending {
-        key: "swarm:blocked:node-a:5-100".into(),
-        kind: "blocked",
-        node: "node-a".into(),
-        text: "return is blocked".into(),
-        line_only: false,
-    };
-    assert!(return_already_listed(&notice, &detailed));
-    notice.key = "swarm:blocked:node-a:6-101".into();
-    assert!(!return_already_listed(&notice, &detailed));
-    notice.key = "swarm:blocked:node-a:5-100".into();
-    notice.kind = "action";
-    assert!(!return_already_listed(&notice, &detailed));
 }

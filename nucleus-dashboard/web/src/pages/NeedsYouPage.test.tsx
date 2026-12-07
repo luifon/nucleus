@@ -25,13 +25,10 @@ function line(kind: NeedsYouKind, number: number, route: string, source?: { labe
 const FIXTURE: NeedsYouList = {
   lines: [
     line("login_step", 31, "/logins?request=31"),
-    line("work_item", 9, "/work?item=9"),
-    line("session_question", 3, "/work?item=3"),
     line("skill_suggestion", 5, "/skills?suggestion=5", { label: "the learner's rationale", text: "<b>RATIONALE</b> [redacted]" }),
     line("failed_fire", 21, "/reminders?reminder=21"),
     line("job_application", 8, "/needs-you?application=8"),
     line("backup", 4, "/needs-you?backup=4"),
-    line("work_item", 10, "https://evil.example/x"),
   ],
   unreadable: [],
 };
@@ -59,15 +56,12 @@ describe("NeedsYouView", () => {
     }
     expect(hrefs(html)).toEqual([
       "/logins?request=31",
-      "/work?item=9",
-      "/needs-you", // an off-origin route lands on the view itself
-      "/work?item=3",
       "/skills?suggestion=5",
       "/needs-you?backup=4",
       "/reminders?reminder=21",
       "/needs-you?application=8",
     ]);
-    for (const h of ["login steps", "work items <span class=\"opacity-70\">(2)</span>", "questions from sessions", "failed reminder fires"]) {
+    for (const h of ["login steps", "failed reminder fires"]) {
       expect(html).toContain(h);
     }
   });

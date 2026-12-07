@@ -1,37 +1,7 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
-# nucleus-swarm: every-node
 # Nucleus update window supervisor (ADR-043)
 #
-# ADR-043 window supervisor. The install starts the supervisor itself; this
-# job starts it again every minute and at load, so an open check window, and
-# an install or rollback that a crash or a reboot interrupted (txn.json), are
-# continued. The generations directory is read from
-# memory/generations-location, which every install writes with the configured
-# [generations] dir, so the job needs neither nucleus.toml nor the default
-# path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
-# binary, never target/release/nucleus (the build under check). A second
-# supervisor exits at once (supervisor.lock); with no open window and no
-# transaction the supervisor exits 0. Before the first install there is no
-# location file and the job exits 0. F-L: the job never supervises in its
-# own process: it starts the supervisor in the background and ends at once
-# (marker `supervisor-detached`), so the timer keeps firing through a window
-# and each run that finds the running supervisor writes the swarm's jobs
-# beat only while that supervisor's progress mark (written by its loop) is
-# fresh; the running supervisor renews it too. KillMode=process (systemd) and
-# AbandonProcessGroup (launchd): the background supervisor outlives the job,
-# as one the install started does. Finding 5 after the acceptance on the
-# final build: the job waits for the background supervisor, up to five
-# seconds (L4 of the review after the acceptance: a slow start still counts);
-# one that did not start or ended with a non-zero status in that time makes
-# the job exit with that status and the cause (one that ended with 0 or still
-# runs: exit 0). F-S after the third upgrade: the jobs beat means that the scheduler
-# ran this job. When the supervisor binary is missing, or ended non-zero, the
-# job runs the installed build's `generations beat-without-supervisor` (it
-# reads the recorded generations directory itself and holds the generations
-# lock through its check), which writes the beat only outside a check window and a transaction and only when
-# the bounded check finds "settings refused by the supervisor" or "supervisor
-# binary missing"; inside a window, or for any other failure, the beat goes
-# stale.
+# Runs the previous generation’s window supervisor and reports failed checks.
 #
 # Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
 # PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
@@ -42,7 +12,7 @@ Description=Nucleus update window supervisor (ADR-043)
 [Service]
 Type=oneshot
 WorkingDirectory=__WORKSPACE_ROOT__
-ExecStart=/bin/sh -c ": supervisor-detached; root=\"__WORKSPACE_ROOT__\"; loc=\"$$root/memory/generations-location\"; [ -f \"$$loc\" ] || exit 0; dir=\"$$(cat \"$$loc\")\"; sup=\"$$dir/supervisor/nucleus\"; cur=\"$$root/target/release/nucleus\"; if [ ! -x \"$$sup\" ]; then [ -x \"$$cur\" ] && \"$$cur\" generations beat-without-supervisor --root \"$$root\"; exit 0; fi; \"$$sup\" generations supervise --root \"$$root\" --dir \"$$dir\" & pid=$$!; i=0; while [ \"$$i\" -lt 5 ]; do sleep 1; kill -0 \"$$pid\" 2>/dev/null || break; i=$$((i+1)); done; kill -0 \"$$pid\" 2>/dev/null && exit 0; wait \"$$pid\"; rc=$$?; [ \"$$rc\" -eq 0 ] && exit 0; echo \"generations-supervisor: the window supervisor $$sup did not start or ended at once with status $$rc\" >&2; [ -x \"$$cur\" ] && \"$$cur\" generations beat-without-supervisor --root \"$$root\" && exit \"$$rc\"; echo \"generations-supervisor: no supervisor runs, so no progress mark is written and the jobs beat goes stale\" >&2; exit \"$$rc\""
+ExecStart=/bin/sh -c "root=\"$$1\"; dir=$$(cat \"$$root/memory/generations-location\" 2>/dev/null) || exit 0; [ -n \"$$dir\" ] || exit 0; sup=\"$$dir/supervisor/nucleus\"; \"$$sup\" generations supervise --root \"$$root\" --dir \"$$dir\" & pid=$$!; i=0; while [ \"$$i\" -lt 5 ]; do sleep 1; kill -0 \"$$pid\" 2>/dev/null || break; i=$$((i+1)); done; kill -0 \"$$pid\" 2>/dev/null && exit 0; wait \"$$pid\"" nucleus-generations-supervisor __WORKSPACE_ROOT__
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude

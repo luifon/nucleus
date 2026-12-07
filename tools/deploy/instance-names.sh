@@ -2,8 +2,7 @@
 # `nucleus instance names`. Source this file from install scripts.
 #
 # instance_names <workspace root> [linux|macos] sets INSTANCE_PREFIX,
-# INSTANCE_DEFAULT (1 for dev.nucleus), and the node, signer and decider
-# paths. An older or missing binary can use the default names only.
+# INSTANCE_DEFAULT (1 for dev.nucleus), and the unit name prefix.
 
 # The file an install script writes into each folder it creates for a
 # non-default prefix (instance_names::MARKER_FILE).
@@ -11,18 +10,7 @@ INSTANCE_MARKER=.nucleus-instance
 
 _instance_live_defaults() {  # <os>
   INSTANCE_KIND=live INSTANCE_PREFIX=dev.nucleus INSTANCE_DEFAULT=1 NAME_BASE=nucleus UNIT_PREFIX=nucleus
-  NODE_LIB=/usr/local/lib/nucleus-node NODE_ETC=/etc/nucleus-node NODE_USER_UNIT=nucleus-node.service NODE_LABEL=dev.nucleus.node
-  SIGNER_LIB=/usr/local/lib/nucleus-signer SIGNER_LABEL=dev.nucleus.signer
-  if [ "$1" = macos ]; then
-    SIGNER_USER=_nucleussigner SIGNER_ETC=/usr/local/etc/nucleus-signer SIGNER_STATE=/var/db/nucleus-signer
-    SIGNER_SOCKET=/var/db/nucleus-signer-run/signer.sock SIGNER_UNIT=/Library/LaunchDaemons/dev.nucleus.signer.plist
-  else
-    SIGNER_USER=nucleus-signer SIGNER_ETC=/etc/nucleus-signer SIGNER_STATE=/var/lib/nucleus-signer
-    SIGNER_SOCKET=/run/nucleus-signer/signer.sock SIGNER_UNIT=/etc/systemd/system/nucleus-signer.service
-  fi
-  SIGNER_KEY="$SIGNER_STATE/node-key.pk8"
-  DECIDER_BASE=nucleus-decider DECIDER_UNIT=nucleus-decider
-  DECIDER_CERT_STATUS=/var/lib/nucleus-decider-cert/status/status.json
+
 }
 
 instance_names() {  # <root> [os] [--skip-user-launch-agents]
@@ -62,15 +50,12 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
     case "$v" in ""|*[!A-Za-z0-9._/-]*) echo "instance names: unexpected value for $k" >&2; return 1 ;; esac
     case "$k" in
       KIND) INSTANCE_KIND="$v" ;; PREFIX) INSTANCE_PREFIX="$v" ;; NAME_BASE) NAME_BASE="$v" ;; UNIT_PREFIX) UNIT_PREFIX="$v" ;;
-      NODE_LIB) NODE_LIB="$v" ;; NODE_ETC) NODE_ETC="$v" ;; NODE_USER_UNIT) NODE_USER_UNIT="$v" ;; NODE_LABEL) NODE_LABEL="$v" ;;
-      SIGNER_USER) SIGNER_USER="$v" ;; SIGNER_LIB) SIGNER_LIB="$v" ;; SIGNER_ETC) SIGNER_ETC="$v" ;; SIGNER_STATE) SIGNER_STATE="$v" ;;
-      SIGNER_SOCKET) SIGNER_SOCKET="$v" ;; SIGNER_KEY) SIGNER_KEY="$v" ;; SIGNER_UNIT) SIGNER_UNIT="$v" ;; SIGNER_LABEL) SIGNER_LABEL="$v" ;;
-      DECIDER_BASE) DECIDER_BASE="$v" ;; DECIDER_UNIT) DECIDER_UNIT="$v" ;; DECIDER_CERT_STATUS) DECIDER_CERT_STATUS="$v" ;;
+      NODE_*|SIGNER_*|DECIDER_*) continue ;; # output from older binaries
       *) echo "instance names: unknown key $k" >&2; return 1 ;;
     esac
     keys=$((keys + 1))
   done <<< "$out"
-  [ "$keys" = 19 ] || { echo "instance names: incomplete answer ($keys of 19 names)" >&2; return 1; }
+  [ "$keys" = 4 ] || { echo "instance names: incomplete answer ($keys of 4 names)" >&2; return 1; }
   case "$INSTANCE_KIND" in live) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
   if [ "$INSTANCE_PREFIX" = dev.nucleus ]; then INSTANCE_DEFAULT=1; else INSTANCE_DEFAULT=""; fi
   return 0
@@ -116,48 +101,9 @@ check_dest() {
   return 0
 }
 
-# P2-08: one signer per workspace OS user. Refused when a signer of
-# another deployment (default names, or a folder with another prefix's
-# marker) is installed whose configuration names the same workspace uid, or
-# whose configuration cannot be read.
-#   check_other_kind_signer <workspace uid> <os>
-check_other_kind_signer() {
-  local uid="$1" os="$2" base d f marker c
-  case "$os" in macos) base=/usr/local/etc ;; *) base=/etc ;; esac
-  for d in "$(sys_path "$base")"/*-signer; do
-    [ -d "$d" ] || continue
-    f="$d/nucleus.toml"
-    marker=""
-    [ -f "$d/$INSTANCE_MARKER" ] && marker="$(cat "$d/$INSTANCE_MARKER" 2>/dev/null)"
-    if [ -n "$INSTANCE_DEFAULT" ]; then
-      [ -n "$marker" ] || continue                 # the live signer itself
-    else
-      [ "$(basename "$d")" = nucleus-signer ] || [ -n "$marker" ] || continue
-      [ "$marker" = "$INSTANCE_PREFIX" ] && continue
-    fi
-    if [ -r "$f" ]; then
-      c="$(sed -n 's/^[[:space:]]*signer_client_uid[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$f" | tail -1)"
-      [ -n "$c" ] && [ "$c" != "$uid" ] && continue
-    fi
-    local what="the live instance's signer"
-    [ -n "$marker" ] && what="the signer for prefix $marker"
-    [ -r "$f" ] || what="$what (its configuration cannot be read)"
-    echo "refused: one signer per workspace OS user (P2-08): $what is installed at $d for this workspace user. Each signer needs its own OS user: use a separate OS user for this instance, or remove that signer first." >&2
-    return 1
-  done
-  return 0
-}
-
-# stdin → stdout: a job template rendered with this instance's node paths
-# and, for a non-default prefix, its install marker line (`#` for a systemd
-# unit, an XML comment for a plist). The default prefix changes nothing.
-#   render_instance_job <systemd|plist>
+# Copy a job template and append its instance marker.
 render_instance_job() {
-  if [ -n "$INSTANCE_DEFAULT" ]; then
-    cat
-  else
-    sed -e "s|/usr/local/lib/nucleus-node|$NODE_LIB|g" -e "s|/etc/nucleus-node|$NODE_ETC|g"
-  fi
+  cat
   if [ "$1" = plist ]; then echo "<!-- nucleus-instance: $INSTANCE_PREFIX -->"; else echo "# nucleus-instance: $INSTANCE_PREFIX"; fi
 }
 
@@ -190,11 +136,11 @@ trusted_path() {
   while :; do
     o="$(stat -c %u -- "$d")" m="$(stat -c %a -- "$d")"
     if [ "$o" != 0 ] && [ "$o" != "$fake" ]; then
-      echo "refused: $what $p: $d is owned by uid $o, not by root. Root runs it: use a root-owned copy (tools/deploy/README.md, The decider)" >&2
+      echo "refused: $what $p: $d is owned by uid $o, not by root. Root runs it: use a root-owned copy (tools/deploy/README.md)" >&2
       return 1
     fi
     if [ $((8#$m & 022)) != 0 ] && ! { [ "$d" != "$real" ] && [ $((8#$m & 01000)) != 0 ]; }; then
-      echo "refused: $what $p: $d is writable by its group or by others (mode $m). Root runs it: use a root-owned copy (tools/deploy/README.md, The decider)" >&2
+      echo "refused: $what $p: $d is writable by its group or by others (mode $m). Root runs it: use a root-owned copy (tools/deploy/README.md)" >&2
       return 1
     fi
     [ "$d" != / ] || break

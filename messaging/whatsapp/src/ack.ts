@@ -23,7 +23,6 @@ import { formatReply } from "./format.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enqueueRefusal } from "./target_policy.js";
 
-import { requirePermit } from "./swarm_gate.js";
 
 async function main(): Promise<void> {
   const body = process.argv.slice(2).join(" ").trim();
@@ -62,8 +61,7 @@ async function main(): Promise<void> {
     process.exit(3);
   }
 
-  const permit = await requirePermit(workspaceRoot, 10_000);
-  try {
+  {
     // ChatSessionStore creates the schema before the queue writer opens.
     new ChatSessionStore(config.dbPath);
     const queue = new OutboundQueueStore(config.dbPath);
@@ -74,8 +72,6 @@ async function main(): Promise<void> {
     });
 
     console.log(`ack queued (id=${id}, target=${target})`);
-  } finally {
-    permit.release();
   }
 }
 

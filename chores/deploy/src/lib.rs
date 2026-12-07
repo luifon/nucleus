@@ -1,4 +1,4 @@
-//! Job templates generated from the manifest for every swarm node.
+//! Job templates generated from the manifest for one installation.
 pub mod units;
 
 use anyhow::{bail, Result};

@@ -13,7 +13,6 @@ import { extractJsonBlock } from "./braindump.js";
 import type { Config } from "./config.js";
 import type { DocRecord, DocStore } from "./docstore.js";
 import { startJob, type JobStore } from "./jobs.js";
-import { SendGateWaits } from "./swarm_gate.js";
 
 const log = pino({ level: process.env.NUCLEUS_LOG ?? "info" });
 
@@ -105,10 +104,6 @@ export async function fireEnrichJob(opts: {
     );
   } catch (e) {
     // Package S3: the session waited at the send gate: not a failure.
-    if (e instanceof SendGateWaits) {
-      log.info({ id: record.id }, "whatsapp: enrichment waits at the send gate");
-      return;
-    }
     // Job row already marked failed by the runner; record the status on
     // the document so the gap is visible in manifest/dashboard.
     try {

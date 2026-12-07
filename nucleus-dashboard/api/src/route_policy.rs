@@ -29,7 +29,7 @@ use axum::handler::Handler;
 use axum::routing::{on, MethodFilter, MethodRouter};
 use axum::Router;
 
-use crate::handlers::operator_gate::{primary_only, require, require_device, OperatorGate};
+use crate::handlers::operator_gate::{require, require_device, OperatorGate};
 
 /// The check a route has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,18 +118,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.add(method, path, Class::Act, "", on(method.filter(), h))
     }
 
-    /// An unlocked action whose handler forwards writes on a worker.
-    pub fn forwarded_act<H, T>(mut self, method: Method, path: &str, h: H) -> Self
-    where
-        H: Handler<T, S>,
-        T: 'static,
-    {
-        let handler = on(method.filter(), h)
-            .route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require));
-        record(Entry { path: format!("{}{path}", self.prefix), method, class: Class::Act, reason: "" });
-        self.router = self.router.route(path, handler);
-        self
-    }
 
     /// A route that returns private or operational content.
     pub fn read<H, T>(self, method: Method, path: &str, h: H) -> Self
@@ -158,9 +146,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         T::Future: Send + 'static,
     {
         let layer = axum::middleware::from_fn_with_state(self.gate.clone(), require);
-        let worker = axum::middleware::from_fn_with_state(self.gate.clone(), primary_only);
         record(Entry { path: format!("{}{path}/{{file}}", self.prefix), method: Method::Get, class: Class::Act, reason: "" });
-        self.router = self.router.nest_service(path, tower::ServiceBuilder::new().layer(layer).layer(worker).service(svc));
+        self.router = self.router.nest_service(path, tower::ServiceBuilder::new().layer(layer).service(svc));
         self
     }
 
@@ -169,7 +156,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             // ADR-049 S7: on a worker an act is refused (inner layer); the
             // class's unlock check runs first (the outer layer).
             Class::Act => mr
-                .route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), primary_only))
                 .route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require)),
             Class::Read => mr.route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require_device)),
             Class::Open => mr,

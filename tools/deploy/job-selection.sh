@@ -65,23 +65,8 @@ explicit_job() { [[ "$JOBS " == *" $1 "* ]]; }
 selected_job() { { [ -z "$JOBS" ] && [ -z "$REMOVE_JOBS" ]; } || explicit_job "$1"; }
 explicit_removal() { [[ "$REMOVE_JOBS " == *" $1 "* ]]; }
 
-load_job_switches() {
-  local switches
-  SWARM_JOBS=false NODE_JOBS=false
-  [ -f "$WORKSPACE_ROOT/nucleus.toml" ] || return 0
-  switches="$("$NUCLEUS_BIN" instance job-switches --workspace-root "$WORKSPACE_ROOT")" ||
-    job_selection_error "could not read job settings"
-  case "$switches" in
-    'true true'|'true false'|'false true'|'false false')
-      read -r SWARM_JOBS NODE_JOBS <<< "$switches" ;;
-    *) job_selection_error "invalid job settings response" ;;
-  esac
-}
-
 job_enabled() {
   case "$1" in
-    swarm-report|swarm-clone) [ "$SWARM_JOBS" = true ] ;;
-    node|vault-sync) [ "$NODE_JOBS" = true ] ;;
     discord) [ -n "${DISCORD_BOT_TOKEN:-}" ] ;;
     *) return 0 ;;
   esac

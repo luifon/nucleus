@@ -261,7 +261,7 @@ struct Loaded {
 /// finding names no credential note. A copy that cannot be read is still
 /// listed (its note is checked); one that is not a note is listed by name.
 fn conflict_listable(root: &super::fsx::Root, ex: &Exclusions, f: &VaultFile) -> bool {
-    let Some(name) = super::sync::conflict::parse_name(&f.rel) else { return false };
+    let Some(name) = super::conflict_name::parse_name(&f.rel) else { return false };
     if ex.path_excluded(&name.original) {
         return false;
     }
@@ -269,7 +269,7 @@ fn conflict_listable(root: &super::fsx::Root, ex: &Exclusions, f: &VaultFile) ->
     if f.is_markdown() && f.size <= super::MAX_NOTE_BYTES && flagged(&f.raw_rel) {
         return false;
     }
-    match super::sync::conflict::original_raw(&f.raw_rel) {
+    match super::conflict_name::original_raw(&f.raw_rel) {
         Some(raw) => !flagged(&raw),
         None => true,
     }
@@ -291,7 +291,7 @@ fn load(vault: &Path, ex: &Exclusions) -> Result<Loaded> {
     };
     for f in walk.files.iter().cloned() {
         l.targets.push(f.rel.clone());
-        if super::sync::conflict::is_conflict_file(&f.rel) {
+        if super::conflict_name::is_conflict_file(&f.rel) {
             if conflict_listable(root, ex, &f) {
                 l.reportable.push(f.rel.clone());
                 l.conflicts.push(f);
@@ -336,7 +336,7 @@ fn load(vault: &Path, ex: &Exclusions) -> Result<Loaded> {
         let seen: std::collections::HashSet<String> = l.conflicts.iter().map(|f| f.rel.clone()).collect();
         let all = scan::walk(vault, &floor)?;
         for f in all.files {
-            if super::sync::conflict::is_conflict_file(&f.rel) && !seen.contains(&f.rel) && conflict_listable(&all.root, &floor, &f) {
+            if super::conflict_name::is_conflict_file(&f.rel) && !seen.contains(&f.rel) && conflict_listable(&all.root, &floor, &f) {
                 l.reportable.push(f.rel.clone());
                 l.conflicts.push(f);
             }
@@ -455,7 +455,7 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
 
     for f in &conflicts {
         counts.sync_conflicts += 1;
-        let (note, detail) = match super::sync::conflict::parse_name(&f.rel) {
+        let (note, detail) = match super::conflict_name::parse_name(&f.rel) {
             Some(c) => (
                 Some(c.original.clone()),
                 format!(

@@ -332,7 +332,7 @@ pub fn refuse_legacy_machine_role(root: Option<&Path>) -> Result<()> {
     let in_file=root.and_then(|root|dotenvy::from_path_iter(root.join(".env")).ok())
         .is_some_and(|mut entries|entries.any(|entry|entry.is_ok_and(|(key,_)|key==OLD_ROLE)));
     if std::env::var_os(OLD_ROLE).is_some() || in_file {
-        anyhow::bail!("LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here")
+        anyhow::bail!("LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer")
     }
     Ok(())
 }

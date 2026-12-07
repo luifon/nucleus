@@ -1256,8 +1256,6 @@ const ACTION_STORES: &[(&str, &[&str])] = &[
     ("memory/whatsapp.db", &["outbound_queue", "session_inbox"]),
     ("memory/tasks.db", &["task_outbox"]),
     ("memory/gmail.db", &["watermark", "sender_hits", "killlist_senders"]),
-    ("memory/work.db", &["runs", "items", "run_transitions", "item_transitions", "run_messages", "item_messages", "confirmations"]),
-    ("memory/intake.db", &["items", "item_transitions", "item_messages", "confirmations"]),
 ];
 
 fn read_action_rows(database: &Path, table: &str) -> Result<std::collections::BTreeMap<String, String>> {
@@ -1733,15 +1731,6 @@ mod tests {
         };
         cli(&["needs-me", "list"]);
         cli(&["reminders", "list"]);
-        cli(&["work", "list"]);
-        let work = root.join("memory/work.db");
-        let db = rusqlite::Connection::open(&work).unwrap();
-        db.execute_batch("INSERT INTO events(id,source,external_id,kind,title,body,labels_json,state,raw_json,accepted,first_seen_at,last_seen_at)
-                          VALUES (1,'github','scratch-1','issue','Before work cutover','Review','[]','open','{}',1,'2026-10-31','2026-10-31');
-                          INSERT INTO items(id,event_id,repo,title,stage,created_at,updated_at)
-                          VALUES (7,1,'example/review','Before work cutover','queued','2026-10-31','2026-10-31')").unwrap();
-        drop(db);
-        assert!(cli(&["work", "list"]).contains("Before work cutover"));
         let reminder = root.join("memory/reminders.db");
         let db = rusqlite::Connection::open(&reminder).unwrap();
         db.execute_batch("INSERT INTO reminders(id,body,title,cron,status,created_at)
@@ -1781,23 +1770,12 @@ mod tests {
             .unwrap();
         drop(db);
         assert!(cli(&["reminders", "list"]).contains("After cutover"));
-        assert!(cli(&["work", "list"]).contains("Before work cutover"));
-        let db = rusqlite::Connection::open(&work).unwrap();
-        db.execute_batch("UPDATE runs SET title = 'After work cutover' WHERE id = 7")
-            .unwrap();
-        drop(db);
-        assert!(cli(&["work", "list"]).contains("After work cutover"));
         restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint, false, false).unwrap();
         restore(&l, &deps(), &agents, "dev.nucleus", &checkpoint, true, false).unwrap();
         cli(&["needs-me", "list"]);
         let out = cli(&["reminders", "list"]);
         assert!(
             out.contains("Before cutover") && !out.contains("After cutover"),
-            "{out}"
-        );
-        let out = cli(&["work", "list"]);
-        assert!(
-            out.contains("Before work cutover") && !out.contains("After work cutover"),
             "{out}"
         );
     }

@@ -1,5 +1,5 @@
 //! ADR-049 C6: the list reader against a local fake endpoint, the list
-//! store, the record over a fixture work.db, the two needs-you conditions,
+//! store, the model comparison record and recommendation,
 //! the comparison's input and the recommendation. Every name is invented.
 
 use super::*;
@@ -99,35 +99,6 @@ fn a_source_setting_is_checked() {
     assert!(toml::from_str::<super::super::Provider>("name = \"p\"\nrunner = \"codex\"\nmodel_list = { url = \"https://x.example/l\", format = \"lines\", key = \"k\" }\n").is_err());
 }
 
-/// ADR-049 S6: a check whose control permit ends between two providers
-/// stops before the second: one read, the other not asked.
-#[tokio::test]
-async fn a_check_whose_permit_ends_stops_before_its_next_provider() {
-    use crate::swarm::{gate::unit_hook, test_support};
-    limited(async {
-        let _serial = unit_hook::serial();
-        let d = ws();
-        let fake = Fake::start().await;
-        fake.serve("/a.txt", "probe-a\n");
-        fake.serve("/b.txt", "probe-b\n");
-        let t = table(&format!(
-            "[[provider]]\nname = \"pa\"\nrunner = \"codex\"\nmodel_list = {{ url = \"{u}/a.txt\", format = \"lines\" }}\n\n[[provider]]\nname = \"pb\"\nrunner = \"codex\"\nmodel_list = {{ url = \"{u}/b.txt\", format = \"lines\" }}\n",
-            u = fake.url
-        ));
-        test_support::set_gate(d.path(), test_support::PRIMARY, "");
-        unit_hook::set(d.path(), |ws, n| {
-            if n == 1 {
-                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
-            }
-        });
-        let r = check(d.path(), &t, true, chrono::Utc::now()).await;
-        unit_hook::clear();
-        let r = r.unwrap();
-        assert_eq!(r.len(), 1, "the second provider is not read");
-        assert_eq!(fake.hits.lock().unwrap().len(), 1);
-    })
-    .await;
-}
 
 /// The daily read against a local endpoint: the list is stored, a model
 /// added later is marked new once, a provider without a source is "not
@@ -205,119 +176,16 @@ async fn the_reader_refuses_outside_hosts_plain_http_and_large_bodies() {
     .await
 }
 
-// ─── work.db fixtures ───────────────────────────────────────────────────────
-
-async fn work(d: &Path) -> SqlitePool {
-    let pool = crate::work::store::open(d).await.unwrap();
-    sqlx::query(
-        "INSERT INTO events (id, source, external_id, kind, title, body, labels_json, state, raw_json, accepted, first_seen_at, last_seen_at)
-         VALUES (1, 'terminal', 'e1', 'issue', 't', 'b', '[]', 'open', '{}', 1, 'x', 'x')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool
-}
-
-async fn run(pool: &SqlitePool, id: i64, integration: Option<&str>) {
-    sqlx::query("INSERT INTO runs (id, event_id, repo, title, stage, created_at, updated_at, integration_sha) VALUES (?1, 1, 'acme/widget', 't', 'merged', 'x', 'x', ?2)")
-        .bind(id)
-        .bind(integration)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-async fn item(pool: &SqlitePool, id: i64, run: i64, state: &str) {
-    sqlx::query("INSERT INTO items (id, run_id, seq, key, kind, title, goal, level, state, created_at, updated_at) VALUES (?1, ?2, ?1, ?3, 'plan', 't', 'g', 'hard', ?4, 'x', 'x')")
-        .bind(id)
-        .bind(run)
-        .bind(format!("k{id}"))
-        .bind(state)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-async fn choice(pool: &SqlitePool, run: i64, item: Option<i64>, role: &str, level: &str, model: &str, position: i64, at: &str, outcome: Option<&str>) {
-    sqlx::query(
-        "INSERT INTO level_choices (run_id, item_id, task_id, role, level, provider, runner, model, position, why, chosen_at, outcome)
-         VALUES (?1, ?2, 't', ?3, ?4, 'probe', 'claude-code', ?5, ?6, 'w', ?7, ?8)",
-    )
-    .bind(run)
-    .bind(item)
-    .bind(role)
-    .bind(level)
-    .bind(model)
-    .bind(position)
-    .bind(at)
-    .bind(outcome)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-/// The record over a fixture work.db: items built, joined without a
-/// resolve, and runs whose review of the integration commit had no high
-/// finding, per model.
-#[tokio::test]
-async fn the_record_counts_per_model_from_work_db() {
-    limited(async {
-        let d = ws();
-        let pool = work(d.path()).await;
-        run(&pool, 1, Some("sha1")).await;
-        run(&pool, 2, Some("sha2")).await;
-        item(&pool, 1, 1, "joined").await;
-        item(&pool, 2, 1, "joined").await;
-        item(&pool, 3, 2, "failed").await;
-        // Item 2 was in conflict: its join needed a resolve.
-        sqlx::query("INSERT INTO item_transitions (item_id, at, from_state, to_state, who, reason) VALUES (2, 'x', 'conflict', 'joined', 'lead', 'r')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let t = "2026-11-01T00:00:00.000Z";
-        choice(&pool, 1, Some(1), "builder", "hard", "m-large", 0, t, None).await;
-        choice(&pool, 1, Some(2), "builder", "hard", "m-large", 0, t, None).await;
-        choice(&pool, 2, Some(3), "builder", "hard", "m-small", 1, t, None).await;
-        // A model that could not start built nothing.
-        choice(&pool, 2, Some(3), "builder", "hard", "m-gone", 0, t, Some("unavailable")).await;
-        choice(&pool, 1, None, "reviewer", "hard", "m-review", 0, t, None).await;
-        // Run 1: an older review with a high finding, then a clean one of the
-        // integration commit. Run 2: a review of another commit only.
-        for (r, sha, high) in [(1, "sha1", 1), (1, "sha1", 0), (2, "other", 0)] {
-            sqlx::query("INSERT INTO run_reviews (run_id, sha, task_id, findings_json, high, created_at) VALUES (?1, ?2, 't', '[]', ?3, 'x')")
-                .bind(r)
-                .bind(sha)
-                .bind(high)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        let rec = record(&pool).await.unwrap();
-        let get = |m: &str| rec.iter().find(|r| r.model == m).cloned();
-        let large = get("m-large").unwrap();
-        assert_eq!((large.items_built, large.items_joined_clean, large.runs_reviewed, large.runs_review_clean), (2, 1, 1, 1));
-        let small = get("m-small").unwrap();
-        assert_eq!((small.items_built, small.items_joined_clean, small.runs_reviewed, small.runs_review_clean), (1, 0, 0, 0));
-        assert!(get("m-gone").is_none() && get("m-review").is_none(), "{rec:?}");
-        assert_eq!(large.provider, "probe");
-        pool.close().await;
-    })
-    .await
-}
-
 #[tokio::test]
 async fn the_comparison_gets_the_ids_in_a_data_fence_and_one_recommendation_is_open() {
     limited(async {
         let d = ws();
         let mut l = BTreeMap::new();
         l.insert("probe".to_string(), vec!["probe-a".to_string(), "probe-b".to_string()]);
-        let rec = vec![ModelRecord { provider: "probe".into(), model: "probe-a".into(), items_built: 3, ..Default::default() }];
-        let input = comparison_input(&l, &rec);
+        let input = comparison_input(&l);
         let open_at = input.find("<<<DATA-").unwrap();
         let end = input.find("<<<END-DATA-").unwrap();
         assert!(input[open_at..end].contains("probe: probe-a, probe-b"), "{input}");
-        assert!(input[end..].contains("\"items_built\": 3"));
         // Filed, replaced, dismissed.
         let a = file_recommendation(d.path(), "Move level hard to probe-b.").await.unwrap();
         let b = file_recommendation(d.path(), &format!("Prefer probe-b. {}", "x".repeat(5000))).await.unwrap();
@@ -362,25 +230,6 @@ async fn retired_and_one_day_ids_are_not_current_and_new_models_cause_one_compar
         let tz = chrono_tz::UTC;
         assert!(!due(&pool, at("2027-03-05T10:00:00Z"), tz).await.unwrap(), "a new model, 3 days after the last comparison: not yet");
         assert!(due(&pool, at("2027-03-10T10:00:00Z"), tz).await.unwrap(), "8 days after: due");
-    })
-    .await
-}
-
-
-/// Package S3: the model list reader is a read that waits without a permit
-/// (nothing is fetched); with the permit or `[swarm]` off it reads.
-#[tokio::test]
-async fn the_model_list_read_takes_its_permit() {
-    use crate::swarm::test_support::{http_counter_with, waits_code, ws, Gate, PRIMARY};
-    limited(async {
-        let (url, hits) = http_counter_with("probe-a\n");
-        let e = fetch(ws(Gate::NotPrimary).path(), &format!("{url}/models.txt"), true).await.unwrap_err();
-        assert_eq!(waits_code(&e), Some("names-other"));
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        for g in [Gate::Off, PRIMARY] {
-            fetch(ws(g).path(), &format!("{url}/models.txt"), true).await.unwrap();
-        }
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     })
     .await
 }

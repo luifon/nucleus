@@ -28,7 +28,8 @@
 // `fatal` (the process exits for a launchd respawn). A link close resets the
 // count, so the failures that precede a normal close never cause an exit.
 
-import { waSeconds } from "./work.js";
+import { isRetiredWorkSource } from "./target_policy.js";
+import { waSeconds } from "./operator_dm.js";
 import { BufferJSON, type AnyMessageContent, type WAMessage } from "@whiskeysockets/baileys";
 import type { OutboundQueueStore, OutboundRow } from "./db.js";
 import {
@@ -38,7 +39,6 @@ import {
   sendTimeoutFor,
 } from "./outbound.js";
 import { filterOutbound, type Audience, type SecretRules } from "./secret_filter.js";
-import type { Decision } from "./swarm_gate.js";
 
 export const OUTBOUND_MAX_ATTEMPTS = 5;
 export const CONNECTION_ROT_THRESHOLD = 5;
@@ -116,10 +116,6 @@ export interface DrainDeps {
     row: OutboundRow,
   ) => Promise<WAMessage | undefined>;
   newMessageId: () => string;
-  /** Package S3: the send gate (swarm_gate.ts `permit`), asked immediately
-   *  before each send with the send's time limit and the row's key (a
-   *  media send above `[swarm] act_max` is a long act). */
-  gate: (maxMs: number, longKey: string) => Promise<Decision>;
   rules: () => SecretRules;
   /** The note appended to a redacted message ({count}). */
   withheldNote: string;
@@ -237,6 +233,11 @@ export class OutboundDrain {
       // Claim and read in one step: the row is sent as it is at the claim.
       const r = this.d.store.claimForSend(listed.id, listed.msgId ?? this.d.newMessageId());
       if (!r) continue;
+      if (isRetiredWorkSource(r.source)) {
+        this.d.store.markFailedTerminal(r.id, "work pipeline retired");
+        this.cleanup(r);
+        continue;
+      }
       const jid = await this.d.resolveTarget(r.target, r.source, r.id);
       if (!jid) {
         const { status } = this.d.store.markFailure(r.id, `unknown target: ${r.target}`, OUTBOUND_MAX_ATTEMPTS);
@@ -296,12 +297,6 @@ export class OutboundDrain {
     // send's whole time limit. A refusal is the link-down rule: the row goes
     // back to pending with its id, no attempt is counted, the tick stops.
     const timeoutMs = (this.d.timeoutFor ?? sendTimeoutFor)(r.kind);
-    const permit = await this.d.gate(timeoutMs, `wa-send-${r.id}`);
-    if (!permit.granted) {
-      this.d.store.markWaits(r.id, permit.text);
-      this.d.log.info({ id: r.id, refusal: permit.refusal }, "whatsapp: outbound send waits at the send gate — row kept pending, attempt not counted");
-      return true;
-    }
     let promise: Promise<WAMessage | undefined>;
     try {
       promise = this.d.send(jid, content, quoted ? { messageId: msgId, quoted } : { messageId: msgId }, r);
@@ -319,10 +314,9 @@ export class OutboundDrain {
         return { ok: false as const, err };
       },
     );
-    void settled.then(() => permit.release());
     let outcome: Awaited<typeof settled>;
     try {
-      outcome = await withTimeout(settled, permit.maxMs);
+      outcome = await withTimeout(settled, timeoutMs);
     } catch (e) {
       if (!(e instanceof SendTimeoutError)) throw e;
       // S3-03: the send's permit ended with the send not settled. The
@@ -340,7 +334,7 @@ export class OutboundDrain {
       if (!lost) this.countRot();
       void settled.then((late) => {
         if (late.ok) {
-          this.d.log.warn({ id: r.id }, "whatsapp: a send past its permit completed in the library after the connection was closed — not marked sent; the server's acknowledgement decides");
+          this.d.log.warn({ id: r.id }, "whatsapp: a send past its timeout completed in the library after the connection was closed — not marked sent; the server's acknowledgement decides");
         } else if (this.d.store.status(r.id) === "in_flight") {
           if (linkLost() || isLinkError(late.err)) {
             this.d.store.markLinkLost(r.id, late.err.message);

@@ -58,23 +58,15 @@ async fn migrate(root: &Path) -> Result<()> {
         core::chore_state::MACHINE_SCHEMA,
         core::chore_state::open_machine(root)
     );
-    // Work may adopt a legacy database under the name Intake now uses.
-    store!(core::work::store::SCHEMA, core::work::store::open(root));
-    store!(core::intake::store::SCHEMA, core::intake::store::open(root));
     store!(core::models::check::SCHEMA, core::models::check::open(root));
     store!(core::session_index::SCHEMA, core::session_index::open(root));
     store!(core::skill_learner::SCHEMA, core::skill_learner::open(root));
-    store!(core::swarm::store::SCHEMA, core::swarm::store::open(root));
     store!(core::tasks::SCHEMA, core::tasks::open(root));
     store!(core::usage::schema::SCHEMA, core::usage::open(root));
     store!(core::vault::check::SCHEMA, core::vault::check::open(root));
     store!(core::vault::index::SCHEMA, async {
         Ok(core::vault::index::Writer::open(root).await?.pool().clone())
     });
-    store!(
-        core::vault::sync::conflict::SCHEMA,
-        core::vault::sync::conflict::open(root)
-    );
     store!(
         reminders::store::SCHEMA,
         reminders::store::open(&root.join(reminders::store::SCHEMA.db))
@@ -182,36 +174,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_existing_intake_store_stays_at_its_own_path() {
+    async fn retired_databases_are_left_untouched() {
         core::migrate::install_registry(crate::schemas::ALL);
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir(root.join("memory")).unwrap();
-        let pool = core::intake::store::open(root).await.unwrap();
-        sqlx::query(
-            "INSERT INTO arrivals (source, external_id, origin, words, received_at, state)
-             VALUES ('fixture', '1', 'words', 'keep me', '2026-12-04T00:00:00Z', 'new')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool.close().await;
-        let intake = root.join(core::intake::store::SCHEMA.db);
+        for db in ["memory/intake.db", "memory/work.db"] {
+            std::fs::write(root.join(db), b"archived data").unwrap();
+        }
         migrate(root).await.unwrap();
-        assert_eq!(
-            ledger(&intake).unwrap(),
-            core::intake::store::SCHEMA.versions()
-        );
-        let pool = core::db::open_read_only(&intake).await.unwrap();
-        let words: String =
-            sqlx::query_scalar("SELECT words FROM arrivals WHERE source = 'fixture'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(words, "keep me");
-        assert_eq!(
-            ledger(&root.join(core::work::store::SCHEMA.db)).unwrap(),
-            core::work::store::SCHEMA.versions()
-        );
+        for db in ["memory/intake.db", "memory/work.db"] {
+            assert_eq!(std::fs::read(root.join(db)).unwrap(), b"archived data");
+        }
     }
 }

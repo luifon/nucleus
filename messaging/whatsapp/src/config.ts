@@ -1,6 +1,5 @@
 import { DEFAULT_BREAKER } from "./breaker.js";
 import fs from "node:fs";
-import { importWorkspaceEnv } from "./workspace_env.js";
 import path from "node:path";
 import { resolvePersona } from "./persona.js";
 import { textsFrom } from "./texts.js";
@@ -118,7 +117,7 @@ function loadDotEnv(workspaceRoot: string): void {
         value = value.slice(1, -1);
       }
     }
-    importWorkspaceEnv(workspaceRoot,key,value);
+    process.env[key] ??= value;
   }
 }
 
@@ -171,8 +170,7 @@ export interface Config {
    *  chatId user-part to digits. */
   allowedDmSenders: Set<string>;
   /** The operator: the first WHATSAPP_ALLOWED_DM_JIDS entry, normalized to
-   *  digits (ADR-005b). The only identity whose issue-pipeline commands
-   *  count (ADR-036); null when the list is empty. */
+   *  digits (ADR-005b), or null when the list is empty. */
   operatorId: string | null;
   /** The operator's LIDs (WHATSAPP_OPERATOR_LIDS, digits): an `@lid` chat
    *  or sender with these digits is the operator even when the connection
@@ -224,9 +222,6 @@ export interface Config {
   link: LinkConfig;
   /** ADR-033: the `nucleus` binary (tasks CLI, skill review). */
   nucleusBin: string | null;
-  /** ADR-036: NUCLEUS_PUBLIC_URL, the dashboard's public address, for item
-   *  links in issue-pipeline notices; null when unset. */
-  publicUrl: string | null;
 
 }
 
@@ -304,7 +299,6 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     turns: turnsConfig(parsed.whatsapp?.turns ?? {}, parsed.whatsapp?.texts ?? {}),
     link: linkConfig(parsed.whatsapp?.link ?? {}),
     nucleusBin: findNucleusBin(workspaceRoot),
-    publicUrl: process.env.NUCLEUS_PUBLIC_URL?.trim() || null,
     // The same decision as every other reader (instance.ts markedTest, TOML
     // 1.0 parsing, fail closed), not this file's minimal parser (review F1).
   };

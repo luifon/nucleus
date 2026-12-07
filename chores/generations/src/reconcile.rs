@@ -207,20 +207,6 @@ pub const RULES: &[Rule] = &[
         hold: &[],
         former: &[],
     },
-    // Work notices: a notice queued into whatsapp.db after the snapshot.
-    Rule {
-        db: "memory/work.db",
-        table: "run_messages",
-        key: &["id"],
-        cols: &["wa_state"],
-        done: "r.wa_state IS NULL AND p.wa_state IS NOT NULL",
-        carry: &["wa_state", "wa_outbound", "wa_hold"],
-        insert_missing: None,
-        uncertain: None,
-        uncertain_legacy: None,
-        hold: &[],
-        former: &["item_messages"],
-    },
 ];
 
 /// What reconciliation did in one table.
@@ -526,40 +512,6 @@ mod tests {
             assert_eq!(report.marked_done, 1);
             assert_eq!(report.held, ["4"]);
             assert!(describe(std::slice::from_ref(report)).contains("different message details, review: 1, 2"));
-        }
-    }
-
-    #[test]
-    fn a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename() {
-        // work.db version 16 renamed item_messages to run_messages (ADR-049
-        // P1). A snapshot from before that version restored while the saved
-        // copy has the new name: the notice the saved copy queued must not
-        // be queued again. (The saved copy is always the newer one, so the
-        // other order does not occur.)
-        let cols = "(id INTEGER PRIMARY KEY, body TEXT, wa_state TEXT, wa_outbound INTEGER, wa_hold TEXT)";
-        let (restored, saved_name) = ("item_messages", "run_messages");
-        {
-            let t = tempfile::tempdir().unwrap();
-            let live = t.path().join("work.db");
-            let saved = t.path().join("saved.db");
-            Connection::open(&live)
-                .unwrap()
-                .execute_batch(&format!("CREATE TABLE {restored} {cols}; INSERT INTO {restored} VALUES (1, 'n', NULL, NULL, NULL), (2, 'm', NULL, NULL, NULL);"))
-                .unwrap();
-            Connection::open(&saved)
-                .unwrap()
-                .execute_batch(&format!(
-                    "CREATE TABLE {saved_name} {cols}; INSERT INTO {saved_name} VALUES (1, 'n', 'queued', 7, NULL), (2, 'm', NULL, NULL, NULL);"
-                ))
-                .unwrap();
-            let reports = reconcile_db("memory/work.db", &live, &saved, "2026-11-11T10:00:10Z").unwrap();
-            let c = Connection::open(&live).unwrap();
-            let row = |id: i64| -> (Option<String>, Option<i64>) {
-                c.query_row(&format!("SELECT wa_state, wa_outbound FROM {restored} WHERE id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
-            };
-            assert_eq!(row(1), (Some("queued".into()), Some(7)), "restored {restored} from saved {saved_name}");
-            assert_eq!(row(2), (None, None));
-            assert_eq!(reports.iter().map(|r| r.marked_done).sum::<u64>(), 1);
         }
     }
 

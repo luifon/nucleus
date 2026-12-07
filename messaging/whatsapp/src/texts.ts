@@ -88,31 +88,9 @@ export interface BotTexts {
   interpretFailed: string;
   /** {error} */
   applyFailed: string;
-
-  // ── issue pipeline (ADR-036) ──
-  /** Sent once per item in place of full thread messages still in the queue
-   *  when the bot started: {n} {link} (the item's dashboard page, or ""). */
-  workWithdrawn: string;
-  /** {n} {count} {error} */
-  workGroupLeaveFailed: string;
-  /** An old group creation whose outcome is unknown: {n} {nonce} {count} */
-  workGroupRequestUnresolved: string;
-  /** ADR-049 C12: the line the DM chat session gets with every operator
-   *  message, telling it when to run `nucleus intake latest` (no text
-   *  argument: the command reads his stored messages) and how to end its
-   *  turn. {handled} is the command's handled line. */
-  intakeInstruction: string;
 }
 
 export const DEFAULT_TEXTS: BotTexts = {
-  workWithdrawn: "Item #{n} has messages on the dashboard. {link}",
-  intakeInstruction:
-    "When the operator asks for new work in this message (a change, a task or a question for one of his agents), run `./target/release/nucleus intake latest` (it takes no text; it reads his stored message) and do not start the work yourself. When its last line is \"{handled}\", end your turn with exactly that line: intake already answered him.",
-  workGroupLeaveFailed:
-    "Item #{n}: leaving its old WhatsApp group failed {count} times ({error}). Issue-pipeline items no longer use groups; leave the group by hand. The bot tries again at its next start.",
-  workGroupRequestUnresolved:
-    "Item #{n}: an old WhatsApp group may have been created for it and could not be found after {count} starts. If a group whose name ends in \"~{nonce}\" exists, leave it by hand; the bot looks again at its next start.",
-
   ack: "⏳ Working on it…",
   progressPrefix: "↻ Progress: ",
   interrupted: "⚠️ Interrupted: the bot restarted before the reply. Not resumed — send it again if you still want it.",

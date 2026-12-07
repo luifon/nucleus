@@ -335,41 +335,6 @@ async fn record_use(w: &Ws, skill: &str, task: &str, session: &str) {
     .unwrap();
 }
 
-#[tokio::test]
-async fn a_failed_item_whose_builder_used_the_skill_reverts_it_once_and_it_is_not_applied_again() {
-    limited(async {
-        let w = ws().await;
-        let id = file_patch(&w, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]).await;
-        let r = Fixed::accepting();
-        let Decision::Applied(edit) = decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap() else {
-            panic!()
-        };
-        let tasks = tasks_with_builder(&w, 7, 2, "task-b", "sess-b").await;
-        // A builder of another item used it: item 3's failure is not linked.
-        let other = tasks_with_builder(&w, 7, 3, "task-c", "sess-c").await;
-        drop(other);
-        let none = revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/other", run_id: 7, item_seq: 3 }).await.unwrap();
-        assert!(none.is_empty(), "{none:?}");
-        record_use(&w, "probe-deploy", "task-b", "sess-b").await;
-        let lines = revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/other", run_id: 7, item_seq: 2 }).await.unwrap();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(std::fs::read_to_string(skill_path(&w)).unwrap(), SKILL);
-        let private = crate::skills::private_dir(&w.ws);
-        assert_eq!(private_git::head_text(&private, ".claude/skills/probe-deploy/SKILL.md").unwrap().as_deref(), Some(SKILL));
-        let (reason, reference): (Option<String>, Option<String>) =
-            sqlx::query_as("SELECT revert_reason, revert_ref FROM auto_edits WHERE id = ?1").bind(edit).fetch_one(&w.pool).await.unwrap();
-        assert_eq!((reason.as_deref(), reference.as_deref()), (Some("failure"), Some("run 7 item 2")));
-        // A second failure reports nothing again.
-        let again = revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/other", run_id: 7, item_seq: 2 }).await.unwrap();
-        assert!(again.is_empty(), "{again:?}");
-        // The same change from a later run waits for the operator.
-        let id = file_patch(&w, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]).await;
-        let d = decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap();
-        assert!(matches!(d, Decision::Waits(WaitReason::Reverted, _)), "{d:?}");
-        assert_eq!(r.calls(), 1, "no review is spent on it");
-    })
-    .await
-}
 
 /// Rule 7: the per-target automatic mode of ADR-042 §6.5 is gone from the
 /// code; only the migrations that created and dropped its table name it.
@@ -530,25 +495,6 @@ async fn an_old_revert_holds_only_its_own_text() {
         .unwrap();
         assert!(held_by_revert(&w.pool, TargetKind::Skill, "probe-deploy", &good_patch()).await.unwrap(), "the same text waits");
         assert!(!held_by_revert(&w.pool, TargetKind::Skill, "probe-deploy", &SKILL.replace("1. Build.", "1. Build twice.")).await.unwrap(), "another text is decided");
-    })
-    .await
-}
-
-/// Review C10-10 M2: a use of the skill recorded before the change applied
-/// does not link a failure to it.
-#[tokio::test]
-async fn a_use_before_the_change_does_not_link_a_failure() {
-    limited(async {
-        let w = ws().await;
-        let tasks = tasks_with_builder(&w, 7, 2, "task-b", "sess-b").await;
-        // The use first, then the change.
-        record_use(&w, "probe-deploy", "task-b", "sess-b").await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let id = file_patch(&w, SuggestionOrigin::Live, vec![evidence(SourceKind::Operator, Some(false))]).await;
-        let r = Fixed::accepting();
-        assert!(matches!(decide_skill(&w.ws, &w.pool, &w.cfg, &w.roots, id, Some(&reviewers(&w, &r))).await.unwrap(), Decision::Applied(_)));
-        let lines = revert_on_failure(&w.ws, &tasks, FailedItem { repo: "acme/other", run_id: 7, item_seq: 2 }).await.unwrap();
-        assert!(lines.is_empty(), "{lines:?}");
     })
     .await
 }

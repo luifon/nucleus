@@ -13,7 +13,6 @@ import type { VaultFile } from "./generated/VaultFile";
 import type { VaultSearchResult } from "./generated/VaultSearchResult";
 import type { CheckReport } from "./generated/CheckReport";
 import type { CheckRunSummary } from "./generated/CheckRunSummary";
-import type { VaultConflict } from "./generated/VaultConflict";
 
 export type { Bucket as VaultBucket } from "./generated/Bucket";
 export type { VaultFile } from "./generated/VaultFile";
@@ -23,7 +22,6 @@ export type { CheckReport } from "./generated/CheckReport";
 export type { CheckRunSummary } from "./generated/CheckRunSummary";
 export type { CheckCounts } from "./generated/CheckCounts";
 export type { Finding as VaultFinding } from "./generated/Finding";
-export type { VaultConflict } from "./generated/VaultConflict";
 
 export const listVaultBuckets = () => jsonGet<VaultBucket[]>("/vault/api/buckets");
 
@@ -51,8 +49,3 @@ export const getLatestVaultCheck = (signal?: AbortSignal) =>
 /** Recorded runs, newest first. */
 export const listVaultCheckRuns = (limit = 26, signal?: AbortSignal) =>
   jsonGet<CheckRunSummary[]>(`/vault/api/check/runs${qs({ limit })}`, signal);
-
-/** Open ADR-047 sync conflicts, oldest first. A conflict on an excluded
- *  note has no paths. */
-export const listVaultConflicts = (signal?: AbortSignal) =>
-  jsonGet<VaultConflict[]>("/vault/api/conflicts", signal);

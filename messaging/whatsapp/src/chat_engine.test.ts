@@ -18,8 +18,6 @@ import {
   progressLine,
   DEFAULT_TEXTS,
   extractRefs,
-  WORK_HANDLED,
-  INTAKE_HANDLED,
   MAX_CONTEXT_CHARS,
   neutralizeMarkers,
   readNew,
@@ -32,7 +30,7 @@ import { MAX_TYPED_INPUT_BYTES, SUMMARY_PROMPT, type SubmitResult } from "./clau
 import { lockBody, takeCompactionLock } from "./compaction_lock.js";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { InboundGate, sha256Hex, TurnStore } from "./turn_store.js";
-import { isOperatorId } from "./work.js";
+import { isOperatorId } from "./operator_dm.js";
 
 type Script = (s: FakeSession, payload: string, marker: string) => void | Promise<void>;
 
@@ -458,40 +456,8 @@ test("a turn that is still open after ten minutes keeps composing", async () => 
   assert.deepEqual(presence, ["composing", "composing"]);
 });
 
-test("the work decision block follows the operator's message; a turn the pipeline handled sends no reply", async () => {
-  const block = "[Issue pipeline: decisions waiting for the operator.]\n- item #1: plan v1 is waiting for your approval.";
-  let session: FakeSession | null = null;
-  const t = setup(
-    async (s, payload) => {
-      session = s;
-      s.prompt(payload);
-      // The session ran `nucleus work interpret-latest`, which printed
-      // HANDLED; it ends its turn with the line it was given.
-      s.tool("t1");
-      s.say(WORK_HANDLED, "end_turn");
-      s.end();
-    },
-  );
-  t.engine.receive({ ...msg("approve it", "H1"), context: block });
-  await t.until(() => t.turns.unanswered(CHAT).length === 0);
-  await sleep(100);
-  await t.engine.tick();
-  const payload = session!.submitted[0].payload;
-  assert.ok(payload.indexOf("approve it") < payload.indexOf("[Issue pipeline:"), payload);
-  assert.ok(payload.includes("- item #1: plan v1 is waiting for your approval."), payload);
-  assert.equal(t.sent().filter((m) => m.source === "chat-reply").length, 0, JSON.stringify(t.sent()));
-});
 
-test("the handled line counts only as the whole final text", async () => {
-  const t = setup(async (s, payload) => {
-    s.prompt(payload);
-    s.say(`Done. ${WORK_HANDLED}`, "end_turn");
-    s.end();
-  });
-  t.engine.receive(msg("hello", "H2"));
-  await t.until(() => t.sent().some((m) => m.source === "chat-reply"));
-  assert.equal(t.sent().find((m) => m.source === "chat-reply")!.body, `Done. ${WORK_HANDLED}`);
-});
+
 
 test("extractRefs counts only marker lines; clip", () => {
   assert.deepEqual(
@@ -1739,18 +1705,4 @@ test("the compaction lock holds pid and start time and is removed only by its ow
   fs.writeFileSync(mine.path, lockBody(1, 1));
   mine.release();
   assert.equal(fs.readFileSync(mine.path, "utf8"), lockBody(1, 1));
-});
-
-test("a turn intake answered sends no reply (ADR-049 C12)", async () => {
-  const t = setup(async (s, payload) => {
-    s.prompt(payload);
-    s.tool("t1");
-    s.say(INTAKE_HANDLED, "end_turn");
-    s.end();
-  });
-  t.engine.receive(msg("fix the flaky test", "I1"));
-  await t.until(() => t.turns.unanswered(CHAT).length === 0);
-  await sleep(100);
-  await t.engine.tick();
-  assert.equal(t.sent().filter((m) => m.source === "chat-reply").length, 0, JSON.stringify(t.sent()));
 });

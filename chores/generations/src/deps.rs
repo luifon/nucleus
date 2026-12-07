@@ -201,20 +201,13 @@ pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
     "distiller",
     "generations-supervisor",
     "gmail-metabolism",
-    "machine-upkeep",
     "models-check",
     "news-fetcher",
-    "node",
     "nucleus-dashboard",
     "reminders-tick",
     "skill-gap-learner",
-    "skill-learner-machine",
-    "swarm-clone",
-    "swarm-report",
     "vault-check",
-    "vault-sync",
     "whatsapp",
-    "work-tick",
 ];
 
 pub trait Alerter: Send + Sync {
@@ -599,14 +592,9 @@ impl ChannelAlerter {
 }
 
 impl ChannelAlerter {
-    fn deliver(&self, key: &str, text: &str, record: impl FnOnce() -> Result<bool>) {
+    fn deliver(&self, key: &str, text: &str) {
         let line = serde_json::json!({ "at": store::now(), "key": key, "text": text });
         let _ = store::append_line(&self.log, &line.to_string());
-        match record() {
-            Ok(true) => return,
-            Ok(false) => {},
-            Err(e) => { eprintln!("update alert could not be recorded: {e:#}"); return; }
-        }
         for ch in &self.channels_here() {
             let res = deliver(&self.root, ch, key, text);
             // `deliver` closed its database; the supervisor, which runs for
@@ -623,34 +611,8 @@ impl ChannelAlerter {
 
 impl Alerter for ChannelAlerter {
     fn alert(&self, key: &str, text: &str) {
-        self.deliver(key, text, || nucleus_core::swarm::notices::record_local(
-            &self.root, nucleus_core::swarm::wire::AlertKind::Generations, generation_needs_action(key),
-        ));
+        self.deliver(key, text);
     }
-
-    fn check_failed(&self, key: &str, text: &str, window: &crate::window::Window, round: &crate::window::Round) {
-        self.deliver(key, text, || nucleus_core::swarm::notices::record_generation_check_failure(
-            &self.root, window.candidate, window.started_at, round.checks.iter().filter(|c| !c.ok).map(|c| c.name.as_str()),
-        ));
-    }
-
-    fn checks_passed(&self) {
-        if let Err(e) = nucleus_core::swarm::notices::record_local(&self.root, nucleus_core::swarm::wire::AlertKind::Generations, false) {
-            eprintln!("the update alert could not be cleared: {e:#}");
-        }
-    }
-}
-
-/// Success/recovery events have local history only in a swarm. The keys
-/// are code-owned by the installer, guard and supervisor, never error text.
-fn generation_needs_action(key:&str)->bool {
-    !(key.contains(":recovered:") || [":accepted",":rolled-back",":recovered-rollback",":install-abandoned",":rollback-undone",":services-started",":guard"].iter().any(|s|key.ends_with(s)))
-}
-#[cfg(test)]
-#[test]
-fn s13_update_recoveries_are_history_and_failed_work_needs_the_operator() {
-    for suffix in ["accepted","rolled-back","recovered-rollback","install-abandoned","rollback-undone","services-started","guard","recovered:123"] {assert!(!generation_needs_action(&format!("window:{suffix}")),"{suffix}");}
-    for suffix in ["recovery-failed","settings","abandoned","reserve","rollback-blocked","rollback-interrupted","failed:123"] {assert!(generation_needs_action(&format!("window:{suffix}")),"{suffix}");}
 }
 
 fn deliver(root: &Path, channel: &str, key: &str, text: &str) -> Result<()> {

@@ -64,9 +64,9 @@ pub const TASKS_TMUX_SESSION: &str = "nucleus-tasks";
 pub const TASKS_AGENT_LABEL: &str = "tasks";
 
 /// Where a task may come from. Result delivery is keyed on this value.
-pub const ORIGINS: &[&str] = &["whatsapp-dm", "discord-home", "cli", "dashboard", "pipeline"];
+pub const ORIGINS: &[&str] = &["whatsapp-dm", "discord-home", "cli", "dashboard"];
 /// Who asked for a task.
-pub const REQUESTERS: &[&str] = &["model", "operator", "pipeline", "cli"];
+pub const REQUESTERS: &[&str] = &["model", "operator", "cli"];
 
 /// Largest accepted brief. A brief is instructions, not data: anything larger
 /// belongs in a file the brief names.
@@ -190,15 +190,7 @@ pub struct Task {
     /// for the run log and usage attribution (ADR-016, ADR-034). `None`:
     /// the generic `tasks` label.
     pub agent_label: Option<String>,
-    /// The node the task runs on (ADR-047), set when the worker places it.
-    /// `None`: this machine, as before nodes (always so while `[nodes]
-    /// enabled` is false).
-    pub host: Option<String>,
-    /// The node the operator pinned the task to, if any.
-    pub host_pin: Option<String>,
-    /// The task's requirements as JSON ([`crate::node::placement::Requirements`]);
-    /// `None`: none.
-    pub requirements: Option<String>,
+
 }
 
 /// What a worker session may do. The Settings denylist always applies; a
@@ -275,7 +267,6 @@ impl WorkerProfile {
         }
     }
 
-
     /// Profile-specific instructions appended to the worker prompt.
     fn prompt(self) -> &'static str {
         match self {
@@ -343,19 +334,13 @@ pub struct NewTask {
     pub requested_by: String,
     pub links: Vec<(String, String)>,
     /// Working directory of the worker session (`None`: the workspace root).
-    /// Must be an existing absolute directory, unless `host_pin` names
-    /// another node: then it is a folder on that node (an item's clone made
-    /// there, ADR-049 §3.2), the task runs only on that node, and the node
-    /// checks the folder against its `[nodes] workdir_roots`.
+    /// Must be an existing absolute directory.
     pub workdir: Option<PathBuf>,
     pub profile: WorkerProfile,
     /// The agent profile the worker runs as (ADR-042). Set only by
     /// in-process producers (the issue pipeline), never from the CLI.
     pub agent: Option<TaskAgent>,
-    /// Pin the task to a node (ADR-047). Needs `[nodes] enabled`.
-    pub host_pin: Option<String>,
-    /// What the task needs from the node it runs on (ADR-047).
-    pub requirements: crate::node::placement::Requirements,
+
 }
 
 /// The agent profile of a task's worker (ADR-042 §3.6, §7).
@@ -536,7 +521,7 @@ const SCHEMA_V13: &str = "ALTER TABLE tasks ADD COLUMN run_group TEXT;";
 const TASK_COLUMNS: &str = "id, kind, title, brief, origin, origin_ref, parent_id, requested_by, \
     status, created_at, started_at, finished_at, heartbeat_at, cancel_requested_at, runner_pid, \
     session_id, tmux_window, transcript_path, result, error, delivered_at, delivery_claimed_at, \
-    delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile, agent_label, host, host_pin, requirements";
+    delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile, agent_label";
 
 /// Versioned migrations (ADR-020).
 pub const MIGRATIONS: &[crate::migrate::Migration] = &[
@@ -705,21 +690,12 @@ fn validate(t: &mut NewTask) -> Result<()> {
         ("whatsapp-dm", Some(r)) => Some(crate::whatsapp_queue::canonical_dm_chat(&r)?),
         (_, r) => r.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
     };
-    t.host_pin = t.host_pin.take().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
     if let Some(dir) = &t.workdir {
-        // A working directory with a pin may be a folder on the pinned node
-        // (checked there, and here again when the pin turns out to be this
-        // machine); without a pin it is on this machine and must exist.
-        if !dir.is_absolute() || (t.host_pin.is_none() && !dir.is_dir()) {
+        if !dir.is_absolute() || !dir.is_dir() {
             bail!("the task's working directory {} is not an existing absolute directory", dir.display());
         }
         if dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             bail!("the task's working directory {} contains ..", dir.display());
-        }
-    }
-    if let Some(h) = &t.host_pin {
-        if !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || h.len() > 64 {
-            bail!("node name {h:?} is not valid (letters, digits, - and _)");
         }
     }
     Ok(())
@@ -729,45 +705,7 @@ fn validate(t: &mut NewTask) -> Result<()> {
 /// in one transaction. `scope` is the caller's: a parent task is looked up
 /// among the tasks the caller may see. Does not start a worker; see
 /// [`launch_worker`].
-/// The task links only the run dispatcher writes (review C2-03): a
-/// session's level, runner, model and provider. [`create`] refuses them
-/// from every caller; [`create_dispatched`] writes them.
-pub const CHOICE_LINKS: [&str; 4] =
-    [crate::work::levels::LEVEL_LINK, crate::models::RUNNER_LINK, crate::models::MODEL_LINK, crate::models::PROVIDER_LINK];
-
-/// Create a task. Refuses the links of [`CHOICE_LINKS`] (named error
-/// `task-link-reserved`).
-pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task> {
-    if let Some((rel, _)) = t.links.iter().find(|(r, _)| CHOICE_LINKS.contains(&r.as_str())) {
-        bail!("task-link-reserved: the link {rel} records a run session's choice and is written only by the run dispatcher");
-    }
-    if t.links.iter().any(|(r, _)| r == INTAKE_LINK) {
-        bail!("task-link-reserved: the link {INTAKE_LINK} is reserved for historical intake assignments");
-    }
-    create_with(pool, t, scope, &[]).await
-}
-
-/// The task link intake's start writes (`intake = arrival-<id>`, ADR-049
-/// C11 fix round, review C11-03): reserved like the choice links.
-pub const INTAKE_LINK: &str = "intake";
-
-/// The run dispatcher's task (ADR-049 C2): a pipeline task with the level
-/// and the choice recorded in its links (`choice` from
-/// [`crate::models::Choice::links`]).
-pub(crate) async fn create_dispatched(pool: &SqlitePool, t: NewTask, choice: &[(String, String)]) -> Result<Task> {
-    if t.origin != "pipeline" || t.requested_by != "pipeline" {
-        bail!("a dispatched task is a pipeline task");
-    }
-    if let Some((rel, _)) = choice.iter().find(|(r, _)| !CHOICE_LINKS.contains(&r.as_str())) {
-        bail!("{rel} is not a choice link");
-    }
-    if let Some((rel, _)) = t.links.iter().find(|(r, _)| CHOICE_LINKS.contains(&r.as_str())) {
-        bail!("task-link-reserved: the link {rel} goes in the choice");
-    }
-    create_with(pool, t, &Scope::Operator, choice).await
-}
-
-async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &[(String, String)]) -> Result<Task> {
+pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<Task> {
     // ADR-036: a task from the operator's DM in LID form is accepted when
     // the LID is in WHATSAPP_OPERATOR_LIDS or the bot verified it through
     // the live mapping recently (whatsapp.db next to tasks.db).
@@ -787,8 +725,8 @@ async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO tasks (id, kind, title, brief, origin, origin_ref, parent_id, requested_by,
-                            status, created_at, workdir, profile, agent_label, agent_context, host_pin, requirements)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                            status, created_at, workdir, profile, agent_label, agent_context)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13)",
     )
     .bind(&id)
     .bind(&t.kind)
@@ -803,13 +741,9 @@ async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &
     .bind(t.profile.as_str())
     .bind(t.agent.as_ref().map(|a| a.label.clone()))
     .bind(t.agent.as_ref().map(|a| a.context.clone()))
-    .bind(&t.host_pin)
-    .bind(if t.requirements.is_empty() { None } else { Some(serde_json::to_string(&t.requirements)?) })
     .execute(&mut *tx)
     .await?;
-    for (rel, target) in t.links.iter().chain(choice) {
-        // A plain INSERT: the unique index of an intake link must refuse,
-        // not ignore, a second task for the arrival (review C11-01).
+    for (rel, target) in &t.links {
         sqlx::query(
             "INSERT INTO task_links (task_id, rel, target, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -827,48 +761,6 @@ async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &
     get(pool, &id, &Scope::Operator).await
 }
 
-/// The task journal and, for a run task, the completed parent run are
-/// both required before a transferred row is available to an actor.
-pub(crate) async fn transfer_hides(conn: &mut sqlx::SqliteConnection, path: &Path, task: &str) -> Result<bool> {
-    let journal: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='swarm_object_transfers')"
-    ).fetch_one(&mut *conn).await?;
-    if !journal {
-        return Ok(false);
-    }
-    let row: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT j.completed_at IS NOT NULL, t.origin, t.origin_ref
-         FROM swarm_object_transfers j LEFT JOIN tasks t ON t.id=j.head WHERE j.head=?1
-         ORDER BY (j.completed_at IS NULL) DESC LIMIT 1",
-    ).bind(task).fetch_optional(&mut *conn).await?;
-    let Some((complete, origin, reference)) = row else { return Ok(false) };
-    if !complete {
-        return Ok(true);
-    }
-    let Some(run_id) = reference.as_deref().and_then(|tag| tag.strip_prefix("work:"))
-        .and_then(|id| id.parse::<i64>().ok()).filter(|_| origin.as_deref() == Some("pipeline")) else {
-        return Ok(false);
-    };
-    let Some(workspace) = path.parent().and_then(Path::parent) else { return Ok(true) };
-    if !workspace.join(crate::work::WORK_DB_PATH).exists() {
-        return Ok(true);
-    }
-    let work = crate::work::store::open_read_only(workspace).await?;
-    Ok(crate::work::store::run(&work, run_id).await.is_err())
-}
-
-async fn task_transfer_visibility(pool: &SqlitePool, rows: Vec<Task>) -> Result<Vec<Task>> {
-    let options = pool.connect_options();
-    let mut conn = pool.acquire().await?;
-    let mut visible = Vec::with_capacity(rows.len());
-    for task in rows {
-        if !transfer_hides(&mut conn, options.get_filename(), &task.id).await? {
-            visible.push(task);
-        }
-    }
-    Ok(visible)
-}
-
 /// Look a task up by full id or by a unique prefix of at least 4 characters,
 /// among the tasks `scope` may see. A task outside the scope does not exist
 /// for the caller.
@@ -877,11 +769,11 @@ pub async fn get(pool: &SqlitePool, id_or_prefix: &str, scope: &Scope) -> Result
     if key.len() < 4 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("task id {id_or_prefix:?} is not valid (use at least 4 characters of the id)");
     }
-    let rows: Vec<Task> = sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id LIKE ?1 || '%' AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL)"))
+    let rows: Vec<Task> = sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id LIKE ?1 || '%'"))
         .bind(&key)
         .fetch_all(pool)
         .await?;
-    let rows: Vec<Task> = task_transfer_visibility(pool, rows).await?.into_iter().filter(|t| scope.allows(t)).collect();
+    let rows: Vec<Task> = rows.into_iter().filter(|t| scope.allows(t)).collect();
     match rows.len() {
         0 => bail!("no task with id {id_or_prefix:?}"),
         1 => Ok(rows.into_iter().next().unwrap()),
@@ -896,7 +788,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool, limit: i64, scope: &Scop
     let rows: Vec<Task> = match scope {
         Scope::Operator => {
             sqlx::query_as(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks WHERE NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL) {status} ORDER BY created_at DESC LIMIT ?1"
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE 1 = 1 {status} ORDER BY created_at DESC LIMIT ?1"
             ))
             .bind(limit)
             .fetch_all(pool)
@@ -904,7 +796,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool, limit: i64, scope: &Scop
         }
         Scope::Origin { origin, origin_ref } => {
             sqlx::query_as(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks WHERE origin = ?2 AND origin_ref = ?3 AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL) {status}
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE origin = ?2 AND origin_ref = ?3 {status}
                   ORDER BY created_at DESC LIMIT ?1"
             ))
             .bind(limit)
@@ -914,7 +806,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool, limit: i64, scope: &Scop
             .await?
         }
     };
-    task_transfer_visibility(pool, rows).await
+    Ok(rows)
 }
 
 pub async fn events(pool: &SqlitePool, task_id: &str) -> Result<Vec<TaskEvent>> {
@@ -925,7 +817,7 @@ pub async fn events(pool: &SqlitePool, task_id: &str) -> Result<Vec<TaskEvent>> 
 }
 
 pub async fn links(pool: &SqlitePool, task_id: &str) -> Result<Vec<TaskLink>> {
-    Ok(sqlx::query_as("SELECT * FROM task_links WHERE task_id = ?1 ORDER BY created_at")
+    Ok(sqlx::query_as("SELECT l.* FROM task_links l JOIN tasks t ON t.id = l.task_id WHERE l.task_id = ?1 AND t.origin <> 'pipeline' ORDER BY l.created_at")
         .bind(task_id)
         .fetch_all(pool)
         .await?)
@@ -1140,11 +1032,6 @@ fn is_window_id(s: &str) -> bool {
     s.len() > 1 && s.starts_with('@') && s[1..].chars().all(|c| c.is_ascii_digit())
 }
 
-#[path = "tasks/takeover.rs"]
-mod takeover;
-pub(crate) use takeover::{session_delivery_recorded, ack_owned_result, owned_result, owned_results, stamp_demoted_workers, refresh as refresh_after_takeover, run_adopted};
-pub use takeover::sweep_for_settings;
-
 /// Mark tasks whose worker process is gone as interrupted, stop their
 /// sessions, and report each one to its origin once; then settle queued
 /// WhatsApp deliveries and retry every delivery that did not complete. A task is interrupted only when its
@@ -1168,7 +1055,6 @@ async fn sweep_except(
         sqlx::query_as(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE status IN ('queued','running')"))
             .fetch_all(pool)
             .await?;
-    let candidates = task_transfer_visibility(pool, candidates).await?;
     let mut marked = Vec::new();
     for t in candidates {
         let last = t.heartbeat_at.clone().unwrap_or_else(|| t.created_at.clone());
@@ -1219,7 +1105,7 @@ async fn retry_deliveries(
 ) -> Result<()> {
     let pending: Vec<Task> = sqlx::query_as(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks t
-          WHERE status IN ('done','failed','cancelled','interrupted') AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = t.id AND j.completed_at IS NULL)
+          WHERE status IN ('done','failed','cancelled','interrupted')
             AND delivered_at IS NULL AND delivery_queued_at IS NULL AND delivery_failed_at IS NULL
             AND origin IN ('whatsapp-dm','discord-home')
             AND finished_at > ?1
@@ -1310,7 +1196,7 @@ pub async fn launch_worker(workspace_root: &Path, pool: &SqlitePool, task_id: &s
     if armed != 1 {
         bail!("task {task_id} is not queued");
     }
-    let pid = spawn_worker_process(workspace_root, task_id, &token, false)?;
+    let pid = spawn_worker_process(workspace_root, task_id, &token)?;
     sqlx::query("UPDATE tasks SET runner_pid = ?2, heartbeat_at = ?3 WHERE id = ?1 AND status = 'queued'")
         .bind(task_id)
         .bind(pid as i64)
@@ -1324,12 +1210,12 @@ fn run_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
-fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt: bool) -> Result<u32> {
+fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str) -> Result<u32> {
     let scope = worker_scope(workspace_root, task_id, std::env::var_os("INVOCATION_ID").is_some(), SYSTEMD_RUN);
     if scope.is_none() {
-        return Ok(spawn_worker_with(workspace_root, task_id, token, adopt, None)?.id());
+        return Ok(spawn_worker_with(workspace_root, task_id, token, None)?.id());
     }
-    let mut child = spawn_worker_with(workspace_root, task_id, token, adopt, scope)?;
+    let mut child = spawn_worker_with(workspace_root, task_id, token, scope)?;
     // A scope that systemd refused (no user manager reachable) ends
     // systemd-run within moments; the worker then starts directly, with the
     // same run token (only the worker consumes it).
@@ -1338,7 +1224,7 @@ fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt
         match child.try_wait() {
             Ok(Some(st)) if !st.success() => {
                 tracing::warn!(task = task_id, status = %st, "tasks: the worker's transient scope could not be made; starting it directly");
-                return Ok(spawn_worker_with(workspace_root, task_id, token, adopt, None)?.id());
+                return Ok(spawn_worker_with(workspace_root, task_id, token, None)?.id());
             }
             Ok(Some(_)) | Err(_) => break,
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -1347,7 +1233,7 @@ fn spawn_worker_process(workspace_root: &Path, task_id: &str, token: &str, adopt
     Ok(child.id())
 }
 
-fn spawn_worker_with(workspace_root: &Path, task_id: &str, token: &str, adopt: bool, scope: Option<Vec<String>>) -> Result<std::process::Child> {
+fn spawn_worker_with(workspace_root: &Path, task_id: &str, token: &str, scope: Option<Vec<String>>) -> Result<std::process::Child> {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().context("locating the nucleus binary")?;
@@ -1364,9 +1250,6 @@ fn spawn_worker_with(workspace_root: &Path, task_id: &str, token: &str, adopt: b
         None => std::process::Command::new(&exe),
     };
     cmd.args(["tasks", "run", task_id]);
-    if adopt {
-        cmd.arg("--adopt");
-    }
     cmd.arg("--workspace-root")
         .arg(workspace_root)
         .current_dir(workspace_root)
@@ -1518,64 +1401,6 @@ pub fn ended_by_install(t: &Task) -> bool {
     t.status() == TaskStatus::Interrupted && t.error.as_deref() == Some(INTERRUPTED_BY_INSTALL)
 }
 
-/// The `error` of a task whose session start or prompt waited at the send
-/// gate (package S3): this node held no permit then. The work pipeline
-/// starts such a task's step again without counting an attempt or a
-/// refusal, as for an install; no result is delivered.
-pub const INTERRUPTED_BY_SEND_GATE: &str =
-    "the session did not start: this node held no permit of the send gate; the step starts again";
-
-/// The task ended without running because of an install or the send gate:
-/// its step starts again without counting (package S3).
-pub fn ended_to_restart(t: &Task) -> bool {
-    t.status() == TaskStatus::Interrupted && matches!(t.error.as_deref(), Some(INTERRUPTED_BY_INSTALL) | Some(INTERRUPTED_BY_SEND_GATE))
-}
-
-/// A per-machine record of work already owned by a worker process. It
-/// sits outside the shared database and survives a demotion or restart.
-const OWNED_TASK_DIR: &str = "memory/swarm/owned-tasks";
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct OwnedTask {
-    pub task: Task,
-    // Older workers include this field in their result receipt hash.
-    #[serde(default, rename = "result_notes")]
-    legacy_result_notes: Option<String>,
-}
-
-impl OwnedTask {
-    fn path(ws: &Path, id: &str) -> Result<PathBuf> {
-        anyhow::ensure!(plain_task_id(id), "invalid owned task id");
-        Ok(ws.join(OWNED_TASK_DIR).join(id))
-    }
-
-    fn save(&self, ws: &Path) -> Result<()> {
-        let path = Self::path(ws, &self.task.id)?;
-        let dir = ws.join(OWNED_TASK_DIR);
-        std::fs::create_dir_all(&dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(tmp.as_file_mut(), self)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
-    }
-
-    fn remove(&self, ws: &Path) -> Result<()> {
-        let path = Self::path(ws, &self.task.id)?;
-        match std::fs::remove_file(&path.with_extension("owner")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
 async fn run_worker_steps(
     settings: &Settings,
     workspace_root: &Path,
@@ -1585,6 +1410,10 @@ async fn run_worker_steps(
     let pool = open(workspace_root).await?;
     let task = get(&pool, task_id, &Scope::Operator).await?;
     consume_run_token(&pool, &task.id, run_token).await?;
+    if task.origin == "pipeline" {
+        finish(&pool, &task.id, TaskStatus::Interrupted, None, Some("the work pipeline was retired")).await?;
+        return Ok(());
+    }
     let pid = std::process::id();
     let cap = settings.tasks.max_concurrent.max(1) as i64;
 
@@ -1617,7 +1446,7 @@ async fn run_worker_steps(
                 }
                 heartbeat(&pool, &task.id, pid).await?;
                 match sweep(workspace_root, &pool, &settings.tasks).await {
-                    Ok(marked) => close_remote_sessions(settings, &marked).await,
+                    Ok(_) => (),
                     Err(e) => tracing::warn!(err = %e, "tasks: sweep while waiting for a slot failed"),
                 }
                 tokio::time::sleep(CAP_POLL).await;
@@ -1628,84 +1457,16 @@ async fn run_worker_steps(
     // brief is inside it.
     let mut sup = Supervisor::new(&settings.tasks, &task.id, pid);
     add_event(&pool, &task.id, "started", &format!("worker pid {pid}")).await?;
-    if settings.swarm.enabled {
-        sup.bind_owner(workspace_root, &pool).await?;
-    }
-
-    // 2. Place the task (ADR-047; this machine while nodes are off), then
-    //    run the session; any error becomes a failed task.
-    let outcome = match place_task(settings, &pool, &task).await {
-        Err(e) => Ok(Outcome::Failed(format!("placement: {e:#}"))),
-        Ok(None) => drive_session(settings, workspace_root, &pool, &task, &mut sup).await,
-        Ok(Some(client)) => {
-            if let Some((ws, record)) = sup.owned.as_mut() {
-                record.task.host = Some(client.node().into());
-                record.save(ws)?;
-            }
-            let posture = WorkerProfile::parse(&task.profile).map(|p| worker_posture(settings, p)).unwrap_or_default();
-            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture).await
-        }
-    };
-    settle_worker_outcome(settings, workspace_root, &pool, &task, &mut sup, outcome).await
-}
-
-async fn settle_worker_outcome(
-    settings: &Settings,
-    workspace_root: &Path,
-    pool: &SqlitePool,
-    task: &Task,
-    sup: &mut Supervisor,
-    outcome: Result<Outcome>,
-) -> Result<()> {
+    let outcome = drive_session(settings, workspace_root, &pool, &task, &mut sup).await;
     let (status, result, error) = match outcome {
-        Ok(Outcome::Superseded) => {
-            if let Some((ws, record)) = sup.owned.as_ref() {
-                record.remove(ws)?;
-            }
-            tracing::info!(task = task.short_id(), "task finished by another process — worker exits");
-            return Ok(());
-        }
+        Ok(Outcome::Superseded) => return Ok(()),
         Ok(Outcome::Done { text }) => (TaskStatus::Done, Some(text), None),
-        Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
-        // Package S3: a session start, prompt or node call that waited at
-        // the send gate is not a failure: the task ends interrupted with a
-        // code-owned reason and its step starts again.
-        Err(e) if crate::swarm::gate::waits(&e).is_some() => (TaskStatus::Interrupted, None, Some(INTERRUPTED_BY_SEND_GATE.to_string())),
-        // A recorded model that could not start: its named reason first
-        // (review C2F-02). A failed session start reports its named reason in
-        // code-owned English first (ADR-049 package "runner"), then the
-        // error chain.
-        Err(e) => match e.chain().find_map(|c| c.downcast_ref::<crate::models::RecordedModelUnavailable>()) {
-            Some(u) => (TaskStatus::Failed, None, Some(u.to_string())),
-            None => (TaskStatus::Failed, None, Some(failure_text(&e))),
-        },
+        Ok(Outcome::Failed(error)) => (TaskStatus::Failed, None, Some(error)),
+        Err(err) => (TaskStatus::Failed, None, Some(failure_text(&err))),
     };
-    if let Some((ws, record)) = sup.owned.as_mut() {
-        record.task.status = status.as_str().into();
-        record.task.finished_at = Some(crate::timestamp::now());
-        record.task.result = result.clone();
-        record.task.error = error.clone();
-        record.save(ws)?;
-    }
-    if sup.demoted() {
-        return Ok(());
-    }
-    let done = match finish(pool, &task.id, status, result.as_deref(), error.as_deref()).await {
-        Err(e) if sup.demoted() && is_read_only(&e) => return Ok(()),
-        other => other?,
-    };
-    if let Some((ws, record)) = sup.owned.as_ref() {
-        record.remove(ws)?;
-    }
-    if done {
-        let t = get(&pool, &task.id, &Scope::Operator).await?;
-        // A task that waited at the send gate delivers nothing (no alert).
-        if error.as_deref() != Some(INTERRUPTED_BY_SEND_GATE) {
-            deliver(workspace_root, &pool, &settings.tasks, &t).await;
-            if let Err(e) = takeover::notify_session_delivery(settings, &pool, &t).await {
-                tracing::warn!(task = t.id, error = %format!("{e:#}"), "tasks: session delivery receipt awaits retry");
-            }
-        }
+    if finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await? {
+        let finished = get(&pool, &task.id, &Scope::Operator).await?;
+        deliver(workspace_root, &pool, &settings.tasks, &finished).await;
     }
     Ok(())
 }
@@ -1728,7 +1489,6 @@ struct Supervisor {
     limit: Duration,
     limit_hours: u32,
     last_beat: Instant,
-    owned: Option<(PathBuf, OwnedTask)>,
 }
 
 pub(crate) const WINDOWLESS_MAX_HOURS: u32 = 12;
@@ -1739,6 +1499,7 @@ impl Supervisor {
         self.limit = self.limit.min(Duration::from_secs(u64::from(WINDOWLESS_MAX_HOURS) * 3600));
     }
 
+
     fn new(cfg: &TasksConfig, task_id: &str, pid: u32) -> Self {
         Self {
             task_id: task_id.to_string(),
@@ -1747,116 +1508,38 @@ impl Supervisor {
             limit: Duration::from_secs(cfg.max_runtime_hours.max(1) as u64 * 3600),
             limit_hours: cfg.max_runtime_hours.max(1),
             last_beat: Instant::now(),
-            owned: None,
         }
     }
 
-    async fn bind_owner(&mut self, ws: &Path, pool: &SqlitePool) -> Result<()> {
-        let mut task = get(pool, &self.task_id, &Scope::Operator).await?;
-        anyhow::ensure!(task.status() == TaskStatus::Running && task.runner_pid == Some(i64::from(self.pid)), "worker no longer owns its task");
-        let _lock = crate::swarm::state::role_lock(ws)?;
-        if task.host.is_none() && !crate::swarm::switch::role_now(ws).acts() {
-            task.host = Some(crate::swarm::role::Local::load(ws)?.node);
-        }
-        let record = OwnedTask { task, legacy_result_notes: None };
-        record.save(ws)?;
-        self.owned = Some((ws.to_path_buf(), record));
-        Ok(())
-    }
-
-    fn demoted(&self) -> bool {
-        self.owned.as_ref().is_some_and(|(ws, _)| !crate::swarm::switch::role_now(ws).acts())
-    }
-
-    /// `Some(outcome)` when the worker must stop.
     async fn check(&mut self, pool: &SqlitePool) -> Result<Option<Outcome>> {
-        if !self.demoted() {
-            let status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1")
-                .bind(&self.task_id)
-                .fetch_optional(pool)
-                .await?;
-            if status.as_deref() != Some("running") && !self.demoted() {
-                return Ok(Some(Outcome::Superseded));
-            }
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1")
+            .bind(&self.task_id)
+            .fetch_optional(pool)
+            .await?;
+        if status.as_deref() != Some("running") {
+            return Ok(Some(Outcome::Superseded));
         }
         if self.started.elapsed() > self.limit {
-            tracing::warn!(task = %self.task_id, "tasks: runtime guard hit — stopping the worker");
-            if !self.demoted() {
-                let event = add_event(
-                    pool,
-                    &self.task_id,
-                    "runtime_guard",
-                    &format!("stopped after {} h (tasks.max_runtime_hours)", self.limit_hours),
-                )
-                .await;
-                if let Err(e) = event {
-                    if !(is_read_only(&e) && self.demoted()) {
-                        return Err(e);
-                    }
-                }
-            }
-            return Ok(Some(Outcome::Failed(format!(
-                "stopped by the {} h runtime limit",
-                self.limit_hours
-            ))));
+            add_event(pool, &self.task_id, "runtime_guard", &format!(
+                "stopped after {} h (tasks.max_runtime_hours)", self.limit_hours
+            )).await?;
+            return Ok(Some(Outcome::Failed(format!("stopped by the {} h runtime limit", self.limit_hours))));
         }
         if self.last_beat.elapsed() >= HEARTBEAT_EVERY {
             self.last_beat = Instant::now();
-            if !self.demoted() {
-                if let Err(e) = heartbeat(pool, &self.task_id, self.pid).await {
-                    if !(is_read_only(&e) && self.demoted()) {
-                        return Err(e);
-                    }
-                }
-            }
-            if let Some((ws, record)) = self.owned.as_mut() {
-                record.task.heartbeat_at = Some(crate::timestamp::now());
-                record.save(ws)?;
-            }
+            heartbeat(pool, &self.task_id, self.pid).await?;
         }
         Ok(None)
     }
 }
 
-/// Side records in the shared ledger are skipped after a worker has lost
-/// write admission. Transcript processing and its terminal result continue.
-async fn worker_write<T>(
-    supervisor: Option<&Supervisor>,
-    write: impl std::future::Future<Output = Result<T>>,
-) -> Result<()> {
-    let demoted = || supervisor.is_some_and(Supervisor::demoted);
-    if demoted() {
-        return Ok(());
-    }
-    match write.await {
-        Err(e) if is_read_only(&e) && demoted() => Ok(()),
-        other => other.map(|_| ()),
-    }
-}
-
-fn is_read_only(error: &anyhow::Error) -> bool {
-    error.chain().any(|e| {
-        matches!(e.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db)) if
-            db.code().and_then(|n| n.parse::<i32>().ok()).is_some_and(|n| n & 0xff == 8))
-    })
-}
-
-/// The session posture of a task worker: the worker prompt, the worker and
-/// profile denylists on top of the Settings posture, and the worker markers
-/// in the `claude` start environment (`NUCLEUS_SESSION=worker`,
-/// `NUCLEUS_TASK_WORKER=<id>`) that the process-tree caller checks read. A
-/// local worker and a node daemon (ADR-047) build it with this one function,
-/// so a remote session has exactly the posture of a local one.
-///
-/// `remote_node`: the node daemon's name when it runs the session for the
-/// control plane; the worker is told it is not on the control plane.
-pub fn worker_profile(
+/// The session posture of a local task worker.
+fn worker_profile(
     settings: &Settings,
     workspace_root: &Path,
     workdir: &Path,
     task_id: &str,
     profile: WorkerProfile,
-    remote_node: Option<&str>,
 ) -> SessionProfile {
     let ctx = ProfileContext {
         workspace_root: workdir,
@@ -1866,90 +1549,15 @@ pub fn worker_profile(
     };
     let mut denied = worker_denylist();
     denied.extend(profile.disallowed_tools());
-    let remote = match remote_node {
-        Some(n) => format!("{REMOTE_WORKER_NOTE}{n}.\n"),
-        None => String::new(),
-    };
-    let mut p = SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!("{}{remote}", worker_system_prompt(profile, None)))
+    let p = SessionProfile::one_shot_agentic(&ctx)
+        .system_prompt(worker_system_prompt(profile, None))
         .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task_id.to_string());
-    // Keep the worker's node identity in its process tree.
-    if let Some(n) = remote_node {
-        p = p.env(crate::proc_tree::ENV_NODE_WORKER, n.to_string());
-    }
-    // Claude Code's folder trust screen is confirmed only for a folder
-    // Nucleus created for its sessions (a run's clone, a profile's question
-    // folder); every other working folder fails the start at that screen.
     p.state_root(workspace_root)
-        .trust_folder(crate::runner::trust::TrustableFolder::of(settings, workspace_root, workdir))
         .extend_disallowed_tools(denied)
         .code_writes(profile == WorkerProfile::Code)
 }
-
-/// Told to a worker that a node daemon runs for the control plane.
-const REMOTE_WORKER_NOTE: &str = "\n\nThis session runs on a node, not on the control plane: \
-the control plane's databases (reminders, tasks, WhatsApp, work items) and the vault are not \
-here, and a write to this machine's copies is lost. Do not schedule reminders or write notes; \
-put what the operator should keep in your final message. Node: ";
-
-/// A digest of the worker posture `profile` gets from these settings: the
-/// permission mode, the denied and allowed tools, the tool switch and the
-/// system prompt (without the remote note). The control plane sends it with
-/// a remote start; a node whose digest differs refuses (review L5).
-pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
-    use sha2::{Digest, Sha256};
-    let probe = "0".repeat(32);
-    let ws = Path::new("/");
-    let p = worker_profile(settings, ws, ws, &probe, profile, None);
-    let spawn = p.spawn_options();
-    let mut denied = spawn.disallowed_tools.clone();
-    denied.sort();
-    denied.dedup();
-    let mut allowed = spawn.allowed_tools.clone();
-    allowed.sort();
-    allowed.dedup();
-    let text = format!(
-        "posture-v1\n{:?}\n{}\n{}\n{}\n{}",
-        spawn.permission_mode,
-        denied.join("\u{1f}"),
-        allowed.join("\u{1f}"),
-        spawn.no_tools,
-        spawn.append_system_prompt.as_deref().unwrap_or_default()
-    );
-    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// A run task records the runner and model chosen at dispatch in its links
-/// (ADR-049 C2, `crate::models`): its session starts with exactly those. A
-/// task that records a runner this build cannot run is refused with the
-/// named reason, never started on another runner. Other tasks keep
-/// `profile`.
-async fn with_recorded_choice(pool: &SqlitePool, task_id: &str, profile: SessionProfile) -> Result<SessionProfile> {
-    let links = choice_links(pool, task_id).await?;
-    Ok(match crate::models::recorded(&links)? {
-        Some((runner, model)) => profile.runner_and_model(runner, model).provider(links.iter().find(|(k,_)| k == crate::models::PROVIDER_LINK).map(|(_,v)|v.clone())),
-        None => profile,
-    })
-}
-
-/// The choice links of task `task_id`, read only for a pipeline task (the
-/// dispatcher's; review C2-03).
-async fn choice_links(pool: &SqlitePool, task_id: &str) -> Result<Vec<(String, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT l.rel, l.target FROM task_links l JOIN tasks t ON t.id = l.task_id
-          WHERE l.task_id = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND l.rel IN (?2, ?3, ?4, ?5)",
-    )
-    .bind(task_id)
-    .bind(crate::work::levels::LEVEL_LINK)
-    .bind(crate::models::RUNNER_LINK)
-    .bind(crate::models::MODEL_LINK)
-    .bind(crate::models::PROVIDER_LINK)
-    .fetch_all(pool)
-    .await?)
-}
-
 
 /// What a session start records in the task's row (review C2-08, M3): the
 /// runner, the model (`default` for the program's default), and whether
@@ -1963,16 +1571,13 @@ fn start_record(profile: &SessionProfile) -> (&'static str, String, bool) {
 /// record it once in `tasks.answered_model`; `Ok(None)` when the part names
 /// none yet. For a recorded choice (`requested`) another model ends the
 /// task at its start (review C2-01).
-async fn note_answered(pool: &SqlitePool, task_id: &str, chunk: &str, requested: Option<&str>, sup: Option<&Supervisor>) -> Result<Option<Option<Outcome>>> {
+async fn note_answered(pool: &SqlitePool, task_id: &str, chunk: &str, requested: Option<&str>) -> Result<Option<Option<Outcome>>> {
     let Some(m) = answered_model(chunk) else { return Ok(None) };
-    worker_write(sup, async {
         sqlx::query("UPDATE tasks SET answered_model = ?2 WHERE id = ?1 AND answered_model IS NULL")
             .bind(task_id)
             .bind(&m)
             .execute(pool)
             .await?;
-        anyhow::Ok(())
-    }).await?;
     Ok(Some(requested.filter(|r| !crate::models::answered_matches(r, &m)).map(|r| Outcome::Failed(crate::models::differs_text(r, &m)))))
 }
 
@@ -2012,19 +1617,18 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
-    let mut profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture, None);
-    profile = with_recorded_choice(pool, &task.id, profile).await?;
+    let profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture);
     let brief = worker_message(task);
-    // A runner without a window (ADR-049 C3): one ask, no transcript.
-    if !profile.spawn_options().runner.supports(crate::runner::Operation::Window) {
-        let runner = profile.spawn_options().runner;
+    let runner = profile.spawn_options().runner;
+    if !runner.supports(crate::runner::Operation::Window) {
         let mut profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
-        for (k, v) in if runner == crate::runner::RunnerId::Codex { crate::runner::codex::windowless_env(&settings.agents.codex_env, settings.swarm.enabled)? } else {Vec::new()} {
-            profile = profile.env(k, v);
+        if runner == crate::runner::RunnerId::Codex {
+            for (key, value) in crate::runner::codex::extra_env(&settings.agents.codex_env, |key| std::env::var(key).ok())? {
+                profile = profile.env(key, value);
+            }
         }
         return drive_windowless(workspace_root, pool, task, sup, profile, &brief).await;
     }
-
     // The runner this session starts with, recorded with the session
     // (review P9-06).
     let (runner, model, profile_recorded) = start_record(&profile);
@@ -2104,15 +1708,6 @@ pub fn run_group_record(workspace_root: &Path, task_id: &str) -> PathBuf {
 pub async fn end_task_group(pool: &SqlitePool, task_id: &str) -> usize {
     let line: Option<String> = sqlx::query_scalar("SELECT run_group FROM tasks WHERE id = ?1").bind(task_id).fetch_optional(pool).await.ok().flatten().flatten();
     line.as_deref().and_then(crate::sandbox::command::CommandRecord::from_line).map(|r| crate::sandbox::command::end_marked_stored(&r)).unwrap_or(0)
-}
-
-/// End the process group of task `task_id`'s windowless run on a node from
-/// the node's own record file, and remove the record (ADR-049 C3).
-pub fn end_run_group(workspace_root: &Path, task_id: &str) -> usize {
-    let path = run_group_record(workspace_root, task_id);
-    let n = crate::sandbox::command::read_record(&path).map(|r| crate::sandbox::command::end_marked(&r)).unwrap_or(0);
-    let _ = std::fs::remove_file(&path);
-    n
 }
 
 /// The pinned program a windowless runner starts (ADR-049 C3, ruling
@@ -2276,6 +1871,7 @@ pub fn program_dir_refusal(workspace_root: &Path, dir: &Path) -> Option<String> 
 /// (ADR-049 C3): a limit or login message of the program, from the closed
 /// lists of [`crate::runner::codex::ProgramStop`], is a named reason and
 /// never a result; a result is bounded and stored as text.
+#[cfg(test)]
 pub(crate) fn windowless_result(answer: Result<String>, model: Option<&str>) -> std::result::Result<String, String> {
     match windowless_outcome(answer, model) {
         Outcome::Done { text, .. } => Ok(text),
@@ -2349,9 +1945,7 @@ async fn drive_windowless(
     let (rs, private) = match if profile.spawn_options().runner == crate::runner::RunnerId::OpenCode {
         crate::runner::opencode::sandbox(profile.spawn_options())
     } else {
-        let (swarm, _, _) = crate::config::load_swarm(workspace_root)?;
-        let use_login = !swarm.enabled || !profile.spawn_options().env.iter().any(|(key, _)| crate::runner::codex::provider_key(key));
-        runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only, use_login)
+        runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only, true)
     } {
         Ok(x) => x,
         Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
@@ -2373,7 +1967,7 @@ async fn drive_windowless(
         let _ = session.close().await;
         return Err(e.into());
     }
-    worker_write(Some(sup), add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input"))).await?;
+    add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input")).await?;
     let max_wait = sup.limit.saturating_sub(sup.started.elapsed()).max(Duration::from_secs(1));
     let opts = crate::claude_session::AskOptions { max_wait, quiescent_window: Duration::from_secs(0), await_turn_complete: true };
     let outcome = {
@@ -2415,502 +2009,6 @@ fn failure_text(e: &anyhow::Error) -> String {
     }
 }
 
-
-// ── nodes (ADR-047) ─────────────────────────────────────────────────────
-
-/// How long a remote worker tolerates a node that does not answer before
-/// the task fails.
-const REMOTE_UNREACHABLE_LIMIT: Duration = Duration::from_secs(120);
-/// How often a remote worker reads the node's transcript.
-const REMOTE_POLL: Duration = Duration::from_secs(1);
-
-/// Decide where a claimed task runs and record it. `None`: this machine.
-///
-/// With `[nodes] enabled = false` every task runs here and nothing is
-/// recorded; a pinned task or one with requirements other than the control
-/// plane's fails (it was created while nodes were on). A task with a
-/// working directory runs here, where that directory is, and only if this
-/// machine meets its requirements. A task with no requirement and no pin
-/// runs here, on the control plane (review H1: a task never leaves the
-/// control plane unless it opts in), and so does one that needs only the
-/// control plane (`needs:db`, `needs:vault`). Otherwise the reports of this
-/// machine and of every configured peer that answers go to
-/// [`crate::node::placement::place`].
-async fn place_task(
-    settings: &Settings,
-    pool: &SqlitePool,
-    task: &Task,
-) -> Result<Option<crate::node::client::NodeClient>> {
-    let cfg = &settings.nodes;
-    // Clients are built only when placement can use them: a task that opts
-    // out of the control plane by a pin elsewhere or a requirement of its own.
-    let opts_out = task.host_pin.as_deref().is_some_and(|p| p != cfg.name)
-        || task
-            .requirements
-            .as_deref()
-            .and_then(|j| serde_json::from_str::<crate::node::placement::Requirements>(j).ok())
-            .is_some_and(|r| !r.only_control_plane());
-    let wants_peers = cfg.enabled && (task.workdir.is_none() || remote_workdir(cfg, task)) && !cfg.peers.is_empty() && opts_out;
-    let clients = if wants_peers { crate::node::client::clients(settings) } else { Ok(Vec::new()) };
-    place_with(cfg, pool, task, clients).await
-}
-
-/// The task's working directory is a folder on another node: it has a
-/// working directory and a pin to a node that is not this machine
-/// (ADR-049 §3.2: an item's clone made on that node).
-pub fn remote_workdir(cfg: &crate::config::NodesConfig, task: &Task) -> bool {
-    task.workdir.is_some() && task.host_pin.as_deref().is_some_and(|p| p != cfg.name)
-}
-
-/// This machine's report as the control plane for the work pipeline's
-/// placement of an item (ADR-049 P8): the tasks queued or running here count
-/// as used session slots.
-pub async fn control_plane_report(cfg: &crate::config::NodesConfig, pool: &SqlitePool) -> Result<crate::node::capabilities::Capabilities> {
-    let here_tasks: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('queued', 'running') AND (host IS NULL OR host = ?1)")
-            .bind(&cfg.name)
-            .fetch_one(pool)
-            .await?;
-    let cfg = cfg.clone();
-    let mut here = tokio::task::spawn_blocking(move || crate::node::capabilities::detect(&cfg, here_tasks as u32)).await?;
-    here.control_plane = true;
-    here.vault = true;
-    Ok(here)
-}
-
-/// Tasks queued or running on `node` (placement counts them as used slots
-/// besides the sessions the node reports).
-pub async fn tasks_on_node(pool: &SqlitePool, node: &str) -> Result<u32> {
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('queued', 'running') AND host = ?1")
-        .bind(node)
-        .fetch_one(pool)
-        .await?;
-    Ok(n as u32)
-}
-
-/// A queued task pinned to `node` whose working folder is on that node
-/// (ADR-049 P8): record `node` as its host before it starts, so the signer
-/// broker can bind the node requests that make its folder to it, and set
-/// the folder once the node has reserved it. Only while the task is queued
-/// and pinned to that node.
-pub async fn set_queued_remote(pool: &SqlitePool, id: &str, node: &str, workdir: Option<&Path>) -> Result<bool> {
-    if let Some(w) = workdir {
-        if !w.is_absolute() || w.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            bail!("the task's working directory {} is not an absolute path without ..", w.display());
-        }
-    }
-    let done = sqlx::query(
-        "UPDATE tasks SET host = ?2, workdir = COALESCE(?3, workdir), heartbeat_at = ?4
-          WHERE id = ?1 AND status = 'queued' AND host_pin = ?2",
-    )
-    .bind(id)
-    .bind(node)
-    .bind(workdir.map(|w| w.to_string_lossy().into_owned()))
-    .bind(crate::timestamp::now())
-    .execute(pool)
-    .await?
-    .rows_affected()
-        == 1;
-    Ok(done)
-}
-
-/// Keep a queued task from being swept as interrupted while its folder is
-/// prepared on a node (the sweep reads `heartbeat_at`).
-pub async fn touch_queued(pool: &SqlitePool, id: &str) -> Result<()> {
-    sqlx::query("UPDATE tasks SET heartbeat_at = ?2 WHERE id = ?1 AND status = 'queued'")
-        .bind(id)
-        .bind(crate::timestamp::now())
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// This machine's report, as the control plane: it alone holds the
-/// databases and (until the §5 sync gate) a current vault.
-async fn local_report(cfg: &crate::config::NodesConfig, pool: &SqlitePool, task: &Task) -> Result<crate::node::capabilities::Capabilities> {
-    let running_here: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND id != ?1 AND (host IS NULL OR host = ?2)",
-    )
-    .bind(&task.id)
-    .bind(&cfg.name)
-    .fetch_one(pool)
-    .await?;
-    let cfg = cfg.clone();
-    let mut here =
-        tokio::task::spawn_blocking(move || crate::node::capabilities::detect(&cfg, running_here as u32)).await?;
-    here.control_plane = true;
-    here.vault = true;
-    Ok(here)
-}
-
-/// [`place_task`] with the peer clients given (tests pass clients of a
-/// daemon on 127.0.0.1 with a fake tailnet identity).
-async fn place_with(
-    cfg: &crate::config::NodesConfig,
-    pool: &SqlitePool,
-    task: &Task,
-    clients: Result<Vec<crate::node::client::NodeClient>>,
-) -> Result<Option<crate::node::client::NodeClient>> {
-    use crate::node::placement::{self, Requirements};
-    let reqs: Requirements = match task.requirements.as_deref() {
-        Some(j) => serde_json::from_str(j).context("the task's stored requirements")?,
-        None => Requirements::default(),
-    };
-    if !cfg.enabled {
-        // This machine is the control plane: needs:db / needs:vault are met.
-        if task.host_pin.is_some() || !reqs.only_control_plane() {
-            bail!("the task is pinned to a node or has requirements, but [nodes] enabled is false in nucleus.toml");
-        }
-        return Ok(None);
-    }
-    let local = cfg.name.clone();
-    let pin = task.host_pin.as_deref();
-    // A working directory on another node: the task runs there or not at
-    // all (the general path below with the pin; a pin never falls back to
-    // another machine).
-    if task.workdir.is_some() && !remote_workdir(cfg, task) {
-        // Its requirements still hold (review L4): this machine must meet them.
-        if !reqs.is_empty() {
-            let missing = reqs.missing(&local_report(cfg, pool, task).await?);
-            if !missing.is_empty() {
-                bail!(
-                    "the task's working directory is on this machine ({local}), which lacks: {}",
-                    missing.join(", ")
-                );
-            }
-        }
-        record_host(pool, task, &local, "its working directory is on this machine").await?;
-        return Ok(None);
-    }
-    if pin.is_none_or(|p| p == local) && reqs.only_control_plane() {
-        let reason = if pin.is_some() {
-            "pinned to the control plane"
-        } else if reqs.is_empty() {
-            "no requirement and no pin: the control plane (ADR-047 default)"
-        } else {
-            "it needs the control plane's databases or vault"
-        };
-        record_host(pool, task, &local, reason).await?;
-        return Ok(None);
-    }
-    let mut candidates = vec![local_report(cfg, pool, task).await?];
-    let mut unreachable: Vec<String> = Vec::new();
-    let peers: Vec<_> = cfg.peers.iter().filter(|p| p.name != local).map(|p| p.name.clone()).collect();
-    let clients = match clients {
-        Ok(c) => c.into_iter().filter(|c| c.node() != local).collect::<Vec<_>>(),
-        Err(e) => {
-            tracing::warn!(err = %format!("{e:#}"), "tasks: node clients unavailable; placing on this machine only");
-            add_event(pool, &task.id, "placement", &format!("node clients unavailable: {e:#}")).await?;
-            unreachable.extend(peers);
-            Vec::new()
-        }
-    };
-    let reports = futures::future::join_all(clients.iter().map(|c| c.capabilities())).await;
-    for (c, r) in clients.iter().zip(reports) {
-        match r {
-            // ADR-049 §6 step 2: only a node of this instance's kind (test or
-            // live) is a candidate.
-            Ok(caps) if crate::node::client::check_same_instance(c.node(), cfg.test_instance, &caps).is_err() => {
-                let e = crate::node::client::check_same_instance(c.node(), cfg.test_instance, &caps).unwrap_err();
-                tracing::warn!(node = c.node(), err = %format!("{e:#}"), "tasks: node of the other instance kind is not used");
-                add_event(pool, &task.id, "placement", &format!("{e:#}")).await?;
-                unreachable.push(c.node().to_string());
-            }
-            Ok(caps) => candidates.push(caps),
-            Err(e) => {
-                tracing::warn!(node = c.node(), err = %format!("{e:#}"), "tasks: node did not answer");
-                unreachable.push(c.node().to_string());
-            }
-        }
-    }
-    let chosen = placement::place(&reqs, &candidates, pin, &unreachable)?;
-    if chosen.node == local {
-        record_host(pool, task, &local, &chosen.reason).await?;
-        return Ok(None);
-    }
-    // Never a silent run here (review L4): the chosen node must have a client.
-    let Some(client) = clients.iter().find(|c| c.node() == chosen.node) else {
-        bail!("node {} was chosen but this machine has no client for it", chosen.node);
-    };
-    record_host(pool, task, &chosen.node, &chosen.reason).await?;
-    Ok(Some(client.for_task(&task.id)))
-}
-
-async fn record_host(pool: &SqlitePool, task: &Task, node: &str, reason: &str) -> Result<()> {
-    sqlx::query("UPDATE tasks SET host = ?2 WHERE id = ?1 AND status = 'running'")
-        .bind(&task.id)
-        .bind(node)
-        .execute(pool)
-        .await?;
-    add_event(pool, &task.id, "placed", &format!("runs on {node}: {reason}")).await
-}
-
-/// Close the node sessions of tasks the sweep interrupted (review L9): the
-/// local window cleanup cannot reach a window on another machine, and the
-/// node would otherwise keep it until its orphan reaper fires.
-pub async fn close_remote_sessions(settings: &Settings, tasks: &[Task]) {
-    let remote: Vec<&Task> = tasks
-        .iter()
-        .filter(|t| t.session_id.is_some() && t.host.as_deref().is_some_and(|h| h != settings.nodes.name))
-        .collect();
-    if remote.is_empty() || !settings.nodes.enabled {
-        return;
-    }
-    match crate::node::client::clients(settings) {
-        Ok(clients) => {
-            close_remote_with(&clients, &remote).await;
-        }
-        Err(e) => tracing::warn!(err = %format!("{e:#}"), "tasks: cannot close remote sessions of interrupted tasks"),
-    }
-}
-
-/// [`close_remote_sessions`] with the clients given. Returns how many closed.
-async fn close_remote_with(clients: &[crate::node::client::NodeClient], tasks: &[&Task]) -> usize {
-    let mut closed = 0;
-    for t in tasks {
-        let (Some(host), Some(sid)) = (t.host.as_deref(), t.session_id.as_deref()) else { continue };
-        let Some(c) = clients.iter().find(|c| c.node() == host) else { continue };
-        match tokio::time::timeout(Duration::from_secs(20), c.for_task(&t.id).close(sid)).await {
-            Ok(Ok(())) => closed += 1,
-            Ok(Err(e)) => tracing::warn!(task = t.short_id(), err = %format!("{e:#}"), "tasks: closing a remote session failed"),
-            Err(_) => tracing::warn!(task = t.short_id(), "tasks: closing a remote session timed out"),
-        }
-    }
-    closed
-}
-
-/// Run the task in a worker session on another node: the node starts it
-/// with the same posture as [`drive_session`], the brief is typed through
-/// the node, and its transcript comes back here, into
-/// `memory/logs/tasks/<id>.transcript.jsonl`, which the task records as its
-/// transcript.
-async fn drive_remote(
-    workspace_root: &Path,
-    pool: &SqlitePool,
-    task: &Task,
-    sup: &mut Supervisor,
-    client: &crate::node::client::NodeClient,
-    posture: String,
-) -> Result<Outcome> {
-    let node = client.node().to_string();
-    let copy = workspace_root.join("memory/logs/tasks").join(format!("{}.transcript.jsonl", task.id));
-    if let Some(dir) = copy.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let brief = worker_message(task);
-    // The recorded choice goes to the node (ADR-049 C3): it starts exactly
-    // it or refuses with `task-choice-on-node:`. Placement sends a
-    // non-default choice only to a node that reports its runner.
-    let links = choice_links(pool, &task.id).await?;
-    let (runner, model) = match crate::models::recorded(&links)? {
-        Some((r, m)) => (Some(r), m),
-        None => (None, None),
-    };
-    let windowless = runner.is_some_and(|r| !r.supports(crate::runner::Operation::Window));
-    // A task with a working directory reaches a node only when that folder
-    // is on the node (`remote_workdir`); the node checks it against its
-    // `[nodes] workdir_roots`.
-    let req = crate::node::SpawnWorker {
-        task_id: task.id.clone(),
-        profile: task.profile.clone(),
-        workdir: task.workdir.clone(),
-        posture,
-        runner: runner.map(|r| r.as_str().to_string()),
-        model: model.clone(),
-        provider: links.iter().find(|(k,_)|k==crate::models::PROVIDER_LINK).map(|(_,v)|v.clone()),
-    };
-    let adoption = sup.owned.as_ref().map(|_| crate::node::AdoptionTask::from(task));
-    let setup = async {
-        let s = client.spawn_worker_with_adoption(&req, adoption).await?;
-        let recorded = sqlx::query(
-            "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4 WHERE id = ?1",
-        )
-        .bind(&task.id)
-        .bind(&s.session_id)
-        .bind(format!("{node}:{}", s.tmux_target))
-        .bind(copy.to_string_lossy().to_string())
-        .execute(pool)
-        .await;
-        if let Err(e) = recorded {
-            let _ = client.close(&s.session_id).await;
-            return Err(anyhow::Error::from(e));
-        }
-        match client.submit(&s.session_id, &brief).await {
-            Ok(offset) => Ok((s.session_id, offset)),
-            Err(e) => {
-                let _ = client.close(&s.session_id).await;
-                Err(e)
-            }
-        }
-    };
-    tokio::pin!(setup);
-    let (sid, offset) = loop {
-        tokio::select! {
-            r = &mut setup => match r {
-                Ok(v) => break v,
-                // The node refused the recorded choice (ADR-049 C3): its
-                // code-owned reason, from where it starts, so the pipeline
-                // reads it as not an attempt.
-                Err(e) => {
-                    let t = format!("{e:#}");
-                    if let Some(i) = t.find(crate::models::CHOICE_ON_NODE) {
-                        return Ok(Outcome::Failed(clip(&t[i..], 600)));
-                    }
-                    return Err(e);
-                }
-            },
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                // A session the node started before the setup was dropped
-                // is closed by the node once nobody reads it.
-                if let Some(o) = sup.check(pool).await? {
-                    return Ok(o);
-                }
-            }
-        }
-    };
-    add_event(pool, &task.id, "progress", &format!("worker session {sid} started on node {node}")).await?;
-    if let Some(r) = runner {
-        let _ = sqlx::query("UPDATE tasks SET runner = ?2, model = ?3 WHERE id = ?1")
-            .bind(&task.id)
-            .bind(r.as_str())
-            .bind(model.as_deref().unwrap_or(crate::models::DEFAULT_MODEL))
-            .execute(pool)
-            .await;
-    }
-    let result = if windowless {
-        follow_remote_windowless(pool, sup, client, &sid).await
-    } else {
-        follow_remote(pool, task, sup, client, &sid, offset, &copy).await
-    };
-    if let Err(e) = client.close(&sid).await {
-        tracing::warn!(node = %node, session = %sid, err = %format!("{e:#}"), "tasks: closing the remote session failed");
-    }
-    result
-}
-
-/// Follow a windowless run on a node (ADR-049 C3): its state every
-/// [`REMOTE_POLL`] until it is done or failed; cancel and the runtime limit
-/// close the session, which ends the run's process group on the node. A
-/// node that does not answer for [`REMOTE_UNREACHABLE_LIMIT`] fails the task.
-async fn follow_remote_windowless(
-    pool: &SqlitePool,
-    sup: &mut Supervisor,
-    client: &crate::node::client::NodeClient,
-    sid: &str,
-) -> Result<Outcome> {
-    let mut failing_since: Option<Instant> = None;
-    loop {
-        match client.run_result(sid).await {
-            Ok(r) => {
-                failing_since = None;
-                match r.state.as_str() {
-                    "done" => return Ok(Outcome::Done { text: r.text.unwrap_or_default() }),
-                    "failed" => return Ok(Outcome::Failed(r.text.unwrap_or_else(|| "task-runner-failed: the node gave no reason".into()))),
-                    _ => {}
-                }
-            }
-            Err(e) => {
-                let since = *failing_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > REMOTE_UNREACHABLE_LIMIT {
-                    return Ok(Outcome::Failed(format!("the node stopped answering for the run: {e:#}")));
-                }
-            }
-        }
-        if let Some(o) = sup.check(pool).await? {
-            return Ok(match o {
-                Outcome::Failed(why) => Outcome::Failed(format!("task-runner-time-limit: {why}")),
-                other => other,
-            });
-        }
-
-        tokio::time::sleep(REMOTE_POLL).await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn follow_remote(
-    pool: &SqlitePool,
-    task: &Task,
-    sup: &mut Supervisor,
-    client: &crate::node::client::NodeClient,
-    sid: &str,
-    mut offset: u64,
-    copy: &Path,
-) -> Result<Outcome> {
-    use tokio::io::AsyncWriteExt;
-    // Owner-only, like the transcripts it copies (review L8).
-    let mut out = tokio::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(copy).await?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-    let mut tracker = TurnTracker::new();
-    let mut turns = Turns::new();
-    // A recorded model's first-turn "model unavailable" (review C2F-01).
-    turns.recorded = match crate::models::recorded(&choice_links(pool, &task.id).await?)? {
-        Some((_, m)) => Some(m.unwrap_or_else(|| crate::models::DEFAULT_MODEL.into())),
-        None => None,
-    };
-    let mut failing_since: Option<Instant> = None;
-    loop {
-        match client.transcript(sid, offset).await {
-            Ok(c) => {
-                failing_since = None;
-                if c.replaced {
-                    return Ok(Outcome::Failed(format!(
-                        "the session transcript on node {} was truncated or replaced while the task ran",
-                        client.node()
-                    )));
-                }
-                if !c.chunk.is_empty() {
-                    out.write_all(c.chunk.as_bytes()).await?;
-                    out.flush().await?;
-                    offset = c.end;
-                    for ev in tracker.feed(&c.chunk) {
-                        if let Some(o) = turns.on(pool, task, ev, sup).await? {
-                            return Ok(o);
-                        }
-                    }
-                }
-                if !c.alive && c.chunk.is_empty() {
-                    return Ok(Outcome::Failed(format!("the worker session window on node {} closed", client.node())));
-                }
-            }
-            Err(e) => {
-                let since = *failing_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > REMOTE_UNREACHABLE_LIMIT {
-                    return Ok(Outcome::Failed(format!(
-                        "node {} did not answer for {} s: {e:#}",
-                        client.node(),
-                        REMOTE_UNREACHABLE_LIMIT.as_secs()
-                    )));
-                }
-            }
-        }
-        if let Some(o) = sup.check(pool).await? {
-            return Ok(o);
-        }
-        tokio::time::sleep(REMOTE_POLL).await;
-    }
-}
-
-struct Turns {
-    /// The recorded model of a run task's choice (review C2F-01): a "model
-    /// unavailable" reply then ends the task with `task-model-unavailable`.
-    recorded: Option<String>,
-}
-
-impl Turns {
-    fn new() -> Self {
-        Self { recorded: None }
-    }
-
-    /// One transcript event. `Some(outcome)` ends the task.
-    async fn on(&mut self, pool: &SqlitePool, task: &Task, ev: TrackEvent, sup: &Supervisor) -> Result<Option<Outcome>> {
-        on_event(pool, task, ev, self.recorded.as_deref(), Some(sup)).await
-    }
-}
-
 async fn follow(
     pool: &SqlitePool,
     task: &Task,
@@ -2923,8 +2021,6 @@ async fn follow(
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
-    let mut turns = Turns::new();
-    turns.recorded = requested.map(str::to_string);
     let mut answered = false;
     loop {
         // Read what the session appended.
@@ -2932,7 +2028,7 @@ async fn follow(
             Read::Data(chunk, end) => {
                 offset = end;
                 if !answered {
-                    if let Some(ended) = note_answered(pool, &task.id, &chunk, requested, Some(sup)).await? {
+                    if let Some(ended) = note_answered(pool, &task.id, &chunk, requested).await? {
                         answered = true;
                         if let Some(o) = ended {
                             return Ok(o);
@@ -2940,7 +2036,7 @@ async fn follow(
                     }
                 }
                 for ev in tracker.feed(&chunk) {
-                    if let Some(o) = turns.on(pool, task, ev, sup).await? {
+                    if let Some(o) = on_event(pool, task, ev, requested).await? {
                         return Ok(o);
                     }
                 }
@@ -2969,23 +2065,23 @@ async fn follow(
 }
 
 /// `recorded`: the recorded model of a run task's choice (review C2F-01).
-async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent, recorded: Option<&str>, sup: Option<&Supervisor>) -> Result<Option<Outcome>> {
+async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent, recorded: Option<&str>) -> Result<Option<Outcome>> {
     match ev {
         TrackEvent::Progress { text } => {
-            worker_write(sup, add_event(pool, &task.id, "progress", &clip(&text, 2_000))).await?;
+            add_event(pool, &task.id, "progress", &clip(&text, 2_000)).await?;
         }
         TrackEvent::BgStarted { id, .. } => {
-            worker_write(sup, add_event(pool, &task.id, "background", &format!("background command {id} started"))).await?;
+            add_event(pool, &task.id, "background", &format!("background command {id} started")).await?;
         }
         TrackEvent::BgNeverStarted { id } => {
-            worker_write(sup, add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started"))).await?;
+            add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started")).await?;
         }
         TrackEvent::TurnEnd { final_text, pending_bg, .. } if pending_bg > 0 => {
             // The model ended its turn while background work runs; the next
             // turn continues the task.
             let note = final_text.unwrap_or_default();
             let msg = format!("waiting for {pending_bg} background command(s). {}", clip(&note, 1_500));
-            worker_write(sup, add_event(pool, &task.id, "progress", &msg)).await?;
+            add_event(pool, &task.id, "progress", &msg).await?;
         }
         TrackEvent::TurnEnd { final_text, .. } => {
             let Some(text) = final_text else {
@@ -3249,12 +2345,6 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
                 .execute(&mut *tx)
                 .await?;
                 add_event_on(&mut tx, &t.id, "digest_requested", note).await?;
-            }
-            // Package S3: the delivery waited at the send gate: the claim is
-            // released, nothing counts as a failure, a later sweep delivers.
-            Err(e) if crate::swarm::gate::waits(e).is_some() => {
-                sqlx::query("UPDATE tasks SET delivery_claimed_at = NULL WHERE id = ?1").bind(&t.id).execute(&mut *tx).await?;
-                add_event_on(&mut tx, &t.id, "delivery_waits", &format!("{e:#}")).await?;
             }
             Err(e) => {
                 tracing::warn!(task = t.short_id(), err = %format!("{e:#}"), "tasks: delivery failed");
@@ -3541,7 +2631,7 @@ async fn note_given_up_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg:
     let tasks: Vec<Task> = sqlx::query_as(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks
           WHERE delivery_failed_at IS NOT NULL AND delivery_noted_at IS NULL AND delivered_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM swarm_object_transfers j WHERE j.head = tasks.id AND j.completed_at IS NULL)"
+           "
     ))
     .fetch_all(pool)
     .await?;
@@ -3673,12 +2763,6 @@ where
             .await?;
             Ok(id)
         }
-        // Package S3: the send waited at the send gate and was not
-        // attempted: the attempt is not counted.
-        Err(e) if crate::swarm::gate::waits(&e).is_some() => {
-            sqlx::query("UPDATE task_outbox SET attempts = MAX(attempts - 1, 0) WHERE key = ?1").bind(key).execute(pool).await?;
-            Err(e)
-        }
         Err(e) if crate::discord_sdk::not_sent(&e) => {
             sqlx::query("UPDATE task_outbox SET last_error = ?2 WHERE key = ?1")
                 .bind(key)
@@ -3722,31 +2806,6 @@ struct WhatsappResultPlan {
     sender: String,
 }
 
-async fn stage_whatsapp_result(
-    pool: &SqlitePool,
-    task: &str,
-    key: &str,
-    plan: &WhatsappResultPlan,
-) -> Result<WhatsappResultPlan> {
-    // Stage the result in the task's own durable outbox with its intent.
-    // The WhatsApp transport queue is a separate, independently cloned DB.
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let changed = sqlx::query(
-        "INSERT OR IGNORE INTO task_outbox (key, task_id, channel, body, status, created_at)
-         VALUES (?1, ?2, 'whatsapp-dm', ?3, 'pending', ?4)",
-    )
-    .bind(key).bind(task).bind(serde_json::to_string(plan)?).bind(crate::timestamp::now())
-    .execute(&mut *tx).await?.rows_affected();
-    if changed != 0 {
-        add_event_on(&mut tx, task, "delivery_intent", "the WhatsApp result is staged for the bot's queue").await?;
-    }
-    let stored: String = sqlx::query_scalar("SELECT body FROM task_outbox WHERE key=?1 AND task_id=?2 AND channel='whatsapp-dm'")
-        .bind(key).bind(task).fetch_one(&mut *tx).await?;
-    let plan = serde_json::from_str(&stored).context("reading the staged WhatsApp result")?;
-    tx.commit().await?;
-    Ok(plan)
-}
-
 async fn deliver_inner(
     workspace_root: &Path,
     pool: &SqlitePool,
@@ -3769,30 +2828,21 @@ async fn deliver_inner(
                 digest_request_body(t, public_url.as_deref())
             };
             let plan = WhatsappResultPlan { chat, body, sender };
-            let staged = if crate::config::load_swarm(workspace_root)?.0.enabled {
-                stage_whatsapp_result(pool, &t.id, &format!("{key}:whatsapp:r{redrives}"), &plan).await?
-            } else {
-                plan
-            };
             let wa = crate::whatsapp_queue::open(workspace_root).await?;
-            let _permit = crate::swarm::gate::act(workspace_root, &crate::swarm::gate::Action {
-                kind: crate::swarm::gate::ActionKind::WhatsAppSend,
-                max: Duration::from_secs(10),
-            })?;
             let res = if redrives > 0 {
                 // The earlier message failed without leaving the machine.
                 // Its notice has a new code-owned key.
                 let key = format!("{key}:message:r{redrives}");
-                crate::whatsapp_queue::enqueue_text_once(&wa, &staged.chat, &staged.body, &staged.sender, &key)
+                crate::whatsapp_queue::enqueue_text_once(&wa, &plan.chat, &plan.body, &plan.sender, &key)
                     .await
                     .map(|q| Delivered::Queued { outbound_id: q, note: format!("whatsapp outbound #{q} (notice)") })
             } else {
                 crate::whatsapp_queue::enqueue_reply_request(
                     &wa,
-                    &staged.chat,
-                    &staged.sender,
-                    &staged.body,
-                    &staged.sender,
+                    &plan.chat,
+                    &plan.sender,
+                    &plan.body,
+                    &plan.sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
                 )
@@ -3867,104 +2917,6 @@ mod tests {
         TasksConfig { tmux_session: "nucleus-test-tasks-unit".into(), ..TasksConfig::default() }
     }
 
-    /// ADR-049 C2: the runner and model recorded in a task's links at
-    /// dispatch reach the session start exactly; a task with only a level
-    /// link (from before the table) starts as before; a task without links
-    /// keeps its profile; a recorded runner this build cannot run is refused
-    /// with the named reason and nothing is started on another runner.
-    #[tokio::test]
-    async fn the_recorded_choice_reaches_the_session_start_and_an_unrunnable_runner_is_refused() {
-        let (_d, pool) = temp_pool().await;
-        let mk = |links: Vec<(&str, &str)>| NewTask {
-            kind: "work-build".into(),
-            title: "t".into(),
-            brief: "b".into(),
-            origin: "pipeline".into(),
-            origin_ref: None,
-            parent_id: None,
-            requested_by: "pipeline".into(),
-            links: links.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
-            workdir: None,
-            profile: WorkerProfile::Code,
-            agent: None,
-            host_pin: None,
-            requirements: Default::default(),
-        };
-        use crate::models::{MODEL_LINK, RUNNER_LINK};
-        use crate::work::levels::LEVEL_LINK;
-        let links = |l: Vec<(&str, &str)>| l.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-        let chosen = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "model-of-hard")])).await.unwrap();
-        let default = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "simple"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "default")])).await.unwrap();
-        let level_only = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard")])).await.unwrap();
-        let without = create(&pool, mk(vec![]), &Scope::Operator).await.unwrap();
-        let unknown = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "a-runner-of-a-later-build"), (MODEL_LINK, "m")])).await.unwrap();
-        let no_tasks = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "codex"), (MODEL_LINK, "m")])).await.unwrap();
-        let ws = std::path::PathBuf::from("/tmp/ws");
-        let claude = crate::config::ClaudeConfig {
-            binary: "claude".into(),
-            permission_mode: "auto".into(),
-            disallowed_tools: vec![],
-        };
-        let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        let start = |id: String| {
-            let pool = pool.clone();
-            let p = SessionProfile::one_shot_utility(&ctx);
-            async move { with_recorded_choice(&pool, &id, p).await.map(|p| p.into_parts().0) }
-        };
-        let s = start(chosen.id.clone()).await.unwrap();
-        assert_eq!((s.runner, s.model.as_deref()), (crate::runner::RunnerId::ClaudeCode, Some("model-of-hard")));
-        assert!(s.recorded_choice, "a recorded choice never falls back to another model (review C2-01)");
-        assert!(!start(without.id.clone()).await.unwrap().recorded_choice);
-        let s = start(default.id.clone()).await.unwrap();
-        assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
-        let s = start(level_only.id.clone()).await.unwrap();
-        assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
-        let s = start(without.id.clone()).await.unwrap();
-        assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
-        let Err(e) = start(unknown.id.clone()).await else { panic!("an unknown runner is refused") };
-        assert!(format!("{e:#}").starts_with("task-runner-unknown:"), "{e:#}");
-        // A runner without a window runs task sessions (ADR-049 C3).
-        let s = start(no_tasks.id.clone()).await.unwrap();
-        assert_eq!((s.runner, s.model.as_deref(), s.recorded_choice), (crate::runner::RunnerId::Codex, Some("m"), true));
-        assert_eq!(
-            answered_model("{\"type\":\"user\"}\n{\"type\":\"assistant\",\"message\":{\"model\":\"m-1\",\"content\":[]}}\n").as_deref(),
-            Some("m-1")
-        );
-        assert_eq!(answered_model("{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\"}}\n"), None);
-    }
-
-    /// Review C2-08 (M3, M4): the start records the recorded model; the
-    /// answered model is written once, and another model than the recorded
-    /// one ends the task with the named reason.
-    #[tokio::test]
-    async fn the_start_records_the_model_and_the_answer_is_checked_against_it() {
-        let (_d, pool) = temp_pool().await;
-        let mut nt = new_task("build");
-        nt.origin = "pipeline".into();
-        nt.requested_by = "pipeline".into();
-        let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "m-hard".to_string())];
-        let t = create_dispatched(&pool, nt, &choice).await.unwrap();
-        let ws = std::path::PathBuf::from("/tmp/ws");
-        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
-        let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        let p = with_recorded_choice(&pool, &t.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap();
-        assert_eq!(start_record(&p), ("claude-code", "m-hard".to_string(), true));
-        assert_eq!(start_record(&SessionProfile::one_shot_utility(&ctx)), ("claude-code", "default".to_string(), false));
-        let line = |m: &str| format!("{{\"type\":\"assistant\",\"message\":{{\"model\":\"{m}\",\"content\":[]}}}}\n");
-        assert!(note_answered(&pool, &t.id, "{\"type\":\"user\"}\n", Some("m-hard"), None).await.unwrap().is_none());
-        assert!(matches!(note_answered(&pool, &t.id, &line("m-hard"), Some("m-hard"), None).await.unwrap(), Some(None)));
-        let read = |pool: SqlitePool, id: String| async move {
-            sqlx::query_scalar::<_, Option<String>>("SELECT answered_model FROM tasks WHERE id = ?1").bind(id).fetch_one(&pool).await.unwrap()
-        };
-        assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"));
-        match note_answered(&pool, &t.id, &line("m-other"), Some("m-hard"), None).await.unwrap() {
-            Some(Some(Outcome::Failed(why))) => assert!(why.starts_with(crate::models::MODEL_DIFFERS), "{why}"),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"), "written once");
-        assert!(matches!(note_answered(&pool, &t.id, &line("m-other"), None, None).await.unwrap(), Some(None)), "no recorded choice: no check");
-    }
-
     // ── runners without a window (ADR-049 C3) ──
 
     /// A fake Codex on a pinned test path: records its pid, its arguments,
@@ -4012,225 +2964,6 @@ mod tests {
         std::fs::write(ws.join("nucleus.toml"), "[agents]\nwindowless_runners_on_macos = true\n").unwrap();
     }
 
-    async fn windowless_task(pool: &SqlitePool, dir: &Path, program: crate::runner::Program) -> (Task, SessionProfile) {
-        let mut nt = new_task("build");
-        nt.origin = "pipeline".into();
-        nt.requested_by = "pipeline".into();
-        nt.profile = WorkerProfile::Code;
-        let choice = vec![("runner".to_string(), "codex".to_string()), ("model".to_string(), "m-x".to_string())];
-        let t = create_dispatched(pool, nt, &choice).await.unwrap();
-        assert!(matches!(claim(pool, &t.id, std::process::id(), 5).await.unwrap(), Claim::Claimed));
-        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
-        let ctx = crate::session_profile::ProfileContext { workspace_root: dir, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        let p = with_recorded_choice(pool, &t.id, SessionProfile::one_shot_utility(&ctx).code_writes(true))
-            .await
-            .unwrap()
-            .program(program);
-        (get(pool, &t.id, &Scope::Operator).await.unwrap(), p)
-    }
-
-    #[cfg(target_os="macos")]
-    #[tokio::test]
-    async fn the_task_program_selector_refuses_the_third_runner_with_either_macos_setting() {
-        tokio::time::timeout(Duration::from_secs(60),async {
-            const CHILD: &str="NUCLEUS_C7_PLATFORM_TEST";
-            if std::env::var_os(CHILD).is_some() {
-                let mut settings=Settings::load().unwrap();
-                // A real canonical pin is valid, so deleting the platform
-                // guard returns a Program and makes this assertion fail.
-                assert!(crate::runner::opencode::pinned(&settings.agents).is_ok());
-                for allowed in [false,true] {
-                    settings.agents.windowless_runners_on_macos=allowed;
-                    let error=windowless_program(&settings,&settings.identity.workspace_root,crate::runner::RunnerId::OpenCode).await.unwrap_err();
-                    assert!(error.to_string().starts_with("task-runner-platform:"),"{error:#}");
-                }
-                return;
-            }
-            let(ws,work,_bin,opts)=crate::runner::opencode::tests::fixture("");
-            let pin=opts.program.as_ref().unwrap();
-            let mut config: toml::Value=toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
-            let agents=config.as_table_mut().unwrap().entry("agents")
-                .or_insert_with(||toml::Value::Table(Default::default())).as_table_mut().unwrap();
-            agents.insert("opencode_bin".into(),toml::Value::String(pin.path.to_str().unwrap().into()));
-            agents.insert("opencode_sha256".into(),toml::Value::String(pin.sha256.as_ref().unwrap().clone()));
-            std::fs::write(ws.path().join("nucleus.toml"),toml::to_string(&config).unwrap()).unwrap();
-            let home=ws.path().join("home");std::fs::create_dir(&home).unwrap();
-            let mut child=tokio::process::Command::new(std::env::current_exe().unwrap());
-            let output=child.args(["--exact","tasks::tests::the_task_program_selector_refuses_the_third_runner_with_either_macos_setting","--nocapture"])
-                .env_clear().env(CHILD,"1").env("HOME",home).env("PATH","/usr/bin:/bin")
-                .env("TMPDIR",std::env::temp_dir()).env("NUCLEUS_USER_NAME","fixture")
-                .env("NUCLEUS_WORKSPACE_ROOT",ws.path()).env("NUCLEUS_TIER2_DIR",work.path())
-                .current_dir(ws.path()).kill_on_drop(true).output().await.unwrap();
-            assert!(output.status.success(),"{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
-            assert!(!work.path().join("version-env").exists(),"no runner process was started");
-        }).await.unwrap();
-    }
-
-    #[cfg(target_os="linux")]
-    #[tokio::test]
-    async fn linux_third_runner_task_reaches_done_and_cleans_its_private_home() {
-        tokio::time::timeout(Duration::from_secs(45),async {
-            let (ws,work,_bin,opts)=crate::runner::opencode::tests::fixture(r#"printf '%s\n' '{"type":"text","part":{"text":"built it"}}'"#);
-            let db=open(ws.path()).await.unwrap();
-            let mut nt=new_task("build");nt.origin="pipeline".into();nt.requested_by="pipeline".into();nt.profile=WorkerProfile::Code;
-            let links=vec![("runner".into(),"opencode".into()),("model".into(),"model-x".into()),("provider".into(),"fictional".into()),("level".into(),"simple".into())];
-            let t=create_dispatched(&db,nt,&links).await.unwrap();
-            assert!(matches!(claim(&db,&t.id,std::process::id(),5).await.unwrap(),Claim::Claimed));
-            let t=get(&db,&t.id,&Scope::Operator).await.unwrap();
-            let claude=crate::config::ClaudeConfig {binary:"claude".into(),permission_mode:"auto".into(),disallowed_tools:vec![]};
-            let ctx=crate::session_profile::ProfileContext{workspace_root:work.path(),claude:&claude,tmux_session:"nucleus-test",agent_label:"test"};
-            let profile=with_recorded_choice(&db,&t.id,SessionProfile::one_shot_utility(&ctx).code_writes(true).state_root(ws.path())).await.unwrap().program(opts.program.unwrap());
-            let mut sup=Supervisor::new(&cfg(),&t.id,std::process::id());
-            let outcome=drive_windowless(ws.path(),&db,&t,&mut sup,profile,"brief").await.unwrap();
-            let Outcome::Done{text,..}=outcome else{panic!("{outcome:?}")};
-            assert_eq!(text,"built it");
-            assert!(finish(&db,&t.id,TaskStatus::Done,Some(&text),None).await.unwrap());
-            assert_eq!(get(&db,&t.id,&Scope::Operator).await.unwrap().status,TaskStatus::Done.as_str());
-            assert_eq!(std::fs::read_dir(ws.path().join(crate::sandbox::RUNNER_PRIVATE_DIR)).unwrap().count(),0);
-            db.close().await;
-        }).await.unwrap();
-    }
-
-    /// ADR-049 C3 and its fix round (review C3-03): a windowless task runs
-    /// its brief as the program's one prompt on standard input (not on the
-    /// command line), inside Nucleus's command sandbox with the program's
-    /// own sandbox off (`danger-full-access`, on both platforms: no nesting),
-    /// the recorded model, a Codex home and a temporary folder in the run's
-    /// private folder (a configuration written by code, the login read-only),
-    /// and only the reduced environment and the run's marker; the
-    /// workspace's `.env` cannot be read; its answer is the result.
-    #[tokio::test]
-    async fn a_windowless_task_runs_to_done_with_the_brief_on_standard_input() {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            let (d, pool) = temp_pool().await;
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(d.path().join(".env"), "NUCLEUS_SECRET_VALUE=x\n").unwrap();
-            let mut prog = fake_codex(dir.path(), "built it", "", 0, 0);
-            let script = std::fs::read_to_string(&prog.path).unwrap().replacen(
-                "sleep 60 &",
-                &format!(
-                    "cat \"{env}\" > \"{dd}/secret\" 2>/dev/null || echo denied > \"{dd}/secret\"\n\
-                     cat \"$CODEX_HOME/config.toml\" > \"{dd}/config\"\necho \"$TMPDIR\" > \"{dd}/tmpdir\"\nsleep 60 &",
-                    env = d.path().join(".env").display(),
-                    dd = dir.path().display()
-                ),
-                1,
-            );
-            std::fs::write(&prog.path, script).unwrap();
-            prog.sha256 = crate::agents::trust::hash_file(&prog.path).ok();
-            let (t, p) = windowless_task(&pool, dir.path(), prog).await;
-            std::env::set_var("NUCLEUS_C3_NOT_PASSED", "x");
-            let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
-            let brief = "Build item 1.\n<<<DATA-x>>> issue text $(touch pwned) <<<END-x>>>";
-            allow_macos_runners(d.path());
-            let o = drive_windowless(d.path(), &pool, &t, &mut sup, p, brief).await.unwrap();
-            let Outcome::Done { text, .. } = o else { panic!("{o:?}") };
-            assert_eq!(text, "built it");
-            assert_eq!(std::fs::read_to_string(dir.path().join("stdin")).unwrap(), brief);
-            let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
-            let sandboxed = crate::sandbox::command::mechanism().is_some();
-            let want = if sandboxed { "danger-full-access" } else { "workspace-write" };
-            assert!(!args.contains("Build item") && args.contains(want) && args.contains("m-x") && !args.contains("\n-o\n"), "{args}");
-            if sandboxed {
-                let secret = std::fs::read_to_string(dir.path().join("secret")).unwrap();
-                assert_eq!(secret.trim(), "denied", "the workspace's .env is not readable");
-                let config = std::fs::read_to_string(dir.path().join("config")).unwrap();
-                assert!(config.contains("approval_policy = \"never\"") && config.contains("m-x") && !config.contains("mcp_servers"), "{config}");
-                let tmp = std::fs::read_to_string(dir.path().join("tmpdir")).unwrap();
-                assert!(tmp.contains("memory/runner-private/") && tmp.trim().ends_with("/tmp"), "{tmp}");
-                let left: Vec<_> = std::fs::read_dir(d.path().join(crate::sandbox::RUNNER_PRIVATE_DIR)).unwrap().collect();
-                assert!(left.is_empty(), "the private folder goes with the run");
-            }
-            assert!(!dir.path().join("pwned").exists());
-            let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
-            assert!(!env.contains("NUCLEUS_C3_NOT_PASSED") && env.contains(crate::work::git::COMMAND_MARKER), "{env}");
-            let row: (Option<String>, Option<String>) =
-                sqlx::query_as("SELECT runner, model FROM tasks WHERE id = ?1").bind(&t.id).fetch_one(&pool).await.unwrap();
-            assert_eq!((row.0.as_deref(), row.1.as_deref()), (Some("codex"), Some("m-x")));
-        })
-        .await
-        .unwrap();
-    }
-
-    /// ADR-049 C3: a limit or login message of the program is a named
-    /// reason, never a result; a long answer is cut with a note.
-    #[tokio::test]
-    async fn program_messages_are_named_reasons_and_results_are_bounded() {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            for (answer, stderr, code, want) in [
-                ("", "ERROR: You have hit your usage limit. Try again later.", 1, "task-runner-limit:"),
-                ("", "Error: not logged in. Run codex login.", 1, "task-runner-login:"),
-            ] {
-                let (d, pool) = temp_pool().await;
-                let dir = tempfile::tempdir().unwrap();
-                let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), answer, stderr, code, 0)).await;
-                let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
-                allow_macos_runners(d.path());
-                match drive_windowless(d.path(), &pool, &t, &mut sup, p, "b").await.unwrap() {
-                    Outcome::Failed(why) => assert!(why.starts_with(want), "{why}"),
-                    o => panic!("{o:?}"),
-                }
-            }
-            let long = "x".repeat(WINDOWLESS_RESULT_MAX_CHARS + 10);
-            let Outcome::Done { text, .. } = windowless_outcome(Ok(long), None) else { panic!() };
-            assert!(text.contains("the result was cut at") && text.chars().count() < WINDOWLESS_RESULT_MAX_CHARS + 200);
-            // An answer that reads like a program message is a result (review
-            // C3-06): program messages come only from a failed run's stderr.
-            let short = "Rate limit reached; please try again later.";
-            assert!(matches!(windowless_outcome(Ok(short.into()), Some("m-x")), Outcome::Done { .. }));
-            let model_text = "The model is not available for your account.";
-            assert!(matches!(windowless_outcome(Ok(model_text.into()), Some("m-x")), Outcome::Done { .. }));
-            // A report that mentions a limit is a result.
-            let report = format!("Done. {} The API has a rate limit, handled with retries.", "Details. ".repeat(50));
-            assert!(matches!(windowless_outcome(Ok(report), None), Outcome::Done { .. }));
-        })
-        .await
-        .unwrap();
-    }
-
-    /// ADR-049 C3: cancel and the runtime limit end the run's whole process
-    /// group (the program and the child it started); the limit is a named
-    /// reason.
-    #[tokio::test]
-    async fn cancel_and_the_runtime_limit_end_the_whole_process_group() {
-        tokio::time::timeout(Duration::from_secs(90), async {
-            for cancel in [true, false] {
-                let (d, pool) = temp_pool().await;
-                let dir = tempfile::tempdir().unwrap();
-                let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), "late", "", 0, 30)).await;
-                let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
-                if !cancel {
-                    sup.limit = Duration::from_secs(2);
-                }
-                let (pool2, id, dpath) = (pool.clone(), t.id.clone(), dir.path().to_path_buf());
-                let canceller = tokio::spawn(async move {
-                    read_pid(&dpath, "child").await;
-                    if cancel {
-                        sqlx::query("UPDATE tasks SET status = 'cancelled' WHERE id = ?1").bind(&id).execute(&pool2).await.unwrap();
-                    }
-                });
-                allow_macos_runners(d.path());
-                let o = drive_windowless(d.path(), &pool, &t, &mut sup, p, "b").await.unwrap();
-                canceller.await.unwrap();
-                match (&o, cancel) {
-                    (Outcome::Superseded, true) => {}
-                    (Outcome::Failed(why), false) => assert!(why.starts_with("task-runner-time-limit:"), "{why}"),
-                    _ => panic!("{o:?}"),
-                }
-                let (pid, child) = (read_pid(dir.path(), "pid").await, read_pid(dir.path(), "child").await);
-                for _ in 0..50 {
-                    if !pid_alive(pid) && !pid_alive(child) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                assert!(!pid_alive(pid) && !pid_alive(child), "cancel {cancel}: the program and its child are gone");
-            }
-        })
-        .await
-        .unwrap();
-    }
-
     /// Review C2F-01: a recorded model whose first turn's reply is the
     /// program's "model unavailable" or "model not allowed for this
     /// account" message ends the task with `task-model-unavailable`, which
@@ -4245,9 +2978,9 @@ mod tests {
             "The model m-x is not allowed for this account.",
         ] {
             let ev = || crate::turn_tracker::TrackEvent::TurnEnd { final_text: Some(reply.to_string()), pending_bg: 0 };
-            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), Some("m-x"), None).await.unwrap() else { panic!() };
+            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), Some("m-x")).await.unwrap() else { panic!() };
             assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::Unavailable), "{why}");
-            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), None, None).await.unwrap() else { panic!() };
+            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), None).await.unwrap() else { panic!() };
             assert_eq!(crate::models::ChoiceRefusal::of(&why), None, "{why}");
         }
         // A start failure of a recorded model is stored with its reason first.
@@ -4329,11 +3062,11 @@ mod tests {
         }
         let _ = d.path();
         let token = crate::sandbox::command::new_token();
-        let mut child = std::process::Command::new(prog).args(args).env(crate::work::git::COMMAND_MARKER, &token).process_group(0).spawn().unwrap();
+        let mut child = std::process::Command::new(prog).args(args).env(crate::sandbox::command::COMMAND_MARKER, &token).process_group(0).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         let pid = child.id() as i32;
         let rec = crate::sandbox::command::CommandRecord { token, pgid: pid, leader_start: crate::sandbox::command::process_start(pid) };
-        if !crate::sandbox::command::process_env_has(pid, crate::work::git::COMMAND_MARKER, &rec.token) {
+        if !crate::sandbox::command::process_env_has(pid, crate::sandbox::command::COMMAND_MARKER, &rec.token) {
             let _ = child.kill();
             eprintln!("SKIPPED: the copy's environment is not reported");
             return; // this machine does not report the copy's environment
@@ -4357,49 +3090,6 @@ mod tests {
         }
         let _ = child.kill();
         assert!(ended, "the sweep ended the run's leader");
-    }
-
-    /// Review C2-03: the choice links are the dispatcher's. `create` (the
-    /// path of `nucleus tasks start` for every caller) refuses each of them
-    /// with a named error, and links written into another task's rows are
-    /// not read as a choice.
-    #[tokio::test]
-    async fn only_the_dispatcher_records_a_choice() {
-        let (_d, pool) = temp_pool().await;
-        let mk = |origin: &str, by: &str, links: Vec<(String, String)>| NewTask {
-            kind: "general".into(),
-            title: "t".into(),
-            brief: "b".into(),
-            origin: origin.into(),
-            origin_ref: None,
-            parent_id: None,
-            requested_by: by.into(),
-            links,
-            workdir: None,
-            profile: WorkerProfile::ReadOnly,
-            agent: None,
-            host_pin: None,
-            requirements: Default::default(),
-        };
-        for rel in CHOICE_LINKS {
-            for (origin, by) in [("cli", "operator"), ("whatsapp-dm", "model"), ("pipeline", "pipeline")] {
-                let e = create(&pool, mk(origin, by, vec![(rel.to_string(), "x".to_string())]), &Scope::Operator).await.unwrap_err();
-                assert!(e.to_string().starts_with("task-link-reserved:"), "{rel}: {e}");
-            }
-        }
-        let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "some-model".to_string())];
-        assert!(create_dispatched(&pool, mk("cli", "operator", vec![]), &choice).await.is_err(), "only a pipeline task");
-        // A task whose rows carry choice links without being the
-        // dispatcher's: not read.
-        let other = create(&pool, mk("cli", "operator", vec![]), &Scope::Operator).await.unwrap();
-        sqlx::query("INSERT INTO task_links (task_id, rel, target, created_at) VALUES (?1, 'model', 'some-model', 't'), (?1, 'runner', 'claude-code', 't')")
-            .bind(&other.id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(choice_links(&pool, &other.id).await.unwrap().is_empty());
-        let mine = create_dispatched(&pool, mk("pipeline", "pipeline", vec![]), &choice).await.unwrap();
-        assert_eq!(choice_links(&pool, &mine.id).await.unwrap().len(), 2);
     }
 
     /// ADR-049 C1: a worker of an earlier build neither claims nor ends a
@@ -4467,351 +3157,7 @@ mod tests {
 
     // ── nodes (ADR-047) ──
 
-    fn nodes_cfg(enabled: bool) -> crate::config::NodesConfig {
-        let mut c = crate::config::NodesConfig::default();
-        c.enabled = enabled;
-        c.name = "mac".into();
-        c
-    }
 
-    #[tokio::test]
-    async fn nodes_off_keeps_every_task_here() {
-        let (_d, pool) = temp_pool().await;
-        let t = create(&pool, new_task("plain"), &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        assert!(place_with(&nodes_cfg(false), &pool, &t, Ok(vec![])).await.unwrap().is_none());
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        assert_eq!((t.host, t.host_pin, t.requirements), (None, None, None));
-        assert!(events(&pool, &t.id).await.unwrap().iter().all(|e| e.kind != "placed"));
-        // A pinned task cannot run with nodes off.
-        let mut pinned = new_task("pinned");
-        pinned.host_pin = Some("homelab".into());
-        let p = create(&pool, pinned, &Scope::Operator).await.unwrap();
-        assert!(place_with(&nodes_cfg(false), &pool, &p, Ok(vec![])).await.is_err());
-        let mut bad = new_task("bad pin");
-        bad.host_pin = Some("../x".into());
-        assert!(create(&pool, bad, &Scope::Operator).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_task_with_a_workdir_stays_on_this_machine() {
-        let (d, pool) = temp_pool().await;
-        let mut nt = new_task("pipeline");
-        nt.workdir = Some(d.path().to_path_buf());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.unwrap().is_none());
-        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
-        // With a pin to another node the folder is on that node (ADR-049
-        // §3.2): with that node unreachable the task runs nowhere, never
-        // here.
-        let mut nt = new_task("pipeline pinned away");
-        nt.workdir = Some(d.path().to_path_buf());
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.is_err());
-        assert_ne!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
-    }
-
-    /// P8 fix round (L6): a queued task gets a node host and folder only
-    /// when it is pinned to that node and still queued.
-    #[tokio::test]
-    async fn set_queued_remote_needs_the_pin_and_a_queued_task() {
-        let (_d, pool) = temp_pool().await;
-        let mut nt = new_task("builder");
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(!set_queued_remote(&pool, &t.id, "laptop", None).await.unwrap(), "another node than the pin");
-        assert!(set_queued_remote(&pool, &t.id, "homelab", Some(Path::new("/srv/roots/acme__widget/clone-x"))).await.unwrap());
-        let got = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        assert_eq!((got.host.as_deref(), got.workdir.as_deref()), (Some("homelab"), Some("/srv/roots/acme__widget/clone-x")));
-        assert!(set_queued_remote(&pool, &t.id, "homelab", Some(Path::new("relative"))).await.is_err());
-        let unpinned = create(&pool, new_task("plain"), &Scope::Operator).await.unwrap();
-        assert!(!set_queued_remote(&pool, &unpinned.id, "homelab", None).await.unwrap(), "a task without the pin");
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        assert!(!set_queued_remote(&pool, &t.id, "homelab", None).await.unwrap(), "a task no longer queued");
-    }
-
-    /// Review C2-08 (M6), ADR-049 C3: a node refuses a recorded choice it
-    /// cannot start (here a runner it has no pinned binary of) with the
-    /// named reason, and starts nothing.
-    #[tokio::test]
-    async fn a_node_is_never_asked_to_start_a_recorded_model() {
-        use crate::node::sign::Signer;
-        let (d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let base = node_dir.path().canonicalize().unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node_roots(&base, &base, &signer, 2, false, vec![]);
-        let addr = crate::node::client::tests::start(state).await;
-        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-        let mut nt = new_task("build");
-        nt.origin = "pipeline".into();
-        nt.requested_by = "pipeline".into();
-        let choice = vec![("runner".to_string(), "codex".to_string()), ("model".to_string(), "m-hard".to_string())];
-        let t = create_dispatched(&pool, nt, &choice).await.unwrap();
-        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let o = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
-        let Outcome::Failed(why) = o else { panic!("{o:?}") };
-        assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::OnNode), "{why}");
-        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    /// ADR-049 §3.2 (runs package P4): a task whose working directory is a
-    /// folder on a node (an item's clone there) is created without a local
-    /// folder, placed on that node only, and started there in that folder;
-    /// the node refuses a folder outside its `[nodes] workdir_roots`.
-    #[tokio::test]
-    async fn a_remote_workdir_runs_on_its_node_in_that_folder() {
-        use crate::node::sign::Signer;
-        let (d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let base = node_dir.path().canonicalize().unwrap();
-        let roots = base.join("roots");
-        let clone = roots.join("acme__widget/clone-x");
-        std::fs::create_dir_all(&clone).unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node_roots(&base, &base, &signer, 2, false, vec![roots.to_string_lossy().into_owned()]);
-        let addr = crate::node::client::tests::start(state).await;
-        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-
-        // No local folder needed, but the path must be absolute, without `..`.
-        for bad in [PathBuf::from("relative/clone"), base.join("roots/../etc")] {
-            let mut nt = new_task("remote clone");
-            nt.workdir = Some(bad);
-            nt.host_pin = Some("homelab".into());
-            assert!(create(&pool, nt, &Scope::Operator).await.is_err());
-        }
-        // Without a pin a missing folder is refused, as before.
-        let mut nt = new_task("local");
-        nt.workdir = Some(base.join("no-such-folder"));
-        assert!(create(&pool, nt, &Scope::Operator).await.is_err());
-
-        let mut nt = new_task("remote clone");
-        nt.workdir = Some(clone.clone());
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(remote_workdir(&nodes_cfg(true), &t));
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("on the node");
-        assert_eq!(c.node(), "homelab");
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        assert_eq!(t.host.as_deref(), Some("homelab"));
-        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture.clone()).await.unwrap();
-        assert!(matches!(outcome, Outcome::Done { .. }));
-        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        // A folder outside the node's roots: the node refuses the start.
-        let outside = base.join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let mut nt = new_task("remote outside");
-        nt.workdir = Some(outside);
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("on the node");
-        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let r = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await;
-        assert!(r.is_err() || !matches!(r, Ok(Outcome::Done { .. })), "a start outside the roots must not run");
-        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_pinned_task_runs_on_its_node_and_its_transcript_comes_back() {
-        use crate::node::sign::Signer;
-        let (d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 2);
-        let addr = crate::node::client::tests::start(state).await;
-        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-
-        let mut nt = new_task("remote");
-        nt.host_pin = Some("homelab".into());
-        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-such-tool").unwrap();
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(t.requirements.as_deref().unwrap().contains("none-such-tool"));
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        // The fake node lacks the required toolchain: the pin fails closed.
-        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap_err();
-        assert!(format!("{e:#}").contains("lacks"), "{e:#}");
-
-        let mut nt = new_task("remote");
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("remote");
-        assert_eq!(c.node(), "homelab");
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        assert_eq!(t.host.as_deref(), Some("homelab"));
-
-        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
-        let Outcome::Done { text, .. } = outcome else { panic!("not done") };
-        assert!(text.starts_with("echo: [Nucleus background task"), "{text}");
-        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // The node session is closed and the transcript copy is here.
-        assert!(!host.alive.load(std::sync::atomic::Ordering::SeqCst));
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        let copy = PathBuf::from(t.transcript_path.unwrap());
-        assert!(copy.starts_with(d.path()));
-        // Review L8: the copy is the owner's only.
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        assert!(std::fs::read_to_string(copy).unwrap().contains("turn_duration"));
-        assert!(t.tmux_window.unwrap().starts_with("homelab:"));
-        let kinds: Vec<String> = events(&pool, &t.id).await.unwrap().into_iter().map(|e| e.kind).collect();
-        assert!(kinds.contains(&"placed".to_string()));
-    }
-
-    #[tokio::test]
-    async fn placement_skips_a_node_that_does_not_answer() {
-        use crate::node::sign::Signer;
-        let (_d, pool) = temp_pool().await;
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        // Nothing listens on this port.
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
-        let c = crate::node::client::tests::client(dead, signer, "homelab.example-tailnet.ts.net", "mac");
-        // A requirement this machine meets, so placement asks the peers.
-        let mut nt = new_task("anywhere");
-        nt.requirements = crate::node::placement::Requirements::parse("ram:1").unwrap();
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap().is_none());
-        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
-        // Pinned to the silent node: an error that says so.
-        let mut nt = new_task("pinned");
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let c = crate::node::client::tests::client(dead, signer, "homelab.example-tailnet.ts.net", "mac");
-        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap_err();
-        assert!(format!("{e:#}").contains("did not answer"), "{e:#}");
-    }
-
-    /// Review H1: a task with no requirement (the chat default) stays on the
-    /// control plane although an idle node has far more free capacity; the
-    /// nodes are not even asked. A chat task's declared needs keep it there
-    /// too.
-    #[tokio::test]
-    async fn a_task_without_requirements_stays_on_the_control_plane() {
-        use crate::node::sign::Signer;
-        let (_d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 64);
-        let addr = crate::node::client::tests::start(state).await;
-        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-        let mut cfg = nodes_cfg(true);
-        cfg.max_sessions = 1;
-        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
-        for (title, reqs, scope) in [
-            ("plain", crate::node::placement::Requirements::default(), Scope::Operator),
-            ("from chat", crate::node::placement::Requirements::chat_default(), chat.clone()),
-            ("db and vault", crate::node::placement::Requirements::parse("needs:db,needs:vault").unwrap(), Scope::Operator),
-        ] {
-            let mut nt = new_task(title);
-            nt.requirements = reqs;
-            let t = create(&pool, nt, &scope).await.unwrap();
-            assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-            assert!(place_with(&cfg, &pool, &t, Ok(vec![client()])).await.unwrap().is_none(), "{title}");
-            let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-            assert_eq!(t.host.as_deref(), Some("mac"), "{title}");
-        }
-        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // A database-bound task pinned to the node fails instead of moving.
-        let mut nt = new_task("db pinned away");
-        nt.requirements = crate::node::placement::Requirements::parse("needs:db").unwrap();
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let e = place_with(&cfg, &pool, &t, Ok(vec![client()])).await.unwrap_err();
-        assert!(format!("{e:#}").contains("databases"), "{e:#}");
-        // An operator task that opts in (a Linux-only need) goes to the node.
-        let mut nt = new_task("opted in");
-        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-here").unwrap();
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        // Neither machine has that toolchain: an error, never a silent run here.
-        assert!(place_with(&cfg, &pool, &t, Ok(vec![client()])).await.is_err());
-    }
-
-    /// Review L4: a task with a working directory keeps its requirements;
-    /// this machine must meet them.
-    #[tokio::test]
-    async fn a_workdir_task_keeps_its_requirements() {
-        let (d, pool) = temp_pool().await;
-        let mut nt = new_task("pipeline with needs");
-        nt.workdir = Some(d.path().to_path_buf());
-        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-such-tool").unwrap();
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.unwrap_err();
-        assert!(format!("{e:#}").contains("none-such-tool"), "{e:#}");
-        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host, None);
-    }
-
-
-    /// Review L9 + M2 at the worker: a remote window that closes fails the
-    /// task at the next poll, and the sweep's close reaches the node.
-    #[tokio::test]
-    async fn remote_sessions_end_and_are_closed() {
-        use crate::node::sign::Signer;
-        use std::sync::atomic::Ordering;
-        let (d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 4);
-        let addr = crate::node::client::tests::start(state.clone()).await;
-        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-        let mut nt = new_task("remote");
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let s = c
-            .spawn_worker(&crate::node::SpawnWorker { runner: None, model: None, provider: None,
-                task_id: t.id.clone(),
-                profile: "agentic".into(),
-                workdir: None,
-                posture: crate::node::server::tests::FAKE_POSTURE.into(),
-            })
-            .await
-            .unwrap();
-        // The window dies on the node: the worker fails at its next poll.
-        host.alive.store(false, Ordering::SeqCst);
-        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let copy = d.path().join("copy.jsonl");
-        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(&pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(o, Outcome::Failed(ref m) if m.contains("closed")), "{o:?}");
-        // The sweep closes the remote session of an interrupted task.
-        sqlx::query("UPDATE tasks SET host = 'homelab', session_id = ?2, status = 'interrupted' WHERE id = ?1")
-            .bind(&t.id)
-            .bind(&s.session_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        assert_eq!(state_sessions(&state).await, 1);
-        assert_eq!(close_remote_with(&[c], &[&t]).await, 1);
-        assert_eq!(state_sessions(&state).await, 0);
-    }
-
-    async fn state_sessions(state: &crate::node::server::NodeState) -> u32 {
-        state.session_count().await
-    }
 
     fn new_task(title: &str) -> NewTask {
         NewTask {
@@ -4826,8 +3172,6 @@ mod tests {
             workdir: None,
             profile: WorkerProfile::Agentic,
             agent: None,
-            host_pin: None,
-            requirements: Default::default(),
         }
     }
 
@@ -4966,33 +3310,6 @@ mod tests {
         // A late finish by the worker changes nothing.
         assert!(!finish(&pool, &b.id, TaskStatus::Done, Some("late"), None).await.unwrap());
         assert_eq!(get(&pool, &b.id, &Scope::Operator).await.unwrap().status, "cancelled");
-    }
-
-    #[tokio::test]
-    async fn the_owned_supervisor_heartbeats_after_demotion() {
-        use crate::swarm::test_support::{self, Gate, PRIMARY};
-        let ws = test_support::ws(PRIMARY);
-        let pool = open(ws.path()).await.unwrap();
-        let task = create(&pool, new_task("owned"), &Scope::Operator).await.unwrap();
-        let pid = std::process::id();
-        assert!(matches!(claim(&pool, &task.id, pid, 5).await.unwrap(), Claim::Claimed));
-        let mut sup = Supervisor::new(&cfg(), &task.id, pid);
-        sup.bind_owner(ws.path(), &pool).await.unwrap();
-        let before = get(&pool, &task.id, &Scope::Operator).await.unwrap();
-        test_support::set_gate(ws.path(), Gate::NotPrimary, "");
-        sup.last_beat = Instant::now() - HEARTBEAT_EVERY;
-        assert!(sup.check(&pool).await.unwrap().is_none());
-        let progress = TrackEvent::Progress { text: "a harmless local progress update".into() };
-        assert!(on_event(&pool, &task, progress, None, Some(&sup)).await.unwrap().is_none());
-        let end = TrackEvent::TurnEnd { final_text: Some("done".into()), pending_bg: 0 };
-        assert!(matches!(on_event(&pool, &task, end, None, Some(&sup)).await.unwrap(), Some(Outcome::Done { .. })));
-        let after = get(&pool, &task.id, &Scope::Operator).await.unwrap();
-        assert_eq!(after.heartbeat_at, before.heartbeat_at);
-        let record: OwnedTask = serde_json::from_reader(
-            std::fs::File::open(OwnedTask::path(ws.path(), &task.id).unwrap()).unwrap()
-        ).unwrap();
-        assert_eq!(record.task.runner_pid, Some(i64::from(pid)));
-        assert!(record.task.heartbeat_at.is_some());
     }
 
     #[tokio::test]
@@ -5332,21 +3649,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_task_outbox_retries_the_original_whatsapp_result_payload() {
-        let (_d, pool) = temp_pool().await;
-        let t = create(&pool, new_task("result"), &Scope::Operator).await.unwrap();
-        let mut payload = WhatsappResultPlan {
-            chat: "fixture-chat".into(), body: "original reply".into(), sender: "fixture-task".into(),
-        };
-        stage_whatsapp_result(&pool, &t.id, "fixture-result", &payload).await.unwrap();
-        payload.body = "changed after restart".into();
-        let again = stage_whatsapp_result(&pool, &t.id, "fixture-result", &payload).await.unwrap();
-        assert_eq!(again.body, "original reply");
-        let history = events(&pool, &t.id).await.unwrap();
-        assert_eq!(history.iter().filter(|event| event.kind == "delivery_intent").count(), 1);
-    }
-
-    #[tokio::test]
     async fn sweep_retries_an_unfinished_delivery() {
         let (d, pool) = temp_pool().await;
         let t = create(&pool, dm_task("report", "5511999999999@s.whatsapp.net"), &Scope::Operator).await.unwrap();
@@ -5636,9 +3938,6 @@ mod tests {
             workdir: None,
             profile: "agentic".into(),
             agent_label: None,
-            host: None,
-            host_pin: None,
-            requirements: None,
         }
     }
 
@@ -5684,50 +3983,4 @@ mod start_failure_text_tests {
         assert!(t.contains("spawning session (task)"));
         assert_eq!(super::failure_text(&anyhow::anyhow!("boom")), "boom");
     }
-}
-
-/// ADR-049 S10: apply a returning node's change record to tasks.db in one
-/// transaction (`swarm::changes::apply_with`): a finished task stays
-/// finished, a new task or event is added. Values are checked as any
-/// caller's: a status of the closed list, a task id of the task id form.
-pub fn swarm_final_state(table: &str, row: &serde_json::Map<String,serde_json::Value>) -> bool {
-    let status=row.get("status").and_then(|v|v.as_str()).unwrap_or_default();
-    match table {
-        "tasks" => TaskStatus::parse(status).is_some_and(TaskStatus::is_terminal),
-        "task_outbox" => matches!(status,"delivered"|"failed"),
-        _ => false,
-    }
-}
-
-pub(crate) fn settle_swarm_change(rec:&mut crate::swarm::changes::ChangeRecord,rule:crate::swarm::rules::Rule) {
-    if rec.table=="tasks" && (rule!=crate::swarm::rules::Rule::Exact || rec.origin.is_some()) {
-        if let Some(a)=rec.after.as_mut() {
-            if a.get("status").and_then(|v|v.as_str())==Some("running") {
-                a.insert("status".into(),serde_json::Value::from("interrupted"));
-                a.insert("error".into(),serde_json::Value::from("it ran on a node that was cut off; that node returned"));
-            }
-        }
-    }
-}
-
-pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
-    let mut rec=rec.clone();
-    settle_swarm_change(&mut rec,rule);
-    let rec = &rec;
-    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
-    let table = rec.table.clone();
-    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &move |row| {
-        if table == "tasks" {
-            crate::swarm::changes::check_state(row, "status", &["queued", "running", "done", "failed", "cancelled", "interrupted"])?;
-            if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                if !crate::node::is_task_id(id) {
-                    return Err(format!("{id} is not a task id"));
-                }
-            }
-        }
-        Ok(())
-    })
-    .await;
-    pool.close().await;
-    r
 }

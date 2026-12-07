@@ -328,7 +328,7 @@ fn environment(opts: &SpawnOptions, token: &str, with_credential: bool) -> Resul
         ("OPENCODE_DISABLE_CLAUDE_CODE", "1".into()),
         ("OPENCODE_DISABLE_MODELS_FETCH", "1".into()),
         ("LANG", "C.UTF-8".into()),
-        (crate::work::git::COMMAND_MARKER, token.to_string()),
+        (crate::sandbox::command::COMMAND_MARKER, token.to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -380,9 +380,7 @@ fn spawn(
     args: &[String],
     token: &str,
     with_credential: bool,
-    max: Duration,
-    key: &str,
-) -> Result<(tokio::process::Child, Option<crate::swarm::gate::Permit>)> {
+) -> Result<tokio::process::Child> {
     let rs = opts
         .runner_sandbox
         .as_ref()
@@ -395,17 +393,6 @@ fn spawn(
     if pin.sha256.is_none() || pin.path.canonicalize().ok().as_ref() != Some(&pin.path) {
         bail!("task-runner-pin: a canonical pinned binary is required");
     }
-    anyhow::ensure!(opts.local_review.is_none(), "a local review uses Claude Code");
-    let permit = if opts.placed_by_primary {
-        // The authenticated primary's node call supplies the placement permit.
-        None
-    } else {
-        Some(crate::swarm::gate::act_long(
-            &opts.workspace_root,
-            &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::SessionStart, max },
-            key,
-        )?)
-    };
     let bin = pin.checked_path()?;
     let (_, argv) = crate::sandbox::command::wrapped_program(&mechanism, rs, bin, args);
     let mut cmd = tokio::process::Command::new(&wrapper);
@@ -421,7 +408,7 @@ fn spawn(
     let child = cmd.spawn().map_err(|_| StartError::ProgramNotStarted {
         detail: "task-runner-failed: the third-runner process could not be started".into(),
     })?;
-    Ok((child, permit))
+    Ok(child)
 }
 
 fn record(
@@ -460,7 +447,7 @@ const PREFLIGHT: &[&[&str]] = &[
 async fn preflight_output(opts: &SpawnOptions, args: &[&str]) -> Result<Value> {
     let token = crate::sandbox::command::new_token();
     let args: Vec<String> = args.iter().map(|a|(*a).into()).collect();
-    let (mut child, _permit) = spawn(opts, &args, &token, false, PREFLIGHT_MAX, "opencode-inventory")?;
+    let mut child = spawn(opts, &args, &token, false)?;
     let group = record(&child, &token);
     child.stdin.take();
     let out = child.stdout.take().context("task-runner-allowlist: no inventory output")?;
@@ -570,9 +557,8 @@ impl OpenCodeRun {
             .into());
         }
         let token = crate::sandbox::command::new_token();
-        let (mut child, version_permit) = spawn(
+        let mut child = spawn(
             opts, &["--version".into()], &token, false,
-            crate::claude_session::SESSION_START_MAX, "opencode-version",
         )?;
         let group = record(&child, &token);
         child.stdin.take();
@@ -596,11 +582,9 @@ impl OpenCodeRun {
             bail!("task-runner-version: the pinned third runner must report an accepted stable major.minor (2.3); re-read the allowlist for a new pin");
         }
         let token = crate::sandbox::command::new_token();
-        drop(version_permit);
         verify_allowlist(opts).await?;
-        let (child, _permit) = spawn(
+        let child = spawn(
             opts, &args(opts), &token, true,
-            crate::claude_session::SESSION_START_MAX, "opencode-start",
         )?;
         let group = record(&child, &token);
         Ok(Self {
@@ -750,11 +734,6 @@ impl AgentRun for OpenCodeRun {
     async fn submit(&mut self, prompt: &str, _settle: Duration) -> Result<TurnMark> {
         // Like Codex, prompt submission takes a fresh permit. The runner's
         // turn limit governs the later execution of tools inside the turn.
-        let _permit = crate::claude_session::session_permit(
-            &self.opts,
-            crate::swarm::gate::ActionKind::SessionPrompt,
-            Duration::ZERO,
-        )?;
         let State::Waiting(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
             return Err(RunnerError::Unsupported {
                 runner: RunnerId::OpenCode,
@@ -929,8 +908,6 @@ env > env
             }),
             workspace_root: work.path().to_path_buf(),
             state_root: Some(ws.path().to_path_buf()),
-            placed_by_primary: false,
-            local_review: None,
             recorded_choice: true,
             runner_sandbox: None,
             code_writes: true,

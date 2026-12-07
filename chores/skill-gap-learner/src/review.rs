@@ -20,7 +20,7 @@
 //!
 //! Session text, diaries, skill texts and earlier model output are
 //! untrusted data: they go into the prompt between nonce markers
-//! (`work::briefs::Fence`).
+//! (`prompt_data::Fence`).
 
 use crate::parts::{Part, clip};
 use anyhow::{Result, anyhow};
@@ -99,11 +99,6 @@ pub enum ReviewError {
 }
 
 impl ReviewError {
-    /// The review session waited at the send gate (ADR-049 S3): not a
-    /// failure; nothing is counted.
-    pub fn waits(&self) -> bool {
-        matches!(self, ReviewError::Infra(e) if nucleus_core::swarm::gate::waits(e).is_some())
-    }
 }
 
 impl std::fmt::Display for ReviewError {
@@ -400,7 +395,7 @@ fn render_outlines(lib: &Library, loaded: &[String]) -> (String, Shown) {
 /// The whole text of the personal skills in `names` that are at most
 /// [`WHOLE_SKILL_BYTES`], within `budget`: one data block each. Returns the
 /// blocks and the texts shown.
-fn render_whole(lib: &Library, names: &[String], budget: usize, fence: &nucleus_core::work::briefs::Fence) -> (String, Shown) {
+fn render_whole(lib: &Library, names: &[String], budget: usize, fence: &nucleus_core::prompt_data::Fence) -> (String, Shown) {
     let mut out = String::new();
     let mut shown = Shown::new();
     for name in names {
@@ -444,7 +439,7 @@ fn render_sections(
     requests: &[SectionRequest],
     already: &Shown,
     budget: usize,
-    fence: &nucleus_core::work::briefs::Fence,
+    fence: &nucleus_core::prompt_data::Fence,
 ) -> (String, Vec<String>, Shown) {
     let mut out = String::new();
     let mut notes = Vec::new();
@@ -579,7 +574,7 @@ const RETIRES_FORMAT: &str = r#"Consolidation: a create or patch item (and a rev
 /// The part of the prompt that differs per task: the instructions before
 /// the shared library sections, the data block after them, and the line
 /// that ends the answer format.
-fn task_text(task: &Task<'_>, fence: &nucleus_core::work::briefs::Fence) -> (String, String, String) {
+fn task_text(task: &Task<'_>, fence: &nucleus_core::prompt_data::Fence) -> (String, String, String) {
     match task {
         Task::Session(s) => {
             let agent = s.agent.unwrap_or("terminal (unlabelled)");
@@ -687,7 +682,7 @@ fn render_candidates(list: &[Candidate]) -> String {
 
 /// The first prompt of a review and the skill text it shows (outline
 /// heading lines; small skills of the task whole when they fit).
-fn build_prompt(lib: &Library, task: &Task<'_>, fence: &nucleus_core::work::briefs::Fence) -> (String, Shown) {
+fn build_prompt(lib: &Library, task: &Task<'_>, fence: &nucleus_core::prompt_data::Fence) -> (String, Shown) {
     let loaded = task.loaded();
     let (outlines, mut shown) = render_outlines(lib, &loaded);
     let (intro, data, end) = task_text(task, fence);
@@ -736,7 +731,7 @@ fn build_followup(
     requests: &[SectionRequest],
     issues: &[String],
     already: &Shown,
-    fence: &nucleus_core::work::briefs::Fence,
+    fence: &nucleus_core::prompt_data::Fence,
 ) -> (String, Shown) {
     let mut head = String::from("Code checked your answer.\n\n");
     if !issues.is_empty() {
@@ -1362,7 +1357,7 @@ pub async fn review(
     task: &Task<'_>,
     origin: SuggestionOrigin,
 ) -> std::result::Result<ReviewOutcome, ReviewError> {
-    let fence = nucleus_core::work::briefs::Fence::new();
+    let fence = nucleus_core::prompt_data::Fence::new();
     let (prompt, shown) = build_prompt(lib, task, &fence);
     check_size(&prompt)?;
     let mut session = backend.open(task.window()).await.map_err(ReviewError::Infra)?;
@@ -1393,7 +1388,7 @@ async fn converse(
     origin: SuggestionOrigin,
     prompt: String,
     shown: Shown,
-    fence: &nucleus_core::work::briefs::Fence,
+    fence: &nucleus_core::prompt_data::Fence,
 ) -> std::result::Result<ReviewOutcome, ReviewError> {
     let ask = |reply: Result<String>| -> std::result::Result<String, ReviewError> {
         let reply = reply.map_err(ReviewError::Infra)?;
@@ -1620,7 +1615,7 @@ mod tests {
             candidates: &open,
             candidate_min_days: 2,
         });
-        let fence = nucleus_core::work::briefs::Fence::new();
+        let fence = nucleus_core::prompt_data::Fence::new();
         let (prompt, shown) = build_prompt(&lib, &task, &fence);
         assert!(prompt.contains("#0 synthetic-work-0 —") && prompt.contains("more lines left out for length"), "candidates are budgeted");
         assert!(prompt.len() <= prompt_limit(), "{} bytes", prompt.len());

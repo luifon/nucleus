@@ -51,7 +51,6 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use nucleus_core::operator_auth::passkey::{self, AssertionResponse, Ceremony, Challenges, RegistrationResponse, RelyingParty};
 use nucleus_core::config::OperatorAuthConfig;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -115,11 +114,6 @@ pub struct OperatorGate {
     /// binds to. Its key is read from next to the TOTP secret at each check
     /// and made only when a cookie is issued.
     instance: String,
-    /// ADR-049 S7: this node's role (from the workspace's stored answer),
-    /// set with the workspace; and each node's dashboard address from
-    /// `[nodes] peers` (D-S7.1: one address per node).
-    role: Option<Arc<nucleus_core::swarm::switch::RoleWatch>>,
-    dashboards: HashMap<String, String>,
     #[cfg(test)]
     open_for_tests: bool,
     #[cfg(test)]
@@ -133,8 +127,6 @@ impl OperatorGate {
             passkeys: passkey::Store::from_config(&cfg),
             challenges: Challenges::new(),
             instance: String::new(),
-            role: None,
-            dashboards: HashMap::new(),
             cfg,
             tokens: Mutex::new(HashMap::new()),
             workspace_root: None,
@@ -149,28 +141,8 @@ impl OperatorGate {
     /// device cookie is bound to this workspace (the instance).
     pub fn with_workspace(mut self, ws: PathBuf) -> OperatorGate {
         self.instance = nucleus_core::operator_auth::device::instance_of(&ws);
-        self.role = Some(Arc::new(nucleus_core::swarm::switch::RoleWatch::new(&ws)));
         self.workspace_root = Some(ws);
         self
-    }
-
-    /// Each node's dashboard address (`[nodes] peers`, `dashboard_url`).
-    pub fn with_dashboards(mut self, peers: &[nucleus_core::config::NodePeer]) -> OperatorGate {
-        self.dashboards = peers.iter().filter_map(|p| p.dashboard_url.clone().map(|u| (p.name.clone(), u))).collect();
-        self
-    }
-
-    /// ADR-049 S7: this node's role for the page (and the act refusal).
-    pub fn node_role(&self) -> NodeRoleView {
-        use nucleus_core::swarm::switch::NodeRole;
-        match self.role.as_ref().map(|r| r.role()) {
-            None | Some(NodeRole::Off) => NodeRoleView { role: "off".into(), primary: None, primary_url: None },
-            Some(NodeRole::Primary { .. }) => NodeRoleView { role: "primary".into(), primary: None, primary_url: None },
-            Some(NodeRole::Worker { primary }) => {
-                let primary_url = primary.as_ref().and_then(|p| self.dashboards.get(p).cloned());
-                NodeRoleView { role: "worker".into(), primary, primary_url }
-            }
-        }
     }
 
     /// A gate that lets every request pass, for handler tests that are not
@@ -583,47 +555,6 @@ impl axum::response::IntoResponse for GateError {
     }
 }
 
-/// This node's role as the page shows it (ADR-049 S7, ruling D-S7.1).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
-#[ts(export)]
-pub struct NodeRoleView {
-    /// `off` (no swarm), `primary` or `worker`.
-    pub role: String,
-    /// The primary a worker's stored answer names.
-    pub primary: Option<String>,
-    /// That primary's dashboard address (`[nodes] peers`, `dashboard_url`).
-    pub primary_url: Option<String>,
-}
-
-/// The code-owned refusal of an act on a worker (ADR-049 S7).
-pub fn worker_refusal_text(v: &NodeRoleView) -> String {
-    match (&v.primary, &v.primary_url) {
-        (Some(p), Some(u)) => format!("this dashboard is on a worker: act on the primary {p} ({u})"),
-        (Some(p), None) => format!("this dashboard is on a worker: act on the primary {p}"),
-        _ => "this dashboard is on a worker and the decider names no primary now: no action can be taken".into(),
-    }
-}
-
-/// ADR-049 S7: every ACT route on a worker answers 409 with the code-owned
-/// refusal naming the primary and its address; inside the class layer
-/// (the unlock is checked first).
-pub async fn primary_only(
-    axum::extract::State(gate): axum::extract::State<std::sync::Arc<OperatorGate>>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let v = gate.node_role();
-    if v.role != "worker" {
-        return next.run(req).await;
-    }
-    (
-        axum::http::StatusCode::CONFLICT,
-        axum::Json(serde_json::json!({ "error": worker_refusal_text(&v), "worker": true, "primary": v.primary, "primary_url": v.primary_url })),
-    )
-        .into_response()
-}
-
 /// A read that also carries this browser's short operator unlock.
 #[derive(Clone, Copy)]
 pub struct ConfirmedRead;
@@ -664,8 +595,6 @@ pub async fn require(
     }
 }
 
-/// A gate with a confirmation method set up and no browser unlocked (tests
-/// of the refusal: a request without the unlock cookie gets 401).
 #[cfg(test)]
 pub fn locked_for_tests(dir: &std::path::Path) -> OperatorGate {
     let secret = dir.join("secret/operator-totp");

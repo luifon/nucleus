@@ -445,9 +445,6 @@ pub enum ProbeRun {
 /// C5R-2: at most one probe per hour while the share is over).
 pub const OVER_PROBE_INTERVAL_MINUTES: u64 = 60;
 
-/// The words of a refused permit in an error's text (`swarm::gate::Waits`).
-const WAITS_WORDS: &str = "waits (send gate)";
-
 pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, interval_minutes: u64, probe: &dyn UsageProbe, now: DateTime<Utc>) -> anyhow::Result<ProbeRun> {
     // Serialize the first open/migration too: two cold probes must not
     // race SQLite's initial journal/schema setup before taking this lock.
@@ -466,25 +463,10 @@ pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, interval_minutes: u64,
         pool.close().await;
         return Ok(ProbeRun::Skipped);
     }
-    // Package S3: a probe this node could not start now is not recorded
-    // (its session's start would wait at the send gate).
-    let start = crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::SessionStart, max: crate::claude_session::SESSION_START_MAX };
-    if crate::swarm::gate::permit(root, &start).is_err() {
-        pool.close().await;
-        return Ok(ProbeRun::Skipped);
-    }
     let started = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let id: i64 = sqlx::query_scalar("INSERT INTO guard_probes (started_at) VALUES (?1) RETURNING id").bind(&started).fetch_one(&pool).await?;
     pool.close().await;
     let result = probe.probe().await;
-    // The permit lapsed between the check and the session's start: the
-    // probe did not run and is not counted.
-    if result.as_ref().err().is_some_and(|e| e.contains(WAITS_WORDS)) {
-        let pool = super::open(root).await?;
-        sqlx::query("DELETE FROM guard_probes WHERE id = ?1").bind(id).execute(&pool).await?;
-        pool.close().await;
-        return Ok(ProbeRun::Skipped);
-    }
     // The status line writes the reading after the reply: wait for it.
     let deadline = tokio::time::Instant::now() + PROBE_READING_WAIT;
     let mut got = false;

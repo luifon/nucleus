@@ -116,144 +116,9 @@ enum Cmd {
         #[arg(long = "session", required = true)]
         sessions: Vec<String>,
     },
-    /// The primary's side of a worker's filing (a forwarded request; `-`:
-    /// the filing on standard input). Only a worker's learner job sends it.
-    #[command(hide = true)]
-    File {
-        #[arg(long)]
-        filing: String,
-    },
-}
-
-/// The parser of this family (ADR-049 S4b: a worker forwards `file`).
-pub fn command_tree() -> clap::Command {
-    use clap::CommandFactory;
-    Cli::command()
 }
 
 /// Most bytes of one filing on standard input.
-const MAX_FILING_BYTES: usize = 4 * 1024 * 1024;
-
-/// `nucleus skill-gap-learner file --filing -` on the primary: replay a
-/// worker's filing (`skill_learner::filing::apply_filing`), recording the
-/// node it came from. Only a worker's learner job, forwarded (the caller
-/// is the authenticated sender's job: a detached process).
-/// The caller check of `file` (the second of the family's two: the
-/// forwarded family's `forward::check` is the first): a forwarded request
-/// from a worker's learner job (a detached process); its node's name. The
-/// checks decide from the process tree and are not isolation (ADR-033).
-pub fn filing_caller(caller: &nucleus_core::caller::Caller) -> Result<String> {
-    let Some(from) = caller.forwarded_from.clone() else {
-        bail!("a learner filing is taken only from a worker's learner job (a forwarded request)");
-    };
-    if caller.role != nucleus_core::caller::Role::Detached {
-        bail!("a learner filing comes only from the learner job (caller: {:?})", caller.role);
-    }
-    Ok(from)
-}
-
-async fn file_filing(workspace_root: &Path, arg: &str) -> Result<()> {
-    use nucleus_core::skill_learner::filing;
-    let caller = nucleus_core::caller::detect(workspace_root).await?;
-    let from = filing_caller(&caller)?;
-    if arg != "-" {
-        bail!("give the filing on standard input (--filing -)");
-    }
-    let mut text = String::new();
-    use std::io::Read;
-    std::io::stdin().take(MAX_FILING_BYTES as u64 + 1).read_to_string(&mut text)?;
-    if text.len() > MAX_FILING_BYTES {
-        bail!("the filing is larger than {MAX_FILING_BYTES} bytes");
-    }
-    let f: filing::Filing = serde_json::from_str(&text).context("the filing is not one")?;
-    let pool = skill_learner::open(workspace_root).await?;
-    let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    let r = filing::apply_filing(&pool, workspace_root, &roots, &f, &from).await?;
-    pool.close().await;
-    if matches!(f.writes.as_slice(), [filing::Write::WindowSkipped { .. }]) && r.applied != 1 {
-        bail!("the skipped window could not be recorded: {}", r.failed.join(", "));
-    }
-    println!("{}", serde_json::to_string(&r)?);
-    Ok(())
-}
-
-/// `nucleus skill-learner-machine`, the every-node job (ADR-049 fix round
-/// of S6, N3 b; its own top-level command, so the retired node's allow list
-/// and the control-job gate tell it from the nightly run). On a worker with
-/// `[swarm]` on: review this machine's own transcripts (the live and
-/// backfill passes, and the operator's sessions for the knowledge of the
-/// profiles) and file the results with the primary; elsewhere nothing.
-pub async fn run_machine(args: Vec<std::ffi::OsString>) -> Result<()> {
-    nucleus_core::init_tracing();
-    if args.len() > 1 {
-        bail!("nucleus skill-learner-machine takes no arguments");
-    }
-    let settings = Settings::load().context("loading settings")?;
-    let workspace_root = settings.workspace_root()?;
-    machine_run(&workspace_root, &settings).await
-}
-
-async fn machine_run(workspace_root: &Path, settings: &Settings) -> Result<()> {
-    use nucleus_core::skill_learner::filing;
-    if !settings.swarm.enabled {
-        println!("skill-learner-machine: [swarm] is off; the nightly run reviews this machine's sessions");
-        return Ok(());
-    }
-    if nucleus_core::swarm::role::shared_writes(workspace_root).is_ok() {
-        println!("skill-learner-machine: this node writes the shared stores; its nightly run reviews its sessions");
-        return Ok(());
-    }
-    let _lock = take_lock(workspace_root)?;
-    let Some(pool) = skill_learner::open_read_only(workspace_root).await? else {
-        println!("skill-learner-machine: no replica of the learner's store yet");
-        return Ok(());
-    };
-    let mut ledger_rows = skill_learner::ledger::all(&pool).await?;
-    filing::worker_ledger(&settings.nodes.name, &mut ledger_rows);
-    let failures = ledger_rows.into_iter().map(|(k, r)| (k, r.failures)).collect();
-    let sender = filing::ForwardSender { ws: workspace_root.to_path_buf() };
-    let filer = filing::Forward::new(workspace_root, &settings.nodes.name, &sender, failures);
-    let index = nucleus_core::session_index::open_read_only(workspace_root).await?;
-    let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    let summary = summary_fn(workspace_root);
-    let cfg = &settings.skill_learner;
-    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: true };
-
-    // ADR-049 fix round of S11, M6/M7: the windows the primary did not take
-    // at an earlier run go first, unchanged (never reviewed again).
-    if let Err(e) = filing::Filer::resend_pending(&filer).await {
-        println!("skill-learner-machine: a kept window was not taken: {e:#}");
-        return Err(e);
-    }
-    let mut failed = None;
-    for (pass, opts) in [
-        (sweep::Pass::Live, sweep::PassOptions { limit: cfg.live_max_reviews, dry_run: false, daily_cap: false }),
-        (sweep::Pass::Backfill, sweep::PassOptions { limit: cfg.backfill_per_night, dry_run: false, daily_cap: true }),
-    ] {
-        let env = sweep::Env {
-            ws: workspace_root,
-            cfg,
-            roots: &roots,
-            pool: &pool,
-            index: index.as_ref(),
-            transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
-            library_summary: &summary,
-            now: chrono::Utc::now().timestamp(),
-            filer: Some(&filer),
-        };
-        let r = sweep::run_pass(&env, pass, opts, &backend).await.map_err(anyhow::Error::new)?;
-        println!("{}", r.summary());
-        if let Some(e) = r.error {
-            failed = Some(e);
-            break;
-        }
-    }
-    pool.close().await;
-    match failed {
-        Some(e) => bail!("skill-learner-machine: {e}"),
-        None => Ok(()),
-    }
-}
 
 /// The run lock (`flock` on [`LOCK_PATH`], released when the process ends).
 struct RunLock {
@@ -302,7 +167,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Ok(());
         }
         Cmd::Backlog { hours } => return backlog(&workspace_root, &settings, *hours).await,
-        Cmd::File { filing } => return file_filing(&workspace_root, filing).await,
         _ => {}
     }
     let dry_run = matches!(
@@ -345,7 +209,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 None => Ok(()),
             }
         }
-        Cmd::Forget { .. } | Cmd::Backlog { .. } | Cmd::File { .. } => unreachable!("handled before the run lock"),
+        Cmd::Forget { .. } | Cmd::Backlog { .. } => unreachable!("handled before the run lock"),
     }
 }
 
@@ -368,7 +232,6 @@ fn report_result(r: &sweep::PassReport) -> Result<()> {
 struct ClaudeBackend<'a> {
     workspace_root: &'a Path,
     claude: &'a nucleus_core::config::ClaudeConfig,
-    machine: bool,
 }
 
 struct ClaudeReview {
@@ -400,7 +263,7 @@ impl ClaudeBackend<'_> {
             workspace_root: self.workspace_root, claude: self.claude,
             tmux_session, agent_label: AGENT_NAME,
         }).window_name(window).max_wait(REVIEW_MAX_WAIT);
-        if self.machine { profile.local_review(nucleus_core::swarm::gate::LocalReview::MachineSweep) } else { profile }
+        profile
     }
 }
 
@@ -458,9 +321,8 @@ async fn run_one_pass(
         transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
         library_summary: &summary,
         now: chrono::Utc::now().timestamp(),
-        filer: None,
     };
-    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: false };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude };
     // A `PassFailed` keeps the report of what the pass did before its error.
     sweep::run_pass(&env, pass, opts, &backend).await.map_err(anyhow::Error::new)
 }
@@ -480,9 +342,8 @@ async fn run_promote(workspace_root: &Path, settings: &Settings, limit: u32, dry
         transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
         library_summary: &summary,
         now: chrono::Utc::now().timestamp(),
-        filer: None,
     };
-    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: false };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude };
     promote::run(&env, limit, dry_run, &backend).await
 }
 
@@ -510,7 +371,6 @@ async fn backlog(workspace_root: &Path, settings: &Settings, hours: u32) -> Resu
         transcripts_dir: nucleus_core::session_index::transcripts_dir(workspace_root),
         library_summary: &summary,
         now,
-        filer: None,
     };
     let tz = nucleus_core::claude_session::nucleus_tz();
     for w in sweep::waiting(&env).await? {
@@ -546,15 +406,7 @@ impl Nightly {
         self.error.get_or_insert(msg);
     }
 
-    /// [`Self::fail`], except for a wait at the send gate (ADR-049 S3
-    /// fix round, S3-05): one line, no error, nothing counted.
-    fn fail_or_wait(&mut self, e: &anyhow::Error, msg: String) {
-        if nucleus_core::swarm::gate::waits(e).is_some() {
-            self.lines.push(format!("waited at the send gate (not the primary now): {msg}"));
-        } else {
-            self.fail(msg);
-        }
-    }
+
 }
 
 /// Steps 1 and 2 of the nightly run.
@@ -650,7 +502,7 @@ async fn library_review(
     use skill_learner::ledger;
     let pool = skill_learner::open(workspace_root).await?;
     let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    let backend = ClaudeBackend { workspace_root, claude: &settings.claude, machine: false };
+    let backend = ClaudeBackend { workspace_root, claude: &settings.claude };
     let run_id = ledger::start_run(&pool, &ledger::RunStart { pass, ..ledger::RunStart::default() }).await?;
     let lib = review::Library::load(&pool, &roots, summary_fn(workspace_root)()).await?;
     match review::review(&backend, &pool, nucleus_core::skill_learner::filing::Writer::direct(&pool), workspace_root, &roots, &lib, task, origin).await {
@@ -676,7 +528,7 @@ async fn library_review(
             Ok((format!("{pass}: {detail}"), filed))
         }
         Err(e) => {
-            let outcome = if e.waits() { "waited" } else if matches!(e, review::ReviewError::Infra(_)) { "failed" } else { "unparsable" };
+            let outcome = if matches!(e, review::ReviewError::Infra(_)) { "failed" } else { "unparsable" };
             ledger::finish_run(&pool, run_id, outcome, None, 0, 0, Some(&e.to_string())).await?;
             match e {
                 // The cause stays in the chain, so a wait at the send gate
@@ -713,7 +565,7 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
                         run.error.get_or_insert(e);
                     }
                 }
-                Err(e) => run.fail_or_wait(&e, format!("candidate promotion failed: {e:#}")),
+                Err(e) => run.fail(format!("candidate promotion failed: {e:#}")),
             }
         }
     } else {
@@ -785,16 +637,13 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         // ADR-049 S6: the gap review, the knowledge reviews and the decision
         // of learned changes each run only while this node holds a control
         // permit.
-        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
-            return Ok(());
-        }
         match library_review(workspace_root, settings, "gap", &task, skill_learner::suggestions::SuggestionOrigin::Gap).await {
             Ok((line, filed)) => {
                 run.filed.extend(filed);
                 line
             }
             Err(e) => {
-                run.fail_or_wait(&e, format!("gap pass failed: {e:#}"));
+                run.fail(format!("gap pass failed: {e:#}"));
                 "gap: failed".into()
             }
         }
@@ -818,13 +667,13 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
                 line
             }
             Err(e) => {
-                run.fail_or_wait(&e, format!("curator failed: {e:#}"));
+                run.fail(format!("curator failed: {e:#}"));
                 "curate: failed".into()
             }
         }
     };
 
-    if cfg.enabled && nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
+    if cfg.enabled {
         decide_learned_skills(workspace_root, settings, &mut run).await;
     }
 
@@ -882,9 +731,6 @@ async fn decide_learned_skills(workspace_root: &Path, settings: &Settings, run: 
         run.lines.push(format!("learned skill changes were not decided: no trusted second reviewer ({e:#})"));
     }
     let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "skill-gap-learner") {
-        return;
-    }
     for line in apply::run(workspace_root, &pool, &settings.agents, &roots, reviewers.as_ref()).await {
         tracing::info!("learn: {line}");
         run.lines.push(line);
@@ -1015,7 +861,6 @@ fn skill_age_days(evidence: chrono::DateTime<chrono::Utc>, skill_md: &Path, now:
     (now - newest).num_days()
 }
 
-
 /// The diaries the gap pass reads, and the window they cover.
 struct Diaries {
     text: String,
@@ -1073,25 +918,6 @@ fn read_all_diaries(workspace_root: &Path, diary_root_rel: &str, days: i64, budg
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn machine_backend_starts_a_local_text_review_on_a_worker() {
-        tokio::time::timeout(std::time::Duration::from_secs(45), async {
-            use std::os::unix::fs::PermissionsExt;
-            use nucleus_core::swarm::test_support::{ws, Gate};
-            let w = ws(Gate::NotPrimary);
-            let program = w.path().join("fake-reviewer");
-            std::fs::write(&program, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.295; exit 0; fi\nstty -icanon -echo min 1\nprintf '❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)\n'\nexec cat >/dev/null\n").unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let claude = nucleus_core::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
-            let backend = ClaudeBackend { workspace_root: w.path(), claude: &claude, machine: true };
-            let tmux = format!("nucleus-test-machine-review-{}", std::process::id());
-            let profile = backend.profile("review", &tmux).program(nucleus_core::runner::Program { path: program, sha256: None });
-            assert!(profile.spawn_options().no_tools);
-            let (session, _) = profile.spawn().await.expect("the real backend's profile may start without a primary permit");
-            session.close().await.unwrap();
-            let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &tmux]).output();
-        }).await.expect("time limit");
-    }
 
     /// ADR-046 removed ADR-038's nightly WhatsApp notice: no file of this
     /// crate queues an outbound message any more. Pending suggestions reach
@@ -1343,23 +1169,5 @@ mod tests {
         let cut = read_all_diaries(ws, "diary", 7, 800);
         assert!(cut.text.contains("ALPHA-TODAY") && !cut.text.contains("ALPHA-OLD"), "{}", cut.text);
         assert!(cut.window.contains("left out for length"), "{}", cut.window);
-    }
-}
-
-#[cfg(test)]
-mod s11_fix_tests {
-    //! ADR-049 fix round of S11, L7: the learner's own caller check alone
-    //! (the forwarded family's check is tested in core).
-    use nucleus_core::caller::{Caller, Role};
-
-    fn caller(role: Role, from: Option<&str>) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: from.map(String::from) }
-    }
-
-    #[test]
-    fn the_filing_caller_check_alone() {
-        assert_eq!(super::filing_caller(&caller(Role::Detached, Some("node-w"))).unwrap(), "node-w");
-        assert!(super::filing_caller(&caller(Role::Detached, None)).is_err(), "not forwarded");
-        assert!(super::filing_caller(&caller(Role::Operator, Some("node-w"))).is_err(), "a person's command");
     }
 }

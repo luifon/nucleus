@@ -58,7 +58,7 @@ pub async fn recorded(pool: &SqlitePool, key: &str) -> Result<Option<(String, St
 
 /// Resolve the reviewer binary to its canonical path.
 pub fn reviewer_path(bin: &str) -> Result<PathBuf> {
-    let p = crate::work::tools::resolve_bin(bin)?;
+    let p = crate::pinned_tool::resolve_bin(bin)?;
     p.canonicalize().with_context(|| format!("resolving {}", p.display()))
 }
 

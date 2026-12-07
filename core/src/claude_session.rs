@@ -359,15 +359,6 @@ pub struct SpawnOptions {
     /// `--add-dir` (the operator-private tree included) and no
     /// `--allowed-tools`, whatever `add_dirs` and `allowed_tools` hold.
     pub no_tools: bool,
-    /// Package S3, reason (b): a session the node daemon starts on a worker
-    /// at the primary's signed request (a builder or reviewer placed on a
-    /// node). Its start and prompts take no permit here: the primary's call
-    /// to the node is the gated act, and the daemon accepts it only from the
-    /// node its stored answer names as primary. Set only by
-    /// `node::server` (the invariant test checks).
-    pub placed_by_primary: bool,
-    /// Closed text-only local-review class (the invariant lists its callers).
-    pub local_review: Option<crate::swarm::gate::LocalReview>,
     /// The working folder's Claude Code trust screen may be confirmed only
     /// when this is the folder (a folder Nucleus created for its sessions,
     /// [`crate::runner::trust`]); `None` = never: the screen fails the start
@@ -857,7 +848,6 @@ impl ClaudeCodeRun {
         // Package S3: a prompt Nucleus types takes a permit with maximum 0
         // (this node is primary now): the typing is local terminal input;
         // the turn it starts runs inside the session's own process.
-        let _permit = session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt, Duration::ZERO)?;
         // Size the transcript BEFORE sending: growth past this mark is proof
         // claude accepted the message.
         let pre_send_len = tokio::fs::metadata(&self.transcript_path)
@@ -993,7 +983,6 @@ async fn launch_window(
     // Package S3: the start is an outward act (the program then reaches its
     // provider from its own process); the permit covers the window's
     // creation, which is given SESSION_START_MAX.
-    let _permit = session_permit(opts, crate::swarm::gate::ActionKind::SessionStart, SESSION_START_MAX)?;
     // S3 fix round, L-3: a tmux that answers after the limit is ended, so
     // it cannot create the window after the start permit.
     let out = tokio::time::timeout(SESSION_START_MAX, Command::new("tmux").args(&new_window).kill_on_drop(true).output())
@@ -1204,8 +1193,6 @@ impl SessionPool {
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
             provider: None,
-            placed_by_primary: false,
-            local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
             code_writes: false,
@@ -2007,18 +1994,6 @@ async fn ensure_tmux_account_env(server: &[&str], account: Option<&str>) {
 /// process (package S3).
 pub const SESSION_START_MAX: Duration = Duration::from_secs(10);
 
-/// The permit of a session's start or prompt (package S3); none for a
-/// session the node daemon starts for the primary (reason (b)).
-pub(crate) fn session_permit(opts: &SpawnOptions, kind: crate::swarm::gate::ActionKind, max: Duration) -> Result<Option<crate::swarm::gate::Permit>> {
-    if opts.local_review.is_some() {
-        anyhow::ensure!(opts.no_tools && opts.runner == RunnerId::ClaudeCode, "a local review must be a tool-free Claude Code session");
-        return Ok(None);
-    }
-    if opts.placed_by_primary {
-        return Ok(None);
-    }
-    crate::swarm::gate::act(&opts.workspace_root, &crate::swarm::gate::Action { kind, max }).map(Some)
-}
 
 /// The `claude` binary a session starts: the options' program (hash checked
 /// right before the start) or [`claude_bin`].
@@ -3730,8 +3705,6 @@ mod tests {
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
             provider: None,
-            placed_by_primary: false,
-            local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
             code_writes: false,
@@ -4409,60 +4382,10 @@ mod tests {
         crate::runner::Program { path, sha256: None }
     }
 
-    /// Package S3: a session's start and its prompts take a permit; a
-    /// session the daemon starts for the primary takes none (reason (b)).
-    #[test]
-    fn a_session_start_and_its_prompts_take_a_permit_unless_placed_by_the_primary() {
-        use crate::swarm::gate::ActionKind;
-        use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
-        let w = ws(Gate::NotPrimary);
-        let mut o = args_test_opts(w.path(), vec![]);
-        let e = session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap_err();
-        assert_eq!(waits_code(&e), Some("names-other"));
-        assert_eq!(waits_code(&session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap_err()), Some("names-other"));
-        o.placed_by_primary = true;
-        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
-        for g in [Gate::Off, PRIMARY] {
-            let w = ws(g);
-            assert!(session_permit(&args_test_opts(w.path(), vec![]), ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_some());
-        }
-    }
 
 
 
-    #[test]
-    fn local_reviews_are_text_only_and_outward_tools_still_need_a_permit() {
-        use crate::swarm::{gate::{ActionKind, LocalReview}, test_support::{ws, Gate}};
-        let w = ws(Gate::NotPrimary);
-        let mut o = args_test_opts(w.path(), vec![]);
-        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err());
-        o.local_review = Some(LocalReview::MachineSweep);
-        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "tools cannot use the class");
-        o.no_tools = true;
-        for kind in [LocalReview::MachineSweep, LocalReview::OperatorKnowledge] {
-            o.local_review = Some(kind);
-            assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
-            assert!(session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap().is_none());
-        }
-        o.local_review = None;
-        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "other jobs still wait");
-    }
 
-    /// Package S3: a start that waits opens no window.
-    #[tokio::test]
-    async fn a_session_start_that_waits_opens_no_window() {
-        if isolated_tmux("a_session_start_that_waits_opens_no_window") { return; }
-        use crate::swarm::test_support::{waits_code, ws, Gate};
-        let w = ws(Gate::NotPrimary);
-        let mut o = args_test_opts(w.path(), vec![]);
-        o.tmux_session = format!("nucleus-s3-gate-{}", std::process::id());
-        let e = tokio::time::timeout(Duration::from_secs(30), Session::spawn(o.clone())).await.unwrap().err().expect("waits");
-        assert_eq!(waits_code(&e), Some("names-other"), "{e:#}");
-        let out = Command::new("tmux").args(["list-windows", "-t", &o.tmux_session, "-F", "#{window_name}"]).output().await;
-        let windows = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().count()).unwrap_or(0);
-        let _ = Command::new("tmux").args(["kill-session", "-t", &o.tmux_session]).output().await;
-        assert!(windows <= 1, "only the session's own first window, no claude window");
-    }
 
     fn fake_opts(ws: &Path, session: &str, program: crate::runner::Program) -> SpawnOptions {
         let mut o = args_test_opts(ws, vec![]);

@@ -12,9 +12,8 @@ import {
   enqueueRefusal,
   GroupAllowlist,
   isOperatorOnly,
-  isWorkSource,
+  isRetiredWorkSource,
   pickOperatorDm,
-  workSource,
   resolveQueuedTarget,
   resolveTarget,
   type TargetConfig,
@@ -117,17 +116,11 @@ test("operator-only messages reach only the operator; replies stay in the writer
   assert.equal(isOperatorOnly(otherChat, "chat-reply"), false);
 });
 
-test("work rows are operator-only under the new and the pre-rename source names", () => {
-  const otherChat = ["55119", "66666666"].join("") + "@s.whatsapp.net";
+test("retired work rows are detected under both source names", () => {
   for (const source of ["work", "work:4", "work:ask", "intake", "intake:4", "intake:note"]) {
-    assert.equal(isOperatorOnly(otherChat, source), true, source);
-    assert.equal(isWorkSource(source), true, source);
+    assert.equal(isRetiredWorkSource(source), true, source);
   }
-  for (const source of ["workshop", "intakes", "chat-reply", "task:1"]) assert.equal(isWorkSource(source), false, source);
-  assert.equal(workSource("intake:4"), "work:4");
-  assert.equal(workSource("intake"), "work");
-  assert.equal(workSource("intakes:4"), "intakes:4");
-  assert.equal(workSource("work:ask"), "work:ask");
+  for (const source of ["workshop", "intakes", "chat-reply", "task:1"]) assert.equal(isRetiredWorkSource(source), false, source);
 });
 
 test("an operator LID is a sendable DM; another LID is not", () => {

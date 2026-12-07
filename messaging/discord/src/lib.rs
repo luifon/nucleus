@@ -23,23 +23,12 @@ use serenity::async_trait;
 use serenity::client::Client;
 use serenity::http::Http;
 use sqlx::SqlitePool;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The time limit of one post of this bot (package S3: its permit's
-/// maximum).
-const POST_MAX: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Package S3: every post of this bot (a message, an interaction response
-/// or follow-up, the typing indicator, the slash-command registration)
-/// takes a permit immediately before it and runs at most [`POST_MAX`]. A
-/// refusal is a `swarm::gate::Waits` error: nothing is posted. Receiving
-/// (the gateway connection and reading an arriving message's channel) is
-/// package S9's matter, not gated here.
-async fn post<T>(ws: &Path, f: impl std::future::Future<Output = serenity::Result<T>>) -> Result<T> {
-    use nucleus_core::swarm::gate::{act, Action, ActionKind};
-    let permit = act(ws, &Action { kind: ActionKind::DiscordSend, max: POST_MAX })?;
-    tokio::time::timeout(permit.max(), f).await.context("the Discord post did not finish within its limit")?.context("discord post")
+/// Send a Discord request with a bounded wait.
+async fn post<T>(f: impl std::future::Future<Output = serenity::Result<T>>) -> Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(20), f).await.context("the Discord post did not finish within its limit")?.context("discord post")
 }
 
 const AGENT_NAME: &str = "discord";
@@ -116,9 +105,8 @@ impl Handler {
     }
 
     async fn process(&self, http: Arc<Http>, job: Job) -> Result<()> {
-        // One typing indicator (it shows for a few seconds), through the
-        // gate; a refusal shows none.
-        let _ = post(&self.workspace_root, job.channel_id.broadcast_typing(&http)).await;
+        // Show a typing indicator while preparing the reply.
+        let _ = post(job.channel_id.broadcast_typing(&http)).await;
 
         // Persisted session_id for graceful restart — None means first ever
         // message for this channel, so the pool will spawn a fresh session.
@@ -148,7 +136,7 @@ impl Handler {
         .await?;
 
         let reply = if result.reply.trim().is_empty() { "(no response)" } else { &result.reply };
-        send_chunked(&self.workspace_root, &http, job.channel_id, reply).await?;
+        send_chunked(&http, job.channel_id, reply).await?;
 
         // Diary auto-append.
         let summary = format!(
@@ -205,7 +193,7 @@ impl EventHandler for Handler {
                         .required(true),
                 ),
         ];
-        match post(&self.workspace_root, Command::set_global_commands(&ctx.http, commands)).await {
+        match post(Command::set_global_commands(&ctx.http, commands)).await {
             Ok(set) => tracing::info!("discord: registered {} global slash commands", set.len()),
             Err(e) => tracing::warn!("discord: slash command registration failed: {}", e),
         }
@@ -221,7 +209,7 @@ impl EventHandler for Handler {
     async fn interaction_create(&self, ctx: serenity::client::Context, interaction: Interaction) {
         let Some(cmd) = interaction.command() else { return; };
         if !self.is_allowed(&cmd.user.id) {
-            let _ = post(&self.workspace_root, cmd.create_response(&ctx.http, CreateInteractionResponse::Message(
+            let _ = post(cmd.create_response(&ctx.http, CreateInteractionResponse::Message(
                 CreateInteractionResponseMessage::new()
                     .content(":no_entry: not on the allowlist")
                     .ephemeral(true),
@@ -229,12 +217,9 @@ impl EventHandler for Handler {
             return;
         }
         // Defer so we have time to do work.
-        if post(&self.workspace_root, cmd.create_response(&ctx.http, CreateInteractionResponse::Defer(
+        let _ = post(cmd.create_response(&ctx.http, CreateInteractionResponse::Defer(
             CreateInteractionResponseMessage::new().ephemeral(true),
-        ))).await.is_err_and(|e| nucleus_core::swarm::gate::waits(&e).is_some()) {
-            // Package S3: this node may not post; the command is not run.
-            return;
-        }
+        ))).await;
 
         let reply = match cmd.data.name.as_str() {
             "status" => handle_status().await,
@@ -247,7 +232,7 @@ impl EventHandler for Handler {
             Ok(c) => c,
             Err(e) => format!(":warning: {}", e),
         };
-        let _ = post(&self.workspace_root, cmd.create_followup(&ctx.http, CreateInteractionResponseFollowup::new()
+        let _ = post(cmd.create_followup(&ctx.http, CreateInteractionResponseFollowup::new()
             .content(content)
             .flags(MessageFlags::SUPPRESS_EMBEDS)
             .ephemeral(true)
@@ -277,15 +262,10 @@ impl EventHandler for Handler {
         }
         match result {
             Ok(_) => {}
-            // Package S3: a session start, prompt or post waited at the send
-            // gate: no error message is posted.
-            Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
-                tracing::info!(wait = %format!("{e:#}"), "discord: the turn waits at the send gate");
-            }
             Err(e) => {
                 tracing::error!(error = ?e, "discord: process failed");
                 let err_msg = format!(":warning: handler error:\n```\n{}\n```", e);
-                let _ = post(&self.workspace_root, msg.channel_id.say(&http, err_msg)).await;
+                let _ = post(msg.channel_id.say(&http, err_msg)).await;
             }
         }
     }
@@ -471,7 +451,7 @@ async fn save_session(pool: &SqlitePool, channel_id: u64, session_id: &str, is_n
     Ok(())
 }
 
-async fn send_chunked(ws: &Path, http: &Http, channel: ChannelId, body: &str) -> Result<()> {
+async fn send_chunked(http: &Http, channel: ChannelId, body: &str) -> Result<()> {
     // Suppress URL link previews on every outbound message — they're chat
     // replies, not curated link cards, and embeds 5x the visual size for
     // no benefit.
@@ -480,7 +460,7 @@ async fn send_chunked(ws: &Path, http: &Http, channel: ChannelId, body: &str) ->
         .flags(MessageFlags::SUPPRESS_EMBEDS);
 
     if body.len() <= MAX_DISCORD_CHARS {
-        post(ws, channel.send_message(http, new_msg(body))).await.context("discord send_message")?;
+        post(channel.send_message(http, new_msg(body))).await.context("discord send_message")?;
         return Ok(());
     }
     let mut start = 0;
@@ -494,7 +474,7 @@ async fn send_chunked(ws: &Path, http: &Http, channel: ChannelId, body: &str) ->
                 end = start + nl + 1;
             }
         }
-        post(ws, channel.send_message(http, new_msg(&body[start..end]))).await.context("discord send_message chunked")?;
+        post(channel.send_message(http, new_msg(&body[start..end]))).await.context("discord send_message chunked")?;
         start = end;
     }
     Ok(())
@@ -515,10 +495,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let token = std::env::var("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN not set")?;
 
     let workspace_root = settings.workspace_root()?;
-    // ADR-049 S7: the bot connects only on the primary; on a worker it
-    // waits (it reads the stored answer every `[swarm] role_watch_every`).
-    let role = Arc::new(nucleus_core::swarm::switch::RoleWatch::new(&workspace_root));
-    wait_until_primary(&role).await;
     let persona = nucleus_core::config::resolve_persona(&settings.identity, "discord", None)
         .context("resolving Discord persona (ADR-009)")?;
 
@@ -615,76 +591,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         .await
         .context("building serenity client")?;
 
-    // ADR-049 S7: when this node stops being the primary the bot leaves the
-    // gateway within one role read; the process ends and its service
-    // manager starts it again, where it waits for the primary role.
-    {
-        let shards = client.shard_manager.clone();
-        let role = role.clone();
-        tokio::spawn(async move {
-            wait_until_worker(&role).await;
-            tracing::info!("discord: this node is not the primary now; leaving the gateway");
-            shards.shutdown_all().await;
-        });
-    }
-
     tracing::info!("discord: starting up");
     client.start().await.context("running serenity client")?;
     Ok(())
-}
-
-/// Wait while this node is a worker (ADR-049 S7).
-async fn wait_until_primary(role: &nucleus_core::swarm::switch::RoleWatch) {
-    let mut told = false;
-    while !role.role().acts() {
-        if !told {
-            tracing::info!("discord: this node is not the primary; the bot connects only on the primary");
-            told = true;
-        }
-        tokio::time::sleep(role.every()).await;
-    }
-}
-
-/// Wait until this node is a worker (ADR-049 S7).
-async fn wait_until_worker(role: &nucleus_core::swarm::switch::RoleWatch) {
-    while role.role().acts() {
-        tokio::time::sleep(role.every()).await;
-    }
-}
-
-#[cfg(test)]
-mod gate_tests {
-    /// Package S3: a post of the Discord bot takes its permit before its
-    /// request is made: refused, the request future is never polled; with
-    /// `[swarm]` off it runs within its limit.
-    #[tokio::test]
-    async fn a_post_takes_its_permit_before_the_request() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = std::env::temp_dir().join(format!("nucleus-discord-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        struct D(std::path::PathBuf);
-        impl D {
-            fn path(&self) -> &std::path::Path {
-                &self.0
-            }
-        }
-        impl Drop for D {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let d = D(dir);
-        let polled = AtomicBool::new(false);
-        let ran = || async { polled.store(true, Ordering::SeqCst); Ok::<_, serenity::Error>(1) };
-        assert_eq!(super::post(d.path(), ran()).await.unwrap(), 1, "no nucleus.toml: [swarm] off");
-        polled.store(false, Ordering::SeqCst);
-        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\ninternet_probe = \"127.0.0.1:9\"\n[instance]\ntest = true\n").unwrap();
-        let e = super::post(d.path(), ran()).await.unwrap_err();
-        assert_eq!(
-            nucleus_core::swarm::gate::waits(&e).map(|wait| &wait.refusal),
-            Some(&nucleus_core::swarm::gate::Refusal::Settings),
-        );
-        assert!(!polled.load(Ordering::SeqCst), "the request was not made");
-    }
 }

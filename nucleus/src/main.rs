@@ -16,9 +16,6 @@ use std::ffi::OsString;
 
 mod schemas;
 mod stores;
-#[cfg(test)]
-mod s10_rules_tests;
-
 const USAGE: &str = "\
 nucleus — Nucleus services and operator tools
 
@@ -28,20 +25,16 @@ Services (run by launchd):
   distiller             daily diary distillation pass
   reminders <sub>       time-triggered notifications (due|add|list|show|…)
   skill-gap-learner     transcript sweep + curator (learn|sweep|backfill)
-  skill-learner-machine this machine's own sessions, filed with the primary (ADR-049)
   discord               Discord bot daemon
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
   news-fetcher          feed pull + profile ranking → widget feed
   dashboard             web dashboard + API
-  node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)
-  vault-sync <sub>      the vault on every node (run|gate|status|resolve|conflicts|stignore|commit)
+  vault-sync <sub>      regenerate credential exclusions (stignore)
   deploy <sub>          job templates from tools/jobs.toml (units)
   instance check        outward actions of this instance; refuses a wrong test instance (ADR-049)
   models show           the table of models per level and the latest choice per level (ADR-049)
-  intake --words -      give work in your own words; intake show lists arrivals (ADR-049)
-  swarm status          this node's role, term and permit; swarm report is the swarm-report job (ADR-049)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -51,10 +44,8 @@ Operator tools:
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   needs-you <sub>       what waits on you (list|preview)
-  work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   home <sub>           shared Home widget feeds (attention|calendar|study|vault)
   needs-me <sub>        actions that need the operator (list|add|edit|…)
-  events <sub>          report and list pipeline events (emit|list)
   operator-auth <sub>   dashboard operator authentication
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   agents <sub>          learned skill edits and reviewer trust
@@ -88,21 +79,7 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    if let Some(result) = nucleus_core::node::signer_caller::early_entry() {
-        return result;
-    }
-    nucleus_core::swarm::gate::bind_process();
-    // Keep the forwarded id before the runtime starts a thread.
-    nucleus_core::swarm::forward::take_forward_env();
-    let result = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_main());
-    match result {
-        Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
-            eprintln!("{e:#}");
-            Ok(())
-        }
-        r => r,
-    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_main())
 }
 
 async fn run_main() -> Result<()> {
@@ -110,12 +87,6 @@ async fn run_main() -> Result<()> {
     // schema, so a database missing from the registry fails at its first
     // open instead of running without update snapshots.
     nucleus_core::migrate::install_registry(schemas::ALL);
-    // ADR-049 S10: the write functions of the stores owned outside core,
-    // for a returning node's change records (the node daemon applies them).
-    nucleus_core::swarm::changes::register(std::sync::Arc::new(reminders::store::ChangeApplier));
-    nucleus_core::swarm::changes::register(std::sync::Arc::new(news_fetcher::store::ChangeApplier));
-    nucleus_core::swarm::changes::register(std::sync::Arc::new(nucleus_dashboard::ChatChangeApplier));
-    nucleus_core::swarm::changes::register(std::sync::Arc::new(gmail::ChangeApplier));
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
         print!("{USAGE}");
@@ -196,42 +167,7 @@ async fn run_main() -> Result<()> {
         }
         return Err(e);
     }
-    // ADR-049 S6 (ruling D-S6.1): a control job's command on a node without
-    // a control permit exits 0 at once with one log line and writes nothing
-    // (every control job is installed and started on every node).
-    {
-        let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        if nucleus_core::swarm::role::control_job_command(&name, &args).is_some() {
-            if let Some(root) = nucleus_core::config::Settings::load().ok().and_then(|s| s.workspace_root().ok()) {
-                if let Some(line) = nucleus_core::swarm::role::control_job_gate(&root, &name, &args) {
-                    eprintln!("{line}");
-                    std::process::exit(0);
-                }
-            }
-        }
-    }
     nucleus_core::instance::configure_root(&argv[1..])?;
-    // ADR-049 S4b (ruling D-S4.1): on a worker, a command of a family that
-    // writes a shared database runs on the replica (reading), is forwarded
-    // to the primary (its output and exit status come back), or stays
-    // refused with its reason (core/src/swarm/forward.rs, TABLE).
-    if name != "needs-me" && nucleus_core::swarm::forward::is_family(&name) {
-        let args: Vec<String> = argv.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        // The workspace the command itself uses; settings that cannot be
-        // read leave the command to report it.
-        if let Some(root) = nucleus_core::config::Settings::load().ok().and_then(|s| s.workspace_root().ok()) {
-            if let Some(code) = nucleus_core::swarm::forward::at_start(&root, &name, &args, family_tree(&name)).await.map_err(anyhow::Error::new)? {
-                std::process::exit(code);
-            }
-        }
-    }
-    // ADR-049 S4b: one forwarded command on the primary, started by the node
-    // daemon with the caller statement in its environment (hidden).
-    if name == nucleus_core::swarm::forward::RUN_COMMAND {
-        nucleus_core::init_tracing_stderr();
-        let ws = nucleus_core::config::Settings::load()?.workspace_root()?;
-        return nucleus_core::swarm::forward::run_job(&ws, &std::env::current_exe()?, family_tree).await;
-    }
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
@@ -253,8 +189,6 @@ async fn run_main() -> Result<()> {
             | "needs-me"
             | "session-send"
             | "session-search"
-            | "work"
-            | "events"
             | "skills"
             | "operator-auth"
             | "generations"
@@ -267,8 +201,6 @@ async fn run_main() -> Result<()> {
             | "deploy"
             | "instance"
             | "models"
-            | "intake"
-            | "swarm"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -283,10 +215,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "run one daily diary distillation pass")?;
             distiller::run(sub).await
         }
-        "machine-upkeep" => {
-            no_args(&name, &sub, "refresh this machine's session index and usage records (with [swarm] on)")?;
-            distiller::machine_upkeep(sub).await
-        }
         "discord" => {
             no_args(&name, &sub, "run the Discord bot daemon")?;
             discord::run(sub).await
@@ -299,7 +227,6 @@ async fn run_main() -> Result<()> {
         "reminders" => reminders::run(sub).await,
         "needs-you" => reminders::needs_you::run(sub).await,
         "skill-gap-learner" => skill_gap_learner::run(sub).await,
-        "skill-learner-machine" => skill_gap_learner::run_machine(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "session-search" => nucleus_core::cmd::session_search::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,
@@ -311,8 +238,6 @@ async fn run_main() -> Result<()> {
         "home" => nucleus_core::cmd::home::run(sub).await,
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
-        "work" => nucleus_core::cmd::work::run(sub).await,
-        "events" => nucleus_core::cmd::events::run(sub).await,
         "operator-auth" => nucleus_core::cmd::operator_auth::run(sub).await,
         "generations" => generations::run(sub).await,
         "rollback" => generations::run_rollback(sub).await,
@@ -322,7 +247,6 @@ async fn run_main() -> Result<()> {
             generations::print_schema_versions(schemas::ALL)
         }
         "agents" => nucleus_core::cmd::agents::run(sub).await,
-        "node" => nucleus_core::cmd::node::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
         "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "broker" => nucleus_core::cmd::broker::run(sub).await,
@@ -330,8 +254,6 @@ async fn run_main() -> Result<()> {
         "deploy" => deploy::run(sub).await,
         "instance" => nucleus_core::cmd::instance::run(sub).await,
         "models" => nucleus_core::cmd::models::run(sub).await,
-        "intake" => nucleus_core::cmd::intake::run(sub).await,
-        "swarm" => nucleus_core::cmd::swarm::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())
@@ -339,45 +261,6 @@ async fn run_main() -> Result<()> {
         other => {
             eprint!("{USAGE}");
             bail!("unknown command: {other}");
-        }
-    }
-}
-
-/// The parser of each family a worker forwards or runs on the replica
-/// (ADR-049 S4b).
-fn family_tree(name: &str) -> Option<clap::Command> {
-    Some(match name {
-        "reminders" => reminders::command_tree(),
-        "needs-me" => nucleus_core::cmd::attention::command_tree(),
-        "tasks" => nucleus_core::cmd::tasks::command_tree(),
-        "work" => nucleus_core::cmd::work::command_tree(),
-        "intake" => nucleus_core::cmd::intake::command_tree(),
-        "skills" => nucleus_core::cmd::skills::command_tree(),
-        "agents" => nucleus_core::cmd::agents::command_tree(),
-        "events" => nucleus_core::cmd::events::command_tree(),
-        "models" => nucleus_core::cmd::models::command_tree(),
-        "skill-gap-learner" => skill_gap_learner::command_tree(),
-        _ => return None,
-    })
-}
-
-
-#[cfg(test)]
-mod forward_table_tests {
-    /// ADR-049 S4b: every subcommand of every family a worker forwards or
-    /// runs on the replica is in the table (core has no reminders parser).
-    #[test]
-    fn every_subcommand_of_every_family_is_forwarded_local_or_refused() {
-        use nucleus_core::swarm::forward::{entry, leaves, FAMILIES, TABLE};
-        for (family, _) in FAMILIES {
-            let tree = super::family_tree(family).expect("a parser for every family");
-            let paths = leaves(&tree);
-            let missing: Vec<String> = paths.iter().filter(|p| entry(family, p).is_none()).map(|p| format!("`{family} {}`", p.join(" "))).collect();
-            assert!(missing.is_empty(), "neither forwarded, local nor refused on a worker: {}", missing.join(", "));
-            for e in TABLE.iter().filter(|e| e.family == *family) {
-                let p: Vec<String> = e.path.iter().map(|s| s.to_string()).collect();
-                assert!(paths.contains(&p), "the table names `{family} {}`, which does not exist", p.join(" "));
-            }
         }
     }
 }

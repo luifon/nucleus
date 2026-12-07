@@ -147,11 +147,6 @@ async fn settle(pool: &SqlitePool, workspace_root: &std::path::Path, run_id: &st
         // ADR-049 S3 fix round, S3-05: a step that waited at the send gate is
         // not a failure: the run's row is removed (no failed run, no diary
         // line); the next run starts over.
-        Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
-            store::forget_run(&pool, &run_id).await?;
-            tracing::info!(why = %format!("{e:#}"), "news run waited at the send gate; nothing recorded");
-            Err(e)
-        }
         Err(e) => {
             // The existing news.json is deliberately left alone — the widget
             // keeps showing the last good day rather than an empty one.
@@ -213,9 +208,6 @@ async fn pipeline(
         tracing::info!("nothing new survived freshness and dedup — refreshing the feed in place");
     } else {
         tracing::info!(count = fresh.len(), "ranking");
-        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
-            return Ok(());
-        }
         store::insert_items(pool, &fresh).await?;
 
         let ranked = rank::rank_items(workspace_root, settings, &profile, &fresh).await?;
@@ -252,9 +244,6 @@ async fn pipeline(
         return Ok(());
     }
 
-    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
-        return Ok(());
-    }
     let brief = write_brief(pool, workspace_root, settings, &profile, &surfaced, run_id, diag).await?;
 
     let feed = widget::Feed {
@@ -289,12 +278,8 @@ async fn pipeline(
 async fn fetch_all(pool: &SqlitePool, workspace_root: &std::path::Path, http: &reqwest::Client, sources: &[feed::SourceRow]) -> Result<Option<Vec<ParsedItem>>> {
     let mut fetched: Vec<ParsedItem> = Vec::new();
     for src in sources {
-        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "news-fetcher") {
-            return Ok(None);
-        }
         // The feed read sends no state: a read permit (maximum 0), its own
         // limit (S3-08).
-        nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;
         match feed::fetch_source(http, src).await {
             Ok(items) => {
                 tracing::info!(source = %src.name, parsed = items.len(), "fetched");
@@ -728,55 +713,4 @@ mod unit_permit_tests {
         (url, n)
     }
 
-    /// S3-05: a run that waited at the send gate leaves no run row and no
-    /// diary line; a real failure is recorded.
-    #[tokio::test]
-    async fn a_run_that_waited_leaves_no_failure_record() {
-        use nucleus_core::swarm::test_support::{self, Gate};
-        let d = tempfile::tempdir().unwrap();
-        let ws = d.path();
-        std::fs::create_dir_all(ws.join("memory")).unwrap();
-        let pool = db::open(&ws.join("memory/news.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, &store::SCHEMA).await.unwrap();
-        test_support::set_gate(ws, Gate::NotPrimary, "");
-        let waited = nucleus_core::swarm::gate::act(ws, &nucleus_core::swarm::gate::Action::read()).unwrap_err();
-        assert!(nucleus_core::swarm::gate::waits(&waited).is_some());
-        store::record_run_start(&pool, "r1").await.unwrap();
-        assert!(settle(&pool, ws, "r1", &RunDiagnostics::default(), Err(waited)).await.is_err());
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fetcher_runs").fetch_one(&pool).await.unwrap();
-        assert_eq!(rows, 0, "no run row");
-        assert!(!ws.join("memory/diaries").exists(), "no diary line");
-        store::record_run_start(&pool, "r2").await.unwrap();
-        let _ = settle(&pool, ws, "r2", &RunDiagnostics::default(), Err(anyhow::anyhow!("feed parse error"))).await;
-        let err: Option<String> = sqlx::query_scalar("SELECT error FROM fetcher_runs WHERE run_id = 'r2'").fetch_one(&pool).await.unwrap();
-        assert_eq!(err.as_deref(), Some("feed parse error"), "a real failure is recorded");
-    }
-
-    /// ADR-049 S6: a run whose control permit ends between two sources stops
-    /// before the second: one source fetched, nothing ranked or written.
-    #[tokio::test]
-    async fn a_run_whose_permit_ends_stops_before_its_next_source() {
-        use nucleus_core::swarm::{gate::unit_hook, test_support};
-        let _serial = unit_hook::serial();
-        let d = tempfile::tempdir().unwrap();
-        let ws = d.path();
-        std::fs::create_dir_all(ws.join("memory")).unwrap();
-        let pool = db::open(&ws.join("memory/news.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, &store::SCHEMA).await.unwrap();
-        sqlx::query("INSERT INTO sources (id, name, url, kind, enabled) VALUES (1, 'a', 'x', 'rss', 1), (2, 'b', 'y', 'rss', 1)").execute(&pool).await.unwrap();
-        let (a, na) = feed_server();
-        let (b, nb) = feed_server();
-        let sources = vec![feed::SourceRow { id: 1, name: "a".into(), url: a }, feed::SourceRow { id: 2, name: "b".into(), url: b }];
-        test_support::set_gate(ws, test_support::PRIMARY, "");
-        unit_hook::set(ws, |ws, n| {
-            if n == 1 {
-                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
-            }
-        });
-        let out = fetch_all(&pool, ws, &feed::http_client().unwrap(), &sources).await;
-        unit_hook::clear();
-        assert!(out.unwrap().is_none(), "stopped");
-        assert_eq!(na.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(nb.load(std::sync::atomic::Ordering::SeqCst), 0, "the second source is not fetched");
-    }
 }

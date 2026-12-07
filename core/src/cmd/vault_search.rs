@@ -55,7 +55,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let settings = crate::config::Settings::load().context("loading settings")?;
     let workspace_root = settings.workspace_root()?;
     let vault = settings.obsidian.vault_dir();
-    let notice = crate::vault::sync::state::guard_with(&workspace_root, &settings.nodes, &settings.vault_sync, true).await?;
     let writer = index::Writer::open(&workspace_root).await?;
 
     let t0 = std::time::Instant::now();
@@ -76,9 +75,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         );
     }
     if cli.reindex && cli.query.is_empty() {
-        if let Some(n) = &notice {
-            eprintln!("{n}");
-        }
+
         return Ok(());
     }
     let query = cli.query.join(" ");
@@ -100,11 +97,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             #[serde(skip_serializing_if = "Option::is_none")]
             vault_copy: Option<&'a str>,
         }
-        println!("{}", serde_json::to_string_pretty(&Out { result: &result, vault_copy: notice.as_deref() })?);
+        println!("{}", serde_json::to_string_pretty(&Out { result: &result, vault_copy: None })?);
         return Ok(());
-    }
-    if let Some(n) = &notice {
-        println!("({n})\n");
     }
     if result.hits.is_empty() {
         println!("no notes match {query:?}");

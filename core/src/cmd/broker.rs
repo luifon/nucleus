@@ -152,7 +152,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Login { reference, storage_state } => {
-            let mut r = gated_request(&socket, &OutRequest::Login { reference: &reference, limit_ms: None }, false).await?;
+            let mut r = workspace_request(&socket, &OutRequest::Login { reference: &reference, limit_ms: None }, false).await?;
             if let (Some("needs_operator"), Some(step)) = (r.error.as_deref(), r.step.clone()) {
                 // ADR-045 §6: the broker holds the page; the operator finishes
                 // the step in the dashboard's live login view and the login
@@ -198,7 +198,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     Err(e) => eprintln!("recording the login step for the operator's WhatsApp notice failed: {e:#}"),
                 }
                 eprintln!("{}", broker::steps::session_text(route, &reference, minutes, public_url.as_deref(), &step));
-                let outcome = gated_request(&socket, &OutRequest::LoginContinue { step: &step }, true).await;
+                let outcome = workspace_request(&socket, &OutRequest::LoginContinue { step: &step }, true).await;
                 if let Some(ws) = &ws {
                     let reason = match &outcome {
                         Ok(o) if o.storage_state.is_some() => "logged_in".to_string(),
@@ -371,67 +371,19 @@ fn read_hidden(prompt: &str) -> Result<broker::secret::Secret> {
     Ok(broker::secret::Secret::new(std::mem::take(&mut *line)))
 }
 
-/// Package S3, Q4 (i): a request to the login broker from the workspace
-/// side takes a permit immediately before it. A login takes `[swarm]
-/// act_max` and runs at most that long. A continued login (`held`) waits in
-/// the broker for the operator's step: the held step is not counted, so it
-/// takes a permit with maximum 0 (this node is primary now) and keeps no
-/// limit of its own beyond the broker's. The workspace comes from the
-/// settings or `NUCLEUS_WORKSPACE_ROOT`; without one the gate cannot be
-/// read and the request is refused.
-async fn gated_request(socket: &std::path::Path, req: &OutRequest<'_>, held: bool) -> Result<broker::protocol::Response> {
-    let ws = crate::config::Settings::load()
-        .ok()
-        .and_then(|s| s.workspace_root().ok())
-        .or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").and_then(|r| crate::config::resolve_workspace_root(std::path::Path::new(&r), None).ok()))
-        .context("no workspace: the send gate cannot be read, so the broker is not asked")?;
-    gated_request_in(&ws, socket, req, held).await
-}
-
-/// [`gated_request`] for the workspace `ws`.
-async fn gated_request_in(ws: &std::path::Path, socket: &std::path::Path, req: &OutRequest<'_>, held: bool) -> Result<broker::protocol::Response> {
-    let ws = ws.to_path_buf();
+async fn workspace_request(socket: &std::path::Path, req: &OutRequest<'_>, held: bool) -> Result<broker::protocol::Response> {
     if held {
-        let _permit = crate::swarm::gate::act(&ws, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::BrokerRequest, max: std::time::Duration::ZERO })?;
         return broker::client::request(socket, req).await;
     }
-    let max = crate::config::load_swarm(&ws).ok().and_then(|(c, _, _)| c.timing().ok()).map(|t| t.act_max).unwrap_or(std::time::Duration::from_secs(40));
-    let permit = crate::swarm::gate::act(&ws, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::BrokerRequest, max })?;
-    // S3-07: a login carries the permit's maximum; the broker stops it there.
-    let with_limit;
+    let timeout = std::time::Duration::from_secs(40);
+    let limited;
     let req = match req {
         OutRequest::Login { reference, .. } => {
-            with_limit = OutRequest::Login { reference, limit_ms: Some(permit.max().as_millis() as u64) };
-            &with_limit
+            limited = OutRequest::Login { reference, limit_ms: Some(timeout.as_millis() as u64) };
+            &limited
         }
         other => other,
     };
-    tokio::time::timeout(permit.max(), broker::client::request(socket, req))
-        .await
+    tokio::time::timeout(timeout, broker::client::request(socket, req)).await
         .context("the broker did not answer within the request's limit")?
-}
-
-#[cfg(test)]
-mod gate_tests {
-    use super::*;
-    use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
-
-    /// Package S3, Q4 (i): a broker request takes its permit before the
-    /// socket is opened (a login: act_max; a held continuation: maximum 0).
-    #[tokio::test]
-    async fn a_broker_request_takes_its_permit_before_the_socket_opens() {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let sock = std::path::Path::new("/nonexistent-dir/broker.sock");
-            for held in [false, true] {
-                let e = gated_request_in(ws(Gate::NotPrimary).path(), sock, &OutRequest::Status, held).await.unwrap_err();
-                assert_eq!(waits_code(&e), Some("names-other"));
-            }
-            for g in [Gate::Off, PRIMARY] {
-                let e = gated_request_in(ws(g).path(), sock, &OutRequest::Status, false).await.unwrap_err();
-                assert!(waits_code(&e).is_none() && format!("{e:#}").contains("connecting"), "{g:?}: past the gate: {e:#}");
-            }
-        })
-        .await
-        .unwrap();
-    }
 }

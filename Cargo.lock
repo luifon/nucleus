@@ -1233,7 +1233,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
- "swarm-proto",
  "tar",
  "tempfile",
  "tokio",
@@ -1998,13 +1997,10 @@ dependencies = [
  "news-fetcher",
  "nucleus-core",
  "nucleus-dashboard",
- "nucleus-decider",
  "reminders",
  "serde_json",
  "skill-gap-learner",
  "sqlx",
- "swarm-fault-proxy",
- "swarm-proto",
  "tempfile",
  "tokio",
  "vault-check",
@@ -2038,7 +2034,6 @@ dependencies = [
  "hyper-util",
  "libc",
  "memchr",
- "nucleus-decider",
  "pbkdf2",
  "proc-macro2",
  "quote",
@@ -2057,8 +2052,6 @@ dependencies = [
  "sha1",
  "sha2",
  "sqlx",
- "swarm-fault-proxy",
- "swarm-proto",
  "syn 2.0.117",
  "tempfile",
  "thiserror 2.0.18",
@@ -2094,7 +2087,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "swarm-proto",
  "tempfile",
  "tokio",
  "tower",
@@ -2103,22 +2095,6 @@ dependencies = [
  "ts-rs",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "nucleus-decider"
-version = "0.1.0"
-dependencies = [
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "sqlx",
- "swarm-proto",
- "tempfile",
- "tokio",
- "toml",
- "tower",
 ]
 
 [[package]]
@@ -3579,27 +3555,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "swarm-fault-proxy"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "swarm-proto"
-version = "0.1.0"
-dependencies = [
- "base64",
- "libc",
- "ring",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
 
 [[package]]
 name = "syn"

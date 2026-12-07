@@ -3,4 +3,4 @@
 /**
  * What kind of thing waits. The dashboard groups and labels lines by it.
  */
-export type NeedsYouKind = "login_step" | "session_start" | "work_item" | "session_question" | "skill_suggestion" | "auto_edit" | "vault_conflict" | "backup" | "failed_fire" | "job_application" | "model" | "swarm_return" | "learner_skipped" | "unowned_transcripts" | "swarm";
+export type NeedsYouKind = "login_step" | "session_start" | "skill_suggestion" | "auto_edit" | "backup" | "failed_fire" | "job_application" | "model";

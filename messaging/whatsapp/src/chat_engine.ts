@@ -70,11 +70,9 @@ import type { InboundRow, TurnKind, TurnStore } from "./turn_store.js";
 import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
 import { filterOutbound, type SecretRules } from "./secret_filter.js";
 import { normalizeNewlines } from "./reply_context.js";
-import { SendGateWaits } from "./swarm_gate.js";
 
 /** Package S3: how soon a payload that waited at the send gate is typed
  *  again. */
-const SEND_GATE_RETRY_MS = 5_000;
 
 export { DEFAULT_TEXTS };
 export type EngineTexts = BotTexts;
@@ -215,17 +213,6 @@ export interface EngineDeps {
   compactionPollMs?: number;
 }
 
-/** The final text a DM chat session ends its turn with after `nucleus
- *  work interpret-latest` printed HANDLED: the issue pipeline already
- *  answered the operator, so the turn sends no reply. Mirrors
- *  `pipeline::WORK_HANDLED` in core/src/work/pipeline.rs. */
-export const WORK_HANDLED = "[handled by the issue pipeline]";
-
-/** The handled line of `nucleus intake latest` (ADR-049 C12; core
- *  `[work.texts] intake_handled`): intake answered the operator itself, so
- *  a turn whose final text is exactly this line sends no reply. */
-export const INTAKE_HANDLED = "[handled by intake]";
-
 export interface InboundMessage {
   chatId: string;
   pool: string;
@@ -236,9 +223,6 @@ export interface InboundMessage {
   operatorDm?: boolean;
   /** BufferJSON-encoded {key, message} for quoting the reply. */
   quotedJson: string | null;
-  /** A code-owned block typed after the message (the ADR-036 list of work
-   *  decisions, for the operator's DM only), or "" / absent for none. */
-  context?: string;
   /** The block naming the message this reply quotes (reply_context.ts),
    *  typed above the text; "" / absent when the message is not a reply. */
   replyContext?: string;
@@ -274,14 +258,12 @@ export function neutralizeMarkers(text: string): string {
 
 /** The payload typed for an operator message: the marker line, the block
  *  naming the message a reply quotes (reply_context.ts) when there is one,
- *  the text, and an optional code-owned context block after it (the ADR-036
- *  work decision list). Pure except the clock. */
+ *  and the message text. Pure except the clock. */
 export function operatorPayload(
   chatId: string,
   ref: string,
   text: string,
   kind: "text" | "voice",
-  context = "",
   replyContext = "",
 ): string {
   const header =
@@ -290,8 +272,7 @@ export function operatorPayload(
       : `[WhatsApp — chat ${chatId} — ref:${ref}]`;
   const n = (s: string) => neutralizeMarkers(normalizeNewlines(s).trim());
   const reply = replyContext.trim() ? `${n(replyContext)}\n\n` : "";
-  const tail = context.trim() ? `\n\n${n(context)}` : "";
-  return withDatePreamble(`${header}\n\n${reply}${neutralizeMarkers(normalizeNewlines(text))}${tail}`);
+  return withDatePreamble(`${header}\n\n${reply}${neutralizeMarkers(normalizeNewlines(text))}`);
 }
 
 /** The code-owned envelope an agent message is typed in: the ADR-021
@@ -490,7 +471,7 @@ class ChatActor {
       replyContext: m.replyContext?.trim() ? m.replyContext : null,
     });
     if (duplicate) return { ref, duplicate };
-    const payload = operatorPayload(this.chatId, ref, m.text, m.inputKind, m.context ?? "", m.replyContext ?? "");
+    const payload = operatorPayload(this.chatId, ref, m.text, m.inputKind, m.replyContext ?? "");
     if (this.refuseOversize(ref, payload, m.quotedJson)) return { ref, duplicate: false };
     this.issued.set(ref, "operator");
     if (m.operatorDm && !this.chatId.endsWith("@g.us")) this.operatorDmRefs.add(ref);
@@ -680,7 +661,7 @@ class ChatActor {
       } catch (err) {
         // Package S3: a start that waited at the send gate keeps the stored
         // session; nothing is wrong with it.
-        if (!resume || resumeOnly || err instanceof SendGateWaits) throw err;
+        if (!resume || resumeOnly) throw err;
         // The recorded session no longer boots (transcript gone, picker we do
         // not handle). Start a fresh one rather than failing every message.
         this.e.log.warn({ chatId: this.chatId, err: (err as Error).message }, "chat: resume failed — spawning fresh");
@@ -719,7 +700,6 @@ class ChatActor {
         const item = this.queue[0];
         let err: string | null = null;
         let submitted: SubmitResult | null = null;
-        let waits = false;
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             const s = await this.ensureSession();
@@ -728,14 +708,6 @@ class ChatActor {
             err = null;
             break;
           } catch (e) {
-            // Package S3: the start or the prompt waited at the send gate.
-            // Not a failure: no retry, no dropped session, no note; the
-            // payload stays first in the queue and is typed later.
-            if (e instanceof SendGateWaits) {
-              waits = true;
-              this.e.log.info({ chatId: this.chatId, ref: item.ref, refusal: e.refusal }, "chat: submit waits at the send gate");
-              break;
-            }
             err = (e as Error).message;
             this.e.log.warn({ chatId: this.chatId, ref: item.ref, attempt, err }, "chat: submit failed");
             if (e instanceof WedgedInputError || !(await this.session?.isAlive())) {
@@ -743,10 +715,6 @@ class ChatActor {
               await this.dropSession();
             }
           }
-        }
-        if (waits) {
-          setTimeout(() => void this.pump(), SEND_GATE_RETRY_MS).unref?.();
-          break;
         }
         this.queue.shift();
         if (err === null) {
@@ -1004,7 +972,7 @@ class ChatActor {
     const infra = finalText === null ? null : classifyInfraReply(finalText);
     const trimmed = finalText?.trim();
     const missing = finalText === null || trimmed === "" || infra === "no-turn" ||
-      (infra === null && trimmed !== WORK_HANDLED && trimmed !== INTAKE_HANDLED && this.fullyRedacted(finalText));
+      (infra === null && this.fullyRedacted(finalText));
     if (open.abandoned) {
       // Reported and closed at the ceiling. Messages the turn read after that
       // still get its final text, so nothing typed later goes unanswered.
@@ -1057,14 +1025,6 @@ class ChatActor {
     if (infra !== null) {
       noDigest(`infra: ${infra}`);
       this.handleInfra(open, infra, quote);
-      return;
-    }
-
-    // ADR-036: the issue pipeline answered this message itself.
-    if (open.kind === "operator" && (finalText.trim() === WORK_HANDLED || finalText.trim() === INTAKE_HANDLED)) {
-      noDigest("the turn answered a pipeline decision");
-      this.e.turns.endTurn(open.id, { status: "silent", replyChars: 0 });
-      this.answered(open.refs);
       return;
     }
 
@@ -1158,7 +1118,6 @@ class ChatActor {
                 r.ref,
                 r.text,
                 r.inputKind === "voice" ? "voice" : "text",
-                "",
                 r.replyContext ?? "",
               ),
               kind: "operator" as const,

@@ -42,76 +42,6 @@ fn dotenv_root(dir: &Path) -> Option<String> {
     dir.ancestors().map(|d| d.join(".env")).find(|f| f.is_file()).and_then(|f| env_file_value(&f, "NUCLEUS_WORKSPACE_ROOT"))
 }
 
-/// The send gate's state and settings directories, bound to the running
-/// executable's installation. A system installation records the state path
-/// in its root-owned configuration rather than inheriting the caller's env.
-pub(crate) fn gate_binding() -> Option<(PathBuf, PathBuf)> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let dir = exe.parent()?;
-    if dir.ends_with("target/release") || dir.ends_with("target/debug") {
-        let root = dir.parent()?.parent()?.to_path_buf();
-        return Some((root.clone(), root));
-    }
-
-
-    if exe.file_name()? == "nucleus" && dir.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-        name == "supervisor" || name.strip_prefix("gen-").is_some_and(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit()))
-    }) {
-        #[derive(serde::Deserialize)]
-        struct GenerationOwner {
-            root: PathBuf,
-        }
-        #[derive(serde::Deserialize)]
-        struct GenerationSettings {
-            #[serde(default)]
-            generations: crate::config::GenerationsConfig,
-        }
-        let generation_dir = dir.parent()?;
-        let owner: GenerationOwner = serde_json::from_slice(&std::fs::read(generation_dir.join("owner.json")).ok()?).ok()?;
-        let root = owner.root.canonicalize().ok()?;
-        let text = std::fs::read_to_string(root.join("nucleus.toml")).ok()?;
-        let config: GenerationSettings = toml::from_str(&text).ok()?;
-        let configured = root.join(config.generations.dir).canonicalize().ok()?;
-        return (generation_dir == configured).then(|| (root.clone(), root));
-    }
-
-    if dir.parent()? != Path::new("/usr/local/lib") || exe.file_name()? != "nucleus" {
-        return None;
-    }
-    let name = dir.file_name()?.to_str()?;
-    let (prefix, signer) = match (name.strip_suffix("-node"), name.strip_suffix("-signer")) {
-        (Some(prefix), _) => (prefix, false),
-        (_, Some(prefix)) => (prefix, true),
-        _ => return None,
-    };
-    let prefix = if prefix == "nucleus" {
-        None
-    } else {
-        if crate::instance_names::pattern_problem(prefix).is_some() {
-            return None;
-        }
-        Some(prefix)
-    };
-    let os = if cfg!(target_os = "macos") { crate::instance_names::Os::Macos } else { crate::instance_names::Os::Linux };
-    let names = crate::instance_names::names_for(prefix, os);
-    let settings = PathBuf::from(if signer { names.signer_etc } else { names.node_etc }).canonicalize().ok()?;
-    let env = settings.join(".env");
-    for path in [&exe, &env, &settings.join("nucleus.toml")] {
-        use std::os::unix::fs::MetadataExt;
-        if !path.is_file() || path.ancestors().any(|p| {
-            std::fs::symlink_metadata(p).map_or(true, |m| {
-                m.file_type().is_symlink() || m.uid() != 0 || m.mode() & 0o022 != 0
-            })
-        }) {
-            return None;
-        }
-    }
-    let state = PathBuf::from(env_file_value(&env, "NUCLEUS_WORKSPACE_ROOT")?);
-    if !state.is_absolute() {
-        return None;
-    }
-    Some((state.canonicalize().ok()?, settings))
-}
 
 /// Where a process stands: the root it will use and the roots it was
 /// started in.
@@ -181,52 +111,8 @@ pub(crate) fn env_file_value(path: &Path, key: &str) -> Option<String> {
     out.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// What will not work with `[swarm]` on, in code-owned lines (none with it
-/// off). F-A: the "own jobs" item can never pass without an installed
-/// generation and its supervisor (`swarm::beat::jobs_beat_cause`).
-/// F-D: the data clone's pinned `sqlite3_rsync` (`[swarm] rsync_bin`,
-/// `rsync_sha256`) is named when it is missing or does not verify.
-pub fn swarm_warnings(root: &Path, swarm: &crate::config::SwarmConfig) -> Vec<String> {
-    if !swarm.enabled {
-        return Vec::new();
-    }
-    let mut out: Vec<String> = crate::swarm::beat::jobs_beat_cause(root).into_iter().collect();
-    // F-H: the swarm's notices then go without their dashboard link.
-    if crate::swarm::notices::dashboard_link(root).is_none() {
-        out.push("NUCLEUS_PUBLIC_URL is not set (or not an http(s) address): the swarm's notices go without their dashboard link".into());
-    }
-    // F-R: what a return needs to prepare the bot's databases.
-    if let Err(e) = crate::swarm::base_schema::tool_check(root, swarm) {
-        out.push(format!("a return cannot be compared: {e:#}"));
-    }
-    if let Err(e) = crate::swarm::clone::tool(swarm) {
-        out.push(format!(
-            "the data clone cannot run: {e:#}; pin a root-owned sqlite3_rsync of SQLite 3.50.0 or later with [swarm] rsync_bin and rsync_sha256"
-        ));
-    }
-    out
-}
 
-/// The rows the broker-side commands' check evaluates (F-F): the root
-/// kind, the workspace root, the instance prefix and the signer's own names.
-pub fn add_copy_state(report: &mut Report, workspace_root: &Path) {
-    if crate::swarm::role::Local::load(workspace_root).is_ok_and(|local| {
-        crate::swarm::copy::before_genesis(workspace_root, &local, &swarm_proto::clock::SystemClock)
-    }) {
-        report.paths.push(PathRule { name: "Swarm genesis", ok: false, detail: crate::swarm::copy::BEFORE_GENESIS.into() });
-    }
-    let row = crate::swarm::copy::instance_row(workspace_root);
-    report.states.push(StateRow { name: "Swarm confirmed copy", waiting: !row.eligible, detail: row.detail });
-    report.warnings.extend(row.warning);
-}
 
-fn add_reconciliation_state(report: &mut Report, cfg: &crate::config::SwarmConfig) {
-    report.states.push(StateRow {
-        name: "Swarm reconciliation agent runs",
-        waiting: false,
-        detail: format!("reconcile_agent_runs = {}", cfg.reconcile_agent_runs),
-    });
-}
 
 
 /// The real path of an absolute `path`, in file-system order: each existing
@@ -282,19 +168,6 @@ pub fn inside(root: &Path, path: &Path) -> bool {
     }
 }
 
-/// F-S: the warning of `nucleus instance check` when the installed window
-/// supervisor refuses the current `nucleus.toml` or is missing (its own
-/// settings check, bounded in time; `swarm::supervisor_check`).
-pub fn supervisor_warning(root: &Path, node: &str) -> Option<String> {
-    use crate::swarm::supervisor_check::{self as sc, Outcome};
-    match sc::run(root) {
-        Outcome::Cause(c) if c.found_by_check() => {
-            let node = if node.trim().is_empty() { "this node" } else { node };
-            Some(sc::line(node, &c))
-        }
-        _ => None,
-    }
-}
 
 const PERSONAS: &[(&str, &str, Option<&str>)] = &[
     ("WhatsApp persona", "whatsapp", None),
@@ -415,29 +288,8 @@ impl Report {
 /// Load the settings and build the report (`nucleus instance check`).
 pub fn check(jobs: &[String], dashboard_chat: bool) -> Result<Report> {
     let settings = crate::config::Settings::load()?;
-    let ws = &settings.identity.workspace_root;
     let discord_token = std::env::var("DISCORD_BOT_TOKEN").is_ok_and(|value| !value.trim().is_empty());
-    let mut report = Report { paths: Vec::new(), states: Vec::new(), warnings: swarm_warnings(ws, &settings.swarm) };
+    let mut report = Report { paths: Vec::new(), states: Vec::new(), warnings: Vec::new() };
     add_persona_rows(&mut report, &settings.identity, jobs, discord_token, dashboard_chat);
-    if settings.swarm.enabled {
-        // Rule A (operator decision of 2026-11-23): this node's confirmed
-        // copy, and whether any node may serve.
-        add_copy_state(&mut report, ws);
-        add_reconciliation_state(&mut report, &settings.swarm);
-        let node = crate::swarm::whatsapp_node(ws, &settings.swarm);
-        report.paths.push(PathRule {
-            name: "Swarm WhatsApp schema Node.js",
-            ok: node.is_ok(),
-            detail: match node {
-                Ok(path) => path.display().to_string(),
-                Err(error) => format!("{error:#}"),
-            },
-        });
-    }
-    // F-S: the installed window supervisor (the rollback target's binary)
-    // checks the current settings with its own loader.
-    if let Some(w) = supervisor_warning(ws, &settings.nodes.name) {
-        report.warnings.push(w);
-    }
     Ok(report)
 }

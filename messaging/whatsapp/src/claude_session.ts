@@ -5,7 +5,6 @@
 // keyboard input (ADR-033), tail the session transcript JSONL for assistant
 // turns. No TUI scraping.
 
-import { workspaceChildEnv } from "./workspace_env.js";
 import { spawn, spawnSync, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
@@ -26,7 +25,6 @@ import {
   showsAutoModeNotice,
   startErrorOf,
 } from "./start_screens.js";
-import { readSettings, SESSION_START_MAX_MS, requirePermit } from "./swarm_gate.js";
 
 const execAsync = promisify(exec);
 
@@ -386,7 +384,6 @@ export class Session implements AgentRun {
     const fromOffset = this.cursor;
     // Package S3: a prompt takes a permit with maximum 0 (this node is
     // primary now); a refusal throws SendGateWaits before anything is typed.
-    await requirePermit(this.spawnOpts?.workspaceRoot ?? this.workspaceRoot, 0);
     try {
       await submitInput(this.tmuxTarget, withDatePreamble(message), {
         transcriptPath: this.transcriptPath,
@@ -428,7 +425,6 @@ export class Session implements AgentRun {
    *  the caller records it). */
   async submit(payload: string, opts: { marker: string }): Promise<SubmitResult> {
     // Package S3: the prompt's permit (maximum 0), as in askOnce.
-    await requirePermit(this.spawnOpts?.workspaceRoot ?? this.workspaceRoot, 0);
     try {
       return await submitInput(this.tmuxTarget, payload, {
         transcriptPath: this.transcriptPath,
@@ -608,7 +604,7 @@ function readFallback(workspaceRoot: string, nucleusBin: string | null): { value
     console.error("whatsapp: no fallback model: the nucleus binary is not built (target/release/nucleus)");
     return { value: null, answered: false };
   }
-  const r = spawnSync(nucleusBin, ["models", "fallback"], { cwd: workspaceRoot, env:workspaceChildEnv(workspaceRoot), encoding: "utf8", timeout: 15_000 });
+  const r = spawnSync(nucleusBin, ["models", "fallback"], { cwd: workspaceRoot, encoding: "utf8", timeout: 15_000 });
   if (r.error || r.status !== 0) {
     console.error(`whatsapp: no fallback model: nucleus models fallback failed (${r.error?.message ?? `exit ${r.status}`})`);
     return { value: null, answered: false };
@@ -835,18 +831,11 @@ function launchEnvBase(opts: SpawnOptions): Record<string, string> {
   if (env.NUCLEUS_SESSION === undefined) env.NUCLEUS_SESSION = opts.sessionKind ?? "agent";
   // ADR-049 package 2: a test instance's own Claude folder, replacing a
   // caller's value; a live session's environment is not touched.
-  Object.assign(env, sessionConfigEnv(opts.workspaceRoot));
   // Review of the first real run: a Nucleus session never updates the shared
   // program mid-run (Claude Code's documented switch; mirror of core's
   // NO_AUTO_UPDATE).
   env.DISABLE_AUTOUPDATER = "1";
   return env;
-}
-
-/** Pin the session configuration path when the swarm checks it. */
-export function sessionConfigEnv(workspaceRoot: string): Record<string, string> {
-  if (!readSettings(workspaceRoot)?.enabled) return {};
-  return { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR || claudeHome() };
 }
 
 /** Create one tmux window running claude, dismiss the trust prompt, wait for
@@ -867,14 +856,13 @@ async function launchWindow(
   // provider from its own process); the permit covers the window's
   // creation, which gets SESSION_START_MAX_MS. A refusal throws
   // SendGateWaits before any window exists.
-  const permit = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
   const bin = "claude";
   // Target the window by its server-unique id (`@N`), never by
   // `session:name` — stale windows share chat-key names and tmux refuses
   // ambiguous matches (2026-06-11 DM outage). The name is cosmetic.
   const { stdout: windowIdRaw } = await Promise.race([
     tmux(viaLaunchFile(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env, bin), opts.workspaceRoot, sessionId)),
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("tmux new-window did not return within the session start's limit")), permit.maxMs).unref()),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("tmux new-window did not return within the session start's limit")), 10_000).unref()),
   ]);
   const target = windowIdRaw.trim();
   if (!/^@\d+$/.test(target)) {
@@ -925,12 +913,7 @@ export function newWindowArgs(
   bin = "claude",
 ): string[] {
   const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
-  // A tmux server retains its start environment. An imported URL must not
-  // escape into sessions and become an apparent explicit override in their
-  // later send/ack/policy children. Caller-supplied session values still win.
-  const inherited=workspaceChildEnv(opts.workspaceRoot);
-  const clean=process.env.NUCLEUS_DECIDER_URL!==undefined&&inherited.NUCLEUS_DECIDER_URL===undefined&&env.NUCLEUS_DECIDER_URL===undefined?"env -u NUCLEUS_DECIDER_URL ":"";
-  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}${clean}${bin === "claude" ? bin : shellQuote(bin)} ${args.map(shellQuote).join(" ")}`;
+  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}${bin === "claude" ? bin : shellQuote(bin)} ${args.map(shellQuote).join(" ")}`;
   return ["new-window", "-t", opts.tmuxSession, "-n", windowName, "-P", "-F", "#{window_id}", inner];
 }
 

@@ -65,8 +65,6 @@ fn resolve_permission_mode(claude: &ClaudeConfig) -> Option<PermissionMode> {
 
 fn base_spawn(ctx: &ProfileContext) -> SpawnOptions {
     SpawnOptions {
-        placed_by_primary: false,
-            local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
         code_writes: false,
@@ -162,12 +160,6 @@ impl SessionProfile {
     // ── overrides (chainable). Deliberately absent: await_turn_complete,
     //    and any disallowed_tools *setter* (only the add-only extend). ──
 
-    /// An every-node text-only review. Cannot widen a tool-enabled profile.
-    pub fn local_review(mut self, kind: crate::swarm::gate::LocalReview) -> Self {
-        assert!(self.spawn.no_tools, "local reviews must have no tools");
-        self.spawn.local_review = Some(kind);
-        self
-    }
 
     /// Persona / instructions appended to the system prompt.
     pub fn system_prompt(mut self, p: impl Into<String>) -> Self {
@@ -175,12 +167,6 @@ impl SessionProfile {
         self
     }
 
-    /// Package S3, reason (b): the node daemon starts this session for the
-    /// primary (only `node::server` calls this).
-    pub fn placed_by_primary(mut self) -> Self {
-        self.spawn.placed_by_primary = true;
-        self
-    }
 
     pub fn window_name(mut self, n: impl Into<String>) -> Self {
         self.spawn.window_name = Some(n.into());
@@ -325,7 +311,6 @@ impl SessionProfile {
                     Ok(s) => s,
                     // Package S3: a start that waited at the send gate keeps
                     // the day's session (nothing is wrong with it).
-                    Err(e) if crate::swarm::gate::waits(&e).is_some() => return Err(e),
                     Err(e) => {
                         // The recorded session is dead (transcript gone, TUI
                         // stuck on a prompt we don't handle). Forget it and

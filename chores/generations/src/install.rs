@@ -78,10 +78,6 @@ pub struct Args {
     pub without_window: bool,
     /// Full return checkpoint for a standalone Mac cutover.
     pub manual_checkpoint: Option<crate::checkpoint::Request>,
-    /// F-L: on the swarm's primary, go on although the rollback target's
-    /// supervisor does not renew the jobs beat, so the role moves to another
-    /// node for the window (`--move-role`).
-    pub move_role: bool,
     /// The longest wait for the other processes of the installed binary;
     /// `None`: `[install] wait_timeout` of the workspace's `nucleus.toml`.
     pub wait: Option<Duration>,
@@ -291,46 +287,18 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     // supervised by the binary it makes the supervisor (the target's, when
     // it speaks this build's protocol; otherwise the copy already there). A
     // binary that refuses the settings file would leave the window
-    // unsupervised, so the install refuses to start, names the cause, and
-    // records it: the node's needs-you line then becomes a notice.
+    // unsupervised, so the install refuses to start and names the setting.
     if !args.without_window {
         if let Some(t) = target {
             let prospective = if speaks_protocol(l, t) { l.gen_bin(t) } else { l.supervisor_bin() };
-            use nucleus_core::swarm::supervisor_check as sc;
+            use crate::supervisor_check as sc;
             if let sc::Outcome::Cause(cause @ sc::SupervisorCause::SettingsRefused { .. }) = sc::run_bin(&prospective, &l.root, sc::TIMEOUT) {
-                sc::record_install_refusal(&l.root, &cause, chrono::Utc::now().timestamp_millis());
                 bail!(
                     "the window supervisor this install would use ({}, generation {t}) {}; a check window would not be supervised, so nothing was installed. Remove the key from nucleus.toml while generation {t} supervises, then install again.",
                     prospective.display(),
                     cause.text()
                 );
             }
-        }
-    }
-    // The rare cases, rule A (operator decision of 2026-11-23): an install
-    // after which no node of the swarm could be named primary (this node
-    // has no confirmed copy and nothing to migrate from, and no other node
-    // is known to have one and work) would stop the service: refused, with
-    // genesis named as the fix.
-    if let Some(refusal) = nucleus_core::swarm::copy::install_guard(&l.root) {
-        bail!("{refusal}");
-    }
-    // F-L: what this install does to the swarm's role, decided before
-    // anything changes and said before it starts.
-    if let Some((term, eligible)) = swarm_primary(&l.root) {
-        // F-L: the jobs beat stays fresh through a window when the installed
-        // supervisor job starts the supervisor in the background (each
-        // minute's run then finds it and writes the beat, whatever binary
-        // supervises), or when the target's supervisor renews it itself.
-        let unit = match deps.services.supervisor_job_text() {
-            Some(t) if job_is_detached(&t) => SupervisorUnit::Background,
-            Some(_) => SupervisorUnit::OwnProcess,
-            None => SupervisorUnit::Unread,
-        };
-        let detached = unit == SupervisorUnit::Background;
-        let renews = if args.without_window { None } else { target.map(|t| detached || target_renews_beat(l, t)) };
-        if let Some(note) = primary_decision(term, renews, &eligible, args.move_role, unit)? {
-            println!("{note}");
         }
     }
     if pending.is_some() && chain.len() > cfg.chain_max_generations {
@@ -885,126 +853,6 @@ pub fn abort_preparing(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn) -> R
     abandon(l, deps, txn, it)
 }
 
-/// The rollback target answers `generations protocol` with this build's
-/// supervisor protocol.
-/// The capability words of this build's window supervisor (`nucleus
-/// generations capabilities`). F-L: `supervisor-jobs-beat`, the supervisor
-/// renews the swarm's jobs beat while it supervises a window.
-pub const CAPABILITIES: &[&str] = &["supervisor-jobs-beat"];
-
-/// F-L: whether generation `target`'s binary, which supervises the window
-/// as the rollback target, renews the jobs beat: asked of that binary
-/// itself (a build without the command answers nothing: no).
-pub fn target_renews_beat(l: &Layout, target: u64) -> bool {
-    run_with_timeout(&l.gen_bin(target), &["generations".into(), "capabilities".into()], &l.root, Duration::from_secs(10))
-        .is_ok_and(|o| o.ok && o.stdout.lines().any(|w| w.trim() == "supervisor-jobs-beat"))
-}
-
-/// This node's swarm role when it is the primary: its term and the other
-/// nodes the decider's last answer observed as working and allowed to be
-/// primary. None when the swarm is off or this node is not the primary.
-pub fn swarm_primary(root: &Path) -> Option<(u64, Vec<String>)> {
-    let nucleus_core::swarm::switch::NodeRole::Primary { term } = nucleus_core::swarm::switch::role_now(root) else { return None };
-    let local = nucleus_core::swarm::role::Local::load(root).ok()?;
-    let stored = nucleus_core::swarm::role::load(root).ok().flatten();
-    let eligible = stored
-        .and_then(|s| nucleus_core::swarm::role::verified(&local, &s).ok())
-        .map(|a| {
-            a.observations
-                .iter()
-                .filter(|o| o.report.node != local.node && o.report.state.working && o.report.state.may_be_primary)
-                .map(|o| o.report.node.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    Some((term, eligible))
-}
-
-/// F-L, review L8: whether an installed generations-supervisor job (unit
-/// or plist text) starts the supervisor in the background: the exact
-/// command token `: supervisor-detached;`, never the word in the job's
-/// comment block.
-pub fn job_is_detached(text: &str) -> bool {
-    text.contains(": supervisor-detached;")
-}
-
-/// What the installed generations-supervisor job of this node is (read
-/// from its unit or plist).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SupervisorUnit {
-    /// It starts the window supervisor in the background (this build's).
-    Background,
-    /// It runs the supervisor in its own process (an older build's unit).
-    OwnProcess,
-    /// It could not be read.
-    Unread,
-}
-
-/// The command that reinstalls this node's generations-supervisor job from
-/// this checkout's generated templates.
-pub const UNITS_REINSTALL: &str = if cfg!(target_os = "macos") {
-    "./tools/launchd/install.sh generations-supervisor"
-} else {
-    "./tools/systemd/install.sh generations-supervisor"
-};
-
-/// F-L: what an install on the swarm's primary (term `term`) does to the
-/// role. `renews`: whether the jobs beat stays fresh through the window
-/// (the installed job starts the supervisor in the background, or the
-/// rollback target's supervisor renews the beat itself); None: no window. The note to print, or the refusal.
-/// - no window, or a supervisor that renews the beat: the node keeps the
-///   role (the writer jobs stop only while the install runs);
-/// - otherwise the node reads "jobs not running" for the window and the
-///   role moves: refused without another eligible node (the service would
-///   stop), and without the operator's `--move-role` otherwise.
-pub fn primary_decision(
-    term: u64,
-    renews: Option<bool>,
-    eligible: &[String],
-    move_role: bool,
-    unit: SupervisorUnit,
-) -> Result<Option<String>> {
-    // Finding 3 after the acceptance on the final build: when this node's
-    // own installed supervisor job runs the supervisor in its own process,
-    // that is the cause, and reinstalling this node's units removes it; the
-    // worker's build has nothing to do with it.
-    if renews == Some(false) && unit == SupervisorUnit::OwnProcess && !(move_role && !eligible.is_empty()) {
-        bail!(
-            "this node is the swarm's primary (term {term}) and this node's generations-supervisor unit is from an older build: it runs the \
-             window supervisor in its own process, so nothing renews the jobs beat during the check window and the node would read \
-             \"jobs not running\" for the whole window{}. Nothing was installed. Reinstall this node's units with '{}', then run the \
-             install again{}",
-            if eligible.is_empty() { " and no other node can take over: the service would stop" } else { " and the role would move to another node" },
-            UNITS_REINSTALL,
-            if eligible.is_empty() { "" } else { " (or pass --move-role to let the role move for the window)" }
-        );
-    }
-    match renews {
-        None | Some(true) => Ok(Some(format!(
-            "this node is the swarm's primary (term {term}): it keeps the role through this install{} (the writer jobs stop only while the install runs)",
-            if renews.is_some() { " and its check window (the jobs beat stays fresh while the window supervisor runs)" } else { "" }
-        ))),
-        Some(false) if eligible.is_empty() => bail!(
-            "this node is the swarm's primary (term {term}) and nothing renews the jobs beat during the window (the installed supervisor job \
-             runs in its own process and the rollback target's supervisor does not renew it), so the node would read \"jobs not running\" for the whole check window and no other node can take over: the service would stop. \
-             Nothing was installed. Upgrade a worker first, or install without a window (--without-window)"
-        ),
-        Some(false) if !move_role => bail!(
-            "this node is the swarm's primary (term {term}) and nothing renews the jobs beat during the window (reinstall this \
-             node's units from tools/jobs.toml, whose supervisor job starts it in the background): the role will move to another node ({}) for the window. Nothing was installed. Upgrade the worker first, \
-             or pass --move-role to go on",
-            eligible.join(", ")
-        ),
-        Some(false) => Ok(Some(format!(
-            "this node is the swarm's primary (term {term}): the role moves to another node ({}) for this install's check window \
-             (its supervisor does not renew the jobs beat; --move-role)",
-            eligible.join(", ")
-        ))),
-    }
-}
-
-/// Keep a protocol-compatible supervisor, preferring the known-good
-/// generation when a replacement is needed.
 pub fn ensure_supervisor(l: &Layout) -> Result<()> {
     if binary_speaks_protocol(l, &l.supervisor_bin()) {
         return Ok(());

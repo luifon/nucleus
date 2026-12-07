@@ -15,10 +15,9 @@ brain is your existing Claude subscription — no separate API billing.
 | **Discord bot** (Jerry Lewis) | DM or @-mention → wakes Claude → replies with per-channel session continuity. Slash commands: `/status`, `/news`, `/remember`, `/forget`. |
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
 | **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. Nothing is posted to Discord. See ADR-031. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (work items, agents, skills, diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. The Work page is where you read, discuss and decide work items. See ADR-015/016/034/036. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (agents, skills, diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 | **Reminders** | Ask either bot "remind me at 16:45 about dentist" → Claude schedules via the `reminders` CLI. Once-per-minute polling delivers to one or more channels (`discord-home`, `whatsapp-dm` via the bot-drained outbound queue, `calendar`). Supports `--at` (one-shot) and `--cron` (recurring) with pause/resume + per-channel retry. |
-| **Work** | Issues labeled for Nucleus on the configured repos become work items: a read-only eval agent classifies them; complex ones are discussed with you on the dashboard's Work page until you approve a plan; an implementation agent works in a separate clone per item; Nucleus pushes, opens a draft PR and posts the PR link on the issue, and the item stays in review until the PR is merged or closed. It never merges. WhatsApp gets short notices for key events only. See ADR-036. |
 
 ## Architecture at a glance
 
@@ -529,7 +528,7 @@ nucleus/
 - `docs/ADR-032-repo-private-skills-tree.md` — operator-private skills in the gitignored `.nucleus/.claude/skills/`, loaded via `--add-dir`; rejected alternatives
 - `docs/ADR-034-usage-accounting.md` — token and estimated-cost accounting for every Claude Code and Codex session: parsing and dedupe rules, cost-state reconciliation, price table, project and Nucleus attribution, `/usage` surface
 - `docs/ADR-033-turn-engine-and-task-ledger.md` — WhatsApp turn engine (real end of turn, mid-turn messages, ack/progress, quoted replies via the queue, typed input everywhere, outbound idempotency and secret filter) + the background task ledger (`nucleus tasks`, per-chat scopes)
-- `docs/ADR-036-work-items-and-issue-pipeline.md` — work items: source-agnostic events (`nucleus events`, GitHub adapter polled with `gh`) and the issue pipeline: label gate, collaborator-only comments, eval → refinement → implementation → draft PR, short WhatsApp notices with a dashboard link (no per-item groups), the dashboard Work page
+- `docs/ADR-036-work-items-and-issue-pipeline.md` records the withdrawn work pipeline.
 - `docs/ADR-038-skill-suggestions-and-transcript-sweep.md` — the nightly transcript sweep and backfill, skill suggestions the operator accepts or rejects (`nucleus skills suggestions`)
 - `docs/ADR-039-backup-to-homelab.md` — daily encrypted restic backup of Nucleus's state to the homelab HDD: what is backed up, SQLite copies with the backup API, the HDD guard, Keychain password, retention, alerts, restore (`nucleus backup`). Amended 2026-11-11 with a nightly off-site encrypted copy of the homelab's repositories (`nucleus backup offsite`), and the homelab's own backup under ADR-047
 - `docs/ADR-040-operator-approvals.md` — withdrawn operator approvals
@@ -539,25 +538,13 @@ nucleus/
 - `docs/ADR-044-checked-session-output.md` — withdrawn checked session output
 - `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins done by a memory-only broker per machine in its own browser, which hands the session only the resulting session state; one operational account per machine; credential cleanup first (`nucleus secrets`); a live browser view for steps that need the operator (`nucleus broker`; amends ADR-028)
 - `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message sent only when the list has items (`nucleus needs-you`)
-- `docs/ADR-047-multi-machine-nodes.md` — the control plane on the homelab and the Mac as a node: a node daemon over the tailnet with declared capabilities, placement, vault sync with a sync gate, one jobs manifest for launchd and systemd, and the control-plane move (`nucleus node`, `nucleus vault-sync`, `nucleus deploy`; runbook `tools/deploy/README.md`)
+- `docs/ADR-047-multi-machine-nodes.md` records the replaced node and placement design.
 - `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
 - `agents.toml` — the agent registry (single source of truth); add/remove an agent by editing it
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
 - `CLAUDE.md` — workspace-level rules auto-loaded into every claude session
 
 ## Operating cheatsheet
-
-After changing `NUCLEUS_DECIDER_URL` in a swarm node's `.env`, refresh
-the root-owned node and signer settings using
-`tools/deploy/install-node-binary.sh --apply` and
-`tools/deploy/setup-signer-user.sh --apply` with that instance's arguments
-before starting the node job. The job refuses to start with stale sealed
-settings.
-
-On macOS, the signer installer reloads the system LaunchDaemon after
-refreshing its files and checks that the signer stays running. After
-refreshing the node binary, run `./tools/launchd/install.sh node` as the
-workspace user to reload the node's LaunchAgent.
 
 ```bash
 # See every agent + its live state at a glance (the front door, ADR-016):
@@ -624,22 +611,6 @@ EOF
 ./target/release/nucleus tasks cancel <id>
 tmux attach -t nucleus-tasks                        # watch the workers
 
-# Work items (ADR-036). launchd runs `work tick` every minute. You read, discuss
-# and decide on the dashboard's /work page; WhatsApp gets short notices for key
-# events, and the DM session answers "how is item 3 going?" read-only.
-./target/release/nucleus work list                # open and in-review items (--all for every item)
-./target/release/nucleus work show 3              # eval, plan, thread, tasks, PR
-./target/release/nucleus work approve-plan 3 --version 2
-./target/release/nucleus work cancel 3            # or retry 3 for a failed or blocked item
-./target/release/nucleus work show 3 --hidden     # a held item: every hidden finding in full, and its hold code
-./target/release/nucleus work release 3 --hold a1b2c3   # continue with that hold
-./target/release/nucleus work tick --poll         # poll every repo now and advance items
-./target/release/nucleus events emit --source homelab --id disk-1 --kind alert --service some-service --title "Disk above 90%"
-./target/release/nucleus intake --words - <<'EOF'   # give work in your own words; intake show lists arrivals
-…
-EOF
-tail -f memory/work.log
-
 # Give the WhatsApp DM session context without a message from you (ADR-021/033)
 ./target/release/nucleus session-send --to whatsapp-dm --from main --message "<brief>"
 
@@ -672,13 +643,11 @@ tail -f memory/backup.log
 # What waits on you (ADR-046) and the delete guard (ADR-041)
 ./target/release/nucleus needs-you list
 ./target/release/nucleus delete-guard check --cwd . --session test -- rm -r build
-./target/release/nucleus sandbox doctor                 # diagnose the work pipeline command sandbox
 
-# Update generations (ADR-043) and the machines (ADR-047)
+# Update generations and check scheduled job templates
 ./target/release/nucleus generations status             # keep / rollback-now during a check window
 ./target/release/nucleus deploy units check             # templates equal tools/jobs.toml
-./target/release/nucleus swarm status                   # this node’s role and current answer
-./target/release/nucleus vault-sync status
+./target/release/nucleus vault-sync stignore --print     # inspect Syncthing credential exclusions
 
 # One-shot WhatsApp send (uses the paired session)
 cd messaging/whatsapp && npm run send -- <phone-or-jid> "<message>"
@@ -709,6 +678,21 @@ service units.
 Remove the profile session-start hook: in the Claude Code settings file,
 delete only the `hooks.SessionStart` entries that run
 `nucleus-engineer-session-start.sh`.
+
+### Remove round 2 jobs
+
+If installed, unload and remove the `work-tick`, `node`, `vault-sync`,
+`swarm-report`, `swarm-clone`, `machine-upkeep` and
+`skill-learner-machine` jobs. The job installer can preview removal with
+`--dry-run --remove-job NAME`. Use the installed prefix and check the
+paths before applying it. Deploy the binary and rebuild and restart the
+WhatsApp bot as part of the normal install. Keep `memory/work.db` and
+`memory/intake.db` with the other backed-up state.
+
+The settings loader ignores legacy `[work]`, `[intake]`, `[swarm]`,
+`[nodes]` and `[vault_sync]` sections and warns once per section.
+Syncthing credential exclusions can still be updated with
+`nucleus vault-sync stignore`.
 
 ### Remove installed ADR-040 hooks
 
