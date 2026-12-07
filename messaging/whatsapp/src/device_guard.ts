@@ -5,19 +5,6 @@ import path from "node:path";
 import { openGatedDb } from "./restore_gate.js";
 
 export const deviceDirectory = (ws: string): string => path.join(ws, "messaging/whatsapp/auth");
-export function linkedDevice(ws: string): boolean {
-  try {
-    if(fs.existsSync(path.join(deviceDirectory(ws),"unlinked.json")))return false;
-    const creds=JSON.parse(fs.readFileSync(path.join(deviceDirectory(ws),"creds.json"),"utf8"));
-    return creds.registered===true && typeof creds.me?.id==="string" && creds.me.id.length>0;
-  } catch {return false;}
-}
-export function markDeviceUnlinked(ws:string, authDir = deviceDirectory(ws)):void {
-  fs.writeFileSync(path.join(authDir,"unlinked.json"),JSON.stringify({unlinked:true}),{mode:0o600});
-}
-export function clearDeviceUnlinked(ws:string):void {
-  fs.rmSync(path.join(deviceDirectory(ws),"unlinked.json"),{force:true});
-}
 export interface DeviceGuard { release(): void }
 export function tryDeviceGuard(ws: string, kind: "bot" | "device"): DeviceGuard | null {
   const dir=deviceDirectory(ws);fs.mkdirSync(dir,{recursive:true,mode:0o700});
@@ -32,4 +19,23 @@ export function tryDeviceGuard(ws: string, kind: "bot" | "device"): DeviceGuard 
     if(/busy|locked/i.test(String(error)))return null;
     throw error;
   }
+}
+
+/** Hold the device for a diagnostic until the process exits. */
+export function reserveDevice(name: string, workspaceRoot: string): void {
+  const bot = tryDeviceGuard(workspaceRoot, "bot");
+  if (!bot) {
+    console.error(`${name}: stop the bot before using its device`);
+    process.exit(4);
+  }
+  const device = tryDeviceGuard(workspaceRoot, "device");
+  if (!device) {
+    bot.release();
+    console.error(`${name}: the WhatsApp device is in use`);
+    process.exit(4);
+  }
+  process.once("exit", () => {
+    device.release();
+    bot.release();
+  });
 }

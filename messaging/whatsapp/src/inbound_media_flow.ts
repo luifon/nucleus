@@ -29,7 +29,6 @@ import type { OutboundQueueStore } from "./db.js";
 import { DocumentTransferPending, type DocRecord, type DocStore } from "./docstore.js";
 import type { JobOutcome, JobRow, JobStore } from "./jobs.js";
 import { fill, type BotTexts } from "./texts.js";
-import { SendGateWaits } from "./swarm_gate.js";
 
 export type MediaRole = "whatsapp-group" | "braindump" | "dm";
 
@@ -187,9 +186,7 @@ export async function handleInboundMedia(
         importPromise.then(
           (resultLine) => reply(resultLine, "job-import", "import-result"),
           (e) =>
-            e instanceof SendGateWaits
-              ? undefined
-              : reply(
+            reply(
                   fill(d.texts.importFailed, { name: record.logicalName, error: (e as Error).message }),
                   "job-import",
                   "import-result",
@@ -198,9 +195,7 @@ export async function handleInboundMedia(
       }
     } catch (e) {
       // Package S3: a session that waited at the send gate is not a failure.
-      if (!(e instanceof SendGateWaits)) {
-        reply(fill(d.texts.importFailedInWindow, { error: (e as Error).message }), "job-import", "import-result");
-      }
+      reply(fill(d.texts.importFailedInWindow, { error: (e as Error).message }), "job-import", "import-result");
     } finally {
       await d.presence(chatId, "paused");
     }
@@ -252,7 +247,7 @@ export async function handleInboundMedia(
               "act-result",
             ),
           (e) =>
-            e instanceof SendGateWaits ? undefined : reply(fill(d.texts.actFailed, { name: record.logicalName, error: (e as Error).message }), "job-act", "act-result"),
+            reply(fill(d.texts.actFailed, { name: record.logicalName, error: (e as Error).message }), "job-act", "act-result"),
         );
       }
     } catch (e) {
@@ -260,10 +255,6 @@ export async function handleInboundMedia(
       // runner).
       const err = (e as Error).message;
       // Package S3: a session that waited at the send gate is not a failure.
-      if (e instanceof SendGateWaits) {
-        d.log.info({ chatId, jobId }, "whatsapp: act-on-media job waits at the send gate");
-        return;
-      }
       d.log.error({ chatId, jobId, err }, "whatsapp: act-on-media job failed in-window");
       reply(fill(d.texts.actFailedInWindow, { error: err }), "job-act", "act-result");
     } finally {

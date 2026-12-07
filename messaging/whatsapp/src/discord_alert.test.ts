@@ -3,9 +3,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ALERT_MAX_MS, alertDiscordHome } from "./discord_alert.js";
+import { alertDiscordHome } from "./discord_alert.js";
 
-test("a Discord alert that waits at the send gate makes no request", async () => {
+test("a configured Discord alert posts one request", async () => {
   const saved = { fetch: globalThis.fetch, token: process.env.DISCORD_BOT_TOKEN, channel: process.env.DISCORD_HOME_CHANNEL_ID };
   process.env.DISCORD_BOT_TOKEN = "t";
   process.env.DISCORD_HOME_CHANNEL_ID = "1";
@@ -15,13 +15,7 @@ test("a Discord alert that waits at the send gate makes no request", async () =>
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
   try {
-    const asked: number[] = [];
-    await alertDiscordHome("x", async (maxMs) => {
-      asked.push(maxMs);
-      return { granted: false, refusal: "names-other", text: "waits (send gate): names-other" };
-    });
-    assert.deepEqual([calls, asked], [0, [ALERT_MAX_MS]]);
-    await alertDiscordHome("x", async (maxMs) => ({ granted: true, maxMs, deadlineMs: null, release() {} }));
+    await alertDiscordHome("test alert");
     assert.equal(calls, 1);
   } finally {
     globalThis.fetch = saved.fetch;

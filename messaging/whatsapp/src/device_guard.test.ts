@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {pathToFileURL} from "node:url";
-import {tryDeviceGuard,linkedDevice,deviceDirectory,markDeviceUnlinked,clearDeviceUnlinked} from "./device_guard.js";
+import {tryDeviceGuard} from "./device_guard.js";
 import {withTimeout} from "./outbound_drain.js";
 
 test("one bot and one connection owner per machine, with immediate release",{timeout:5000},()=>{
@@ -15,8 +15,6 @@ test("one bot and one connection owner per machine, with immediate release",{tim
     const device=tryDeviceGuard(root,"device")!;assert.ok(device);assert.equal(tryDeviceGuard(root,"device"),null);
     device.release();bot.release();
     const next=tryDeviceGuard(root,"device");assert.ok(next);next.release();
-    assert.equal(linkedDevice(root),false);fs.writeFileSync(path.join(deviceDirectory(root),"creds.json"),JSON.stringify({registered:true,me:{id:"fixture-device"}}));assert.equal(linkedDevice(root),true);
-    markDeviceUnlinked(root);assert.equal(linkedDevice(root),false);clearDeviceUnlinked(root);assert.equal(linkedDevice(root),true);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 

@@ -86,7 +86,7 @@ export function isOperatorDm(target: string, config: TargetConfig): boolean {
  *  other replies in the chat that wrote) are not operator-only: they go to
  *  the allowed contact who wrote. */
 export function isOperatorOnly(target: string, source: string): boolean {
-  return target === "dm" || source === "reminders" || source === "vault-check";
+  return target === "dm" || isRetiredWorkSource(source) || source === "reminders" || source === "vault-check";
 }
 
 /** A queue source of the work pipeline (ADR-036): `work` or `work:*`, and

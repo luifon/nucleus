@@ -57,7 +57,6 @@ function stage(stagingDir: string, srcPath: string, ext: string): string {
   return staged;
 }
 
-import { requirePermit } from "./swarm_gate.js";
 
 async function main(): Promise<void> {
   // ADR-049: the root this script uses, refused when it differs in kind
@@ -80,8 +79,7 @@ async function main(): Promise<void> {
   // only (ADR-033).
   refuseUnlessAllowed("enqueue-media", flags.has("doc") ? "document" : "send", config.dbPath);
 
-  const permit = await requirePermit(workspaceRoot, 10_000);
-  try {
+  {
     // Schema owner first (ack.ts convention), then the queue writer.
     new ChatSessionStore(config.dbPath);
     const queue = new OutboundQueueStore(config.dbPath);
@@ -172,8 +170,6 @@ async function main(): Promise<void> {
     }
 
     console.log(JSON.stringify({ queued: id, target, kind, staged }));
-  } finally {
-    permit.release();
   }
 }
 

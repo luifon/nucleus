@@ -15,6 +15,7 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
 } from "@whiskeysockets/baileys";
+import { reserveDevice } from "./device_guard.js";
 import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
@@ -24,10 +25,9 @@ import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
 import { SentMessageStore } from "./sent_store.js";
 import path from "node:path";
-import { findNucleusBin, loadConfig } from "./config.js";
+import { loadConfig } from "./config.js";
 import { refuseUnlessAllowed } from "./caller_guard.js";
 import { enqueueRefusal, GroupAllowlist, isOperatorDm, resolveTarget, sendToAllowedTarget } from "./target_policy.js";
-import { enterScriptGate, requirePermit } from "./swarm_gate.js";
 import { withTimeout } from "./outbound_drain.js";
 
 const log = pino({ level: process.env.NUCLEUS_LOG ?? "info" });
@@ -68,12 +68,12 @@ async function main() {
   // ADR-049 §6 step 2: file is the default; S14 allows one confirmed group.
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.
-  await enterScriptGate("send", workspaceRoot, findNucleusBin(workspaceRoot));
+  reserveDevice("send", workspaceRoot);
   const authDir = path.join(workspaceRoot, "messaging", "whatsapp", "auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), maxAgeMs: config.link.waVersionMaxAgeMs, log });
 
-  const sock = await wa.openScriptSocket({
+  const sock = wa.openSocket({
     version,
     auth: {
       creds: state.creds,
@@ -83,7 +83,7 @@ async function main() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     logger: baileysLogger as any,
-  },workspaceRoot,findNucleusBin(workspaceRoot));
+  });
   wa.onEvent(sock,"creds.update", saveCreds);
 
   await new Promise<void>((resolve, reject) => {
@@ -108,12 +108,7 @@ async function main() {
 
           log.info({ jid, len: message.length }, "send: dispatching message");
           const sent = await sendToAllowedTarget(target, { text: message }, config, groups, async (to, content) => {
-            const permit = await requirePermit(workspaceRoot, 20_000);
-            try {
-              return await withTimeout(wa.sendMessage(sock, to, content, undefined, permit), permit.maxMs);
-            } finally {
-              permit.release();
-            }
+            return withTimeout(wa.sendMessage(sock, to, content, undefined), 20_000);
           });
           log.info({ id: sent?.key.id, jid }, "send: ok");
           // The bot answers later retry requests for this message from the

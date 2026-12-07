@@ -28,7 +28,6 @@ import path from "node:path";
 import type { Config } from "./config.js";
 import { Session } from "./claude_session.js";
 import { addColumnsIfMissing } from "./db.js";
-import { SendGateWaits } from "./swarm_gate.js";
 
 export const JOBS_TMUX_SESSION = "nucleus-whatsapp-jobs";
 
@@ -283,8 +282,7 @@ export function startJob(o: StartJobOpts): { jobId: string; promise: Promise<Job
         await session.close().catch(() => {});
       }
     } catch (e) {
-      if (e instanceof SendGateWaits) o.store.markWaits(jobId, e.message);
-      else o.store.markFailed(jobId, (e as Error).message);
+      o.store.markFailed(jobId, (e as Error).message);
       throw e;
     }
   })();

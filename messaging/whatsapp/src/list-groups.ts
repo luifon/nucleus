@@ -12,6 +12,7 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
 } from "@whiskeysockets/baileys";
+import { reserveDevice } from "./device_guard.js";
 import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
@@ -19,8 +20,6 @@ import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import path from "node:path";
-import { enterScriptGate } from "./swarm_gate.js";
-import { findNucleusBin } from "./config.js";
 
 const log = pino({ level: process.env.NUCLEUS_LOG ?? "info" });
 const baileysLogger = pino({ level: "silent" });
@@ -37,13 +36,13 @@ async function main() {
   // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.
-  await enterScriptGate("list-groups", workspaceRoot, findNucleusBin(workspaceRoot));
+  reserveDevice("list-groups", workspaceRoot);
 
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), log });
 
-  const sock = await wa.openScriptSocket({
+  const sock = wa.openSocket({
     version,
     auth: {
       creds: state.creds,
@@ -53,7 +52,7 @@ async function main() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     logger: baileysLogger as any,
-  },workspaceRoot,findNucleusBin(workspaceRoot));
+  });
   wa.onEvent(sock,"creds.update", saveCreds);
 
   await new Promise<void>((resolve, reject) => {

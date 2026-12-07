@@ -70,11 +70,9 @@ import type { InboundRow, TurnKind, TurnStore } from "./turn_store.js";
 import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
 import { filterOutbound, type SecretRules } from "./secret_filter.js";
 import { normalizeNewlines } from "./reply_context.js";
-import { SendGateWaits } from "./swarm_gate.js";
 
 /** Package S3: how soon a payload that waited at the send gate is typed
  *  again. */
-const SEND_GATE_RETRY_MS = 5_000;
 
 export { DEFAULT_TEXTS };
 export type EngineTexts = BotTexts;
@@ -663,7 +661,7 @@ class ChatActor {
       } catch (err) {
         // Package S3: a start that waited at the send gate keeps the stored
         // session; nothing is wrong with it.
-        if (!resume || resumeOnly || err instanceof SendGateWaits) throw err;
+        if (!resume || resumeOnly) throw err;
         // The recorded session no longer boots (transcript gone, picker we do
         // not handle). Start a fresh one rather than failing every message.
         this.e.log.warn({ chatId: this.chatId, err: (err as Error).message }, "chat: resume failed — spawning fresh");
@@ -702,7 +700,6 @@ class ChatActor {
         const item = this.queue[0];
         let err: string | null = null;
         let submitted: SubmitResult | null = null;
-        let waits = false;
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             const s = await this.ensureSession();
@@ -711,14 +708,6 @@ class ChatActor {
             err = null;
             break;
           } catch (e) {
-            // Package S3: the start or the prompt waited at the send gate.
-            // Not a failure: no retry, no dropped session, no note; the
-            // payload stays first in the queue and is typed later.
-            if (e instanceof SendGateWaits) {
-              waits = true;
-              this.e.log.info({ chatId: this.chatId, ref: item.ref, refusal: e.refusal }, "chat: submit waits at the send gate");
-              break;
-            }
             err = (e as Error).message;
             this.e.log.warn({ chatId: this.chatId, ref: item.ref, attempt, err }, "chat: submit failed");
             if (e instanceof WedgedInputError || !(await this.session?.isAlive())) {
@@ -726,10 +715,6 @@ class ChatActor {
               await this.dropSession();
             }
           }
-        }
-        if (waits) {
-          setTimeout(() => void this.pump(), SEND_GATE_RETRY_MS).unref?.();
-          break;
         }
         this.queue.shift();
         if (err === null) {
