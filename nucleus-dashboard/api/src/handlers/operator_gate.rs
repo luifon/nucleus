@@ -9,18 +9,20 @@
 //! unlock_minutes`, default 15); a request without a valid one is refused
 //! and the page asks for a new confirmation.
 //!
-//! **Cookie names (ADR-053 §cookies).** Over https (the proxy's
-//! `X-Forwarded-Proto: https`, or `[operator_auth] secure_cookie = true`)
-//! the unlock, device and passkey-ceremony cookies are
+//! **Cookie names (ADR-053 "`__Host-` cookie names").** Each request has a
+//! transport class ([`Transport`], decided by [`OperatorGate::transport`]
+//! from the `[operator_auth] secure_cookie` setting, the
+//! `X-Forwarded-Proto` value of the bundled proxy, the proxy's other
+//! forwarding headers and the Host; the listener is `127.0.0.1` only).
+//! Over https the unlock, device and passkey-ceremony cookies are
 //! [`HTTPS_NAMES`]: `__Host-` names, `Secure; HttpOnly; SameSite=Strict;
 //! Path=/`, no `Domain`. A browser keeps a `__Host-` cookie only from this
-//! host itself, so a sibling or parent domain cannot set one. Over plain
-//! http they are [`DEV_NAMES`] without `Secure`, issued only when the Host is
-//! a loopback name (development on this machine). Only the names of the
-//! request's transport are read, and a name sent more than once is refused,
-//! not read by its first copy. [`migrate_cookies`] accepts a valid cookie
-//! under the names before 2026-12-07 ([`OLD_UNLOCK`], [`OLD_DEVICE`]) once
-//! and replaces it (one transition release).
+//! host itself, so a sibling or parent domain cannot set one. Loopback http
+//! for development uses [`DEV_NAMES`] without `Secure`. Every other request
+//! reads no cookie name and gets no cookie. A name sent more than once is
+//! refused, not read by its first copy. The names before 2026-12-07
+//! ([`OLD_UNLOCK`], [`OLD_DEVICE`], [`OLD_CEREMONY`]) are never read as a
+//! credential: [`expire_old_cookies`] only expires them.
 //!
 //! **Confirmation methods** (`confirmation = "totp"`, `"passkey"` or
 //! `"totp,passkey"`). A TOTP code, checked against the secret `nucleus
@@ -96,38 +98,43 @@ pub const DEV_NAMES: CookieNames = CookieNames {
     secure: false,
 };
 
-/// The names before 2026-12-07, read only by [`migrate_cookies`] in the
-/// transition release. The old ceremony cookie is not carried over (it
-/// lasted 10 minutes; a passkey ceremony started before the update starts
-/// again); a response clears it at its old path.
+/// The names before 2026-12-07. They are never accepted as a credential;
+/// when one arrives, the response expires it (at `Path=/` and at
+/// [`OLD_CEREMONY_PATH`], where the old ceremony cookie lived). The
+/// operator signs in again once after the update.
 pub const OLD_UNLOCK: &str = "nucleus_operator_unlock";
 pub const OLD_DEVICE: &str = "nucleus_device";
-const OLD_CEREMONY: &str = "nucleus_passkey_ceremony";
-const OLD_CEREMONY_PATH: &str = "/approvals/api/passkey";
+pub const OLD_CEREMONY: &str = "nucleus_passkey_ceremony";
+pub const OLD_CEREMONY_PATH: &str = "/approvals/api/passkey";
+const OLD_NAMES: [&str; 3] = [OLD_UNLOCK, OLD_DEVICE, OLD_CEREMONY];
 
 const CEREMONY_MAX_AGE: u64 = 600;
 
-/// How long an old-name cookie stays accepted after its first use: the
-/// page sends several requests at once, before the browser has stored the
-/// replacement.
-const TRANSITION_GRACE: Duration = Duration::from_secs(60);
+/// The headers a forwarding proxy adds. A request that carries one without
+/// `X-Forwarded-Proto: https` went through a proxy that did not say it
+/// served https, so it is not development on this machine.
+const FORWARDING_HEADERS: [&str; 4] = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
 
-/// How the browser reached the dashboard.
+/// How the browser reached the dashboard ([`OperatorGate::transport`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
+    /// The proxy served https, or `secure_cookie` is set.
     Https,
-    /// Plain http with a loopback Host (`localhost`, `*.localhost`,
-    /// `127.0.0.0/8`, `::1`), or no Host (a client that is not a browser).
+    /// Plain http for development on this machine: no forwarding header and
+    /// one Host header with a loopback name (`localhost`, `*.localhost`,
+    /// `127.0.0.0/8`, `::1`).
     LoopbackHttp,
-    /// Plain http with another Host: no sign-in cookie is issued.
+    /// Every other request: no cookie name is read and no cookie is set.
     OtherHttp,
 }
 
 impl Transport {
-    pub fn names(self) -> &'static CookieNames {
+    /// The names this class reads and writes; none for [`Transport::OtherHttp`].
+    pub fn names(self) -> Option<&'static CookieNames> {
         match self {
-            Transport::Https => &HTTPS_NAMES,
-            Transport::LoopbackHttp | Transport::OtherHttp => &DEV_NAMES,
+            Transport::Https => Some(&HTTPS_NAMES),
+            Transport::LoopbackHttp => Some(&DEV_NAMES),
+            Transport::OtherHttp => None,
         }
     }
 }
@@ -176,6 +183,19 @@ fn sent(headers: &HeaderMap, name: &str) -> Sent {
     found
 }
 
+/// Every non-empty value of cookie `name` in the request, duplicates included.
+fn all_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .filter(|(k, v)| k.trim() == name && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string())
+        .collect()
+}
+
 /// The value of cookie `name` when the request sent it exactly once.
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     match sent(headers, name) {
@@ -190,7 +210,11 @@ fn set_cookie(names: &CookieNames, name: &str, value: &str, max_age: u64) -> Str
 }
 
 fn clearing(names: &CookieNames, name: &str, path: &str) -> HeaderValue {
-    let secure = if names.secure { "; Secure" } else { "" };
+    clearing_with(names.secure, name, path)
+}
+
+fn clearing_with(secure: bool, name: &str, path: &str) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!("{name}=; Path={path}; Max-Age=0; HttpOnly; SameSite=Strict{secure}")).expect("cookie names are ASCII")
 }
 
@@ -239,9 +263,6 @@ pub struct OperatorGate {
     passkeys: passkey::Store,
     challenges: Challenges,
     tokens: Mutex<HashMap<String, Instant>>,
-    /// Old-name cookies the transition accepted, by value: when first.
-    migrated: Mutex<HashMap<String, Instant>>,
-    transition_grace: Duration,
     /// Where lockout notices are queued (the workspace), when known.
     workspace_root: Option<PathBuf>,
     /// The READ level (ruled 2026-11-20): the instance the device cookie
@@ -263,8 +284,6 @@ impl OperatorGate {
             instance: String::new(),
             cfg,
             tokens: Mutex::new(HashMap::new()),
-            migrated: Mutex::new(HashMap::new()),
-            transition_grace: TRANSITION_GRACE,
             workspace_root: None,
             #[cfg(test)]
             open_for_tests: false,
@@ -384,48 +403,76 @@ impl OperatorGate {
         Ok(())
     }
 
-    /// How this request reached the dashboard. The dashboard listens on
-    /// loopback only, so a request comes from this machine: its browser, or
-    /// the tailnet proxy, which sets `X-Forwarded-Proto`.
+    /// How this request reached the dashboard. The inputs, in order:
+    ///
+    /// 1. The listener: the dashboard binds `127.0.0.1` only (`run`), so
+    ///    every request comes from this machine: its browser, or the bundled
+    ///    tailnet proxy (Caddy, `tools/caddy/install.sh`).
+    /// 2. `[operator_auth] secure_cookie = true`: every request is
+    ///    [`Transport::Https`].
+    /// 3. `X-Forwarded-Proto`: exactly one header field whose whole value is
+    ///    `https` (ASCII case ignored, surrounding spaces ignored) is
+    ///    [`Transport::Https`]; any other value, or more than one field, is
+    ///    [`Transport::OtherHttp`]. The bundled proxy sets this header to the
+    ///    scheme it served and replaces a value the client sent (it trusts
+    ///    no proxy before it), so a client of the proxy cannot choose it.
+    /// 4. Without `X-Forwarded-Proto`, a `Forwarded`, `X-Forwarded-For` or
+    ///    `X-Forwarded-Host` header gives [`Transport::OtherHttp`] (a proxy
+    ///    that did not say it served https).
+    /// 5. Otherwise exactly one Host header with a loopback name is
+    ///    [`Transport::LoopbackHttp`]; no Host, more than one, or another
+    ///    name is [`Transport::OtherHttp`].
+    ///
+    /// Behind the bundled proxy every request carries the proxy's
+    /// `X-Forwarded-Proto` and `X-Forwarded-For`, so no header a client
+    /// sends (a loopback Host, its own `X-Forwarded-Proto`) can make it
+    /// [`Transport::LoopbackHttp`].
     pub fn transport(&self, headers: &HeaderMap) -> Transport {
-        let forwarded_https = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
-        if forwarded_https || self.cfg.secure_cookie {
+        if self.cfg.secure_cookie {
             return Transport::Https;
         }
-        match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
-            None => Transport::LoopbackHttp,
-            Some(h) if loopback_host(h) => Transport::LoopbackHttp,
-            Some(_) => Transport::OtherHttp,
+        let protos: Vec<&HeaderValue> = headers.get_all("x-forwarded-proto").iter().collect();
+        match protos.as_slice() {
+            [] => {}
+            [one] => {
+                let https = one.to_str().is_ok_and(|v| v.trim().eq_ignore_ascii_case("https"));
+                return if https { Transport::Https } else { Transport::OtherHttp };
+            }
+            _ => return Transport::OtherHttp,
+        }
+        if FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+            return Transport::OtherHttp;
+        }
+        let hosts: Vec<&HeaderValue> = headers.get_all(header::HOST).iter().collect();
+        match hosts.as_slice() {
+            [one] if one.to_str().is_ok_and(loopback_host) => Transport::LoopbackHttp,
+            _ => Transport::OtherHttp,
         }
     }
 
-    /// The names this request's cookies are read and written under.
-    pub fn names(&self, headers: &HeaderMap) -> &'static CookieNames {
+    /// The names this request's cookies are read and written under; none
+    /// for [`Transport::OtherHttp`].
+    pub fn names(&self, headers: &HeaderMap) -> Option<&'static CookieNames> {
         self.transport(headers).names()
     }
 
-    /// The names a new cookie is written under; none over plain http to a
-    /// host that is not this machine.
+    /// The names a new cookie is written under; none for a request that is
+    /// not https or loopback http for development.
     fn issuing_names(&self, headers: &HeaderMap) -> Result<&'static CookieNames, GateError> {
-        match self.transport(headers) {
-            Transport::OtherHttp => Err(GateError::Unavailable(
+        self.names(headers).ok_or_else(|| {
+            GateError::Unavailable(
                 "the dashboard signs in only over https, or over http on this machine (localhost); open its https address".into(),
-            )),
-            t => Ok(t.names()),
-        }
+            )
+        })
     }
 
     fn cookie_token(&self, headers: &HeaderMap) -> Option<String> {
-        cookie_value(headers, self.names(headers).unlock)
+        cookie_value(headers, self.names(headers)?.unlock)
     }
 
     /// This browser's ceremony binding, when it sent a well-formed one.
     fn ceremony_binding(&self, headers: &HeaderMap) -> Option<String> {
-        cookie_value(headers, self.names(headers).ceremony).filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        cookie_value(headers, self.names(headers)?.ceremony).filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
     /// The binding for a new challenge: the browser's own, or a new one and
@@ -506,7 +553,8 @@ impl OperatorGate {
         if self.remaining(headers).is_some() {
             return Ok(());
         }
-        if cookie_value(headers, self.names(headers).device).is_some_and(|token| self.device_token_valid(&token)) {
+        let device = self.names(headers).and_then(|n| cookie_value(headers, n.device));
+        if device.is_some_and(|token| self.device_token_valid(&token)) {
             return Ok(());
         }
         if let Err(why) = self.method() {
@@ -547,11 +595,15 @@ impl OperatorGate {
     }
 
     /// Lock every device (the epoch rises: every device cookie is void) and
-    /// this browser's short unlock; the clearing `Set-Cookie` values.
-    pub fn lock_devices(&self, headers: &HeaderMap) -> Result<[HeaderValue; 2], GateError> {
+    /// this browser's short unlock; the expiring `Set-Cookie` values: those
+    /// of [`Self::lock`] and this class's device name.
+    pub fn lock_devices(&self, headers: &HeaderMap) -> Result<Vec<HeaderValue>, GateError> {
         nucleus_core::operator_auth::device::lock_all(&self.cfg.totp_secret_file).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
-        let names = self.names(headers);
-        Ok([self.lock(headers), clearing(names, names.device, "/")])
+        let mut out = self.lock(headers);
+        if let Some(names) = self.names(headers) {
+            out.push(clearing(names, names.device, "/"));
+        }
+        Ok(out)
     }
 
     /// Check `code`; on success issue a token and the `Set-Cookie` value.
@@ -596,23 +648,6 @@ impl OperatorGate {
         self.tokens.lock().unwrap().insert(token.clone(), until);
         let cookie = set_cookie(names, names.unlock, &token, self.lifetime().as_secs());
         HeaderValue::from_str(&cookie).map_err(|e| GateError::Unavailable(e.to_string()))
-    }
-
-    /// The transition release: is the old-name cookie `value` accepted now?
-    /// The first use starts [`TRANSITION_GRACE`]; after it the old name is
-    /// refused.
-    fn accept_old(&self, value: &str) -> bool {
-        let now = Instant::now();
-        let mut migrated = self.migrated.lock().unwrap();
-        let first = *migrated.entry(value.to_string()).or_insert(now);
-        now.duration_since(first) <= self.transition_grace
-    }
-
-    /// A shorter transition window (tests).
-    #[cfg(test)]
-    pub fn with_transition_grace_for_tests(mut self, grace: Duration) -> OperatorGate {
-        self.transition_grace = grace;
-        self
     }
 
     fn notify(&self, body: &'static str, key: String) {
@@ -717,13 +752,25 @@ impl OperatorGate {
         Ok(c)
     }
 
-    /// End this browser's unlock.
-    pub fn lock(&self, headers: &HeaderMap) -> HeaderValue {
-        if let Some(t) = self.cookie_token(headers) {
-            self.tokens.lock().unwrap().remove(&t);
+    /// End this browser's unlock (the page's lock and sign-out). Every
+    /// unlock token the request carries under any unlock name (this
+    /// class's, the other class's and the old one, duplicates included) is
+    /// invalidated, and the response expires this class's unlock name and
+    /// every old name. A [`Transport::OtherHttp`] request reads no cookie
+    /// and gets none.
+    pub fn lock(&self, headers: &HeaderMap) -> Vec<HeaderValue> {
+        let Some(names) = self.names(headers) else { return Vec::new() };
+        {
+            let mut tokens = self.tokens.lock().unwrap();
+            for name in [HTTPS_NAMES.unlock, DEV_NAMES.unlock, OLD_UNLOCK] {
+                for t in all_values(headers, name) {
+                    tokens.remove(&t);
+                }
+            }
         }
-        let names = self.names(headers);
-        clearing(names, names.unlock, "/")
+        let mut out = vec![clearing(names, names.unlock, "/")];
+        out.extend(expiring_old(names.secure));
+        out
     }
 
     #[cfg(test)]
@@ -770,90 +817,36 @@ pub async fn require_device(
     }
 }
 
-/// The transition release of the cookie names (2026-12-07): a layer over
-/// the whole app. When a request carries no cookie under this transport's
-/// unlock or device name, and exactly one valid cookie under the old name
-/// ([`OLD_UNLOCK`] = a live unlock token, [`OLD_DEVICE`] = a device token
-/// that verifies), the request is handled as if it carried the new name,
-/// and the response sets the new name with the same value and clears the
-/// old one. An old-name value is accepted from its first use for
-/// [`TRANSITION_GRACE`] and refused after it. An old cookie that is present
-/// but not taken over (the new name is present, it is not valid, or it came
-/// twice) is only cleared. Over plain http to a host that is not this
-/// machine nothing is taken over. The next release removes this layer.
-pub async fn migrate_cookies(
+/// The `Set-Cookie` values that expire every old name at `Path=/` and at
+/// [`OLD_CEREMONY_PATH`].
+fn expiring_old(secure: bool) -> Vec<HeaderValue> {
+    OLD_NAMES.iter().flat_map(|n| ["/", OLD_CEREMONY_PATH].map(|p| clearing_with(secure, n, p))).collect()
+}
+
+/// A layer over the whole app. When a request of the https or loopback
+/// http class carries a cookie under an old name (before 2026-12-07), its
+/// response expires every old name ([`expiring_old`]). Nothing else
+/// happens: the old value is not read as a credential, not accepted and
+/// not carried over, and the request reaches the route as it came. A
+/// [`Transport::OtherHttp`] request reads no cookie and gets none.
+pub async fn expire_old_cookies(
     axum::extract::State(gate): axum::extract::State<std::sync::Arc<OperatorGate>>,
-    mut req: axum::extract::Request,
+    req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let transport = gate.transport(req.headers());
-    let names = transport.names();
-    let old_unlock = sent(req.headers(), OLD_UNLOCK);
-    let old_device = sent(req.headers(), OLD_DEVICE);
-    let old_ceremony = sent(req.headers(), OLD_CEREMONY) != Sent::None;
-    if old_unlock == Sent::None && old_device == Sent::None && !old_ceremony {
-        return next.run(req).await;
-    }
-    let mut set: Vec<HeaderValue> = Vec::new();
-    let mut take: Vec<(&'static str, String)> = Vec::new();
-    if transport != Transport::OtherHttp {
-        if let Sent::One(v) = &old_unlock {
-            if sent(req.headers(), names.unlock) == Sent::None {
-                if let Some(left) = gate.remaining_of(v).filter(|_| gate.accept_old(v)) {
-                    take.push((names.unlock, v.clone()));
-                    set.push(HeaderValue::from_str(&set_cookie(names, names.unlock, v, left)).expect("a token is hex"));
-                }
-            }
-        }
-        if let Sent::One(v) = &old_device {
-            if sent(req.headers(), names.device) == Sent::None && gate.device_token_valid(v) && gate.accept_old(v) {
-                take.push((names.device, v.clone()));
-                let max_age = gate.cfg.device_days.max(1) as u64 * 86_400;
-                if let Ok(h) = HeaderValue::from_str(&set_cookie(names, names.device, v, max_age)) {
-                    set.push(h);
-                }
-            }
-        }
-    }
-    // The request goes on with the old names removed and the taken-over
-    // values under the new names.
-    let pairs: Vec<String> = req
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .map(str::trim)
-        .filter(|kv| !kv.is_empty())
-        .filter(|kv| {
-            let k = kv.split_once('=').map_or(*kv, |(k, _)| k).trim();
-            k != OLD_UNLOCK && k != OLD_DEVICE && k != OLD_CEREMONY
-        })
-        .map(str::to_string)
-        .chain(take.iter().map(|(k, v)| format!("{k}={v}")))
-        .collect();
-    req.headers_mut().remove(header::COOKIE);
-    if !pairs.is_empty() {
-        if let Ok(h) = HeaderValue::from_str(&pairs.join("; ")) {
-            req.headers_mut().insert(header::COOKIE, h);
-        }
-    }
+    let expire = gate
+        .names(req.headers())
+        .filter(|_| OLD_NAMES.iter().any(|n| sent(req.headers(), n) != Sent::None))
+        .map(|names| names.secure);
     let mut resp = next.run(req).await;
-    // A cookie the handler sets wins over a taken-over one (an unlock, a
-    // lock): the taken-over values go first, the handler's come later.
-    let handler_set: Vec<HeaderValue> = resp.headers().get_all(header::SET_COOKIE).iter().cloned().collect();
-    resp.headers_mut().remove(header::SET_COOKIE);
-    if old_unlock != Sent::None {
-        set.push(clearing(names, OLD_UNLOCK, "/"));
-    }
-    if old_device != Sent::None {
-        set.push(clearing(names, OLD_DEVICE, "/"));
-    }
-    if old_ceremony {
-        set.push(clearing(names, OLD_CEREMONY, OLD_CEREMONY_PATH));
-    }
-    for h in set.into_iter().chain(handler_set) {
-        resp.headers_mut().append(header::SET_COOKIE, h);
+    if let Some(secure) = expire {
+        // The handler's own values (a lock expires the same old names) come
+        // after these.
+        let handler_set: Vec<HeaderValue> = resp.headers().get_all(header::SET_COOKIE).iter().cloned().collect();
+        resp.headers_mut().remove(header::SET_COOKIE);
+        for h in expiring_old(secure).into_iter().chain(handler_set) {
+            resp.headers_mut().append(header::SET_COOKIE, h);
+        }
     }
     resp
 }
@@ -1002,7 +995,6 @@ mod cookie_tests {
         for host in ["127.0.0.1:8092", "localhost:5173", "[::1]:8092", "app.localhost", "LOCALHOST"] {
             assert_eq!(g.transport(&headers(&[("host", host)])), Transport::LoopbackHttp, "{host}");
         }
-        assert_eq!(g.transport(&HeaderMap::new()), Transport::LoopbackHttp, "no Host: not a browser");
         let h = headers(LOOPBACK);
         let unlock = unlock(&g, &h, 1).unwrap();
         assert!(unlock.starts_with(&format!("{}=", DEV_NAMES.unlock)), "{unlock}");
@@ -1062,12 +1054,12 @@ mod cookie_tests {
     }
 
     /// An app like the dashboard's: a read route, an act route, and the
-    /// transition layer over both.
+    /// old-name expiry layer over both.
     fn app(g: std::sync::Arc<OperatorGate>) -> axum::Router {
         axum::Router::new()
             .route("/read", get(|| async { "read" }).route_layer(axum::middleware::from_fn_with_state(g.clone(), require_device)))
             .route("/act", get(|| async { "acted" }).route_layer(axum::middleware::from_fn_with_state(g.clone(), require)))
-            .layer(axum::middleware::from_fn_with_state(g, migrate_cookies))
+            .layer(axum::middleware::from_fn_with_state(g, expire_old_cookies))
     }
 
     async fn call(app: &axum::Router, path: &str, base: &[(&str, &str)], cookie: &str) -> (axum::http::StatusCode, Vec<String>) {
@@ -1081,116 +1073,6 @@ mod cookie_tests {
         let r = app.clone().oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
         let set = r.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect();
         (r.status(), set)
-    }
-
-    /// The transition release: a valid cookie under the old name passes
-    /// once and is replaced by the new name with the same value; the old
-    /// name is cleared. After the transition window the old name is
-    /// refused.
-    #[tokio::test]
-    async fn the_transition_replaces_a_valid_old_cookie_once() {
-        let d = tempfile::tempdir().unwrap();
-        let g = std::sync::Arc::new(gate(d.path()).with_transition_grace_for_tests(Duration::from_millis(300)));
-        let device = value_of(g.device_cookie(&headers(HTTPS)).unwrap().to_str().unwrap());
-        let app = app(g.clone());
-
-        // Over https: the old device cookie reads once and becomes
-        // `__Host-nucleus_device` with the same value.
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        let new = set.iter().find(|c| c.starts_with(&format!("{}=", HTTPS_NAMES.device))).expect("the new device cookie");
-        assert_eq!(value_of(new), device);
-        assert!(new.contains("Secure") && new.contains("Path=/") && new.contains("SameSite=Strict"), "{new}");
-        assert!(set.iter().any(|c| c.starts_with(&format!("{OLD_DEVICE}=;")) && c.contains("Max-Age=0")), "{set:?}");
-        // The page's other requests at the same time still pass.
-        assert_eq!(call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await.0, axum::http::StatusCode::OK);
-        // The new name passes with nothing to replace.
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{}={device}", HTTPS_NAMES.device)).await;
-        assert_eq!((status, set.len()), (axum::http::StatusCode::OK, 0));
-        // After the window the old name is refused (and cleared).
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await;
-        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
-        assert!(set.iter().any(|c| c.starts_with(&format!("{OLD_DEVICE}=;"))), "{set:?}");
-
-        // The unlock cookie: an old-name live token passes an act route
-        // once and becomes `__Host-nucleus_operator_unlock`.
-        let token = value_of(&unlock(&g, &headers(HTTPS), 4).unwrap());
-        let (status, set) = call(&app, "/act", HTTPS, &format!("{OLD_UNLOCK}={token}")).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(set.iter().any(|c| c.starts_with(&format!("{}={token};", HTTPS_NAMES.unlock)) && c.contains("Secure")), "{set:?}");
-
-        // On plain http on loopback the old cookie becomes the development
-        // name, without `Secure`. (Another gate: a device token issued in
-        // the same second as the one above has the same value, whose
-        // window has ended.)
-        let d2 = tempfile::tempdir().unwrap();
-        let g2 = std::sync::Arc::new(gate(d2.path()));
-        let dev = value_of(g2.device_cookie(&headers(LOOPBACK)).unwrap().to_str().unwrap());
-        let (status, set) = call(&self::app(g2), "/read", LOOPBACK, &format!("{OLD_DEVICE}={dev}")).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        let new = set.iter().find(|c| c.starts_with(&format!("{}=", DEV_NAMES.device))).expect("the development device cookie");
-        assert!(!new.contains("Secure"), "{new}");
-    }
-
-    /// What the transition does not take over: a forged or expired old
-    /// value, an old name sent twice, an old name next to the new one, and
-    /// any old cookie over plain http to another host.
-    #[tokio::test]
-    async fn the_transition_takes_over_nothing_it_cannot_verify() {
-        let d = tempfile::tempdir().unwrap();
-        let g = std::sync::Arc::new(gate(d.path()));
-        let device = value_of(g.device_cookie(&headers(HTTPS)).unwrap().to_str().unwrap());
-        let app = app(g.clone());
-        let refused = |set: &Vec<String>| !set.iter().any(|c| c.starts_with("__Host-") || c.starts_with("nucleus_dev_"));
-
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}=forged")).await;
-        assert!(status == axum::http::StatusCode::UNAUTHORIZED && refused(&set), "{status} {set:?}");
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}=forged; {OLD_DEVICE}={device}")).await;
-        assert!(status == axum::http::StatusCode::UNAUTHORIZED && refused(&set), "a duplicate old name: {status} {set:?}");
-        let (status, set) = call(&app, "/act", HTTPS, &format!("{OLD_UNLOCK}=00ff")).await;
-        assert!(status == axum::http::StatusCode::UNAUTHORIZED && refused(&set), "an unknown unlock token: {status} {set:?}");
-        // The new name wins; the old one is only cleared.
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{}={device}; {OLD_DEVICE}=forged", HTTPS_NAMES.device)).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(refused(&set) && set.iter().any(|c| c.starts_with(&format!("{OLD_DEVICE}=;"))), "{set:?}");
-        // Plain http to another host: nothing taken over.
-        let (status, set) = call(&app, "/read", &[("host", "dash.example.test")], &format!("{OLD_DEVICE}={device}")).await;
-        assert!(status == axum::http::StatusCode::UNAUTHORIZED && refused(&set), "{status} {set:?}");
-        // The old ceremony cookie is cleared at its old path.
-        let (_, set) = call(&app, "/read", HTTPS, &format!("{OLD_CEREMONY}=00112233445566778899aabbccddeeff")).await;
-        assert!(set.iter().any(|c| c.starts_with(&format!("{OLD_CEREMONY}=;")) && c.contains(&format!("Path={OLD_CEREMONY_PATH}"))), "{set:?}");
-    }
-
-    #[tokio::test]
-    async fn a_restart_preserves_only_device_confirmation_and_revocation_still_applies() {
-        use axum::http::StatusCode;
-
-        let d = tempfile::tempdir().unwrap();
-        let before = gate(d.path());
-        let https = headers(HTTPS);
-        let unlock = value_of(&unlock(&before, &https, 5).unwrap());
-        let device = value_of(before.device_cookie(&https).unwrap().to_str().unwrap());
-        let after = std::sync::Arc::new(OperatorGate::new(before.cfg.clone()));
-        let app = app(after.clone());
-
-        let (status, _) = call(&app, "/act", HTTPS, &format!("{OLD_UNLOCK}={unlock}")).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await;
-        assert_eq!(status, StatusCode::OK);
-        let device_cookie = set
-            .iter()
-            .filter_map(|cookie| cookie.split(';').next())
-            .find(|pair| pair.starts_with(&format!("{}=", HTTPS_NAMES.device)))
-            .expect("a migrated device cookie");
-        assert_eq!(call(&app, "/act", HTTPS, device_cookie).await.0, StatusCode::UNAUTHORIZED);
-
-        after.lock_devices(&https).unwrap();
-        assert_eq!(call(&app, "/read", HTTPS, device_cookie).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await.0,
-            StatusCode::UNAUTHORIZED
-        );
     }
 
     #[test]
@@ -1210,15 +1092,158 @@ mod cookie_tests {
         assert_eq!(g.check_device(&h), Ok(()));
     }
 
-    /// Locking clears the names of the request's transport.
+    /// Exactly the inputs of `transport` decide the class: `secure_cookie`,
+    /// one `X-Forwarded-Proto` field, the other forwarding headers, and one
+    /// loopback Host. A header a client of the bundled proxy adds cannot
+    /// make a proxied request loopback http.
     #[test]
-    fn locking_clears_this_transports_names() {
+    fn the_transport_class_comes_only_from_the_listed_inputs() {
         let d = tempfile::tempdir().unwrap();
         let g = gate(d.path());
-        let c = g.lock(&headers(HTTPS));
-        assert!(c.to_str().unwrap().starts_with(&format!("{}=;", HTTPS_NAMES.unlock)), "{c:?}");
-        let [unlock, device] = g.lock_devices(&headers(LOOPBACK)).unwrap();
-        assert!(unlock.to_str().unwrap().starts_with(&format!("{}=;", DEV_NAMES.unlock)));
-        assert!(device.to_str().unwrap().starts_with(&format!("{}=;", DEV_NAMES.device)));
+        let class = |pairs: &[(&str, &str)]| g.transport(&headers(pairs));
+        // The bundled proxy sends `X-Forwarded-Proto: https` and
+        // `X-Forwarded-For`; a client-chosen loopback Host stays https.
+        assert_eq!(class(&[("host", "localhost"), ("x-forwarded-proto", "https"), ("x-forwarded-for", "100.64.0.2")]), Transport::Https);
+        assert_eq!(class(&[("host", "dash.example.test"), ("x-forwarded-proto", " HTTPS ")]), Transport::Https);
+        // A forwarded-protocol value that is not exactly https: no cookies.
+        for proto in ["http", "https, http", "http, https", "", "wss"] {
+            assert_eq!(class(&[("host", "localhost"), ("x-forwarded-proto", proto)]), Transport::OtherHttp, "{proto:?}");
+        }
+        let mut two = headers(&[("host", "localhost"), ("x-forwarded-proto", "https")]);
+        two.append("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(g.transport(&two), Transport::OtherHttp, "two X-Forwarded-Proto fields");
+        // A proxy that did not say https: a loopback Host does not make it development.
+        for h in ["x-forwarded-for", "x-forwarded-host", "forwarded"] {
+            assert_eq!(class(&[("host", "127.0.0.1:8092"), (h, "x")]), Transport::OtherHttp, "{h}");
+        }
+        // No Host, or two Host fields: unknown, no cookies.
+        assert_eq!(g.transport(&HeaderMap::new()), Transport::OtherHttp);
+        let mut hosts = headers(&[("host", "localhost")]);
+        hosts.append(header::HOST, HeaderValue::from_static("localhost"));
+        assert_eq!(g.transport(&hosts), Transport::OtherHttp);
+        // `secure_cookie` makes every request https, whatever the headers say.
+        let mut cfg = g.cfg.clone();
+        cfg.secure_cookie = true;
+        let secure = OperatorGate::new(cfg);
+        assert_eq!(secure.transport(&headers(&[("x-forwarded-proto", "http")])), Transport::Https);
+        assert_eq!(secure.transport(&HeaderMap::new()), Transport::Https);
+    }
+
+    /// A request of the other class reads no cookie name: a valid unlock or
+    /// device token under any name is not accepted, a lock neither reads nor
+    /// sets a cookie, and nothing is issued.
+    #[test]
+    fn the_other_class_reads_and_writes_no_cookie() {
+        let d = tempfile::tempdir().unwrap();
+        let g = gate(d.path());
+        let dev_token = value_of(&unlock(&g, &headers(LOOPBACK), 6).unwrap());
+        let dev_device = value_of(g.device_cookie(&headers(LOOPBACK)).unwrap().to_str().unwrap());
+        let other: &[(&str, &str)] = &[("host", "127.0.0.1:8092"), ("x-forwarded-for", "100.64.0.2")];
+        let all = format!(
+            "{}={dev_token}; {}={dev_token}; {}={dev_device}; {}={dev_device}",
+            DEV_NAMES.unlock, HTTPS_NAMES.unlock, DEV_NAMES.device, HTTPS_NAMES.device
+        );
+        let h = with_cookie(other, &all);
+        assert_eq!(g.transport(&h), Transport::OtherHttp);
+        assert!(matches!(g.check(&h), Err(GateError::Locked(_))));
+        assert!(g.check_device(&h).is_err());
+        assert!(g.remaining(&h).is_none());
+        assert!(g.lock(&h).is_empty());
+        assert!(g.remaining_of(&dev_token).is_some(), "a lock of the other class reads no cookie");
+        assert!(g.device_cookie(&h).is_none());
+        assert!(matches!(unlock(&g, &h, 7), Err(GateError::Unavailable(_))));
+    }
+
+    /// The names before 2026-12-07 are never a credential, even with a live
+    /// unlock token or a device token that verifies. The response only
+    /// expires every old name at `Path=/` and at the old ceremony path,
+    /// and sets no other cookie.
+    #[tokio::test]
+    async fn an_old_name_is_never_accepted_and_only_expired() {
+        use axum::http::StatusCode;
+        let d = tempfile::tempdir().unwrap();
+        let g = std::sync::Arc::new(gate(d.path()));
+        let token = value_of(&unlock(&g, &headers(HTTPS), 8).unwrap());
+        let device = value_of(g.device_cookie(&headers(HTTPS)).unwrap().to_str().unwrap());
+        let app = app(g.clone());
+        let expired_all = |set: &Vec<String>, secure: bool| {
+            OLD_NAMES.iter().all(|n| {
+                ["/", OLD_CEREMONY_PATH].iter().all(|p| {
+                    set.iter().any(|c| {
+                        c.starts_with(&format!("{n}=;")) && c.contains(&format!("Path={p};")) && c.contains("Max-Age=0") && c.contains("Secure") == secure
+                    })
+                })
+            })
+        };
+        let sets_a_credential = |set: &Vec<String>| set.iter().any(|c| !c.contains("Max-Age=0"));
+
+        for (base, secure) in [(HTTPS, true), (LOOPBACK, false)] {
+            let (status, set) = call(&app, "/act", base, &format!("{OLD_UNLOCK}={token}")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "a live token under the old unlock name");
+            assert!(expired_all(&set, secure) && !sets_a_credential(&set), "{set:?}");
+            let (status, set) = call(&app, "/read", base, &format!("{OLD_DEVICE}={device}")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "a valid device token under the old device name");
+            assert!(expired_all(&set, secure) && !sets_a_credential(&set), "{set:?}");
+            let (_, set) = call(&app, "/read", base, &format!("{OLD_CEREMONY}=00112233445566778899aabbccddeeff")).await;
+            assert!(expired_all(&set, secure) && !sets_a_credential(&set), "{set:?}");
+        }
+        // Next to a valid new-name cookie the old one changes nothing but
+        // its own expiry.
+        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}=forged; {}={device}", HTTPS_NAMES.device)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(expired_all(&set, true) && !sets_a_credential(&set), "{set:?}");
+        // No old name: no Set-Cookie at all.
+        let (status, set) = call(&app, "/read", HTTPS, &format!("{}={device}", HTTPS_NAMES.device)).await;
+        assert_eq!((status, set.len()), (StatusCode::OK, 0));
+        // The other class: not even the expiry.
+        let other: &[(&str, &str)] = &[("host", "dash.example.test")];
+        let (status, set) = call(&app, "/read", other, &format!("{OLD_DEVICE}={device}")).await;
+        assert_eq!((status, set.len()), (StatusCode::UNAUTHORIZED, 0), "{set:?}");
+    }
+
+    /// Browser lock (also the page's sign-out) invalidates every valid
+    /// unlock token the request carries under any unlock name, duplicates
+    /// included, and expires this class's unlock name and every old name.
+    /// Device revocation does the same and also expires the device name.
+    #[test]
+    fn lock_and_revocation_expire_current_and_old_names_and_every_supplied_token() {
+        let d = tempfile::tempdir().unwrap();
+        let g = gate(d.path());
+        let https = headers(HTTPS);
+        let a = value_of(&unlock(&g, &https, 9).unwrap());
+        let b = value_of(&unlock(&g, &https, 10).unwrap());
+        let c = value_of(&unlock(&g, &headers(LOOPBACK), 11).unwrap());
+        let e = value_of(&unlock(&g, &https, 12).unwrap());
+        let kept = value_of(&unlock(&g, &https, 13).unwrap());
+        let u = HTTPS_NAMES.unlock;
+        let h = with_cookie(HTTPS, &format!("{u}={a}; {u}={b}; {}={c}; {OLD_UNLOCK}={e}", DEV_NAMES.unlock));
+        let set: Vec<String> = g.lock(&h).iter().map(|v| v.to_str().unwrap().to_string()).collect();
+        for t in [&a, &b, &c, &e] {
+            assert!(g.remaining_of(t).is_none(), "token {t} is still valid");
+        }
+        assert!(g.remaining_of(&kept).is_some(), "a token the request did not carry stays valid");
+        let expires = |set: &[String], name: &str, path: &str| {
+            set.iter().any(|s| s.starts_with(&format!("{name}=;")) && s.contains(&format!("Path={path};")) && s.contains("Max-Age=0"))
+        };
+        assert!(expires(&set, u, "/"), "{set:?}");
+        for n in OLD_NAMES {
+            assert!(expires(&set, n, "/") && expires(&set, n, OLD_CEREMONY_PATH), "{n}: {set:?}");
+        }
+        assert!(set.iter().all(|s| s.contains("Secure")), "{set:?}");
+
+        // Device revocation over loopback http: the development names.
+        let t = value_of(&unlock(&g, &headers(LOOPBACK), 14).unwrap());
+        let device = value_of(g.device_cookie(&headers(LOOPBACK)).unwrap().to_str().unwrap());
+        let h = with_cookie(LOOPBACK, &format!("{}={t}; {}={device}; {OLD_UNLOCK}={kept}", DEV_NAMES.unlock, DEV_NAMES.device));
+        assert_eq!(g.check_device(&h), Ok(()));
+        let set: Vec<String> = g.lock_devices(&h).unwrap().iter().map(|v| v.to_str().unwrap().to_string()).collect();
+        assert!(g.remaining_of(&t).is_none() && g.remaining_of(&kept).is_none());
+        assert!(expires(&set, DEV_NAMES.unlock, "/") && expires(&set, DEV_NAMES.device, "/"), "{set:?}");
+        for n in OLD_NAMES {
+            assert!(expires(&set, n, "/") && expires(&set, n, OLD_CEREMONY_PATH), "{n}: {set:?}");
+        }
+        assert!(set.iter().all(|s| !s.contains("Secure")), "{set:?}");
+        // The epoch rose: the device cookie no longer reads.
+        assert!(g.check_device(&with_cookie(LOOPBACK, &format!("{}={device}", DEV_NAMES.device))).is_err());
     }
 }

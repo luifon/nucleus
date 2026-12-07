@@ -427,7 +427,8 @@ max_runtime_hours = 12
 # totp_secret_file = "~/.config/nucleus/operator-totp"
 # The sign-in cookies use __Host- names with Secure when the proxy sends
 # X-Forwarded-Proto: https (Caddy does), and development names without
-# Secure over plain http on localhost. true: always the https names.
+# Secure over plain http on localhost with no forwarding header; any other
+# request gets no sign-in cookie (ADR-053). true: always the https names.
 # secure_cookie = false
 # Passkeys (WebAuthn): registered with a code from
 # `nucleus operator-auth passkey-enroll`, which needs a TOTP code, so run

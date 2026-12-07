@@ -259,12 +259,7 @@ async fn unlock(
 /// and this browser's unlock. Class act.
 async fn lock_devices(State(s): State<Arc<OperatorState>>, headers: HeaderMap) -> Response {
     match s.gate.lock_devices(&headers) {
-        Ok([unlock, device]) => {
-            let mut r = Json(status(&s, &HeaderMap::new())).into_response();
-            r.headers_mut().append(header::SET_COOKIE, unlock);
-            r.headers_mut().append(header::SET_COOKIE, device);
-            r
-        }
+        Ok(cookies) => with_cookies(Json(status(&s, &HeaderMap::new())).into_response(), cookies),
         Err(e) => OperatorError::Gate(e).into_response(),
     }
 }
@@ -273,10 +268,14 @@ async fn lock(State(s): State<Arc<OperatorState>>, headers: HeaderMap) -> Respon
     if let Some(why) = super::same_origin::cross_site_reason(&headers) {
         return OperatorError::Gate(GateError::CrossSite(why)).into_response();
     }
-    let cookie = s.gate.lock(&headers);
-    (
-        [(header::SET_COOKIE, cookie)],
-        Json(status(&s, &HeaderMap::new())),
-    )
-        .into_response()
+    let cookies = s.gate.lock(&headers);
+    with_cookies(Json(status(&s, &HeaderMap::new())).into_response(), cookies)
+}
+
+/// `r` with one `Set-Cookie` header per value.
+fn with_cookies(mut r: Response, cookies: Vec<header::HeaderValue>) -> Response {
+    for c in cookies {
+        r.headers_mut().append(header::SET_COOKIE, c);
+    }
+    r
 }

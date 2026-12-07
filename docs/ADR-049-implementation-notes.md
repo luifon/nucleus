@@ -7856,7 +7856,9 @@ the workspace's files and that is secret in itself are gated; every other
 read route is listed with its group and reason. The gate (ADR-040 §6,
 `handlers/operator_gate.rs`): an unlock cookie of this browser that the
 dashboard issues after a one-time TOTP code or a passkey assertion; a local
-process or another device of the tailnet has no such cookie.
+process or another device of the tailnet has no such cookie. (Cookie names
+and transport classes since 2026-12-07: ADR-053, "`__Host-` cookie names",
+and "The device cookie" below.)
 
 What changed:
 
@@ -8762,6 +8764,20 @@ fails without its fix (mutations listed below).
   legacy work database once; `vault:/search` rewrites the search index.
 
 ### The device cookie
+
+**2026-12-07 update (ADR-053, "`__Host-` cookie names").** The cookie
+names below are the ones before 2026-12-07. Over https the unlock, device
+and passkey-ceremony cookies are now `__Host-nucleus_operator_unlock`,
+`__Host-nucleus_device` and `__Host-nucleus_passkey_ceremony` (`Secure`
+always); over loopback http for development they are the `nucleus_dev_`
+names; any other request reads and gets no cookie. The old names are never
+accepted as a credential and are only expired, so the operator signs in
+again once after that update (TOTP or passkey). Browser lock and "lock all
+devices" invalidate every unlock token the request carries under any name
+and expire the current and the old names. The device token format, key,
+epoch and `[operator_auth] device_days` are unchanged. The settings moved
+from `[approvals.dashboard]` to `[operator_auth]` and the module to
+`nucleus_core::operator_auth::device` (ADR-052).
 
 `nucleus_core::approvals::device`. The cookie `nucleus_device` is
 `v1.<epoch>.<expiry>.<mac>`, an HMAC-SHA256 over the instance (the canonical

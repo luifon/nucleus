@@ -728,8 +728,7 @@ Remove the legacy `[approvals]`, `[sandbox]`, `[checked_output]`,
 keys. Nucleus ignores each of them with one warning line until they are removed.
 If you use dashboard confirmation, move the authenticator settings from
 `[approvals.dashboard]` to `[operator_auth]` before deploying the new
-binary. The standalone login dashboard also uses `[operator_auth]` in its
-own configuration file. Use `nucleus operator-auth` for authenticator setup
+binary. Use `nucleus operator-auth` for authenticator setup
 and recovery. If you previously installed the user-level Claude Code sandbox
 fallback, remove the installer-owned `sandbox` settings from your Claude
 settings file. To update the delete guard on that machine, build and

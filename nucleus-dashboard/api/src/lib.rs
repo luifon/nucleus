@@ -261,9 +261,8 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
 
     let app = with_spa(app.nest(handlers::documents::FILES_PREFIX,
         handlers::documents::files_router(documents_state_for_files, operator_gate.clone())), web_dist, Some(local_pages));
-    // The transition release of the sign-in cookie names (ADR-053): every
-    // request, before any route reads a cookie.
-    Ok(app.layer(axum::middleware::from_fn_with_state(operator_gate, handlers::operator_gate::migrate_cookies)))
+    // The sign-in cookie names before 2026-12-07 are only expired (ADR-053).
+    Ok(app.layer(axum::middleware::from_fn_with_state(operator_gate, handlers::operator_gate::expire_old_cookies)))
 }
 
 /// `/api/health`: class open, no content. `/api/role` (ADR-049 S7): this

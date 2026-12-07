@@ -158,8 +158,8 @@ async fn every_route_answers_by_its_class() {
     }
 
     // The device cookie from an unlock (and the unlock cookie, not used
-    // below). These requests carry no Host, so they count as plain http on
-    // loopback: the development cookie names (ADR-053).
+    // below), over loopback http for development (`Host: localhost`, no
+    // forwarding header): the development cookie names (ADR-053).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let code = format!("{:06}", nucleus_core::operator_auth::totp::code_at(&nucleus_core::operator_auth::totp::read_secret(&secret).unwrap(), now / 30, 6));
     let resp = app
@@ -167,6 +167,7 @@ async fn every_route_answers_by_its_class() {
         .oneshot(
             Request::post("/operator/api/unlock")
                 .header("sec-fetch-site", "same-origin")
+                .header("host", "localhost")
                 .header("content-type", "application/json")
                 .body(Body::from(format!("{{\"code\":\"{code}\"}}")))
                 .unwrap(),
@@ -216,6 +217,7 @@ async fn every_route_answers_by_its_class() {
         .oneshot(
             Request::get("/api/local-pages")
                 .header("sec-fetch-site", "same-origin")
+                .header("host", "localhost")
                 .header("cookie", &device)
                 .body(Body::empty())
                 .unwrap(),
