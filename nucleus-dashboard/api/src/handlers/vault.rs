@@ -793,7 +793,7 @@ mod tests {
     async fn open_search_serves_existing_results_without_refreshing_the_index() {
         use std::sync::atomic::Ordering;
         let tmp = tempfile::tempdir().unwrap();
-        let gate = crate::handlers::operator_gate::OperatorGate::new(nucleus_core::config::ApprovalsDashboardConfig {
+        let gate = crate::handlers::operator_gate::OperatorGate::new(nucleus_core::config::OperatorAuthConfig {
             reads: nucleus_core::config::DashboardReads::Open,
             ..Default::default()
         });

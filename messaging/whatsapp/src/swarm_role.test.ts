@@ -46,8 +46,8 @@ function roleWorld() {
   const timers:RoleScheduler={now:()=>uptime,after:(ms,run)=>{const id=++next;timeouts.set(id,{at:uptime+ms,run});return()=>{timeouts.delete(id);};},repeat:()=>()=>{}};
   const clock:ClockSource=async()=>{calls++;return {nowMs:boot,bootId:"s9-boot",settingsOk:true};};
   function name(primary:string|null,validity=60_000) {
-    const answer=JSON.stringify({to:"node-a",seq:1,instance_kind:"test",primary,term:1,validity_ms:validity,list_version:"s9",nodes:[],as_of_wall:wall});
-    const sig=sign(null,Buffer.from(`nucleus-swarm-answer-test-v1\n${answer}`),keys.privateKey).toString("base64");
+    const answer=JSON.stringify({to:"node-a",seq:1,instance_kind:"live",primary,term:1,validity_ms:validity,list_version:"s9",nodes:[],as_of_wall:wall});
+    const sig=sign(null,Buffer.from(`nucleus-swarm-answer-v1\n${answer}`),keys.privateKey).toString("base64");
     fs.writeFileSync(path.join(ws,ANSWER_FILE),JSON.stringify({format:1,answer:{body:answer,sig},sent_at_boot_ms:boot,boot_id:"s9-boot",highest_term:1,sent_at_wall:wall,received_at_wall:wall}));
   }
   async function advance(ms:number,asleep=0) {boot+=ms;wall+=ms;uptime+=ms-asleep;for(const [id,item] of [...timeouts])if(item.at<=uptime){timeouts.delete(id);item.run();}await Promise.resolve();await Promise.resolve();}

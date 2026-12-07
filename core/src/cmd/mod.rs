@@ -4,18 +4,14 @@
 //! ADR-033 task ledger, the ADR-036 work store, the ADR-038 skill
 //! suggestions) rather than on a service's state.
 
-pub mod approvals;
-pub mod actions;
+pub mod operator_auth;
 pub mod agents;
 mod agents_more;
-pub mod engineers;
-pub mod areas;
 pub mod broker;
 pub mod attention;
 pub mod events;
 pub mod instance;
 pub mod intake;
-pub mod services;
 pub mod swarm;
 pub mod models;
 pub mod node;

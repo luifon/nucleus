@@ -30,8 +30,6 @@ pub struct ChatState {
     pub ask_options: AskOptions,
     /// Settings posture for the one-shot title generator.
     pub claude: ClaudeConfig,
-    /// ADR-044: the reply check's windows and note texts.
-    pub checked_output: nucleus_core::config::CheckedOutputConfig,
     pub persona_display_name: String,
     /// ADR-040 §6's operator gate: every state-changing route of this
     /// router needs this browser's unlock (the dashboard ruling on
@@ -413,14 +411,9 @@ async fn run_turn(s: Arc<ChatState>, chat: ChatRow, message: String, mut guard: 
     let started = Utc::now().to_rfc3339();
     let turn = complete_turn(&s, &chat, &message, &mut guard).await;
     // ADR-042 §8: the turn's record for the track record.
-    let (ok, noted) = match &turn {
-        Ok(Some(t)) => (true, t.noted),
-        Ok(None) => (true, false),
-        Err(_) => (false, false),
-    };
     let recorded = async {
         let pool = s.connection_pool().await?;
-        nucleus_core::venue_turns::record(&pool, &started, ok, noted).await?;
+        nucleus_core::venue_turns::record(&pool, &started, turn.is_ok()).await?;
         Ok::<(), anyhow::Error>(())
     }.await;
     if let Err(e) = recorded {
@@ -460,8 +453,6 @@ async fn run_turn(s: Arc<ChatState>, chat: ChatRow, message: String, mut guard: 
 struct StoredTurn {
     ask: AskResult,
     titling: Option<TitlingGuard>,
-    /// Code added ADR-044 notes to the reply.
-    noted: bool,
 }
 
 /// Ask the chat's session and store the user message and the reply in one
@@ -484,24 +475,10 @@ async fn complete_turn(
         s.vault_path, message
     );
 
-    let mut ask_result = s
+    let ask_result = s
         .sessions
         .ask(&chat.id, &prompt, chat.claude_session_id.clone(), s.ask_options.clone())
         .await?;
-    // ADR-044: code adds its notes (tool failures the reply does not
-    // mention, action statements no store confirms) before the reply is
-    // stored and shown.
-    let raw_reply = ask_result.reply.clone();
-    ask_result.reply = nucleus_core::checked_output::check_reply(
-        &s.workspace_root,
-        &s.checked_output,
-        &nucleus_core::checked_output::ListScope::Operator,
-        &ask_result.reply,
-        &ask_result.tool_failures,
-        ask_result.turn_started,
-    )
-    .await;
-
     let assistant_now = Utc::now().to_rfc3339();
     let _gate = s.commit_gate.write().await;
     let pool = s.connection_pool().await?;
@@ -537,8 +514,7 @@ async fn complete_turn(
     tx.commit().await?;
     let titling = if chat.title.is_none() { s.background.start_titling(&chat.id) } else { None };
     guard.finish(None);
-    let noted = ask_result.reply != raw_reply;
-    Ok(Some(StoredTurn { ask: ask_result, titling, noted }))
+    Ok(Some(StoredTurn { ask: ask_result, titling }))
 }
 
 /// Title the chat in a separate one-shot session, in a task of its own: it

@@ -2,23 +2,6 @@
 # anything that uniquely identifies a user, channel, account, or path lives
 # in `.env` (gitignored). See `.env.example`.
 
-# A test instance (ADR-049 §6 step 2): a second, complete instance on another
-# machine with a copy of the live databases, which defaults to acting on nothing real.
-# With `test = true` by default: the WhatsApp bot opens no connection and writes each
-# outbound message to memory/whatsapp-outbound.jsonl; every session starts
-# with the Claude account's connector tools disallowed; and every
-# long-running entry point (bot, dashboard, ticks, node daemon) refuses to
-# start unless `nucleus instance check` passes (every outward action off,
-# NUCLEUS_TIER2_DIR and [obsidian] vault_path inside NUCLEUS_WORKSPACE_ROOT).
-# Leave it out (or false) on the live instance.
-# [instance]
-# test = true
-# The S14 acceptance-only exception connects a separate test device and sends
-# only to NUCLEUS_TEST_WHATSAPP_GROUP_JID in this instance's own .env. The
-# WhatsApp check row is ON for that one confirmed group; all other checks apply.
-# whatsapp_transport = "group"
-# allow_real_whatsapp_to_test_group = true
-
 [claude]
 binary = "claude"
 # auto = per-call classifier (recommended). Other choices:
@@ -83,20 +66,9 @@ exclude_title_regex = ""
 root = "memory/diaries"
 retain_days = 7
 
-# ADR-049 §4.1–§4.2 (package C2): the one table of models. Which runner and
-# model each level (lead, hard, simple) uses, with its fallbacks. Nothing else
-# in Nucleus names a model. Without [[models.level]] entries every level
-# starts in Claude Code with the account's default model. Sessions without a
-# level (the bots, reminder fires, reviews by the learners) keep the
-# program's default model. Model ids are examples. Checked at load; `nucleus
-# instance check` names a broken rule; `nucleus models show` prints the table.
+# Model provider lists and the optional Claude Code fallback (ADR-049).
 [models]
-# The Claude Code runner's fallback: a session without a level whose model
-# cannot serve is started again once with it. A run session (a level) never
-# changes its model: it ends, and the next dispatch takes the level's next
-# entry. Must be an allowed model of a claude-code provider. Unset: no
-# fallback retry. The WhatsApp bot reads it through `nucleus models
-# fallback`, so a table that breaks a rule gives no fallback anywhere.
+# The optional fallback model for a Claude Code session that can retry.
 claude_code_fallback = "claude-opus-4-8"
 
 # One provider per runner program account. no_training: when its terms were
@@ -115,12 +87,10 @@ claude_code_fallback = "claude-opus-4-8"
 # or { url, format, prefix }. format: "json" (an array of ids, or an object
 # whose data/models array holds ids or objects with id), "lines" (one id per
 # line) or "markdown-code" (inline code spans that start with prefix; the
-# public model pages list ids that way). Only https on a live instance, only
-# localhost on a test instance; no key or account value is ever sent. Pages
+# public model pages list ids that way). Only HTTPS URLs are accepted. Pages
 # read 2026-11-19 (both answer without a key):
 #   claude-code: https://platform.claude.com/docs/en/models/overview.md, prefix "claude-"
 #   codex:       https://learn.chatgpt.com/docs/models.md, prefix "gpt-"
-# A pin's review_on: the default review period is 90 days (ruling D6.2).
 [[models.provider]]
 name = "anthropic"
 runner = "claude-code"
@@ -131,28 +101,7 @@ allow_default = true
 max_sessions = 0
 model_list = { url = "https://platform.claude.com/docs/en/models/overview.md", format = "markdown-code", prefix = "claude-" }
 
-# Each level's entries, first choice first; the next is used while a
-# provider is at its session limit, or when an entry's model could not start
-# for that session (with none left the session waits and a needs-you line
-# says so). An entry without `model` uses the account's default and needs
-# the provider's allow_default = true. An entry that names a model is a pin: it needs `reason`
-# and `review_on` (YYYY-MM-DD), e.g.
-#   { provider = "anthropic", model = "claude-opus-4-8", reason = "plans", review_on = "2027-02-20" }
-[[models.level]]
-level = "lead"
-use = [{ provider = "anthropic" }]
-
-[[models.level]]
-level = "hard"
-use = [{ provider = "anthropic" }]
-
-[[models.level]]
-level = "simple"
-use = [{ provider = "anthropic" }]
-
 # Optional third runner (Linux only), no actual provider is selected here.
-# Add this provider and put a pinned allowed model first in simple.use;
-# lead and hard never use it; plans using it wait for the operator.
 # [[models.provider]]
 # name = "fictional"
 # runner = "opencode"
@@ -204,23 +153,23 @@ backfill_max_new_per_night = 5  # stop the backfill for the night above this man
 candidate_min_days = 2
 candidate_expire_days = 14
 promotions_per_night = 5     # promotion reviews per run
-# Pending suggestions are reported in the daily "what needs you" message
+# Pending suggestions are reported in the daily "Blocked" message
 # ([needs_you], ADR-046); the nightly notice (notify, [skill_learner.texts]) was removed.
 
 [needs_you]
 # ADR-046: one WhatsApp message to the operator's DM listing what waits on him
-# (work items, approvals, logins, suggestions, reviews, failed reminder fires),
+# (work items, logins, suggestions, failed reminder fires),
 # sent only on a day whose list is not empty. Code-owned lines only; split at
-# 1 500 characters. The dashboard page /needs-you shows the same list.
+# 1 500 characters. The dashboard page /needs-you also shows source read
+# problems, which are logged as warnings.
 daily = true
 time = "09:00"   # local time in NUCLEUS_TZ; a later tick the same day still sends it
 days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
-# {count} = number of items, {source} = a source that could not be read.
+# {count} = number of items.
 [needs_you.texts]
-header = "📋 What needs you ({count}):"
-continued = "📋 What needs you (continued):"
-unreadable = "⚠️ Could not read {source}; check the dashboard."
+header = "📋 Blocked ({count}):"
+continued = "📋 Blocked (continued):"
 
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.
@@ -396,14 +345,6 @@ permission_stall_secs = 120
 # [whatsapp.texts.infra_reasons]
 # usage_limit = "the account reached its usage limit"
 
-# ADR-044 notes the WhatsApp bot adds below a reply (also under
-# [whatsapp.texts]); {tool} = a tool name, {action} = an action label.
-# step_failed = "⚠️ A step failed: {tool}"
-# action_not_found = "⚠️ Not found in the records: {action}"
-# action_not_checkable = "ℹ️ Not checkable: {action}"
-# [whatsapp.texts.action_labels]
-# whatsapp_message = "a WhatsApp message sent"
-
 # ADR-033 background task workers (`nucleus tasks`). Internal safety limits:
 # a task past max_concurrent waits queued for a slot; a worker past
 # max_runtime_hours (counted from the moment it takes a slot) is stopped and
@@ -432,38 +373,6 @@ max_runtime_hours = 12
 # result text. {status} = the status line, {link} = a new line with the task's
 # dashboard page (empty without NUCLEUS_PUBLIC_URL).
 # result_notice = "{status}\nThe chat could not summarize the result. Ask for it here, or run `nucleus tasks output {id}` in the terminal.{link}"
-# ADR-044: a delivered result carries at most 6 note lines (600 characters);
-# the rest are counted in notes_more ({n} = how many, {id} = short task id).
-# A result keeps at most 60 note lines; notes_dropped counts the rest.
-# notes_more = "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`"
-# notes_dropped = "ℹ️ {n} more checks by Nucleus were not kept"
-
-# ADR-044 checked session output. Before a session's reply is sent (Discord,
-# dashboard chat, skill-fires, task results; WhatsApp uses [whatsapp.texts]),
-# code adds notes: a tool failure the reply does not mention, and a statement
-# about Nucleus's own actions ("sent", "scheduled", "pushed") that no store
-# confirms or that no store can confirm. A statement is matched with rows
-# recorded since lookback_mins before its turn started (earlier_lookback_hours
-# when it names an earlier time, "yesterday"). The action list given to the
-# daily summary turn and the WhatsApp DM session covers list_hours. A
-# statement is confirmed only by a record bound to it (its named reminder,
-# task, item or pull request URL; a send's source, medium and recipient; a
-# reminder's or task's title words); one that no record can be bound to is
-# "not checkable". The operator's DM gets every action; any other chat only
-# its own.
-# [checked_output]
-# lookback_mins = 10
-# earlier_lookback_hours = 168
-# list_hours = 24
-# list_max_entries = 150
-# [checked_output.texts]
-# step_failed = "⚠️ A step failed: {tool}"
-# not_found = "⚠️ Not found in the records: {action}"
-# not_checkable = "ℹ️ Not checkable: {action}"
-# check_failed = "⚠️ The statements about actions in this reply were not checked: {error}"
-# [checked_output.texts.labels]
-# push = "a push"
-
 # ADR-036 work items and the issue pipeline (`nucleus work`, dashboard
 # /work). Off unless enabled and at least one repo is listed. An issue enters
 # the pipeline when it carries `label` (only people with triage or write
@@ -596,10 +505,10 @@ max_runtime_hours = 12
 # Intake (ADR-049 C11). Its texts live here: a nucleus.toml with an
 # [intake] table is refused at start. intake_started_run takes {n} and
 # {profile}; intake_started_task takes {task} and {profile}.
-# intake_unclear = "I could not tell which of your agents should take this. Name the agent and say whether you want an answer, a task or a change to a repository."
-# intake_no_engineer = "No engineer takes this repository; nothing was started."
-# intake_no_owner = "No agent owns this service (services in the registry); nothing was started."
-# intake_no_agent = "No agent has that name; nothing was started."
+# intake_unclear = "I could not tell which repository to use. Name a configured repository and the change you want."
+# intake_no_engineer = "No configured repository matches. Nothing was started."
+# intake_no_owner = "Service alerts do not start work."
+# intake_no_agent = "The assigned profile was retired. Nothing was started."
 # intake_started_run = "Run #{n} started for {profile}. Its plan waits for your approval. {link}"
 # intake_started_task = "Task {task} started for {profile}. {link}"
 # The C11 fix round and C12: intake_retry, intake_alert_not_allowed,
@@ -610,39 +519,20 @@ max_runtime_hours = 12
 # intake_declined, and
 # intake_handled (the line `nucleus intake latest` ends the DM session's turn
 # with; keep it equal to the bot's INTAKE_HANDLED).
-# services_still_down = "⚠️ Service {service} is still down after its agent looked at it. {link}"
-#   (ADR-049 C13: the service watch's one notice per outage; the watch list
-#   itself is [[service]] in the private registry, .nucleus/agents/)
 
 # [work.texts.notice_reasons]
 # takeover_join_lost = "the new primary could not reconstruct the join"
 # repo_config = "the change adds or changes Claude Code or Nucleus settings; read it, then retry or cancel"
 
-# ADR-042 agent profiles. Engineers and area agents live in the private
-# registry .nucleus/agents/registry.toml (never in a tracked file); each
-# repository in [[work.repos]] gets an engineer without an entry there.
-# A registry entry may set `allowed` (the kinds of work intake's model may
-# give it: reply and run for an engineer, default both; reply and task for
-# an area, default reply) and `services` (the services it owns: an `alert`
-# event with `--service <id>` becomes its work). The format is in
-# core/src/agents/profiles.rs. Every value below is optional.
+# Optional runner and automatic skill edit settings.
 # [agents]
 # opencode_bin = ""       # operator: canonical absolute executable path (V2)
 # opencode_sha256 = ""    # operator: lowercase SHA-256, checked before each start
-# knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
-# size_review_percent = 80      # a file at this share of its limit gets a size review
-# auto_apply_operator_session_knowledge = false  # knowledge learned from your own sessions is applied without your accept (after the checks and the second review) into the profile's automatic knowledge, which only its pipeline sessions load; off: it waits for you
 # auto_apply_private_skills = false  # RISK: on, a learned patch of a private skill is applied without your accept (after the checks and the second review). The source of a learned change cannot be proven, so text a session read from outside you (a web page, a mail, a contact's message, an issue) can become instructions in your own sessions. Off: every learned skill change waits for you. A new skill always waits.
 # auto_daily_limit = 3          # learned changes applied by themselves per target per day
 # auto_max_diff_chars = 2000    # largest change of an existing file a learned change may make by itself
-# claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose
 # codex_bin = "/opt/homebrew/bin/codex"   # the second review; launchd has no PATH (Rule 5)
 # reviewer_timeout_secs = 600
-# session_reviews_per_night = 10  # operator sessions in other repositories / area folders reviewed per night
-# session_review_idle_mins = 30   # a session is reviewed once its transcript was quiet this long
-# session_review_max_chars = 40000
-# output_check_secs = 3600        # how often the work tick checks engineers' repository output (draft-pr, local)
-# session_review_exclude_dirs = []  # folders whose Claude Code sessions the nightly review never reads (other automation's worktrees)
 
 # ADR-027 WhatsApp connection circuit breaker. Defaults are sane; every
 # value is optional. ladder_ms = reconnect backoff per consecutive quick
@@ -727,73 +617,32 @@ max_runtime_hours = 12
 # hours_left = 12
 # share = 100
 
-# ADR-040 "ask me first" approvals. The PreToolUse hook
-# (tools/hooks/install-approvals-hook.sh) holds these actions until you answer:
-# sending email, moving or deleting many mail messages at once, calendar
-# invites to anyone but you, form submissions on form_sites, git push outside
-# the work pipeline, and deletes the ADR-041 delete guard escalates.
-# After `nucleus approvals seal` (terminal, with a TOTP code once one is set
-# up) the values of [approvals] and [approvals.dashboard] below, and the
-# operator addresses from .env, come from the seal in ~/.config/nucleus/:
-# edits here take effect only after sealing again.
-[approvals]
-# enabled = true
-# An approval allows that exact action once within this many minutes.
-# grant_minutes = 10
-# A request from background work (bots, reminder fires, tasks, pipeline
-# steps) closes after this many minutes without an answer.
-# background_expiry_minutes = 30
-# A request from your own interactive session also goes to WhatsApp after
-# this many minutes without an answer in its chat.
-# chat_whatsapp_after_minutes = 10
-# Optional narrow hook policy. This holds git push and mail sent to multiple
-# recipients or to an address listed as a shared mailbox/distribution list.
-# hook_scope = "push_and_shared_mail"
-# shared_mail_addresses = ["team@example.invalid"]
-# For large-only deletion prompts, set large_only = true in the separate
-# ~/.config/nucleus/delete-guard.toml file, above its [approvals] table.
-
-# One mail tool call moving or deleting at least this many messages.
-# bulk_mail_threshold = 10
-# Origins whose form submissions need your approval. They name the services
-# you use, so set them in your own nucleus.toml only.
-# form_sites = ["https://forms.example.invalid"]
-
-# ADR-040 §6: Allow and Deny on the dashboard (and accepting a skill
-# suggestion) need a fresh confirmation. "totp" after
-# `nucleus approvals totp-setup` in a terminal; "none" refuses those routes.
-[approvals.dashboard]
-# How the operator confirms on the dashboard (ADR-040 §6): "totp",
+[operator_auth]
+# How the operator confirms on the dashboard: "totp",
 # "passkey", "totp,passkey" or "none" (every covered route refused).
 # confirmation = "none"
 # unlock_minutes = 15
 # totp_secret_file = "~/.config/nucleus/operator-totp"
 # secure_cookie = false
 # Passkeys (WebAuthn): registered with a code from
-# `nucleus approvals passkey-enroll`, which needs a TOTP code, so run
-# `nucleus approvals totp-setup` first (also for "passkey" alone). The origin and relying-party id default
+# `nucleus operator-auth passkey-enroll`, which needs a TOTP code, so run
+# `nucleus operator-auth totp-setup` first (also for "passkey" alone). The origin and relying-party id default
 # to NUCLEUS_PUBLIC_URL (from .env); set them here only to override it.
 # passkey_file = "~/.config/nucleus/operator-passkeys"
 # passkey_origin = ""
 # passkey_rp_id = ""
 # Dashboard reads are open to the tailnet by default. Set reads = "device"
 # to require an unlocked device for private routes. Acting requires the fresh
-# unlock above in either mode. `nucleus approvals lock-devices` revokes device cookies.
+# unlock above in either mode. `nucleus operator-auth lock-devices` revokes device cookies.
 # reads = "open"
 # device_days = 30
-
-# Code-owned WhatsApp texts. {n} = request number, {agent} = the agent's
-# registry name, {what} = a code-written phrase (kind and counts only),
-# {minutes}, {link} = the dashboard page (empty without NUCLEUS_PUBLIC_URL).
-[approvals.texts]
-# notice_background = "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here within {minutes} minutes. {link}"
 
 # ADR-043 update generations and rollback. tools/build.sh keeps the last 3
 # signed builds in `dir` (outside target/), snapshots the databases whose
 # schema a new build changes, and starts a check window after every install.
 # A window supervisor started from the previous generation runs the checks;
-# a failed check alerts at once, and a build still failing at the end of the
-# window is rolled back. Every key is optional. `dir` must resolve (after
+# one failure notice names the failing checks and gives the rollback command.
+# Rollback requires an operator command. Every key is optional. `dir` must resolve (after
 # symbolic links and `..`) outside target/. `chain_max_generations` bounds the
 # installs one window may chain (a failing build and its fixes). A rollback
 # that restores snapshots stops the Nucleus launchd jobs first (with
@@ -1060,58 +909,6 @@ git_bin = "git"
 # name = "homelab"
 # device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
 # primary = true
-
-# ADR-041 layer 2: the Claude Code write sandbox. Every Nucleus session is
-# started with `--settings` holding its profile's write lists (see
-# `nucleus sandbox show`). While `enabled` is false that is
-# {"sandbox":{"enabled":false}}. The operator's interactive sessions get the
-# `interactive` profile through tools/claude-wrapper.zsh after
-# tools/sandbox/install-sandbox-settings.sh has run; no allowWrite list goes
-# into the user settings file. Entries are absolute paths or `~/` paths; only a
-# trailing `/**` wildcard is allowed.
-[sandbox]
-enabled = false
-# With swarm enabled, set enabled = true. Package network access for its
-# sessions is limited to exact DNS names in this list. Empty denies all.
-swarm_build_domains = []
-# Must stay true: false (commands run unsandboxed when the sandbox cannot
-# start) is refused.
-fail_if_unavailable = true
-# Nucleus sessions; must stay false: true (a blocked command may run outside
-# the sandbox) is refused.
-allow_unsandboxed_commands = false
-# To sandbox only sessions started by Nucleus, set enabled = true,
-# interactive_enabled = false and user_fallback = false.
-# interactive_enabled = true
-# The operator's interactive sessions (during the first week of ADR-041 §3
-# the retry outside the sandbox stays allowed).
-interactive_allow_unsandboxed_commands = true
-# The interactive and code profiles (defaults shown; Linux uses
-# ~/.cache/sccache for sccache). CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR,
-# SCCACHE_DIR and npm_config_cache from the environment are added.
-toolchain_write = ["~/.cargo", "~/.rustup", "~/.npm", "~/Library/Caches/Mozilla.sccache"]
-# The npm global prefix for the interactive profile (its lib/node_modules,
-# bin and share/man); a folder below the home folder, e.g. "~/.npm-global".
-# Empty: global installs are not part of the sandboxed workflow.
-npm_prefix = ""
-# Extra denyWrite entries for every profile.
-extra_deny = []
-# The user-level fallback: the installer puts sandbox.enabled = true, the
-# denyWrite list every profile has and no allowWrite into the user settings
-# file, so a Claude Code session that no launcher gives --settings (a deep
-# link, the desktop app, an IDE extension, bash) runs sandboxed to its
-# working folder and the temp folder. false: the installer removes it.
-user_fallback = true
-# Entries of the workspace root that agentic sessions may write besides
-# memory/ and .nucleus/ (names, no path). Every other entry (the source
-# folders, target/, .git, generations/) is denied to them.
-agentic_workspace_write = []
-
-[sandbox.extra_write]
-interactive = []
-utility = []
-agentic = []
-code = []
 
 # ADR-049 S13: short operator-owned templates; only code-owned placeholders.
 [swarm.texts]

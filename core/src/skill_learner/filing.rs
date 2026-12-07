@@ -35,7 +35,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::candidates::{self, CandidateEvidence, Recorded};
-use super::knowledge::{self, NewKnowledgeSuggestion};
 use super::ledger::{self, Outcome, Source};
 use super::suggestions::{self, EvidenceSource, NewEvidence, NewSuggestion, SuggestionOrigin};
 
@@ -78,11 +77,6 @@ pub enum Write {
     SuggestionRevise { id: i64, s: NewSuggestion },
     CandidateRecord { name: String, description: String, skill: Option<String>, ev: CandidateEvidence },
     CandidateEvidence { id: i64, ev: CandidateEvidence },
-    SessionMark { session_id: String, profile: String, lines: i64, size: i64, outcome: String },
-    Corrections { profile: String, session_id: String, quotes: Vec<String> },
-    KnowledgeStart { profile: String, pass: String },
-    KnowledgeCreate { profile: String, s: NewKnowledgeSuggestion },
-    KnowledgeFinish { run: i64, outcome: String, suggestion: Option<i64>, cursor: Option<String>, detail: Option<String> },
     /// ADR-049 fix round of S11, M7: a window the primary refused
     /// [`MAX_TRIES`] times is skipped. The primary records it for needs-you.
     WindowSkipped { key: String, tries: i64, why: String },
@@ -146,15 +140,13 @@ pub struct Direct<'a> {
     pub pool: &'a SqlitePool,
     pub ws: &'a Path,
     pub roots: &'a crate::skills::LibraryRoots,
-    pub profiles: &'a [crate::agents::profiles::Profile],
-    pub knowledge_max_chars: usize,
 }
 
 #[async_trait::async_trait]
 impl Filer for Direct<'_> {
     async fn file(&self, w: Write) -> Result<Ret> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = apply_one(&mut tx, self.ws, self.roots, self.profiles, self.knowledge_max_chars, &w, None).await?;
+        let result = apply_one(&mut tx, self.ws, self.roots, &w, None).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -170,8 +162,6 @@ async fn apply_one(
     conn: &mut sqlx::SqliteConnection,
     ws: &Path,
     roots: &crate::skills::LibraryRoots,
-    profiles: &[crate::agents::profiles::Profile],
-    max_chars: usize,
     w: &Write,
     filed_from: Option<&str>,
 ) -> Result<Ret> {
@@ -208,20 +198,6 @@ async fn apply_one(
         Write::SuggestionRevise { id, s } => Ret::Id(suggestions::revise_in(conn, ws, roots, *id, s).await?),
         Write::CandidateRecord { name, description, skill, ev } => Ret::Recorded(candidates::record_in(conn, name, description, skill.as_deref(), ev).await?),
         Write::CandidateEvidence { id, ev } => Ret::Recorded(candidates::add_evidence_in(conn, *id, ev).await?),
-        Write::SessionMark { session_id, profile, lines, size, outcome } => {
-            crate::agents::knowledge_review::set_session_mark_in(conn, session_id, profile, *lines as usize, *size as u64, outcome).await?;
-            Ret::None
-        }
-        Write::Corrections { profile, session_id, quotes } => Ret::Count(crate::agents::knowledge_review::record_corrections_in(conn, profile, session_id, quotes).await? as i64),
-        Write::KnowledgeStart { profile, pass } => Ret::Id(knowledge::start_review_in(conn, profile, pass).await?),
-        Write::KnowledgeCreate { profile, s } => {
-            let p = profiles.iter().find(|p| &p.name == profile).with_context(|| format!("no profile `{profile}` on this node"))?;
-            Ret::Id(knowledge::create_in(conn, ws, max_chars, p, s).await?)
-        }
-        Write::KnowledgeFinish { run, outcome, suggestion, cursor, detail } => {
-            knowledge::finish_review_in(conn, *run, outcome, *suggestion, cursor.as_deref(), detail.as_deref()).await?;
-            Ret::None
-        }
         Write::WindowSkipped { key, tries, why } => {
             let machine = filed_from.context("only a forwarded filing can record a skipped window")?;
             sqlx::query("INSERT OR IGNORE INTO learner_skipped_windows (machine, window, tries, reason, skipped_at) VALUES (?1, ?2, ?3, ?4, ?5)")
@@ -264,7 +240,7 @@ fn minus_one() -> i64 {
 
 /// Whether a write gets a placeholder id on the worker.
 fn takes_placeholder(w: &Write) -> bool {
-    matches!(w, Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } | Write::KnowledgeStart { .. } | Write::KnowledgeCreate { .. } | Write::CandidateRecord { .. })
+    matches!(w, Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } | Write::CandidateRecord { .. })
 }
 
 /// Fix round of S11, M7: a window's writes as parts of at most
@@ -407,9 +383,6 @@ impl Forward<'_> {
                 Write::LedgerAdvance { session_id, .. } => {
                     crate::chore_state::set_watermark(self.ws, &pos_key(session_id), &serde_json::to_string(w)?).await?;
                 }
-                Write::SessionMark { session_id, lines, size, .. } => {
-                    crate::chore_state::set_watermark(self.ws, &format!("learner.kmark.{session_id}"), &serde_json::to_string(&(lines, size))?).await?;
-                }
                 _ => {}
             }
         }
@@ -434,11 +407,10 @@ pub fn filing_id(node: &str, key: &str, attempt: i64) -> String {
 impl Filer for Forward<'_> {
     async fn file(&self, w: Write) -> Result<Ret> {
         let ret = match &w {
-            Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } | Write::KnowledgeStart { .. } | Write::KnowledgeCreate { .. } => Ret::Id(self.placeholder()),
+            Write::RunStart { .. } | Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. } => Ret::Id(self.placeholder()),
             Write::CandidateRecord { .. } => Ret::Recorded(Recorded::Opened(self.placeholder())),
             Write::CandidateEvidence { id, .. } => Ret::Recorded(Recorded::Evidence(*id)),
             Write::LedgerFailure { session_id, .. } => Ret::Count(self.failures.get(session_id).copied().unwrap_or(0) + 1),
-            Write::Corrections { quotes, .. } => Ret::Count(quotes.len() as i64),
             _ => Ret::None,
         };
         self.buffer.lock().unwrap_or_else(|e| e.into_inner()).push(w);
@@ -595,16 +567,8 @@ fn checked(w: &Write) -> std::result::Result<Write, String> {
             }
             unverified(ev);
         }
-        Write::KnowledgeCreate { s, .. } => {
-            if s.origin != super::knowledge::KnowledgeOrigin::Learner {
-                return Err(format!("a worker's pass files knowledge only with origin learner, not {}", s.origin.as_str()));
-            }
-            if s.evidence.iter().any(|e| e.source != super::knowledge::KnowledgeSource::Transcript) {
-                return Err("a worker's pass files knowledge evidence only from transcripts".into());
-            }
-        }
         // L6: a run a filing finishes is one it started (a placeholder).
-        Write::RunFinish { run, .. } | Write::KnowledgeFinish { run, .. } if *run >= 0 => {
+        Write::RunFinish { run, .. } if *run >= 0 => {
             return Err("the write names a review run the filing did not start".into());
         }
         _ => {}
@@ -618,8 +582,6 @@ pub async fn apply_filing(
     pool: &SqlitePool,
     ws: &Path,
     roots: &crate::skills::LibraryRoots,
-    profiles: &[crate::agents::profiles::Profile],
-    max_chars: usize,
     filing: &Filing,
     from_machine: &str,
 ) -> Result<Replayed> {
@@ -723,8 +685,7 @@ pub async fn apply_filing(
             Write::LedgerAdvance { session_id, .. }
             | Write::LedgerFailure { session_id, .. }
             | Write::LedgerSize { session_id, .. }
-            | Write::MarkOwn { session_id }
-            | Write::SessionMark { session_id, .. } => *session_id = worker_session_id(from_machine, session_id),
+            | Write::MarkOwn { session_id } => *session_id = worker_session_id(from_machine, session_id),
             _ => {}
         }
         let mut named_failed = false;
@@ -743,14 +704,6 @@ pub async fn apply_filing(
                     fix(id, &mut named_failed, |w| matches!(w, Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. }));
                 }
                 Write::CandidateEvidence { id, .. } => fix(id, &mut named_failed, |w| matches!(w, Write::CandidateRecord { .. })),
-                Write::KnowledgeFinish { run, suggestion, .. } => {
-                    fix(run, &mut named_failed, |w| matches!(w, Write::KnowledgeStart { .. }));
-                    if let Some(s) = suggestion.as_mut() {
-                        if *s < 0 {
-                            fix(s, &mut named_failed, |w| matches!(w, Write::KnowledgeCreate { .. }));
-                        }
-                    }
-                }
                 _ => {}
             }
         }
@@ -760,7 +713,7 @@ pub async fn apply_filing(
             continue;
         }
         let mut write = tx.begin().await?;
-        match apply_one(&mut write, ws, roots, profiles, max_chars, &w, Some(from_machine)).await {
+        match apply_one(&mut write, ws, roots, &w, Some(from_machine)).await {
             Ok(r) => {
                 out.applied += 1;
                 if let Some(p) = own {
@@ -769,9 +722,6 @@ pub async fn apply_filing(
                 match (&w, &r) {
                     (Write::SuggestionCreate { .. } | Write::SuggestionRevise { .. }, Ret::Id(id)) => {
                         sqlx::query("UPDATE suggestions SET from_machine = ?2 WHERE id = ?1").bind(id).bind(from_machine).execute(&mut *write).await?;
-                    }
-                    (Write::KnowledgeCreate { .. }, Ret::Id(id)) => {
-                        sqlx::query("UPDATE knowledge_suggestions SET from_machine = ?2 WHERE id = ?1").bind(id).bind(from_machine).execute(&mut *write).await?;
                     }
                     _ => {}
                 }
@@ -925,46 +875,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub async fn session_mark(&self, session_id: &str, profile: &str, lines: usize, size: u64, outcome: &str) -> Result<()> {
-        match self.filer {
-            None => crate::agents::knowledge_review::set_session_mark(self.pool, session_id, profile, lines, size, outcome).await,
-            Some(f) => f
-                .file(Write::SessionMark { session_id: session_id.into(), profile: profile.into(), lines: lines as i64, size: size as i64, outcome: outcome.into() })
-                .await
-                .map(|_| ()),
-        }
-    }
-
-    pub async fn corrections(&self, profile: &str, session_id: &str, quotes: &[String]) -> Result<usize> {
-        match self.filer {
-            None => crate::agents::knowledge_review::record_corrections(self.pool, profile, session_id, quotes).await,
-            Some(f) => Ok(f.file(Write::Corrections { profile: profile.into(), session_id: session_id.into(), quotes: quotes.to_vec() }).await?.id() as usize),
-        }
-    }
-
-    pub async fn start_review(&self, profile: &str, pass: &str) -> Result<i64> {
-        match self.filer {
-            None => knowledge::start_review(self.pool, profile, pass).await,
-            Some(f) => Ok(f.file(Write::KnowledgeStart { profile: profile.into(), pass: pass.into() }).await?.id()),
-        }
-    }
-
-    pub async fn create_knowledge(&self, ws: &Path, max_chars: usize, profile: &crate::agents::profiles::Profile, s: &NewKnowledgeSuggestion) -> Result<i64> {
-        match self.filer {
-            None => knowledge::create(self.pool, ws, max_chars, profile, s).await,
-            Some(f) => Ok(f.file(Write::KnowledgeCreate { profile: profile.name.clone(), s: s.clone() }).await?.id()),
-        }
-    }
-
-    pub async fn finish_review(&self, run: i64, outcome: &str, suggestion: Option<i64>, cursor: Option<&str>, detail: Option<&str>) -> Result<()> {
-        match self.filer {
-            None => knowledge::finish_review(self.pool, run, outcome, suggestion, cursor, detail).await,
-            Some(f) => f
-                .file(Write::KnowledgeFinish { run, outcome: outcome.into(), suggestion, cursor: cursor.map(String::from), detail: detail.map(String::from) })
-                .await
-                .map(|_| ()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1022,7 +932,7 @@ mod tests {
                 return Ok(crate::swarm::forward::Answer { outcome: outcome(0, "the primary ran this request earlier; its output was not kept"), repeated: true, primary: "p".into() });
             }
             if let Some((ws, pool, roots)) = &self.primary {
-                let r = apply_filing(pool, ws, roots, &[], 8_000, f, "node-w").await?;
+                let r = apply_filing(pool, ws, roots, f, "node-w").await?;
                 assert!(r.failed.is_empty(), "{:?}", r.failed);
             }
             Ok(crate::swarm::forward::Answer { outcome: outcome(0, ""), repeated: false, primary: "p".into() })
@@ -1135,18 +1045,18 @@ mod tests {
             sqlx::query_as("SELECT (SELECT COUNT(*) FROM suggestions), (SELECT COUNT(*) FROM suggestion_evidence)")
                 .fetch_one(pool).await.unwrap()
         }
-        apply_filing(&pool, &ws, &roots, &[], 8_000, &first, "node-w").await.unwrap();
+        apply_filing(&pool, &ws, &roots, &first, "node-w").await.unwrap();
         assert_eq!(counts(&pool).await, (0, 0));
         pool.close().await;
         let pool = super::super::open(&ws).await.unwrap();
         sqlx::query("CREATE TRIGGER stop_filing BEFORE INSERT ON learner_filings WHEN NEW.idx = 1
                      BEGIN SELECT RAISE(ABORT, 'stop filing'); END")
             .execute(&pool).await.unwrap();
-        assert!(apply_filing(&pool, &ws, &roots, &[], 8_000, &last, "node-w").await.is_err());
+        assert!(apply_filing(&pool, &ws, &roots, &last, "node-w").await.is_err());
         assert_eq!(counts(&pool).await, (0, 0));
         sqlx::query("DROP TRIGGER stop_filing").execute(&pool).await.unwrap();
         for part in [&last, &first, &last] {
-            let replay = apply_filing(&pool, &ws, &roots, &[], 8_000, part, "node-w").await.unwrap();
+            let replay = apply_filing(&pool, &ws, &roots, part, "node-w").await.unwrap();
             assert_eq!(replay.applied, 2);
             assert!(replay.failed.is_empty());
             assert_eq!(counts(&pool).await, (1, 2));
@@ -1173,7 +1083,9 @@ mod tests {
         let fake = Fake { primary: Some((ws.clone(), pool.clone(), roots)), sent: Mutex::new(vec![]), fail: Mutex::new(false), partial: Mutex::new(false) };
         let f = Forward::new(tmp.path(), "node-w", &fake, Default::default());
         let writer = Writer { pool: &pool, filer: Some(&f) };
-        let oversized = Write::Corrections { profile: "p".into(), session_id: "s".into(), quotes: vec!["x".repeat(crate::swarm::forward::MAX_STDIN_BYTES)] };
+        let mut suggestion = sugg("oversized");
+        suggestion.draft = "x".repeat(crate::swarm::forward::MAX_STDIN_BYTES);
+        let oversized = Write::SuggestionCreate { s: suggestion };
         let mark = ledger::Mark { position: 10, file_size: None, head_hash: None, text_turns: None };
         f.file(oversized).await.unwrap();
         writer.advance("s", Source::Transcript, None, &mark, Outcome::Reviewed, None).await.unwrap();
@@ -1196,24 +1108,8 @@ mod tests {
     async fn a_forwarded_filing_stamps_the_sender_and_clears_evidence_claims() {
         let (_tmp, ws, pool, roots) = store().await;
         let part = split("live:s:0..10", vec![Write::SuggestionCreate { s: sugg("service-deploy") }]).pop().unwrap();
-        let replay = apply_filing(&pool, &ws, &roots, &[], 8_000, &part, "node-w").await.unwrap();
+        let replay = apply_filing(&pool, &ws, &roots, &part, "node-w").await.unwrap();
         assert_eq!(replay.applied, 1);
-        let forged = Write::KnowledgeCreate {
-            profile: "project".into(),
-            s: NewKnowledgeSuggestion {
-                profile: "project".into(),
-                kind: knowledge::KnowledgeKind::Change,
-                draft: "draft".into(),
-                rationale: "purported work log".into(),
-                origin: knowledge::KnowledgeOrigin::Worklog,
-                expected_base: None,
-                evidence: vec![],
-            },
-        };
-        let part = split("sessions:s:10", vec![forged]).pop().unwrap();
-        let replay = apply_filing(&pool, &ws, &roots, &[], 8_000, &part, "node-w").await.unwrap();
-        assert_eq!(replay.applied, 0);
-        assert!(replay.failed[0].contains("only with origin learner"));
         let stamp: (String, String, Option<i64>) = sqlx::query_as(
             "SELECT s.from_machine, e.session_kind, e.agent_message FROM suggestions s JOIN suggestion_evidence e ON e.suggestion_id = s.id"
         ).fetch_one(&pool).await.unwrap();

@@ -19,7 +19,7 @@
 //! - [`vault`] — vault search index and vault check over the Obsidian vault (ADR-035).
 
 pub mod agent_msg;
-pub mod approvals;
+pub mod operator_auth;
 pub mod attention;
 pub mod home;
 pub mod agents;
@@ -28,7 +28,6 @@ pub mod backup_offsite;
 pub mod restore_gate;
 pub mod broker;
 pub mod caller;
-pub mod checked_output;
 pub mod chore_state;
 pub mod claude;
 pub mod claude_session;
@@ -41,7 +40,6 @@ pub mod discord_sdk;
 pub mod health;
 pub mod instance;
 pub mod intake;
-pub mod services;
 pub mod instance_names;
 pub mod work;
 pub mod memory;

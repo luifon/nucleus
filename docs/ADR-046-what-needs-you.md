@@ -1,14 +1,22 @@
-# ADR-046 — "What needs you" view
+# ADR-046 — "Blocked" view
+
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
 
 Date: 2026-11-11
 Status: accepted (2026-11-11); implemented 2026-11-12, not installed. Not
 built: the job-application source (it lists nothing until that store
 exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
+Revised 2026-12-06 (ADR-052): the list is titled "Blocked" for the operator,
+and the daily digest is sent only when the list has at least one item.
 
 **Relates to:**
 - [ADR-015](ADR-015-nucleus-dashboard-unified-operator-app.md) — the
   dashboard gets a new page, always visible, that lists what waits for the
-  operator. ADR-015 is amended through ADR-040 §6 for the routes that
+  operator. Dashboard operator confirmation applies to the routes that
   approve, accept or unlock: they need a fresh passkey or TOTP
   confirmation. Reading the view keeps ADR-015's tailnet-only model.
 - [ADR-038](ADR-038-skill-suggestions-and-transcript-sweep.md) — amended.
@@ -16,11 +24,6 @@ exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
   `notice_one` / `notice_many`, `[skill_learner] notify`) is removed in the
   same change that adds the daily message of this ADR. Pending suggestions
   are reported through that daily message.
-- [ADR-040](ADR-040-operator-approvals.md) — every open approval request,
-  including ADR-041 delete escalations, is listed.
-- ADR-042 (agent profiles) — the monthly agent track-record review,
-  knowledge suggestions and the automatic edits of the last 24 hours are
-  listed.
 - ADR-039 (off-site amendment), ADR-047 (vault sync) — a failed, overdue or
   nearly full off-site copy and a sync conflict the resolver left are
   listed.
@@ -61,14 +64,9 @@ labelled as that source's text, after the secret filter and a length cap.
 ### 2. Contents
 
 - Work items waiting for a decision (ADR-036).
-- Pending approval requests (ADR-040), including delete escalations
-  (ADR-041).
 - Login steps that need the operator (ADR-045).
-- Skill suggestions (ADR-038) and knowledge suggestions (ADR-042).
-- Agent track-record reviews (ADR-042): the monthly keep / split / merge /
-  retire recommendations.
-- Automatic edits of a skill or an agent's knowledge in the last 24 hours
-  (ADR-042 §6), each with the command that reverts it.
+- Skill suggestions (ADR-038).
+- Automatic skill edits reverted after a failed work item, and edits that could not be reverted (ADR-049 C10).
 - Failed reminder fires (ADR-006).
 - Off-site backup problems (ADR-039 amendment) and vault sync conflicts
   (ADR-047 §5).
@@ -80,15 +78,16 @@ labelled as that source's text, after the secret filter and a length cap.
 
 A dashboard page (ADR-015) shows the list and is always visible. Each line
 links to the page where the operator acts on the item. Reading the list
-needs no confirmation. An action that approves, accepts or unlocks (an
-approval request, a suggestion accept, a broker unlock) requires the
-passkey or TOTP confirmation of ADR-040 §6, whether it is taken on the
+needs no confirmation. Accepting a suggestion or unlocking a broker requires the
+dashboard passkey or TOTP confirmation, whether it is taken on the
 item's page or from this view; one confirmation unlocks that browser for
 15 minutes.
 
 ### 4. Daily WhatsApp message
 
-- One message per day, sent only when the list is not empty.
+- One digest per day, sent only when the list has at least one blocked item.
+  If a source cannot be read, the tick retries for up to an hour. Source
+  read problems appear in the warning log and on the Blocked page.
 - Default: every day at 09:00, in `NUCLEUS_TZ`. The days and the time are
   `nucleus.toml` settings.
 - It carries the item lines, built only from code-owned fields: the item
@@ -163,7 +162,7 @@ list|preview` prints the list and the day's message.
   days and the time in `nucleus.toml` changes when it is sent; the link is
   bare and absent without `NUCLEUS_PUBLIC_URL`.
 - Dashboard actions: an approve, accept or unlock taken from the view
-  without the ADR-040 §6 cookie is refused; reading the view needs no
+  without the operator confirmation cookie is refused; reading the view needs no
   confirmation.
 - ADR-038 removal: the nightly `learn` run with new pending suggestions
   queues no message, and a `nucleus.toml` that still sets

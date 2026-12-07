@@ -13,12 +13,12 @@ import {
 } from "@/lib/api";
 import * as passkey from "@/lib/passkey";
 
-// The operator confirmation of ADR-040 §6: one TOTP code or one passkey
+// Dashboard operator authentication: one TOTP code or one passkey
 // (WebAuthn: Touch ID, Face ID, a security key) unlocks this browser for
-// [approvals.dashboard] unlock_minutes, for every covered action
-// (approvals, the login broker, the live login view). The unlock is an
+// [operator_auth] unlock_minutes, for every covered action
+// including the login broker and live login view. The unlock is an
 // HttpOnly cookie the page never sees. A passkey is registered here with a
-// one-time code from `nucleus approvals passkey-enroll` in a terminal.
+// one-time code from `nucleus operator-auth passkey-enroll` in a terminal.
 
 const errorText = (err: unknown) => (err instanceof ApiError || err instanceof Error ? err.message : String(err));
 
@@ -188,7 +188,7 @@ function RegisterPasskey({ onDone }: { onDone: () => void }) {
       }}
     >
       <KeyRound size={14} strokeWidth={1.75} />
-      <span className={muted}>Enrollment code from `nucleus approvals passkey-enroll`:</span>
+      <span className={muted}>Enrollment code from `nucleus operator-auth passkey-enroll`:</span>
       <input
         value={code}
         onChange={(e) => setCode(e.target.value)}

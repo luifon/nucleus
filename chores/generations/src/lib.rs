@@ -69,6 +69,7 @@ use deps::{ChannelAlerter, DetachedLauncher, Deps, NoRestart, NoVerify};
 use nucleus_core::config::GenerationsConfig;
 use nucleus_core::migrate::Schema;
 use std::ffi::OsString;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use store::Layout;
 
@@ -81,6 +82,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Show the generation restore epoch or invalidate outstanding confirmations.
+    Epoch {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        bump: bool,
+    },
     /// Install a signed build as a new generation and open its check window
     /// (run by tools/build.sh).
     Install {
@@ -96,7 +104,7 @@ enum Cmd {
         #[arg(long)]
         source_rev: Option<String>,
         /// Install even when the rollback target cannot supervise this
-        /// build's check window: no window and no automatic rollback.
+        /// build's check window.
         #[arg(long)]
         without_window: bool,
         /// Private checkpoint folder outside the workspace, created by this install.
@@ -453,6 +461,18 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
 
 fn run_sync(cli: Cli) -> Result<()> {
     match cli.cmd {
+        Cmd::Epoch { root, bump } => {
+            let root = resolve_root(root)?;
+            let epoch = if bump {
+                anyhow::ensure!(matches!(nucleus_core::proc_tree::origin(), nucleus_core::proc_tree::Origin::Terminal),
+                    "bump the authorization epoch from the operator's terminal");
+                nucleus_core::authz_epoch::bump(&root, "operator recovery")?
+            } else {
+                nucleus_core::authz_epoch::current(&root)?
+            };
+            println!("authorization epoch {epoch}");
+            Ok(())
+        }
         Cmd::Protocol => {
             println!("{}", store::PROTOCOL);
             Ok(())
@@ -476,7 +496,7 @@ fn run_sync(cli: Cli) -> Result<()> {
             // (NUCLEUS_EXTERNAL_RETURN_BACKUP=1): the checkpoint is then not required.
             let external_backup = std::env::var("NUCLEUS_EXTERNAL_RETURN_BACKUP").is_ok_and(|v| v == "1");
             if cfg!(target_os = "macos") && without_window && l.installed_bin().exists() && return_checkpoint.is_none() && !external_backup {
-                bail!("a Mac cutover without automatic rollback requires --return-checkpoint outside the workspace, or NUCLEUS_EXTERNAL_RETURN_BACKUP=1 with the operator's own verified backup");
+                bail!("a Mac cutover without a check window requires --return-checkpoint outside the workspace, or NUCLEUS_EXTERNAL_RETURN_BACKUP=1 with the operator's own verified backup");
             }
             let manual_checkpoint = return_checkpoint.map(|path| checkpoint_request(&root, &cfg, path, &return_store, stop_return_tmux)).transpose()?;
             let p = Production::new(&l, &cfg)?;
@@ -674,12 +694,38 @@ pub async fn run_rollback(args: Vec<OsString>) -> Result<()> {
         /// finds it (works with a broken nucleus.toml).
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Confirm the rollback without prompting, from the operator's terminal.
+        #[arg(long)]
+        yes: bool,
     }
     let cli = RollbackCli::parse_from(args);
-    tokio::task::spawn_blocking(move || rollback_sync(cli.root, cli.dir)).await?
+    require_rollback_terminal(nucleus_core::proc_tree::origin())?;
+    tokio::task::spawn_blocking(move || rollback_sync(cli.root, cli.dir, || {
+        if cli.yes {
+            return Ok(());
+        }
+        let stdin = io::stdin();
+        anyhow::ensure!(stdin.is_terminal(), "type the rollback confirmation at your terminal or pass --yes there");
+        confirm_rollback(stdin.lock(), io::stdout().lock())
+    })).await?
 }
 
-fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
+fn require_rollback_terminal(origin: nucleus_core::proc_tree::Origin) -> Result<()> {
+    anyhow::ensure!(matches!(origin, nucleus_core::proc_tree::Origin::Terminal),
+        "run nucleus rollback from the operator's own terminal; sessions and background jobs cannot use this command");
+    Ok(())
+}
+
+fn confirm_rollback(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+    write!(output, "Type rollback to continue: ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "rollback", "rollback cancelled");
+    Ok(())
+}
+
+fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
     let root = resolve_root(root)?;
     // Review M3: the same location and settings fallback as the other
     // recovery commands, so a broken nucleus.toml does not stop it.
@@ -689,62 +735,47 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
     let report = {
         let _lock = store::FileLock::acquire(&l.lock_path())?;
         txn::recover(&l, &p.deps()).context("an earlier install or rollback is not finished, and completing it failed")?;
-        if let Some(w) = store::load_window(&l)?.filter(|w| w.is_open()) {
-            drop(_lock);
-            supervisor::answer(&l, window::Decision::RollBackNow)?;
-            println!(
-                "generation {} is inside its check window: the window supervisor rolls it back to {} now (\"roll back now\")",
-                w.candidate, w.target
-            );
-            return Ok(());
-        }
+        let window = store::load_window(&l)?;
+        let open = window.as_ref().filter(|w| w.is_open());
         let state = store::load_state(&l)?;
         let installed = store::identify_installed(&l, &state)?
             .context("target/release/nucleus is not one of the kept generations; nothing to roll back to")?;
         let rec = store::load_record(&l, installed)?;
-        let previous = rec.installed_over.context("the installed generation has no previous generation")?;
+        let (previous, chain, window_id) = match window.as_ref().filter(|w| w.is_open() || (w.candidate == installed && w.checks_failed())) {
+            Some(w) => (w.target, w.chain.clone(), Some(w.id.clone())),
+            None => (rec.installed_over.context("the installed generation has no previous generation")?, vec![installed], None),
+        };
         if !l.gen_dir(previous).exists() {
             bail!("generation {previous}, installed before {installed}, is no longer kept");
         }
-        let plan = rollback::plan(&l, previous, &[installed])?;
-        let restore_allowed = if plan.actions.is_empty() {
-            false
+        let plan = rollback::plan(&l, previous, &chain)?;
+        println!("Rollback from generation {installed} to {previous}.");
+        if plan.considered.is_empty() {
+            println!("Only the binary will change.");
         } else {
+            let databases: Vec<_> = plan.considered.iter().map(|action| action.db()).collect();
+            println!("The rollback may discard writes in {}. The preview reflects the current database contents.", databases.join(", "));
             let lost = rollback::preview_lost(&l, &plan)?;
-            println!(
-                "generation {installed} changed the schema of {}. A rollback to generation {previous} restores their snapshots and loses these writes:\n{}",
-                plan.dbs().join(", "),
-                rollback::describe_lost(&lost)
-            );
-            // ADR-043 §5: the restore needs the operator's approval, an
-            // ADR-040 request bound to exactly this rollback.
-            let req = restore_request(&root, installed, previous, &plan);
-            let handle = tokio::runtime::Handle::current();
-            let outcome = handle.block_on(async {
-                let ctx = nucleus_core::approvals::hook::CallerContext::detect(&root).await?;
-                ask_restore(&root, &req, &ctx).await
-            })?;
-            match outcome {
-                nucleus_core::approvals::Outcome::Granted { .. } => true,
-                nucleus_core::approvals::Outcome::Pending { request, .. } => bail!(
-                    "the restore needs the operator's approval: request #{request} (ADR-040). Allow it with `nucleus approvals allow {request}` in a terminal, on the dashboard or on WhatsApp, then run `nucleus rollback` again. Nothing was changed. {}",
-                    nucleus_core::approvals::waiting_line(request)
-                ),
-                nucleus_core::approvals::Outcome::Refused { reason, .. } => {
-                    bail!("the restore was not approved ({reason}); nothing was changed")
-                }
+            if !lost.is_empty() {
+                println!("{}", rollback::describe_lost(&lost));
             }
-        };
+        }
+        confirm()?;
+        if open.is_some() {
+            supervisor::answer_locked(&l, window::Decision::RollBackNow)?;
+            println!("The window supervisor will roll back to generation {previous}.");
+            return Ok(());
+        }
         rollback::run(
             &l,
             &cfg,
             &p.deps(),
             &rollback::Request {
                 target: previous,
-                chain: vec![installed],
+                chain,
                 reason: "nucleus rollback".into(),
-                restore_allowed,
-                window_id: None,
+                restore_allowed: true,
+                window_id,
             },
         )?
     };
@@ -769,50 +800,83 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// The ADR-040 request for the restore of `nucleus rollback` (ADR-043 §5).
-/// A restore loses the writes made since the snapshots, so it is asked as a
-/// delete: the manifest names every database the rollback may restore or move
-/// aside (the plan's considered actions: the plan under the writers lock may
-/// need any of them), and the command names the generations. The store binds
-/// the grant to these fields, so it allows exactly this rollback once.
-pub fn restore_request(root: &Path, installed: u64, previous: u64, plan: &rollback::Plan) -> nucleus_core::approvals::DeleteRequest {
-    let manifest = plan
-        .considered
-        .iter()
-        .map(|a| match a {
-            rollback::DbAction::Restore { db, snapshot, .. } => format!("restore {db} from {}", snapshot.display()),
-            rollback::DbAction::Remove { db } => format!("move aside {db} (created after generation {previous})"),
-        })
-        .collect();
-    nucleus_core::approvals::DeleteRequest {
-        command: format!("nucleus rollback (generation {installed} to {previous}, restoring snapshots)"),
-        cwd: root.display().to_string(),
-        session_id: None,
-        manifest,
-        request: None,
-        reasons: vec![format!(
-            "generation {installed} changed the schema of {}; the rollback to generation {previous} restores their snapshots and loses the writes made since",
-            plan.dbs().join(", ")
-        )],
-    }
-}
+#[cfg(test)]
+mod manual_rollback_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Cursor;
 
-/// Ask for (or use) the operator's approval of `req`, with the workspace's
-/// `[approvals]` settings ([`nucleus_core::config::load_approvals`]: the
-/// defaults when nucleus.toml cannot be read, the sealed values over them).
-pub async fn ask_restore(
-    root: &Path,
-    req: &nucleus_core::approvals::DeleteRequest,
-    ctx: &nucleus_core::approvals::hook::CallerContext,
-) -> Result<nucleus_core::approvals::Outcome> {
-    let cfg = nucleus_core::config::load_approvals(root);
-    if !cfg.enabled {
-        return Ok(nucleus_core::approvals::Outcome::Refused {
-            request: None,
-            reason: "approvals are disabled ([approvals] enabled = false), so a restore cannot be approved".into(),
-        });
+    #[test]
+    fn manual_rollback_requires_the_operators_terminal() {
+        use nucleus_core::proc_tree::Origin;
+        assert!(require_rollback_terminal(Origin::Terminal).is_ok());
+        for origin in [Origin::Detached, Origin::OperatorSession { session_id: None }, Origin::Unknown("test".into())] {
+            let err = require_rollback_terminal(origin).unwrap_err();
+            assert!(err.to_string().contains("operator's own terminal"));
+        }
     }
-    nucleus_core::approvals::request_delete(root, &cfg, req, ctx).await
+
+    #[test]
+    fn only_the_typed_confirmation_continues() {
+        for answer in ["", "no\n", "yes\n"] {
+            assert!(confirm_rollback(Cursor::new(answer), Vec::new()).is_err());
+        }
+        let mut prompt = Vec::new();
+        confirm_rollback(Cursor::new("rollback\n"), &mut prompt).unwrap();
+        assert_eq!(prompt, b"Type rollback to continue: ");
+    }
+
+    #[test]
+    fn declined_rollback_keeps_writes_and_confirmed_rollback_restores_them() {
+        nucleus_core::authz_epoch::use_key_for_tests(b"manual rollback test key");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("nucleus.toml"), "[generations]\nverify_signature = false\nrestart_services = false\n").unwrap();
+        let l = Layout::new(root, &root.join("generations"));
+        store::claim_owner(&l).unwrap();
+        let db = "memory/fixture.db";
+        let snapshots = l.snapshot_dir(1, 2);
+        fs::create_dir_all(&snapshots).unwrap();
+        fs::create_dir_all(root.join("memory")).unwrap();
+        {
+            let live = rusqlite::Connection::open(root.join(db)).unwrap();
+            live.execute_batch("CREATE TABLE items (value TEXT); INSERT INTO items VALUES ('before');").unwrap();
+            backup::sqlite::snapshot(&root.join(db), &snapshots.join("fixture.db")).unwrap();
+            live.execute_batch("ALTER TABLE items ADD COLUMN added TEXT; INSERT INTO items VALUES ('after', 'new');").unwrap();
+        }
+        store::write_json(&snapshots.join("snapshot.json"), &store::SnapshotSet {
+            format: store::FORMAT, taken_at: store::now(), stored_with: 1, for_generation: 2,
+            databases: vec![store::SnapshotDb { db: db.into(), file: "fixture.db".into(), ledger: vec![], pending: vec![], bytes: 0 }],
+        }).unwrap();
+        for number in [1, 2] {
+            fs::create_dir_all(l.gen_dir(number)).unwrap();
+            fs::write(l.gen_bin(number), format!("generation {number}")).unwrap();
+            store::write_json(&l.gen_record(number), &store::GenerationRecord {
+                format: store::FORMAT, number, version: number.to_string(), built_at: None, source_rev: None,
+                created_at: store::now(), sha256: store::sha256_file(&l.gen_bin(number)).unwrap(), migrations: None,
+                adopted: false, installed_over: (number == 2).then_some(1), rolled_back_at: None, absent_before: vec![],
+                snapshots: (number == 2).then(|| store::SnapshotRef { stored_with: 1, databases: vec![db.into()] }),
+            }).unwrap();
+        }
+        fs::create_dir_all(l.installed_bin().parent().unwrap()).unwrap();
+        fs::copy(l.gen_bin(2), l.installed_bin()).unwrap();
+        store::write_json(&l.state_path(), &store::State {
+            format: store::FORMAT, last_number: 2, installed: Some(2), known_good: Some(2),
+        }).unwrap();
+
+        let run = |answer| rollback_sync(Some(root.to_path_buf()), Some(l.dir.clone()), || {
+            confirm_rollback(Cursor::new(answer), Vec::new())
+        });
+        let rows = || rusqlite::Connection::open(root.join(db)).unwrap()
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert!(run("no\n").unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(rows(), 2);
+        assert!(!l.txn_path().exists());
+        assert_eq!(store::load_state(&l).unwrap().installed, Some(2));
+        run("rollback\n").unwrap();
+        assert_eq!(rows(), 1);
+        assert_eq!(store::load_state(&l).unwrap().installed, Some(1));
+    }
 }
 
 /// `nucleus self-test`.

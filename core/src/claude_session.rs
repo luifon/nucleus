@@ -243,11 +243,6 @@ pub struct Session {
     /// What the most recent typed submit of this session observed (how the
     /// harness recorded the prompt, typing stalls). `None` before the first.
     last_submit: Option<SubmitOutcome>,
-    /// Where and when the turn of the most recent `ask` started: the
-    /// transcript offset its records follow and the time (ADR-044, the
-    /// reply check reads the turn's tool failures and matches statements
-    /// from that time). `None` before the first ask.
-    last_turn: Option<(u64, chrono::DateTime<chrono::Utc>)>,
 }
 
 /// The implementations of the runner interface. A closed set: the runner
@@ -311,9 +306,10 @@ pub struct SpawnOptions {
     /// applies only to sessions without a level.
     pub recorded_choice: bool,
     /// A runner without a window runs inside Nucleus's own command sandbox
-    /// (ADR-049 C3 fix round, review C3-03); `None` for Claude Code, whose
-    /// session sandbox is `sandbox`.
+    /// (ADR-049 C3 fix round, review C3-03); `None` for Claude Code.
     pub runner_sandbox: Option<crate::sandbox::command::RunnerSandbox>,
+    /// The code worker's windowless runner can write its checkout.
+    pub code_writes: bool,
     /// The program's binary, with the SHA-256 it must have right before it
     /// starts. `None` = the runner's default (`NUCLEUS_CLAUDE_BIN` or
     /// `claude` on PATH; `codex` on PATH).
@@ -372,12 +368,6 @@ pub struct SpawnOptions {
     pub placed_by_primary: bool,
     /// Closed text-only local-review class (the invariant lists its callers).
     pub local_review: Option<crate::swarm::gate::LocalReview>,
-    /// The write sandbox of the session's profile (ADR-041 layer 2), passed
-    /// as `--settings`. `None` passes nothing, so the session follows the
-    /// settings files alone (examples and tests). Every profile sets it:
-    /// while `[sandbox] enabled` is false it renders
-    /// `{"sandbox":{"enabled":false}}`.
-    pub sandbox: Option<crate::sandbox::SandboxSpec>,
     /// The working folder's Claude Code trust screen may be confirmed only
     /// when this is the folder (a folder Nucleus created for its sessions,
     /// [`crate::runner::trust`]); `None` = never: the screen fails the start
@@ -476,37 +466,7 @@ impl Session {
     /// it can take its first prompt. A start that fails returns a named
     /// [`crate::runner::StartError`] in the error chain and leaves nothing
     /// running.
-    pub async fn spawn(mut opts: SpawnOptions) -> Result<Self> {
-        if opts.runner == RunnerId::ClaudeCode {
-            let root = crate::session_settings::instance_root(opts.state_root.as_deref().unwrap_or(&opts.workspace_root));
-            let (swarm, _, _) = crate::config::load_swarm(&root)?;
-            if swarm.enabled {
-                // A refused role opens no window. The final start still
-                // takes its own permit immediately before the actual spawn.
-                session_permit(&opts, crate::swarm::gate::ActionKind::SessionStart, SESSION_START_MAX)?;
-            }
-            anyhow::ensure!(
-                !swarm.enabled || opts.sandbox.as_ref().is_some_and(|spec| spec.profile.is_bot() && spec.sandbox.has_swarm_network()),
-                "swarm-session-sandbox-required: this Claude session has no enforced network sandbox"
-            );
-            if swarm.enabled {
-                if cfg!(target_os = "linux") {
-                    crate::sandbox::doctor::linux_swarm_dependencies(&crate::sandbox::doctor::Real)?;
-                }
-                let dir = session_config_dir(&opts)?.or_else(|| {
-                    opts.env.iter().find(|(key, _)| key == "CLAUDE_CONFIG_DIR").map(|(_, dir)| PathBuf::from(dir))
-                }).or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from))
-                    .unwrap_or_else(|| crate::instance::claude_home(&root));
-                anyhow::ensure!(dir.is_absolute(), "swarm-session-policy: CLAUDE_CONFIG_DIR must be absolute");
-                opts.sandbox.as_ref().expect("enforced above").sandbox.check_swarm_claude_policy(&dir)?;
-                opts.env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
-                opts.env.push(("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()));
-                let effective = c4_settings(&opts).and_then(|settings| serde_json::from_str::<serde_json::Value>(&settings).ok());
-                anyhow::ensure!(opts.no_tools || effective.as_ref().is_some_and(|settings| settings.pointer("/hooks/PreToolUse/0/hooks/0").is_some()),
-                    "swarm-session-hook-required: this Claude session can change the connector gate executable");
-
-            }
-        }
+    pub async fn spawn(opts: SpawnOptions) -> Result<Self> {
         let run = match opts.runner {
             // A start that fails on a screen only the operator can clear
             // is recorded once and not retried; a start that passes clears
@@ -550,7 +510,6 @@ impl Session {
             workspace_root: opts.state_root.clone().unwrap_or_else(|| opts.workspace_root.clone()),
             daily: None,
             last_submit: None,
-            last_turn: None,
         })
     }
 
@@ -562,16 +521,12 @@ impl Session {
         if !self.run.agent_ref().runner().supports(Operation::Window) {
             let run = self.run.agent();
             let mark = run.submit(message, opts.quiescent_window).await?;
-            self.last_turn = Some((mark.offset, mark.started_at));
             run.wait_turn_end(&mark, opts.turn_wait()).await?;
             let reply = run.read_result().await?;
             self.record_daily_session().await;
             return Ok(reply);
         }
         check_prompt_size(message)?;
-        // A retry below belongs to the same turn: its start stays the first
-        // attempt's.
-        self.last_turn = None;
         let reply = self.ask_once(message, &opts).await?;
         let Some(kind) = classify_infra_reply(&reply) else {
             self.record_daily_session().await;
@@ -669,9 +624,6 @@ impl Session {
             return Err(unsupported(self.run.agent_ref().runner(), Operation::Submit));
         };
         let mark = run.settle(opts.quiescent_window).await;
-        if self.last_turn.is_none() {
-            self.last_turn = Some((mark.offset, mark.started_at));
-        }
         let outcome = run.type_prompt(&with_date_preamble(message)).await?;
         self.last_submit = Some(outcome);
         run.wait_turn_end(&mark, opts.turn_wait()).await?;
@@ -702,27 +654,6 @@ impl Session {
     /// pasted content is also logged when it happens.
     pub fn last_submit(&self) -> Option<&SubmitOutcome> {
         self.last_submit.as_ref()
-    }
-
-    /// When the turn of the most recent `ask` started (ADR-044).
-    pub fn last_turn_started(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.last_turn.map(|(_, at)| at)
-    }
-
-    /// The tool failures of the most recent `ask`'s turn that no later
-    /// success of the same tool answered (ADR-044 §1). Empty before the
-    /// first ask, when the transcript cannot be read, and for a runner
-    /// without a transcript.
-    /// Reads only the turn's part of the transcript, off the async worker.
-    pub async fn last_turn_tool_failures(&self) -> Vec<String> {
-        let Some((from, _)) = self.last_turn else { return Vec::new() };
-        let Some(path) = self.transcript_path() else { return Vec::new() };
-        crate::checked_output::failures::tool_failures_in_transcript_async(path, from, None)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(err = %e, "reading the turn's tool failures failed");
-                Vec::new()
-            })
     }
 
     /// Whether the most recent turn ended with a clean final reply: Claude
@@ -915,7 +846,7 @@ impl ClaudeCodeRun {
     /// "one message late" symptom.
     async fn settle(&mut self, settle: Duration) -> TurnMark {
         let offset = wait_for_transcript_quiet(&self.transcript_path, settle).await.unwrap_or(self.cursor);
-        TurnMark { offset, started_at: chrono::Utc::now() }
+        TurnMark { offset }
     }
 
     /// Type `payload` and submit it, verified against the transcript.
@@ -1050,10 +981,7 @@ async fn launch_window(
     model_override: Option<&str>,
 ) -> Result<Option<String>> {
     let env = session_env(opts)?;
-    let mut bin = claude_program(opts)?;
-    if opts.sandbox.as_ref().is_some_and(|spec| spec.sandbox.has_swarm_network()) {
-        bin = swarm_claude_program(&bin).await?;
-    }
+    let bin = claude_program(opts)?;
     // Target the window by its server-unique id (`@N`), never by
     // `session:name`. Window names aren't unique — a stale window left
     // by a previous process (or a failed spawn) shares the chat-key
@@ -1161,7 +1089,6 @@ pub struct PoolConfig {
     /// session this pool spawns. `None` = no run-log.
     pub agent_label: Option<String>,
     /// The write sandbox every session of the pool gets (ADR-041 layer 2).
-    pub sandbox: Option<crate::sandbox::SandboxSpec>,
     /// The runner the pool's sessions start in (ADR-049 §4.2). A pool keeps
     /// sessions across messages and compacts them, so it needs a runner
     /// that has every operation (Claude Code).
@@ -1185,7 +1112,6 @@ impl Default for PoolConfig {
             tmux_session: "nucleus".into(),
             idle_timeout: Duration::from_secs(60 * 60 * 4), // 4h
             agent_label: None,
-            sandbox: None,
         }
     }
 }
@@ -1222,9 +1148,6 @@ pub struct AskResult {
     pub elapsed: Duration,
     /// True if a fresh session was spawned for this call.
     pub was_cold_spawn: bool,
-    /// When the turn started and its unanswered tool failures (ADR-044).
-    pub turn_started: chrono::DateTime<chrono::Utc>,
-    pub tool_failures: Vec<String>,
 }
 
 impl SessionPool {
@@ -1285,6 +1208,7 @@ impl SessionPool {
             local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
+            code_writes: false,
             runner: self.config.runner,
             model: self.config.model.clone(),
             program: None,
@@ -1303,7 +1227,6 @@ impl SessionPool {
             env: vec![],
             state_root: None,
             no_tools: false,
-            sandbox: self.config.sandbox.clone(),
             trust_folder: None,
         }
     }
@@ -1361,11 +1284,8 @@ impl SessionPool {
         }
 
         let session = guard.session.as_mut().expect("session ensured above");
-        let started = chrono::Utc::now();
         let reply = session.ask(message, ask_opts).await?;
         let session_id = session.session_id().to_string();
-        let turn_started = session.last_turn_started().unwrap_or(started);
-        let tool_failures = session.last_turn_tool_failures().await;
         guard.last_active = Instant::now();
 
         Ok(AskResult {
@@ -1373,8 +1293,6 @@ impl SessionPool {
             session_id,
             elapsed: t0.elapsed(),
             was_cold_spawn: was_cold,
-            turn_started,
-            tool_failures,
         })
     }
 
@@ -1439,24 +1357,17 @@ impl SessionPool {
     /// map. A failure is recorded in the agent's diary and the pass goes on;
     /// the session stays as it was; nobody is messaged. No chat is started
     /// after `budget`, and each step's timeout is cut to what is left of it.
-    ///
-    /// `actions` (ADR-044 §2) is the code-built list of the actions Nucleus
-    /// recorded ([`crate::checked_output::action_list`]); the summary turn
-    /// gets it after [`SUMMARY_PROMPT`], so the summary states what was sent,
-    /// scheduled or pushed from the stores. `None`: the prompt alone.
     pub async fn daily_compact(
         &self,
         agent_name: &str,
         stored: Vec<StoredSession>,
         budget: Duration,
-        actions: Option<&str>,
     ) -> CompactionStats {
         let deadline = Instant::now() + budget;
         let mut stats = CompactionStats::default();
-        let prompt = summary_prompt(actions);
         for s in stored {
             stats.considered += 1;
-            match self.compact_one(&s, agent_name, deadline, &prompt).await {
+            match self.compact_one(&s, agent_name, deadline, SUMMARY_PROMPT).await {
                 Ok(true) => stats.compacted += 1,
                 Ok(false) => stats.skipped += 1,
                 Err(e) => {
@@ -1663,16 +1574,6 @@ const SUMMARY_PROMPT: &str =
      recorded anywhere: decisions, corrections, recurring user preferences, \
      unresolved threads. Write none if everything durable is already recorded.";
 
-/// The summary turn's prompt: [`SUMMARY_PROMPT`], then the action list
-/// when there is one (ADR-044 §2). Mirror of `summaryPrompt` in the
-/// WhatsApp bot's chat_engine.ts.
-pub fn summary_prompt(actions: Option<&str>) -> String {
-    match actions.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(a) => format!("{SUMMARY_PROMPT}\n\n{a}"),
-        None => SUMMARY_PROMPT.to_string(),
-    }
-}
-
 /// Poll `path` from byte `from` until a `compact_boundary` record appears
 /// (true) or `timeout` passes (false).
 async fn wait_for_compaction(path: &Path, from: u64, timeout: Duration) -> bool {
@@ -1837,11 +1738,7 @@ pub(crate) fn build_claude_args(
     opts: &SpawnOptions,
     model_override: Option<&str>,
 ) -> Vec<String> {
-    // ADR-049 §6 step 2: in a test instance every session starts without
-    // the Claude account's connector tools. Added here, where the arguments
-    // of every session are built, so no caller can leave it out.
-    let disallowed_tools =
-        crate::instance::session_deny_rules(&opts.disallowed_tools, &opts.workspace_root, opts.state_root.as_deref());
+    let disallowed_tools = &opts.disallowed_tools;
     let mut args: Vec<String> = if resuming {
         vec!["--resume".into(), session_id.into()]
     } else {
@@ -1914,10 +1811,7 @@ pub(crate) fn build_claude_args(
         args.push(disallowed_tools.join(" "));
     }
     // ADR-049 package 2: a test instance's allow list holds no MCP tool.
-    let allowed = crate::instance::session_allowed_tools(
-        &opts.allowed_tools,
-        crate::instance::session_instance(&opts.workspace_root, opts.state_root.as_deref()).test,
-    );
+    let allowed = &opts.allowed_tools;
     if !allowed.is_empty() {
         args.push("--allowed-tools".into());
         args.push(allowed.join(" "));
@@ -1939,16 +1833,13 @@ pub(crate) fn c4_settings(opts: &SpawnOptions) -> Option<String> {
         .iter()
         .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
         .map(|(_, v)| PathBuf::from(v))
-        .unwrap_or_else(|| crate::instance::claude_home(&root));
+        .unwrap_or_else(|| crate::instance::claude_home());
     crate::session_settings::build(crate::session_settings::Session {
-        sandbox: opts.sandbox.as_ref().map(|spec| spec.sandbox.settings_value(spec.profile)),
         program: program.as_deref(),
         root: &root,
-        cwd: &opts.workspace_root,
         no_tools: opts.no_tools,
         claude_dir: Some(&claude_dir),
     })
-    .settings
 }
 
 /// True when the session's working folder is not its Nucleus workspace:
@@ -1972,7 +1863,7 @@ fn start_place(opts: &SpawnOptions) -> (PathBuf, crate::runner::start_problems::
         .iter()
         .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
         .map(|(_, v)| PathBuf::from(v))
-        .unwrap_or_else(|| crate::instance::claude_home(&root));
+        .unwrap_or_else(|| crate::instance::claude_home());
     let mut added = opts.add_dirs.clone();
     added.extend(private_add_dir(opts));
     (root, crate::runner::start_problems::StartPlace { config_dir, cwd: opts.workspace_root.clone(), added })
@@ -2006,7 +1897,7 @@ pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> Pa
     let encoded = project_dir_name(workspace_root);
     // `~/.claude/projects`, or a test instance's own configuration folder
     // (ADR-049 package 2, crate::instance::claude_home).
-    crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
+    crate::instance::claude_projects_dir().join(encoded).join(format!("{}.jsonl", session_id))
 }
 
 /// The variable that keeps Claude Code from updating itself during a
@@ -2023,14 +1914,7 @@ pub(crate) fn session_env(opts: &SpawnOptions) -> Result<Vec<(String, String)>> 
 /// [`session_env`] with the account variables this process lacks given
 /// (tests inject them).
 pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String)>) -> Result<Vec<(String, String)>> {
-    // ADR-049 package 2: a test instance's sessions use their own Claude
-    // Code configuration folder inside the workspace root (settings, hooks,
-    // login, transcripts, skills, CLAUDE.md, .claude.json), whatever the
-    // caller passed. A live session's environment is not touched (P2-07).
-    let mut runner_vars = match session_config_dir(opts)? {
-        Some(dir) => vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned())],
-        None => vec![],
-    };
+    let mut runner_vars = Vec::new();
     // Review of the first real run, M4/M5: a Nucleus session never updates
     // the shared program mid-run (2.1.327 updated itself to 2.1.330 during
     // the first run and every workspace-root start failed afterwards).
@@ -2040,19 +1924,6 @@ pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String
     // only"). The operator updates by hand (implementation notes, runbook).
     runner_vars.push((NO_AUTO_UPDATE.0.to_string(), NO_AUTO_UPDATE.1.to_string()));
     Ok(crate::runner::session_env(opts, runner_vars, account))
-}
-
-/// The `CLAUDE_CONFIG_DIR` of a session (a test instance only), created
-/// with mode 0700. None for a live instance.
-pub(crate) fn session_config_dir(opts: &SpawnOptions) -> Result<Option<PathBuf>> {
-    let Some(dir) = crate::instance::claude_config_dir(&opts.workspace_root, opts.state_root.as_deref()) else {
-        return Ok(None);
-    };
-    if !dir.is_dir() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    }
-    Ok(Some(dir))
 }
 
 /// True when a window with id `target` (`@N`) exists on the tmux server.
@@ -2140,7 +2011,7 @@ pub const SESSION_START_MAX: Duration = Duration::from_secs(10);
 /// session the node daemon starts for the primary (reason (b)).
 pub(crate) fn session_permit(opts: &SpawnOptions, kind: crate::swarm::gate::ActionKind, max: Duration) -> Result<Option<crate::swarm::gate::Permit>> {
     if opts.local_review.is_some() {
-        anyhow::ensure!(opts.no_tools && opts.runner == RunnerId::ClaudeCode, "a local review must have no tools and keep the approvals hook");
+        anyhow::ensure!(opts.no_tools && opts.runner == RunnerId::ClaudeCode, "a local review must be a tool-free Claude Code session");
         return Ok(None);
     }
     if opts.placed_by_primary {
@@ -2158,33 +2029,7 @@ fn claude_program(opts: &SpawnOptions) -> Result<String> {
     }
 }
 
-fn supports_swarm_sandbox(version: &str) -> bool {
-    let Some(version) = version.split_whitespace().next() else { return false };
-    let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
-    parts.is_some_and(|parts| parts.len() == 3 && parts.as_slice() >= &[2, 1, 295])
-}
 
-async fn swarm_claude_program(name: &str) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = Path::new(name);
-    let path = if path.is_absolute() {
-        path.canonicalize().ok()
-    } else if path.components().count() == 1 {
-        std::env::var_os("PATH").into_iter().flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .filter(|dir| dir.is_absolute()).map(|dir| dir.join(path))
-            .find(|candidate| candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-            .and_then(|candidate| candidate.canonicalize().ok())
-    } else {
-        None
-    }.context("swarm-session-sandbox-version: cannot resolve the Claude Code executable")?;
-    let output = tokio::time::timeout(Duration::from_secs(5),
-        Command::new(&path).arg("--version").kill_on_drop(true).output()).await
-        .context("swarm-session-sandbox-version: Claude Code version check timed out")?
-        .context("swarm-session-sandbox-version: Claude Code version check failed")?;
-    anyhow::ensure!(output.status.success() && supports_swarm_sandbox(&String::from_utf8_lossy(&output.stdout)),
-        "swarm-session-sandbox-version: Claude Code 2.1.295 or later is required");
-    Ok(path.to_string_lossy().into_owned())
-}
 
 /// The `tmux new-window` arguments that start `claude` for a session: the
 /// shell command `cd <root> && env <vars> <claude> <args>`.
@@ -3889,6 +3734,7 @@ mod tests {
             local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
+            code_writes: false,
             runner: RunnerId::ClaudeCode,
             model: None,
             program: None,
@@ -3906,7 +3752,6 @@ mod tests {
             env: vec![],
             state_root: None,
             no_tools: false,
-            sandbox: None,
             trust_folder: None,
         }
     }
@@ -4021,73 +3866,6 @@ mod tests {
         args.windows(2).find(|w| w[0] == "--disallowed-tools").map(|w| w[1].clone())
     }
 
-    #[test]
-    fn test_instance_sessions_start_without_connector_tools() {
-        // ADR-049 §6 step 2: a working folder marked as a test instance.
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let mut opts = args_test_opts(ws.path(), vec![]);
-        opts.disallowed_tools = vec!["WebFetch".into()];
-        for no_tools in [false, true] {
-            opts.no_tools = no_tools;
-            for resuming in [false, true] {
-                let args = build_claude_args("sid", resuming, &opts, None);
-                assert_eq!(deny_value(&args).as_deref(), Some("WebFetch mcp__claude_ai_* mcp__*"), "no_tools={no_tools} resuming={resuming}");
-            }
-        }
-        // A worktree session whose Nucleus state folder is the test instance.
-        let worktree = tempfile::tempdir().unwrap();
-        let mut opts = args_test_opts(worktree.path(), vec![]);
-        opts.state_root = Some(ws.path().to_path_buf());
-        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)).as_deref(), Some("mcp__claude_ai_* mcp__*"));
-    }
-
-    /// ADR-049 package 2, change 4: every MCP tool is denied, and a
-    /// profile's allow list cannot name one.
-    #[test]
-    fn test_instance_sessions_deny_every_mcp_tool() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let mut opts = args_test_opts(ws.path(), vec![]);
-        opts.allowed_tools = vec!["mcp__playwright__browser_navigate".into(), "Bash(nucleus tasks:*)".into()];
-        let args = build_claude_args("sid", false, &opts, None);
-        assert!(deny_value(&args).unwrap().split(' ').any(|r| r == "mcp__*"));
-        let allowed = args.windows(2).find(|w| w[0] == "--allowed-tools").map(|w| w[1].clone());
-        assert_eq!(allowed.as_deref(), Some("Bash(nucleus tasks:*)"));
-        // A live instance keeps its allow list.
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
-        let args = build_claude_args("sid", false, &opts, None);
-        let allowed = args.windows(2).find(|w| w[0] == "--allowed-tools").map(|w| w[1].clone());
-        assert_eq!(allowed.as_deref(), Some("mcp__playwright__browser_navigate Bash(nucleus tasks:*)"));
-    }
-
-    /// ADR-049 package 2, change 5: a test instance's session gets its own
-    /// CLAUDE_CONFIG_DIR inside the root, and every transcript reader looks
-    /// there; a live one gets none.
-    #[test]
-    fn test_instance_sessions_use_their_own_claude_config_folder() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let opts = args_test_opts(ws.path(), vec![]);
-        let dir = session_config_dir(&opts).unwrap().unwrap();
-        assert_eq!(dir, ws.path().join("claude-config"));
-        assert!(dir.is_dir());
-        let conf = ws.path().join("claude-config/projects");
-        assert!(transcript_path_for(ws.path(), "sid").starts_with(&conf));
-        assert!(crate::session_index::transcripts_dir(ws.path()).starts_with(&conf));
-        let cfg = crate::config::UsageConfig::default();
-        assert_eq!(crate::usage::claude_projects_dir(ws.path(), &cfg), conf);
-        let roots = crate::skills::LibraryRoots::for_workspace(ws.path());
-        assert_eq!(roots.global.as_deref(), Some(ws.path().join("claude-config/skills").as_path()));
-        // Live: no folder, the transcripts under ~/.claude.
-        let live = tempfile::tempdir().unwrap();
-        std::fs::write(live.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
-        let opts = args_test_opts(live.path(), vec![]);
-        assert_eq!(session_config_dir(&opts).unwrap(), None);
-        let home = std::env::var("HOME").unwrap_or_default();
-        assert!(transcript_path_for(live.path(), "sid").starts_with(std::path::Path::new(&home).join(".claude/projects")));
-    }
-
     /// P2-07: the arguments and the environment of a live session as the
     /// commit before package 2 built them (copied from 05214ff9, where the
     /// deny list of a live session was the configured one).
@@ -4106,10 +3884,6 @@ mod tests {
         if let Some(ref prompt) = opts.append_system_prompt {
             args.push("--append-system-prompt".into());
             args.push(prompt.clone());
-        }
-        if let Some(spec) = &opts.sandbox {
-            args.push("--settings".into());
-            args.push(spec.settings_arg());
         }
         if opts.no_tools {
             args.extend(["--tools".into(), String::new(), "--strict-mcp-config".into(), "--disable-slash-commands".into()]);
@@ -4282,19 +4056,6 @@ mod tests {
                 None => assert!(real.contains(&(var.to_string(), name.clone()))),
             }
         }
-    }
-
-    /// P2-10: the environment the launcher starts `claude` with carries the
-    /// test instance's folder, replacing a caller's value.
-    #[test]
-    fn test_instance_launch_environment_carries_its_config_folder() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-        let mut opts = args_test_opts(ws.path(), vec![]);
-        opts.env = vec![("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into())];
-        let env = session_env(&opts).unwrap();
-        let dirs: Vec<&String> = env.iter().filter(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v).collect();
-        assert_eq!(dirs, vec![&ws.path().join("claude-config").to_string_lossy().into_owned()]);
     }
 
     #[test]
@@ -4667,23 +4428,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_swarm_session_start_refuses_before_tmux_when_sandbox_settings_are_missing() {
-        let w = crate::swarm::test_support::ws(crate::swarm::test_support::PRIMARY);
-        let mut o = args_test_opts(w.path(), vec![]);
-        o.placed_by_primary = true;
-        o.sandbox = None;
-        let error = Session::spawn(o).await.err().expect("must refuse a swarm start before launching tmux");
-        assert!(format!("{error:#}").contains("swarm-session-sandbox-required"), "{error:#}");
-    }
 
-    #[test]
-    fn the_required_sandbox_version_includes_repository_locks() {
-        assert!(!supports_swarm_sandbox("2.1.284 (Claude Code)"));
-        assert!(!supports_swarm_sandbox("2.1.294 (Claude Code)"));
-        assert!(supports_swarm_sandbox("2.1.295 (Claude Code)"));
-        assert!(!supports_swarm_sandbox("2.1.295-dev"));
-    }
 
     #[test]
     fn local_reviews_are_text_only_and_outward_tools_still_need_a_permit() {
@@ -4698,7 +4443,6 @@ mod tests {
             o.local_review = Some(kind);
             assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
             assert!(session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap().is_none());
-            assert!(crate::approvals::outward::authorize(w.path()).is_err());
         }
         o.local_review = None;
         assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).is_err(), "other jobs still wait");
@@ -5242,7 +4986,7 @@ mod tests {
             // Recent, but its transcript does not exist: 0 turns.
             StoredSession::new("small".into(), uuid::Uuid::new_v4().to_string(), &recent),
         ];
-        let stats = pool.daily_compact("test", stored, Duration::from_secs(60), None).await;
+        let stats = pool.daily_compact("test", stored, Duration::from_secs(60)).await;
         assert_eq!(stats, CompactionStats { considered: 3, compacted: 0, skipped: 3, failed: 0 });
         assert!(pool.entries.read().await.is_empty(), "no slot was claimed");
     }

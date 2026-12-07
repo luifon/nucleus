@@ -178,7 +178,7 @@ pub fn place_at(from: &rustix::fd::OwnedFd, name: &str, memory_fd: &rustix::fd::
         return Ok(());
     };
     remove_leftovers(memory, db);
-    let tmp = format!(".{db}.place-{}", crate::approvals::random_hex(8)?);
+    let tmp = format!(".{db}.place-{}", crate::operator_auth::random_hex(8)?);
     let out = rustix::fs::openat(memory_fd, &tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, want)
         .context("creating the database's new file in memory/")?;
     let r = (|| -> Result<()> {
@@ -227,7 +227,7 @@ mod tests {
         for s in ["tasks.db-wal", "tasks.db-shm", "tasks.db-journal"] {
             assert_eq!(access(s), Some(Access::SignerRead), "{s}");
         }
-        for s in ["approvals.db", "swarm.db", "machine_state.db", "reminder-commands.db", "swarm.db-wal", "usage.db-shm"] {
+        for s in ["backup_offsite.db", "swarm.db", "machine_state.db", "chore_state_machine.db", "swarm.db-wal", "usage.db-shm"] {
             assert_eq!(access(s), Some(Access::Private), "{s}");
         }
         for s in ["node.log", "authorization-epoch.json", ".tasks.db.place-00", "tasks.db.recv-1", "generations.lock"] {
@@ -238,7 +238,7 @@ mod tests {
         assert_eq!(mode(Access::Private, true), 0o600);
     }
 
-    /// L5: a database created 0644 under umask 022 (approvals.db, swarm.db on
+    /// L5: a database created 0644 under umask 022 (backup_offsite.db, swarm.db on
     /// the test instance) becomes 0600 with its side files; a workspace
     /// without the signer's group keeps tasks.db 0600 too.
     #[test]
@@ -246,13 +246,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let memory = d.path().join("memory");
         std::fs::create_dir(&memory).unwrap();
-        for f in ["approvals.db", "approvals.db-wal", "tasks.db", "node.log"] {
+        // A temporary folder can inherit its parent's group on macOS.
+        let gid = rustix::fs::Gid::from_raw(unsafe { libc::getegid() });
+        rustix::fs::chown(&memory, None, Some(gid)).unwrap();
+        for f in ["backup_offsite.db", "backup_offsite.db-wal", "tasks.db", "node.log"] {
             std::fs::write(memory.join(f), b"x").unwrap();
             std::fs::set_permissions(memory.join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
         }
         assert!(apply_all(d.path()).is_empty());
         let m = |f: &str| std::fs::metadata(memory.join(f)).unwrap().mode() & 0o777;
-        assert_eq!((m("approvals.db"), m("approvals.db-wal"), m("tasks.db"), m("node.log")), (0o600, 0o600, 0o600, 0o644));
+        assert_eq!((m("backup_offsite.db"), m("backup_offsite.db-wal"), m("tasks.db"), m("node.log")), (0o600, 0o600, 0o600, 0o644));
         declare_signer_group_for_tests(&memory);
         apply_db(&memory.join("tasks.db")).unwrap();
         assert_eq!(m("tasks.db"), 0o640);

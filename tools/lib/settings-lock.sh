@@ -6,11 +6,8 @@
 #                         installer holds it. Releases it on exit.
 #
 # The lock is the folder FILE.nucleus-settings.lock (mkdir is atomic). The
-# installers that use it (tools/hooks/install-approvals-hook.sh,
-# tools/hooks/install-delete-guard.sh, tools/sandbox/install-sandbox-settings.sh)
-# therefore never change the same file at the same time. It does not stop
-# other programs (Claude Code itself, an editor): the sandbox installer
-# detects their edits with `nucleus sandbox replace-file`.
+# Installers use this lock to serialize Nucleus settings changes. It does not stop
+# other programs (Claude Code itself, an editor).
 
 settings_lock() {
   _nucleus_settings_lock="$1.nucleus-settings.lock"

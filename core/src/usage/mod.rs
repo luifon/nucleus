@@ -185,24 +185,13 @@ impl RefreshStats {
 
 /// Run one refresh: ingest new transcript bytes, resolve projects, apply
 /// Nucleus labels, price, reconcile. Errors if another refresh is running.
-/// `[usage] claude_projects_dir`, except in a test instance, whose sessions
-/// write their transcripts into its own configuration folder (ADR-049
-/// package 2): that folder's `projects`, never the operator's.
-pub fn claude_projects_dir(workspace_root: &Path, cfg: &UsageConfig) -> std::path::PathBuf {
-    if crate::instance::session_instance(workspace_root, None).test {
-        return crate::instance::claude_projects_dir(workspace_root);
-    }
+/// The configured Claude Code transcript directory.
+pub fn claude_projects_dir(_workspace_root: &Path, cfg: &UsageConfig) -> std::path::PathBuf {
     crate::config::expand_home(&cfg.claude_projects_dir)
 }
 
-/// `[usage] codex_sessions_dir`, except in a test instance: that folder
-/// (default `~/.codex/sessions`) holds the OS user's other Codex work, and a
-/// test instance counts only its own sessions (first real run, 2026-11-22).
-/// Nucleus's own Codex task runs are read from the workspace in both.
-pub fn codex_sessions_dir(workspace_root: &Path, cfg: &UsageConfig) -> Option<std::path::PathBuf> {
-    if crate::instance::session_instance(workspace_root, None).test {
-        return None;
-    }
+/// The configured Codex transcript directory.
+pub fn codex_sessions_dir(_workspace_root: &Path, cfg: &UsageConfig) -> Option<std::path::PathBuf> {
     Some(crate::config::expand_home(&cfg.codex_sessions_dir))
 }
 

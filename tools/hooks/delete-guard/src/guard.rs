@@ -5,18 +5,13 @@
 //!    a request to rewrite it.
 //! 3. No delete action, or an empty list: the command passes untouched.
 //! 4. List each action (the dry run) and build one sorted list.
-//! 5. A list that needs the operator goes to ADR-040 (`approval`): it runs
-//!    once the operator approved exactly this command, folder, session and
-//!    list; otherwise it is refused, and the request waits for him.
-//! 6. Otherwise the first attempt is refused with the list and a token. An
+//! 5. The first attempt is refused with the list and a token. An
 //!    attempt that carries a token passes only when the guard issued that
 //!    token for the same session, folder, command and list, less than ten
 //!    minutes ago, and it was not used before (`tokens.rs`).
 
-use crate::approval::{self, ApprovalRequest, OperatorDecision};
 use crate::deadline;
 use crate::dryrun::{self, Ctx};
-use crate::policy::{Case, Policy};
 use crate::tokens::{self, Rejected, TOKEN_LEN};
 use crate::walk::{self, Env};
 use sha2::{Digest, Sha256};
@@ -24,8 +19,6 @@ use std::path::Path;
 
 /// The comment that carries the token on the second attempt.
 pub const MARKER: &str = "# delete-guard:";
-/// Items shown in a refusal that goes to the operator.
-const SHOWN_ESCALATED: usize = 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -56,16 +49,6 @@ fn sha256_hex(parts: &[&str]) -> String {
 
 pub fn manifest_hash(lines: &[String]) -> String {
     sha256_hex(&["delete-guard manifest v1", &lines.join("\n")])
-}
-
-pub fn action_hash(cwd: &Path, command: &str, session_id: Option<&str>) -> String {
-    sha256_hex(&[
-        "delete-guard action v1",
-        "Bash",
-        &cwd.to_string_lossy(),
-        session_id.unwrap_or(""),
-        command,
-    ])
 }
 
 /// Split the token comment off the end of a command. The comment counts only
@@ -107,13 +90,13 @@ fn trash_hint(home: &Path) -> String {
 }
 
 /// The decision, within the time limit (finding H14).
-pub fn decide(input: &Input, policy: &Policy) -> Decision {
-    decide_with(input, policy, &Ctx::system(input.home))
+pub fn decide(input: &Input) -> Decision {
+    decide_with(input, &Ctx::system(input.home))
 }
 
-pub fn decide_with(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
+pub fn decide_with(input: &Input, ctx: &Ctx) -> Decision {
     deadline::start(deadline::DECIDE_LIMIT);
-    let d = decide_inner(input, policy, ctx);
+    let d = decide_inner(input, ctx);
     if deadline::check().is_err() {
         if let Decision::Pass = d {
             return Decision::Deny(format!(
@@ -126,7 +109,7 @@ pub fn decide_with(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
     d
 }
 
-fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
+fn decide_inner(input: &Input, ctx: &Ctx) -> Decision {
     let (command, given) = split_marker(input.command);
     let env = Env {
         home: input.home.to_path_buf(),
@@ -167,35 +150,21 @@ fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
     if items.is_empty() && unlisted.is_empty() {
         return Decision::Pass;
     }
-    if policy.large_only && !unlisted.is_empty() {
-        return Decision::Deny(format!("Delete guard could not count this deletion: {}. Rewrite it as a command whose targets can be listed.", unlisted.join("; ")));
+    if !unlisted.is_empty() {
+        return Decision::Deny(format!(
+            "Delete guard (ADR-041): the guard could not list every target. The command has not run.\n{}\nRewrite it as a command whose targets can be listed. {}",
+            unlisted.join("\n"),
+            trash_hint(input.home)
+        ));
     }
-    let lines: Vec<String> = items.iter().map(|i| i.line.clone()).collect();
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| match &item.external {
+            Some(reason) => format!("{} ({reason})", item.line),
+            None => item.line.clone(),
+        })
+        .collect();
     let mhash = manifest_hash(&lines);
-    let cases = policy.cases(&items, &unlisted);
-    if !cases.is_empty() {
-        let req = ApprovalRequest {
-            session_id: input.session_id,
-            cwd: input.cwd,
-            command,
-            action_hash: action_hash(input.cwd, command, input.session_id),
-            manifest: &lines,
-            manifest_hash: mhash.clone(),
-            cases: &cases,
-        };
-        return match approval::operator_approval(&req, &policy.approvals) {
-            OperatorDecision::Granted => Decision::Pass,
-            OperatorDecision::Pending(message) => {
-                Decision::Deny(pending_text(&message, &cases, &lines))
-            }
-            OperatorDecision::NotGranted(why) => {
-                Decision::Deny(escalated_text(&why, &cases, &lines, input.home))
-            }
-        };
-    }
-    if policy.large_only {
-        return Decision::Pass;
-    }
     let Some(session) = input.session_id.filter(|s| !s.is_empty()) else {
         return Decision::Deny(format!(
             "Delete guard (ADR-041): this command deletes {} item(s), and the hook input has no session id, so the guard cannot issue a token. The command has not run.",
@@ -267,44 +236,6 @@ fn list_text(head: &str, lines: &[String], token: &str, send: Option<&str>, home
     format!(
         "Delete guard (ADR-041): {head}:\n{}\n\nCheck the list. {how}\nThe token works once, for this session, within 10 minutes. The guard lists the items again and lets the command run only if the list is the same.\nIf an item must not be deleted, change the command. {}",
         lines.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"),
-        trash_hint(home)
-    )
-}
-
-/// The list of an escalated delete.
-fn escalated_list(cases: &[Case], lines: &[String]) -> String {
-    let shown: Vec<String> = lines
-        .iter()
-        .take(SHOWN_ESCALATED)
-        .map(|l| format!("  {l}"))
-        .collect();
-    let more = if lines.len() > SHOWN_ESCALATED {
-        format!("\n  … and {} more", lines.len() - SHOWN_ESCALATED)
-    } else {
-        String::new()
-    };
-    format!(
-        "Reasons:\n{}\nList ({} item(s)):\n{}{more}",
-        cases.iter().map(|c| format!("  - {}", c.describe())).collect::<Vec<_>>().join("\n"),
-        lines.len(),
-        shown.join("\n"),
-    )
-}
-
-/// A delete recorded as an ADR-040 request: the approval program's message
-/// comes last, so the session's turn ends with its "waiting for approval
-/// #N" line.
-fn pending_text(message: &str, cases: &[Case], lines: &[String]) -> String {
-    format!(
-        "Delete guard (ADR-041): this delete needs the operator's approval. The command has not run.\n{}\nAfter the approval, send exactly the same command once, without a token comment.\n{message}",
-        escalated_list(cases, lines)
-    )
-}
-
-fn escalated_text(why: &str, cases: &[Case], lines: &[String], home: &Path) -> String {
-    format!(
-        "Delete guard (ADR-041): this delete goes to the operator: {why}. The guard refuses it, with or without a token. The command has not run.\n{}\nAsk the operator, or change the command so that it deletes at most 20 items inside the working folder or /tmp. {}",
-        escalated_list(cases, lines),
         trash_hint(home)
     )
 }

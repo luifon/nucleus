@@ -2,6 +2,6 @@
 
 /**
  * Start a passkey registration: the enrollment code from
- * `nucleus approvals passkey-enroll`.
+ * `nucleus operator-auth passkey-enroll`.
  */
 export type PasskeyRegisterOptionsReq = { code: string, };

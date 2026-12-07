@@ -23,7 +23,7 @@
 use crate::deps::{Deps, run_with_timeout};
 use crate::rollback;
 use crate::store::{self, Layout};
-use crate::window::{AlertKind, CheckResult, EndReason, Next, Round, Status, Window, evaluate_services};
+use crate::window::{CHECKS_FAILED, CheckResult, EndReason, Next, Round, Status, Window, evaluate_services};
 use anyhow::Result;
 use nucleus_core::config::GenerationsConfig;
 use std::time::Duration;
@@ -149,16 +149,11 @@ pub mod texts {
             .unwrap_or_else(|| epoch.to_string())
     }
 
-    fn answers(l: &Layout) -> String {
-        let bin = l.supervisor_bin();
-        format!(
-            "Answer \"keep it\" to keep it installed, or \"roll back now\". From a terminal: `{} generations keep` or `{} generations rollback-now`.",
-            bin.display(),
-            bin.display()
-        )
+    fn shell_path(path: &std::path::Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
 
-    pub fn failed(l: &Layout, w: &Window, round: &Round, snapshot_dbs: &[String]) -> String {
+    pub fn failed(l: &Layout, w: &Window, round: &Round) -> String {
         let fails = round
             .checks
             .iter()
@@ -166,22 +161,14 @@ pub mod texts {
             .map(|c| format!("- {}: {}", c.name, c.detail.lines().last().unwrap_or("")))
             .collect::<Vec<_>>()
             .join("\n");
-        let restore = if snapshot_dbs.is_empty() {
-            "the binary only; no data is lost".to_string()
-        } else {
-            format!("the binary and the snapshots of {}; writes made to them since the install are lost", snapshot_dbs.join(", "))
-        };
         format!(
-            "⚠️ Nucleus generation {} failed its checks:\n{fails}\nIf the checks still fail at {}, generation {} is installed again ({restore}). A fix installed before then cancels this. {}",
+            "⚠️ Nucleus generation {} failed its checks:\n{fails}\nFix the failing checks or roll back to generation {}. To roll back, run `{} rollback --root {} --dir {}`.",
             w.candidate,
-            local(w.ends_at),
             w.target,
-            answers(l)
+            shell_path(&l.supervisor_bin()),
+            shell_path(&l.root),
+            shell_path(&l.dir),
         )
-    }
-
-    pub fn recovered(w: &Window) -> String {
-        format!("✅ Nucleus generation {} passes its checks again. It is rolled back only if they fail at {}.", w.candidate, local(w.ends_at))
     }
 
     pub fn kept(w: &Window, reason: EndReason) -> String {
@@ -406,34 +393,34 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                 let _ = crate::install::rotate(l, &state, Some(&w));
                 drop(lock);
                 // Alert-first: a build that never failed is accepted silently.
-                if reason == EndReason::Operator || w.alerted {
+                if reason == EndReason::Operator {
                     deps.alerter.alert(&format!("{}:accepted", w.id), &texts::kept(&w, reason));
+                } else {
+                    deps.alerter.checks_passed();
                 }
             }
-            Next::RollBack(reason) => {
+            Next::ChecksFailed => {
+                w.close(Status::Abandoned, now, CHECKS_FAILED);
+                finish(l, &w)?;
+            }
+            Next::RollBack => {
                 if w.rollback_retry_at.is_some_and(|at| now < at) {
                     drop(lock);
                     std::thread::sleep(POLL);
                     continue;
                 }
-                let why = match reason {
-                    EndReason::Operator => "the operator asked to roll back now".to_string(),
-                    EndReason::WindowEnd => format!(
-                        "the checks still failed at the end of the window: {}",
-                        w.last_round.as_ref().map(|r| r.failed_names().join(", ")).unwrap_or_default()
-                    ),
-                };
+                let why = "the operator asked to roll back now";
                 let req = rollback::Request {
                     target: w.target,
                     chain: w.chain.clone(),
-                    reason: why.clone(),
+                    reason: why.into(),
                     restore_allowed: true,
                     window_id: Some(w.id.clone()),
                 };
                 match rollback::run(l, &cfg, deps, &req) {
                     Ok(report) => {
                         drop(lock);
-                        deps.alerter.alert(&format!("{}:rolled-back", w.id), &texts::rolled_back(&report, &why));
+                        deps.alerter.alert(&format!("{}:rolled-back", w.id), &texts::rolled_back(&report, why));
                     }
                     Err(e) if e.downcast_ref::<rollback::NotStarted>().is_some() => {
                         // Nothing changed: the window stays open and the
@@ -465,19 +452,12 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                     continue; // replaced by a fix, or answered meanwhile
                 }
                 let _ = store::append_line(&l.rounds_log(), &serde_json::json!({ "window": current.id, "round": round }).to_string());
-                let snapshot_dbs = snapshot_dbs(l, &current);
                 let alert = current.record(round.clone());
                 store::write_json(&l.window_path(), &current)?;
                 drop(lock);
-                match alert {
-                    Some(AlertKind::Failed) => {
-                        let key = format!("{}:failed:{}", current.id, round.started_at);
-                        deps.alerter.alert(&key, &texts::failed(l, &current, &round, &snapshot_dbs));
-                    }
-                    Some(AlertKind::Recovered) => {
-                        deps.alerter.alert(&format!("{}:recovered:{}", current.id, round.started_at), &texts::recovered(&current));
-                    }
-                    None => {}
+                if alert {
+                    let key = format!("{}:failed:{}", current.id, round.started_at);
+                    deps.alerter.check_failed(&key, &texts::failed(l, &current, &round), &current, &round);
                 }
             }
         }
@@ -498,14 +478,14 @@ fn installed_mismatch(l: &Layout, w: &Window) -> Option<String> {
     }
 }
 
-/// The databases a rollback of this window would restore.
-fn snapshot_dbs(l: &Layout, w: &Window) -> Vec<String> {
-    rollback::plan(l, w.target, &w.chain).map(|p| p.dbs()).unwrap_or_default()
-}
-
 /// Record an operator answer for the open window. The supervisor applies it.
 pub fn answer(l: &Layout, decision: crate::window::Decision) -> Result<Window> {
     let _lock = store::FileLock::acquire(&l.lock_path())?;
+    answer_locked(l, decision)
+}
+
+/// Record an answer with the generations lock already held.
+pub(crate) fn answer_locked(l: &Layout, decision: crate::window::Decision) -> Result<Window> {
     store::check_owner(l)?;
     let Some(mut w) = store::load_window(l)? else {
         anyhow::bail!("no check window is open");

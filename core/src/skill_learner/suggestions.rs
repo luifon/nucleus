@@ -1240,7 +1240,7 @@ fn ensure_real_dirs(roots: &LibraryRoots, name: &str) -> Result<()> {
 /// Write `text` to `path` through a new temporary file in the same
 /// directory (created exclusively, so an existing file or symlink at that
 /// name is never written through) and a rename over `path`.
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
+pub(super) fn write_atomic(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
     let tmp = dir.join(format!(".{}.tmp-{}", skills::SKILL_FILE, uuid::Uuid::new_v4().simple()));

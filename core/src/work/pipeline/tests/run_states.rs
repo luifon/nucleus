@@ -258,10 +258,7 @@ pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: f.interp.clone(),
         public_url: None,
-        approvals: Default::default(),
-        agents: Default::default(),
         merge_reviewer: None,
-        test_instance: false,
         nodes: Default::default(),
         usage_probe: f.ctx.usage_probe.clone(),
     }
@@ -411,7 +408,6 @@ async fn with_the_pipeline_off_no_inbound_route_changes_a_run() {
     assert!(outbound(&f).await.last().unwrap().1.contains("Answer yes or no"));
     let before = store::messages(&f.ctx.db, 1).await.unwrap().len();
     f.ctx.cfg.enabled = false;
-    f.ctx.approvals.enabled = true;
     // DM discussion naming the run (would reach the lead).
     inbound(&f, 1, "d1", "more detail on b please").await;
     tick_inbound(&f.ctx).await.unwrap();

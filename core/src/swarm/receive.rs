@@ -248,7 +248,7 @@ pub async fn receive(ws: &Path, local: &Local, clock: &dyn Clock, inc: &Incoming
     for old in staging_files(ws, db) {
         let _ = std::fs::remove_file(old);
     }
-    let name = format!("{db}.recv-{}", crate::approvals::random_hex(8)?);
+    let name = format!("{db}.recv-{}", crate::operator_auth::random_hex(8)?);
     let staging = ws.join(STAGING_DIR).join(&name);
     let r = async {
         {
@@ -846,7 +846,7 @@ mod tests {
         for bad in [
             "-e none peer sqlite3_rsync --origin tasks.db tasks.db",
             "-e none peer sqlite3_rsync --replica tasks.db tasks.db --encoded-filenames 1",
-            "-e none peer sqlite3_rsync --replica approvals.db approvals.db",
+            "-e none peer sqlite3_rsync --replica backup_offsite.db backup_offsite.db",
             "-e none peer sqlite3_rsync --replica tasks.db /etc/passwd",
             "-e none peer sqlite3_rsync --replica tasks.db ../tasks.db",
             "-e none peer sqlite3_rsync --replica work.db tasks.db",

@@ -44,11 +44,7 @@ export function NeedsYouView({
 
   return (
     <PageShell
-      title={
-        <>
-          needs you <span className="text-[var(--color-nucleus-faint)]">/ what waits on you</span>
-        </>
-      }
+      title="Blocked"
       subtitle="Built by code from every source; each line links to the page where you act on it."
       actions={
         <button
@@ -80,8 +76,10 @@ export function NeedsYouView({
 
       {list.loading && !list.data ? (
         <div className="text-sm text-[var(--color-nucleus-faint)]">loading…</div>
-      ) : count === 0 && !list.error ? (
-        <div className="text-sm text-[var(--color-nucleus-faint)]">Nothing waits on you.</div>
+      ) : count === 0 ? (
+        !list.error && !list.data?.unreadable.length && (
+          <div className="text-sm text-[var(--color-nucleus-faint)]">Nothing waits on you.</div>
+        )
       ) : (
         <div className="space-y-6">
           {groups.map((g) => (

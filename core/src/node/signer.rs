@@ -361,10 +361,6 @@ pub enum Route {
     Result(String),
     Delivery(String),
     Close(String),
-    /// The approval asks of the session (ADR-040 on ADR-047).
-    Approvals(String),
-    /// The answer to one approval ask of the session.
-    Answer(String),
     // The clone routes (ADR-049 P4, signed by the P8 rule, [`decide_clone`]),
     // each with its clone id where it has one.
     CloneReserve,
@@ -492,9 +488,6 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
             if let Some(id) = rest.strip_suffix("/owned-result").filter(|id| super::is_task_id(id)) {
                 return Some(Route::OwnedResultReceipt(id.into()));
             }
-            if let Some((id, ask)) = rest.split_once("/approvals/") {
-                return crate::approvals::remote::is_ask_id(ask).then_some(()).and_then(|_| sid(id)).map(Route::Answer);
-            }
             if let Some(id) = rest.strip_suffix("/attach").and_then(sid) {
                 return Some(Route::Attach(id));
             }
@@ -507,9 +500,6 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
             }
             if let Some(id) = rest.strip_suffix("/owned-result").filter(|id| super::is_task_id(id)) {
                 return Some(Route::OwnedResult(id.into()));
-            }
-            if let Some(id) = rest.strip_suffix("/approvals") {
-                return sid(id).map(Route::Approvals);
             }
             if let Some(id) = rest.strip_suffix("/result") {
                 return sid(id).map(Route::Result);
@@ -809,7 +799,7 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
                 bail!("only task {task_id}'s own running worker may start its session");
             }
         }
-        Route::Attach(sid) | Route::Submit(sid) | Route::Transcript(sid) | Route::Result(sid) | Route::Close(sid) | Route::Approvals(sid) | Route::Answer(sid) => {
+        Route::Attach(sid) | Route::Submit(sid) | Route::Transcript(sid) | Route::Result(sid) | Route::Close(sid) => {
             if matches!(route, Route::Attach(_)) && !req.body.is_empty() {
                 bail!("attaching a worker has no request body");
             }
@@ -1393,29 +1383,6 @@ pub(crate) mod tests {
         assert_eq!(route("GET", "/v1/capabilities?x"), None);
     }
 
-    /// ADR-040 on ADR-047: the approval routes of a session, for its own
-    /// worker only, with a well-formed ask id.
-    #[test]
-    fn approval_routes_are_the_own_workers() {
-        let ask = "ab".repeat(16);
-        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/approvals")), Some(Route::Approvals(SID.into())));
-        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/approvals/{ask}")), Some(Route::Answer(SID.into())));
-        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/approvals/../x")), None);
-        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/approvals/{}", "AB".repeat(16))), None);
-        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/approvals?x=1")), None);
-        assert_eq!(route("DELETE", &format!("/v1/sessions/{SID}/approvals/{ask}")), None);
-        let f = running(4242);
-        let list = req("GET", &format!("/v1/sessions/{SID}/approvals"), "", Some(TASK));
-        assert!(decide(&Route::Approvals(SID.into()), &list, 4242, Some(&f)).is_ok());
-        assert!(decide(&Route::Approvals(SID.into()), &list, 999, Some(&f)).is_err(), "another process");
-        let answer = req("POST", &format!("/v1/sessions/{SID}/approvals/{ask}"), "{}", Some(TASK));
-        assert!(decide(&Route::Answer(SID.into()), &answer, 4242, Some(&f)).is_ok());
-        assert!(decide(&Route::Answer(SID.into()), &answer, 999, Some(&f)).is_err(), "another process");
-        let done = TaskFacts { status: "done".into(), ..f.clone() };
-        assert!(decide(&Route::Answer(SID.into()), &answer, 4242, Some(&done)).is_err(), "a finished task");
-        let other_sid = "99999999-2222-3333-4444-555555555555";
-        assert!(decide(&Route::Answer(other_sid.into()), &answer, 4242, Some(&f)).is_err(), "another task's session");
-    }
 
     /// Review M1: a session that is not the task's own worker cannot get a
     /// session started or driven, even for a real task.

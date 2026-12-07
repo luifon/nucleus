@@ -323,13 +323,9 @@ gated one-shots keep watching every tick ("fire as soon as X" — e.g.
 appears). `--condition-mode change` fires only on a false→true
 transition (a persistently-true condition alerts once, not every
 match). Truthy stdout of the form `{"context":"..."}` is appended to
-the fire payload as evidence. A `--condition` or `--fallback-cmd` runs
-later outside the sandbox (ADR-041 M7): a watcher created from a session
-waits for the operator's approval of its command (an ADR-040 request that
-shows the exact command; until then the condition counts as false), so tell
-him the request number and do not retry. From his terminal it runs at once. The approval
-covers the script files the command runs (their SHA-256): a changed script
-waits for a new approval. Use this instead of scheduling a skill-fire that spawns a session just to discover there's nothing to
+the fire payload as evidence. The reminder uses its stored command at the
+next applicable tick. The delete guard checks literal `--condition` and
+`--fallback-cmd` commands when a session schedules a reminder. Use this instead of scheduling a skill-fire that spawns a session just to discover there's nothing to
 do — the check costs a subprocess, the session only spawns on change.
 A broken watcher (timeout/spawn failure) is recorded as a failure;
 one-shots auto-pause on it, fix the script and `reminders resume`.
@@ -502,66 +498,11 @@ of a personal one (written as edits, stored as the full result). Work it
 sees repeated on two or more days becomes a suggestion through a
 candidate workflow. The diary gap pass and the curator file suggestions
 too; a curator consolidation names the agent-created skills it retires.
-The same nightly run reviews the operator's own sessions in repositories
-that have an engineer and in area agents' folders and files **knowledge
-suggestions** for that profile (ADR-042), and the work log of each
-profile files knowledge suggestions from its pipeline results.
+The learner logs its 04:30 run. Pending suggestions appear in the dashboard’s Blocked list. The 09:00 digest sends only when the list has at least one item.
 
-**Learned changes (ADR-049 C10 and its fix round).** The source of a
-learned change cannot be proven (its provenance is read from files sessions
-can write, and every kind of session can read text from outside the
-operator), so by default **every skill change waits for the operator**,
-and only a profile's own knowledge applies by itself, where only its own
-pipeline uses it. The learner's last pass decides each new suggestion once
-(`skill_learner::apply`):
+Every skill change waits for the operator by default. With `[agents] auto_apply_private_skills = true`, an eligible patch may apply automatically after the code checks and the second review. A new skill and a consolidation always wait. The code checks cover changes to executable or loading lines, the SKILL.md contract, the secret scanner, the diff size, removed headings and the daily limit. Within 14 days, a failed pipeline item can revert a change to a skill its builder used. The operator can run `nucleus skills revert <id>`.
 
-- **knowledge of a profile learned from its own pipeline results** (the
-  work log) applies on the code checks; with `[agents]
-  auto_apply_operator_session_knowledge = true` (default off) knowledge
-  from the operator's own sessions does too, after the second review. It
-  is written to the profile's automatic knowledge file
-  (`.nucleus/agents/<profile>/knowledge-auto.md`, its own trust record),
-  never to the accepted `knowledge.md`, and a draft that changes or removes
-  accepted text waits. Only that profile's pipeline sessions (its lead,
-  builders and reviewer) load it, in a data fence labelled as not reviewed
-  by the operator; the operator's own sessions (the SessionStart hook),
-  `CLAUDE.local.md`, generated skills in his checkout, draft PR proposals,
-  engineer question tasks, the bots, interpreters and other profiles never
-  do. The operator's accept (of any knowledge suggestion of the profile, or
-  `nucleus agents knowledge accept-auto <profile>` / the dashboard route)
-  moves it into `knowledge.md`;
-- **a patch of a private skill** applies by itself only with `[agents]
-  auto_apply_private_skills = true` (default off; the setting's
-  documentation states the risk), when the stored source rule, the code
-  checks and the second review (Codex, Claude as fallback; its answer
-  validated as data) all pass. A new skill and a consolidation always wait.
-
-No automatic change may change a skill's frontmatter or add a line Claude
-Code runs or that changes loading (`` !`cmd` ``, a ```` ```! ```` block, an
-`@path` import); a line the check cannot classify waits
-(`skill_learner::line_check`). The code checks also cover the SKILL.md
-contract with `# Failure modes` or the knowledge size limit,
-`tools/check-secrets.sh`, the diff size, no heading removed and `[agents]
-auto_daily_limit`. Everything that waits is listed on the dashboard with
-its reason and the stored provenance (labelled not verified); the
-needs-you list has one line per kind with the number waiting.
-**Revert:** within 14 days after a change applied, a failed pipeline item
-whose builder session used that skill, or for knowledge a failed item of
-that profile's repository, reverts the automatic text only (newest first;
-with later automatic changes on top it removes its own lines; otherwise it
-waits for the operator), records the result as automatic and reports it
-once; text the operator accepted is never reverted, and a reverted
-target's later change waits. The operator decides waiting changes with
-`nucleus skills suggestions list|show|accept|reject|edit`, `nucleus agents
-knowledge …` or on the dashboard, and undoes an applied one with `nucleus
-skills revert <id>`. Accept writes into `.nucleus/.claude/skills/` with
-`flavor: learned` + `created_by: agent` after the contract check and moves
-retired skills to `.archive/` (never deletes). The learner also archives
-agent-created, unpinned skills idle past `archive_after_days`. `nucleus
-skill-gap-learner backlog` lists sessions whose completed turns wait too
-long for review.
-`/skill-creator` remains the operator's *manual* path. The authoring
-discipline below governs all of them.
+Use `nucleus skills suggestions list|show|accept|reject|edit` or the dashboard to decide suggestions. Accepted skills are written into `.nucleus/.claude/skills/`. The learner archives idle unpinned skills it created after `archive_after_days`. Use `nucleus skill-gap-learner backlog` to list sessions awaiting review.
 
 **When a skill you loaded turns out wrong or incomplete**, file a patch
 suggestion before the session ends: take `shasum -a 256` of its SKILL.md
@@ -751,7 +692,7 @@ JSON-parsed numbers.
   identity counts, decided by one function (`isOperatorId` in
   `messaging/whatsapp/src/work.ts`: his phone digits, a LID listed in
   `WHATSAPP_OPERATOR_LIDS`, or a LID the connection maps to his phone) for
-  the DM gate, approvals, the DM fast paths, the stored `chat` rows
+  the DM gate, the DM fast paths, the stored `chat` rows
   and the block. Other `WHATSAPP_ALLOWED_DM_JIDS` entries are contacts the
   bot chats with, never the operator.
   The terminal keeps explicit commands; the dashboard has its board and
@@ -760,8 +701,8 @@ JSON-parsed numbers.
   and `nucleus intake --words` are forwarded to the primary or fail with a
   named `forward-…` error; `work interpret-latest` and `work tick` are
   refused there.
-  A `#n` message, a quote of a pipeline message or an answer within 15
-  minutes of a DM question goes straight to the interpreter; any other DM
+  A `#n` message or a quote of a pipeline message goes straight to the
+  interpreter. Any other DM
   message goes to the DM chat session, which gets a code-built block of
   the waiting decisions (no issue text) with each operator message and runs
   `nucleus work interpret-latest` when he asks for one. That command takes
@@ -858,51 +799,20 @@ JSON-parsed numbers.
   issue text reaches a session only inside the data fence. The PR body is built from code-owned fields, and the
   diff and all public text pass `tools/check-secrets.sh` first.
 
-## Rule 15 — "Ask me first" approvals (ADR-040)
+## Rule 15 — Delete guard (ADR-041)
 
-- A global `PreToolUse` hook (`nucleus approvals hook`, installed by
-  `tools/hooks/install-approvals-hook.sh`) holds sending email, moving or
-  deleting many mail messages at once, calendar invites to anyone but the
-  operator, form submissions on the configured sites, `git push` outside the
-  work pipeline, and deletes the ADR-041 delete guard escalates. When it
-  refuses a call with "waiting for approval #N", end your turn with exactly
-  that line. Do not retry, rephrase or work around the call. After the
-  approval, run exactly the same call once, unchanged.
-- A call the hook cannot resolve (a message piped from another command, an
-  expansion, a script that builds the message) is refused; rewrite it with
-  the destinations and the payload as arguments or files named in the
-  command.
-- Never answer an approval request yourself, and never touch what an
-  answer depends on: the hook refuses writes to `memory/approvals.db`, the
-  epoch marker, the installed hook files, Claude Code settings files, git's
-  hooks folder, and (until the settings are sealed) `nucleus.toml` and
-  `.env`; reads of the secrets under `~/.config/nucleus/`; running the hook
-  by hand; and typing an answer into a pane. `nucleus approvals allow`,
-  `rules add` and `seal` need the operator's terminal and a TOTP code typed
-  on it; in an interactive session the operator answers in the chat
-  (`allow #N` / `deny #N`, read from the prompt hook, never from the
-  transcript); background requests are answered on WhatsApp (through the
-  ADR-036 interpreter) or on the dashboard behind the ADR-040 §6
-  confirmation.
-- Every `git push` is also checked by git's pre-push hook
-  (`tools/hooks/approvals-pre-push.sh`): never push with `--no-verify`, a
-  changed `core.hooksPath` or `GIT_*` variables.
-- The ADR-041 delete guard (`delete-guard`, a second global `PreToolUse`
-  hook) refuses a Bash command that deletes or overwrites and returns the
-  exact list of what it would remove with a token. Check the list, then
-  send the same command again with `# delete-guard: <token>` at its end;
-  a changed list or command needs a new token. A command it cannot read
-  (a variable in a delete operand, `eval` of built text, inline code that
-  deletes) is refused: rewrite it in a plain form, or move the files to
-  the Trash. Large, outside or top-level deletes become an approval
-  request as above.
-- `memory/approvals.db` is written only through `nucleus_core::approvals`;
-  its rows carry a MAC under a key outside the workspace. ADR-040 and
-  ADR-043 share one authorization epoch (`memory/authorization-epoch.json`,
-  written only by `nucleus_core::authz_epoch`): a restore of database
-  snapshots starts a new one, which ends every outstanding grant, request
-  and confirmation (ADR-043 §4).
-  Details: `docs/ADR-040-implementation-notes.md`.
+The global `PreToolUse` delete guard refuses a Bash command that deletes or
+overwrites and returns the list of what it would remove with a token. Check
+the list, then send the same command again with `# delete-guard: <token>` at
+its end. A changed list or command needs a new token. Rewrite commands the
+guard cannot read in plain form, or move the files to the Trash.
+
+## Rule 16 — Generation rollback (ADR-043)
+
+Run `nucleus rollback` from the operator's own terminal. Read the preview
+of the database writes that may be lost, then type `rollback` to confirm.
+Pass `--yes` from that terminal to confirm without a prompt. Bot sessions,
+skill-fires, and other Nucleus sessions cannot use this command.
 
 ## When in doubt
 

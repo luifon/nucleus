@@ -207,7 +207,6 @@ pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
     "node",
     "nucleus-dashboard",
     "reminders-tick",
-    "services-check",
     "skill-gap-learner",
     "skill-learner-machine",
     "swarm-clone",
@@ -222,6 +221,12 @@ pub trait Alerter: Send + Sync {
     /// Deliver `text`. `key` is unique per event, so a supervisor restarted
     /// in the middle of a window does not send the same alert twice.
     fn alert(&self, key: &str, text: &str);
+
+    fn check_failed(&self, key: &str, text: &str, _window: &crate::window::Window, _round: &crate::window::Round) {
+        self.alert(key, text);
+    }
+
+    fn checks_passed(&self) {}
 }
 
 pub trait Launcher: Send + Sync {
@@ -593,13 +598,11 @@ impl ChannelAlerter {
     }
 }
 
-impl Alerter for ChannelAlerter {
-    fn alert(&self, key: &str, text: &str) {
+impl ChannelAlerter {
+    fn deliver(&self, key: &str, text: &str, record: impl FnOnce() -> Result<bool>) {
         let line = serde_json::json!({ "at": store::now(), "key": key, "text": text });
         let _ = store::append_line(&self.log, &line.to_string());
-        // Only the primary turns the closed alert kind into an operator notice.
-        let active = generation_needs_action(key);
-        match nucleus_core::swarm::notices::record_local(&self.root, nucleus_core::swarm::wire::AlertKind::Generations, active) {
+        match record() {
             Ok(true) => return,
             Ok(false) => {},
             Err(e) => { eprintln!("update alert could not be recorded: {e:#}"); return; }
@@ -614,6 +617,26 @@ impl Alerter for ChannelAlerter {
                 let _ = store::append_line(&self.log, &line.to_string());
                 eprintln!("alert {key} on {ch} failed: {e:#}");
             }
+        }
+    }
+}
+
+impl Alerter for ChannelAlerter {
+    fn alert(&self, key: &str, text: &str) {
+        self.deliver(key, text, || nucleus_core::swarm::notices::record_local(
+            &self.root, nucleus_core::swarm::wire::AlertKind::Generations, generation_needs_action(key),
+        ));
+    }
+
+    fn check_failed(&self, key: &str, text: &str, window: &crate::window::Window, round: &crate::window::Round) {
+        self.deliver(key, text, || nucleus_core::swarm::notices::record_generation_check_failure(
+            &self.root, window.candidate, window.started_at, round.checks.iter().filter(|c| !c.ok).map(|c| c.name.as_str()),
+        ));
+    }
+
+    fn checks_passed(&self) {
+        if let Err(e) = nucleus_core::swarm::notices::record_local(&self.root, nucleus_core::swarm::wire::AlertKind::Generations, false) {
+            eprintln!("the update alert could not be cleared: {e:#}");
         }
     }
 }

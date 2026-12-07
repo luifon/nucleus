@@ -213,10 +213,6 @@ pub struct TranscriptChunk {
     pub replaced: bool,
     /// The session's tmux window still exists.
     pub alive: bool,
-    /// Approval asks of the session waiting for the control plane
-    /// (`GET /v1/sessions/{id}/approvals`, ADR-040 on ADR-047).
-    #[serde(default)]
-    pub pending_asks: u32,
 }
 
 /// Error body of every refused or failed call.

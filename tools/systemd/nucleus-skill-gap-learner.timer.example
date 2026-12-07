@@ -2,9 +2,8 @@
 # nucleus-swarm: control
 # Nucleus skill-gap learner (ADR-017)
 #
-# ADR-017: the periodic arm. `learn` proposes missing skills across all agent
-# diaries, then curates (stale/archive + consolidate). The on-the-fly arm runs
-# inside the conversational agents, not here.
+# The nightly learner reviews transcripts and diaries, files skill suggestions,
+# and archives stale skills. It logs its results and sends no message.
 #
 # Starts nucleus-skill-gap-learner.service; enable the timer, not the service.
 

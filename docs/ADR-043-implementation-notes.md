@@ -1,5 +1,11 @@
 # ADR-043 implementation notes — update generations, snapshots and rollback
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Status: implemented 2026-11-12, not installed on the live system. These
 notes record the choices made while building ADR-043, the changes made
 after the three adversarial reviews, and what is still open.
@@ -372,6 +378,21 @@ The supervisor holds `supervisor.lock`; each pass takes `generations.lock`,
 completes a journal if there is one, then reads the window. It exits when no
 window and no journal is open.
 
+The first failed round queues one notice with the check names, a fix or
+rollback recommendation and the exact command. A failed final round closes
+the window and retains its rollback target, chain and reserve. `nucleus
+rollback` uses that chain as long as its candidate is still installed. A fix
+joins the chain and uses the known-good supervisor. Only an explicit operator
+decision can start rollback. A journal left by an interrupted transaction is
+still recovered first.
+
+Protocol 5 protects new windows from a supervisor that uses the old policy.
+The window and journal formats remain readable under protocol 4. Before
+upgrading from protocol 4, settle any open window. The first protocol 5
+install requires `--without-window` and the applicable Mac checkpoint or
+verified external return backup. It stages the protocol 5 supervisor for
+journal recovery. The next install can open a window.
+
 **Settings (M4, r2 M3).** The supervisor reads `[generations]` on every
 pass. When `nucleus.toml` cannot be read, it uses the settings stored in the
 window (then `settings.json`, then the defaults) and sends one alert.
@@ -416,16 +437,16 @@ space reserve is dropped.
   links of existing parts resolved) with `<root>/target` (M2).
 - The install runs the candidate's code; the supervisor and every recovery
   run the target's binary; the candidate runs only as a child process.
-- The supervisor protocol is 3 (see "Supervisor protocol"); an install
-  opens a window only when the target prints 3 and reads this build's
+- An install opens a window only when the target prints the current
+  supervisor protocol and reads this build's
   state.
 - Alerts: alert-first, one key per event, `alerts.log`, WhatsApp DM through
   the outbound queue and optional ntfy. New alerts: settings unreadable,
   rollback blocked (retried), rollback interrupted, recovery failed, install
   undone after an interruption.
 - Window length, interval, fix inside the window, operator answers: as
-  before. `nucleus rollback` with snapshots previews the lost writes and
-  asks for an ADR-040 approval (below).
+  before. `nucleus rollback` previews the rollback and asks for terminal
+  confirmation.
 
 ## Signature check (M8)
 
@@ -555,7 +576,7 @@ boot id (review r2 L2).
 | H6 | `reconcile::tests::r2_h6_a_send_without_its_receipt_is_held`, `reminders store::tests::h6_an_attempt_interrupted_before_its_receipt_is_held_not_repeated` |
 | M1 | `window::tests::m1_a_failed_interval_run_after_a_reboot_counts`, `flow_it::r2_m1_a_failure_before_the_first_round_counts` |
 | M2 | `flow_it::r2_m2_space_is_counted_per_file_system_and_reserved_for_the_window` |
-| M3 | `flow_it::r2_m3_bare_rollback_works_with_broken_settings_and_follows_the_open_window` (reproduction H) |
+| M3 | `flow_it::r2_m3_rollback_now_works_with_broken_settings_and_follows_the_open_window` |
 | M4 | `flow_it::r2_m4_installs_into_two_directories_of_one_workspace_are_serialized` |
 
 The CLI reproductions of the second review against the debug binary: G
@@ -563,20 +584,106 @@ rolled back with `a.db` kept and epoch 0; H `nucleus rollback` exits 0 with
 the stored settings; I refused with B's binary unchanged. The first review's
 A–F still pass; B now keeps the write made with the unchanged schema.
 
+## Manual rollback
+
+`nucleus rollback` checks the caller's origin the same way as
+`nucleus generations epoch --bump`. It previews the writes that may be
+lost and waits for the operator to type `rollback` at the terminal.
+`--yes` supplies confirmation from the operator's terminal. Restoring
+snapshots bumps the epoch and invalidates outstanding confirmations.
+
+## macOS update from supervisor protocol 4 to 5
+
+Run these steps from the live checkout in the operator's own terminal.
+Use the installed launchd prefix in the commands below. The default is
+`dev.nucleus`.
+
+1. Save the current generation status, launchd jobs, configuration, and
+   checkout revision.
+
+   ```sh
+   mkdir -p ~/nucleus-upgrade-record
+   ./target/release/nucleus generations status > ~/nucleus-upgrade-record/generations-before.txt
+   launchctl list | grep nucleus > ~/nucleus-upgrade-record/jobs-before.txt
+   cp nucleus.toml ~/nucleus-upgrade-record/nucleus.toml.before
+   git rev-parse HEAD > ~/nucleus-upgrade-record/head-before.txt
+   ```
+
+2. Run `./target/release/nucleus backup run --check` and
+   `./target/release/nucleus backup status`. Continue once the run and
+   the backup check have passed.
+3. Preview removal of the retired job with
+   `./tools/launchd/install.sh --dry-run --remove-job services-check`.
+   Check that it names the expected job and plist, then run
+   `./tools/launchd/install.sh --remove-job services-check`. To restore
+   this job while running the old release, use the old checkout's
+   `./tools/launchd/install.sh --jobs services-check`.
+4. Merge the reviewed update into `main` with
+   `git merge --no-ff <reviewed-branch>` and verify the result with
+   `git log --oneline -1`. Move any settings from
+   `[approvals.dashboard]` to `[operator_auth]` before installing. Remove
+   the retired `[approvals]` and `[sandbox]` sections when ready. Keep the
+   saved configuration in case you return to the previous release.
+5. Install the signed binary without a check window. Protocol 4 cannot
+   supervise a protocol 5 window. The verified backup from step 2 is the
+   external return backup for this command.
+
+   ```sh
+   NUCLEUS_INSTALL_WITHOUT_WINDOW=1 NUCLEUS_EXTERNAL_RETURN_BACKUP=1 ./tools/build.sh
+   ```
+
+   On error, check `generations status` and the installed generation
+   before proceeding. A post-install job check can fail after the new
+   binary is in place.
+6. Immediately restart the WhatsApp bot. The old bot calls a command that
+   the new binary removed.
+
+   ```sh
+   launchctl kickstart -k gui/$(id -u)/dev.nucleus.whatsapp
+   tail -n 50 memory/whatsapp.log
+   ```
+
+   Check the connection and send a DM from the paired phone to verify that
+   a session starts and replies.
+7. Run `./target/release/nucleus needs-you preview`,
+   `./target/release/nucleus reminders list`, and
+   `./target/release/nucleus generations status`. Check the reminder log
+   after the next tick. Compare `launchctl list | grep dev.nucleus` with
+   the saved jobs. The new generation should be installed with no open
+   window, and the WhatsApp and dashboard jobs should have PIDs.
+8. Run `npm run build` in `nucleus-dashboard/web`, then return to the
+   checkout root. Check Home, Blocked, Reminders, Skills, and Work in the
+   dashboard.
+9. Save the old standalone delete guard if installed. Build and install the
+   replacement from `target/install-build`. The Nucleus install clears
+   standalone binaries from `target/release`.
+
+   ```sh
+   cp ~/.local/share/nucleus/hooks/delete-guard ~/nucleus-upgrade-record/delete-guard.before
+   ./tools/build.sh -p delete-guard
+   tools/hooks/install-delete-guard.sh --binary target/install-build/delete-guard
+   ./target/release/nucleus delete-guard check --cwd /tmp --session install-check -- rm -r ~/nucleus-upgrade-record
+   ```
+
+   Expect the check to refuse the delete and show the target list and a
+   token. End the check there. The installer reports that the legacy
+   delete-guard configuration is no longer read.
+10. Run `tools/hooks/uninstall-approvals.sh --dry-run`. Review any listed
+    changes before running it without `--dry-run`. Keep the old approval,
+    service-watch, and reminder-command stores and hook files until the
+    old release is no longer a rollback target.
+
+To return after step 5, run `./target/release/nucleus rollback`, read the
+write-loss preview, and type `rollback`. Restart the WhatsApp bot again
+afterward. The updated bot works with the previous binary. Before reverting
+the checkout merge, verify that the previous generation is installed.
+`git revert -m 1 HEAD` reverts the merge if it is still HEAD. Restore the
+saved configuration if you edited it, rebuild the dashboard from the old
+checkout, reinstall the old guard if needed, and restore the old
+`services-check` job if it was loaded before the update.
+
 ## Open items
 
-- **ADR-040 approvals.** `nucleus
-  rollback` with snapshots prints the writes that would be lost and asks for
-  the operator's approval: an ADR-040 delete request whose manifest names
-  every database the rollback may restore or move aside. It exits with
-  "waiting for approval #N"; after the approval the next `nucleus rollback`
-  restores, and the grant is used once (`flow_it::nucleus_rollback_after_the_window`).
-  A grant used by a rollback that then does not start (the writers do not
-  stop) is spent; the operator approves again. ADR-040 and this ADR share
-  one epoch marker: the restore's bump ends every approval grant and request
-  (by token) and every confirmation (by counter). `memory/approvals.db` is
-  in the schema registry; its rows need no reconciliation rule, because the
-  new epoch makes every restored row unusable.
 - **Reconciliation coverage.** The rules cover the queues that exist today.
   A new queue table in a registered database needs a rule in
   `reconcile::RULES`; nothing enforces that. Work items rely on ADR-036's own

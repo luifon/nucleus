@@ -125,13 +125,6 @@ pub fn local_endpoint(endpoint: &str) -> bool {
     })
 }
 
-pub fn check_endpoint(ws: &Path, endpoint: &str) -> Result<()> {
-    if crate::instance::marked_test(ws) && !local_endpoint(endpoint) {
-        bail!("task-runner-endpoint: a test instance permits only a localhost low-cost provider endpoint");
-    }
-    Ok(())
-}
-
 pub fn pinned(settings: &crate::config::AgentsConfig) -> Result<Program> {
     let path = PathBuf::from(&settings.opencode_bin);
     let sha = &settings.opencode_sha256;
@@ -169,7 +162,6 @@ fn selected(opts: &SpawnOptions) -> Result<crate::models::Provider> {
     if !opts.recorded_choice || !opts.model.as_ref().is_some_and(|m| p.allowed.contains(m)) {
         bail!("task-model-unavailable: the recorded third-runner model is not allowed");
     }
-    check_endpoint(ws, p.endpoint.as_deref().unwrap_or_default())?;
     Ok(p)
 }
 
@@ -403,7 +395,7 @@ fn spawn(
     if pin.sha256.is_none() || pin.path.canonicalize().ok().as_ref() != Some(&pin.path) {
         bail!("task-runner-pin: a canonical pinned binary is required");
     }
-    anyhow::ensure!(opts.local_review.is_none(), "a local review must keep the approvals hook");
+    anyhow::ensure!(opts.local_review.is_none(), "a local review uses Claude Code");
     let permit = if opts.placed_by_primary {
         // The authenticated primary's node call supplies the placement permit.
         None
@@ -775,10 +767,7 @@ impl AgentRun for OpenCodeRun {
             let _ = stdin.write_all(text.as_bytes()).await;
         }
         self.state = State::Running(child);
-        Ok(TurnMark {
-            offset: 0,
-            started_at: chrono::Utc::now(),
-        })
+        Ok(TurnMark { offset: 0 })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
         let usage_root=state_root(&self.opts)?.to_path_buf();
@@ -944,6 +933,7 @@ env > env
             local_review: None,
             recorded_choice: true,
             runner_sandbox: None,
+            code_writes: true,
             append_system_prompt: None,
             permission_mode: None,
             disallowed_tools: vec![],
@@ -960,10 +950,6 @@ env > env
                 ("LOGNAME".into(), "fixture-account".into()),
             ],
             no_tools: false,
-            sandbox: Some(crate::sandbox::SandboxSpec {
-                sandbox: std::sync::Arc::new(crate::sandbox::Sandbox::default()),
-                profile: crate::sandbox::WriteProfile::Code,
-            }),
             trust_folder: None,
         };
         (ws, work, bin, opts)
@@ -1241,23 +1227,6 @@ env > env
         assert!(validate_provider(&provider).unwrap_err().contains("endpoint_host"));
         provider.no_training.as_mut().unwrap().endpoint_host=Some("example.com".into());
         assert_eq!(validate_provider(&provider),Ok(()));
-    }
-
-    #[tokio::test]
-    async fn a_public_endpoint_is_refused_before_any_pinned_start_on_a_test_instance() {
-        tokio::time::timeout(Duration::from_secs(30),async {
-            let(ws,work,_bin,mut opts)=fixture(answer());
-            let file=ws.path().join("nucleus.toml");
-            let text=std::fs::read_to_string(&file).unwrap()
-                .replace("http://localhost:12345/v1","https://example.com/v1")
-                .replace("endpoint_host = \"localhost\"","endpoint_host = \"example.com\"");
-            std::fs::write(&file,&text).unwrap();
-            let(rs,_private)=sandbox_files(&opts).unwrap();opts.runner_sandbox=Some(rs);
-            std::fs::write(&file,format!("{text}\n[instance]\ntest=true\n")).unwrap();
-            let error=OpenCodeRun::start_checked(&opts).await.err().unwrap();
-            assert!(error.to_string().starts_with("task-runner-endpoint:"),"{error:#}");
-            assert!(!work.path().join("version-env").exists(),"even --version was not started");
-        }).await.unwrap();
     }
 
     #[tokio::test]

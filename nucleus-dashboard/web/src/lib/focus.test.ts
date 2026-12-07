@@ -27,10 +27,9 @@ describe("deep links (ADR-046)", () => {
     expect(reminderFocus("21", [], new Set(ALL), ALL)).toEqual({ id: 21, found: false, show: [] });
   });
 
-  test("the agents page reads its three parameters", () => {
-    expect(agentsFocus(new URLSearchParams("knowledge=6"))).toEqual({ knowledge: 6, review: null, autoEdit: null });
-    expect(agentsFocus(new URLSearchParams("review=7&auto_edit=%238"))).toEqual({ knowledge: null, review: 7, autoEdit: 8 });
-    expect(agentsFocus(new URLSearchParams("review=x"))).toEqual({ knowledge: null, review: null, autoEdit: null });
+  test("the agents page reads the automatic edit number", () => {
+    expect(agentsFocus(new URLSearchParams("auto_edit=%238"))).toEqual({ autoEdit: 8 });
+    expect(agentsFocus(new URLSearchParams("auto_edit=x"))).toEqual({ autoEdit: null });
   });
 
   test("a list loaded whole marks the linked row or says it is not there", () => {

@@ -344,21 +344,6 @@ async fn end_to_end_refresh() {
 
 // ─── lock ───────────────────────────────────────────────────────────────────
 
-/// First real run (2026-11-22): a test instance reads only its own
-/// sessions. Its Claude transcripts are in its own configuration folder;
-/// the configured Codex sessions folder (default `~/.codex/sessions`) holds
-/// the OS user's other Codex work and is not read. (Nucleus's own Codex
-/// runs are read from the workspace's run-usage folder.)
-#[tokio::test]
-async fn a_test_instance_reads_neither_the_operators_claude_nor_codex_sessions() {
-    let fx = fixture().await;
-    std::fs::write(fx.ws.join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
-    let stats = refresh(&fx.ws, &fx.cfg, RefreshOptions::default()).await.unwrap();
-    assert_eq!(stats.files_seen, 0, "no file of the configured folders");
-    let pool = open(&fx.ws).await.unwrap();
-    assert_eq!(scalar_i(&pool, "SELECT COUNT(*) FROM usage_rows").await, 0);
-}
-
 #[tokio::test]
 async fn refresh_is_refused_while_another_holds_the_lock_and_never_steals_it() {
     let fx = fixture().await;

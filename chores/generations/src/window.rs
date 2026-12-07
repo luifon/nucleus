@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const CHECKS_FAILED: &str = "checks failed at the end of the window";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Window {
@@ -103,9 +105,6 @@ impl Round {
     pub fn passed(&self) -> bool {
         self.checks.iter().all(|c| c.ok)
     }
-    pub fn failed_names(&self) -> Vec<String> {
-        self.checks.iter().filter(|c| !c.ok).map(|c| c.name.clone()).collect()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -130,19 +129,12 @@ pub enum Next {
     /// The window is closed; the supervisor stops.
     Done,
     Accept(EndReason),
-    RollBack(EndReason),
+    RollBack,
+    ChecksFailed,
     /// Run a round now. `last` is the round at the end of the window.
     RunChecks { last: bool },
     /// Nothing to do before this time.
     Wait(i64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlertKind {
-    /// A round failed after a passing round (or as the first round).
-    Failed,
-    /// A round passed after a failing round.
-    Recovered,
 }
 
 impl Window {
@@ -177,6 +169,12 @@ impl Window {
         self.status == Status::Open
     }
 
+    /// A failed window is closed for checks but keeps its rollback chain.
+    /// Use the existing on-disk status so earlier rollback targets can read it.
+    pub fn checks_failed(&self) -> bool {
+        self.status == Status::Abandoned && self.outcome.as_deref() == Some(CHECKS_FAILED)
+    }
+
     /// Apply the current `[generations]` lengths: a changed window length
     /// moves the end of an open window (counted from its start).
     pub fn apply_lengths(&mut self, length_secs: u64, interval_secs: u64) -> bool {
@@ -193,7 +191,7 @@ impl Window {
         }
         match self.decision {
             Some(Decision::Keep) => return Next::Accept(EndReason::Operator),
-            Some(Decision::RollBackNow) => return Next::RollBack(EndReason::Operator),
+            Some(Decision::RollBackNow) => return Next::RollBack,
             None => {}
         }
         if now >= self.ends_at {
@@ -204,7 +202,7 @@ impl Window {
                     if r.passed() {
                         Next::Accept(EndReason::WindowEnd)
                     } else {
-                        Next::RollBack(EndReason::WindowEnd)
+                        Next::ChecksFailed
                     }
                 }
                 _ => Next::RunChecks { last: true },
@@ -219,20 +217,13 @@ impl Window {
         if now >= due { Next::RunChecks { last: false } } else { Next::Wait(due.min(self.ends_at)) }
     }
 
-    /// Record a finished round; returns the alert it calls for.
-    pub fn record(&mut self, round: Round) -> Option<AlertKind> {
-        let passed = round.passed();
-        let was_failing = self.failing;
-        self.failing = !passed;
+    /// Record a finished round; returns true for the first failed round.
+    pub fn record(&mut self, round: Round) -> bool {
+        self.failing = !round.passed();
         self.last_round = Some(round);
-        match (was_failing, passed) {
-            (false, false) => {
-                self.alerted = true;
-                Some(AlertKind::Failed)
-            }
-            (true, true) => Some(AlertKind::Recovered),
-            _ => None,
-        }
+        let alert = self.failing && !self.alerted;
+        self.alerted |= alert;
+        alert
     }
 
     pub fn close(&mut self, status: Status, now: i64, outcome: impl Into<String>) {
@@ -313,21 +304,23 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_alerts_at_once_and_rolls_back_only_at_the_end() {
+    fn the_first_failed_round_alerts_and_the_window_ends_without_rollback() {
         let mut w = Window::new(2, 1, vec![2], 0, 1800, 60);
-        assert_eq!(w.record(round(60, false)), Some(AlertKind::Failed));
-        assert_eq!(w.record(round(120, false)), None, "one alert, not one per round");
+        assert!(w.record(round(60, false)));
+        assert!(!w.record(round(120, true)));
+        assert!(!w.record(round(121, false)), "only one notice even if a check recovers and fails again");
+        assert!(!w.record(round(120, false)));
         assert_eq!(w.next(150), Next::Wait(180), "no rollback inside the window");
         assert_eq!(w.next(1800), Next::RunChecks { last: true });
         w.record(round(1800, false));
-        assert_eq!(w.next(1801), Next::RollBack(EndReason::WindowEnd));
+        assert_eq!(w.next(1801), Next::ChecksFailed);
     }
 
     #[test]
     fn checks_that_pass_again_before_the_end_keep_the_build() {
         let mut w = Window::new(2, 1, vec![2], 0, 1800, 60);
         w.record(round(60, false));
-        assert_eq!(w.record(round(120, true)), Some(AlertKind::Recovered));
+        assert!(!w.record(round(120, true)));
         w.record(round(1800, true));
         assert_eq!(w.next(1800), Next::Accept(EndReason::WindowEnd));
     }
@@ -339,7 +332,7 @@ mod tests {
         w.decision = Some(Decision::Keep);
         assert_eq!(w.next(61), Next::Accept(EndReason::Operator));
         w.decision = Some(Decision::RollBackNow);
-        assert_eq!(w.next(61), Next::RollBack(EndReason::Operator));
+        assert_eq!(w.next(61), Next::RollBack);
         w.close(Status::RolledBack, 62, "operator");
         assert_eq!(w.next(63), Next::Done);
     }

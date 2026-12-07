@@ -30,7 +30,7 @@
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -55,14 +55,14 @@
       "name": "no stored answer",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -87,14 +87,14 @@
       "name": "an unreadable answer file",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -112,21 +112,21 @@
         "refusal": "unreadable"
       },
       "files": {
-        "answer": "{\"format\":2,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":2,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer file of a newer format",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -144,21 +144,21 @@
         "refusal": "bad-signature"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"HCxVbJA8d1nM5yvsRxqaTCNWGzSN95aihn3n6QUPojm1iW8I6TEBXzoQgoq/dLWAqpro2E/pZ9pRQz9TJOkwBA==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"tplpKvs7b8CVT3IPf/dbTL4W80ckxKD8GjNsneivZMqiQ4BOY+jw4L2bi0iEhlPsXONGFok8jfanSAPHBy6ACQ==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer signed by another key",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -176,21 +176,21 @@
         "refusal": "other-node"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-b\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"okHOxZ5vtWuOufkpduJY5OciFTCNrxQuLwgVhGJMkr4C7BkNAmg9W6p4BhQtD+NpbQsakhjD0L6IMMvMYtw/BA==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-b\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"FCkrlqUpsKYZMLBcCT2jAEPaIg+0Wg42smXGBbOSOIJ1Z0R5YfpdtaPlvcCC+KbXqRBoVTuKNklV4U7Jv3tfCw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer to another node",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -208,21 +208,21 @@
         "refusal": "rebooted"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-0\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-0\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer of an earlier boot",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -240,21 +240,21 @@
         "refusal": "lower-term"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":4,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":4,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer of a lower term than seen",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -272,21 +272,21 @@
         "refusal": "names-nobody"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":null,\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"2iVDqiikUNDtt6KA1B6t7ItHGQrWwszTGKdCXy7a6/kD8oNtexy2zN1btBkWXqJZEr1yz91KNKCIF7/dSJlbCQ==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":null,\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"wOasA+e+338BHXA2KGNuKE3C/L2EE8Xe7S1eKeyhPMhZSNFXDqaq1ped454Wgb3LLv+c/7DHfcffyU1xyDFkBg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer that names nobody",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -304,21 +304,21 @@
         "refusal": "names-other"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-b\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"AFRpDx4KPxutKBd86GgiU49oqw02CL6LZLY660f4Wl3fvRek2Kihr9M68uyC7eeXM3gFP+c+1+Gg/uc1xiQoBQ==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-b\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"ys8RntwtYYRyXVhRvB1vWmRVvnwx6ZxM+u3JKG3OAjBPUjrEHlkt+FJ7YEgDdyT+OH0b++lIsbrKsux07KrVBg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an answer that names another node",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -336,21 +336,21 @@
         "refusal": null
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "primary with validity left: granted",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -368,21 +368,21 @@
         "refusal": null
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "primary at the edge: 54 s + 5 s < 59 s",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -400,21 +400,21 @@
         "refusal": "too-short"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":970000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":970000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "primary with too little validity left",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -432,21 +432,21 @@
         "refusal": "expired"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "primary whose answer expired",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -464,21 +464,21 @@
         "refusal": "promise-running"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": "{\"boot_id\":\"boot-1\",\"format\":1,\"length_ms\":60000,\"made_at_boot_ms\":990000,\"to\":\"node-b\",\"to_term\":3}"
       },
       "name": "a running promise refuses every permit",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -496,21 +496,21 @@
         "refusal": null
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": "{\"boot_id\":\"boot-1\",\"format\":1,\"length_ms\":60000,\"made_at_boot_ms\":930000,\"to\":\"node-b\",\"to_term\":3}"
       },
       "name": "an ended promise refuses nothing",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -528,21 +528,21 @@
         "refusal": "promise-other-boot"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": "{\"boot_id\":\"boot-0\",\"format\":1,\"length_ms\":60000,\"made_at_boot_ms\":999000,\"to\":\"node-b\",\"to_term\":3}"
       },
       "name": "a promise of an earlier boot",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -560,21 +560,21 @@
         "refusal": "promise-unreadable"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": "[]"
       },
       "name": "an unreadable promise",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -592,21 +592,21 @@
         "refusal": "promise-running"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": "{\"boot_id\":\"boot-1\",\"format\":1,\"length_ms\":200000,\"made_at_boot_ms\":900000,\"to\":\"node-b\",\"to_term\":3}"
       },
       "name": "a promise of this boot binds for its stored length",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -624,21 +624,21 @@
         "refusal": "expired"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": "{\"active\":true,\"answer_seq\":7,\"boot_id\":\"boot-1\",\"end_ms\":999999,\"entered_at_boot_ms\":970000,\"format\":2,\"lapsed_seq\":null,\"notice\":null,\"peers\":[{\"answered\":true,\"last_refusal\":null,\"length_ms\":60000,\"node\":\"node-b\",\"round\":1,\"sent_at_boot_ms\":999000}],\"renewals_ended\":false,\"round\":1,\"started_wall\":0,\"term\":3,\"until_boot_ms\":999000}",
         "promise": null
       },
       "name": "the outage path past its committed end",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -656,21 +656,21 @@
         "refusal": "act-too-long"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "an ordinary permit above act_max",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -688,21 +688,21 @@
         "refusal": "long-answer-pending"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "a long act on a normal answer asks for a long one",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -720,21 +720,21 @@
         "refusal": null
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":103000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"eEuGdSro4N6x6J76cFbkuS+CWFnYge6xwOro/mmGY+o52MudLxGR6TvKOVmvrSzMp7Z/vqdnMj1SfIZoklfoCg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":103000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"ulRgFm3l/fRfjAP/jTeBYGHWQ8VAZTniAdMUY/EZWYGmq6iiTl5GZq8VcjyjI5PBmj8lpxGfrK/DuIJY/8JQDQ==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "a long act on a long answer: granted",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -752,21 +752,21 @@
         "refusal": "act-too-long"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":300000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"sm0LNukVeVI0ICFhr06EPMwAJAcs8V6Y57v9hMKh0nnuucFipsgbAEtu8OTsbTqssqh6RIo/F9nQr8QsKVPGAw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":300000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"W7OstHGxeHEvzA0fT8TZrSjEBiF+9jUyZr40B+Cdc+V0N/p2slWp6svB0ktA7oNL7IMX1m9W8cvdL4Yw0zF6AQ==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "a long act above the long limit",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -784,21 +784,21 @@
         "refusal": null
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": "{\"active\":true,\"answer_seq\":7,\"boot_id\":\"boot-1\",\"end_ms\":1057000,\"entered_at_boot_ms\":970000,\"format\":2,\"lapsed_seq\":null,\"notice\":null,\"peers\":[{\"answered\":true,\"last_refusal\":null,\"length_ms\":60000,\"node\":\"node-b\",\"round\":1,\"sent_at_boot_ms\":999000}],\"renewals_ended\":false,\"round\":1,\"started_wall\":0,\"term\":3,\"until_boot_ms\":999000}",
         "promise": null
       },
       "name": "the outage path with every peer's promise: granted",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -816,21 +816,21 @@
         "refusal": "expired"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": "{\"active\":true,\"answer_seq\":7,\"boot_id\":\"boot-1\",\"end_ms\":null,\"entered_at_boot_ms\":970000,\"format\":2,\"lapsed_seq\":null,\"notice\":null,\"peers\":[{\"answered\":false,\"last_refusal\":null,\"length_ms\":0,\"node\":\"node-b\",\"round\":0,\"sent_at_boot_ms\":null}],\"renewals_ended\":false,\"round\":1,\"started_wall\":0,\"term\":3,\"until_boot_ms\":999000}",
         "promise": null
       },
       "name": "the outage path before every peer promised",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -848,21 +848,21 @@
         "refusal": "long-act-waits-for-decider"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": "{\"active\":true,\"answer_seq\":7,\"boot_id\":\"boot-1\",\"end_ms\":1057000,\"entered_at_boot_ms\":970000,\"format\":2,\"lapsed_seq\":null,\"notice\":null,\"peers\":[{\"answered\":true,\"last_refusal\":null,\"length_ms\":60000,\"node\":\"node-b\",\"round\":1,\"sent_at_boot_ms\":999000}],\"renewals_ended\":false,\"round\":1,\"started_wall\":0,\"term\":3,\"until_boot_ms\":999000}",
         "promise": null
       },
       "name": "a long act on the outage path waits for the decider",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -880,21 +880,21 @@
         "refusal": "boot-id-unknown"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":999000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": null,
         "promise": null
       },
       "name": "this machine's boot identity cannot be read",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": true,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     },
     {
@@ -912,23 +912,23 @@
         "refusal": "expired"
       },
       "files": {
-        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"test\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"8mPw7YfnLJ8uIPFajOTHMN9RQDflP6FcjGdaHK9CRneNZMiC40SQZRVnv5pxXTCioVI4qYJtENhrqFVDsAmhBw==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
+        "answer": "{\"format\":1,\"answer\":{\"body\":\"{\\\"push_receipts\\\":[],\\\"history\\\":[],\\\"observations\\\":[],\\\"to\\\":\\\"node-a\\\",\\\"seq\\\":7,\\\"instance_kind\\\":\\\"live\\\",\\\"primary\\\":\\\"node-a\\\",\\\"term\\\":3,\\\"validity_ms\\\":60000,\\\"list_version\\\":\\\"v1\\\",\\\"nodes\\\":[{\\\"name\\\":\\\"node-a\\\",\\\"public_key\\\":\\\"a\\\"},{\\\"name\\\":\\\"node-b\\\",\\\"public_key\\\":\\\"b\\\"}],\\\"as_of_wall\\\":0,\\\"note\\\":null}\",\"sig\":\"BSIWCht8Tvg9U5MXiYpqI3V9XWIg7K4wmXH707AFm9rJWgn/JJAsRV51JAN7XfMRkA1qI22/gO7UiZEdq7ThDg==\"},\"sent_at_boot_ms\":939000,\"boot_id\":\"boot-1\",\"sent_at_wall\":0,\"received_at_wall\":0,\"highest_term\":3,\"named_since_boot_ms\":null}",
         "outage": "{\"active\":true,\"answer_seq\":7,\"boot_id\":\"boot-1\",\"end_ms\":1057000,\"entered_at_boot_ms\":970000,\"format\":2,\"lapsed_seq\":null,\"notice\":null,\"peers\":[{\"answered\":true,\"last_refusal\":null,\"length_ms\":60000,\"node\":\"node-b\",\"round\":1,\"sent_at_boot_ms\":999000}],\"renewals_ended\":false,\"round\":1,\"started_wall\":0,\"term\":3,\"until_boot_ms\":999000}",
         "promise": null
       },
       "name": "the outage path turned off",
       "settings": {
         "act_max": "40s",
-        "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM=",
+        "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs=",
         "enabled": true,
         "node": "node-a",
         "outage_path": false,
         "promise_for": "60s",
         "promise_grace": "2s",
         "send_margin": "5s",
-        "test": true
+        "test": false
       }
     }
   ],
-  "decider_key": "IWc2x054jmNylZTL9eK9yniB0rD8GKw/B3XgN6RjMJM="
+  "decider_key": "6uLU4ZFgDnpBFYluHsblEdu7R0+2zdr9Lkr4baNGZVs="
 }

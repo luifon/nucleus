@@ -144,7 +144,11 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        Self::parse(&text)
+        let config = Self::parse(&text)?;
+        if config.instance != InstanceKind::Live {
+            return Err("test-copy decider mode was removed".into());
+        }
+        Ok(config)
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {
@@ -235,6 +239,9 @@ impl Config {
         }
         let mut problem_clear_hold = std::collections::BTreeMap::new();
         for (kind, value) in &raw.problem_clear_hold {
+            if kind == "approvals" {
+                continue;
+            }
             if !crate::push::PROBLEM_KINDS.contains(&kind.as_str()) {
                 return Err(format!("problem_clear_hold: unknown kind {kind:?}"));
             }

@@ -3,7 +3,7 @@
 // not unlocked (HTTP 401), the page shows the existing unlock step
 // (OperatorConfirm, in UnlockPanel) and, after the unlock, sends the action
 // once more. Cancelling the unlock step gives the action's original error.
-// An unlock lasts [approvals.dashboard] unlock_minutes (default 15); this
+// An unlock lasts [operator_auth] unlock_minutes (default 15); this
 // module does not change it.
 
 type Listener = (open: boolean) => void;

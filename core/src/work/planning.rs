@@ -267,14 +267,9 @@ pub fn new_items(plan: &Plan) -> Vec<NewItem<'_>> {
 
 /// The auto-start rule (ruling Q5): a plan with one item, level simple,
 /// result mode draft_pr, and none of the risk criteria ([`risk_reasons`])
-/// is approved by code, when every provider the table may choose for each
-/// item's level is a main vendor (review C2-07: an item's level is the
-/// lead's proposal from the text it read, so code does not start a
-/// non-main-vendor provider without the operator). Every other plan waits
-/// for the operator; a merge plan never starts by itself.
-pub fn approved_by_code(plan: &Plan, min_confidence: f64, table: &crate::models::ModelsConfig) -> bool {
-    plan.items.iter().all(|i| crate::models::level_on_main_vendors(table, &i.level))
-        && plan.result_mode == ResultMode::DraftPr
+/// is approved by code. Every other plan waits for the operator.
+pub fn approved_by_code(plan: &Plan, min_confidence: f64) -> bool {
+    plan.result_mode == ResultMode::DraftPr
         && plan.items.len() == 1
         && plan.items[0].level == "simple"
         && risk_reasons(&plan.criteria.as_criteria(), min_confidence).is_empty()

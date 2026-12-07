@@ -27,8 +27,6 @@ import {
   type SpawnOptions,
   type StartOptions,
 } from "./claude_session.js";
-import { sandboxSettings } from "./sandbox.js";
-import { sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import {
   StartError,
   assess,
@@ -326,11 +324,10 @@ function previousArgs(opts: SpawnOptions, sessionId: string, resuming: boolean, 
   if (modelOverride) args.push("--model", modelOverride);
   if (opts.permissionMode) args.push("--permission-mode", opts.permissionMode);
   if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
-  args.push("--settings", sandboxSettings(opts.workspaceRoot, opts.sandboxProfile ?? "agentic"));
   for (const d of addDirsWithPrivateSkills(opts.workspaceRoot, opts.addDirs)) args.push("--add-dir", d);
-  const disallowed = sessionDenyRules(opts.disallowedTools, opts.workspaceRoot);
+  const disallowed = opts.disallowedTools ?? [];
   if (disallowed.length) args.push("--disallowed-tools", disallowed.join(" "));
-  const allowed = sessionAllowedTools(opts.allowedTools, sessionTestRoot(opts.workspaceRoot) !== null);
+  const allowed = opts.allowedTools ?? [];
   if (allowed.length) args.push("--allowed-tools", allowed.join(" "));
   return args;
 }
@@ -372,7 +369,6 @@ test("runner: a live session's arguments, environment and tmux new-window are by
     agentLabel: "whatsapp",
     env: { CLAUDE_CONFIG_DIR: "/home/u/.claude-work", NUCLEUS_TASK_SCOPE: "s" },
     sessionKind: "chat",
-    sandboxProfile: "agentic",
   };
   const cases: SpawnOptions[] = [base, full, { ...full, sessionKind: undefined, env: { NUCLEUS_SESSION: "job" } }, { ...full, addDirs: [path.join(root, ".nucleus")] }];
   for (const [i, c] of cases.entries()) {

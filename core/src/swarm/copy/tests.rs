@@ -345,7 +345,7 @@ fn mistaken_enablement_keeps_the_origin_serving_only_without_a_known_holder() {
     assert!(crate::swarm::role::shared_writes_with(ws, &l).is_err());
     store(ws, &kd, "node-a", None, 0, &both, vec![report("node-b", 9, false, Some(CopyState::Missing))]);
     assert!(before_genesis(ws, &l, &SystemClock));
-    let mut check = crate::instance::Report { test: false, actions: vec![], paths: vec![], states: vec![], warnings: vec![] };
+    let mut check = crate::instance::Report { paths: vec![], states: vec![], warnings: vec![] };
     crate::instance::add_copy_state(&mut check, ws);
     assert!(!check.passes());
     assert!(check.render().contains(BEFORE_GENESIS));

@@ -207,11 +207,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             tz: reminders::store::nucleus_tz(),
             alerts: Alerts::from_config(&cfg),
         };
-        let job = Job::new(&cfg, ws.clone(), ctx, settings.instance.test);
+        let job = Job::new(&cfg, ws.clone(), ctx);
         return run_scheduled(&ws, &cfg, job, &sched, Utc::now()).await;
     }
 
-    let job = Job::new(&cfg, ws.clone(), ctx, settings.instance.test)?;
+    let job = Job::new(&cfg, ws.clone(), ctx)?;
     match cli.cmd {
         Cmd::Run { check, .. } => {
             let _lock = job.lock()?.ok_or_else(|| anyhow!("another backup run holds {LOCK_FILE}"))?;
@@ -264,14 +264,7 @@ fn exit_code(code: Option<i32>) -> Result<()> {
 
 fn expand_context(settings: &Settings, ws: &Path) -> Result<ExpandContext> {
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
-    // ADR-049 package 2 fix round, P2-05: a test instance's Claude entries
-    // (`{claude_project}`, `~/.claude/...`) are its own folder's, never the
-    // OS user's; the live instance's are `~/.claude` as before.
-    let claude_home = if settings.instance.test {
-        ws.join(nucleus_core::instance::CLAUDE_CONFIG_DIR_NAME)
-    } else {
-        home.join(".claude")
-    };
+    let claude_home = home.join(".claude");
     Ok(ExpandContext {
         claude_project: claude_home
             .join("projects")
@@ -302,9 +295,9 @@ struct Job {
 }
 
 impl Job {
-    fn new(cfg: &BackupConfig, ws: PathBuf, ctx: ExpandContext, test_instance: bool) -> Result<Self> {
+    fn new(cfg: &BackupConfig, ws: PathBuf, ctx: ExpandContext) -> Result<Self> {
         let repository = cfg.repository.clone().context("NUCLEUS_BACKUP_REPOSITORY is not set (.env)")?;
-        let policy = guard::policy_for(test_instance, &ws, &repository, cfg.hdd_uuid.as_deref())?;
+        let policy = guard::policy_for(cfg.hdd_uuid.as_deref())?;
         let repo = guard::parse_repo(&repository)?;
         let mut restic = Restic::new(
             &cfg.restic_bin,
@@ -1052,18 +1045,13 @@ mod tests {
     const UTC: Tz = chrono_tz::UTC;
 
     #[tokio::test]
-    async fn f15_disabled_backup_alerts_stay_disabled_with_swarm_on() {
-        let ws=tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("nucleus.toml"),"[swarm]\nenabled=true\n[instance]\ntest=true\n").unwrap();
-        let mut a=alerts();a.enabled=false;
-        assert!(!notify(ws.path(),&a,"backup:failure","must not send").await.unwrap());
+    async fn disabled_backup_alerts_do_not_send() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut alerts = alerts();
+        alerts.enabled = false;
+        assert!(!notify(ws.path(), &alerts, "backup:failure", "must not send").await.unwrap());
+        assert!(queued(ws.path()).await.is_empty());
         assert!(!ws.path().join("memory/swarm/operator-alerts.json").exists());
-        nucleus_core::swarm::notices::record_local(ws.path(),nucleus_core::swarm::wire::AlertKind::Backup,true).unwrap();
-        let now=Utc.with_ymd_and_hms(2026,11,3,5,30,0).unwrap();
-        let failed=RunReport{failures:vec![Failure::Guard{reason:"test failure".into()}],..Default::default()};
-        assert!(finish_scheduled(ws.path(),&a,now,&failed,now).await.is_err());
-        let alerts:serde_json::Value=serde_json::from_slice(&std::fs::read(ws.path().join("memory/swarm/operator-alerts.json")).unwrap()).unwrap();
-        assert_eq!(alerts,serde_json::json!([]));
     }
 
     fn cfg() -> BackupConfig {
@@ -1191,7 +1179,7 @@ mod tests {
         let ws = t.path();
         let mut c = cfg();
         c.repository = Some("sftp:backup-host:/srv/backups/r".into());
-        let job = Job::new(&c, ws.to_path_buf(), ctx(ws), false);
+        let job = Job::new(&c, ws.to_path_buf(), ctx(ws));
         assert!(job.is_err());
         let sched = Schedule { tz: UTC, alerts: alerts() };
         let now = Utc.with_ymd_and_hms(2026, 11, 3, 5, 31, 0).unwrap();

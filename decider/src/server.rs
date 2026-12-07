@@ -406,41 +406,6 @@ impl Decider {
             next.held_validity_ms = Some(validity.max(reach).as_millis() as u64);
             next.held_grace_ms = Some(self.cfg.timing.grace.as_millis() as u64);
         }
-        // Snapshot only on a genuine promotion, before replacing the former
-        // primary's report. A later report cannot create or change this loss.
-        if d.changes.iter().any(|c| {
-            matches!(
-                c,
-                wire::Change::Takeover | wire::Change::Return | wire::Change::NotAllowed
-            )
-        }) {
-            if let (Some(previous), Some(primary)) = (&current.primary, &d.names) {
-                if previous != primary {
-                    let prior = if &r.node == previous {
-                        Some(&r)
-                    } else {
-                        current
-                            .observations
-                            .iter()
-                            .find(|o| &o.report.node == previous)
-                            .map(|o| &o.report)
-                    };
-                    let pending = prior.and_then(|r| {
-                        (!r.operator.approval_count_error).then_some(r.operator.pending_approvals)
-                    });
-                    // A different promotion is a different cause, even
-                    // inside another episode's clear hold (specific F2 rule).
-                    next.notice_problems
-                        .retain(|p| !(p.node == *primary && p.kind == "approvals"));
-                    next.approval_review = Some(wire::ApprovalReview {
-                        term: next.term,
-                        primary: primary.clone(),
-                        previous: previous.clone(),
-                        pending,
-                    });
-                }
-            }
-        }
         crate::push::observe(&mut next, &r, wall, &self.cfg);
         // A3: stored and flushed before the answer is sent.
         if let Err(e) = state::store(&self.cfg.state_file, &next) {

@@ -73,37 +73,6 @@ pub struct Pending {
     pub confirm_always: bool,
 }
 
-/// One open approval request in the list of pending decisions (ADR-040
-/// §4), built by code from the approval store: the request number, the
-/// code-written line (agent and kind of action, never a recipient, a
-/// subject, a body or a command) and the action hash a decision binds to.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ApprovalPending {
-    pub request: i64,
-    pub agent: String,
-    /// [`crate::approvals::ActionIdentity::what`].
-    pub what: String,
-    pub action_hash: String,
-    /// Allowed only on the dashboard or in the terminal (review N2).
-    pub dashboard_only: bool,
-}
-
-/// The line the interpreter reads for one open approval request.
-pub fn approval_line(t: &crate::config::ApprovalTexts, a: &ApprovalPending) -> String {
-    super::fill_once(&t.pending_line, &[("n", &a.request.to_string()), ("agent", &a.agent), ("what", &a.what)])
-}
-
-/// The option lines for the open approval requests.
-pub fn approval_options(t: &crate::config::ApprovalTexts, approvals: &[ApprovalPending]) -> Vec<String> {
-    let mut out = Vec::new();
-    for a in approvals {
-        let n = a.request.to_string();
-        out.push(format!("- {}", super::fill_once(&t.option_allow, &[("n", &n)])));
-        out.push(format!("- {}", super::fill_once(&t.option_deny, &[("n", &n)])));
-    }
-    out
-}
-
 /// True when `text` names request `n` itself (`#n` or the bare number as a
 /// word): the operator did not leave the request to inference.
 pub fn names_number(text: &str, n: i64) -> bool {
@@ -296,19 +265,15 @@ pub fn pending_line(p: &Pending) -> String {
 /// The interpreter's instructions (the session's appended system prompt).
 pub const SYSTEM_PROMPT: &str = "\
 You classify one message that the operator of Nucleus wrote, on WhatsApp or on the dashboard, about \
-the items of its issue pipeline and the approval requests of its sessions. You have no tools and you do nothing else. \
-Each prompt gives you the message (between data markers), where it came from, the items and approval requests that \
+the items of its issue pipeline. You have no tools and you do nothing else. \
+Each prompt gives you the message (between data markers), where it came from, the items that \
 wait for a decision with the decisions each allows, and sometimes a yes/no question Nucleus asked the operator.
 
 Answer with exactly one JSON object and nothing else, with these keys:
 {\"kind\": \"decision\" | \"discussion\" | \"unclear\" | \"confirm\" | \"decline\", \"item\": <item number or null>, \
-\"request\": <approval request number or null>, \
-\"decision\": \"approve_plan\" | \"release\" | \"cancel\" | \"allow\" | \"deny\" | null, \"question\": <short question or null>}
+\"decision\": \"approve_plan\" | \"release\" | \"cancel\" | null, \"question\": <short question or null>}
 
-Items and approval requests are numbered separately. approve_plan, release and cancel are decisions about an item: set \
-item, and request is null. allow and deny are decisions about an approval request: set request, and item is null \
-(\"allow #3\", \"ok, let it send\", \"deny 3\", \"no, don't push\"). When the message does not say which request and exactly one \
-approval request is listed, use that request.
+Name the item and choose approve_plan, release or cancel for a decision.
 
 - decision: the operator clearly asks for one of the allowed decisions of one listed item. Set item and \
 decision. When he names a plan version that is not the version in the list, answer unclear. Short commands count (\"approve\", \"#4 approve\", \"go ahead\", \"looks good, ship it\", \
@@ -347,8 +312,6 @@ pub fn render_prompt(r: &Request) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reading {
     Decision { run: i64, decision: Decision },
-    /// Allow or deny approval request `request` (ADR-040).
-    Approval { request: i64, allow: bool },
     Discussion { run: Option<i64> },
     Unclear { question: Option<String> },
     Confirm,
@@ -363,9 +326,6 @@ struct Raw {
     /// its prompt describes, which this rename does not change.
     #[serde(rename = "item")]
     run: Option<i64>,
-    /// Absent in answers that predate approvals; the same as null.
-    #[serde(default)]
-    request: Option<i64>,
     decision: Option<String>,
     question: Option<String>,
 }
@@ -387,28 +347,14 @@ fn strict(text: &str) -> Result<Reading> {
     if raw.run.is_some() && run.is_none() {
         bail!("item must be a positive number");
     }
-    let request = raw.request.filter(|n| *n > 0);
-    if raw.request.is_some() && request.is_none() {
-        bail!("request must be a positive number");
-    }
-    // allow / deny are approval decisions; the rest are run decisions.
-    let approval = match raw.decision.as_deref() {
-        Some("allow") => Some(true),
-        Some("deny") => Some(false),
-        _ => None,
-    };
     let decision = match raw.decision.as_deref() {
-        None | Some("allow") | Some("deny") => None,
+        None => None,
         Some(d) => Some(Decision::parse(d).ok_or_else(|| anyhow::anyhow!("unknown decision {d:?}"))?),
     };
-    if raw.kind != "decision" && (approval.is_some() || request.is_some()) {
-        bail!("only a decision names an approval request");
-    }
     Ok(match raw.kind.as_str() {
-        "decision" => match (run, request, decision, approval, raw.question) {
-            (Some(run), None, Some(decision), None, None) => Reading::Decision { run, decision },
-            (None, Some(request), None, Some(allow), None) => Reading::Approval { request, allow },
-            _ => bail!("a decision names an item and an item decision, or a request and allow/deny, and asks nothing"),
+        "decision" => match (run, decision, raw.question) {
+            (Some(run), Some(decision), None) => Reading::Decision { run, decision },
+            _ => bail!("a decision names an item and chooses a decision without asking a question"),
         },
         "discussion" if decision.is_none() => Reading::Discussion { run },
         "unclear" if decision.is_none() => Reading::Unclear { question: raw.question },
@@ -561,37 +507,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn approval_readings_follow_the_schema() {
-        let d = |s: &str| parse_reading(s);
-        assert_eq!(
-            d(r#"{"kind":"decision","item":null,"request":3,"decision":"allow","question":null}"#),
-            Reading::Approval { request: 3, allow: true }
-        );
-        assert_eq!(
-            d(r#"{"kind":"decision","item":null,"request":3,"decision":"deny","question":null}"#),
-            Reading::Approval { request: 3, allow: false }
-        );
-        // The four-key answer of run decisions stays valid.
-        assert_eq!(
-            d(r#"{"kind":"decision","item":4,"request":null,"decision":"cancel","question":null}"#),
-            Reading::Decision { run: 4, decision: Decision::Cancel }
-        );
-        let unclear = Reading::Unclear { question: None };
-        for bad in [
-            // allow/deny need a request and no run; run decisions need a run and no request.
-            r#"{"kind":"decision","item":3,"request":null,"decision":"allow","question":null}"#,
-            r#"{"kind":"decision","item":null,"request":null,"decision":"allow","question":null}"#,
-            r#"{"kind":"decision","item":3,"request":3,"decision":"allow","question":null}"#,
-            r#"{"kind":"decision","item":null,"request":3,"decision":"cancel","question":null}"#,
-            r#"{"kind":"decision","item":null,"request":-3,"decision":"allow","question":null}"#,
-            r#"{"kind":"decision","item":null,"request":3,"decision":"allow","question":"sure?"}"#,
-            r#"{"kind":"discussion","item":null,"request":3,"decision":null,"question":null}"#,
-            r#"{"kind":"confirm","item":null,"request":null,"decision":"allow","question":null}"#,
-        ] {
-            assert_eq!(d(bad), unclear, "{bad}");
-        }
-    }
 
     #[test]
     fn a_request_number_is_named_only_as_a_word() {

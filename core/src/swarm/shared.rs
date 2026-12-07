@@ -57,15 +57,12 @@ pub const STORES: &[Store] = &[
     shared("memory/models.db"),
     shared("memory/news.db"),
     shared("memory/reminders.db"),
-    shared("memory/services.db"),
     shared("memory/skill_learner.db"),
     shared("memory/tasks.db"),
     shared("memory/vault_check.db"),
     shared("memory/whatsapp.db"),
     shared("memory/work.db"),
     // Per machine.
-    machine("memory/approvals.db", "its rows carry MACs under this machine's approvals key (ruling D-S5.3)"),
-    machine("memory/reminder-commands.db", "its rows carry MACs under this machine's approvals key (ruling D-S5.3)"),
     machine("memory/backup_offsite.db", "this machine's own off-site backup observations"),
     machine("memory/broker_waits.db", "the login broker runs on each machine (ADR-045)"),
     machine("memory/machine_state.db", "this machine's job watermarks (backup, vault sync)"),
@@ -161,10 +158,9 @@ mod tests {
     #[test]
     fn kinds_and_names() {
         assert_eq!(kind_of(Path::new("/x/memory/reminders.db")), Some(Kind::Shared));
-        assert!(matches!(kind_of(Path::new("/x/memory/approvals.db")), Some(Kind::Machine(_))));
         assert_eq!(kind_of(Path::new("/x/other/reminders.db")), None);
         assert_eq!(shared_name("tasks.db"), Some("tasks.db"));
-        assert_eq!(shared_name("approvals.db"), None);
+        assert_eq!(shared_name("backup_offsite.db"), None);
         assert_eq!(shared_name("../tasks.db"), None);
     }
 }

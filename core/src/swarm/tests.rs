@@ -643,7 +643,7 @@ async fn a_joining_node_without_a_copy_starts_takes_its_clones_and_becomes_eligi
     std::fs::write(f.ws.path().join(super::BEATS_DIR).join("generations"), (f.clock.wall_ms() - 10_000).to_string()).unwrap();
     let _ = std::fs::remove_file(f.ws.path().join(super::copy::COPY_FILE));
     // It may start.
-    let mut check = crate::instance::report(&crate::instance::tests::passing(f.ws.path()));
+    let mut check = crate::instance::Report { paths: vec![], states: vec![], warnings: vec![] };
     crate::instance::add_copy_state(&mut check, f.ws.path());
     assert!(check.passes(), "{}", check.render());
     assert!(check.render().contains("waiting") && !check.render().contains("REFUSED"), "{}", check.render());
@@ -668,22 +668,9 @@ async fn a_joining_node_without_a_copy_starts_takes_its_clones_and_becomes_eligi
     r.round(true).await.unwrap();
     let sent = cap.0.lock().unwrap().clone();
     assert!(sent[1].state.working && sent[1].state.copy == Some(wire::CopyState::Confirmed), "{:?}", sent[1].state);
-    let mut check = crate::instance::report(&crate::instance::tests::passing(f.ws.path()));
+    let mut check = crate::instance::Report { paths: vec![], states: vec![], warnings: vec![] };
     crate::instance::add_copy_state(&mut check, f.ws.path());
     assert!(check.passes() && check.render().contains("copy: confirmed (clone from node-b, term 3"), "{}", check.render());
-}
-
-/// The test instance's decider URL comes only from its own .env.
-#[test]
-fn a_test_instance_reports_only_to_the_decider_its_env_names() {
-    let d = tempfile::tempdir().unwrap();
-    assert!(report::decider_url(d.path(), true).is_err());
-    std::fs::write(d.path().join(".env"), "NUCLEUS_DECIDER_URL=http://127.0.0.1:7390\n").unwrap();
-    assert_eq!(report::decider_url(d.path(), true).unwrap(), "http://127.0.0.1:7390");
-    std::fs::write(d.path().join(".env"), "NUCLEUS_DECIDER_URL=ftp://x.example.invalid\n").unwrap();
-    assert!(report::decider_url(d.path(), true).is_err());
-    std::fs::write(d.path().join(".env"), "NUCLEUS_DECIDER_URL=http://decider.example.invalid\n").unwrap();
-    assert!(report::decider_url(d.path(), false).is_err(), "a live instance needs https");
 }
 
 /// The status output: code-owned lines.
@@ -809,21 +796,6 @@ async fn two_reporters_and_the_decider_agree() {
     })
     .await
     .expect("time limit");
-}
-
-/// The instance row "Decider": off with [swarm] off; a test instance with
-/// the switch on needs the test decider of its own .env (ON refuses it).
-#[test]
-fn the_instance_row_names_the_decider() {
-    use crate::instance::{report as instance_report, Inputs, State};
-    let row = |i: &Inputs| instance_report(i).actions.into_iter().find(|a| a.name == "Decider").unwrap();
-    let mut i = Inputs { test: true, ..Inputs::default() };
-    assert_eq!(row(&i).state, State::Off);
-    i.swarm_enabled = true;
-    i.decider_url = Err("NUCLEUS_DECIDER_URL is not set in this test instance's .env".into());
-    assert_eq!(row(&i).state, State::On);
-    i.decider_url = Ok("http://127.0.0.1:7390".into());
-    assert_eq!(row(&i).state, State::Scratch);
 }
 
 /// The example's [swarm] parses, is off and has the plan's values.
@@ -1035,7 +1007,7 @@ async fn s4_each_database_kind_on_a_worker_and_a_primary() {
         let ws = f.ws.path();
         store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
         let shared = ws.join("memory/reminders.db");
-        let machine = ws.join("memory/approvals.db");
+        let machine = ws.join("memory/backup_offsite.db");
         // Primary: both writable.
         let pool = crate::db::open(&shared).await.unwrap();
         sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.unwrap();
@@ -1138,7 +1110,7 @@ fn s5_the_receiver_refuses_each_case() {
     store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 2, InstanceKind::Test), &f.clock, 4, Some(3));
     assert_eq!(c("tasks.db", "node-b", 4), Ok("tasks.db"));
     assert_eq!(c("tasks.db", "node-b", 9), Ok("tasks.db"), "a higher term is not refused");
-    assert_eq!(c("approvals.db", "node-b", 4), Err(R::NotShared));
+    assert_eq!(c("backup_offsite.db", "node-b", 4), Err(R::NotShared));
     assert_eq!(c("../tasks.db", "node-b", 4), Err(R::NotShared));
     assert_eq!(c("tasks.db", "node-c", 4), Err(R::NotThePrimary { sender: "node-c".into(), primary: Some("node-b".into()) }));
     // A receiver that gets a lower term than the highest it has seen.
@@ -1565,7 +1537,6 @@ mod s4b {
                             scope: None,
                             worker: None,
                             session_id: None,
-                            automation: None,
                             node: None,
                             forwarded: s,
                         })
@@ -2000,7 +1971,6 @@ mod s4b {
             ("skills", crate::cmd::skills::command_tree()),
             ("agents", crate::cmd::agents::command_tree()),
             ("events", crate::cmd::events::command_tree()),
-            ("services", crate::cmd::services::command_tree()),
             ("models", crate::cmd::models::command_tree()),
         ];
         for (family, tree) in trees {
@@ -2291,7 +2261,6 @@ mod s6 {
             &["models", "check"],
             &["news-fetcher"],
             &["reminders", "due"],
-            &["services", "check"],
             &["skill-gap-learner", "learn"],
             &["vault-check", "--scheduled"],
             &["work", "tick"],
@@ -2345,7 +2314,7 @@ fn the_swarm_is_refused_on_a_live_instance_until_the_takeover_half_is_complete()
     let e = crate::config::load_swarm(d.path()).unwrap_err().to_string();
     assert!(e.contains("refused on a live instance"), "{e}");
     std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n").unwrap();
-    assert!(crate::config::load_swarm(d.path()).unwrap().0.enabled);
+    assert!(crate::config::load_swarm(d.path()).is_err());
     std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
     assert!(crate::config::load_swarm(d.path()).is_ok(), "off: no refusal");
 }
@@ -2361,17 +2330,6 @@ async fn f7_a_broken_notice_input_never_stops_the_report_round() {
     assert!(role::load(f.ws.path()).unwrap().is_some(),"the new answer repairs the old answer");
 }
 
-#[tokio::test]
-async fn f7_an_approvals_read_error_is_unknown_and_does_not_stop_the_report() {
-    let f=fx();let d=fake(&f);
-    std::fs::create_dir_all(f.ws.path().join("memory")).unwrap();
-    crate::approvals::epoch::current(f.ws.path()).unwrap();
-    std::fs::write(f.ws.path().join(crate::approvals::APPROVALS_DB_PATH),"broken sqlite").unwrap();
-    assert!(matches!(reporter(&f,&d).round(true).await.unwrap(),Round::Stored{..}));
-    let status=super::notices::local_status(f.ws.path(),&f.local,&wire::NodeState{working:true,may_be_primary:true,why:vec![],copy:None}).await.unwrap();
-    assert!(status.approval_count_error);
-    assert!(super::notices::input_error_count("approvals-count")>0);
-}
 
 #[test]
 fn f1_decider_outage_recurrences_keep_the_key_until_the_clear_hold() {

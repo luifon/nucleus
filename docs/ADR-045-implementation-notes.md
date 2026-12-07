@@ -1,5 +1,11 @@
 # ADR-045 implementation notes
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 
 These changes build [ADR-045](ADR-045-browser-logins-through-the-secret-store.md):

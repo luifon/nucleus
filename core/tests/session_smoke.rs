@@ -37,6 +37,7 @@ async fn spawn_ask_close_round_trip() {
             local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
+        code_writes: false,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,
@@ -54,7 +55,6 @@ async fn spawn_ask_close_round_trip() {
         env: vec![],
         state_root: None,
         no_tools: false,
-        sandbox: None,
         trust_folder: None,
     })
     .await

@@ -32,10 +32,7 @@ pub struct Settings {
     pub generations: GenerationsConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
-    pub approvals: ApprovalsConfig,
-    /// Checked session output (ADR-044): how far back statements are
-    /// checked, the action list's size, the note texts.
-    pub checked_output: CheckedOutputConfig,
+    pub operator_auth: OperatorAuthConfig,
     pub agents: AgentsConfig,
     pub needs_you: NeedsYouConfig,
     pub home: crate::home::HomeConfig,
@@ -45,9 +42,6 @@ pub struct Settings {
     /// ADR-047 §5 vault sync; off by default, and on only together with
     /// `[nodes] enabled`.
     pub vault_sync: VaultSyncConfig,
-    /// `[instance]`: whether this is a test instance (ADR-049 §6 step 2,
-    /// `crate::instance`). Off by default.
-    pub instance: crate::instance::InstanceConfig,
     /// `[swarm]`: the takeover half's reporter and permit (ADR-049 S2). Off
     /// by default.
     pub swarm: SwarmConfig,
@@ -76,11 +70,6 @@ pub struct ClaudeConfig {
     pub binary: String,
     pub permission_mode: String,
     pub disallowed_tools: Vec<String>,
-    /// The write sandbox (ADR-041 layer 2), from `[sandbox]`: every
-    /// profile a session is spawned with renders its `--settings` from it.
-    /// Filled by [`Settings::load`]; the default is off, without lists.
-    #[serde(skip)]
-    pub sandbox: std::sync::Arc<crate::sandbox::Sandbox>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,7 +224,7 @@ pub struct SkillLearnerConfig {
     pub promotions_per_night: u32,
     // The nightly WhatsApp notice (`notify`, `[skill_learner.texts]`) was
     // removed by ADR-046: pending suggestions are reported in the daily
-    // "what needs you" message. Serde ignores the old keys, so a
+    // "Blocked" message. Serde ignores the old keys, so a
     // nucleus.toml that still sets them loads.
 }
 
@@ -811,73 +800,41 @@ fn default_rehearse_max_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
-/// `[approvals]` of `<workspace_root>/nucleus.toml` alone, with the sealed
-/// values over it (ADR-040 review H3), for commands that must work when the
-/// rest of the settings do not load (`nucleus rollback`, ADR-043 review M3).
-/// A missing or unreadable file gives the defaults (approvals on). The
-/// operator addresses are not read: the callers decide deletes only.
-pub fn load_approvals(workspace_root: &Path) -> ApprovalsConfig {
+/// Read dashboard operator authentication without loading unrelated settings.
+pub fn load_operator_auth(workspace_root: &Path) -> Result<OperatorAuthConfig> {
     #[derive(Deserialize)]
     struct Partial {
         #[serde(default)]
-        approvals: Option<ApprovalsConfig>,
-    }
-    let mut cfg = std::fs::read_to_string(workspace_root.join("nucleus.toml"))
-        .ok()
-        .and_then(|t| toml::from_str::<Partial>(&t).ok())
-        .and_then(|p| p.approvals)
-        .unwrap_or_default();
-    apply_approval_scope(workspace_root, &mut cfg);
-    cfg
-}
-
-/// `[approvals]` from `<workspace_root>/nucleus.toml`, read on its own and
-/// strictly: a missing file or table gives the defaults, a file that cannot
-/// be read or parsed is an error (where [`load_approvals`] falls back to the
-/// defaults). The seal overlay is applied. The ADR-045 logins dashboard and
-/// the TOTP commands use it: the logins dashboard's nucleus.toml holds only
-/// `[approvals]`, so the full settings do not load there.
-pub fn load_approvals_strict(workspace_root: &Path) -> Result<ApprovalsConfig> {
-    #[derive(Deserialize)]
-    struct Partial {
-        #[serde(default)]
-        approvals: Option<ApprovalsConfig>,
+        operator_auth: OperatorAuthConfig,
+        approvals: Option<toml::Value>,
     }
     let path = workspace_root.join("nucleus.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let mut cfg = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let settings: Partial = toml::from_str(&text)
+                .with_context(|| format!("reading {}", path.display()))?;
+            warn_removed_dashboard_auth(settings.approvals.as_ref());
+            settings.operator_auth
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OperatorAuthConfig::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut cfg = toml::from_str::<Partial>(&text)
-        .with_context(|| format!("reading [approvals] of {}", path.display()))?
-        .approvals
-        .unwrap_or_default();
-    apply_approval_scope(workspace_root, &mut cfg);
+    configure_operator_auth(workspace_root, &mut cfg);
     Ok(cfg)
 }
 
-fn apply_approval_scope(workspace: &Path, cfg: &mut ApprovalsConfig) {
-    crate::approvals::seal::overlay_for(workspace, cfg);
-    let workspace = std::path::absolute(workspace).unwrap_or_else(|_| workspace.to_owned());
-    if let Some(dir) = crate::instance::claude_config_dir(&workspace, None) {
-        let root = dir.parent().unwrap_or(&workspace);
-        for (path, default) in [
-            (&mut cfg.dashboard.totp_secret_file, "operator-totp"),
-            (&mut cfg.dashboard.passkey_file, "operator-passkeys"),
-        ] {
-            let requested = Path::new(path);
-            if !crate::instance::inside(root, requested) {
-                let fallback = dir.join("approvals").join(default);
-                *path = if crate::instance::inside(root, &fallback) {
-                    fallback.to_string_lossy().into_owned()
-                } else {
-                    // A redirected configuration directory is unusable.
-                    String::new()
-                };
-            }
-        }
+fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
+    if approvals.and_then(|v| v.get("dashboard")).and_then(toml::Value::as_table)
+        .is_some_and(|dashboard| !dashboard.is_empty())
+    {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| eprintln!("warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth] in nucleus.toml"));
     }
+}
+
+fn configure_operator_auth(workspace_root: &Path, cfg: &mut OperatorAuthConfig) {
+    crate::operator_auth::passkey::fill_from_public_url(cfg, public_url_of(workspace_root).as_deref());
+
 }
 
 /// F-S (after the third upgrade): `T` from the TOML `text` (or from its
@@ -993,7 +950,7 @@ fn default_vault_exclude() -> Vec<String> {
     ]
 }
 
-/// ADR-046 "what needs you": when the daily WhatsApp message is due. All
+/// ADR-046 "Blocked": when the daily WhatsApp message is due. All
 /// defaulted, so a nucleus.toml without a `[needs_you]` table loads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -1036,7 +993,7 @@ impl NeedsYouConfig {
             bail!("[needs_you] days is empty while daily = true: list the days (mon … sun) or set daily = false");
         }
         for (name, text) in
-            [("header", &self.texts.header), ("continued", &self.texts.continued), ("unreadable", &self.texts.unreadable)]
+            [("header", &self.texts.header), ("continued", &self.texts.continued)]
         {
             let n = text.chars().count();
             if n > NEEDS_YOU_TEXT_MAX {
@@ -1057,16 +1014,13 @@ pub struct NeedsYouTexts {
     pub header: String,
     /// The first line of each further message of a split list.
     pub continued: String,
-    /// A line for a source that could not be read (`{source}`).
-    pub unreadable: String,
 }
 
 impl Default for NeedsYouTexts {
     fn default() -> Self {
         Self {
-            header: "📋 What needs you ({count}):".into(),
-            continued: "📋 What needs you (continued):".into(),
-            unreadable: "⚠️ Could not read {source}; check the dashboard.".into(),
+            header: "📋 Blocked ({count}):".into(),
+            continued: "📋 Blocked (continued):".into(),
         }
     }
 }
@@ -1433,13 +1387,7 @@ pub struct TaskTexts {
     /// (empty when `NUCLEUS_PUBLIC_URL` is unset). It never carries result
     /// text.
     pub result_notice: String,
-    /// ADR-044: the last note line of a delivered result when its checks
-    /// do not all fit the message. `{n}` is how many were left out, `{id}`
-    /// the short task id; `nucleus tasks output` prints them all.
-    pub notes_more: String,
-    /// ADR-044: the last stored note line when a result had more checks
-    /// than are kept. `{n}` is how many were dropped.
-    pub notes_dropped: String,
+
 }
 
 impl Default for TaskTexts {
@@ -1456,8 +1404,6 @@ impl Default for TaskTexts {
             result_notice: "{status}\nThe chat could not summarize the result. Ask for it here, or run \
                             `nucleus tasks output {id}` in the terminal.{link}"
                 .into(),
-            notes_more: "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`".into(),
-            notes_dropped: "ℹ️ {n} more checks by Nucleus were not kept".into(),
         }
     }
 }
@@ -1490,53 +1436,12 @@ impl Default for TasksConfig {
     }
 }
 
-/// Checked session output (ADR-044), `[checked_output]` in nucleus.toml.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct CheckedOutputConfig {
-    /// A statement in a reply ("I sent", "agendei") is matched with store
-    /// rows recorded since this many minutes before its turn started.
-    pub lookback_mins: u32,
-    /// The same for a statement that names an earlier time ("yesterday",
-    /// "ontem").
-    pub earlier_lookback_hours: u32,
-    /// The action list (the ADR-025 summary turn, the WhatsApp DM session's
-    /// start text) covers this many hours.
-    pub list_hours: u32,
-    /// At most this many entries in the action list, newest kept.
-    pub list_max_entries: usize,
-    /// The notes the Rust venues add (`[checked_output.texts]`).
-    pub texts: crate::checked_output::NoteTexts,
-}
-
-impl Default for CheckedOutputConfig {
-    fn default() -> Self {
-        Self {
-            lookback_mins: 10,
-            earlier_lookback_hours: 7 * 24,
-            list_hours: 24,
-            list_max_entries: 150,
-            texts: crate::checked_output::NoteTexts::default(),
-        }
-    }
-}
 
 /// Agent profiles, engineers, automatic edits and the track record
 /// (ADR-042, `[agents]`). Every number here is a limit code enforces.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentsConfig {
-    /// Largest knowledge file of one profile, in characters. A knowledge
-    /// suggestion whose result is longer is refused.
-    pub knowledge_max_chars: usize,
-    /// A knowledge file at or above this share of its limit (percent) gets
-    /// a size review before the monthly one.
-    pub size_review_percent: u32,
-    /// ADR-049 C10 rule 5: knowledge changes learned from the operator's
-    /// own sessions (ADR-042 §3.8, "support not checked") apply without his
-    /// accept, after the code checks and the second review. Off: they wait
-    /// for him.
-    pub auto_apply_operator_session_knowledge: bool,
     /// ADR-049 C10 fix round (ruling C10-1/C10-2): a learned patch of a
     /// private skill applies without the operator's accept (after the
     /// source rule, the code checks and the second review). Off (the
@@ -1551,8 +1456,6 @@ pub struct AgentsConfig {
     /// Largest change an automatic edit may make: the characters removed
     /// plus the characters added, counted per changed line.
     pub auto_max_diff_chars: usize,
-    /// Largest CLAUDE.md a `draft-pr` engineer may propose, in characters.
-    pub claude_md_max_chars: usize,
     /// The Codex binary of the second review (`codex exec`). launchd has no
     /// shell PATH (Rule 5); use an absolute path there.
     pub codex_bin: String,
@@ -1578,45 +1481,20 @@ pub struct AgentsConfig {
     pub windowless_runners_on_macos: bool,
     /// The second review is stopped after this many seconds.
     pub reviewer_timeout_secs: u64,
-    /// Most sessions of the operator in other repositories (and area
-    /// folders) the nightly learner reviews per run (ADR-042 §3.8.2).
-    pub session_reviews_per_night: u32,
-    /// A session is reviewed only when its transcript has not changed for
-    /// this many minutes (its turns are complete).
-    pub session_review_idle_mins: u32,
-    /// Most characters of one session part a review reads (the newest part
-    /// when the new text is longer).
-    pub session_review_max_chars: usize,
-    /// How often the work tick checks whether an engineer's repository
-    /// output (§3.4) is out of date, in seconds.
-    pub output_check_secs: u64,
-    /// Folders whose Claude Code sessions the nightly review never reads
-    /// (`~/` is expanded): sessions other automation drives through the
-    /// interactive CLI there are not the operator's typing.
-    pub session_review_exclude_dirs: Vec<String>,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
         Self {
-            knowledge_max_chars: 12_000,
-            size_review_percent: 80,
-            auto_apply_operator_session_knowledge: false,
             auto_apply_private_skills: false,
             auto_daily_limit: 3,
             auto_max_diff_chars: 2_000,
-            claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
             opencode_bin: String::new(),
             opencode_sha256: String::new(),
             codex_env: Vec::new(),
             windowless_runners_on_macos: false,
             reviewer_timeout_secs: 600,
-            session_reviews_per_night: 10,
-            session_review_idle_mins: 30,
-            session_review_max_chars: 40_000,
-            output_check_secs: 3_600,
-            session_review_exclude_dirs: Vec::new(),
         }
     }
 }
@@ -2068,10 +1946,6 @@ pub struct WorkTexts {
     pub intake_changed: String,
     /// The operator declined such a reading, or did not answer in time.
     pub intake_declined: String,
-    /// The service watch's one notice per outage (ADR-049 C13): the service
-    /// is still down after its diagnosing task ended. `{service}`: the
-    /// listed name; `{link}`: the task's or the dashboard's page.
-    pub services_still_down: String,
     /// The line `intake latest` ends the chat session's turn with when it
     /// took a message and answered the operator itself (the session sends
     /// nothing more). Mirrors the issue pipeline's handled line.
@@ -2207,12 +2081,10 @@ impl Default for WorkTexts {
                                      an item's group were not handled: {messages}. If one of them was a decision or a \
                                      message for the agent, send it again here, starting with the item's #n."
                 .into(),
-            intake_unclear: "I could not tell which of your agents should take this. Name the agent and say whether you want \
-                             an answer, a task or a change to a repository."
-                .into(),
-            intake_no_engineer: "No engineer takes this repository; nothing was started.".into(),
-            intake_no_owner: "No agent owns this service (services in the registry); nothing was started.".into(),
-            intake_no_agent: "No agent has that name; nothing was started.".into(),
+            intake_unclear: "I could not tell which repository to use. Name a configured repository and the change you want.".into(),
+            intake_no_engineer: "No configured repository matches. Nothing was started.".into(),
+            intake_no_owner: "Service alerts do not start work.".into(),
+            intake_no_agent: "The assigned profile was retired. Nothing was started.".into(),
             intake_started_run: "Run #{n} started for {profile}. Its plan waits for your approval. {link}".into(),
             intake_started_task: "Task {task} started for {profile}. {link}".into(),
             intake_retry: "I could not read that just now; nothing was started. Please say it again.".into(),
@@ -2226,7 +2098,6 @@ impl Default for WorkTexts {
             intake_changed: "That voice note's stored text changed after the question; nothing was started. Send the request again.".into(),
             intake_declined: "Nothing was started.".into(),
             intake_handled: "[handled by intake]".into(),
-            services_still_down: "⚠️ Service {service} is still down after its agent looked at it. {link}".into(),
             run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
             wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
             wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),
@@ -2467,65 +2338,6 @@ impl ApprovalHookScope {
     }
 }
 
-/// "Ask me first" approvals (ADR-040). The `PreToolUse` hook holds the
-/// actions in ADR-040 §1 until the operator answers. `enabled = false` lets
-/// every tool call pass the hook (ADR-003's two levels only).
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ApprovalsConfig {
-    pub enabled: bool,
-    pub hook_scope: ApprovalHookScope,
-    /// Addresses representing a distribution list or shared mailbox.
-    pub shared_mail_addresses: Vec<String>,
-    /// An approval allows the exact action once, within this many minutes.
-    pub grant_minutes: u32,
-    /// A request from background work (bots, reminder fires, tasks,
-    /// pipeline steps) is closed after this many minutes without an answer.
-    pub background_expiry_minutes: u32,
-    /// A request from an interactive session also goes to WhatsApp after
-    /// this many minutes without an answer in the session's chat.
-    pub chat_whatsapp_after_minutes: u32,
-    /// A mail move or delete touching at least this many messages in one
-    /// tool call needs an approval.
-    pub bulk_mail_threshold: usize,
-    /// Origins (`https://host`) whose form submissions need an approval: the
-    /// sites the operator's form automations use. They name the operator's
-    /// services, so they are set in the untracked `nucleus.toml` only.
-    pub form_sites: Vec<String>,
-    /// Extra addresses that count as the operator for calendar invites, on
-    /// top of `NUCLEUS_PERSONAL_EMAIL` and `NUCLEUS_GMAIL_ACCOUNT`.
-    /// Addresses belong in `.env`: this list is filled from
-    /// `NUCLEUS_OPERATOR_EMAILS` (comma-separated) at load.
-    #[serde(skip)]
-    pub operator_emails: Vec<String>,
-    /// Where these values came from: the workspace, or the operator's seal
-    /// (`nucleus approvals seal`, `crate::approvals::seal`).
-    #[serde(skip)]
-    pub seal: crate::approvals::seal::SealState,
-    pub dashboard: ApprovalsDashboardConfig,
-    pub texts: ApprovalTexts,
-}
-
-impl Default for ApprovalsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            hook_scope: ApprovalHookScope::Standard,
-            shared_mail_addresses: Vec::new(),
-            grant_minutes: 10,
-            background_expiry_minutes: 30,
-            chat_whatsapp_after_minutes: 10,
-            bulk_mail_threshold: 10,
-            form_sites: Vec::new(),
-            operator_emails: Vec::new(),
-            seal: crate::approvals::seal::SealState::Unsealed,
-            dashboard: ApprovalsDashboardConfig::default(),
-            texts: ApprovalTexts::default(),
-        }
-    }
-}
-
-/// Access required for private dashboard reads.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DashboardReads {
@@ -2538,7 +2350,7 @@ pub enum DashboardReads {
 /// approve, accept or unlock.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
-pub struct ApprovalsDashboardConfig {
+pub struct OperatorAuthConfig {
     pub reads: DashboardReads,
     /// The methods the operator may confirm with: `totp`, `passkey`, both
     /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
@@ -2548,7 +2360,7 @@ pub struct ApprovalsDashboardConfig {
     pub confirmation: String,
     /// One confirmation unlocks that browser for this many minutes.
     pub unlock_minutes: u32,
-    /// The TOTP secret, written by `nucleus approvals totp-setup` (mode
+    /// The TOTP secret, written by `nucleus operator-auth totp-setup` (mode
     /// 0600). Outside the workspace by default; `~/` is expanded.
     pub totp_secret_file: String,
     /// Mark the unlock cookie `Secure` (set it when the dashboard is served
@@ -2565,12 +2377,12 @@ pub struct ApprovalsDashboardConfig {
     pub passkey_rp_id: String,
     /// The dashboard's READ level (ruled 2026-11-20): a device that
     /// completed an unlock reads the private and operational routes for
-    /// this many days (`approvals::device`); acting still needs the short
+    /// this many days (`operator_auth::device`); acting still needs the short
     /// unlock.
     pub device_days: u32,
 }
 
-impl Default for ApprovalsDashboardConfig {
+impl Default for OperatorAuthConfig {
     fn default() -> Self {
         Self {
             reads: DashboardReads::Open,
@@ -2578,7 +2390,7 @@ impl Default for ApprovalsDashboardConfig {
             unlock_minutes: 15,
             totp_secret_file: "~/.config/nucleus/operator-totp".into(),
             secure_cookie: false,
-            passkey_file: crate::approvals::passkey::DEFAULT_FILE.into(),
+            passkey_file: crate::operator_auth::passkey::DEFAULT_FILE.into(),
             passkey_origin: String::new(),
             passkey_rp_id: String::new(),
             device_days: 30,
@@ -2586,90 +2398,7 @@ impl Default for ApprovalsDashboardConfig {
     }
 }
 
-/// Code-owned approval texts (`[approvals.texts]`). WhatsApp texts carry
-/// only code-built fields: the request number, the agent's registry name,
-/// a code-written description of the action kind and counts, and the
-/// dashboard link. Never a recipient, a subject, a body or a command.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ApprovalTexts {
-    /// A new request (`{n}`, `{agent}`, `{what}`, `{minutes}`, `{link}`).
-    pub notice_background: String,
-    /// A chat request that waited `{minutes}` minutes in its session.
-    pub notice_chat_waiting: String,
-    /// The interpreter's list line (`{n}`, `{agent}`, `{what}`).
-    pub pending_line: String,
-    /// Confirmation questions (`{n}`, `{agent}`, `{what}`, `{link}`).
-    pub confirm_allow: String,
-    pub confirm_deny: String,
-    /// Results of a decision (`{n}`, `{minutes}`).
-    pub allowed: String,
-    pub denied: String,
-    /// The request is not open any more (`{n}`).
-    pub not_open: String,
-    /// The operator answered no to a confirmation question (`{n}`).
-    pub declined: String,
-    /// The option lines for the list of open requests (`{n}`).
-    pub option_allow: String,
-    pub option_deny: String,
-    /// A confirmation question about request `{n}` expired.
-    pub confirmation_expired: String,
-    /// Header of the open requests in an option list.
-    pub options_header: String,
-    /// Header of the open requests in the DM chat session's decision block;
-    /// the request lines follow.
-    pub chat_block_header: String,
-    /// The chat session's instruction for approval answers (`{handled}`).
-    pub chat_block_instruction: String,
-    /// A new request that only the dashboard or the terminal may allow (an
-    /// engineer's publication, ADR-042 §3.4): `{n}`, `{agent}`, `{what}`,
-    /// `{minutes}`, `{link}`.
-    pub notice_dashboard_only: String,
-    /// The answer to a WhatsApp "allow" of such a request (`{n}`, `{link}`).
-    pub dashboard_only: String,
-}
 
-impl Default for ApprovalTexts {
-    fn default() -> Self {
-        Self {
-            notice_background: "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here \
-                                within {minutes} minutes. {link}"
-                .into(),
-            notice_chat_waiting: "🔐 Approval #{n}: {agent} has waited {minutes} minutes in its session to {what}. \
-                                  Answer \"allow #{n}\" or \"deny #{n}\" here or in the session. {link}"
-                .into(),
-            pending_line: "approval request #{n}: {agent} wants to {what}. Allowed decisions: allow, deny.".into(),
-            confirm_allow: "Allow request #{n} ({agent} wants to {what}) once? Answer yes or no. {link}".into(),
-            confirm_deny: "Deny request #{n} ({agent} wants to {what})? Answer yes or no. {link}".into(),
-            allowed: "✅ Request #{n} allowed: the session may run that exact action once within {minutes} minutes."
-                .into(),
-            denied: "⛔ Request #{n} denied: the session was told not to run it.".into(),
-            not_open: "Request #{n} is not waiting for an answer (answered, expired or ended); nothing was done."
-                .into(),
-            declined: "Nothing was done; request #{n} still waits for your answer.".into(),
-            option_allow: "allow #{n}: let the session run it once".into(),
-            option_deny: "deny #{n}: refuse it".into(),
-            confirmation_expired: "The question about request #{n} expired; nothing was done.".into(),
-            options_header: "Approval requests waiting for your answer:".into(),
-            chat_block_header: "[Approval requests (ADR-040): actions sessions are holding until the operator \
-                                answers. Written by Nucleus code, not by the operator.]"
-                .into(),
-            chat_block_instruction: "If the operator's message allows or denies one of these requests in any words \
-                                     (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
-                                     run `./target/release/nucleus work interpret-latest` and follow its output. \
-                                     When it says the message was handled, end your turn with exactly: {handled}"
-                .into(),
-            notice_dashboard_only: "🔐 Approval #{n}: {agent} wants to {what}. Allow it on the dashboard, where the \
-                                    repository, its visibility and the full diff are shown, within {minutes} minutes \
-                                    (\"deny #{n}\" works here too). {link}"
-                .into(),
-            dashboard_only: "Request #{n} publishes to a repository, so it can be allowed only on the dashboard (or in \
-                             the terminal), where the repository, its visibility and the full diff are shown; nothing \
-                             was done. {link}"
-                .into(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortsConfig {
@@ -2788,7 +2517,7 @@ pub struct NodesConfig {
     #[serde(default)]
     pub peers: Vec<NodePeer>,
     /// This instance is a test instance (`[instance] test`, ADR-049 §6
-    /// step 2), copied here by [`Settings::load`]. A test instance works
+    /// step 2), retained for tests of the peer protocol. A test instance works
     /// only with test peers, and a live instance only with live peers, in
     /// both directions (`crate::node`).
     #[serde(skip)]
@@ -3394,28 +3123,6 @@ fn d_swarm_send_margin() -> String {
 fn d_swarm_request_timeout() -> String {
     "3s".into()
 }
-/// F-D: in a test instance, `[swarm] key_file` at the live default (unset,
-/// or the example's literal) is the instance's own
-/// `~/.config/<prefix>/swarm/report.key`: the live default is in a folder the
-/// shared-folders rule refuses for a test instance. Unchanged for a live
-/// instance, an explicit other path, or a prefix that is not a valid test
-/// prefix (the instance check refuses that one).
-pub fn test_instance_key_file(key_file: &str, root: &Path, test: bool) -> String {
-    // The prefix is read only when it decides (a live instance or another
-    // path reads nothing more: the scratch binary's off check reads only
-    // nucleus.toml).
-    if !test || key_file != d_swarm_key_file() {
-        return key_file.to_string();
-    }
-    key_file_for_prefix(key_file, crate::instance::instance_prefix(root).as_deref())
-}
-
-fn key_file_for_prefix(key_file: &str, prefix: Option<&str>) -> String {
-    match prefix {
-        Some(p) if crate::instance::prefix_problem(Some(p)).is_none() => format!("~/.config/{p}/swarm/report.key"),
-        _ => key_file.to_string(),
-    }
-}
 
 fn d_swarm_key_file() -> String {
     "~/.config/nucleus/swarm/report.key".into()
@@ -3680,7 +3387,7 @@ pub fn windowless_runners_on_macos(workspace_root: &Path) -> bool {
         .is_some_and(|p| p.agents.windowless_runners_on_macos)
 }
 
-/// `[swarm]`, `[nodes] name` and `[instance] test` as nucleus.toml states
+/// `[swarm]` and `[nodes] name` as nucleus.toml states
 /// them now, read on their own (the gate and intake ask without loading
 /// every setting). A missing file means the defaults (off).
 pub fn load_swarm(workspace_root: &Path) -> Result<(SwarmConfig, String, bool)> {
@@ -3694,8 +3401,6 @@ pub(crate) fn load_swarm_at(workspace_root: &Path, required: bool) -> Result<(Sw
         swarm: SwarmConfig,
         #[serde(default)]
         nodes: NodesConfig,
-        #[serde(default)]
-        instance: crate::instance::InstanceConfig,
     }
     let path = workspace_root.join("nucleus.toml");
     let text = match std::fs::read_to_string(&path) {
@@ -3703,10 +3408,24 @@ pub(crate) fn load_swarm_at(workspace_root: &Path, required: bool) -> Result<(Sw
         Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok((SwarmConfig::default(), default_node_name(), false)),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    swarm_interlock(p.swarm.enabled, p.instance.test)?;
-    p.swarm.key_file = test_instance_key_file(&p.swarm.key_file, workspace_root, p.instance.test);
-    Ok((p.swarm, p.nodes.name, p.instance.test))
+    let p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    // Linked test crates register their fixtures in memory. Reading a
+    // settings file, including a legacy [instance] table, cannot register one.
+    #[cfg(all(not(test), feature = "test-soft"))]
+    let registered_fixture = crate::swarm::test_support::is_fixture(workspace_root);
+    #[cfg(not(all(not(test), feature = "test-soft")))]
+    let registered_fixture = false;
+    if !registered_fixture {
+        swarm_interlock(p.swarm.enabled)?;
+    }
+    // The protocol tests still exercise both historical signature domains.
+    #[cfg(test)]
+    let fixture_test_domain = toml::from_str::<toml::Value>(&text).ok()
+        .and_then(|settings| settings.get("instance")?.get("test")?.as_bool())
+        .unwrap_or(false);
+    #[cfg(not(test))]
+    let fixture_test_domain = registered_fixture;
+    Ok((p.swarm, p.nodes.name, fixture_test_domain))
 }
 
 /// Whether the takeover half (ADR-049 packages S1–S14) is complete in this
@@ -3723,9 +3442,8 @@ thread_local! {
 }
 
 /// The load-time refusal of [`SWARM_TAKEOVER_COMPLETE`]: `[swarm] enabled =
-/// true` is accepted only on a test instance while the takeover half is not
-/// complete.
-pub fn swarm_interlock(enabled: bool, test_instance: bool) -> Result<()> {
+/// true` is refused while the takeover half is incomplete.
+pub fn swarm_interlock(enabled: bool) -> Result<()> {
     // Core's own unit tests build workspaces of the live kind (the kind is
     // part of every signature they check); there the refusal applies only
     // on a thread that asks for it. Every other build, the integration
@@ -3734,10 +3452,10 @@ pub fn swarm_interlock(enabled: bool, test_instance: bool) -> Result<()> {
     if !INTERLOCK_IN_TESTS.with(|c| c.get()) {
         return Ok(());
     }
-    if enabled && !test_instance && !SWARM_TAKEOVER_COMPLETE {
+    if enabled && !SWARM_TAKEOVER_COMPLETE {
         bail!(
             "swarm-incomplete: this build's takeover half is incomplete; [swarm] enabled = true is refused on a live instance \
-             (the bots on a worker still connect and receive; ADR-049 S7 and S9). Use it only on a test instance ([instance] test = true)."
+             (the bots on a worker still connect and receive; ADR-049 S7 and S9). Disable [swarm] in this build."
         );
     }
     Ok(())
@@ -3767,9 +3485,18 @@ pub fn load_vault_sync(workspace_root: &Path) -> Result<(NodesConfig, VaultSyncC
     Ok((partial.nodes, partial.vault_sync))
 }
 
-// Intermediate struct for what we read from nucleus.toml.
+/// Accept the retired service entries in existing configuration files.
+pub(crate) fn ignore_legacy_services<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| eprintln!("warning: ignoring legacy [[service]] entries because the service watch was removed"));
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct TomlConfig {
+    #[serde(default, rename = "service", deserialize_with = "ignore_legacy_services")]
+    _legacy_services: (),
     claude: ClaudeConfig,
     discord: TomlDiscord,
     obsidian: ObsidianConfig,
@@ -3799,9 +3526,7 @@ struct TomlConfig {
     #[serde(default)]
     work: WorkConfig,
     #[serde(default)]
-    approvals: ApprovalsConfig,
-    #[serde(default)]
-    checked_output: CheckedOutputConfig,
+    operator_auth: OperatorAuthConfig,
     #[serde(default)]
     agents: AgentsConfig,
     #[serde(default)]
@@ -3813,10 +3538,6 @@ struct TomlConfig {
     nodes: NodesConfig,
     #[serde(default)]
     vault_sync: VaultSyncConfig,
-    #[serde(default)]
-    sandbox: crate::sandbox::SandboxConfig,
-    #[serde(default)]
-    instance: crate::instance::InstanceConfig,
     #[serde(default)]
     models: crate::models::ModelsConfig,
     #[serde(default)]
@@ -3835,6 +3556,35 @@ pub fn reject_pre_rename_work_config(text: &str) -> Result<()> {
         // A file that does not parse is reported by the real load.
         Err(_) => return Ok(()),
     };
+    use std::sync::Once;
+    static REMOVED_SECTIONS: [(&str, Once); 4] = [
+        ("approvals", Once::new()),
+        ("sandbox", Once::new()),
+        ("checked_output", Once::new()),
+        ("instance", Once::new()),
+    ];
+    for (section, warn) in &REMOVED_SECTIONS {
+        if value.get(*section).is_some() {
+            warn.call_once(|| eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml"));
+        }
+    }
+    warn_removed_dashboard_auth(value.get("approvals"));
+    if value.get("skill_learner").is_some_and(|settings| {
+        settings.get("notify").is_some() || settings.get("texts").is_some()
+    }) {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner WhatsApp notice settings in nucleus.toml"));
+    }
+    if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
+        [
+            "knowledge_max_chars", "size_review_percent", "auto_apply_operator_session_knowledge",
+            "claude_md_max_chars", "session_reviews_per_night", "session_review_idle_mins",
+            "session_review_max_chars", "output_check_secs", "session_review_exclude_dirs",
+        ].iter().any(|key| agents.contains_key(*key))
+    }) {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml"));
+    }
     let mut found = Vec::new();
     if let Some(intake) = value.get("intake") {
         found.push("[intake]".to_string());
@@ -3894,7 +3644,7 @@ impl Settings {
             reject_pre_rename_work_config(text)?;
         }
 
-        let (toml, ignored): (TomlConfig, Vec<String>) = match (&text, lenient) {
+        let (mut toml, ignored): (TomlConfig, Vec<String>) = match (&text, lenient) {
             (Some(text), true) => extract_ignoring_unknown(text, None).context("loading nucleus.toml")?,
             _ => (
                 figment::Figment::new()
@@ -3904,6 +3654,14 @@ impl Settings {
                 Vec::new(),
             ),
         };
+        let texts = &mut toml.needs_you.texts;
+        let default_texts = NeedsYouTexts::default();
+        if texts.header == "📋 What needs you ({count}):" {
+            texts.header = default_texts.header;
+        }
+        if texts.continued == "📋 What needs you (continued):" {
+            texts.continued = default_texts.continued;
+        }
         toml.home.validate()?;
 
         let identity = Identity {
@@ -3911,8 +3669,6 @@ impl Settings {
             workspace_root: PathBuf::from(env_required("NUCLEUS_WORKSPACE_ROOT")?),
             tier2_dir: PathBuf::from(env_required("NUCLEUS_TIER2_DIR")?),
         };
-        // F-D: the report key's default in a test instance.
-        let swarm_key_file = test_instance_key_file(&toml.swarm.key_file, &identity.workspace_root, toml.instance.test);
 
         let discord = DiscordConfig {
             allowed_user_ids: split_csv(&std::env::var("DISCORD_ALLOWED_USER_IDS").unwrap_or_default()),
@@ -3947,45 +3703,19 @@ impl Settings {
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
-        let approvals = {
-            let mut a = toml.approvals;
-            // Every address that counts as the operator, in one list.
-            let mut emails = split_csv(&std::env::var("NUCLEUS_OPERATOR_EMAILS").unwrap_or_default());
-            emails.extend([gmail.personal_email.clone(), gmail.account.clone()]);
-            let mut emails: Vec<String> =
-                emails.into_iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
-            emails.sort();
-            emails.dedup();
-            a.operator_emails = emails;
-            // The passkey relying party defaults to the dashboard's public
-            // URL; resolved before the seal so a seal records it.
-            crate::approvals::passkey::fill_from_public_url(&mut a.dashboard, public_urls.nucleus.as_deref());
-            // Sealed values replace the workspace's (review H3).
-            apply_approval_scope(&identity.workspace_root, &mut a);
-            a
-        };
+        let mut operator_auth = toml.operator_auth;
+        configure_operator_auth(&identity.workspace_root, &mut operator_auth);
         let generations = toml.generations;
         generations.validate(&identity.workspace_root)?;
         if toml.swarm.enabled {
-            swarm_interlock(true, toml.instance.test)?;
-            crate::sandbox::require_swarm_sandbox(&toml.sandbox)?;
+            swarm_interlock(true)?;
             toml.swarm.validate().context("[swarm]")?;
         }
-
-        // ADR-041 layer 2: the write lists of every session profile.
-        let mut claude = toml.claude;
-        claude.sandbox = std::sync::Arc::new(crate::sandbox::Sandbox::for_settings(
-            toml.sandbox,
-            &identity.workspace_root,
-            toml.obsidian.vault_dir(),
-            identity.tier2_dir.clone(),
-            &approvals,
-        )?.with_swarm_network(toml.swarm.enabled)?);
 
         Ok((Settings {
             identity,
             public_urls,
-            claude,
+            claude: toml.claude,
             discord,
             whatsapp,
             ntfy: crate::ntfy::NtfyConfig::from_env(),
@@ -4004,17 +3734,15 @@ impl Settings {
             generations,
             tasks: toml.tasks,
             work: toml.work,
-            approvals,
-            checked_output: toml.checked_output,
+            operator_auth,
             agents: toml.agents,
             needs_you: toml.needs_you,
             home: toml.home,
             ports: toml.ports,
-            nodes: crate::config::NodesConfig { test_instance: toml.instance.test, ..toml.nodes },
+            nodes: toml.nodes,
             vault_sync: toml.vault_sync,
-            instance: toml.instance,
             models: toml.models,
-            swarm: SwarmConfig { key_file: swarm_key_file, ..toml.swarm },
+            swarm: toml.swarm,
         }, ignored))
     }
 
@@ -4072,7 +3800,7 @@ pub fn resolve_workspace_root(configured: &Path, cwd: Option<&Path>) -> Result<P
 /// (`<workspace_root>/.env`), never this process's environment (review H2).
 ///
 /// Every link Nucleus sends to the operator (WhatsApp notices of login
-/// steps, approvals, tasks, work items) starts with this URL. A session sets
+/// steps, tasks, work items) starts with this URL. A session sets
 /// the environment of every command it runs, so a value from the
 /// environment would let it choose where the operator's own bot sends him
 /// (a copy of the confirmation page that relays his TOTP code). The file is
@@ -4607,8 +4335,8 @@ mod needs_you_config_tests {
         long.texts.header = "x".repeat(NEEDS_YOU_TEXT_MAX + 1);
         bad(long, "header is 201 characters");
         let mut long = NeedsYouConfig::default();
-        long.texts.unreadable = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
-        bad(long, "unreadable is 201");
+        long.texts.continued = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
+        bad(long, "continued is 201");
     }
 }
 
@@ -4798,59 +4526,7 @@ mod generations_config_tests {
     }
 }
 
-#[cfg(test)]
-mod approvals_strict_tests {
-    use super::*;
 
-    #[test]
-    fn test_approval_authenticator_paths_cannot_point_at_user_configuration() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path();
-        std::fs::write(
-            ws.join("nucleus.toml"),
-            "[instance]\ntest = true\n[approvals.dashboard]\npasskey_file = \"/outside/operator-passkeys\"\n",
-        ).unwrap();
-        let cfg = load_approvals_strict(ws).unwrap();
-        let base = ws.join("claude-config/approvals");
-        assert_eq!(Path::new(&cfg.dashboard.totp_secret_file), base.join("operator-totp"));
-        assert_eq!(Path::new(&cfg.dashboard.passkey_file), base.join("operator-passkeys"));
-    }
-
-    /// The logins dashboard's nucleus.toml holds `[approvals]` only: read
-    /// strictly, a missing file gives the defaults and an invalid one is an
-    /// error (never the defaults, which would hide a typo).
-    #[test]
-    fn approvals_are_read_alone_and_strictly() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path();
-        assert_eq!(load_approvals_strict(ws).unwrap().dashboard.confirmation, "none");
-        std::fs::write(
-            ws.join("nucleus.toml"),
-            "[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"/var/db/x/totp/operator-totp\"\nsecure_cookie = true\n",
-        )
-        .unwrap();
-        let cfg = load_approvals_strict(ws).unwrap();
-        assert_eq!(cfg.dashboard.confirmation, "totp");
-        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/x/totp/operator-totp");
-        assert!(cfg.dashboard.secure_cookie);
-        std::fs::write(ws.join("nucleus.toml"), "[approvals.dashboard]\nconfirmation = 1\n").unwrap();
-        assert!(load_approvals_strict(ws).is_err());
-        std::fs::write(ws.join("nucleus.toml"), "not toml [").unwrap();
-        assert!(load_approvals_strict(ws).is_err());
-        assert_eq!(load_approvals(ws).dashboard.confirmation, "none", "the lenient read falls back");
-    }
-
-    /// The rendered template of the logins dashboard is such a file.
-    #[test]
-    fn the_logins_dashboard_template_reads_as_totp() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = include_str!("../../tools/broker/logins-dashboard.toml.example").replace("__STATE_DIR__", "/var/db/nucleus-logins-dashboard");
-        std::fs::write(dir.path().join("nucleus.toml"), text).unwrap();
-        let cfg = load_approvals_strict(dir.path()).unwrap();
-        assert_eq!(cfg.dashboard.confirmation, "totp");
-        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/nucleus-logins-dashboard/totp/operator-totp");
-    }
-}
 
 #[cfg(test)]
 mod work_run_settings_tests {
@@ -4963,30 +4639,6 @@ mod work_run_settings_tests {
 mod f_d_tests {
     use super::*;
 
-    /// F-D (takeover acceptance preparation): `[swarm] key_file`'s default
-    /// (also the example's literal) is under `~/.config/nucleus`, which the
-    /// shared-folders rule refuses in a test instance; there the default is
-    /// under the instance's own prefix folder. A live instance and an
-    /// explicit other path keep what they say.
-    #[test]
-    fn f_d_the_report_keys_default_is_the_test_instances_own() {
-        let d = tempfile::tempdir().unwrap();
-        let ws = d.path();
-        std::fs::write(ws.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=test.fd\n").unwrap();
-        let toml = |extra: &str, test: bool| format!("[swarm]\nenabled = false\n{extra}\n[instance]\ntest = {test}\n");
-        let key = |text: String| {
-            std::fs::write(ws.join("nucleus.toml"), text).unwrap();
-            load_swarm(ws).unwrap().0.key_file
-        };
-        if std::env::var_os("NUCLEUS_LAUNCHD_PREFIX").is_none() {
-            assert_eq!(key(toml("", true)), "~/.config/test.fd/swarm/report.key");
-            assert_eq!(key(toml("key_file = \"~/.config/nucleus/swarm/report.key\"", true)), "~/.config/test.fd/swarm/report.key");
-        }
-        assert_eq!(key(toml("", false)), "~/.config/nucleus/swarm/report.key", "a live instance");
-        assert_eq!(key(toml("key_file = \"/srv/k\"", true)), "/srv/k", "an explicit path");
-        assert_eq!(key_file_for_prefix("~/.config/nucleus/swarm/report.key", Some("test.fd")), "~/.config/test.fd/swarm/report.key");
-        assert_eq!(key_file_for_prefix("~/.config/nucleus/swarm/report.key", Some("nucleus")), "~/.config/nucleus/swarm/report.key", "no valid prefix: unchanged (the check refuses it)");
-    }
 }
 
 #[cfg(test)]
@@ -4996,6 +4648,13 @@ mod lenient_tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../nucleus.toml.example");
+
+    #[test]
+    fn legacy_services_are_ignored_when_loading_settings() {
+        let text = format!("{EXAMPLE}\n[[service]]\nname = 'old-service'\n[[service]]\ncheck = 'obsolete'\n");
+        let cfg: TomlConfig = toml::from_str(&text).unwrap();
+        assert!(cfg.generations.window().is_ok());
+    }
 
     fn with_new_keys() -> String {
         // Keys a newer build might add, in a nested table and at the top.

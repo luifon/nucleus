@@ -183,7 +183,7 @@ impl BrokerRole {
     /// A new report nonce (review M1): random, recorded with this broker's
     /// clock reading now, for one report the reporter sends next.
     pub fn issue_nonce(&self) -> Result<String, String> {
-        let nonce = crate::approvals::random_hex(NONCE_HEX / 2).map_err(|e| format!("{e:#}"))?;
+        let nonce = crate::operator_auth::random_hex(NONCE_HEX / 2).map_err(|e| format!("{e:#}"))?;
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if self.clock.boot_id().as_deref() != Some(s.boot_id.as_str()) {
             return Err("this machine's boot identity cannot be read or changed".into());

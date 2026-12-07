@@ -1,5 +1,18 @@
 # ADR-049 — The swarm: intake, runs, and takeover by a public decider
 
+**2026-12-06 status.** Paused. The design below is replaced by the plan in
+ADR-052, Decision 3: one always-on machine is the primary and runs a
+self-hosted multi-agent platform, and the laptop is a client that still works
+when the primary is offline.
+
+**2026-12-06 update.** The operator removed test copies, model levels, and the engineer and area profiles. Intake now starts runs for configured repositories, and new sessions use the configured default model. The service watch was also removed. References to those features below describe the earlier design.
+
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-17
 Status: accepted as a design (decided by the operator in a design session on
 2026-11-17). Nothing in it is built. The build order is §6. The facts that
@@ -214,12 +227,10 @@ their own connection run only on the primary with its bot stopped (D-S9.3).
 
 ### 2.7 What is deliberately absent
 
-- No separate OS users for the cluster or for approvals, and no root helpers.
+- The cluster runs under the workspace user.
   The decider trusts a node's key, and the reporter runs as the workspace
   user. A session of that user that is manipulated could send false reports;
-  it could already read the settings and write the databases. The general
-  protection against that is the session sandbox (ADR-041), which returns as
-  its own feature.
+  it could already read the settings and write the databases. The command sandbox limits configured work pipeline builds and tests.
 - No change log on tables, no forwarded writes, no lease renewed by a
   majority. The outage path of package S2b is a lease renewed by every other
   node (unanimity, not a majority), used only while the decider cannot be
@@ -284,7 +295,7 @@ history only.
 
 Everything that arrives passes intake: the operator's words on WhatsApp, the
 dashboard and a terminal session; an issue with the configured label in a
-selected repository; an alert, such as a watched service that stopped
+selected repository; an alert, such as an externally monitored service that stopped
 answering; a scheduled job.
 
 - **Rules** assign everything that states its origin: an issue goes to its
@@ -348,8 +359,8 @@ All of these must pass before a merge, and no agent can override them:
 **A merge never changes a folder that a live system runs from.** Nucleus
 merges in its own clone and pushes to the repository's remote. The live
 Nucleus changes only through a generation install (ADR-043), which builds,
-tests itself, watches for a period and installs the previous build again by
-itself if a check fails. For a repository whose host deploys on every push, a
+tests itself, reports any failed checks during a check window. The operator decides
+whether to fix or roll back. For a repository whose host deploys on every push, a
 merge is a deployment; the same gates are its only protection.
 
 ### 3.6 Where the operator starts and follows a run
@@ -359,14 +370,6 @@ issue. All call the same command. The dashboard has a page per run: the plan,
 each item with its node, runner and model, the state of the join, the result.
 WhatsApp gets at most three messages per run: the plan is ready, the run is
 blocked, the run is finished.
-
-### 3.7 Services
-
-A watch list of services. A listed service that stops answering becomes an
-intake event (§3.1). Its engineer gets a task to diagnose it and may do what
-its permission profile allows without root. The operator gets one message only
-if the task ends without the service back. Repairs that need root come later,
-as a separate root program with a fixed list of actions and its own review.
 
 ### 3.8 Where the two halves meet
 
@@ -382,23 +385,16 @@ as a separate root program with a fixed list of actions and its own review.
 
 ### 4.1 Levels
 
-Each item names one level:
-
-| Level | Work | Runs on |
-|---|---|---|
-| lead | splitting, joining, deciding | the two main vendors only |
-| hard | difficult or risky items, and every review | the two main vendors only |
-| simple | the rest | a low-cost provider when one is configured, otherwise a main vendor |
+The work pipeline still records the difficulty of plan items and uses it in
+the plan approval rule. Every new session uses the configured Claude Code
+account's default model.
 
 ### 4.2 One table of models
 
-One table says which runner and model each level uses, with its fallbacks.
-Nothing else in Nucleus names a model: no bot, no job, no profile.
-
-- Every pin in the table has a reason and a review date. On that date it
-  becomes one needs-you item.
-- A level that has run on its fallback for more than 7 days becomes one
-  needs-you item.
+On 2026-12-06 the operator decided to remove the model-level mappings.
+Nucleus ignores legacy `[[models.level]]` entries with a warning. The
+`[models]` table still configures the optional Claude Code fallback and
+lists providers for the daily model check.
 - Each provider's model list is read once a day. A full comparison (the lists,
   public benchmark entries, Nucleus's own record of which items passed the
   join and the review per model) runs once a month and when a provider adds a
@@ -409,10 +405,8 @@ Nothing else in Nucleus names a model: no bot, no job, no profile.
 coding agents, and a third program that reaches low-cost providers. The same
 interface is where a harness of Nucleus's own would be put later.
 
-**Providers.** A provider or model whose terms allow training on the
-operator's content is never used. The table lists the allowed models per
-provider. The number of sessions at once per low-cost provider is a setting
-that starts at one.
+**Providers.** The table lists the allowed models per provider and records
+when its terms were reviewed.
 
 ### 4.3 Usage guard
 
@@ -462,38 +456,10 @@ own sessions are never held back.
   that interval and are accepted.
 - No person reviews a change before a merge. The three gates of §3.5 and the
   generation install carry that weight.
-- A manipulated session can disturb the choice of the primary until the
-  session sandbox is in place.
 
-## 6. Build order
+## 6. Test copy
 
-Nothing is installed on the live system before step 5.
-
-1. The network watchdog on the homelab (§2.8), with its own acceptance test.
-2. A test instance of this branch on the homelab: its own folder and settings,
-   a copy of the live databases taken once, and no real outward action
-   (messages go to a file; mail, GitHub, backups, the vault and DNS are off or
-   point at scratch targets). Its checks, fixed in advance: the units install
-   and start from the job manifest; a reminder fires; a reminder that starts a
-   session works; the dashboard loads; a backup and a restore into a scratch
-   folder work; the node daemon gives a task to the Mac and gets the result;
-   the session sandbox blocks a write outside its list; an approval is
-   answered from the operator's terminal. The operator decides from a report
-   that the list is passed.
-3. The capacity half (§3, §4) on the test instance.
-4. The takeover (§2) on the test instance. Automated runs use a fake WhatsApp
-   endpoint. The acceptance test uses a muted group with the operator's real
-   number: remove the primary's network, see the takeover, send a message,
-   bring the primary back, see the reconciliation and the return, with no
-   outage and at most one notice. It must pass three times in a row.
-5. The live move: the homelab becomes primary and the Mac a worker.
-
-Each work package gets one review and one fix round. After that the acceptance
-test decides, not another review.
-
-Later, each as its own project: repairs with root actions, automatic rollouts
-across nodes, a join procedure for a new node, a computed usage reserve, the
-cleanup of build folders, a second decider, a harness of Nucleus's own.
+On 2026-12-06 the operator decided to remove the test-copy mode. Nucleus ignores legacy `[instance]` settings with a warning. The incomplete-swarm interlock applies to every installation.
 
 ## 7. Open facts at the time of writing
 

@@ -316,7 +316,7 @@ impl<'a> Sender<'a> {
                 };
                 // A new nonce per transfer: only this transfer's receipt
                 // confirms it (fix round of S6, L2).
-                let nonce = crate::approvals::random_hex(16).unwrap_or_default();
+                let nonce = crate::operator_auth::random_hex(16).unwrap_or_default();
                 let sent = match self.transfer.send(peer, db, &cand_dir, permit.term(), &sha, &nonce, self.limit).await {
                     // Only the receiver's installed receipt makes the
                     // candidate what the peer has (fix round of S4b, F2).
@@ -555,14 +555,14 @@ mod tests {
             let ws = d.path().join("ws");
             std::fs::create_dir_all(ws.join("memory")).unwrap();
             make_db(&ws.join("memory/tasks.db"), 1).await;
-            make_db(&ws.join("memory/approvals.db"), 1).await;
+            make_db(&ws.join("memory/backup_offsite.db"), 1).await;
             let permits = Counted { left: Mutex::new(100), asked: Mutex::new(vec![]) };
             let mut s = Sender { ws: ws.clone(), transfer: &files, permit: &permits, limit: Duration::from_secs(30), last: HashMap::new() };
             let peers = vec!["node-b".to_string()];
             let out = s.cycle(&peers).await;
             assert_eq!(out, vec![Outcome::Sent { peer: "node-b".into(), db: "tasks.db", term: 7 }]);
             assert_eq!(std::fs::read(files.remote.join("node-b/tasks.db")).unwrap(), std::fs::read(ws.join(SENT_DIR).join("node-b/tasks.db")).unwrap(), "the kept file is what was sent");
-            assert!(!files.remote.join("node-b/approvals.db").exists(), "a per-machine database is never cloned");
+            assert!(!files.remote.join("node-b/backup_offsite.db").exists(), "a per-machine database is never cloned");
             assert_eq!(permits.asked.lock().unwrap().as_slice(), &[Duration::from_secs(30)], "the permit covers the transfer's whole limit");
             // Unchanged: skipped.
             assert_eq!(s.cycle(&peers).await, vec![Outcome::Unchanged { peer: "node-b".into(), db: "tasks.db" }]);
@@ -918,7 +918,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let source = rusqlite::Connection::open(d.path().join("memory/work.db")).unwrap();
         source.execute_batch("CREATE TABLE sample (id INTEGER PRIMARY KEY); CREATE INDEX sample_id ON sample(id); INSERT INTO sample VALUES (1);").unwrap();
-        std::fs::write(d.path().join("memory/approvals.db"), b"mine").unwrap();
+        std::fs::write(d.path().join("memory/backup_offsite.db"), b"mine").unwrap();
         assert_eq!(copy_base(d.path()).unwrap(), vec!["work.db"]);
         let snapshot = rusqlite::Connection::open(d.path().join(BASE_DIR).join("work.db")).unwrap();
         assert_eq!(snapshot.query_row("SELECT id FROM sample", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
@@ -926,7 +926,7 @@ mod tests {
             super::super::receive::content_sha256(&d.path().join(BASE_DIR).join("work.db")).unwrap(),
             super::super::receive::content_sha256(&d.path().join("memory/work.db")).unwrap(),
         );
-        assert!(!d.path().join(BASE_DIR).join("approvals.db").exists());
+        assert!(!d.path().join(BASE_DIR).join("backup_offsite.db").exists());
     }
 
     /// The transport script runs this binary's `swarm transport`, quoted.

@@ -41,7 +41,6 @@ Services (run by launchd):
   instance check        outward actions of this instance; refuses a wrong test instance (ADR-049)
   models show           the table of models per level and the latest choice per level (ADR-049)
   intake --words -      give work in your own words; intake show lists arrivals (ADR-049)
-  services check        one pass of the service watch (the services-check job; ADR-049)
   swarm status          this node's role, term and permit; swarm report is the swarm-report job (ADR-049)
 
 Operator tools:
@@ -56,12 +55,9 @@ Operator tools:
   home <sub>           shared Home widget feeds (attention|calendar|study|vault)
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   events <sub>          report and list pipeline events (emit|list)
-  approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
+  operator-auth <sub>   dashboard operator authentication
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
-  actions <sub>         Nucleus's own actions from its stores (list|check)
-  engineers <sub>       per-repository engineers (list|add|resolve|show|ask|publish|output)
-  areas <sub>           area agents (list|run)
-  agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
+  agents <sub>          learned skill edits and reviewer trust
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
   broker <sub>          login broker (serve|status|unlock|lock|login)
@@ -97,14 +93,6 @@ fn main() -> Result<()> {
         return result;
     }
     nucleus_core::swarm::gate::bind_process();
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("approvals"))
-        && args.next().as_deref() == Some(std::ffi::OsStr::new("connector-gate"))
-        && nucleus_core::swarm::gate::off_before_hooks()
-    {
-        return Ok(());
-    }
-
     // Keep the forwarded id before the runtime starts a thread.
     nucleus_core::swarm::forward::take_forward_env();
     let result = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run_main());
@@ -185,20 +173,6 @@ async fn run_main() -> Result<()> {
         });
     }
 
-    let approvals_input = if name == "approvals" && argv.len() == 2 && argv.get(1).is_some_and(|a| a == "hook")
-        && nucleus_core::swarm::gate::off_before_hooks()
-    {
-        use std::io::Read;
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input)?;
-        if !nucleus_core::cmd::approvals::hook_needs_approvals(&input) {
-            return Ok(());
-        }
-        Some(input)
-    } else {
-        None
-    };
-
     // ADR-043 §4: while a rollback restores database snapshots, no command
     // that can write to them runs (the rollback and the checks still do).
 
@@ -236,17 +210,7 @@ async fn run_main() -> Result<()> {
             }
         }
     }
-    // ADR-049 §6 step 2: every command but a few read-only ones resolves its
-    // workspace root here; a mix of a test and a live root is refused, and in
-    // a test instance the command runs only when `nucleus instance check`
-    // passes (core/src/instance.rs start_gate).
-    if let Err(e) = nucleus_core::instance::start_gate(&name, &argv[1..]) {
-        if status_line {
-            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
-            std::process::exit(0);
-        }
-        return Err(e);
-    }
+    nucleus_core::instance::configure_root(&argv[1..])?;
     // ADR-049 S4b (ruling D-S4.1): on a worker, a command of a family that
     // writes a shared database runs on the replica (reading), is forwarded
     // to the primary (its output and exit status come back), or stays
@@ -292,14 +256,11 @@ async fn run_main() -> Result<()> {
             | "work"
             | "events"
             | "skills"
-            | "approvals"
-            | "actions"
+            | "operator-auth"
             | "generations"
             | "rollback"
             | "self-test"
             | "schema-versions"
-            | "engineers"
-            | "areas"
             | "agents"
             | "secrets"
             | "sandbox"
@@ -307,7 +268,6 @@ async fn run_main() -> Result<()> {
             | "instance"
             | "models"
             | "intake"
-            | "services"
             | "swarm"
     ) {
         nucleus_core::init_tracing_stderr();
@@ -353,11 +313,7 @@ async fn run_main() -> Result<()> {
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
-        "approvals" => match approvals_input {
-            Some(input) => nucleus_core::cmd::approvals::run_hook_text(&input, false).await,
-            None => nucleus_core::cmd::approvals::run(sub).await,
-        },
-        "actions" => nucleus_core::cmd::actions::run(sub).await,
+        "operator-auth" => nucleus_core::cmd::operator_auth::run(sub).await,
         "generations" => generations::run(sub).await,
         "rollback" => generations::run_rollback(sub).await,
         "self-test" => generations::run_self_test(sub, schemas::ALL).await,
@@ -365,8 +321,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "print the migration versions of every database as JSON")?;
             generations::print_schema_versions(schemas::ALL)
         }
-        "engineers" => nucleus_core::cmd::engineers::run(sub).await,
-        "areas" => nucleus_core::cmd::areas::run(sub).await,
         "agents" => nucleus_core::cmd::agents::run(sub).await,
         "node" => nucleus_core::cmd::node::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
@@ -377,7 +331,6 @@ async fn run_main() -> Result<()> {
         "instance" => nucleus_core::cmd::instance::run(sub).await,
         "models" => nucleus_core::cmd::models::run(sub).await,
         "intake" => nucleus_core::cmd::intake::run(sub).await,
-        "services" => nucleus_core::cmd::services::run(sub).await,
         "swarm" => nucleus_core::cmd::swarm::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -402,7 +355,6 @@ fn family_tree(name: &str) -> Option<clap::Command> {
         "skills" => nucleus_core::cmd::skills::command_tree(),
         "agents" => nucleus_core::cmd::agents::command_tree(),
         "events" => nucleus_core::cmd::events::command_tree(),
-        "services" => nucleus_core::cmd::services::command_tree(),
         "models" => nucleus_core::cmd::models::command_tree(),
         "skill-gap-learner" => skill_gap_learner::command_tree(),
         _ => return None,

@@ -205,7 +205,7 @@ impl Root {
         // A restore starts a new authorization epoch, whose marker carries a
         // MAC under the approvals key (ADR-040): a fixed key, never the
         // operator's.
-        nucleus_core::approvals::seal::use_key_for_tests(b"generations flow test approvals key");
+        nucleus_core::authz_epoch::use_key_for_tests(b"generations flow test approvals key");
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("ws");
         std::fs::create_dir_all(root.join("memory")).unwrap();
@@ -391,95 +391,6 @@ fn f_a2_the_first_install_leaves_a_working_supervisor() {
     assert_eq!(store::sha256_file(&l.supervisor_bin()).ok(), Some(store::load_record(&l, 1).unwrap().sha256));
 }
 
-/// M1 (review after the acceptance): an install whose window supervisor
-/// (here the installed generation's binary, the rollback target) refuses
-/// the settings file refuses to start, names the cause and records it, so
-/// the node's needs-you line becomes a notice. Nothing is installed.
-/// The rare cases, rule A: an install that itself would leave no node that
-/// may be named is refused before anything changes, naming genesis: this
-/// node works on a build before rule A (its own last report says working,
-/// without the copy field), has no record and no role history, and no
-/// other node is known to have a copy. A joining node (no answer yet) is
-/// never refused for its own missing record: it must install and start to
-/// receive its first clone.
-#[test]
-fn an_install_that_would_leave_no_eligible_node_is_refused() {
-    use swarm_proto::clock::{Clock, SystemClock};
-    use swarm_proto::keys::SigningKey;
-    use swarm_proto::wire;
-    let r = Root::new("1h");
-    std::fs::create_dir_all(r.root.join("memory/swarm")).unwrap();
-    let rec = Recording::default();
-    r.install(&rec, &r.build("old", &[], PASS));
-    let kd = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
-    std::fs::write(
-        r.root.join("nucleus.toml"),
-        format!("[swarm]\nenabled = true\ndecider_key = \"{}\"\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n", kd.public_key_b64()),
-    )
-    .unwrap();
-    // The decider's last answer: node-a works (an older build), node-b is
-    // down, nobody is named.
-    let own = |node: &str, working: bool| wire::Observation {
-        report: wire::Report {
-            operator: Default::default(),
-            node: node.into(),
-            instance_kind: wire::InstanceKind::Test,
-            seq: 4,
-            sent_at_wall: 1,
-            self_check: wire::SelfCheck { internet: wire::Check::Ok, disk: wire::Check::Ok, jobs: wire::Check::Ok, ticks: wire::Check::NotChecked, whatsapp: wire::Check::NotChecked },
-            state: wire::NodeState { working, may_be_primary: true, why: vec![], copy: None },
-            term_seen: 0,
-            list_version: None,
-            clone: Default::default(),
-            want_validity_ms: None,
-            reconciling: None,
-            broker_nonce: None,
-        },
-        received_wall: 0,
-        problems: vec![],
-        down_since_wall: None,
-        return_since_wall: None,
-    };
-    let a = wire::Answer {
-        observations: vec![own("node-a", true), own("node-b", false)],
-        history: vec![],
-        push_receipts: vec![],
-        to: "node-a".into(),
-        seq: 4,
-        instance_kind: wire::InstanceKind::Test,
-        primary: None,
-        term: 3,
-        validity_ms: 60_000,
-        list_version: "v".into(),
-        nodes: ["node-a", "node-b"].iter().map(|n| wire::NodeKey { name: n.to_string(), public_key: kd.public_key_b64() }).collect(),
-        as_of_wall: 0,
-        note: None,
-        broker_nonce: None,
-    };
-    let clock = SystemClock;
-    let stored = nucleus_core::swarm::role::StoredAnswer {
-        format: nucleus_core::swarm::role::ANSWER_FORMAT,
-        answer: wire::seal(&kd, &a),
-        sent_at_boot_ms: clock.now().as_millis() as u64,
-        boot_id: clock.boot_id().unwrap(),
-        sent_at_wall: clock.wall_ms(),
-        received_at_wall: clock.wall_ms(),
-        highest_term: 3,
-        named_since_boot_ms: None,
-        named_term: None,
-    };
-    nucleus_core::swarm::role::store(&r.root, &stored).unwrap();
-    let new = r.build("new", &[], PASS);
-    let e = r.try_install(&rec, &new).unwrap_err().to_string();
-    assert!(e.contains("nucleus swarm genesis") && e.contains("Nothing was installed"), "{e}");
-    assert!(r.installed_text().contains("# build old"), "nothing was installed");
-    // A joining node: no answer yet, no record: it installs.
-    std::fs::remove_file(r.root.join(nucleus_core::swarm::ANSWER_FILE)).unwrap();
-    assert!(nucleus_core::swarm::copy::install_guard(&r.root).is_none());
-    r.install(&rec, &new);
-    assert!(r.installed_text().contains("# build new"));
-}
-
 #[test]
 fn m1_an_install_whose_supervisor_refuses_the_settings_refuses_and_records_it() {
     let r = Root::new("1h");
@@ -653,28 +564,29 @@ fn f3_the_refusal_names_this_nodes_old_supervisor_unit() {
     assert!(e.contains("Upgrade the worker first"), "{e}");
 }
 
-#[test]
-fn a_failing_build_alerts_at_once_and_is_rolled_back_at_the_end_binary_only() {
+#[tokio::test]
+async fn a_failing_build_alerts_once_and_only_the_operator_rolls_it_back() {
     let r = Root::new("3s");
     let rec = Recording::default();
     r.make_db("a.db", &[1]);
     r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
     r.install(&rec, &r.build("bad", &[("memory/a.db", &[1])], FAIL));
+    r.install(&rec, &r.build("bad-fix", &[("memory/a.db", &[1])], FAIL));
     r.db("a.db").execute("INSERT INTO items (v) VALUES ('written during the window')", []).unwrap();
     // The window runs from the install of "bad"; under load the install can
     // take most of its 3 s, so the time is checked against the window's own
     // end, not against the start of `supervise`.
     let ends_at = r.window().ends_at;
     r.supervise(&rec);
-    assert!(chrono::Utc::now().timestamp() >= ends_at, "no rollback before the end of the window");
-    let deciding = r.window().last_round.expect("the round that decided the rollback");
-    assert!(deciding.started_at >= ends_at, "the rollback is decided by a round at the end of the window");
-    let rolled_back_at = store::load_record(&r.layout(), 2).unwrap().rolled_back_at.expect("generation 2 rolled back");
-    let rolled_back_at = chrono::DateTime::parse_from_rfc3339(&rolled_back_at).unwrap().timestamp();
-    assert!(rolled_back_at >= ends_at, "rolled back at {rolled_back_at}, the window ends at {ends_at}");
-    assert_eq!(rec.alert_keys(), vec!["failed", "rolled-back"], "one alert at once, one at the rollback");
-    assert!(rec.alert_text("failed").contains("self-test: config broken"));
-    assert!(rec.alert_text("rolled-back").contains("no data was lost"));
+    let w = r.window();
+    assert!(w.checks_failed());
+    assert!(w.last_round.unwrap().started_at >= ends_at);
+    assert_eq!(rec.alert_keys(), vec!["failed"]);
+    let text = rec.alert_text("failed");
+    assert!(text.contains("self-test: config broken") && text.contains("Fix the failing checks or roll back to generation 1") && text.contains(" rollback --root "), "{text}");
+    assert!(r.installed_text().contains("build bad-fix"));
+    assert!(!r.layout().txn_path().exists());
+    r.rollback(&rec).unwrap();
     assert!(r.installed_text().contains("build good"));
     let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
     assert_eq!(n, 1, "binary only: the database keeps its writes");
@@ -693,7 +605,7 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
     r.make_db("b.db", &[1]);
     r.install(&rec, &r.build("good", &[("memory/a.db", &[1]), ("memory/b.db", &[1])], PASS));
     // The ADR-040 epoch token every approval request records.
-    let token_before = nucleus_core::approvals::epoch::current(&r.root).unwrap().token;
+    let token_before = nucleus_core::authz_epoch::marker(&r.root).unwrap().token;
     // An approval grant from epoch 0, not consumed when the snapshot is taken.
     r.db("a.db").execute("INSERT INTO grants VALUES (1, 0, 0)", []).unwrap();
     r.install(&rec, &r.build("bad", &[("memory/a.db", &[1, 2]), ("memory/b.db", &[1])], FAIL));
@@ -708,6 +620,7 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
         .unwrap();
         r.db("b.db").execute("INSERT INTO items (v) VALUES ('kept')", []).unwrap();
     }
+    supervisor::answer(&r.layout(), Decision::RollBackNow).unwrap();
     r.supervise(&rec);
     let text = rec.alert_text("rolled-back");
     assert!(text.contains("Restored: memory/a.db"), "{text}");
@@ -725,7 +638,7 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
     assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 1);
     // One marker: the ADR-040 grants of the epoch before the restore are
     // refused too (their token is no longer the current one).
-    assert_ne!(nucleus_core::approvals::epoch::current(&r.root).unwrap().token, token_before);
+    assert_ne!(nucleus_core::authz_epoch::marker(&r.root).unwrap().token, token_before);
     let b: i64 = r.db("b.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
     assert_eq!(b, 1, "a database the build did not change keeps its writes");
     let replaced = r.layout().gen_dir(2).join("replaced-dbs");
@@ -733,7 +646,7 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
 }
 
 #[test]
-fn a_fix_installed_inside_the_window_cancels_the_rollback() {
+fn a_fix_installed_inside_the_window_starts_a_new_window() {
     let r = Root::new("4s");
     let rec = std::sync::Arc::new(Recording::default());
     r.make_db("a.db", &[1]);
@@ -762,6 +675,20 @@ fn a_fix_installed_inside_the_window_cancels_the_rollback() {
 }
 
 #[test]
+fn a_fix_after_a_failed_window_can_use_the_known_good_supervisor() {
+    let r = Root::new("2s");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    r.install(&rec, &r.build_speaking("bad", &[], FAIL, "2", false));
+    r.supervise(&rec);
+    assert!(r.window().checks_failed());
+    let w = r.install(&rec, &r.build("fixed", &[], PASS)).window.unwrap();
+    assert_eq!((w.target, w.chain), (1, vec![2, 3]));
+    r.keep(&rec);
+    assert!(r.installed_text().contains("build fixed"));
+}
+
+#[test]
 fn keep_it_and_roll_back_now() {
     let r = Root::new("1h");
     let rec = Recording::default();
@@ -784,7 +711,7 @@ fn keep_it_and_roll_back_now() {
 }
 
 #[test]
-fn a_changed_window_length_changes_when_the_rollback_runs() {
+fn a_changed_window_length_changes_when_checks_end() {
     let r = Root::new("1h");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
@@ -793,59 +720,34 @@ fn a_changed_window_length_changes_when_the_rollback_runs() {
     let started = Instant::now();
     r.supervise(&rec);
     assert!(started.elapsed() < Duration::from_secs(20));
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
 }
 
-#[tokio::test]
-async fn nucleus_rollback_after_the_window() {
-    let r = Root::new("1h");
-    let rec = Recording::default();
-    r.make_db("a.db", &[1]);
-    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
-    r.install(&rec, &r.build("two", &[("memory/a.db", &[1])], PASS));
-    r.keep(&rec);
-    let args = |root: &Path| vec!["nucleus rollback".into(), "--root".into(), root.as_os_str().to_owned()];
-    generations::run_rollback(args(&r.root)).await.unwrap();
-    assert!(r.installed_text().contains("build one"), "no schema change: the binary only");
 
-    // A build with a schema change that migrated the database: the restore
-    // needs the operator's approval (ADR-043 §5, an ADR-040 request);
-    // nothing changes until he gives it.
-    r.install(&rec, &r.build("three", &[("memory/a.db", &[1, 2])], PASS));
-    r.keep(&rec);
-    r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES (2, 'm', 'now'); INSERT INTO items (v) VALUES ('new');").unwrap();
-    let err = generations::run_rollback(args(&r.root)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("waiting for approval #1"), "{err:#}");
-    assert!(r.installed_text().contains("build three"));
-    let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
-    assert_eq!(n, 1);
-    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0);
-    // Asking again before an answer records no second request.
-    let err = generations::run_rollback(args(&r.root)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("waiting for approval #1"), "{err:#}");
-    let approvals = nucleus_core::approvals::store::open(&r.root).await.unwrap();
-    let req = nucleus_core::approvals::store::get(&approvals, 1).await.unwrap().unwrap();
-    assert_eq!(req.kind, "delete");
-    assert!(req.manifest_json.as_deref().unwrap().contains("restore memory/a.db from "), "{:?}", req.manifest_json);
-    // The operator allows it; the next `nucleus rollback` restores, once.
-    let ep = nucleus_core::approvals::epoch::current(&r.root).unwrap();
-    let cfg = nucleus_core::config::load_approvals(&r.root);
-    let dec = nucleus_core::approvals::store::Decision {
-        allow: true,
-        expected_hash: Some(&req.action_hash),
-        via: "terminal",
-        cause: "test",
-        notify: false,
-        chat_session: None,
-    };
-    nucleus_core::approvals::store::decide(&approvals, &ep.token, &cfg, 1, &dec).await.unwrap().unwrap();
-    generations::run_rollback(args(&r.root)).await.unwrap();
-    assert!(r.installed_text().contains("build one"), "{}", r.installed_text());
-    let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
-    assert_eq!(n, 0, "the snapshot taken before generation three is back");
-    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 1, "the restore started a new epoch");
-    let used = nucleus_core::approvals::store::get(&approvals, 1).await.unwrap().unwrap();
-    assert_eq!(used.state, "used", "the grant ran once");
+#[tokio::test]
+async fn manual_rollback_restores_snapshots_and_advances_the_epoch() {
+    let fixture = Root::new("1h");
+    let recording = Recording::default();
+    fixture.make_db("a.db", &[1]);
+    fixture.install(&recording, &fixture.build("one", &[("memory/a.db", &[1])], PASS));
+    fixture.install(&recording, &fixture.build("two", &[("memory/a.db", &[1])], PASS));
+    fixture.keep(&recording);
+
+    fixture.rollback(&recording).unwrap();
+    assert!(fixture.installed_text().contains("build one"));
+    assert_eq!(nucleus_core::authz_epoch::current(&fixture.root).unwrap(), 0);
+
+    fixture.install(&recording, &fixture.build("three", &[("memory/a.db", &[1, 2])], PASS));
+    fixture.keep(&recording);
+    fixture.db("a.db").execute_batch(
+        "INSERT INTO schema_migrations VALUES (2, 'm', 'now'); INSERT INTO items (v) VALUES ('new');"
+    ).unwrap();
+
+    fixture.rollback(&recording).unwrap();
+    assert!(fixture.installed_text().contains("build one"));
+    let count: i64 = fixture.db("a.db").query_row("SELECT count(*) FROM items", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(nucleus_core::authz_epoch::current(&fixture.root).unwrap(), 1);
 }
 
 // ── regression tests for the review of ADR-043 (/tmp/review-043.md) ─────────
@@ -1163,7 +1065,7 @@ fn h6_a_snapshot_with_a_schema_the_target_does_not_know_is_refused() {
 }
 
 #[test]
-fn h7_a_build_whose_service_crashes_is_rolled_back_although_its_self_test_passes() {
+fn h7_a_crashing_service_prompts_a_notice_when_its_self_test_passes() {
     let r = Root::new("3s");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
@@ -1173,10 +1075,10 @@ fn h7_a_build_whose_service_crashes_is_rolled_back_although_its_self_test_passes
         vec![svc("p.discord", true, None, 3, Some(101)), svc("p.tick", false, None, 5, Some(1))],
     ];
     r.supervise(&rec);
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
     let text = rec.alert_text("failed");
     assert!(text.contains("service-health") && text.contains("p.discord: not running"), "{text}");
-    assert!(r.installed_text().contains("build good"));
+    assert!(r.installed_text().contains("build crashes"));
 }
 
 #[test]
@@ -1212,7 +1114,7 @@ async fn m4_broken_settings_keep_the_window_and_the_recovery_commands_working() 
     *rec.root.lock().unwrap() = Some(r.root.clone());
     supervisor::supervise(&l, &move || nucleus_core::config::load_generations(&root), &rec.deps()).unwrap();
     let w: Window = store::read_json(&l.window_path()).unwrap().unwrap();
-    assert_eq!(w.status, Status::RolledBack);
+    assert!(w.checks_failed());
     assert!(rec.alert_text("settings").contains("cannot be read"));
 }
 
@@ -1703,7 +1605,7 @@ fn r2_m1_a_failure_before_the_first_round_counts() {
     assert_eq!(w.service_baseline.as_ref().unwrap()[0].runs, 100, "read before the restart");
     assert_eq!(w.service_boot.as_deref(), Some("boot-1"));
     r.supervise(&rec);
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
     assert!(rec.alert_text("failed").contains("p.tick: exited with 101"), "{}", rec.alert_text("failed"));
 
     // After a reboot the counters start again: runs=1, exit 101 fails.
@@ -1714,7 +1616,7 @@ fn r2_m1_a_failure_before_the_first_round_counts() {
     r.install(&rec, &r.build("bad-tick", &[], PASS));
     *rec.boot.lock().unwrap() = Some("boot-2".into());
     r.supervise(&rec);
-    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(r.window().checks_failed());
 }
 
 #[test]
@@ -1748,16 +1650,16 @@ fn r2_m2_space_is_counted_per_file_system_and_reserved_for_the_window() {
 }
 
 #[tokio::test]
-async fn r2_m3_bare_rollback_works_with_broken_settings_and_follows_the_open_window() {
-    // Reproduction H: broken TOML during the window, then `nucleus rollback`.
+async fn r2_m3_rollback_now_works_with_broken_settings_and_follows_the_open_window() {
+    // Broken TOML during the window, then the operator's window answer.
     let r = Root::new("1h");
     let rec = Recording::default();
     r.install(&rec, &r.build("good", &[], PASS));
     r.install(&rec, &r.build("bad", &[], FAIL));
     let good_toml = std::fs::read_to_string(r.root.join("nucleus.toml")).unwrap();
     std::fs::write(r.root.join("nucleus.toml"), "[generations\nbroken = ").unwrap();
-    let args = vec!["nucleus rollback".into(), "--root".into(), r.root.as_os_str().to_owned()];
-    generations::run_rollback(args).await.unwrap();
+    let args = vec!["nucleus generations".into(), "rollback-now".into(), "--root".into(), r.root.as_os_str().to_owned()];
+    generations::run(args).await.unwrap();
     assert_eq!(r_window_at(&r, None).decision, Some(Decision::RollBackNow));
 
     // A valid but changed `dir` while the window is open: the recovery
@@ -2063,7 +1965,11 @@ fn unlock_file(f: &Path, mode: u32) {
 /// installed; with `without_window` it installs without a window.
 #[test]
 fn r3_h1_a_target_that_cannot_read_the_new_state_refuses_the_install() {
-    for (protocol, reads) in [(store::PROTOCOL.to_string(), false), ("2".to_string(), true)] {
+    for (protocol, reads) in [
+        (store::PROTOCOL.to_string(), false),
+        (store::AUTOMATIC_ROLLBACK_PROTOCOL.to_string(), true),
+        ("2".to_string(), true),
+    ] {
         let r = Root::new("1h");
         let rec = Recording::default();
         r.install(&rec, &r.build_speaking("old", &[], PASS, &protocol, reads));
@@ -2079,6 +1985,15 @@ fn r3_h1_a_target_that_cannot_read_the_new_state_refuses_the_install() {
         let args = install::Args { binary: r.build("new", &[], PASS), without_window: true, ..Default::default() };
         let rep = install::install(&r.layout(), &r.cfg(), &rec.deps(), &args).unwrap();
         assert!(rep.window.is_none() && r.installed_text().contains("build new"));
+        if protocol == store::AUTOMATIC_ROLLBACK_PROTOCOL.to_string() {
+            assert!(std::fs::read_to_string(r.layout().supervisor_bin()).unwrap().contains("build new"));
+            rec.on_rollback_rename(|| panic!("interrupted rollback"));
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rollback_to_1(&r, &rec))).is_err());
+            assert_eq!(r.window().protocol, store::AUTOMATIC_ROLLBACK_PROTOCOL);
+            assert_eq!(generations::txn::load(&r.layout()).unwrap().unwrap().protocol, store::AUTOMATIC_ROLLBACK_PROTOCOL);
+            assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackCompleted(..)));
+            assert_eq!(r.installed_text(), before);
+        }
     }
 }
 
@@ -2356,8 +2271,9 @@ fn c1_the_protocol_3_manifest_is_unchanged() {
     use sha2::Digest;
     let hex: String = sha2::Sha256::digest(&three).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, "5f0355d732f0f16cedc5b086c6f5276d488bc0e07abc77f13894c84744c8c12b");
-    assert!(dir.join(format!("{}.txt", store::PROTOCOL)).exists());
-    assert_eq!(store::PROTOCOL, 4);
+    let four = std::fs::read_to_string(dir.join("4.txt")).unwrap();
+    let current = std::fs::read_to_string(dir.join(format!("{}.txt", store::PROTOCOL))).unwrap();
+    assert!(four.lines().skip(1).eq(current.lines().skip(1)), "the new supervisor keeps protocol 4's file formats");
 }
 
 // ── ADR-049 C1 fix round ─────────────────────────────────────────────────

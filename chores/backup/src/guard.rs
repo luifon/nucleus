@@ -11,7 +11,7 @@
 //! the path is on before restic runs, and refuses on any mismatch.
 
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// An `sftp:[user@]host:/absolute/path` restic repository.
@@ -158,17 +158,11 @@ pub enum Verdict {
     RootFilesystem(Mount),
     /// The path is on another filesystem than the configured one.
     WrongFilesystem(Mount),
-    /// A test instance's scratch repository (ADR-049): the path exists and
-    /// is inside the instance's workspace root; the separate-disk rule does
-    /// not apply to it.
-    Scratch(Mount),
-    /// [`Policy::Scratch`], but the probed path is not a scratch path.
-    NotScratch,
 }
 
 impl Verdict {
     pub fn passed(&self) -> bool {
-        matches!(self, Verdict::Pass(_) | Verdict::Scratch(_))
+        matches!(self, Verdict::Pass(_))
     }
 
     /// One code-owned line, safe for an alert (no paths or UUIDs).
@@ -178,8 +172,6 @@ impl Verdict {
             Verdict::Missing => "the repository path does not exist on the homelab (HDD not mounted?)",
             Verdict::RootFilesystem(_) => "the repository path is on the homelab's system disk, not the HDD",
             Verdict::WrongFilesystem(_) => "the repository path is not on the configured HDD filesystem",
-            Verdict::Scratch(_) => "a test instance's scratch repository inside its workspace root",
-            Verdict::NotScratch => "in a test instance the path must be a scratch path inside the workspace root",
         }
     }
 
@@ -192,7 +184,6 @@ impl Verdict {
             Self::RootFilesystem(_) => "the local repository path is on the system filesystem",
             Self::WrongFilesystem(_) => "the local repository path is on a different filesystem from the configured UUID",
             Self::Pass(_) => "on the configured local backup filesystem",
-            _ => self.reason(),
         }
     }
 
@@ -204,39 +195,18 @@ pub enum Policy {
     /// ADR-039: the repository must be on the configured HDD filesystem
     /// (`NUCLEUS_BACKUP_HDD_UUID`), never on the filesystem of `/`.
     Hdd { uuid: String },
-    /// ADR-049 §6 step 2: a test instance's scratch repository
-    /// (`nucleus_core::instance::scratch_repository`). It only has to exist
-    /// and be inside the workspace root: it is a test of backup and restore,
-    /// not a copy that must survive the system disk.
-    Scratch { root: PathBuf },
 }
 
-/// The guard's rule for `repository`. A test instance whose repository is a
-/// scratch repository gets [`Policy::Scratch`] and needs no HDD UUID; every
-/// other case (any live instance, a test instance with another repository)
-/// gets [`Policy::Hdd`] and needs `NUCLEUS_BACKUP_HDD_UUID`.
-pub fn policy_for(test_instance: bool, workspace_root: &Path, repository: &str, hdd_uuid: Option<&str>) -> Result<Policy> {
-    if test_instance && nucleus_core::instance::scratch_repository(workspace_root, repository) {
-        return Ok(Policy::Scratch { root: workspace_root.to_path_buf() });
-    }
+/// The guard's HDD rule for the configured repository.
+pub fn policy_for(hdd_uuid: Option<&str>) -> Result<Policy> {
     let uuid = hdd_uuid.filter(|u| !u.trim().is_empty()).context("NUCLEUS_BACKUP_HDD_UUID is not set (.env)")?;
     Ok(Policy::Hdd { uuid: uuid.to_string() })
 }
 
-/// [`evaluate`] under `policy` for the probed `path`.
-pub fn evaluate_for(policy: &Policy, path: &str, repo: Option<&Mount>, root: &Mount) -> Verdict {
-    match policy {
-        Policy::Hdd { uuid } => evaluate(repo, root, uuid),
-        Policy::Scratch { root: ws } => {
-            if !nucleus_core::instance::scratch_repository(ws, path) {
-                return Verdict::NotScratch;
-            }
-            match repo {
-                None => Verdict::Missing,
-                Some(m) => Verdict::Scratch(m.clone()),
-            }
-        }
-    }
+/// [`evaluate`] under the configured policy.
+pub fn evaluate_for(policy: &Policy, _path: &str, repo: Option<&Mount>, root: &Mount) -> Verdict {
+    let Policy::Hdd { uuid } = policy;
+    evaluate(repo, root, uuid)
 }
 
 /// Decide from the two probes. The root check comes first: a configured
@@ -323,11 +293,6 @@ async fn mac_volume_uuid(source: &str) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 async fn mac_local_check(path: &str, policy: &Policy) -> Result<Verdict> {
-    if let Policy::Scratch { root } = policy {
-        if !nucleus_core::instance::scratch_repository(root, path) {
-            return Ok(Verdict::NotScratch);
-        }
-    }
     let path_ref = Path::new(path);
     match tokio::fs::metadata(path_ref).await {
         Ok(meta) => anyhow::ensure!(meta.is_dir(), "the local repository path is not a directory"),
@@ -335,9 +300,6 @@ async fn mac_local_check(path: &str, policy: &Policy) -> Result<Verdict> {
         Err(e) => return Err(e).context("reading the local repository path"),
     }
     let mut repo = mac_mount(path_ref)?;
-    if let Policy::Scratch { .. } = policy {
-        return Ok(Verdict::Scratch(repo));
-    }
     let root = mac_mount(Path::new("/"))?;
     // Modern macOS mounts its writable system volume separately from /.
     if repo.target == "/" || repo.device() == root.device() || repo.target == "/System/Volumes/Data" {
@@ -461,17 +423,6 @@ mod tests {
         assert!(!v.passed(), "{v:?}");
     }
 
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn mac_scratch_repository_uses_the_local_filesystem() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("repository");
-        std::fs::create_dir(&path).unwrap();
-        let repo = parse_repo(path.to_str().unwrap()).unwrap();
-        let policy = Policy::Scratch { root: root.path().to_path_buf() };
-        assert!(matches!(check(&repo, repo.path(), &policy, 1).await.unwrap(), Verdict::Scratch(_)));
-    }
-
     #[tokio::test]
     async fn a_local_probe_launch_failure_is_not_reported_as_ssh() {
         let repo = parse_repo("/repository").unwrap();
@@ -542,61 +493,18 @@ mod tests {
         assert!(probe_command("/srv/x").contains("--target '/srv/x'"));
     }
 
-    // ── ADR-049 §6 step 2: a test instance's scratch repository ───────────
-
-    /// A workspace root with a scratch repository folder, on the test
-    /// machine's root filesystem (the probes below say so).
-    fn scratch_ws() -> (tempfile::TempDir, String) {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join("restic")).unwrap();
-        let repo = d.path().join("restic").to_string_lossy().into_owned();
-        (d, repo)
-    }
-
-    #[test]
-    fn test_instance_scratch_repository_passes_on_the_root_filesystem() {
-        let (d, repo) = scratch_ws();
-        let policy = policy_for(true, d.path(), &repo, None).unwrap();
-        assert!(matches!(policy, Policy::Scratch { .. }), "{policy:?}");
-        let root = m(ROOT, "/dev/nvme0n1p6[/@]", "/");
-        let home = m(ROOT, "/dev/nvme0n1p6[/@/home]", "/home");
-        let v = evaluate_for(&policy, &repo, Some(&home), &root);
-        assert!(v.passed(), "{v:?}");
-        // The rest of the guard stays: a missing path is refused, and so is
-        // a probed path that is not a scratch path.
-        assert_eq!(evaluate_for(&policy, &repo, None, &root), Verdict::Missing);
-        assert_eq!(evaluate_for(&policy, "/srv/elsewhere", Some(&home), &root), Verdict::NotScratch);
-    }
-
-    #[test]
-    fn test_instance_other_repository_keeps_the_hdd_rule() {
-        let (d, _) = scratch_ws();
-        let other = tempfile::tempdir().unwrap();
-        let repo = other.path().join("restic").to_string_lossy().into_owned();
-        // Outside the root: not scratch. No UUID: refused at once.
-        assert!(policy_for(true, d.path(), &repo, None).is_err());
-        let policy = policy_for(true, d.path(), &repo, Some(HDD)).unwrap();
-        assert_eq!(policy, Policy::Hdd { uuid: HDD.into() });
-        let root = m(ROOT, "/dev/sda2", "/");
-        assert!(matches!(evaluate_for(&policy, &repo, Some(&m(ROOT, "/dev/sda2", "/")), &root), Verdict::RootFilesystem(_)));
-        assert!(policy_for(true, d.path(), "sftp:backup-host:/srv/r", Some(HDD)).unwrap() == Policy::Hdd { uuid: HDD.into() });
-    }
-
     #[test]
     fn live_instance_is_refused_on_the_root_filesystem() {
-        // The same path a test instance may use: a live instance gets the
-        // ADR-039 rule and needs the UUID.
-        let (d, repo) = scratch_ws();
-        assert!(policy_for(false, d.path(), &repo, None).is_err());
-        let policy = policy_for(false, d.path(), &repo, Some(HDD)).unwrap();
+        assert!(policy_for(None).is_err());
+        let policy = policy_for(Some(HDD)).unwrap();
         let root = m(ROOT, "/dev/nvme0n1p6[/@]", "/");
         let home = m(ROOT, "/dev/nvme0n1p6[/@/home]", "/home");
-        assert!(matches!(evaluate_for(&policy, &repo, Some(&home), &root), Verdict::RootFilesystem(_)));
+        assert!(matches!(evaluate_for(&policy, "/home/backups", Some(&home), &root), Verdict::RootFilesystem(_)));
     }
 
     #[test]
     fn live_instance_on_the_hdd_passes() {
-        let policy = policy_for(false, Path::new("/w"), "sftp:backup-host:/srv/backups/r", Some(HDD)).unwrap();
+        let policy = policy_for(Some(HDD)).unwrap();
         let root = m(ROOT, "/dev/sda2", "/");
         let hdd = m(HDD, "/dev/sdb1", "/srv/backups");
         assert!(matches!(evaluate_for(&policy, "/srv/backups/r", Some(&hdd), &root), Verdict::Pass(_)));

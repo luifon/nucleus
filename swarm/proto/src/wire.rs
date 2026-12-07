@@ -772,20 +772,20 @@ mod tests {
 /// Closed vocabulary only: a worker never sends an error body or agent text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AlertKind { LinkDevice, RenewTailnetKey, Backup, OffsiteBackup, Generations, Disk, Jobs, Ticks, WhatsApp, Approvals }
+pub enum AlertKind { LinkDevice, RenewTailnetKey, Backup, OffsiteBackup, Generations, Disk, Jobs, Ticks, WhatsApp, #[serde(rename = "approvals")] Retired }
 pub const ALERT_KINDS: &[AlertKind] = &[
     AlertKind::LinkDevice,AlertKind::RenewTailnetKey,AlertKind::Backup,AlertKind::OffsiteBackup,
-    AlertKind::Generations,AlertKind::Disk,AlertKind::Jobs,AlertKind::Ticks,AlertKind::WhatsApp,AlertKind::Approvals,
+    AlertKind::Generations,AlertKind::Disk,AlertKind::Jobs,AlertKind::Ticks,AlertKind::WhatsApp,
 ];
 impl AlertKind {
     pub fn word(self) -> &'static str { match self {
         Self::LinkDevice=>"link-device", Self::RenewTailnetKey=>"renew-tailnet-key", Self::Backup=>"backup", Self::OffsiteBackup=>"offsite-backup",
-        Self::Generations=>"generations", Self::Disk=>"disk", Self::Jobs=>"jobs", Self::Ticks=>"ticks", Self::WhatsApp=>"whatsapp", Self::Approvals=>"approvals",
+        Self::Generations=>"generations", Self::Disk=>"disk", Self::Jobs=>"jobs", Self::Ticks=>"ticks", Self::WhatsApp=>"whatsapp", Self::Retired=>"retired",
     }}
     pub fn text(self) -> &'static str { match self {
         Self::LinkDevice=>"link its WhatsApp device", Self::RenewTailnetKey=>"renew its private network key",
         Self::Backup=>"check its backup", Self::OffsiteBackup=>"check its off-site backup", Self::Generations=>"check its update", Self::Disk=>"make disk space",
-        Self::Jobs=>"check its local jobs", Self::Ticks=>"check its control jobs", Self::WhatsApp=>"check its WhatsApp connection", Self::Approvals=>"review approvals after the takeover",
+        Self::Jobs=>"check its local jobs", Self::Ticks=>"check its control jobs", Self::WhatsApp=>"check its WhatsApp connection", Self::Retired=>"retired notice",
     }}
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -798,18 +798,10 @@ pub struct OperatorStatus {
     pub unknown_alerts: Vec<AlertKind>,
     #[serde(default)]
     pub return_unknown: bool,
-    /// Decider-owned snapshot, taken once at promotion, never from a later count.
-    #[serde(default)]
-    pub approval_review: Option<ApprovalReview>,
-    /// A failed local read is unknown, never evidence of zero pending requests.
-    #[serde(default)]
-    pub approval_count_error: bool,
     #[serde(default)]
     pub sent_notices: Vec<SentNotice>,
     #[serde(default)]
     pub episodes: Vec<AlertEpisode>,
-    #[serde(default)]
-    pub pending_approvals: u64,
     #[serde(default)]
     pub answer_remaining_ms: Option<u64>,
     pub alerts: Vec<AlertKind>,
@@ -997,14 +989,6 @@ pub enum NoticeKind {Blocked,Action,FirstDown,DeciderOutage}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct SentNotice {pub kind:NoticeKind,pub at_wall:i64}
 
-/// Only node names, a term and a count; no approval contents or grants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalReview {
-    pub term: u64,
-    pub primary: String,
-    pub previous: String,
-    pub pending: Option<u64>,
-}
 /// Closed push texts. No registration carries a node's text or dashboard address.
 pub const NO_REPORTS_NOTICE: &str = "Nucleus: the decider receives no report from any node. If Nucleus still answers on WhatsApp, a node is serving and only the decider connection is affected. Open this dashboard to check the nodes.";
 /// Rule A (operator decision of 2026-11-23): the no-primary push when the

@@ -63,26 +63,13 @@ pub fn personal_archive_root(workspace_root: &Path) -> PathBuf {
 /// and a skill there wins over a same-named project or `--add-dir` skill.
 /// `None` when HOME is unset or empty.
 pub fn global_skills_root() -> Option<PathBuf> {
-    if let Some(c) = test_claude_home() {
-        return Some(c.join("skills"));
-    }
     home_dir().map(|h| global_skills_root_in(&h))
-}
-
-/// A test instance's own Claude Code folder for this process (ADR-049
-/// package 2), where its user-level skills are; None for a live instance.
-fn test_claude_home() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    crate::instance::claude_config_dir(&cwd, None)
 }
 
 /// `$HOME/.claude/skills-archive` — archived machine-wide skills (tier
 /// "global-archive"). Claude Code does not load this directory. `None` when
 /// HOME is unset or empty.
 pub fn global_archive_root() -> Option<PathBuf> {
-    if let Some(c) = test_claude_home() {
-        return Some(c.join("skills-archive"));
-    }
     home_dir().map(|h| global_archive_root_in(&h))
 }
 
@@ -453,14 +440,7 @@ impl LibraryRoots {
 
     /// Roots for `workspace_root`, with the global roots under `$HOME`.
     pub fn for_workspace(workspace_root: &Path) -> Self {
-        let mut roots = Self::new(workspace_root, home_dir().as_deref());
-        // A test instance's user-level skills are in its own Claude Code
-        // folder (ADR-049 package 2).
-        if let Some(c) = crate::instance::claude_config_dir(workspace_root, None) {
-            roots.global = Some(c.join("skills"));
-            roots.global_archive = Some(c.join("skills-archive"));
-        }
-        roots
+        Self::new(workspace_root, home_dir().as_deref())
     }
 
     pub fn root(&self, tier: SkillTier) -> Option<&Path> {

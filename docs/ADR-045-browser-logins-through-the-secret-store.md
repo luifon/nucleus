@@ -1,5 +1,11 @@
 # ADR-045 — Browser logins through the self-hosted secret store
 
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
 Date: 2026-11-11
 Status: accepted; implemented 2026-11-12, not installed (the OS users, the
 broker and the logins dashboard are set up by the operator). Not built: the
@@ -50,13 +56,11 @@ the decisions of the review rounds are in
   and purges.
 - [[ADR-035]] — the credential exclusions of vault search apply to the
   Obsidian credential notes that stay in the vault.
-- [[ADR-015]] — amended through ADR-040 §6 for two dashboard routes: the
+- [[ADR-015]] — the dashboard operator gate covers the
   broker unlock and the input of the live login view need a fresh passkey
   or TOTP confirmation.
 - [[ADR-033]] — browser tasks run as tasks; a login step that needs the
   operator is reported to the task's origin.
-- [[ADR-040]] — a login step follows the same routing rules as an approval
-  request: the working session's chat first, WhatsApp after 10 minutes.
 - [[ADR-046]] — every login step that needs the operator, and every locked
   broker with a waiting consumer, is listed in the "what needs you" view.
 - [[ADR-047]] — each node has its own broker and its own operational
@@ -166,8 +170,7 @@ locked start; this is an accepted trade-off. The operator unlocks it in a
 terminal of the operator's own OS user (`nucleus broker unlock`, run from
 the root-owned copy of the binary). A dashboard that runs as its own OS
 user (the logins dashboard) may also unlock when the allowlist opts in
-(`[dashboard] unlock = true`, off by default); that needs the confirmation
-of ADR-040 §6. The workspace user's dashboard only shows the state.
+(`[dashboard] unlock = true`, off by default); that needs dashboard operator confirmation. The workspace user's dashboard only shows the state.
 
 ### 5. Cleanup first (ADR-028 Gate −1)
 
@@ -200,15 +203,13 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
 - The dashboard shows a live view of that browser page (Chrome
   screencast); during a login through the broker, that is the page in the
   broker's own browser context. The operator clicks and types in it. The
-  live view's input route requires the passkey or TOTP confirmation of
-  ADR-040 §6 (one confirmation unlocks that browser for 15 minutes). The
+  live view's input route requires dashboard passkey or TOTP confirmation (one confirmation unlocks that browser for 15 minutes). The
   task continues when the page moves past the login.
 - When the task comes from a session he is working in, the request goes to
   that session's chat instead of WhatsApp. It goes to WhatsApp after 10
-  minutes (ADR-040's `chat_whatsapp_after_minutes`) without an answer: the
+  minutes if the operator has not answered: the
   step has not ended. When the task is background work, the request goes
-  to WhatsApp at once. Which of the two is decided from the process tree,
-  as for approvals.
+  to WhatsApp at once. The process tree identifies the caller.
 - Every request also appears in the "what needs you" view (ADR-046).
 - Device-bound passkeys cannot work in a remote browser. The fallback is a
   visible browser window on the machine that runs the task (not built: the
@@ -230,7 +231,7 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   value consumer. There is no cache to fall back to.
 - The live login view (and the unlock, when the logins dashboard may
   unlock) need a confirmation at most every 15 minutes per browser
-  (ADR-040 §6).
+  by default.
 - After every machine restart, consumers wait until the operator unlocks
   the broker. The "what needs you" item and the WhatsApp alert report the
   wait (§4).
@@ -239,8 +240,7 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   can receive a value. Root, the consumer users and the broker's user
   remain trusted.
 - Once logged in, a session can act on the site as the operator for the
-  life of the session. This ADR protects the password, not the actions
-  taken after login; approvals for those actions are ADR-040.
+  life of the session. The broker protects the credentials used to log in.
 
 ## Rejected alternatives
 
@@ -272,7 +272,7 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
 2. Decided at build time: the operator unlocks a broker in a terminal of
    the operator's own OS user (locally or over ssh); the logins dashboard
    may unlock only with `[dashboard] unlock = true` in the allowlist and the
-   confirmation of ADR-040 §6 (§4).
+   dashboard operator confirmation (§4).
 3. Origin: this design follows the operator's earlier decision that an
    agent must not hold reusable passwords, and the persistent authenticated
    sessions of ADR-022.
@@ -304,7 +304,7 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
 - **Outage:** with Vaultwarden unreachable, every request is refused and the
   task reports a failed login.
 - **Dashboard confirmation:** a logins-dashboard unlock or a live-view input from a
-  worker machine, a session, or a browser without the ADR-040 §6 cookie is
+  worker machine, a session, or a browser without the operator confirmation cookie is
   refused; after a passkey or TOTP confirmation it passes; after 15
   minutes it is refused again.
 - **Locked start:** after a restart the broker refuses until unlocked; a

@@ -34,7 +34,7 @@ import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
-import ApprovalsPage from "./pages/ApprovalsPage";
+import OperatorPage from "./pages/OperatorPage";
 import SwarmReturnsPage from "./pages/SwarmReturnsPage";
 import SwarmPage from "./pages/SwarmPage";
 import SettingsPage from "./pages/SettingsPage";
@@ -69,10 +69,10 @@ const STATUS_PATH = "/status";
 
 export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
-  { path: "/needs-you", label: "needs you", icon: BellDot,         group: "daily",         impl: "scaffolded" },
+  { path: "/needs-you", label: "Blocked", icon: BellDot,         group: "daily",         impl: "scaffolded" },
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/work",      label: "work",      icon: Inbox,           group: "daily",         impl: "scaffolded" },
-  { path: "/approvals", label: "approvals", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
+  { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
   { path: "/reminders", label: "reminders", icon: Bell,            group: "manage",        impl: "scaffolded" },
@@ -159,7 +159,7 @@ export default function App() {
               <Route path="/reminders" element={<RemindersPage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/work" element={<WorkPage />} />
-              <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/operator" element={<OperatorPage />} />
               <Route path="/swarm" element={<SwarmPage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/swarm/returns" element={<SwarmReturnsPage />} />
@@ -187,7 +187,7 @@ export default function App() {
   );
 }
 
-/** How often the always-visible "needs you" count refreshes. */
+/** How often the always-visible "Blocked" count refreshes. */
 const NEEDS_YOU_POLL_MS = 60_000;
 
 function Sidebar({ open, onClose, waiting }: { open: boolean; onClose: () => void; waiting: number }) {

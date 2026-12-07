@@ -191,7 +191,7 @@ pub async fn add_to(report: &mut crate::instance::Report) {
         return;
     }
     let root = settings.identity.workspace_root.clone();
-    let url = super::report::decider_url(&root, settings.instance.test).map_err(|e| format!("{e:#}"));
+    let url = super::report::decider_url(&root, false).map_err(|e| format!("{e:#}"));
     let found = match &url {
         Ok(u) => Some(probe(u, None, Duration::from_secs(10), chrono::Utc::now().timestamp_millis()).await),
         Err(_) => None,
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn no_row_when_the_swarm_is_off() {
-        let mut report = crate::instance::Report { test: false, actions: vec![], paths: vec![], states: vec![], warnings: vec![] };
+        let mut report = crate::instance::Report { paths: vec![], states: vec![], warnings: vec![] };
         let p = Probe { reachable: Ok(()), days_left: Some(3), served_der: None };
         push_row(&mut report, false, &Ok("https://decider.example.com:8443".into()), Some(&p));
         assert!(report.states.is_empty() && report.warnings.is_empty());

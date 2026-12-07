@@ -193,7 +193,7 @@ if [ -n "$SOURCE_REV" ] && [ -n "$(git -C "$REPO" status --porcelain --untracked
 fi
 # NUCLEUS_INSTALL_WITHOUT_WINDOW=1: install even when the installed build
 # cannot supervise this build's check window (the install says so and is
-# refused otherwise); there is then no automatic rollback (ADR-043).
+# refused otherwise); the install still keeps the previous generation (ADR-043).
 WITHOUT_WINDOW=""
 [ "${NUCLEUS_INSTALL_WITHOUT_WINDOW:-}" = 1 ] && WITHOUT_WINDOW="--without-window"
 CHECKPOINT_ARGS=()

@@ -1,7 +1,6 @@
 use super::*;
 
-/// A valid table: two main-vendor providers, a low-cost one for simple
-/// items with one session at a time.
+/// A valid table with two providers and a configured fallback.
 fn table() -> ModelsConfig {
     toml::from_str(
         r#"
@@ -23,23 +22,6 @@ no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" 
 allowed = ["claude-haiku-4-5"]
 max_sessions = 1
 
-[[level]]
-level = "lead"
-use = [{ provider = "anthropic", model = "claude-opus-4-8", reason = "plans", review_on = "2027-02-20" }]
-
-[[level]]
-level = "hard"
-use = [
-  { provider = "anthropic", model = "claude-opus-4-8", reason = "builds", review_on = "2027-02-20" },
-  { provider = "anthropic" },
-]
-
-[[level]]
-level = "simple"
-use = [
-  { provider = "anthropic-small", model = "claude-haiku-4-5", reason = "cheap", review_on = "2027-02-20" },
-  { provider = "anthropic", model = "claude-sonnet-4-6", reason = "fallback", review_on = "2027-02-20" },
-]
 "#,
     )
     .unwrap()
@@ -62,13 +44,8 @@ fn every_rule_refuses_with_its_named_text() {
         let e = t.validate().expect_err(rule);
         assert!(e.to_string().starts_with(rule), "{rule}: {e}");
     };
-    refused(&|t| t.levels.retain(|l| l.level != "simple"), "models-level-missing:");
-    refused(&|t| t.levels[0].level = "huge".into(), "models-level-unknown:");
-    refused(&|t| { let l = t.levels[1].clone(); t.levels.push(l) }, "models-level-twice:");
-    refused(&|t| t.levels[2].entries.clear(), "models-level-empty:");
     refused(&|t| t.providers[0].name = " ".into(), "models-provider-unnamed:");
     refused(&|t| { let p = t.providers[0].clone(); t.providers.push(p) }, "models-provider-twice:");
-    refused(&|t| t.levels[2].entries[0].provider = "nobody".into(), "models-provider-unknown:");
     refused(&|t| t.providers[1].runner = "other-program".into(), "models-runner-unknown:");
     // Codex runs task sessions without a window (ADR-049 C3).
     let mut t = table();
@@ -77,71 +54,19 @@ fn every_rule_refuses_with_its_named_text() {
     refused(&|t| t.providers[1].no_training = None, "models-no-training:");
     refused(&|t| t.providers[1].no_training.as_mut().unwrap().source = String::new(), "models-no-training:");
     refused(&|t| t.providers[1].no_training.as_mut().unwrap().checked_on = "20 Nov".into(), "models-bad-date:");
-    refused(&|t| t.levels[2].entries[0].model = Some("claude-opus-4-8".into()), "models-model-not-allowed:");
-    refused(&|t| t.levels[1].entries[0].reason = None, "models-pin-without-reason:");
-    refused(&|t| t.levels[1].entries[0].review_on = None, "models-pin-without-reason:");
-    refused(&|t| t.levels[1].entries[0].review_on = Some("soon".into()), "models-bad-date:");
-    // lead and hard only on a main vendor (§4.1).
-    refused(&|t| t.levels[1].entries[1].provider = "anthropic-small".into(), "models-not-main-vendor:");
-    refused(&|t| t.levels[0].entries[0] = Use { provider: "anthropic-small".into(), model: None, reason: None, review_on: None }, "models-not-main-vendor:");
     refused(&|t| t.claude_code_fallback = Some("claude-haiku-4-6".into()), "models-fallback-not-allowed:");
-    // An entry without a model is not a pin: no reason needed.
-    let mut t = table();
-    t.levels[1].entries[1].reason = None;
-    assert_eq!(t.validate(), Ok(()));
-}
-
-fn pick(t: &ModelsConfig, level: &str, facts: &Facts) -> Choice {
-    match choose(t, level, facts, &[]) {
-        Chosen::Use(c) => c,
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn choose_takes_the_first_free_entry_of_the_level() {
-    let t = table();
-    let none = Facts::default();
-    let c = pick(&t, "hard", &none);
-    assert_eq!((c.provider.as_deref(), c.runner, c.model.as_deref(), c.position), (Some("anthropic"), RunnerId::ClaudeCode, Some("claude-opus-4-8"), 0));
-    let c = pick(&t, "simple", &none);
-    assert_eq!((c.provider.as_deref(), c.model.as_deref(), c.position), (Some("anthropic-small"), Some("claude-haiku-4-5"), 0));
-    // The low-cost provider runs one session: the next entry.
-    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into(), ..Default::default() };
-    let c = pick(&t, "simple", &full);
-    assert_eq!((c.provider.as_deref(), c.model.as_deref(), c.position), (Some("anthropic"), Some("claude-sonnet-4-6"), 1));
-    assert!(c.why.contains("anthropic-small at its session limit"), "{}", c.why);
-    // Every entry full: wait.
-    let mut one = t.clone();
-    one.levels[2].entries.truncate(1);
-    assert_eq!(choose(&one, "simple", &full, &[]), Chosen::Wait);
-    // The entry without a model: the program's default.
-    let mut d = t.clone();
-    d.levels[1].entries.remove(0);
-    let c = pick(&d, "hard", &none);
-    assert_eq!((c.model_label().to_string(), c.model), ("default".to_string(), None));
-    // No table: today's behaviour for every level.
-    for l in LEVELS {
-        let c = pick(&ModelsConfig::default(), l, &none);
-        assert_eq!((c.provider, c.runner, c.model, c.position), (None, RunnerId::ClaudeCode, None, 0));
-    }
 }
 
 #[test]
 fn a_choice_is_recorded_in_links_and_read_back_exactly() {
-    let c = pick(&table(), "simple", &Facts::default());
-    let links = c.links("simple");
-    assert_eq!(
-        links,
-        [
-            ("level".to_string(), "simple".to_string()),
-            ("runner".to_string(), "claude-code".to_string()),
-            ("model".to_string(), "claude-haiku-4-5".to_string()),
-            ("provider".to_string(), "anthropic-small".to_string()),
-        ]
-    );
+    let links = vec![
+        ("level".to_string(), "simple".to_string()),
+        ("runner".to_string(), "claude-code".to_string()),
+        ("model".to_string(), "claude-haiku-4-5".to_string()),
+        ("provider".to_string(), "anthropic-small".to_string()),
+    ];
     assert_eq!(recorded(&links), Ok(Some((RunnerId::ClaudeCode, Some("claude-haiku-4-5".to_string())))));
-    let d = pick(&ModelsConfig::default(), "hard", &Facts::default());
+    let Chosen::Use(d) = choose_default(None, &[]) else { panic!("default choice") };
     assert_eq!(recorded(&d.links("hard")), Ok(Some((RunnerId::ClaudeCode, None))));
     assert_eq!(recorded(&[]), Ok(None));
     let l = |r: &str| vec![("runner".to_string(), r.to_string()), ("model".to_string(), "m".to_string())];
@@ -157,8 +82,7 @@ fn the_table_is_read_from_the_workspace_and_a_refused_one_is_an_error() {
     std::fs::write(d.path().join("nucleus.toml"), "[other]\nx = 1\n").unwrap();
     assert_eq!(table_at(d.path()).unwrap(), ModelsConfig::default());
     std::fs::write(d.path().join("nucleus.toml"), "[[models.level]]\nlevel = \"hard\"\nuse = [{ provider = \"p\" }]\n").unwrap();
-    let e = table_at(d.path()).unwrap_err();
-    assert!(format!("{e:#}").contains("models-level-missing:"), "{e:#}");
+    assert_eq!(table_at(d.path()).unwrap(), ModelsConfig::default());
 }
 
 /// The committed example's table loads and passes the rules.
@@ -385,23 +309,6 @@ fn the_scan_reads_production_code_after_a_test_helper() {
     assert!(text_findings("nucleus.toml.example", "# [[models.provider]]\n# allowed = [\"claude-opus-4-8\"]\n# [other]\n").is_empty());
 }
 
-/// Review C2-01: an entry whose model could not start for this session is
-/// skipped; the next entry is chosen with its position; with none left the
-/// session waits (used up), which is not the same as a full provider.
-#[test]
-fn a_model_that_could_not_start_is_skipped_until_the_list_is_used_up() {
-    let t = table();
-    let none = Facts::default();
-    let skip = vec![skip_key(Some("anthropic"), Some("claude-opus-4-8"))];
-    let Chosen::Use(c) = choose(&t, "hard", &none, &skip) else { panic!() };
-    assert_eq!((c.model, c.position), (None, 1));
-    assert!(c.why.contains("claude-opus-4-8 could not start"), "{}", c.why);
-    let both = vec![skip[0].clone(), skip_key(Some("anthropic"), None)];
-    assert_eq!(choose(&t, "hard", &none, &both), Chosen::UsedUp);
-    // The built-in default (no level table) is one entry.
-    assert_eq!(choose(&ModelsConfig::default(), "lead", &none, &[skip_key(None, None)]), Chosen::UsedUp);
-}
-
 #[test]
 fn a_refusal_is_read_from_the_error_text_by_its_code_owned_prefix() {
     assert_eq!(ChoiceRefusal::of(&unavailable_text(Some("m"))), Some(ChoiceRefusal::Unavailable));
@@ -415,26 +322,6 @@ fn a_refusal_is_read_from_the_error_text_by_its_code_owned_prefix() {
     assert!(answered_matches("default", "anything"));
     assert!(answered_matches("claude-opus-4-8[1m]", "claude-opus-4-8"));
     assert!(!answered_matches("claude-opus-4-8", "claude-sonnet-4-6"));
-}
-
-/// Review C2-05: an entry without `model` needs the provider's
-/// `allow_default = true`.
-#[test]
-fn an_entry_without_a_model_needs_allow_default() {
-    let mut t = table();
-    t.providers[0].allow_default = false;
-    let e = t.validate().unwrap_err();
-    assert!(e.to_string().starts_with("models-default-not-allowed:"), "{e}");
-    assert_eq!(allowed_of(&table(), "anthropic-small"), Some(&["claude-haiku-4-5".to_string()][..]));
-}
-
-/// Review C2-07: whether every entry of a level is of a main vendor.
-#[test]
-fn code_may_approve_only_levels_on_main_vendors() {
-    let t = table();
-    assert!(level_on_main_vendors(&t, "hard"));
-    assert!(!level_on_main_vendors(&t, "simple"), "simple names anthropic-small (main_vendor = false)");
-    assert!(level_on_main_vendors(&ModelsConfig::default(), "simple"));
 }
 
 /// Review C2-02: the bot's fallback comes from `nucleus models fallback`,
@@ -457,161 +344,4 @@ fn the_fallback_report_gives_no_fallback_for_a_refused_table() {
     )
     .unwrap();
     assert_eq!(fallback_report(d.path()), FallbackReport { fallback: Some("m".into()), refused: None });
-}
-
-/// ADR-049 §3.3, C3: the reviewer is not the vendor that built, when the
-/// table gives `hard` another main vendor; otherwise the same vendor, with
-/// the reason saying the review is not independent.
-#[test]
-fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
-    let mut t = table();
-    t.providers.push(Provider {
-        name: "other".into(),
-        runner: "codex".into(),
-        endpoint: None,
-        key_env: None,
-        main_vendor: true,
-        no_training: Some(NoTraining { endpoint_host: None, checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
-        allowed: vec!["m-codex".into()],
-        allow_default: false,
-        max_sessions: 1,
-        usage_guard: None,
-        model_list: None,
-    });
-    t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
-    assert_eq!(t.validate(), Ok(()));
-    let none = Facts::default();
-    let use_of = |c: Chosen| match c {
-        Chosen::Use(c) => c,
-        o => panic!("{o:?}"),
-    };
-    let c = use_of(choose_reviewer(&t, &none, &[], &["claude-code".into()]));
-    assert_eq!((c.provider.as_deref(), c.position), (Some("other"), 2));
-    assert!(c.why.contains("not the vendor that built"), "{}", c.why);
-    let c = use_of(choose_reviewer(&t, &none, &[], &["codex".into()]));
-    assert_eq!(c.provider.as_deref(), Some("anthropic"));
-    // Both vendors built: the same vendor, not independent.
-    let c = use_of(choose_reviewer(&t, &none, &[], &["claude-code".into(), "codex".into()]));
-    assert!(c.why.contains("not independent"), "{}", c.why);
-    // The other vendor is at its session limit: the review waits for it.
-    let full = Facts { sessions: [("other".to_string(), 1)].into(), ..Default::default() };
-    assert_eq!(choose_reviewer(&t, &full, &[], &["claude-code".into()]), Chosen::Wait);
-    // Its model could not start: the same vendor.
-    let skip = vec![skip_key(Some("other"), Some("m-codex"))];
-    assert!(use_of(choose_reviewer(&t, &none, &skip, &["claude-code".into()])).why.contains("not independent"));
-}
-
-/// ADR-049 C5: the usage guard in `choose`. Over the share or with no
-/// recent reading, a guarded provider is skipped like one at its session
-/// limit and the level's next entry is taken; with none left the session
-/// waits with the guard's reason. Open: unchanged. A provider marked
-/// `usage_guard = false` is never held; the built-in default is held.
-#[test]
-fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
-    use crate::usage::guard::Verdict;
-    let over = Verdict::Over { used: 80.0, allowed: 64.0, age_minutes: 5 };
-    let unknown = Verdict::Unknown { age_minutes: Some(90), cause: None };
-    let open = Verdict::Open { used: 20.0, allowed: 64.0 };
-    let with = |v: &Verdict| Facts { guard: Some(v.clone()), ..Default::default() };
-    // A table with a second, unguarded provider (a Codex account) on hard.
-    let mut t = table();
-    t.providers.push(Provider {
-        name: "other".into(),
-        runner: "codex".into(),
-        endpoint: None,
-        key_env: None,
-        main_vendor: true,
-        no_training: Some(NoTraining { endpoint_host: None, checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
-        allowed: vec!["m-codex".into()],
-        allow_default: false,
-        max_sessions: 0,
-        usage_guard: None,
-        model_list: None,
-    });
-    t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
-    assert_eq!(t.validate(), Ok(()));
-    assert!(t.providers[0].guarded() && !t.providers[2].guarded(), "claude-code guarded by default, codex not");
-
-    assert_eq!(pick(&t, "hard", &with(&open)).provider.as_deref(), Some("anthropic"));
-    for v in [&over, &unknown] {
-        let c = pick(&t, "hard", &with(v));
-        assert_eq!((c.provider.as_deref(), c.position), (Some("other"), 2), "{v:?}");
-        assert!(c.why.contains("held by the usage guard"), "{}", c.why);
-    }
-    // Only guarded providers on the level: the session waits, named.
-    assert_eq!(choose(&t, "lead", &with(&over), &[]), Chosen::Held(over.text()));
-    assert_eq!(choose(&t, "simple", &with(&unknown), &[]), Chosen::Held(unknown.text()));
-    // Not guarded (no fact): unchanged.
-    assert_eq!(pick(&t, "lead", &Facts::default()).provider.as_deref(), Some("anthropic"));
-    // The operator turns the guard off for a provider.
-    let mut off = t.clone();
-    off.providers[0].usage_guard = Some(false);
-    assert_eq!(pick(&off, "lead", &with(&over)).provider.as_deref(), Some("anthropic"));
-    // The built-in default (no table) is the operator's Claude Code account.
-    assert_eq!(choose(&ModelsConfig::default(), "hard", &with(&over), &[]), Chosen::Held(over.text()));
-    // A provider at its session limit plus one held: still the guard's wait.
-    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into(), guard: Some(over.clone()), ..Default::default() };
-    assert_eq!(choose(&t, "simple", &full, &[]), Chosen::Held(over.text()));
-    // The reviewer's choice passes the guard's wait through.
-    assert_eq!(choose_reviewer(&table(), &with(&over), &[], &["claude-code".into()]), Chosen::Held(over.text()));
-    // usage_guard = true on a runner without a reading is refused.
-    let mut bad = t.clone();
-    bad.providers[2].usage_guard = Some(true);
-    assert!(bad.validate().unwrap_err().to_string().starts_with("models-guard-without-reading:"));
-}
-
-#[test]
-fn third_runner_is_simple_only_and_its_session_limit_falls_back_or_waits() {
-    let mut t=table();
-    let mut p=t.providers[0].clone();
-    p.name="fictional".into();p.runner="opencode".into();p.main_vendor=false;p.allow_default=false;
-    p.allowed=vec!["model-x".into()];p.max_sessions=1;p.endpoint=Some("http://localhost:12345/v1".into());p.key_env=Some("NUCLEUS_PROVIDER_FICTIONAL_API_KEY".into());p.usage_guard=None;
-    p.no_training.as_mut().unwrap().endpoint_host=Some("localhost".into());
-    t.providers.push(p);
-    let simple=t.levels.iter_mut().find(|l|l.level=="simple").unwrap();
-    simple.entries.insert(0,Use{provider:"fictional".into(),model:Some("model-x".into()),reason:Some("fixture".into()),review_on:Some("2027-01-01".into())});
-    assert_eq!(t.validate(),Ok(()));
-    assert!(!level_on_main_vendors(&t,"simple"));
-    assert!(matches!(choose(&t,"simple",&Facts::default(),&[]),Chosen::Use(c) if c.runner==RunnerId::OpenCode));
-    let outside = Facts { outside_goal: true, ..Default::default() };
-    assert!(matches!(choose(&t, "simple", &outside, &[]),
-        Chosen::Use(c) if c.position == 1 && c.why.contains(OUTSIDE_GOAL_RESTRICTION)));
-    let full=Facts{sessions:std::collections::HashMap::from([("fictional".into(),1)]),guard:None,..Default::default()};
-    assert!(matches!(choose(&t,"simple",&full,&[]),Chosen::Use(c) if c.runner!=RunnerId::OpenCode));
-    t.levels.iter_mut().find(|l|l.level=="simple").unwrap().entries.truncate(1);
-    assert_eq!(choose(&t,"simple",&full,&[]),Chosen::Wait);
-    for level in ["lead","hard"] {
-        let mut bad=t.clone();let u=bad.levels.iter().find(|l|l.level=="simple").unwrap().entries[0].clone();
-        bad.levels.iter_mut().find(|l|l.level==level).unwrap().entries=vec![u];
-        assert!(matches!(bad.validate(),Err(TableError::NotMainVendor{..})));
-        assert!(!matches!(choose(&bad,level,&Facts::default(),&[]),Chosen::Use(c) if c.runner==RunnerId::OpenCode));
-    }
-    t.providers.last_mut().unwrap().main_vendor=true;
-    assert!(matches!(t.validate(),Err(TableError::ThirdRunner(_))));
-    assert!(!level_on_main_vendors(&t,"simple"));
-}
-
-
-#[test]
-fn runtime_main_vendor_guard_also_rejects_other_non_main_runners() {
-    let mut table=table();
-    assert!(table.providers.iter().all(|p|p.runner!="opencode"));
-    for p in &mut table.providers {p.main_vendor=false;}
-    for level in ["lead","hard"] {
-        assert_eq!(choose(&table,level,&Facts::default(),&[]),Chosen::UsedUp);
-    }
-}
-
-#[test]
-fn outside_goals_skip_windowless_credentials_before_spending_an_attempt() {
-    let mut t = table();
-    t.providers.iter_mut().find(|p| p.name == "anthropic-small").unwrap().runner = "codex".into();
-    let operator = pick(&t, "simple", &Facts::default());
-    assert_eq!(operator.runner, RunnerId::Codex);
-    let outside = Facts { outside_goal: true, ..Default::default() };
-    let fallback = pick(&t, "simple", &outside);
-    assert_eq!((fallback.runner, fallback.position), (RunnerId::ClaudeCode, 1));
-    assert!(fallback.why.contains(OUTSIDE_GOAL_RESTRICTION));
-    t.levels.iter_mut().find(|l| l.level == "simple").unwrap().entries.truncate(1);
-    assert_eq!(choose(&t, "simple", &outside, &[]), Chosen::UsedUp);
 }

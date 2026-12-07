@@ -18,7 +18,6 @@
 
 use super::{AgentRun, Operation, RunnerError, RunnerId, StartError, TurnMark, TurnWait};
 use crate::claude_session::SpawnOptions;
-use crate::sandbox::WriteProfile;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -179,7 +178,7 @@ pub fn passed_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)>
 /// (review C3F-02: every other run gets a read-only checkout in the runner
 /// sandbox).
 pub fn writes_checkout(opts: &SpawnOptions) -> bool {
-    matches!((&opts.sandbox, opts.no_tools), (Some(spec), false) if spec.profile == WriteProfile::Code)
+    opts.code_writes && !opts.no_tools
 }
 
 pub fn sandbox_mode(opts: &SpawnOptions) -> &'static str {
@@ -193,10 +192,7 @@ pub fn sandbox_mode(opts: &SpawnOptions) -> &'static str {
     if opts.runner_sandbox.is_some() {
         return "danger-full-access";
     }
-    match (&opts.sandbox, opts.no_tools) {
-        (Some(spec), false) if spec.profile == WriteProfile::Code => "workspace-write",
-        _ => "read-only",
-    }
+    if writes_checkout(opts) { "workspace-write" } else { "read-only" }
 }
 
 /// The `codex` arguments of a run (without the binary). The answer is read
@@ -378,13 +374,12 @@ impl AgentRun for CodexRun {
                 return Err(e);
             }
         }
-        let started_at = chrono::Utc::now();
         if let Some(mut stdin) = child.stdin.take() {
             // A write error shows as the process's own failure at turn end.
             let _ = stdin.write_all(stdin_text(self.system.as_deref(), prompt).as_bytes()).await;
         }
         self.state = State::Running(child);
-        Ok(TurnMark { offset: 0, started_at })
+        Ok(TurnMark { offset: 0 })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
         let State::Running(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
@@ -487,6 +482,7 @@ mod tests {
             local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
+            code_writes: false,
             runner: RunnerId::Codex,
             provider: None,
             model: None,
@@ -505,7 +501,6 @@ mod tests {
             env: vec![],
             state_root: None,
             no_tools: true,
-            sandbox: None,
             trust_folder: None,
         }
     }
@@ -658,16 +653,13 @@ mod tests {
         assert!(m < args.iter().position(|a| a == "-C").unwrap());
         // The code profile with tools writes in its working folder; every
         // other profile, and no tools, is read-only.
-        let spec = |profile| crate::sandbox::SandboxSpec { sandbox: std::sync::Arc::new(crate::sandbox::Sandbox::default()), profile };
         o.no_tools = false;
-        o.sandbox = Some(spec(WriteProfile::Code));
+        o.code_writes = true;
         assert_eq!(&exec_args(&o)[1..3], &["--sandbox", "workspace-write"]);
         o.no_tools = true;
         assert_eq!(sandbox_mode(&o), "read-only");
         o.no_tools = false;
-        o.sandbox = Some(spec(WriteProfile::Utility));
-        assert_eq!(sandbox_mode(&o), "read-only");
-        o.sandbox = None;
+        o.code_writes = false;
         assert_eq!(sandbox_mode(&o), "read-only");
     }
 

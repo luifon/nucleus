@@ -366,7 +366,6 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
         if !source_unchanged(ctx, run, &what, &first).await? {
             return anyhow::Ok(false);
         }
-        let agent = engineer_agent(ctx, run).await?;
         let task = tasks::create_dispatched(
             &ctx.tasks_db,
             NewTask {
@@ -388,7 +387,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 // task gets it before it starts (P8).
                 workdir: if node.is_some() { None } else { Some(wt.clone()) },
                 profile: WorkerProfile::Code,
-                agent,
+                agent: None,
                 host_pin: node.clone(),
                 requirements: Default::default(),
             },
@@ -1637,7 +1636,6 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
         if !source_unchanged(ctx, run, "the review", &first).await? {
             return anyhow::Ok(Some(None));
         }
-        let agent = engineer_agent(ctx, run).await?;
         let task = tasks::create_dispatched(
             &ctx.tasks_db,
             NewTask {
@@ -1656,7 +1654,7 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
                 ],
                 workdir: Some(dir.clone()),
                 profile: WorkerProfile::ReadOnly,
-                agent,
+                agent: None,
                 host_pin: None,
                 requirements: Default::default(),
             },
@@ -1933,7 +1931,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
         (Some(r), Some(done), _) if r == done && r == integ => None,
         (Some(r), _, Some(intent)) if r == intent && r == integ => {
             // A push made before a crash, recognized by its recorded id.
-            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", r.clone().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None)), ("branch", branch.clone().into())]).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", r.clone().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None)), ("branch", branch.clone().into())]).await?;
             None
         }
         (Some(r), Some(done), _) if r == done => Some(r.clone()),
@@ -1970,7 +1968,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
             }
             return refuse_publish(ctx, run, &format!("pushing {branch}: {}", clip(&format!("{e:#}"), 400))).await;
         }
-        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", integ.to_string().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
+        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", integ.to_string().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
         tracing::info!(run = run.id, branch, "work: run branch pushed");
     }
     if !draft_pr {
@@ -2007,7 +2005,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
             }
             let base_ref = run.base_ref.clone().context("the run has no base branch")?;
             let url = github::create_draft_pr(&*ctx.gh, &run.repo, &branch, &base_ref, &title, &body).await?;
-            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pr_url", url.clone().into()), ("pr_opened_at", crate::timestamp::now().into())]).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pr_url", url.clone().into())]).await?;
             url
         }
     };
@@ -2183,7 +2181,7 @@ async fn settle_push_intent(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::R
     if branch == git::run_branch(run.id) {
         let at = git::remote_branch(mirror, remote, branch).await?;
         if at.as_deref() == Some(sha.as_str()) {
-            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", sha.clone().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None)), ("branch", branch.to_string().into())]).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", sha.clone().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None)), ("branch", branch.to_string().into())]).await?;
             return Ok(Intent::None);
         }
         if at.is_none() || at == p.pushed_sha {

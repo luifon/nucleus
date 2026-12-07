@@ -4,7 +4,7 @@ use super::{
     role::{self, Local},
     wire::{self, AlertKind, CloneInfo, NodeState, OperatorStatus},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
 use swarm_proto::clock::Clock;
@@ -49,27 +49,69 @@ pub const STALLED_TEXT: &str = "Nucleus needs you to look: {node}'s return has n
 pub const CLONE_FAILING_TEXT: &str = "Nucleus needs you: every clone of {dbs} from {node} to {peer} has failed for more than {bound}: {cause}.{repair} {link}";
 pub const DECIDER_CERT_TEXT: &str = "Nucleus needs you: the decider's certificate {when} (seen by {node}); its renewal or delivery has failed. Check the certificate job on the machine that renews it (tools/deploy/README.md, The decider). {link}";
 const LOCAL_ALERTS: &str = "memory/swarm/operator-alerts.json";
+const UPDATE_CHECKS: &[&str] = &["version", "self-test", "services", "service-health"];
+
 /// Per-machine producers report only a kind. Success clears the problem;
 /// recoveries stay in history. Unreadable state is an error.
 pub fn record_local(ws: &Path, kind: AlertKind, active: bool) -> Result<bool> {
+    record_local_episode(ws, kind, active, None)
+}
+
+/// A check-window notice travels through the existing swarm episode. The
+/// key carries only the generation and a fixed set of check names.
+pub fn record_generation_check_failure<'a>(
+    ws: &Path,
+    candidate: u64,
+    window_started: i64,
+    failed_checks: impl IntoIterator<Item = &'a str>,
+) -> Result<bool> {
+    let mut mask = 0;
+    for check in failed_checks {
+        if let Some(i) = UPDATE_CHECKS.iter().position(|&name| name == check) {
+            mask |= 1 << i;
+        }
+    }
+    let key = format!("checks-{candidate}-{window_started}-{mask}");
+    record_local_episode(ws, AlertKind::Generations, true, Some(key))
+}
+
+fn record_local_episode(ws: &Path, kind: AlertKind, active: bool, key: Option<String>) -> Result<bool> {
     let local = Local::load(ws)?;
     if !local.cfg.enabled {
         return Ok(false);
     }
     let _lock = super::state::role_lock(ws)?;
     let mut alerts = read_local(ws)?;
-    if active == alerts.iter().any(|a| a.kind == kind) {
+    let existing = alerts.iter().find(|a| a.kind == kind);
+    if active == existing.is_some() && key.as_ref().is_none_or(|key| existing.is_some_and(|a| &a.key == key)) {
         return Ok(true);
     }
     alerts.retain(|a| a.kind != kind);
     if active {
         alerts.push(wire::AlertEpisode {
             kind,
-            key: uuid::Uuid::new_v4().to_string(),
+            key: key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         })
     }
     role::write_private(&ws.join(LOCAL_ALERTS), &serde_json::to_vec(&alerts)?)?;
     Ok(true)
+}
+
+fn generation_check_action(key: &str) -> Option<String> {
+    let (candidate, rest) = key.strip_prefix("checks-")?.split_once('-')?;
+    let (window_started, mask) = rest.rsplit_once('-')?;
+    let candidate: u64 = candidate.parse().ok()?;
+    let _: i64 = window_started.parse().ok()?;
+    let mask: u8 = mask.parse().ok()?;
+    let checks = UPDATE_CHECKS.iter().enumerate()
+        .filter_map(|(i, &name)| (mask & (1 << i) != 0).then_some(name))
+        .collect::<Vec<_>>().join(", ");
+    if checks.is_empty() || mask >= 1 << UPDATE_CHECKS.len() {
+        return None;
+    }
+    Some(format!(
+        "fix generation {candidate}'s failed checks ({checks}) or roll back from its Nucleus workspace with `\"$(cat memory/generations-location)/supervisor/nucleus\" rollback --root \"$PWD\" --dir \"$(cat memory/generations-location)\"`"
+    ))
 }
 fn read_local(ws: &Path) -> Result<Vec<wire::AlertEpisode>> {
     use std::io::Read;
@@ -227,7 +269,7 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
         observe_key_expiry(ws, expiry, chrono::Utc::now().timestamp_millis()),
     );
     let local_alerts = read_local(ws);
-    let mut unknown_alerts = if local_alerts.is_err() {
+    let unknown_alerts = if local_alerts.is_err() {
         wire::ALERT_KINDS.to_vec()
     } else {
         vec![]
@@ -251,48 +293,22 @@ pub async fn local_status(ws: &Path, local: &Local, state: &NodeState) -> Result
     let return_unknown = returning.is_err();
     let returning = input_or_default("blocked", returning);
     let stored = role::load(ws).map_err(anyhow::Error::msg);
-    let answer_unknown = stored.is_err();
     let stored = input_or_default("answer", stored);
-    let verified = stored.as_ref().and_then(|s| {
-        input_or_default(
-            "approvals",
-            role::verified(local, s)
-                .map(Some)
-                .map_err(anyhow::Error::msg),
-        )
+    let verified = stored.as_ref().and_then(|stored| {
+        input_or_default("answer-verification", role::verified(local, stored).map(Some).map_err(anyhow::Error::msg))
     });
-    if (answer_unknown || (stored.is_some() && verified.is_none()))
-        && !unknown_alerts.contains(&AlertKind::Approvals)
-    {
-        unknown_alerts.push(AlertKind::Approvals);
-    }
     let answer_remaining_ms = stored.as_ref().zip(verified.as_ref()).and_then(|(s, a)| {
         use swarm_proto::clock::{Clock, SystemClock};
         (SystemClock.boot_id().as_deref() == Some(&s.boot_id)).then(|| {
             (s.sent_at_boot_ms + a.validity_ms).saturating_sub(SystemClock.now().as_millis() as u64)
         })
     });
-    let count = approval_count(ws).await;
-    let approval_count_error = count.is_err();
-    let pending_approvals = input_or_default("approvals-count", count);
-    if let Some(a) = verified {
-        let review = approval_loss_pending(ws, local, &a);
-        if review.is_err() && !unknown_alerts.contains(&AlertKind::Approvals) {
-            unknown_alerts.push(AlertKind::Approvals);
-        }
-        if input_or_default("approvals-review", review) {
-            alerts.push(AlertKind::Approvals);
-        }
-    }
     Ok(OperatorStatus {
         signer_inspector_episode: own_inspector_episode(ws, chrono::Utc::now().timestamp_millis()),
         unknown_alerts,
         return_unknown,
         sent_notices: input_or_default("sent-notices", sent_notices(ws).await),
         episodes,
-        pending_approvals,
-        approval_count_error,
-        approval_review: None,
         answer_remaining_ms,
         alerts,
         tailnet_key_expiry_wall: expiry,
@@ -624,70 +640,6 @@ async fn sent_notices(ws: &Path) -> Result<Vec<wire::SentNotice>> {
     queue.close().await;
     Ok(out)
 }
-async fn approval_count(ws: &Path) -> Result<u64> {
-    use crate::approvals;
-    let Some(db) = approvals::store::open_read_only(ws).await? else {
-        return Ok(0);
-    };
-    let result = if let Some(epoch) = approvals::epoch::existing(ws) {
-        approvals::store::open_requests(&db, &epoch.token)
-            .await
-            .map(|r| r.len() as u64)
-    } else if ws.join(approvals::epoch::EPOCH_PATH).exists() {
-        Err(anyhow::anyhow!("swarm-approval-epoch-unreadable"))
-    } else {
-        Ok(0)
-    };
-    db.close().await;
-    result
-}
-/// A takeover needs an approvals review only with evidence in the previous
-/// primary's report. It never transfers grants or claims knowledge of an
-/// unreported request. One acknowledgement ends the per-term problem.
-
-pub fn approval_review_term(ws: &Path, local: &Local, a: &wire::Answer) -> Result<Option<u64>> {
-    if a.primary.as_deref() != Some(&local.node) {
-        return Ok(None);
-    }
-    let Some(snapshot) = a
-        .observations
-        .iter()
-        .find(|o| o.report.node == local.node)
-        .and_then(|o| o.report.operator.approval_review.as_ref())
-        .filter(|r| r.primary == local.node && r.pending != Some(0))
-    else {
-        return Ok(None);
-    };
-    let term = snapshot.term;
-    let ack = match std::fs::read_to_string(ws.join("memory/swarm/approvals-reviewed")) {
-        Ok(s) => Some(
-            s.trim()
-                .parse::<u64>()
-                .context("swarm-approval-review-unreadable")?,
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    Ok((ack != Some(term)).then_some(term))
-}
-pub fn approval_loss_pending(ws: &Path, local: &Local, a: &wire::Answer) -> Result<bool> {
-    Ok(approval_review_term(ws, local, a)?.is_some())
-}
-pub fn acknowledge_approvals(ws: &Path, term: u64) -> Result<()> {
-    let _lock = super::state::role_lock(ws)?;
-    let local = Local::load(ws)?;
-    let stored = role::load(ws)
-        .map_err(anyhow::Error::msg)?
-        .context("swarm-answer-missing")?;
-    let a = role::verified(&local, &stored).map_err(anyhow::Error::msg)?;
-    if approval_review_term(ws, &local, &a)? != Some(term) {
-        bail!("swarm-approval-review-stale")
-    }
-    role::write_private(
-        &ws.join("memory/swarm/approvals-reviewed"),
-        term.to_string().as_bytes(),
-    )
-}
 #[derive(Debug, Clone)]
 pub struct Pending {
     pub key: String,
@@ -972,13 +924,20 @@ pub fn problems(
         for p in o.problems.iter().filter(relevant) {
             // Finding 3 after the third upgrade: the local-jobs notice names
             // the cause the report carries, in one code-owned clause.
-            let action = match (p.kind, supervisor) {
+            let update_check = (p.kind == AlertKind::Generations).then(|| {
+                let episode = o.report.operator.episodes.iter().find(|e| e.kind == p.kind)?;
+                generation_check_action(&episode.key).map(|action| (&episode.key, action))
+            }).flatten();
+            let (key, action) = match update_check {
+                Some((key, action)) => (key, action),
+                None => (&p.key, match (p.kind, supervisor) {
                 (AlertKind::Jobs, Some(sp)) => format!("{} (its window supervisor {})", p.kind.text(), sp.cause.text()),
                 _ => p.kind.text().to_string(),
+                }),
             };
             add_pending(
                 &mut out,
-                format!("swarm:action:{name}:{}:{}", p.kind.word(), p.key),
+                format!("swarm:action:{name}:{}:{key}", p.kind.word()),
                 name,
                 "action",
                 render(&cfg.texts.action, name, &action, link),
@@ -1552,78 +1511,28 @@ mod tests {
         record_local(ws.path(), AlertKind::Backup, true).unwrap();
         assert_ne!(read_local(ws.path()).unwrap(), first);
     }
+
     #[test]
-    fn lost_approvals_are_one_review_bound_to_the_promotion_term() {
-        let (ws, key, local, clock, mut a) = setup();
-        a.history.push(HistoryEntry {
-            term: 0,
-            primary: Some("node-b".into()),
-            at_wall: 0,
-            change: Change::First,
-            restart: false,
-        });
-        a.history.push(HistoryEntry {
-            term: 1,
-            primary: Some("node-a".into()),
-            at_wall: 1,
-            change: Change::Takeover,
-            restart: false,
-        });
-        let mut previous = a.observations[0].clone();
-        previous.report.node = "node-b".into();
-        previous.report.operator.pending_approvals = 5;
-        a.observations.push(previous);
-        a.observations[0].report.operator.approval_review = Some(ApprovalReview {
-            term: 1,
-            primary: "node-a".into(),
-            previous: "node-b".into(),
-            pending: Some(5),
-        });
-        store(ws.path(), &key, &clock, &a);
-        assert!(approval_loss_pending(ws.path(), &local, &a).unwrap());
-        assert!(acknowledge_approvals(ws.path(), 0).is_err());
-        acknowledge_approvals(ws.path(), 1).unwrap();
-        assert!(!approval_loss_pending(ws.path(), &local, &a).unwrap());
-        a.term = 2;
-        a.history.push(HistoryEntry {
-            term: 2,
-            primary: Some("node-a".into()),
-            at_wall: 2,
-            change: Change::Reinstated,
-            restart: false,
-        });
-        store(ws.path(), &key, &clock, &a);
-        assert!(
-            !approval_loss_pending(ws.path(), &local, &a).unwrap(),
-            "a role reinstatement is history only"
-        );
-        a.history.push(HistoryEntry {
-            term: 3,
-            primary: Some("node-b".into()),
-            at_wall: 3,
-            change: Change::Takeover,
-            restart: false,
-        });
-        a.history.push(HistoryEntry {
-            term: 4,
-            primary: Some("node-a".into()),
-            at_wall: 4,
-            change: Change::Takeover,
-            restart: false,
-        });
-        a.term = 4;
-        a.observations[0]
-            .report
-            .operator
-            .approval_review
-            .as_mut()
-            .unwrap()
-            .term = 4;
-        store(ws.path(), &key, &clock, &a);
-        assert_eq!(
-            approval_review_term(ws.path(), &local, &a).unwrap(),
-            Some(4)
-        );
+    fn a_failed_update_notice_names_the_checks_and_the_manual_command() {
+        let (ws, _, local, clock, mut answer) = setup();
+        let observation = &mut answer.observations[0];
+        observation.problems = vec![Problem {
+            kind: AlertKind::Generations, key: "update".into(), since_wall: clock.wall_ms(),
+        }];
+        let notice = |answer: &Answer| {
+            problems(&local, answer, clock.wall_ms(), "", &ReturnWaits::new()).unwrap()
+                .into_iter().find(|n| n.key.contains(":generations:")).unwrap()
+        };
+        record_generation_check_failure(ws.path(), 2, 30, ["version", "service-health"]).unwrap();
+        answer.observations[0].report.operator.episodes = read_local(ws.path()).unwrap();
+        let first = notice(&answer);
+        assert!(first.text.contains("version, service-health"), "{}", first.text);
+        assert!(first.text.contains("supervisor/nucleus\" rollback --root"), "{}", first.text);
+        record_generation_check_failure(ws.path(), 3, 40, ["self-test"]).unwrap();
+        answer.observations[0].report.operator.episodes = read_local(ws.path()).unwrap();
+        let second = notice(&answer);
+        assert_ne!(first.key, second.key);
+        assert!(second.text.contains("generation 3's failed checks (self-test)"), "{}", second.text);
     }
     #[tokio::test]
     async fn notices_are_once_across_restarts_and_recurring_problems_get_new_keys() {
@@ -1705,25 +1614,6 @@ mod tests {
         );
         assert_eq!(parse_key_expiry(b"not JSON"), None);
     }
-    #[test]
-    fn push_secrets_are_per_instance_and_denied_to_sessions() {
-        let d = tempfile::tempdir().unwrap();
-        let a = d.path().join("a");
-        let b = d.path().join("b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let secret = d.path().join("secrets/totp").display().to_string();
-        assert_ne!(
-            super::super::push::prepare(&a, &secret).unwrap(),
-            super::super::push::prepare(&b, &secret).unwrap()
-        );
-        let mut cfg = crate::config::ApprovalsConfig::default();
-        cfg.dashboard.totp_secret_file = secret.clone();
-        let protected = crate::approvals::seal::Protected::for_workspace(&a, &cfg);
-        assert!(protected
-            .read_hit(&super::super::push::secret_dir(&secret))
-            .is_some());
-    }
 }
 
 #[cfg(test)]
@@ -1731,37 +1621,6 @@ mod fix_regressions {
     use super::tests::{setup, store};
     use super::*;
     use swarm_proto::wire::*;
-    #[test]
-    fn f2_later_approvals_cannot_invent_a_takeover_loss() {
-        let (ws, _, local, _, mut a) = setup();
-        a.history = vec![
-            HistoryEntry {
-                term: 0,
-                primary: Some("node-b".into()),
-                at_wall: 0,
-                change: Change::First,
-                restart: false,
-            },
-            HistoryEntry {
-                term: 1,
-                primary: Some("node-a".into()),
-                at_wall: 1,
-                change: Change::Takeover,
-                restart: false,
-            },
-        ];
-        let mut prior = a.observations[0].clone();
-        prior.report.node = "node-b".into();
-        prior.report.operator.pending_approvals = 0;
-        a.observations.push(prior);
-        assert_eq!(approval_review_term(ws.path(), &local, &a).unwrap(), None);
-        a.observations[1].report.operator.pending_approvals = 5;
-        assert_eq!(
-            approval_review_term(ws.path(), &local, &a).unwrap(),
-            None,
-            "current count is not takeover evidence"
-        );
-    }
     #[test]
     fn f5_an_action_suppresses_the_same_nodes_later_first_down_notice() {
         let (_, _, local, clock, a) = setup();
@@ -1817,19 +1676,6 @@ mod fix_regressions {
         assert!(status.unknown_alerts.contains(&AlertKind::Backup));
         assert!(input_error_count("local-alerts") > before);
         assert!(input_error_count("answer") > 0);
-    }
-    #[test]
-    fn f9_old_export_secrets_stay_denied_until_the_folder_is_gone() {
-        let (ws, _, _, _, _) = setup();
-        let path = ws.path().join("memory/moved-out/transfer-key");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        for p in [
-            crate::approvals::seal::Protected::for_workspace(ws.path(), &Default::default()),
-            crate::approvals::seal::Protected::while_disabled(ws.path()),
-        ] {
-            assert!(p.read_hit(&path).is_some());
-            assert!(p.write_hit(&path).is_some());
-        }
     }
     #[test]
     fn f10_newer_state_refusal_includes_the_explicit_rollback_procedure() {
@@ -1930,32 +1776,6 @@ mod cause_tests {
     }
 }
 
-#[cfg(test)]
-mod unknown_approval_tests {
-    use super::*;
-    #[test]
-    fn f2_an_unknown_promotion_count_requires_review_instead_of_guessing_zero() {
-        let (ws, _, local, _, mut a) = super::tests::setup();
-        a.observations[0].report.operator.approval_review = Some(wire::ApprovalReview {
-            term: 7,
-            primary: local.node.clone(),
-            previous: "node-b".into(),
-            pending: None,
-        });
-        assert_eq!(
-            approval_review_term(ws.path(), &local, &a).unwrap(),
-            Some(7)
-        );
-        a.observations[0]
-            .report
-            .operator
-            .approval_review
-            .as_mut()
-            .unwrap()
-            .pending = Some(0);
-        assert_eq!(approval_review_term(ws.path(), &local, &a).unwrap(), None);
-    }
-}
 
 #[cfg(test)]
 mod held_queue_tests {

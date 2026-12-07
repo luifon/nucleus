@@ -13,8 +13,7 @@
 //! message never carries it.
 //!
 //! Sources read the work items (ADR-036), the skill suggestions (ADR-038),
-//! the lead questions of work runs in planning, the approval requests
-//! (ADR-040, ADR-041 delete escalations included), the knowledge
+//! the lead questions of work runs in planning, the knowledge
 //! suggestions that wait, monthly agent reviews and learned changes reverted
 //! after a failed item (ADR-042, ADR-049 C10); the reminders crate adds the failed reminder fires
 //! (ADR-006), and the ADR-045 login items come from the locked-broker store
@@ -45,8 +44,6 @@ pub const RETURN_TOOL_ROUTE: &str = "/swarm?return-tool";
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename = "NeedsYouKind")]
 pub enum Kind {
-    /// ADR-040 approval requests, ADR-041 delete escalations included.
-    ApprovalRequest,
     /// ADR-045 login steps and a locked broker with a waiting consumer.
     LoginStep,
     /// A session start that fails on a screen only the operator can clear
@@ -58,10 +55,6 @@ pub enum Kind {
     SessionQuestion,
     /// ADR-038 skill suggestions.
     SkillSuggestion,
-    /// ADR-042 knowledge suggestions.
-    KnowledgeSuggestion,
-    /// ADR-042 monthly agent track-record reviews.
-    AgentReview,
     /// ADR-049 C10: learned changes reverted after a failed item (or that
     /// could not be reverted), for a few days.
     AutoEdit,
@@ -72,17 +65,12 @@ pub enum Kind {
     Backup,
     /// ADR-006 reminders whose last fire failed.
     FailedFire,
-    ReminderAuthorization,
     /// Job applications that need action.
     JobApplication,
     /// ADR-049 C2: a model that answered for an entry without `model` and
     /// is not in its provider's `allowed` list; ADR-049 C6: the monthly
     /// comparison's open recommendation.
     Model,
-    /// ADR-049 C6: a pin of the table whose review date has come.
-    ModelPin,
-    /// ADR-049 C6: a level that has run on its fallback for more than 7 days.
-    ModelFallback,
     /// ADR-049 S11: records of a node's return that wait for the operator
     /// (one line per return).
     SwarmReturn,
@@ -97,22 +85,17 @@ impl Kind {
     /// The kind's short label, the first word of its line.
     pub fn label(self) -> &'static str {
         match self {
-            Kind::ApprovalRequest => "approval",
             Kind::LoginStep => "login",
             Kind::SessionStart => "session start",
             Kind::WorkItem => "work",
             Kind::SessionQuestion => "question",
             Kind::SkillSuggestion => "skill suggestion",
-            Kind::KnowledgeSuggestion => "knowledge suggestion",
-            Kind::AgentReview => "agent review",
             Kind::AutoEdit => "learned change",
             Kind::VaultConflict => "vault conflict",
             Kind::Backup => "backup",
-            Kind::FailedFire | Kind::ReminderAuthorization => "reminder",
+            Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
             Kind::Model => "model",
-            Kind::ModelPin => "model pin",
-            Kind::ModelFallback => "model fallback",
             Kind::Swarm => "swarm",
             Kind::SwarmReturn => "node return",
             Kind::LearnerSkipped => "learner window",
@@ -147,39 +130,16 @@ pub enum LoginNeed {
     OperatorStep,
 }
 
-/// An ADR-042 monthly review's recommendation for one agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewVerdict {
-    Keep,
-    Split,
-    Merge,
-    Retire,
-}
-
-impl ReviewVerdict {
-    fn as_str(self) -> &'static str {
-        match self {
-            ReviewVerdict::Keep => "keep",
-            ReviewVerdict::Split => "split",
-            ReviewVerdict::Merge => "merge",
-            ReviewVerdict::Retire => "retire",
-        }
-    }
-}
-
 /// What an ADR-042 automatic edit changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoEditTarget {
     Skill,
-    Knowledge,
 }
 
 /// One thing that waits, as code-owned facts. Numbers are the source's own
 /// ids (the work item number, the request number, the suggestion id …).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
-    /// ADR-040: an approval request; `delete` for an ADR-041 escalation.
-    Approval { request: i64, delete: bool },
     /// ADR-045: a login that needs the operator.
     Login { need: LoginNeed },
     /// ADR-036: plan version `version` waits for approval.
@@ -196,11 +156,6 @@ pub enum Pending {
     /// patch an existing skill). Before C10 the list had one line per
     /// pending suggestion; now it has one line in all.
     SkillSuggestion { waiting: i64, patches: i64 },
-    /// ADR-042, ADR-049 C10 fix round: the learned knowledge changes that
-    /// wait, as one line with their number.
-    KnowledgeSuggestion { waiting: i64 },
-    /// ADR-042: a monthly review recommendation waiting for a decision.
-    AgentReview { id: i64, verdict: ReviewVerdict },
     /// ADR-049 C10 (rule D10.3): learned change `id` was reverted after a
     /// failed item (`reverted`), or a failure is linked to it and the
     /// revert could not be done (`!reverted`). Shown for a few days, once
@@ -216,7 +171,6 @@ pub enum Pending {
     /// (a delivery that used up its retries, or a broken watcher), read from
     /// its fire log. `paused` when it was paused for it (a broken watcher of
     /// a one-shot); `one_shot` when it will not fire again on its own.
-    ReminderAuthorization { reminder: i64 },
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
@@ -224,12 +178,6 @@ pub enum Pending {
     /// entry of its level can start (`level`: a level name of the closed
     /// list).
     WorkModelWait { item: i64, level: &'static str },
-    /// ADR-049 C6: the pin at `position` of `level` reached its review
-    /// date `days_over` days ago (one line per pin).
-    ModelPin { level: &'static str, position: i64, days_over: i64 },
-    /// ADR-049 C6: `level` has chosen only fallback entries for `days` days
-    /// (one line per level).
-    ModelFallback { level: &'static str, days: i64 },
     /// ADR-049 C6: the monthly comparison's open recommendation `id` (its
     /// text is source text, dashboard only).
     ModelRecommendation { id: i64 },
@@ -287,22 +235,16 @@ fn plural(n: impl Into<i64>, one: &str, many: &str) -> String {
 impl Pending {
     pub fn kind(&self) -> Kind {
         match self {
-            Pending::Approval { .. } => Kind::ApprovalRequest,
             Pending::Login { .. } => Kind::LoginStep,
             Pending::WorkPlan { .. } | Pending::WorkHeld { .. } | Pending::WorkStopped { .. } => Kind::WorkItem,
             Pending::WorkQuestion { .. } => Kind::SessionQuestion,
             Pending::SkillSuggestion { .. } => Kind::SkillSuggestion,
-            Pending::KnowledgeSuggestion { .. } => Kind::KnowledgeSuggestion,
-            Pending::AgentReview { .. } => Kind::AgentReview,
             Pending::AutoEdit { .. } => Kind::AutoEdit,
             Pending::VaultConflict { .. } => Kind::VaultConflict,
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
-            Pending::ReminderAuthorization { .. } => Kind::ReminderAuthorization,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
-            Pending::ModelPin { .. } => Kind::ModelPin,
-            Pending::ModelFallback { .. } => Kind::ModelFallback,
             Pending::Swarm { .. } | Pending::ReturnTool { .. } => Kind::Swarm,
             Pending::SwarmReturn { .. } => Kind::SwarmReturn,
             Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
@@ -326,12 +268,6 @@ impl Pending {
             route,
         };
         match *self {
-            Pending::Approval { request, delete } => w(
-                request,
-                if delete { "delete escalation waits".into() } else { "request waits".into() },
-                format!("approve or deny #{request}"),
-                format!("/approvals?request={request}"),
-            ),
             Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed: 0 } } => w(
                 wait,
                 format!(
@@ -405,28 +341,11 @@ impl Pending {
                     "/skills".into(),
                 )
             },
-            Pending::KnowledgeSuggestion { waiting } => Written {
-                numbered: false,
-                ..w(
-                    waiting,
-                    format!("{} {} for you", plural(waiting, "learned knowledge change", "learned knowledge changes"), if waiting == 1 { "waits" } else { "wait" }),
-                    "accept or reject them on the agents page".into(),
-                    "/agents".into(),
-                )
-            },
-            Pending::AgentReview { id, verdict } => w(
-                id,
-                format!("monthly review recommends {}", verdict.as_str()),
-                format!("decide on review #{id}"),
-                format!("/agents?review={id}"),
-            ),
             Pending::AutoEdit { id, target, reverted } => w(
                 id,
                 match (target, reverted) {
                     (AutoEditTarget::Skill, true) => "a learned skill change was reverted after a failed item".into(),
-                    (AutoEditTarget::Knowledge, true) => "a learned knowledge change was reverted after a failed item".into(),
                     (AutoEditTarget::Skill, false) => "a learned skill change linked to a failed item could not be reverted".into(),
-                    (AutoEditTarget::Knowledge, false) => "a learned knowledge change linked to a failed item could not be reverted".into(),
                 },
                 if reverted { "nothing to do; a new change of it will wait for you".to_string() } else { format!("check the file, then undo it with `nucleus skills revert {id}`") },
                 format!("/agents?auto_edit={id}"),
@@ -455,12 +374,6 @@ impl Pending {
                 };
                 w(id, state, recommendation, format!("/needs-you?backup={id}"))
             }
-            Pending::ReminderAuthorization { reminder } => w(
-                reminder,
-                "command authorization required".into(),
-                format!("run nucleus reminders authorize {reminder} in your terminal"),
-                format!("/reminders?reminder={reminder}"),
-            ),
             Pending::FailedFire { reminder, failures, paused, one_shot } => {
                 let state = if paused {
                     format!("paused after {}", plural(failures, "failed fire", "failed fires in a row"))
@@ -484,36 +397,12 @@ impl Pending {
                 format!("act on application #{id}"),
                 format!("/needs-you?application={id}"),
             ),
-            Pending::WorkModelWait { item, level } => w(
+            Pending::WorkModelWait { item, .. } => w(
                 item,
-                format!("no model of level {level} can start for it"),
-                format!("change the [models] entries of level {level}, or cancel #{item}"),
+                "the default model could not start".into(),
+                format!("check the session’s model and retry or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
-            Pending::ModelPin { level, position, days_over } => Written {
-                numbered: false,
-                ..w(
-                    position,
-                    format!(
-                        "the pin at entry {position} of level {level} reached its review date{}",
-                        if days_over == 0 { " today".to_string() } else { format!(" {} ago", plural(days_over, "day", "days")) }
-                    ),
-                    format!(
-                        "review it in [models] of nucleus.toml: keep it with a new review_on (the default period is {} days) or remove the pin",
-                        crate::models::check::DEFAULT_PIN_REVIEW_DAYS
-                    ),
-                    "/needs-you".into(),
-                )
-            },
-            Pending::ModelFallback { level, days } => Written {
-                numbered: false,
-                ..w(
-                    days,
-                    format!("level {level} has run only on fallback entries for {}", plural(days, "day", "days")),
-                    format!("check why its first entry cannot start (`nucleus models show`) and fix or change the [models] entries of level {level}"),
-                    "/needs-you".into(),
-                )
-            },
             Pending::ModelRecommendation { id } => w(
                 id,
                 "the monthly model comparison recommends a change".into(),
@@ -523,13 +412,13 @@ impl Pending {
             Pending::WorkUsageWait { item, cause: Some(c) } => w(
                 item,
                 format!("waits for the weekly usage guard, which has no reading: {}", c.text()),
-                format!("fix that (`nucleus usage limits` shows it), set usage_guard = false on the provider, add an entry of another provider, or cancel #{item}"),
+                format!("fix that (`nucleus usage limits` shows it), adjust [usage.guard], or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
             Pending::WorkUsageWait { item, cause: None } => w(
                 item,
                 "waits for the weekly usage guard".into(),
-                format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
+                format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard] or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
             Pending::ReturnTool { cause, minutes } => Written {
@@ -639,11 +528,9 @@ impl Pending {
     /// The label of the source text this kind may carry on the dashboard.
     fn source_label(&self) -> Option<&'static str> {
         match self {
-            Pending::SkillSuggestion { .. } | Pending::KnowledgeSuggestion { .. } => {
+            Pending::SkillSuggestion { .. } => {
                 Some("the suggestion's rationale (reviewer text)")
             }
-            Pending::ReminderAuthorization { .. } => Some("reminder title"),
-            Pending::AgentReview { .. } => Some("the monthly review's recommendation (reviewer text)"),
             Pending::ModelRecommendation { .. } => Some("the model comparison's recommendation (model text)"),
             _ => None,
         }
@@ -799,12 +686,9 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
 /// adds the failed-fire source (`reminders::needs_you::sources`).
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
-        Box::new(sources::ApprovalRequests { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::WorkRuns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::AgentReviews { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
@@ -835,12 +719,9 @@ mod tests {
         assert_eq!(
             names,
             [
-                "approval requests",
                 "login steps",
                 "work items",
                 "skill suggestions",
-                "knowledge suggestions",
-                "agent reviews",
                 "learned changes",
                 "vault conflicts",
                 "off-site backup",
@@ -866,11 +747,6 @@ mod tests {
     /// code-written recommendation.
     pub(crate) fn fixtures() -> Vec<(Pending, &'static str)> {
         vec![
-            (Pending::Approval { request: 4, delete: false }, "approval #4 · request waits → approve or deny #4"),
-            (
-                Pending::Approval { request: 5, delete: true },
-                "approval #5 · delete escalation waits → approve or deny #5",
-            ),
             (
                 Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2, failed: 0 } },
                 "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
@@ -908,20 +784,8 @@ mod tests {
                 "skill suggestion · 3 learned skill changes wait for you (2 patches, 1 new skill) → accept or reject them on the skills page",
             ),
             (
-                Pending::KnowledgeSuggestion { waiting: 1 },
-                "knowledge suggestion · 1 learned knowledge change waits for you → accept or reject them on the agents page",
-            ),
-            (
-                Pending::AgentReview { id: 9, verdict: ReviewVerdict::Merge },
-                "agent review #9 · monthly review recommends merge → decide on review #9",
-            ),
-            (
                 Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill, reverted: true },
                 "learned change #11 · a learned skill change was reverted after a failed item → nothing to do; a new change of it will wait for you",
-            ),
-            (
-                Pending::AutoEdit { id: 12, target: AutoEditTarget::Knowledge, reverted: false },
-                "learned change #12 · a learned knowledge change linked to a failed item could not be reverted → check the file, then undo it with `nucleus skills revert 12`",
             ),
             (
                 Pending::VaultConflict { id: 6 },
@@ -948,14 +812,6 @@ mod tests {
                 "job application #3 · needs action → act on application #3",
             ),
             (
-                Pending::ModelPin { level: "hard", position: 1, days_over: 3 },
-                "model pin · the pin at entry 1 of level hard reached its review date 3 days ago → review it in [models] of nucleus.toml: keep it with a new review_on (the default period is 90 days) or remove the pin",
-            ),
-            (
-                Pending::ModelFallback { level: "simple", days: 8 },
-                "model fallback · level simple has run only on fallback entries for 8 days → check why its first entry cannot start (`nucleus models show`) and fix or change the [models] entries of level simple",
-            ),
-            (
                 Pending::ModelRecommendation { id: 4 },
                 "model #4 · the monthly model comparison recommends a change → read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`",
             ),
@@ -965,7 +821,7 @@ mod tests {
             ),
             (
                 Pending::WorkUsageWait { item: 17, cause: None },
-                "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #17",
+                "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard] or cancel #17",
             ),
         ]
     }
@@ -1028,13 +884,13 @@ mod tests {
         let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
             "s",
             vec![
-                Entry::new(Pending::AgentReview { id: 3, verdict: ReviewVerdict::Merge }).with_source_text(long),
+                Entry::new(Pending::ModelRecommendation { id: 3 }).with_source_text(long),
                 // A kind without a source label never shows source text.
                 Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }).with_source_text("MODEL TEXT"),
             ],
         ))];
         let list = collect(&sources, &rules).await;
-        let skill = list.lines.iter().find(|l| l.kind == Kind::AgentReview).unwrap();
+        let skill = list.lines.iter().find(|l| l.kind == Kind::Model).unwrap();
         let text = skill.source_text.as_deref().unwrap();
         assert!(!text.contains("supersecretvalue123"));
         assert!(text.contains("[redacted]"));
@@ -1065,7 +921,6 @@ mod tests {
                 Entry::new(Pending::WorkPlan { item: 9, version: 1 }),
                 Entry::new(Pending::WorkQuestion { item: 3 }),
                 Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }),
-                Entry::new(Pending::Approval { request: 30, delete: false }),
             ],
         ))];
         let list = collect(&sources, &CredentialRules::default()).await;
@@ -1073,7 +928,6 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                (Kind::ApprovalRequest, 30),
                 (Kind::WorkItem, 2),
                 (Kind::WorkItem, 9),
                 (Kind::SessionQuestion, 3),
@@ -1081,7 +935,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            list.lines[4].text,
+            list.lines[3].text,
             "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"
         );
     }

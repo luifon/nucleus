@@ -95,64 +95,6 @@ const INJECT_MAX_CHARS: usize = 6_000;
 const DISCORD_MAX_CHARS: usize = 1_900;
 /// Discord's own limit for one message; the body after redaction must fit.
 const DISCORD_HARD_LIMIT: usize = 2_000;
-/// ADR-044: the most note lines and characters of notes a delivered result
-/// message carries; the rest are counted in one line that names
-/// `nucleus tasks output`, which prints them all.
-const DELIVERED_NOTES_MAX_LINES: usize = 6;
-const DELIVERED_NOTES_MAX_CHARS: usize = 600;
-/// The most note lines stored with a result.
-const STORED_NOTES_MAX_LINES: usize = 60;
-
-/// The first lines of `lines` that fit `max_lines` and `max_chars`, and how
-/// many were left out (a line that does not fit is left out whole, never
-/// cut).
-fn fit_lines(lines: &[String], max_lines: usize, max_chars: usize) -> (Vec<String>, usize) {
-    let mut kept = Vec::new();
-    let mut chars = 0;
-    for l in lines {
-        let n = l.chars().count() + 1;
-        if kept.len() < max_lines && chars + n <= max_chars {
-            chars += n;
-            kept.push(l.clone());
-        }
-    }
-    let left = lines.len() - kept.len();
-    (kept, left)
-}
-
-/// The notes of a result as stored: at most `STORED_NOTES_MAX_LINES`, then
-/// one line counting the rest.
-fn stored_notes(lines: &[String], texts: &crate::config::TaskTexts) -> Vec<String> {
-    let (mut kept, left) = fit_lines(lines, STORED_NOTES_MAX_LINES - 1, usize::MAX);
-    if left > 0 {
-        kept.push(texts.notes_dropped.replace("{n}", &left.to_string()));
-    }
-    kept
-}
-
-/// The notes a delivered result message carries: bounded by
-/// `DELIVERED_NOTES_MAX_*`, so a result can always be delivered; the rest
-/// are counted in a line that names `nucleus tasks output {id}`.
-fn delivered_notes(stored: Option<&str>, t: &Task, texts: &crate::config::TaskTexts) -> Vec<String> {
-    let lines: Vec<String> =
-        stored.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
-    let more = |n: usize| texts.notes_more.replace("{n}", &n.to_string()).replace("{id}", t.short_id());
-    let (mut kept, left) = fit_lines(&lines, DELIVERED_NOTES_MAX_LINES, DELIVERED_NOTES_MAX_CHARS);
-    if left > 0 {
-        // Room for the count line: drop kept lines until it fits.
-        let budget = DELIVERED_NOTES_MAX_CHARS.saturating_sub(more(lines.len()).chars().count() + 1);
-        while kept.len() >= DELIVERED_NOTES_MAX_LINES
-            || kept.iter().map(|l| l.chars().count() + 1).sum::<usize>() > budget
-        {
-            if kept.pop().is_none() {
-                break;
-            }
-        }
-        kept.push(more(lines.len() - kept.len()));
-    }
-    kept
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Queued,
@@ -297,8 +239,7 @@ impl WorkerProfile {
     /// Tool patterns the profile refuses, on top of the Settings denylist
     /// and the worker denylist. A denylist is not isolation: a `code`
     /// session can still write a script that opens a socket. The OS write
-    /// sandbox is ADR-041 layer 2 ([`Self::write_profile`], off until
-    /// `[sandbox] enabled`); these refusals stop the ordinary paths.
+    /// tool refusals are part of the worker posture.
     pub fn disallowed_tools(self) -> Vec<String> {
         match self {
             Self::Agentic => vec![],
@@ -334,16 +275,6 @@ impl WorkerProfile {
         }
     }
 
-    /// The write sandbox lists of the profile (ADR-041 layer 2): an
-    /// agentic worker writes where skill fires do, a code worker only in
-    /// its clone and the build tool folders, a read-only worker has no Bash.
-    pub fn write_profile(self) -> crate::sandbox::WriteProfile {
-        match self {
-            Self::Agentic => crate::sandbox::WriteProfile::Agentic,
-            Self::ReadOnly => crate::sandbox::WriteProfile::NoBash,
-            Self::Code => crate::sandbox::WriteProfile::Code,
-        }
-    }
 
     /// Profile-specific instructions appended to the worker prompt.
     fn prompt(self) -> &'static str {
@@ -558,10 +489,7 @@ ALTER TABLE tasks ADD COLUMN profile TEXT NOT NULL DEFAULT 'agentic'";
 const SCHEMA_V6: &str = "
 ALTER TABLE tasks ADD COLUMN delivery_inbox_ref INTEGER";
 
-/// v7: code-written notes on a result (ADR-044): tool failures the result
-/// does not mention and statements about Nucleus's actions no store
-/// confirms. One note per line; NULL for none. Delivered with the result
-/// (below the WhatsApp digest, the notice and the Discord message).
+/// v7: historical task result metadata; kept for existing migration ledgers.
 const SCHEMA_V7: &str = "
 ALTER TABLE tasks ADD COLUMN result_notes TEXT";
 
@@ -725,26 +653,6 @@ async fn add_event_on(
     Ok(())
 }
 
-/// Store a running task's result notes (ADR-044), before its terminal
-/// transition.
-async fn set_result_notes(pool: &SqlitePool, task_id: &str, notes: &str) -> Result<()> {
-    sqlx::query("UPDATE tasks SET result_notes = ?2 WHERE id = ?1 AND status = 'running'")
-        .bind(task_id)
-        .bind(notes)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// A task's result notes (ADR-044), one per line; `None` for none.
-pub async fn result_notes(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
-    let v: Option<Option<String>> = sqlx::query_scalar("SELECT result_notes FROM tasks WHERE id = ?1")
-        .bind(task_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(v.flatten().filter(|n| !n.trim().is_empty()))
-}
-
 pub async fn add_event(pool: &SqlitePool, task_id: &str, kind: &str, message: &str) -> Result<()> {
     let mut conn = pool.acquire().await?;
     add_event_on(&mut conn, task_id, kind, message).await
@@ -781,20 +689,6 @@ fn validate(t: &mut NewTask) -> Result<()> {
     }
     if t.brief.is_empty() {
         bail!("a task needs a brief");
-    }
-    if let Some(a) = &t.agent {
-        // A label is a profile name with its kind prefix (`engineer-`), so
-        // it has its own limit: a valid name always gives a valid label.
-        if !crate::agents::profiles::valid_label(&a.label) {
-            bail!(
-                "the agent label {:?} is not lowercase kebab-case of at most {} characters",
-                a.label,
-                crate::agents::profiles::MAX_LABEL_CHARS
-            );
-        }
-        if a.context.chars().count() > MAX_AGENT_CONTEXT_CHARS {
-            bail!("the agent context is longer than {MAX_AGENT_CONTEXT_CHARS} characters");
-        }
     }
     let n = t.brief.chars().count();
     if n > MAX_BRIEF_CHARS {
@@ -848,7 +742,7 @@ pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task
         bail!("task-link-reserved: the link {rel} records a run session's choice and is written only by the run dispatcher");
     }
     if t.links.iter().any(|(r, _)| r == INTAKE_LINK) {
-        bail!("task-link-reserved: the link {INTAKE_LINK} records an intake arrival's task and is written only by intake's start");
+        bail!("task-link-reserved: the link {INTAKE_LINK} is reserved for historical intake assignments");
     }
     create_with(pool, t, scope, &[]).await
 }
@@ -856,21 +750,6 @@ pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task
 /// The task link intake's start writes (`intake = arrival-<id>`, ADR-049
 /// C11 fix round, review C11-03): reserved like the choice links.
 pub const INTAKE_LINK: &str = "intake";
-
-/// Intake's task for arrival `target` (`arrival-<id>`): the link is written
-/// in the task's own transaction, and the unique index of tasks.db
-/// migration 12 refuses a second task for the same arrival (review C11-01).
-pub(crate) async fn create_for_intake(pool: &SqlitePool, t: NewTask, target: &str) -> Result<Task> {
-    if t.links.iter().any(|(r, _)| r == INTAKE_LINK || CHOICE_LINKS.contains(&r.as_str())) {
-        bail!("task-link-reserved: intake's task carries only its own link");
-    }
-    create_with(pool, t, &Scope::Operator, &[(INTAKE_LINK.to_string(), target.to_string())]).await
-}
-
-/// Whether `e` is the store's refusal of a second task for one arrival.
-pub fn is_duplicate_intake(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.to_string().contains("UNIQUE constraint failed: task_links.target"))
-}
 
 /// The run dispatcher's task (ADR-049 C2): a pipeline task with the level
 /// and the choice recorded in its links (`choice` from
@@ -976,21 +855,6 @@ pub(crate) async fn transfer_hides(conn: &mut sqlx::SqliteConnection, path: &Pat
     }
     let work = crate::work::store::open_read_only(workspace).await?;
     Ok(crate::work::store::run(&work, run_id).await.is_err())
-}
-
-pub(crate) async fn session_hidden_by_transfer(workspace: &Path, sid: &str) -> Result<bool> {
-    let path = workspace.join(TASKS_DB_PATH);
-    if !path.exists() {
-        return Ok(false);
-    }
-    let pool = open_read_only(workspace).await?;
-    let mut conn = pool.acquire().await?;
-    let id: Option<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE session_id=?1")
-        .bind(sid).fetch_optional(&mut *conn).await?;
-    match id {
-        Some(id) => transfer_hides(&mut conn, &path, &id).await,
-        None => Ok(false),
-    }
 }
 
 async fn task_transfer_visibility(pool: &SqlitePool, rows: Vec<Task>) -> Result<Vec<Task>> {
@@ -1674,7 +1538,9 @@ const OWNED_TASK_DIR: &str = "memory/swarm/owned-tasks";
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OwnedTask {
     pub task: Task,
-    pub result_notes: Option<String>,
+    // Older workers include this field in their result receipt hash.
+    #[serde(default, rename = "result_notes")]
+    legacy_result_notes: Option<String>,
 }
 
 impl OwnedTask {
@@ -1777,8 +1643,7 @@ async fn run_worker_steps(
                 record.save(ws)?;
             }
             let posture = WorkerProfile::parse(&task.profile).map(|p| worker_posture(settings, p)).unwrap_or_default();
-            let approvals = RemoteApprovals { cfg: settings.approvals.clone(), public_url: settings.public_urls.nucleus.clone() };
-            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture, &approvals).await
+            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture).await
         }
     };
     settle_worker_outcome(settings, workspace_root, &pool, &task, &mut sup, outcome).await
@@ -1792,7 +1657,6 @@ async fn settle_worker_outcome(
     sup: &mut Supervisor,
     outcome: Result<Outcome>,
 ) -> Result<()> {
-    let mut result_notes = None;
     let (status, result, error) = match outcome {
         Ok(Outcome::Superseded) => {
             if let Some((ws, record)) = sup.owned.as_ref() {
@@ -1801,25 +1665,7 @@ async fn settle_worker_outcome(
             tracing::info!(task = task.short_id(), "task finished by another process — worker exits");
             return Ok(());
         }
-        Ok(Outcome::Done { text, tool_failures }) => {
-            // ADR-044: check the result before it is delivered; the notes
-            // are stored before the terminal transition, so every delivery
-            // (the worker's or a sweep's) carries them.
-            let notes = crate::checked_output::reply_notes(
-                workspace_root,
-                &settings.checked_output,
-                &crate::checked_output::ListScope::Operator,
-                &text,
-                &tool_failures,
-                sup.claimed_at,
-            )
-            .await;
-            if !notes.is_empty() {
-                let notes = stored_notes(&notes, &settings.tasks.texts);
-                result_notes = Some(notes.join("\n"));
-            }
-            (TaskStatus::Done, Some(text), None)
-        }
+        Ok(Outcome::Done { text }) => (TaskStatus::Done, Some(text), None),
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
         // Package S3: a session start, prompt or node call that waited at
         // the send gate is not a failure: the task ends interrupted with a
@@ -1839,20 +1685,12 @@ async fn settle_worker_outcome(
         record.task.finished_at = Some(crate::timestamp::now());
         record.task.result = result.clone();
         record.task.error = error.clone();
-        record.result_notes = result_notes.clone();
         record.save(ws)?;
     }
     if sup.demoted() {
         return Ok(());
     }
-    let publish = async {
-        if let Some(notes) = &result_notes {
-            set_result_notes(&pool, &task.id, notes).await?;
-        }
-        finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await
-    }
-    .await;
-    let done = match publish {
+    let done = match finish(pool, &task.id, status, result.as_deref(), error.as_deref()).await {
         Err(e) if sup.demoted() && is_read_only(&e) => return Ok(()),
         other => other?,
     };
@@ -1874,9 +1712,7 @@ async fn settle_worker_outcome(
 
 #[derive(Debug)]
 enum Outcome {
-    /// The final text, and the tools whose failed calls in the task's turns
-    /// no later success answered (ADR-044).
-    Done { text: String, tool_failures: Vec<String> },
+    Done { text: String },
     Failed(String),
     /// Another process finished the task (cancel, sweep): stop, write nothing.
     Superseded,
@@ -1889,9 +1725,6 @@ struct Supervisor {
     task_id: String,
     pid: u32,
     started: Instant,
-    /// Wall-clock time of the claim: the ADR-044 statement check matches
-    /// the result's statements with rows recorded since then.
-    claimed_at: chrono::DateTime<chrono::Utc>,
     limit: Duration,
     limit_hours: u32,
     last_beat: Instant,
@@ -1911,7 +1744,6 @@ impl Supervisor {
             task_id: task_id.to_string(),
             pid,
             started: Instant::now(),
-            claimed_at: chrono::Utc::now(),
             limit: Duration::from_secs(cfg.max_runtime_hours.max(1) as u64 * 3600),
             limit_hours: cfg.max_runtime_hours.max(1),
             last_beat: Instant::now(),
@@ -1926,7 +1758,7 @@ impl Supervisor {
         if task.host.is_none() && !crate::swarm::switch::role_now(ws).acts() {
             task.host = Some(crate::swarm::role::Local::load(ws)?.node);
         }
-        let record = OwnedTask { task, result_notes: None };
+        let record = OwnedTask { task, legacy_result_notes: None };
         record.save(ws)?;
         self.owned = Some((ws.to_path_buf(), record));
         Ok(())
@@ -2026,52 +1858,24 @@ pub fn worker_profile(
     profile: WorkerProfile,
     remote_node: Option<&str>,
 ) -> SessionProfile {
-    worker_profile_as(settings, workspace_root, workdir, task_id, profile, remote_node, None)
-}
-
-/// The agent profile a worker runs as (ADR-042): its label and the text
-/// appended to its system prompt (an engineer's knowledge, in a data fence).
-#[derive(Debug, Clone, Copy)]
-pub struct WorkerAgent<'a> {
-    pub label: &'a str,
-    pub context: Option<&'a str>,
-}
-
-/// [`worker_profile`] for a worker that runs as an agent profile (ADR-042):
-/// its label, its knowledge in the system prompt, and the file tools denied
-/// under `.nucleus/agents/`. A remote worker (ADR-047) never carries one:
-/// pipeline tasks run where their clone is.
-pub fn worker_profile_as(
-    settings: &Settings,
-    workspace_root: &Path,
-    workdir: &Path,
-    task_id: &str,
-    profile: WorkerProfile,
-    remote_node: Option<&str>,
-    agent: Option<WorkerAgent<'_>>,
-) -> SessionProfile {
     let ctx = ProfileContext {
         workspace_root: workdir,
         claude: &settings.claude,
         tmux_session: &settings.tasks.tmux_session,
-        agent_label: agent.map(|a| a.label).unwrap_or(TASKS_AGENT_LABEL),
+        agent_label: TASKS_AGENT_LABEL,
     };
     let mut denied = worker_denylist();
     denied.extend(profile.disallowed_tools());
-    if agent.is_some() {
-        denied.extend(crate::agents::profiles::worker_denied_paths(workspace_root));
-    }
     let remote = match remote_node {
         Some(n) => format!("{REMOTE_WORKER_NOTE}{n}.\n"),
         None => String::new(),
     };
     let mut p = SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!("{}{remote}", worker_system_prompt(profile, agent.and_then(|a| a.context))))
+        .system_prompt(format!("{}{remote}", worker_system_prompt(profile, None)))
         .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task_id.to_string());
-    // A node's worker asks the control plane for approvals through the
-    // daemon (ADR-040 on ADR-047): the hook reads this from the process tree.
+    // Keep the worker's node identity in its process tree.
     if let Some(n) = remote_node {
         p = p.env(crate::proc_tree::ENV_NODE_WORKER, n.to_string());
     }
@@ -2081,7 +1885,7 @@ pub fn worker_profile_as(
     p.state_root(workspace_root)
         .trust_folder(crate::runner::trust::TrustableFolder::of(settings, workspace_root, workdir))
         .extend_disallowed_tools(denied)
-        .sandbox_profile(profile.write_profile())
+        .code_writes(profile == WorkerProfile::Code)
 }
 
 /// Told to a worker that a node daemon runs for the control plane.
@@ -2208,18 +2012,7 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
-    // An engineer's question folder must be as Nucleus made it (empty,
-    // this user's alone) at every start, not only when the task was
-    // created (review H1).
-    if workdir.parent().is_some_and(|p| p == crate::runner::trust::question_root(workspace_root)) {
-        if let Some(why) = crate::runner::trust::question_folder_problem(&workdir) {
-            bail!("question-folder-not-clean: {why}");
-        }
-    }
-    let agent_context: Option<String> =
-        sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
-    let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });
-    let mut profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
+    let mut profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture, None);
     profile = with_recorded_choice(pool, &task.id, profile).await?;
     let brief = worker_message(task);
     // A runner without a window (ADR-049 C3): one ask, no transcript.
@@ -2289,7 +2082,7 @@ async fn drive_session(
     // A recorded choice's model is checked against the model that answers
     // (review C2-01).
     let requested = profile_recorded.then_some(model.as_str());
-    let result = follow(workspace_root, pool, task, sup, &mut session, offset, requested).await;
+    let result = follow(pool, task, sup, &mut session, offset, requested).await;
     let _ = session.close().await;
     result
 }
@@ -2430,22 +2223,14 @@ pub fn runner_sandbox(
 }
 
 pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Result<Vec<PathBuf>> {
-    #[derive(Deserialize)]
-    struct ApprovalSettings {
-        #[serde(default)]
-        approvals: crate::config::ApprovalsConfig,
-    }
-    let mut approvals = match std::fs::read_to_string(workspace_root.join("nucleus.toml")) {
-        Ok(text) => toml::from_str::<ApprovalSettings>(&text)?.approvals,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e.into()),
-    };
-    crate::approvals::seal::overlay(&mut approvals);
-    let protected = crate::approvals::seal::Protected::for_workspace(workspace_root, &approvals);
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let workspace_secrets = [".env", "nucleus.toml", ".nucleus", "claude-config"].map(|path| workspace_root.join(path));
-    let mut denied: Vec<_> = protected.secret_dirs.iter().cloned()
+    let workspace_secrets = [".env", "nucleus.toml", ".nucleus", "claude-config", "memory/moved-out"]
+        .map(|path| workspace_root.join(path));
+    let auth = crate::config::load_operator_auth(workspace_root)?;
+    let authenticators = [crate::config::expand_home(&auth.totp_secret_file), crate::config::expand_home(&auth.passkey_file)];
+    let mut denied: Vec<_> = authenticators.into_iter().filter_map(|file| file.parent().map(Path::to_path_buf))
         .chain(workspace_secrets)
+        .chain([home.join(".config/nucleus")])
         .chain(crate::sandbox::command::runner_credentials(&home))
         .filter_map(|path| {
             let path = path.canonicalize().ok()?;
@@ -2459,7 +2244,7 @@ pub(crate) fn runner_secret_dirs(workspace_root: &Path, checkout: &Path) -> Resu
             masks.push(path);
         }
     }
-    anyhow::ensure!(!masks.iter().any(|path| path == checkout), "the runner checkout is an approvals secret directory");
+    anyhow::ensure!(!masks.iter().any(|path| path == checkout), "the runner checkout is an authentication secret directory");
     Ok(masks)
 }
 
@@ -2512,7 +2297,7 @@ fn windowless_outcome(answer: Result<String>, model: Option<&str>) -> Outcome {
             } else {
                 text
             };
-            Outcome::Done { text, tool_failures: Vec::new() }
+            Outcome::Done { text }
         }
         Err(e) => {
             let program = e.chain().find_map(|c| c.downcast_ref::<CodexRunError>()).cloned();
@@ -2630,14 +2415,6 @@ fn failure_text(e: &anyhow::Error) -> String {
     }
 }
 
-/// Adds the tool names of `new` to `failures`, each once (ADR-044).
-fn collect_failures<'a>(failures: &mut Vec<String>, new: impl Iterator<Item = &'a String>) {
-    for f in new {
-        if !failures.contains(f) {
-            failures.push(f.clone());
-        }
-    }
-}
 
 // ── nodes (ADR-047) ─────────────────────────────────────────────────────
 
@@ -2914,7 +2691,6 @@ async fn drive_remote(
     sup: &mut Supervisor,
     client: &crate::node::client::NodeClient,
     posture: String,
-    approvals: &RemoteApprovals,
 ) -> Result<Outcome> {
     let node = client.node().to_string();
     let copy = workspace_root.join("memory/logs/tasks").join(format!("{}.transcript.jsonl", task.id));
@@ -3004,7 +2780,7 @@ async fn drive_remote(
     let result = if windowless {
         follow_remote_windowless(pool, sup, client, &sid).await
     } else {
-        follow_remote(workspace_root, approvals, pool, task, sup, client, &sid, offset, &copy).await
+        follow_remote(pool, task, sup, client, &sid, offset, &copy).await
     };
     if let Err(e) = client.close(&sid).await {
         tracing::warn!(node = %node, session = %sid, err = %format!("{e:#}"), "tasks: closing the remote session failed");
@@ -3028,7 +2804,7 @@ async fn follow_remote_windowless(
             Ok(r) => {
                 failing_since = None;
                 match r.state.as_str() {
-                    "done" => return Ok(Outcome::Done { text: r.text.unwrap_or_default(), tool_failures: Vec::new() }),
+                    "done" => return Ok(Outcome::Done { text: r.text.unwrap_or_default() }),
                     "failed" => return Ok(Outcome::Failed(r.text.unwrap_or_else(|| "task-runner-failed: the node gave no reason".into()))),
                     _ => {}
                 }
@@ -3051,17 +2827,8 @@ async fn follow_remote_windowless(
     }
 }
 
-/// The control plane's approval settings, for a remote task's requests.
-#[derive(Debug, Clone, Default)]
-pub struct RemoteApprovals {
-    pub cfg: crate::config::ApprovalsConfig,
-    pub public_url: Option<String>,
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn follow_remote(
-    workspace_root: &Path,
-    approvals: &RemoteApprovals,
     pool: &SqlitePool,
     task: &Task,
     sup: &mut Supervisor,
@@ -3078,7 +2845,7 @@ async fn follow_remote(
         tokio::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).await?;
     }
     let mut tracker = TurnTracker::new();
-    let mut turns = Turns::new(sid);
+    let mut turns = Turns::new();
     // A recorded model's first-turn "model unavailable" (review C2F-01).
     turns.recorded = match crate::models::recorded(&choice_links(pool, &task.id).await?)? {
         Some((_, m)) => Some(m.unwrap_or_else(|| crate::models::DEFAULT_MODEL.into())),
@@ -3100,15 +2867,10 @@ async fn follow_remote(
                     out.flush().await?;
                     offset = c.end;
                     for ev in tracker.feed(&c.chunk) {
-                        if let Some(o) = turns.on(workspace_root, pool, task, ev, sup).await? {
+                        if let Some(o) = turns.on(pool, task, ev, sup).await? {
                             return Ok(o);
                         }
                     }
-                }
-                // ADR-040 on ADR-047: the session's hook waits on the node
-                // for this control plane to record and decide its request.
-                if c.pending_asks > 0 {
-                    answer_asks(workspace_root, approvals, pool, task, client, sid).await;
                 }
                 if !c.alive && c.chunk.is_empty() {
                     return Ok(Outcome::Failed(format!("the worker session window on node {} closed", client.node())));
@@ -3128,176 +2890,28 @@ async fn follow_remote(
         if let Some(o) = sup.check(pool).await? {
             return Ok(o);
         }
-        // The session ended its turn waiting: type the decision message
-        // (the tick cannot reach a node's session), then see whether the
-        // request closed.
-        if turns.waiting.is_some() && turns.last_wait_check.elapsed() >= WAIT_CHECK {
-            type_decisions(workspace_root, approvals, task, client, sid).await;
-        }
-        if let Some(o) = turns.recheck(workspace_root).await {
-            return Ok(o);
-        }
         tokio::time::sleep(REMOTE_POLL).await;
     }
 }
 
-/// Record and decide every approval ask of the remote session in this
-/// control plane's store, and answer each through the node. A failed list
-/// or answer is retried at the next poll; the hook on the node refuses its
-/// action when no answer comes in time.
-async fn answer_asks(
-    workspace_root: &Path,
-    approvals: &RemoteApprovals,
-    pool: &SqlitePool,
-    task: &Task,
-    client: &crate::node::client::NodeClient,
-    sid: &str,
-) {
-    let asks = match client.approvals(sid).await {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: reading the node's approval requests failed");
-            return;
-        }
-    };
-    let side = crate::approvals::remote::TaskSide {
-        task_id: &task.id,
-        session_id: sid,
-        node: client.node(),
-        // A node's worker never runs as an agent profile (ADR-042).
-        agent: TASKS_AGENT_LABEL,
-    };
-    for a in asks {
-        let answer =
-            crate::approvals::remote::decide(workspace_root, &approvals.cfg, approvals.public_url.as_deref(), &side, &a.ask).await;
-        let note = match (answer.outcome.as_str(), answer.request) {
-            ("pending", Some(n)) => format!("approval #{n} requested from node {}", client.node()),
-            ("granted", Some(n)) => format!("approval #{n} used on node {}", client.node()),
-            ("granted", None) => format!("an approved action ran on node {}", client.node()),
-            _ => format!("an action on node {} was refused (ADR-040)", client.node()),
-        };
-        if let Err(e) = client.answer(sid, &a.id, &answer).await {
-            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: answering the node's approval request failed");
-            // The decision was recorded here: a grant it used is spent and
-            // nothing ran (review L1). The task's log says so; the session's
-            // hook refuses its action, and a retry asks again.
-            if let Some(n) = answer.request {
-                let note = format!(
-                    "the answer to approval #{n} ({}) did not reach node {}: the action was not run{}",
-                    answer.outcome,
-                    client.node(),
-                    if answer.outcome == "granted" { ", and the one-time grant was used" } else { "" }
-                );
-                let _ = add_event(pool, &task.id, "progress", &note).await;
-            }
-            continue;
-        }
-        let _ = add_event(pool, &task.id, "progress", &note).await;
-    }
-}
-
-/// Type the due decision messages of this task's requests into its remote
-/// session (`Delivery::Task`).
-async fn type_decisions(
-    workspace_root: &Path,
-    approvals: &RemoteApprovals,
-    task: &Task,
-    client: &crate::node::client::NodeClient,
-    sid: &str,
-) {
-    let due = match crate::approvals::remote::due_messages(workspace_root, &approvals.cfg, &task.id).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: reading due approval messages failed");
-            return;
-        }
-    };
-    for (n, text) in due {
-        let typed = client.submit(sid, &text).await;
-        let err = typed.as_ref().err().map(|e| format!("{e:#}"));
-        if let Err(e) = crate::approvals::remote::mark_typed(workspace_root, n, err.as_deref()).await {
-            tracing::warn!(task = task.short_id(), request = n, err = %format!("{e:#}"), "tasks: recording a typed approval message failed");
-        }
-    }
-}
-
-/// What a worker keeps across the turns of its session, local or remote:
-/// the approval the session waits on (ADR-040) and the tool failures of
-/// every turn (ADR-044: the task's result answers the brief across all its
-/// turns).
 struct Turns {
-    session_id: String,
     /// The recorded model of a run task's choice (review C2F-01): a "model
     /// unavailable" reply then ends the task with `task-model-unavailable`.
     recorded: Option<String>,
-    /// The text of the turn that ended waiting for an approval, re-checked
-    /// until the answer arrives or the request closes.
-    waiting: Option<String>,
-    last_wait_check: Instant,
-    failures: Vec<String>,
 }
 
-/// How often a waiting worker re-reads its request.
-const WAIT_CHECK: Duration = Duration::from_secs(5);
-
 impl Turns {
-    fn new(session_id: &str) -> Self {
-        Self { session_id: session_id.to_string(), recorded: None, waiting: None, last_wait_check: Instant::now(), failures: Vec::new() }
+    fn new() -> Self {
+        Self { recorded: None }
     }
 
     /// One transcript event. `Some(outcome)` ends the task.
-    async fn on(&mut self, workspace_root: &Path, pool: &SqlitePool, task: &Task, ev: TrackEvent, sup: &Supervisor) -> Result<Option<Outcome>> {
-        if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0, tool_failures } = &ev {
-            match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
-                Ok(Some(crate::approvals::route::SessionWait::Waiting { request: n, tool })) => {
-                    // The hook's refusal of the call that waits is not a
-                    // failure: the session runs that call again after the
-                    // answer (ADR-040). The turn's other failures count
-                    // (ADR-044).
-                    collect_failures(&mut self.failures, tool_failures.iter().filter(|f| **f != tool));
-                    worker_write(Some(sup), add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}"))).await?;
-                    self.waiting = Some(text.clone());
-                    self.last_wait_check = Instant::now();
-                    return Ok(None);
-                }
-                Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
-                    return Ok(Some(Outcome::Failed(format!("approval #{request} {why}"))));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Ok(Some(Outcome::Failed(format!("the approval state could not be read: {e:#}"))));
-                }
-            }
-        }
-        self.waiting = None;
-        if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
-            collect_failures(&mut self.failures, tool_failures.iter());
-        }
-        Ok(on_event(pool, task, ev, self.recorded.as_deref(), Some(sup)).await?.map(|o| match o {
-            Outcome::Done { text, .. } => Outcome::Done { text, tool_failures: self.failures.clone() },
-            o => o,
-        }))
-    }
-
-    /// While the session waits: every [`WAIT_CHECK`], whether its request
-    /// closed without a way forward (`Some`: fail the task).
-    async fn recheck(&mut self, workspace_root: &Path) -> Option<Outcome> {
-        let text = self.waiting.as_ref()?;
-        if self.last_wait_check.elapsed() < WAIT_CHECK {
-            return None;
-        }
-        self.last_wait_check = Instant::now();
-        match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
-            Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
-                Some(Outcome::Failed(format!("approval #{request} {why}")))
-            }
-            _ => None,
-        }
+    async fn on(&mut self, pool: &SqlitePool, task: &Task, ev: TrackEvent, sup: &Supervisor) -> Result<Option<Outcome>> {
+        on_event(pool, task, ev, self.recorded.as_deref(), Some(sup)).await
     }
 }
 
 async fn follow(
-    workspace_root: &Path,
     pool: &SqlitePool,
     task: &Task,
     sup: &mut Supervisor,
@@ -3309,7 +2923,7 @@ async fn follow(
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
-    let mut turns = Turns::new(session.session_id());
+    let mut turns = Turns::new();
     turns.recorded = requested.map(str::to_string);
     let mut answered = false;
     loop {
@@ -3326,7 +2940,7 @@ async fn follow(
                     }
                 }
                 for ev in tracker.feed(&chunk) {
-                    if let Some(o) = turns.on(workspace_root, pool, task, ev, sup).await? {
+                    if let Some(o) = turns.on(pool, task, ev, sup).await? {
                         return Ok(o);
                     }
                 }
@@ -3342,9 +2956,6 @@ async fn follow(
         }
 
         if let Some(o) = sup.check(pool).await? {
-            return Ok(o);
-        }
-        if let Some(o) = turns.recheck(workspace_root).await {
             return Ok(o);
         }
         if last_alive_check.elapsed() >= Duration::from_secs(10) {
@@ -3388,7 +2999,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent, recorded: Opti
             if let Some(what) = infra_failure_description(&text) {
                 return Ok(Some(Outcome::Failed(format!("{what}: {}", clip(&text, 300)))));
             }
-            return Ok(Some(Outcome::Done { text, tool_failures: Vec::new() }));
+            return Ok(Some(Outcome::Done { text }));
         }
         _ => {}
     }
@@ -3448,15 +3059,11 @@ fn clip(s: &str, max: usize) -> String {
 
 // ── delivery ─────────────────────────────────────────────────────────────
 
-/// The Discord message of a result: the result, cut to leave room for the
-/// (bounded) notes, then redacted. Redaction can lengthen the text, so the
-/// length is checked after it and the result cut further until the message
-/// fits Discord's limit; the notes are never cut.
-fn discord_body(outcome: &str, notes: &[String], redact: impl Fn(&str) -> String) -> String {
-    let note_chars = notes.iter().map(|l| l.chars().count() + 1).sum::<usize>();
-    let mut room = DISCORD_MAX_CHARS.saturating_sub(note_chars + 1);
+/// Clip the result to the Discord limit, including after redaction.
+fn discord_body(outcome: &str, redact: impl Fn(&str) -> String) -> String {
+    let mut room = DISCORD_MAX_CHARS;
     loop {
-        let body = redact(&crate::checked_output::notes::with_notes(&clip(outcome, room), notes));
+        let body = redact(&clip(outcome, room));
         let len = body.chars().count();
         if len <= DISCORD_HARD_LIMIT || room == 0 {
             return body;
@@ -3501,7 +3108,7 @@ pub fn task_link(public_url: Option<&str>, id: &str) -> String {
 /// `task:<id>`, marked as not written by the operator, every line prefixed)
 /// with its code-owned note that tells the session to write the digest; the
 /// session's reply is what the operator gets.
-fn digest_request_body(t: &Task, public_url: Option<&str>, notes: &[String]) -> String {
+fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
     let mut out = format!(
         "Background task {} ({:?}) ended with status {}.\nFull result: ./target/release/nucleus tasks output {}",
         t.short_id(),
@@ -3528,13 +3135,6 @@ fn digest_request_body(t: &Task, public_url: Option<&str>, notes: &[String]) -> 
         }
         (_, _, Some(e)) => out.push_str(&format!("\nReason: {}", clip(e, 1_000))),
         _ => {}
-    }
-    if !notes.is_empty() {
-        out.push_str(&format!(
-            "\nChecks by Nucleus on this result (code-written; Nucleus adds them below your reply, so do not \
-             repeat them):\n{}",
-            notes.join("\n")
-        ));
     }
     out
 }
@@ -3813,11 +3413,7 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let Some(reason) = reason else { return Ok(()) };
                     let chat = whatsapp_chat(workspace_root, &t).await?;
                     let sender = format!("task:{}", t.short_id());
-                    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), &t, &cfg.texts);
-                    let body = crate::checked_output::notes::with_notes(
-                        &result_notice(&t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref()),
-                        &notes,
-                    );
+                    let body = result_notice(&t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref());
                     // A digest that arrives between the read above and this
                     // insert keeps the key; the notice is then not queued.
                     let o = crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key).await?;
@@ -4124,8 +3720,6 @@ struct WhatsappResultPlan {
     chat: String,
     body: String,
     sender: String,
-    notes: String,
-    since: String,
 }
 
 async fn stage_whatsapp_result(
@@ -4161,9 +3755,6 @@ async fn deliver_inner(
 ) -> Result<Delivered> {
     let key = format!("task:{}:{}", t.id, t.status);
     let sender = format!("task:{}", t.short_id());
-    // ADR-044: code-written notes on the result go out with every message
-    // that carries or replaces it.
-    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), t, &cfg.texts);
     match t.origin.as_str() {
         "whatsapp-dm" => {
             let chat = whatsapp_chat(workspace_root, t).await?;
@@ -4173,15 +3764,11 @@ async fn deliver_inner(
                 .await?;
             let public_url = crate::config::public_url_of(workspace_root);
             let body = if redrives > 0 {
-                crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, public_url.as_deref()), &notes)
+                result_notice(t, &cfg.texts, public_url.as_deref())
             } else {
-                digest_request_body(t, public_url.as_deref(), &notes)
+                digest_request_body(t, public_url.as_deref())
             };
-            let plan = WhatsappResultPlan {
-                chat, body, sender, notes: notes.join("\n"),
-                // The digest's statements are checked from the task's start.
-                since: t.started_at.as_ref().unwrap_or(&t.created_at).clone(),
-            };
+            let plan = WhatsappResultPlan { chat, body, sender };
             let staged = if crate::config::load_swarm(workspace_root)?.0.enabled {
                 stage_whatsapp_result(pool, &t.id, &format!("{key}:whatsapp:r{redrives}"), &plan).await?
             } else {
@@ -4208,7 +3795,6 @@ async fn deliver_inner(
                     &staged.sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
-                    crate::whatsapp_queue::ReplyCheck { notes: Some(&staged.notes), since: Some(&staged.since) },
                 )
                 .await
                 .map(|i| Delivered::Requested { inbox_id: i, note: format!("chat-session inbox #{i}: digest requested") })
@@ -4222,7 +3808,7 @@ async fn deliver_inner(
                 .filter(|c| !c.trim().is_empty())
                 .context("DISCORD_HOME_CHANNEL_ID is not set")?;
             let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
-            let body = discord_body(&outcome_message(t, &cfg.texts), &notes, |b| rules.redact(b).text);
+            let body = discord_body(&outcome_message(t, &cfg.texts), |b| rules.redact(b).text);
             let ws = workspace_root.to_path_buf();
             let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
                 let channel = channel.clone();
@@ -4281,38 +3867,6 @@ mod tests {
         TasksConfig { tmux_session: "nucleus-test-tasks-unit".into(), ..TasksConfig::default() }
     }
 
-    /// M8: however many notes a result has, its message fits the
-    /// transport. A worker with many failed tools stores at most
-    /// `STORED_NOTES_MAX_LINES`; a delivery carries a bounded part and counts
-    /// the rest; the Discord body fits 2 000 characters after a redaction
-    /// that lengthens the text.
-    #[test]
-    fn result_notes_never_make_a_result_undeliverable() {
-        let texts = crate::config::TaskTexts::default();
-        let many: Vec<String> = (0..500).map(|i| format!("⚠️ A step failed: mcp__server_{i}__a_rather_long_tool_name")).collect();
-        let stored = stored_notes(&many, &texts);
-        assert_eq!(stored.len(), STORED_NOTES_MAX_LINES);
-        assert_eq!(stored.last().unwrap(), &format!("ℹ️ {} more checks by Nucleus were not kept", 500 - (STORED_NOTES_MAX_LINES - 1)));
-
-        let mut t = sample_task();
-        t.id = "ab12cd34ef567890".into();
-        let delivered = delivered_notes(Some(&stored.join("\n")), &t, &texts);
-        let chars: usize = delivered.iter().map(|l| l.chars().count() + 1).sum();
-        assert!(delivered.len() <= DELIVERED_NOTES_MAX_LINES && chars <= DELIVERED_NOTES_MAX_CHARS, "{delivered:?}");
-        let left = STORED_NOTES_MAX_LINES - (delivered.len() - 1);
-        assert_eq!(delivered.last().unwrap(), &format!("ℹ️ {left} more checks by Nucleus: `nucleus tasks output ab12cd34`"));
-        // A few notes go out whole, without a count line.
-        let few = vec!["⚠️ A step failed: Bash".to_string()];
-        assert_eq!(delivered_notes(Some(&few.join("\n")), &t, &texts), few);
-
-        // A long result, a redaction that lengthens every `x` to 10
-        // characters: the body still fits, with every note whole.
-        let outcome = "x".repeat(10_000);
-        let body = discord_body(&outcome, &delivered, |b| b.replace('x', "[REDACTED]"));
-        assert!(body.chars().count() <= DISCORD_HARD_LIMIT, "{}", body.chars().count());
-        assert!(body.ends_with(&delivered.join("\n")), "{body}");
-    }
-
     /// ADR-049 C2: the runner and model recorded in a task's links at
     /// dispatch reach the session start exactly; a task with only a level
     /// link (from before the table) starts as before; a task without links
@@ -4350,7 +3904,6 @@ mod tests {
             binary: "claude".into(),
             permission_mode: "auto".into(),
             disallowed_tools: vec![],
-            sandbox: Default::default(),
         };
         let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
         let start = |id: String| {
@@ -4392,7 +3945,7 @@ mod tests {
         let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "m-hard".to_string())];
         let t = create_dispatched(&pool, nt, &choice).await.unwrap();
         let ws = std::path::PathBuf::from("/tmp/ws");
-        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
         let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
         let p = with_recorded_choice(&pool, &t.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap();
         assert_eq!(start_record(&p), ("claude-code", "m-hard".to_string(), true));
@@ -4467,9 +4020,9 @@ mod tests {
         let choice = vec![("runner".to_string(), "codex".to_string()), ("model".to_string(), "m-x".to_string())];
         let t = create_dispatched(pool, nt, &choice).await.unwrap();
         assert!(matches!(claim(pool, &t.id, std::process::id(), 5).await.unwrap(), Claim::Claimed));
-        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![] };
         let ctx = crate::session_profile::ProfileContext { workspace_root: dir, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        let p = with_recorded_choice(pool, &t.id, SessionProfile::one_shot_utility(&ctx).sandbox_profile(crate::sandbox::WriteProfile::Code))
+        let p = with_recorded_choice(pool, &t.id, SessionProfile::one_shot_utility(&ctx).code_writes(true))
             .await
             .unwrap()
             .program(program);
@@ -4524,9 +4077,9 @@ mod tests {
             let t=create_dispatched(&db,nt,&links).await.unwrap();
             assert!(matches!(claim(&db,&t.id,std::process::id(),5).await.unwrap(),Claim::Claimed));
             let t=get(&db,&t.id,&Scope::Operator).await.unwrap();
-            let claude=crate::config::ClaudeConfig {binary:"claude".into(),permission_mode:"auto".into(),disallowed_tools:vec![],sandbox:Default::default()};
+            let claude=crate::config::ClaudeConfig {binary:"claude".into(),permission_mode:"auto".into(),disallowed_tools:vec![]};
             let ctx=crate::session_profile::ProfileContext{workspace_root:work.path(),claude:&claude,tmux_session:"nucleus-test",agent_label:"test"};
-            let profile=with_recorded_choice(&db,&t.id,SessionProfile::one_shot_utility(&ctx).sandbox_profile(crate::sandbox::WriteProfile::Code).state_root(ws.path())).await.unwrap().program(opts.program.unwrap());
+            let profile=with_recorded_choice(&db,&t.id,SessionProfile::one_shot_utility(&ctx).code_writes(true).state_root(ws.path())).await.unwrap().program(opts.program.unwrap());
             let mut sup=Supervisor::new(&cfg(),&t.id,std::process::id());
             let outcome=drive_windowless(ws.path(),&db,&t,&mut sup,profile,"brief").await.unwrap();
             let Outcome::Done{text,..}=outcome else{panic!("{outcome:?}")};
@@ -4691,7 +4244,7 @@ mod tests {
             "There's an issue with the selected model (m-x). It may not exist or you may not have access to it.",
             "The model m-x is not allowed for this account.",
         ] {
-            let ev = || crate::turn_tracker::TrackEvent::TurnEnd { final_text: Some(reply.to_string()), pending_bg: 0, tool_failures: vec![] };
+            let ev = || crate::turn_tracker::TrackEvent::TurnEnd { final_text: Some(reply.to_string()), pending_bg: 0 };
             let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), Some("m-x"), None).await.unwrap() else { panic!() };
             assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::Unavailable), "{why}");
             let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), None, None).await.unwrap() else { panic!() };
@@ -5000,7 +4553,7 @@ mod tests {
         let t = create_dispatched(&pool, nt, &choice).await.unwrap();
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let o = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap();
+        let o = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
         let Outcome::Failed(why) = o else { panic!("{o:?}") };
         assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::OnNode), "{why}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -5048,7 +4601,7 @@ mod tests {
         assert_eq!(t.host.as_deref(), Some("homelab"));
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture.clone(), &RemoteApprovals::default()).await.unwrap();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture.clone()).await.unwrap();
         assert!(matches!(outcome, Outcome::Done { .. }));
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -5062,7 +4615,7 @@ mod tests {
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("on the node");
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let r = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await;
+        let r = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await;
         assert!(r.is_err() || !matches!(r, Ok(Outcome::Done { .. })), "a start outside the roots must not run");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -5098,7 +4651,7 @@ mod tests {
 
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
         let Outcome::Done { text, .. } = outcome else { panic!("not done") };
         assert!(text.starts_with("echo: [Nucleus background task"), "{text}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -5208,142 +4761,6 @@ mod tests {
         assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host, None);
     }
 
-    /// ADR-040 on ADR-047 with ADR-044: a worker on a node whose push git's
-    /// pre-push check stops waits for the operator exactly as a local
-    /// worker (review M2: it used to end the task "done"): the request is
-    /// recorded in the control plane's store (never the node's) for the
-    /// task's session, the decision message reaches the session through the
-    /// node, the approval covers the push once, and a tool failure of an
-    /// earlier turn still reaches the result.
-    #[tokio::test]
-    async fn a_remote_worker_waits_for_an_approval_through_the_node() {
-        use crate::approvals::remote::{HookAsk, NodeAsk};
-        use crate::node::sign::Signer;
-        use std::sync::atomic::Ordering;
-        let (d, pool) = temp_pool().await;
-        let node_dir = tempfile::tempdir().unwrap();
-        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 2);
-        host.quiet.store(true, Ordering::SeqCst);
-        let addr = crate::node::client::tests::start(state.clone()).await;
-        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
-        let mut nt = new_task("remote push");
-        nt.host_pin = Some("homelab".into());
-        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
-        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
-        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap().expect("remote");
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        let worker = {
-            let (pool, t, c, ws) = (pool.clone(), t.clone(), c.clone(), d.path().to_path_buf());
-            tokio::spawn(async move {
-                let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-                let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-                drive_remote(&ws, &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await
-            })
-        };
-        async fn until<F: Fn() -> bool>(what: &str, f: F) {
-            for _ in 0..1500 {
-                if f() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            panic!("timed out waiting for {what}");
-        }
-        until("the brief", || host.typed.lock().unwrap().len() == 1).await;
-        let (sid, _, transcript) = state.sessions_for_tests().await.pop().unwrap();
-        let append = |lines: Vec<serde_json::Value>| {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
-            for l in lines {
-                writeln!(f, "{l}").unwrap();
-            }
-        };
-        let asker = crate::node::server::Asker { task_id: t.id.clone(), session_id: sid.clone() };
-        let push = || HookAsk {
-            ask: NodeAsk::PrePush {
-                remote: "origin".into(),
-                url: "https://example.invalid/acme/widget.git".into(),
-                repo: "/srv/work/widget".into(),
-                updates: vec![format!("refs/heads/main {} refs/heads/main {}", "a".repeat(40), crate::approvals::prepush::ZERO)],
-            },
-            wait_secs: 20,
-        };
-
-        // 1. git's pre-push check of the session's push asks: the control
-        //    plane records request #1 for this task's session and answers
-        //    "waiting for approval #1".
-        let a = state.handle_ask(&asker, push()).await;
-        assert_eq!((a.outcome.as_str(), a.request), ("pending", Some(1)), "{a:?}");
-        assert!(a.message.contains("waiting for approval #1"));
-        let ap = crate::approvals::store::open(d.path()).await.unwrap();
-        let r = crate::approvals::store::get(&ap, 1).await.unwrap().unwrap();
-        assert_eq!(r.session_id, sid);
-        assert_eq!(r.delivery(), crate::approvals::Delivery::Task(t.id.clone()));
-        assert!(!node_dir.path().join("memory/approvals.db").exists(), "the node holds no approval state");
-
-        // 2. The session's turn: a failed Read, the refused push, and the
-        //    waiting line.
-        append(vec![
-            serde_json::json!({"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/srv/work/missing"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"no such file"}]}}),
-            serde_json::json!({"type":"assistant","message":{"id":"m2","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"git push origin main"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":a.message}]}}),
-            serde_json::json!({"type":"assistant","message":{"id":"m3","stop_reason":"end_turn","content":[{"type":"text","text":"waiting for approval #1"}]}}),
-            serde_json::json!({"type":"system","subtype":"turn_duration"}),
-        ]);
-        for _ in 0..1500 {
-            let ev = events(&pool, &t.id).await.unwrap();
-            if ev.iter().any(|e| e.message.contains("waiting for the operator's approval #1")) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!worker.is_finished(), "the worker keeps the task while the request waits");
-
-        // 3. The operator allows #1: the worker types the decision message
-        //    through the node.
-        let ep = crate::approvals::epoch::current(d.path()).unwrap();
-        let dec = crate::approvals::store::Decision {
-            allow: true,
-            expected_hash: None,
-            via: "terminal",
-            cause: "t",
-            notify: true,
-            chat_session: None,
-        };
-        crate::approvals::store::decide(&ap, &ep.token, &crate::config::ApprovalsConfig::default(), 1, &dec).await.unwrap().unwrap();
-        until("the decision message", || {
-            host.typed.lock().unwrap().iter().any(|p| p.starts_with(crate::approvals::route::TYPED_PREFIX) && p.contains("#1"))
-        })
-        .await;
-        for _ in 0..500 {
-            if crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().notify == "sent" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().notify, "sent");
-
-        // 4. The session runs the same push again: granted, once.
-        let g = state.handle_ask(&asker, push()).await;
-        assert_eq!(g.outcome.as_str(), "granted", "{g:?}");
-        assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().state, "used");
-
-        // 5. The final turn: the result keeps the earlier turn's failure,
-        //    not the refusal that waited.
-        append(vec![
-            serde_json::json!({"type":"assistant","message":{"id":"m4","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git push origin main"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"ok"}]}}),
-            serde_json::json!({"type":"assistant","message":{"id":"m5","stop_reason":"end_turn","content":[{"type":"text","text":"Pushed the branch."}]}}),
-            serde_json::json!({"type":"system","subtype":"turn_duration"}),
-        ]);
-        let o = tokio::time::timeout(Duration::from_secs(20), worker).await.unwrap().unwrap().unwrap();
-        let Outcome::Done { text, tool_failures } = o else { panic!("not done: {o:?}") };
-        assert_eq!(text, "Pushed the branch.");
-        assert_eq!(tool_failures, vec!["Read".to_string()]);
-        ap.close().await;
-    }
 
     /// Review L9 + M2 at the worker: a remote window that closes fails the
     /// task at the next poll, and the sweep's close reaches the node.
@@ -5374,7 +4791,7 @@ mod tests {
         host.alive.store(false, Ordering::SeqCst);
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let copy = d.path().join("copy.jsonl");
-        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(d.path(), &RemoteApprovals::default(), &pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
+        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(&pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
             .await
             .unwrap()
             .unwrap();
@@ -5412,19 +4829,6 @@ mod tests {
             host_pin: None,
             requirements: Default::default(),
         }
-    }
-
-    /// Review M4: the label of an engineer with the longest valid name
-    /// (`engineer-` + 40 characters = 49) is accepted by task validation.
-    #[test]
-    fn the_longest_engineer_label_is_a_valid_task_label() {
-        let mut t = new_task("t");
-        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(40)), context: String::new() });
-        validate(&mut t).unwrap();
-        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(crate::agents::profiles::MAX_NAME_CHARS)), context: String::new() });
-        validate(&mut t).unwrap();
-        t.agent = Some(TaskAgent { label: "Not Kebab".into(), context: String::new() });
-        assert!(validate(&mut t).is_err());
     }
 
     /// Another contact on the DM allowlist (not the operator).
@@ -5580,7 +4984,7 @@ mod tests {
         assert!(sup.check(&pool).await.unwrap().is_none());
         let progress = TrackEvent::Progress { text: "a harmless local progress update".into() };
         assert!(on_event(&pool, &task, progress, None, Some(&sup)).await.unwrap().is_none());
-        let end = TrackEvent::TurnEnd { final_text: Some("done".into()), pending_bg: 0, tool_failures: Vec::new() };
+        let end = TrackEvent::TurnEnd { final_text: Some("done".into()), pending_bg: 0 };
         assert!(matches!(on_event(&pool, &task, end, None, Some(&sup)).await.unwrap(), Some(Outcome::Done { .. })));
         let after = get(&pool, &task.id, &Scope::Operator).await.unwrap();
         assert_eq!(after.heartbeat_at, before.heartbeat_at);
@@ -5742,43 +5146,6 @@ mod tests {
         let t = get(pool, &t.id, &Scope::Operator).await.unwrap();
         deliver(d.path(), pool, &cfg(), &t).await;
         get(pool, &t.id, &Scope::Operator).await.unwrap()
-    }
-
-    /// ADR-044: a result's notes go with the digest request (a section the
-    /// session is told not to repeat), as the request's reply notes (the bot
-    /// adds them below the digest), and into the notice that replaces a
-    /// missing digest.
-    #[tokio::test]
-    async fn result_notes_travel_with_every_whatsapp_message_of_the_result() {
-        let (d, pool) = temp_pool().await;
-        let t = create(&pool, dm_task("report", "5511999999999@s.whatsapp.net"), &Scope::Operator).await.unwrap();
-        claim(&pool, &t.id, 1, 6).await.unwrap();
-        let notes = "⚠️ A step failed: Bash\n⚠️ Not found in the records: a reminder scheduled";
-        set_result_notes(&pool, &t.id, notes).await.unwrap();
-        finish(&pool, &t.id, TaskStatus::Done, Some("All done."), None).await.unwrap();
-        assert_eq!(result_notes(&pool, &t.id).await.unwrap().as_deref(), Some(notes));
-        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
-        deliver(d.path(), &pool, &cfg(), &t).await;
-        let wa = crate::whatsapp_queue::open(d.path()).await.unwrap();
-        let (payload, reply_notes): (String, Option<String>) =
-            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
-        assert!(payload.contains("Checks by Nucleus") && payload.ends_with(notes), "{payload}");
-        assert_eq!(reply_notes.as_deref(), Some(notes));
-        // The session could not take the request: the notice carries them.
-        sqlx::query("UPDATE session_inbox SET status = 'failed'").execute(&wa).await.unwrap();
-        wa.close().await;
-        sweep(d.path(), &pool, &cfg()).await.unwrap();
-        let rows = outbound_rows(d.path()).await;
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(format!("{rows:?}").contains("A step failed: Bash"), "{rows:?}");
-        // A task without notes has none anywhere.
-        let (d2, pool2) = temp_pool().await;
-        let t2 = finished_dm_task(&d2, &pool2, "42 lines").await;
-        assert_eq!(result_notes(&pool2, &t2.id).await.unwrap(), None);
-        let wa = crate::whatsapp_queue::open(d2.path()).await.unwrap();
-        let (payload, reply_notes): (String, Option<String>) =
-            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
-        assert!(!payload.contains("Checks by Nucleus") && reply_notes.is_none(), "{payload}");
     }
 
     /// The result goes to the origin chat session only; the operator's
@@ -5970,7 +5337,6 @@ mod tests {
         let t = create(&pool, new_task("result"), &Scope::Operator).await.unwrap();
         let mut payload = WhatsappResultPlan {
             chat: "fixture-chat".into(), body: "original reply".into(), sender: "fixture-task".into(),
-            notes: String::new(), since: t.created_at.clone(),
         };
         stage_whatsapp_result(&pool, &t.id, "fixture-result", &payload).await.unwrap();
         payload.body = "changed after restart".into();
@@ -6292,17 +5658,17 @@ mod tests {
         );
         assert!(result_notice(&t, &texts, Some("https://dash.example.invalid/"))
             .ends_with("in the terminal.\nhttps://dash.example.invalid/tasks?task=0123456789abcdef"));
-        let body = digest_request_body(&t, Some("https://dash.example.invalid"), &[]);
+        let body = digest_request_body(&t, Some("https://dash.example.invalid"));
         assert_eq!(
             body,
             "Background task 01234567 (\"T\") ended with status done.\nFull result: ./target/release/nucleus tasks \
              output 01234567\nDashboard: https://dash.example.invalid/tasks?task=0123456789abcdef\nResult:\nr"
         );
         t.result = Some("x".repeat(INJECT_MAX_CHARS + 10));
-        let body = digest_request_body(&t, None, &[]);
+        let body = digest_request_body(&t, None);
         assert!(body.contains("cut at 6000 characters") && !body.contains("Dashboard:"), "{body}");
         t.status = "failed".into();
-        assert!(digest_request_body(&t, None, &[]).ends_with("\nReason: boom"));
+        assert!(digest_request_body(&t, None).ends_with("\nReason: boom"));
     }
 }
 

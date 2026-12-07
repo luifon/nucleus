@@ -423,7 +423,6 @@ mod tests {
             scope: None,
             worker: Some("ab".into()),
             session_id: None,
-            automation: None,
             node: None, forwarded: None });
         let op = Origin::OperatorSession { session_id: None };
         assert!(authorize(&Origin::Terminal, &Cmd::Run).is_ok());

@@ -685,13 +685,6 @@ pub async fn find_revert(gh: &dyn GhRunner, repo: &str, number: u64, branch: &st
     Ok(pick(&by_head))
 }
 
-/// `PUBLIC`, `PRIVATE` or `INTERNAL`, as GitHub reports the repository's
-/// visibility.
-pub async fn repo_visibility(gh: &dyn GhRunner, repo: &str) -> Result<String> {
-    let v = gh_json(gh, args(&["repo", "view", repo, "--json", "visibility"])).await?;
-    v["visibility"].as_str().map(|s| s.to_ascii_uppercase()).context("gh repo view gave no visibility")
-}
-
 /// A comment on a pull request, before the collaborator filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrComment {
@@ -951,12 +944,8 @@ pub(crate) mod tests {
             for g in [Gate::Off, PRIMARY] {
                 let w = ws(g);
                 let gh = GhCli { pin: pin.clone(), gate_root: w.path().to_path_buf() };
-                match gh.run(&["pr".to_string(), "view".into(), "u".into()], None).await {
-                    Ok(_) => assert!(marker.exists(), "{g:?}"),
-                    // A test instance's spawn guard of another test in this
-                    // process refuses gh after the gate allowed it.
-                    Err(e) => assert!(e.downcast_ref::<super::super::tools::TestInstanceRefused>().is_some() && waits_code(&e).is_none(), "{e:#}"),
-                }
+                gh.run(&["pr".to_string(), "view".into(), "u".into()], None).await.unwrap();
+                assert!(marker.exists(), "{g:?}");
             }
         })
         .await

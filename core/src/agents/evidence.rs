@@ -18,9 +18,7 @@
 //! Anything else (a diary, the library, the session index, a repository
 //! read, a quote not found) leaves the suggestion for the operator.
 
-use crate::skill_learner::knowledge::{KnowledgeOrigin, KnowledgeSource, KnowledgeSuggestion};
 use crate::skill_learner::suggestions::{EvidenceSource, Suggestion};
-use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 
 /// Largest transcript read.
@@ -141,7 +139,7 @@ pub fn operator_turns(transcript: &str) -> Vec<String> {
 /// engineer have their own).
 fn find_transcript(session_id: &str) -> Option<PathBuf> {
     // `~/.claude/projects`, or a test instance's own (ADR-049 package 2).
-    let root = crate::instance::claude_home_of_this_process().join("projects");
+    let root = crate::instance::claude_home().join("projects");
     for d in std::fs::read_dir(root).ok()?.flatten() {
         let p = d.path().join(format!("{session_id}.jsonl"));
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
@@ -464,7 +462,7 @@ pub async fn operator_quotes(
         Some(p) => p.to_path_buf(),
         None => find_transcript(id).ok_or_else(|| format!("the transcript of session {id} does not exist"))?,
     };
-    let text = crate::agents::profiles::read_regular(&path, MAX_TRANSCRIPT_BYTES)
+    let text = crate::skill_learner::auto_edit::read_regular(&path, MAX_TRANSCRIPT_BYTES)
         .map_err(|e| format!("session {id}: {e:#}"))?
         .ok_or_else(|| format!("the transcript of session {id} does not exist"))?;
     if let Some(why) = automated_transcript(&text) {
@@ -474,78 +472,6 @@ pub async fn operator_quotes(
 }
 
 /// The work-log entry `key` of `profile`, rebuilt from the store.
-pub async fn worklog_evidence(pool: &SqlitePool, profile: &str, key: &str) -> std::result::Result<Vec<Resolved>, String> {
-    let e = crate::agents::worklog::entry(pool, profile, key)
-        .await
-        .map_err(|e| format!("{e:#}"))?
-        .ok_or_else(|| format!("the work log of `{profile}` has no entry {key}"))?;
-    let mut out = vec![Resolved {
-        source: format!("work log {key}"),
-        author: "code".into(),
-        text: format!(
-            "item #{} in {}: {} (plan v{}, tests {})",
-            e.item,
-            e.repo,
-            e.result,
-            e.plan_version.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-            e.tests.as_deref().unwrap_or("-")
-        ),
-    }];
-    for c in &e.review_comments {
-        out.push(Resolved { source: format!("work log {key}, {}", c.kind), author: format!("collaborator {}", c.author), text: c.body.clone() });
-    }
-    Ok(out)
-}
-
-/// Resolve the evidence of knowledge suggestion `s`. `Err`: why it cannot
-/// be verified (the suggestion then waits for the operator).
-pub async fn resolve_knowledge(
-    workspace_root: &Path,
-    pool: &SqlitePool,
-    s: &KnowledgeSuggestion,
-    transcript_override: Option<&Path>,
-) -> std::result::Result<Vec<Resolved>, String> {
-    let mut out = Vec::new();
-    match s.origin {
-        KnowledgeOrigin::Manual => {
-            out.push(Resolved { source: "operator".into(), author: "operator".into(), text: "filed by the operator from a terminal".into() });
-        }
-        KnowledgeOrigin::SizeReview => {
-            out.push(Resolved {
-                source: "size review".into(),
-                author: "code".into(),
-                text: "the draft only deletes whole blocks of the current file (checked by code)".into(),
-            });
-        }
-        KnowledgeOrigin::Worklog => {
-            if s.evidence.is_empty() {
-                return Err("a work-log suggestion without work-log entries".into());
-            }
-            for e in &s.evidence {
-                if e.source != KnowledgeSource::Worklog {
-                    return Err(format!("{} evidence of a work-log suggestion", e.source.as_str()));
-                }
-                let key = e.reference.as_deref().ok_or("a work-log reference without a key")?;
-                out.extend(worklog_evidence(pool, &s.profile, key).await?);
-            }
-        }
-        KnowledgeOrigin::Session | KnowledgeOrigin::Learner => {
-            if s.evidence.is_empty() {
-                return Err("no evidence".into());
-            }
-            for e in &s.evidence {
-                if e.source != KnowledgeSource::Transcript {
-                    return Err(format!("{} evidence cannot be verified by code", e.source.as_str()));
-                }
-                out.extend(operator_quotes(workspace_root, e.reference.as_deref(), &e.quotes, transcript_override).await?);
-            }
-        }
-        KnowledgeOrigin::FirstDraft => return Err("a first draft always waits for the operator".into()),
-    }
-    Ok(out)
-}
-
-/// Resolve the evidence of skill suggestion `s` (transcript quotes only).
 pub async fn resolve_skill(
     workspace_root: &Path,
     s: &Suggestion,

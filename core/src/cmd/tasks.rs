@@ -162,91 +162,6 @@ fn authorize(caller: &Caller, cmd: &Cmd) -> Result<Scope> {
     Ok(scope)
 }
 
-/// Start a task that runs as an agent profile (ADR-042: a question to an
-/// engineer, an area agent's session), with the same caller rules as
-/// `tasks start`: the operator, or a WhatsApp DM chat session for its own
-/// chat (the origin comes from its scope), never from a turn that reacts to
-/// an agent message. The worker's folder, posture and knowledge come from
-/// `t`, which code built from the trusted registry, never from arguments.
-pub async fn start_profile_task(
-    ws: &std::path::Path,
-    settings: &crate::config::Settings,
-    t: crate::agents::profile_task::ProfileTask,
-    requested_by: &str,
-) -> Result<Task> {
-    let caller = caller::detect(ws).await?;
-    let probe = Cmd::Start {
-        title: t.title.clone(),
-        brief: None,
-        brief_file: None,
-        origin: None,
-        origin_ref: None,
-        requested_by: requested_by.into(),
-        kind: t.kind.into(),
-        parent: None,
-        links: vec![],
-        host: None,
-        requires: None,
-    };
-    let scope = authorize(&caller, &probe)?;
-    if let Scope::Origin { .. } = &scope {
-        let lids = crate::whatsapp_queue::accepted_operator_lids(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await;
-        profile_scope_allowed(&scope, crate::whatsapp_queue::allowed_dm_digits().first().map(String::as_str), &lids)?;
-    }
-    let (origin, origin_ref) = match &scope {
-        Scope::Operator => ("cli".to_string(), None),
-        Scope::Origin { origin, origin_ref } => (origin.clone(), Some(origin_ref.clone())),
-    };
-    if matches!(scope, Scope::Origin { .. }) && !matches!(requested_by, "operator" | "model") {
-        bail!("--requested-by must be operator or model");
-    }
-    let pool = tasks::open(ws).await?;
-    let swept = tasks::sweep_for_settings(ws, &pool, settings).await?;
-    tasks::close_remote_sessions(settings, &swept).await;
-    let task = tasks::create(
-        &pool,
-        NewTask {
-            kind: t.kind.into(),
-            title: t.title,
-            brief: t.brief,
-            origin,
-            origin_ref,
-            parent_id: None,
-            requested_by: requested_by.into(),
-            links: vec![],
-            workdir: Some(t.workdir),
-            profile: t.worker,
-            agent: Some(t.agent),
-            host_pin: None,
-            // The knowledge stays on the control plane.
-            requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
-        },
-        &scope,
-    )
-    .await?;
-    tasks::launch_worker(ws, &pool, &task.id).await?;
-    Ok(task)
-}
-
-/// Engineer questions and area sessions carry the operator's private
-/// knowledge, and their result goes back to the chat that asked (review
-/// M2). From a chat, only the operator's own identity may start one (the
-/// `isOperatorId` rule: his phone digits or one of his LIDs); another
-/// allowed contact's DM is refused in code, whatever its session was told.
-pub(crate) fn profile_scope_allowed(scope: &Scope, operator_phone: Option<&str>, operator_lids: &[String]) -> Result<()> {
-    match scope {
-        Scope::Operator => Ok(()),
-        Scope::Origin { origin, origin_ref }
-            if origin == "whatsapp-dm" && crate::whatsapp_queue::is_operator_chat_in(origin_ref, operator_phone, operator_lids) =>
-        {
-            Ok(())
-        }
-        Scope::Origin { .. } => bail!(
-            "only the operator may ask an engineer or start an area agent; this chat is not the operator's own DM"
-        ),
-    }
-}
-
 fn task_command_permit(ws: &std::path::Path) -> Result<crate::swarm::gate::Permit> {
     use crate::swarm::gate::{act, Action, ActionKind};
     act(ws, &Action { kind: ActionKind::TaskCommand, max: std::time::Duration::from_secs(10) })
@@ -425,9 +340,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let t = tasks::get(&pool, &id, &scope).await?;
             match (&t.result, t.status().is_terminal()) {
                 (Some(r), _) => {
-                    // ADR-044: the code-written notes on the result follow it.
-                    let notes: Vec<String> = tasks::result_notes(&pool, &t.id).await?.into_iter().collect();
-                    println!("{}", crate::checked_output::notes::with_notes(r, &notes));
+                    println!("{r}");
                 }
                 (None, true) => println!(
                     "task {} ended as {} with no result{}",
@@ -518,26 +431,6 @@ fn duration(t: &Task) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_operators_own_chat_may_start_a_profile_task() {
-        let phone = Some("5511999990000");
-        let lids = vec!["123456789012345".to_string()];
-        let chat = |r: &str| Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: r.into() };
-        assert!(profile_scope_allowed(&Scope::Operator, phone, &lids).is_ok());
-        assert!(profile_scope_allowed(&chat("5511999990000@s.whatsapp.net"), phone, &lids).is_ok());
-        assert!(profile_scope_allowed(&chat("123456789012345@lid"), phone, &lids).is_ok());
-        // Another allowed contact's DM is refused in code (review M2).
-        assert!(profile_scope_allowed(&chat("5511888880000@s.whatsapp.net"), phone, &lids).is_err());
-        assert!(profile_scope_allowed(&chat("999999999999999@lid"), phone, &lids).is_err());
-        // A LID is never matched by phone digits, a group never counts, and
-        // without a configured operator nobody is the operator.
-        assert!(profile_scope_allowed(&chat("123456789012345@s.whatsapp.net"), phone, &lids).is_err());
-        assert!(profile_scope_allowed(&chat("5511999990000-1@g.us"), phone, &lids).is_err());
-        assert!(profile_scope_allowed(&chat("5511999990000@s.whatsapp.net"), None, &[]).is_err());
-        let other = Scope::Origin { origin: "discord-home".into(), origin_ref: "5511999990000".into() };
-        assert!(profile_scope_allowed(&other, phone, &lids).is_err());
-    }
 
     fn caller(role: Role, hop: u8) -> Caller {
         Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false, forwarded_from: None }

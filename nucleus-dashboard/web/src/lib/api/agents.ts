@@ -2,14 +2,8 @@
 // nucleus-dashboard/api/src/handlers/agents.rs.
 // Wire types are ts-rs-generated from the Rust structs (./generated/).
 
-import { jsonGet, jsonPost, qs } from "./client";
+import { jsonGet, qs } from "./client";
 import type { AgentView as AgentViewWire } from "./generated/AgentView";
-import type { ProfileView } from "./generated/ProfileView";
-import type { KnowledgeSuggestion } from "./generated/KnowledgeSuggestion";
-import type { KnowledgeReview } from "./generated/KnowledgeReview";
-import type { KnowledgeAccepted } from "./generated/KnowledgeAccepted";
-import type { KnowledgeAcceptReq } from "./generated/KnowledgeAcceptReq";
-import type { KnowledgeRejectReq } from "./generated/KnowledgeRejectReq";
 import type { RunRow } from "./generated/RunRow";
 import type { LogResponse as AgentLog } from "./generated/LogResponse";
 
@@ -42,31 +36,6 @@ export const listRuns = (agent: string) =>
 
 export const getAgentLog = (agent: string) =>
   jsonGet<AgentLog>(`/agents/api/log${qs({ agent })}`);
-
-// ── ADR-042: profiles, track record, knowledge suggestions ──────────────
-
-export type { ProfileView } from "./generated/ProfileView";
-export type { Profile } from "./generated/Profile";
-export type { ProfileKind } from "./generated/ProfileKind";
-export type { TrackRecord } from "./generated/TrackRecord";
-export type { ReviewItem } from "./generated/ReviewItem";
-export type { Recommendation } from "./generated/Recommendation";
-export type { KnowledgeSuggestion } from "./generated/KnowledgeSuggestion";
-export type { KnowledgeReview } from "./generated/KnowledgeReview";
-
-export const listProfiles = () => jsonGet<ProfileView[]>("/agents/api/profiles");
-
-export const listKnowledge = () => jsonGet<KnowledgeSuggestion[]>("/agents/api/knowledge");
-
-export const getKnowledge = (id: number) =>
-  jsonGet<KnowledgeReview>(`/agents/api/knowledge/detail${qs({ id: String(id) })}`);
-
-export const rejectKnowledge = (id: number, reason: string | null) =>
-  jsonPost<KnowledgeReview, KnowledgeRejectReq>("/agents/api/knowledge/reject", { id, reason });
-
-/** Needs ADR-040's operator confirmation (a browser unlocked on the approvals page). */
-export const acceptKnowledge = (id: number, draft_hash: string) =>
-  jsonPost<KnowledgeAccepted, KnowledgeAcceptReq>("/agents/api/knowledge/accept", { id, draft_hash });
 
 // ADR-042 §6 automatic edits, newest first (the ADR-046 link
 // `/agents?auto_edit=N` points into this list).

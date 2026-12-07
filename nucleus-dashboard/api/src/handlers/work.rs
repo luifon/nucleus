@@ -62,17 +62,13 @@ pub struct WorkState {
     /// Reads text typed on an item page while the item waits for the
     /// operator (`decide::SessionInterpreter` in production).
     pub interpreter: Arc<dyn Interpreter>,
-    /// `[approvals]`: the work context carries it (ADR-040 answers share
-    /// the interpreter path); the dashboard's item pages never use it.
-    pub approvals: nucleus_core::config::ApprovalsConfig,
     /// `[instance] test`: the work context enters the test-instance spawn
     /// guard.
-    pub test_instance: bool,
     /// Intake's model for the "new work" field (ADR-049 C12;
     /// `intake::model::SessionInterpreter` in production).
     pub intake_interpreter: Arc<dyn nucleus_core::intake::model::Interpreter>,
     /// ADR-040 §6's operator gate (the dashboard's one gate, shared with the
-    /// approvals, skills, broker and agents routes): the "new work" route
+    /// skills, broker and agents routes): the "new work" route
     /// needs this browser's unlock (review C12-02).
     pub gate: Arc<super::operator_gate::OperatorGate>,
 }
@@ -369,7 +365,6 @@ impl From<DashboardOutcome> for WorkReplyResult {
             Outcome::Declined { answer } => ("declined", None, false, Some(answer)),
             Outcome::Refused { answer } => ("refused", None, false, Some(answer)),
             // Dashboard item pages never read approval answers.
-            Outcome::Approval { answer, .. } => ("refused", None, false, Some(answer)),
         };
         WorkReplyResult { run: o.run, outcome: outcome.into(), decision, reaches_agent, note }
     }
@@ -625,7 +620,7 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         return Err(WorkError::Conflict("work is disabled ([work] enabled = false)".into()));
     }
     let ws = &s.workspace_root;
-    let (tools, gh) = pipeline::work_tools(ws, &s.work, s.test_instance).map_err(WorkError::other)?;
+    let (tools, gh) = pipeline::work_tools(ws, &s.work).map_err(WorkError::other)?;
     Ok(Ctx {
         ws: ws.clone(),
         cfg: s.work.clone(),
@@ -640,12 +635,9 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: s.interpreter.clone(),
         public_url: s.public_url.clone(),
-        approvals: s.approvals.clone(),
         // The dashboard decides items; the engineers' repository output
         // runs in `nucleus work tick`.
-        agents: Default::default(),
         merge_reviewer: None,
-        test_instance: s.test_instance,
         // The dashboard dispatches no run session: `nucleus work tick` does.
         usage_probe: Arc::new(nucleus_core::usage::guard::NoProbe),
         // No node clients: the dashboard's actions start `nucleus work
@@ -815,7 +807,7 @@ async fn viewed(
 enum WorkError {
     NotFound(i64),
     Conflict(String),
-    /// The operator gate is locked: confirm on the approvals page.
+    /// The operator gate is locked: confirm on the operator access page.
     Locked(String),
     Forbidden(String),
     Other(String),
@@ -905,8 +897,6 @@ mod tests {
             tasks: Default::default(),
             public_url: None,
             interpreter: Arc::new(Rules::default()),
-            approvals: Default::default(),
-            test_instance: false,
             intake_interpreter: Arc::new(NoIntake),
             gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })
@@ -948,7 +938,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let secret = dir.path().join("secret/operator-totp");
         let with_gate = |confirmation: &str| {
-            let cfg = nucleus_core::config::ApprovalsDashboardConfig {
+            let cfg = nucleus_core::config::OperatorAuthConfig {
                 confirmation: confirmation.into(),
                 totp_secret_file: secret.to_string_lossy().to_string(),
                 passkey_file: dir.path().join("secret/passkeys").to_string_lossy().to_string(),
@@ -961,8 +951,6 @@ mod tests {
                 tasks: base.tasks.clone(),
                 public_url: None,
                 interpreter: Arc::new(Rules::default()),
-                approvals: Default::default(),
-                test_instance: false,
                 intake_interpreter: Arc::new(NoIntake),
                 gate: Arc::new(crate::handlers::operator_gate::OperatorGate::new(cfg)),
             })
@@ -972,7 +960,7 @@ mod tests {
         assert!(matches!(post(with_gate("totp")).await, Err(WorkError::Forbidden(_))));
         // A TOTP secret exists: a request without the unlock cookie (a local
         // process sends none) is refused.
-        nucleus_core::approvals::totp::write_new_secret(&secret, false).unwrap();
+        nucleus_core::operator_auth::totp::write_new_secret(&secret, false).unwrap();
         assert!(matches!(post(with_gate("totp")).await, Err(WorkError::Locked(_))));
     }
 
@@ -1074,8 +1062,6 @@ mod tests {
             tasks: Default::default(),
             public_url: None,
             interpreter,
-            approvals: Default::default(),
-            test_instance: false,
             intake_interpreter: Arc::new(NoIntake),
             gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })

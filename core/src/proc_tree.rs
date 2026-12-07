@@ -63,13 +63,8 @@ pub const SESSION_WORKER: &str = "worker";
 pub const SESSION_CHAT: &str = "chat";
 /// Session kind every other Rust-spawned session gets by default.
 pub const SESSION_AGENT: &str = "agent";
-/// A stable identity of the automation a session runs for
-/// (`reminder:<id>`), set at spawn; saved approval rules bind to it
-/// (ADR-040 §3, review M5).
-pub const ENV_AUTOMATION: &str = "NUCLEUS_AUTOMATION";
 /// Set by a node daemon (ADR-047) on the worker sessions it runs for a
-/// control plane: the node's name. Its approval requests go to the control
-/// plane through the daemon, never to this machine's store (ADR-040).
+/// control plane: the node's name.
 pub const ENV_NODE_WORKER: &str = "NUCLEUS_NODE_WORKER";
 /// ADR-049 S4b: the session kind of a command a node daemon runs for a
 /// worker (`nucleus swarm forwarded`), and the caller statement it carries.
@@ -85,7 +80,6 @@ pub const SESSION_VARS: &[&str] = &[
     crate::caller::ENV_TASK_SCOPE,
     crate::caller::ENV_TASK_WORKER,
     crate::caller::ENV_CLAUDE_SESSION,
-    ENV_AUTOMATION,
     ENV_NODE_WORKER,
     ENV_FORWARDED,
     // Fix round of S6 (L3): a forwarded command's request id.
@@ -138,8 +132,6 @@ pub struct NucleusSession {
     pub scope: Option<String>,
     pub worker: Option<String>,
     pub session_id: Option<String>,
-    /// [`ENV_AUTOMATION`] of the session's start environment.
-    pub automation: Option<String>,
     /// [`ENV_NODE_WORKER`] of the session's start environment: the node
     /// daemon that runs this worker for a control plane.
     pub node: Option<String>,
@@ -192,7 +184,6 @@ fn nucleus_of(node: &Node, env: &BTreeMap<String, String>) -> Option<NucleusSess
         scope: nonempty(env, crate::caller::ENV_TASK_SCOPE),
         worker: nonempty(env, crate::caller::ENV_TASK_WORKER),
         session_id: node.session_id.clone(),
-        automation: nonempty(env, ENV_AUTOMATION),
         node: nonempty(env, ENV_NODE_WORKER),
         forwarded: nonempty(env, ENV_FORWARDED),
     })

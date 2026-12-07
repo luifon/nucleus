@@ -16,7 +16,7 @@ import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
-import { enterInstance, exitIfTestInstance } from "./instance.js";
+import { enterInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import path from "node:path";
 import { enterScriptGate } from "./swarm_gate.js";
@@ -35,7 +35,6 @@ async function main() {
   // The login state belongs to the live control plane (ADR-047 review M1).
   exitWhileGateClosed(workspaceRoot, "list-groups");
   // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
-  exitIfTestInstance(instance, "list-groups");
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.
   await enterScriptGate("list-groups", workspaceRoot, findNucleusBin(workspaceRoot));

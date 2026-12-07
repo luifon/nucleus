@@ -1,6 +1,12 @@
 # ADR-046 — implementation notes
 
-Notes on how the "what needs you" view was built (2026-11-11), the
+**2026-12-05 update.** ADR-040 was withdrawn. References below to tool
+approval requests, delete escalations, reminder-command authorization, and
+the session write sandbox describe the earlier implementation. Dashboard
+operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+
+
+Notes on how the "Blocked" view was built (2026-11-11), the
 decisions ADR-046 left to build time, and how a source is added.
 
 ## Where the code is
@@ -8,7 +14,7 @@ decisions ADR-046 left to build time, and how a source is added.
 | Part | Place |
 |---|---|
 | Item kinds, lines, recommendations, the builder | `core/src/needs_you/mod.rs` |
-| Sources whose stores core reads (work items, approvals, logins, skill and knowledge suggestions, agent reviews, automatic edits, vault conflicts, the off-site backup) | `core/src/needs_you/sources.rs` |
+| Sources whose stores core reads (work items, logins, skill and knowledge suggestions, agent reviews, automatic edits, vault conflicts, the off-site backup) | `core/src/needs_you/sources.rs` |
 | Daily message: schedule, split, queue | `core/src/needs_you/daily.rs` |
 | Failed-fire source, the full source set, the tick step, the CLI | `chores/reminders/src/needs_you.rs` |
 | Dashboard route `GET /needs-you/api/list` | `nucleus-dashboard/api/src/handlers/needs_you.rs` |
@@ -42,7 +48,6 @@ never includes it.
 | session question | `WorkItems` | refinement, no plan, and the item waits for the operator (below): the refinement agent asked and waits for his reply |
 | skill suggestion | `SkillSuggestions` (skill_learner.db, read-only) | status `pending` |
 | failed reminder fire | `FailedFires` (reminders.db) | the fire log shows the last occurrence failed (below), not cancelled, latest counted failure within 7 days |
-| approval request | `ApprovalRequests` (approvals.db, read-only; ADR-040) | pending in the current authorization epoch, not expired, row MAC verifies (`approvals::store::open_requests`); an ADR-041 delete escalation is marked as such. A marker that does not verify makes the source unreadable |
 | login step | `BrokerLogins` (ADR-045: open rows of `memory/broker_waits.db`, written by the locked-broker check `broker::alert` in the reminders minute tick; chore state `broker:operator-step` written by `nucleus broker login`) | a locked period in which the broker refused requests, until the unlock (numbered by the row: `login #N · …`, the same item the WhatsApp alert announced); the last login stopped at a step only the operator can do and none succeeded since (unnumbered `login · …`) |
 | knowledge suggestion | `KnowledgeSuggestions` (skill_learner.db, read-only; ADR-042) | status `pending`; the rationale is the dashboard-only source text |
 | agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
@@ -64,9 +69,8 @@ its plan line nor a question line is listed.
 `intake.db` before its rename) read-only without renaming anything.
 
 A store that does not exist yet is an empty source, never created by a
-read. A store that cannot be read is named in `unreadable`; the dashboard
-shows a warning and the daily message gets a code-owned line
-(`[needs_you.texts] unreadable`).
+read. A store that cannot be read is logged at warning level and named
+in `unreadable`. The dashboard shows a warning on the Blocked page.
 
 Footnote 2 (unanswered questions from sessions): the only store that
 records a session's open question to the operator is the work item
@@ -111,7 +115,7 @@ clears it at once.
    in `Pending::written`, its label in `web/src/lib/needsYou.ts`, and
    regenerated wire types (Rule 12).
 
-The routes of the built kinds: `/approvals?request=N`, `/logins?wait=N`
+The routes of the built kinds: `/logins?wait=N`
 (a locked broker) or `/logins` (an operator step), `/skills?suggestion=N`,
 `/agents?knowledge=N`,
 `/agents?review=N`, `/agents?auto_edit=N`, `/reminders?reminder=N`,
@@ -120,7 +124,7 @@ applications `/needs-you?application=N`.
 
 Each page reads its parameter (`web/src/lib/focus.ts`): it scrolls to the
 named item and marks it, or says that the item is not in its list (for
-example, it was resolved after the "what needs you" list was read).
+example, it was resolved after the "Blocked" list was read).
 `/vault?conflict=N` opens the vault page's conflicts tab, which lists the
 open rows of `vault_sync.db` (`GET /vault/api/conflicts`; a conflict on an
 excluded note keeps its number and shows no paths). `/needs-you?backup=N`
@@ -152,21 +156,20 @@ to any action added to this view later.
   day's message. When a source cannot be read, the day stays open: later
   ticks read the list again for 60 minutes from the first failed read
   (`UNREADABLE_RETRY_MINUTES`, `needs-you:daily:unreadable-since`); after
-  that the message goes out with the warning line.
+  that the message goes out if there is at least one blocked item.
 - `[needs_you]` is checked when settings load: `time` must be `HH:MM`, each
   day `mon` … `sun` or its full name, `days` not empty while `daily` is on,
   and each `[needs_you.texts]` line at most 200 characters
   (`NEEDS_YOU_TEXT_MAX`). A bad value refuses to start instead of failing
   every tick.
-- Lines: the configured header (`{count}`), one `• <line>` per item, a
-  code-owned line per unreadable source, and the bare link
+- Lines: the configured header (`{count}`), one `• <line>` per item, and the bare link
   `NUCLEUS_PUBLIC_URL/needs-you` on its own line (none when unset).
 - Split like the ADR-036 reports: at most 1 500 characters per message, at
   most 5 messages, the rest counted as "… and N more, see the dashboard"
   in the last one, which also carries the link. Further messages start with
   `[needs_you.texts] continued`.
 - The 1 500 limit is a hard bound: the header lines are cut at 200
-  characters, each item or warning line at 375 (`LINE_MAX`), and a link
+  characters, each item line at 375 (`LINE_MAX`), and a link
   over 500 characters is left out, so a first line always fits beside the
   closing lines.
 - Queued to `outbound_queue` with target `dm` (operator-only in the target

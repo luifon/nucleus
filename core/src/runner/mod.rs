@@ -163,8 +163,6 @@ pub struct TurnMark {
     /// Byte offset of the session's record (Claude Code: the transcript)
     /// that the turn's records follow. 0 for a runner without a record.
     pub offset: u64,
-    /// When the turn started.
-    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// How long and how a turn end is awaited (from `AskOptions`).

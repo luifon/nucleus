@@ -68,7 +68,6 @@ import { TurnTracker, turnsSinceCompaction, type TrackEvent } from "./turn_track
 import type { InboundRow, TurnKind, TurnStore } from "./turn_store.js";
 
 import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
-import { noteLines, unmentionedFailures, withNotes, type ActionStores } from "./checked_output.js";
 import { filterOutbound, type SecretRules } from "./secret_filter.js";
 import { normalizeNewlines } from "./reply_context.js";
 import { SendGateWaits } from "./swarm_gate.js";
@@ -138,13 +137,6 @@ export interface PoolSpec {
   /** ADR-033: sessions of this pool get a task scope (NUCLEUS_TASK_SCOPE)
    *  bound to their chat. Only the DM pool. */
   taskScope?: boolean;
-  /** ADR-044: a session of this pool gets the action list in its start text
-   *  (appended to the system prompt when it is spawned or resumed). Which
-   *  actions the list holds is decided per chat, by the operator's identity
-   *  (`EngineDeps.isOperatorChat`), never by the pool: the operator's DM gets
-   *  all of them, another allowed contact's DM only its own chat's. Only the
-   *  DM pool. */
-  actionList?: boolean;
 }
 
 export interface Outbox {
@@ -221,25 +213,6 @@ export interface EngineDeps {
   apiRetryDelayMs?: number;
   /** Poll interval of the daily compaction's waits (tests shorten it). */
   compactionPollMs?: number;
-  /** ADR-044: the stores of Nucleus's actions (`nucleus actions`). Unset:
-   *  replies get only the tool-failure notes, and no action list is given
-   *  to a session (tests that do not exercise it). */
-  actions?: ActionStores;
-  /** ADR-044: true when `chatId` is the operator's own DM — the one
-   *  operator-identity rule (`isOperatorId` in work.ts, with the live LID
-   *  mapping). Only then are a chat's replies checked against, and its
-   *  session given, all of Nucleus's recorded actions; every other chat (a
-   *  group, another allowed contact's DM) gets only its own chat's. Unset or
-   *  failing: not the operator. */
-  isOperatorChat?: (chatId: string) => Promise<boolean>;
-}
-
-/** The summary turn's prompt (ADR-025): SUMMARY_PROMPT, then the action
- *  list when there is one (ADR-044 §2). Mirror of `summary_prompt` in
- *  core/src/claude_session.rs. */
-export function summaryPrompt(actions: string | null | undefined): string {
-  const a = actions?.trim();
-  return a ? `${SUMMARY_PROMPT}\n\n${a}` : SUMMARY_PROMPT;
 }
 
 /** The final text a DM chat session ends its turn with after `nucleus
@@ -400,12 +373,6 @@ interface ReplyRequest {
   inboxId: number;
   key: string;
   sender: string;
-  /** Code-written note lines the producer attached (a task result's
-   *  ADR-044 notes), added below the reply; null for none. */
-  notes: string | null;
-  /** ADR-044: when the checked work started (the task's start, epoch ms);
-   *  the reply's statements are checked from then. Null: the turn's start. */
-  checkSince: number | null;
   /** When it was typed (released from the hold). */
   since: number;
   /** Its answer was queued or recorded as missing. */
@@ -421,8 +388,6 @@ interface HeldContext {
   body: string;
   inboxId: number;
   replyKey: string;
-  replyNotes: string | null;
-  replyCheckSince: string | null;
   done: (ok: boolean, err?: string) => void;
 }
 
@@ -482,12 +447,6 @@ class ChatActor {
   private staleTypingRefs = new Set<string>();
   private lastAliveCheck = 0;
   private lastPaneCheck = 0;
-  /** Turn ends whose reply is being checked (ADR-044): the actor is busy
-   *  until the reply is queued. */
-  private finishing = 0;
-  /** Transcript events read but not yet handled, in order (`handleEvents`). */
-  private events: Array<{ ev: TrackEvent; s: EngineSession }> = [];
-  private handling = false;
 
   constructor(
     readonly chatId: string,
@@ -512,8 +471,6 @@ class ChatActor {
       this.held.length > 0 ||
       this.pumping ||
       this.recovering ||
-      this.finishing > 0 ||
-      this.events.length > 0 ||
       this.e.turns.unanswered(this.chatId).length > 0
     );
   }
@@ -567,11 +524,9 @@ class ChatActor {
     inboxId: number,
     done: (ok: boolean, err?: string) => void,
     replyKey: string | null = null,
-    replyNotes: string | null = null,
-    replyCheckSince: string | null = null,
   ): void {
     if (replyKey) {
-      this.held.push({ sender, enqueuedAt, body, inboxId, replyKey, replyNotes, replyCheckSince, done });
+      this.held.push({ sender, enqueuedAt, body, inboxId, replyKey, done });
       this.releaseHeld();
       return;
     }
@@ -599,8 +554,6 @@ class ChatActor {
         inboxId: h.inboxId,
         key: h.replyKey,
         sender: h.sender,
-        notes: h.replyNotes,
-        checkSince: h.replyCheckSince ? Date.parse(h.replyCheckSince) || null : null,
         since: this.now(),
         settled: false,
       };
@@ -687,7 +640,7 @@ class ChatActor {
       runner: "claude-code",
       model: undefined,
       workspaceRoot: this.pool.workspaceRoot,
-      appendSystemPrompt: await this.startText(),
+      appendSystemPrompt: this.pool.appendSystemPrompt,
       permissionMode: this.pool.permissionMode,
       disallowedTools: this.pool.disallowedTools,
       allowedTools: this.pool.allowedTools,
@@ -700,34 +653,6 @@ class ChatActor {
       sessionKind: "chat",
       env,
     } };
-  }
-
-  /** The system prompt a session of this chat starts with: the pool's,
-   *  then, for a pool with `actionList`, the code-built action list
-   *  (ADR-044 §2.2) of this chat's scope, read from the stores at each spawn
-   *  or resume. Appended to the system prompt rather than typed: it costs no
-   *  turn, and a resumed session gets the current list because the system
-   *  prompt is given at every launch. */
-  private async startText(): Promise<string | undefined> {
-    const base = this.pool.appendSystemPrompt;
-    if (!this.pool.actionList || !this.e.actions) return base;
-    const list = await this.e.actions.list(await this.actionScope());
-    if (!list) return base;
-    return base ? `${base}\n\n${list}` : list;
-  }
-
-  /** ADR-044: the scope of this chat's action list and reply checks. Null
-   *  (the operator's: every recorded action) only for the operator's own
-   *  DM, decided by the one operator-identity rule; any other chat gets its
-   *  own chat's actions. A missing or failing identity check is not the
-   *  operator. */
-  private async actionScope(): Promise<string | null> {
-    if (!this.e.isOperatorChat) return this.chatId;
-    try {
-      return (await this.e.isOperatorChat(this.chatId)) ? null : this.chatId;
-    } catch {
-      return this.chatId;
-    }
   }
 
   /** Make `scope` this chat's only valid task scope (none when null): the
@@ -778,31 +703,7 @@ class ChatActor {
     }
   }
 
-  /** Handle the queued transcript events in order, one at a time. A turn
-   *  end waits for its reply's action check (ADR-044) before the next event
-   *  of this chat is handled; the engine's tick does not wait for it, so
-   *  the other chats, the queue drain and the timers go on meanwhile.
-   *  Events without an await are handled at once, within `follow`. */
-  private async handleEvents(): Promise<void> {
-    if (this.handling) return;
-    this.handling = true;
-    try {
-      while (this.events.length > 0) {
-        const { ev, s } = this.events.shift()!;
-        try {
-          await this.onEvent(ev, s);
-        } catch (e) {
-          this.e.log.error({ chatId: this.chatId, event: ev.type, err: (e as Error).message }, "chat: transcript event failed");
-        }
-      }
-    } finally {
-      this.handling = false;
-    }
-  }
-
   private async followFromEnd(s: EngineSession): Promise<void> {
-    // Events of the transcript followed so far are not handled any more.
-    this.events = [];
     this.offset = await settledSize(s.transcriptPath);
     this.transcriptIno = await inode(s.transcriptPath);
     this.tracker = new TurnTracker();
@@ -937,8 +838,13 @@ class ChatActor {
       if (r.kind === "nothing") return;
       this.offset += r.data.length;
       const text = this.decoder.decode(r.data, { stream: true });
-      this.events.push(...this.tracker.feed(text).map((ev) => ({ ev, s })));
-      void this.handleEvents();
+      for (const ev of this.tracker.feed(text)) {
+        try {
+          this.onEvent(ev, s);
+        } catch (err) {
+          this.e.log.error({ chatId: this.chatId, event: ev.type, err: (err as Error).message }, "chat: transcript event failed");
+        }
+      }
     } finally {
       this.following = false;
     }
@@ -968,7 +874,7 @@ class ChatActor {
     await this.followFromEnd(s);
   }
 
-  private async onEvent(ev: TrackEvent, s: EngineSession): Promise<void> {
+  private onEvent(ev: TrackEvent, s: EngineSession): void {
     switch (ev.type) {
       case "prompt": {
         const refs = this.knownRefs(ev.text);
@@ -1010,7 +916,7 @@ class ChatActor {
         this.e.log.info({ chatId: this.chatId, trigger: ev.trigger, turnOpen: this.open !== null }, "chat: session compacted");
         break;
       case "turn_end":
-        await this.endTurn(ev.final_text, ev.pending_bg, s, ev.tool_failures ?? []);
+        this.endTurn(ev.final_text, ev.pending_bg, s);
         break;
       case "enqueued":
         break;
@@ -1077,56 +983,24 @@ class ChatActor {
     }
   }
 
-  private async endTurn(finalText: string | null, pendingBg: number, s: EngineSession, toolFailures: string[] = []): Promise<void> {
+  private endTurn(finalText: string | null, pendingBg: number, s: EngineSession): void {
     const open = this.open;
     this.open = null;
     if (!open) return;
     this.lastActive = this.now();
-    this.finishing++;
     try {
-      await this.finishTurn(open, finalText, pendingBg, s, toolFailures);
+      this.finishTurn(open, finalText, pendingBg, s);
     } finally {
-      this.finishing--;
       this.releaseHeld();
     }
   }
 
-  /** ADR-044: `text` with the code-written notes below it — the tool
-   *  failures of the turn it does not mention, the action statements no
-   *  store confirms or that cannot be checked, and the notes a reply
-   *  request carries. Every reply's statements are checked, a task digest's
-   *  too: a digest is new model output and can state an action the task did
-   *  not do. For a reply request the window starts at the checked work's
-   *  start (`since`, the task's start), so a statement the digest restates
-   *  from the result finds the task's records. The check runs in the scope
-   *  of this chat (`actionScope`) and asynchronously: other chats go on
-   *  while it runs. The result goes through the same delivery path as the
-   *  reply alone. */
-  private async checked(
-    open: OpenTurn,
-    text: string,
-    toolFailures: readonly string[],
-    o: { since?: number | null; extra?: string | null } = {},
-  ): Promise<string> {
-    const from = o.since != null ? Math.min(open.startedAt, o.since) : open.startedAt;
-    const check = this.e.actions ? await this.e.actions.check(text, from, await this.actionScope()) : null;
-    const lines = noteLines(this.texts, unmentionedFailures(text, toolFailures), check);
-    for (const l of (o.extra ?? "").split("\n")) {
-      if (l.trim() && !lines.includes(l)) lines.push(l);
-    }
-    if (lines.length > 0) {
-      this.e.log.info({ chatId: this.chatId, turn: open.id.slice(0, 8), notes: lines.length }, "chat: reply checked — notes added");
-    }
-    return withNotes(text, lines);
-  }
-
-  private async finishTurn(
+  private finishTurn(
     open: OpenTurn,
     finalText: string | null,
     pendingBg: number,
     s: EngineSession,
-    toolFailures: string[] = [],
-  ): Promise<void> {
+  ): void {
     const infra = finalText === null ? null : classifyInfraReply(finalText);
     const trimmed = finalText?.trim();
     const missing = finalText === null || trimmed === "" || infra === "no-turn" ||
@@ -1141,7 +1015,7 @@ class ChatActor {
         this.settleMissing(open, pendingBg);
       } else if (late.length > 0 && finalText !== null && infra === null) {
         const q = this.e.turns.getInbound(late[0]);
-        this.send(await this.checked(open, finalText, toolFailures), q?.quotedJson ?? null, "chat-reply");
+        this.send(finalText, q?.quotedJson ?? null, "chat-reply");
         this.answered(late);
       }
       return;
@@ -1157,8 +1031,7 @@ class ChatActor {
         this.replyFailed(reply, why);
         return;
       }
-      const text = await this.checked(open, finalText!, toolFailures, { since: reply.checkSince, extra: reply.notes });
-      const id = this.sendReply(reply, text, null, reply.sender);
+      const id = this.sendReply(reply, finalText!, null, reply.sender);
       this.e.turns.endTurn(open.id, { status: "done", finalOutboundId: id, replyChars: finalText!.length });
       this.e.log.info({ chatId: this.chatId, turn: open.id.slice(0, 8), inbox: reply.inboxId, replyChars: finalText!.length }, "chat: task digest queued");
       return;
@@ -1197,10 +1070,9 @@ class ChatActor {
 
     // With a digest in it, the answer keeps the task-result source, so the
     // target policy's task-result checks apply to it.
-    const text = await this.checked(open, finalText, toolFailures, { since: reply?.checkSince, extra: reply?.notes });
     const id = reply
-      ? this.sendReply(reply, text, quote?.quotedJson ?? null, reply.sender)
-      : this.send(text, quote?.quotedJson ?? null, "chat-reply");
+      ? this.sendReply(reply, finalText, quote?.quotedJson ?? null, reply.sender)
+      : this.send(finalText, quote?.quotedJson ?? null, "chat-reply");
     this.e.turns.endTurn(open.id, { status: "done", finalOutboundId: id, replyChars: finalText.length });
     this.answered(open.refs);
     this.e.log.info(
@@ -1426,8 +1298,7 @@ class ChatActor {
       this.session &&
       t - this.lastAliveCheck >= 10_000 &&
       (this.open || unanswered.length > 0) &&
-      !this.recovering &&
-      this.finishing === 0
+      !this.recovering
     ) {
       this.lastAliveCheck = t;
       if (!(await this.session.isAlive()) && !this.pumping) {
@@ -1518,11 +1389,7 @@ class ChatActor {
       }
       const s = await this.ensureSession(true);
       typed = true;
-      // ADR-044 §2.1: the summary turn gets the code-built list of the
-      // actions recorded for this chat, so the summary does not have to
-      // reconstruct what was sent, scheduled or pushed.
-      const list = this.e.actions ? await this.e.actions.list(await this.actionScope()) : null;
-      const reply = await s.ask(summaryPrompt(list), {
+      const reply = await s.ask(SUMMARY_PROMPT, {
         maxWaitMs: step(COMPACTION_STEPS.summaryMs, "the summary turn"),
         quiescentMs: 5_000,
         awaitTurnComplete: true,
@@ -1644,8 +1511,6 @@ export class ChatEngine {
       enqueuedAt: string;
       body: string;
       replyKey?: string | null;
-      replyNotes?: string | null;
-      replyCheckSince?: string | null;
     },
     inboxId: number,
     done: (ok: boolean, err?: string) => void,
@@ -1661,8 +1526,6 @@ export class ChatEngine {
       inboxId,
       done,
       msg.replyKey ?? null,
-      msg.replyNotes ?? null,
-      msg.replyCheckSince ?? null,
     );
   }
 

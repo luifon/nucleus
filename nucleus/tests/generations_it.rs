@@ -1,5 +1,5 @@
 //! ADR-043: the window supervisor runs from the previous generation and
-//! rolls back a candidate that cannot run.
+//! reports a failing candidate for the operator to handle.
 //!
 //! The previous generation is this crate's real `nucleus` binary; the
 //! candidate is a shell script that answers the install's questions
@@ -12,12 +12,12 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// A home folder for every binary these tests start: a restore starts a new
-/// authorization epoch, whose marker carries a MAC under the approvals key in
-/// `$HOME/.config/nucleus` (ADR-040). The operator's own key is never
+/// authorization epoch, whose marker carries a MAC under the epoch key in
+/// `$HOME/.config/nucleus`. The operator's own key is never
 /// created or read by a test.
 fn test_home() -> &'static Path {
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -95,7 +95,7 @@ fn window_status(root: &Path) -> Option<String> {
 
 /// The command lines of running supervisors for this root.
 fn supervisors(root: &Path) -> Vec<String> {
-    let out = Command::new("ps").args(["-axo", "command="]).output().unwrap();
+    let out = Command::new("ps").args(["-axww", "-o", "command="]).output().unwrap();
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| l.contains(&format!("generations supervise --root {}", root.display())))
@@ -108,13 +108,28 @@ fn run_case(window: &str, timeout: &str, service_body: &str) {
     let root = &r.root;
     let known_good = sha(&root.join("target/release/nucleus"));
 
-    let out = bin_cmd(real_bin())
+    let mut install = bin_cmd(real_bin())
         .args(["generations", "install", "--binary"])
         .arg(&cand)
         .arg("--root")
         .arg(root)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(supervisors(root));
+        let status = window_status(root);
+        if status.as_deref() == Some("abandoned") || install.try_wait().unwrap().is_some_and(|s| !s.success()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "window did not close; window status {status:?}; supervisor log:\n{}",
+            std::fs::read_to_string(root.join("generations/supervisor.log")).unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = install.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "install failed: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("the installed binary was kept as generation 1"), "{stdout}");
@@ -127,26 +142,14 @@ fn run_case(window: &str, timeout: &str, service_body: &str) {
     assert_eq!(sha(&sup_bin), known_good);
     assert_ne!(sha(&sup_bin), sha(&cand));
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut seen = Vec::new();
-    loop {
-        let status = window_status(root);
-        if status.as_deref() == Some("rolled_back") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no rollback; window status {status:?}; supervisor log:\n{}",
-            std::fs::read_to_string(root.join("generations/supervisor.log")).unwrap_or_default());
-        seen.extend(supervisors(root));
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    assert!(!seen.is_empty(), "no supervisor process was seen");
     for cmd in &seen {
         assert!(cmd.starts_with(&sup_bin.display().to_string()), "the supervisor runs {cmd}, not the previous generation's copy");
     }
-    assert_eq!(sha(&root.join("target/release/nucleus")), known_good, "the previous generation is installed again");
+    assert_eq!(sha(&root.join("target/release/nucleus")), sha(&cand), "the candidate stays installed");
     let alerts = std::fs::read_to_string(root.join("generations/alerts.log")).unwrap();
     assert!(alerts.contains(":failed:"), "{alerts}");
-    assert!(alerts.contains(":rolled-back"), "{alerts}");
+    assert_eq!(alerts.lines().count(), 1, "{alerts}");
+    assert!(alerts.contains("rollback --root"), "{alerts}");
 
     // The supervisor ends with the window.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -154,15 +157,24 @@ fn run_case(window: &str, timeout: &str, service_body: &str) {
         assert!(Instant::now() < deadline, "the supervisor did not exit");
         std::thread::sleep(Duration::from_millis(100));
     }
+    let out = bin_cmd(&sup_bin)
+        .args(["rollback", "--yes", "--root"])
+        .arg(root)
+        .env("NUCLEUS_SESSION", "whatsapp")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("operator's own terminal"), "{stderr}");
+    assert_eq!(sha(&root.join("target/release/nucleus")), sha(&cand), "a session cannot roll the candidate back");
 }
 
 #[test]
-fn a_candidate_that_exits_at_once_is_rolled_back_by_the_previous_generation() {
+fn a_candidate_that_exits_at_once_stays_installed_after_checks_fail() {
     run_case("4s", "2s", "exit 1");
 }
 
 #[test]
-fn a_candidate_that_hangs_is_rolled_back_by_the_previous_generation() {
+fn a_candidate_that_hangs_stays_installed_after_checks_fail() {
     run_case("4s", "1s", "sleep 600");
 }
 
@@ -223,9 +235,9 @@ impl generations::deps::Launcher for NoLaunch {
 
 /// The install is interrupted right after the binary rename. A rollback
 /// target that understands the migrating phase can complete the journal
-/// and then supervise and roll back the failing candidate.
+/// and then supervise and report the failing candidate.
 #[test]
-fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
+fn r3_l2_the_real_target_completes_an_interrupted_install_and_reports_failure() {
     let (r, cand) = setup("4s", "2s", "exit 1");
     let root = &r.root;
     let known_good = sha(&root.join("target/release/nucleus"));
@@ -245,8 +257,8 @@ fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
     let out = bin_cmd(&sup).args(["generations", "supervise", "--root"]).arg(root).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!l.txn_path().exists(), "the target completed this build's journal");
-    assert_eq!(window_status(root).as_deref(), Some("rolled_back"));
-    assert_eq!(sha(&root.join("target/release/nucleus")), known_good);
+    assert_eq!(window_status(root).as_deref(), Some("abandoned"));
+    assert_eq!(sha(&root.join("target/release/nucleus")), sha(&cand));
 }
 
 /// With a real previous build (set `NUCLEUS_PREV_BIN` to a `nucleus`
@@ -277,6 +289,7 @@ fn r3_h1_install_over_a_real_previous_build() {
         assert!(window_status(root).is_none());
         let out = bin_cmd(real_bin())
             .args(["generations", "install", "--without-window", "--binary"])
+            .env("NUCLEUS_EXTERNAL_RETURN_BACKUP", "1")
             .arg(real_bin())
             .arg("--root")
             .arg(root)

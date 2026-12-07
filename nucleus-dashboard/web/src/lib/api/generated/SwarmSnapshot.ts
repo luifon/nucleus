@@ -2,4 +2,4 @@
 import type { SwarmNode } from "./SwarmNode";
 import type { SwarmNotice } from "./SwarmNotice";
 
-export type SwarmSnapshot = { approval_review_term: number | null, enabled: boolean, state: string, nodes: Array<SwarmNode>, messages: Array<SwarmNotice>, history: Array<string>, };
+export type SwarmSnapshot = { enabled: boolean, state: string, nodes: Array<SwarmNode>, messages: Array<SwarmNotice>, history: Array<string>, };

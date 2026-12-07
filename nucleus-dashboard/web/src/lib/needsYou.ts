@@ -6,23 +6,17 @@ import type { NeedsYouKind, NeedsYouLine, NeedsYouList } from "./api/needsYou";
 
 /** Kind order and labels, as the Rust builder sorts and labels lines. */
 export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
-  { kind: "approval_request", label: "approval requests" },
   { kind: "login_step", label: "login steps" },
   { kind: "session_start", label: "sessions that do not start" },
   { kind: "work_item", label: "work items" },
   { kind: "session_question", label: "questions from sessions" },
   { kind: "skill_suggestion", label: "skill suggestions" },
-  { kind: "knowledge_suggestion", label: "knowledge suggestions" },
-  { kind: "agent_review", label: "agent reviews" },
   { kind: "auto_edit", label: "automatic edits" },
   { kind: "vault_conflict", label: "vault conflicts" },
   { kind: "backup", label: "off-site backup" },
-  { kind: "reminder_authorization", label: "reminder command authorizations" },
   { kind: "failed_fire", label: "failed reminder fires" },
   { kind: "job_application", label: "job applications" },
   { kind: "model", label: "models" },
-  { kind: "model_pin", label: "model pins to review" },
-  { kind: "model_fallback", label: "levels on their fallback" },
   { kind: "swarm", label: "swarm" },
   { kind: "swarm_return", label: "node returns" },
   { kind: "learner_skipped", label: "skipped learner windows" },

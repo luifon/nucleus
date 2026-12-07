@@ -82,20 +82,12 @@ pub struct Ctx {
     /// `NUCLEUS_PUBLIC_URL`: the dashboard's public address, for the run
     /// link in every WhatsApp notice. `None`: notices carry no link.
     pub public_url: Option<String>,
-    /// `[approvals]` (ADR-040): open approval requests join the list of
-    /// pending decisions the operator's DM messages are read with.
-    pub approvals: crate::config::ApprovalsConfig,
     /// `[agents]` (ADR-042): the limits of the engineers' repository output.
-    pub agents: crate::config::AgentsConfig,
     /// The reviewer of another vendor (review P9-04): the Codex runner with
     /// the binary the operator recorded (`nucleus agents trust reviewer`).
     /// A merge by code needs its review of the exact integration commit;
     /// `None` (not recorded or changed): no run is merged.
     pub merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>>,
-    /// `[instance] test`: this process entered the test-instance spawn guard
-    /// ([`super::tools::TestInstanceGuard`]); the tick reads no GitHub source
-    /// and only runs `nucleus work start` created are stepped.
-    pub test_instance: bool,
     /// The nodes an item's clone and builder may be placed on (ADR-049 P8).
     /// Disabled (the default): every item builds on the control plane.
     pub nodes: NodeAccess,
@@ -139,38 +131,15 @@ impl NodeAccess {
     }
 }
 
-/// The pinned tools and the gh client of a work context. In a test instance
-/// the process first enters the spawn guard: every repository's remote must
-/// be a scratch repository inside the workspace root, gh is never started,
-/// and git talks only to those remotes and the work clones folder.
-pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(super::tools::ToolPins, Arc<dyn GhRunner>)> {
-    if test_instance {
-        let mut remotes = Vec::new();
-        for r in &work.repos {
-            let url = work.github.remote_url.replace("{repo}", &r.repo);
-            if !crate::instance::scratch_repository(ws, &url) {
-                bail!("work cannot start in a test instance: the remote of {} is not a scratch repository inside the workspace root", r.repo);
-            }
-            let real = crate::instance::resolve(Path::new(&url)).context("resolving a scratch remote")?;
-            let git = super::tools::git_pin()?;
-            if let Err(why) = super::tools::verify_local_remote(git, &real, ws) {
-                bail!("work cannot start in a test instance: the scratch remote of {}: {why}", r.repo);
-            }
-            remotes.push(real);
-        }
-        let clones = work.clones_dir_path();
-        std::fs::create_dir_all(&clones).with_context(|| format!("creating {}", clones.display()))?;
-        let clones_dir = crate::instance::resolve(&clones).context("resolving the work clones folder")?;
-        let workspace_root = crate::instance::resolve(ws).context("resolving the workspace root")?;
-        super::tools::enter_test_instance(super::tools::TestInstanceGuard { remotes, clones_dir, workspace_root })?;
-    }
+/// The pinned tools and the gh client of a work context.
+pub fn work_tools(ws: &Path, work: &WorkConfig) -> Result<(super::tools::ToolPins, Arc<dyn GhRunner>)> {
     // With the pipeline off no gh client exists at all, whether or not gh is
     // installed (review P2-01): nothing of the pipeline runs then.
     if !work.enabled {
         super::tools::git_pin()?;
         return Ok((super::tools::ToolPins { gh: None }, Arc::new(github::NoGh)));
     }
-    let need_gh = !test_instance && !work.repos.is_empty();
+    let need_gh = !work.repos.is_empty();
     let tools = super::tools::ToolPins::pin(&work.github.gh_bin, need_gh)?;
     let gh: Arc<dyn GhRunner> = match &tools.gh {
         Some(pin) => Arc::new(github::GhCli { pin: pin.clone(), gate_root: ws.to_path_buf() }),
@@ -190,7 +159,7 @@ impl Ctx {
     /// The production context: the configured `gh`, detached workers.
     pub async fn open(ws: &Path, settings: &Settings) -> Result<Ctx> {
         // Pinned first, before this process reads anything a worker wrote.
-        let (tools, gh) = work_tools(ws, &settings.work, settings.instance.test)?;
+        let (tools, gh) = work_tools(ws, &settings.work)?;
         // The folders git never runs in (ADR-049 P10).
         register_live_folders(ws, &settings.generations.dir_path(ws), &settings.work);
         let merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>> = match crate::skill_learner::open(ws).await {
@@ -220,9 +189,6 @@ impl Ctx {
             viewer: tokio::sync::OnceCell::new(),
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
-            approvals: settings.approvals.clone(),
-            agents: settings.agents.clone(),
-            test_instance: settings.instance.test,
             nodes: NodeAccess::from_settings(settings),
             usage_probe: Arc::new(crate::usage::guard::SessionProbe { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
         })
@@ -330,9 +296,8 @@ pub struct TickReport {
     pub skipped_locked: usize,
 }
 
-/// The part of a tick that reads the operator's DM messages and publishes
-/// the DM session's decision block, for when the issue pipeline is off but
-/// approvals are on (ADR-040: approval answers use the same path).
+/// Exercise the inbound worker directly in pipeline tests.
+#[cfg(test)]
 pub async fn tick_inbound(ctx: &Ctx) -> Result<TickReport> {
     let mut r = TickReport::default();
     if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
@@ -377,7 +342,7 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         ends(why);
         return Ok(r);
     }
-    let poll_lock = if ctx.test_instance { None } else { try_lock(&ctx.ws, "poll")? };
+    let poll_lock = try_lock(&ctx.ws, "poll")?;
     if let Some(_l) = poll_lock {
         poll_sources(ctx, force_poll, &mut r).await;
         if let Err(e) = admit_events(ctx, &mut r).await {
@@ -386,7 +351,6 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = poll_reverts(ctx, &mut r).await {
             r.errors.push(format!("looking for reverted pull requests: {e:#}"));
         }
-        engineer_outputs(ctx, force_poll, &mut r).await;
     }
     if let Err(why) = tick.covers_unit() {
         ends(why);
@@ -453,9 +417,6 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         // state's step, a few times at most. A test instance steps no
         // issue run (one from a copied database needs GitHub).
         let first = store::run(&ctx.db, id).await?;
-        if ctx.test_instance && store::event(&ctx.db, first.event_id).await?.source == "github" {
-            continue;
-        }
         // A finished run's items are reconciled first (review P5-04).
         if first.run_state().is_some_and(|s| s.is_terminal()) {
             if let Err(e) = run::reconcile_finished(ctx, &first).await {
@@ -475,9 +436,6 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             }
         }
         let run = store::run(&ctx.db, id).await?;
-        if let Err(e) = record_work_log(ctx, &run).await {
-            r.errors.push(format!("#{id} work log: {e:#}"));
-        }
         if let Err(e) = flush_whatsapp(ctx, &run).await {
             r.errors.push(format!("#{id} WhatsApp delivery: {e:#}"));
         }
@@ -966,8 +924,6 @@ pub enum Outcome {
     Unclear { answer: String },
     /// The operator answered no to a confirmation question.
     Declined { answer: String },
-    /// An approval request (ADR-040) was allowed or denied.
-    Approval { request: i64, allow: bool, answer: String },
     /// The decision was refused (the run does not allow it now, or the
     /// operator action refused it), with the reason and the option list.
     Refused { answer: String },
@@ -1070,7 +1026,7 @@ pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Re
     };
     store::inbound_receive(&ctx.db, &msg_ref, 0, &origin.scope()).await?;
     let pending = pending_list(ctx, &origin).await?;
-    let outcome = settle(ctx, &origin, &pending, &[], c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
+    let outcome = settle(ctx, &origin, &pending, c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
     Ok(DashboardOutcome { run: store::run(&ctx.db, n).await?, outcome })
 }
 
@@ -1353,7 +1309,7 @@ async fn handle_message(
     let t = &ctx.cfg.texts;
     // A restore started a new authorization epoch (ADR-043 §4): questions
     // asked before it are asked again.
-    if let Some(ep) = crate::approvals::epoch::existing(&ctx.ws) {
+    if let Some(ep) = crate::authz_epoch::existing(&ctx.ws) {
         store::close_confirmations_before(&ctx.db, &ep.started_at).await?;
     }
     if let Some(n) = origin.run() {
@@ -1367,10 +1323,9 @@ async fn handle_message(
     }
     let now = crate::timestamp::now();
     let scope = origin.scope();
-    let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c| match c.approval_id {
-        Some(a) => fill(&ctx.approvals.texts.confirmation_expired, &[("n", &a.to_string())]),
-        None => fill(&t.confirmation_expired, &[("n", &c.run_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())]),
-    });
+    let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c|
+        fill(&t.confirmation_expired, &[("n", &c.run_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())])
+    );
     // A question counts for this message only when it was sent before the
     // message arrived; otherwise it is neither shown nor replaced. One whose
     // order cannot be confirmed (a missing WhatsApp timestamp) is shown, so
@@ -1384,16 +1339,15 @@ async fn handle_message(
         None => (None, false),
     };
     let pending = pending_list(ctx, origin).await?;
-    let approvals = approval_pending(ctx, origin).await?;
     let not_a_decision = |why: &'static str| async move {
         store::inbound_finish(&ctx.db, msg_ref, "applied", Some(why)).await.map(|_| Handled::NotADecision)
     };
-    if pending.is_empty() && approvals.is_empty() && open.is_none() {
+    if pending.is_empty() && open.is_none() {
         // Nothing waits for a decision: no model is asked.
         if matches!(trigger, Trigger::ChatSession { .. }) {
             return not_a_decision(store::FOR_THE_SESSION[0]).await;
         }
-        let body = paragraphs(&[late.as_deref(), Some(&options_all(ctx, &pending, &approvals))]);
+        let body = paragraphs(&[late.as_deref(), Some(&decide::options_text(&ctx.cfg.texts, &pending))]);
         answer(ctx, origin, &body, msg_ref, false).await?;
         store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
         return Ok(Handled::Done(Outcome::Unclear { answer: body }));
@@ -1404,7 +1358,6 @@ async fn handle_message(
         pending: pending
             .iter()
             .map(decide::pending_line)
-            .chain(approvals.iter().map(|a| decide::approval_line(&ctx.approvals.texts, a)))
             .collect(),
         confirmation: open.as_ref().map(|c| c.question.clone()),
     };
@@ -1416,9 +1369,7 @@ async fn handle_message(
             // Fail closed: not taken as an answer. The same question is
             // sent again and becomes the one the next answer is checked
             // against.
-            if c.approval_id.is_none() {
-                keep_message(ctx, origin, c.run_id, text, msg_ref).await?;
-            }
+            keep_message(ctx, origin, c.run_id, text, msg_ref).await?;
             answer(ctx, origin, &c.question, msg_ref, true).await?;
             store::reask_confirmation(&ctx.db, c.id, msg_ref).await?;
             return Ok(Handled::Done(Outcome::Asked { run: c.run_id, question: c.question.clone() }));
@@ -1432,7 +1383,7 @@ async fn handle_message(
     // answer, and the pipeline sends nothing.
     if let Trigger::ChatSession { asked } = trigger {
         let answer = matches!((&reading, &open), (Reading::Confirm, Some(_)) | (Reading::Decline, Some(_)));
-        let decision = matches!(reading, Reading::Decision { .. } | Reading::Approval { .. });
+        let decision = matches!(reading, Reading::Decision { .. });
         if let (Some(asked_by), false, true) = (asked, answer, decision) {
             // A decision after the question this run asked: not run, and not
             // left silently to the session; the operator reads it under the
@@ -1452,8 +1403,8 @@ async fn handle_message(
         }
     }
     let outcome = match (reading, open) {
-        (Reading::Confirm, Some(c)) => settle(ctx, origin, &pending, &approvals, c, true, text, msg_ref, late).await,
-        (Reading::Decline, Some(c)) => settle(ctx, origin, &pending, &approvals, c, false, text, msg_ref, late).await,
+        (Reading::Confirm, Some(c)) => settle(ctx, origin, &pending, c, true, text, msg_ref, late).await,
+        (Reading::Decline, Some(c)) => settle(ctx, origin, &pending, c, false, text, msg_ref, late).await,
         (reading, open) => {
             // Any other message ends an open question: a later "yes" does
             // not answer it.
@@ -1464,13 +1415,10 @@ async fn handle_message(
                 Reading::Decision { run, decision } => {
                     decided(ctx, origin, &pending, run, decision, typed, text, msg_ref).await
                 }
-                Reading::Approval { request, allow } => {
-                    approval_decided(ctx, origin, &pending, &approvals, request, allow, typed, text, msg_ref).await
-                }
                 Reading::Discussion { run } => discussed(ctx, origin, &pending, run, text, msg_ref).await,
-                Reading::Unclear { question } => unclear(ctx, origin, &pending, &approvals, question, late, text, msg_ref).await,
+                Reading::Unclear { question } => unclear(ctx, origin, &pending, question, late, text, msg_ref).await,
                 Reading::Confirm | Reading::Decline => {
-                    unclear(ctx, origin, &pending, &approvals, None, late, text, msg_ref).await
+                    unclear(ctx, origin, &pending, None, late, text, msg_ref).await
                 }
             }
         }
@@ -1502,7 +1450,6 @@ pub async fn ask_intake_confirmation(ctx: &Ctx, arrival: i64, question: &str, ms
         &store::NewConfirmation {
             scope: &Origin::Dm { run: None }.scope(),
             run_id: None,
-            approval_id: None,
             action_hash: Some(words_hash),
             decision: "intake",
             plan_version: None,
@@ -1522,34 +1469,18 @@ async fn settle(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
-    approvals: &[decide::ApprovalPending],
     c: store::Confirmation,
     yes: bool,
     text: &str,
     msg_ref: &str,
     late: Option<String>,
 ) -> Result<Outcome> {
-    if let Some(request) = c.approval_id {
-        // A question about an approval request (ADR-040).
-        if !yes {
-            let body = fill(&ctx.approvals.texts.declined, &[("n", &request.to_string())]);
-            answer(ctx, origin, &body, msg_ref, false).await?;
-            store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
-            return Ok(Outcome::Declined { answer: body });
-        }
-        if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
-            return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
-        }
-        let allow = c.decision == "allow";
-        let Some(hash) = c.action_hash.as_deref() else { bail!("confirmation {} has no action hash", c.id) };
-        return run_approval(ctx, origin, request, allow, hash, msg_ref).await;
-    }
     if let Some(arrival) = c.arrival_id {
         // A question about an intake arrival (ADR-049 C12).
         if !yes {
             store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
         } else if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
-            return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
+            return unclear(ctx, origin, pending, None, late, text, msg_ref).await;
         }
         let body = crate::intake::surfaces::confirmed(ctx, arrival, yes, c.action_hash.as_deref()).await?;
         answer(ctx, origin, &body, msg_ref, false).await?;
@@ -1563,7 +1494,7 @@ async fn settle(
         return Ok(Outcome::Declined { answer: body });
     }
     if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
-        return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
+        return unclear(ctx, origin, pending, None, late, text, msg_ref).await;
     }
     let Some(decision) = Decision::parse(&c.decision) else { bail!("confirmation {} has an unknown decision", c.id) };
     run_decision(ctx, origin, c.run_id, decision, c.plan_version, c.hold_hash.as_deref(), msg_ref).await
@@ -1576,19 +1507,12 @@ async fn settle(
 /// lines.
 pub async fn chat_block(ctx: &Ctx) -> Result<String> {
     let pending = pending_decisions(ctx).await?;
-    let approvals = approval_pending(ctx, &Origin::Dm { run: None }).await?;
     let t = &ctx.cfg.texts;
     let mut out = Vec::new();
     if !pending.is_empty() {
         out.push(t.chat_block_header.clone());
         out.extend(pending.iter().map(|p| format!("- {}", decide::pending_line(p))));
         out.push(fill(&t.chat_block_instruction, &[("handled", WORK_HANDLED)]));
-    }
-    if !approvals.is_empty() {
-        let a = &ctx.approvals.texts;
-        out.push(a.chat_block_header.clone());
-        out.extend(approvals.iter().map(|p| format!("- {}", decide::approval_line(a, p))));
-        out.push(fill(&a.chat_block_instruction, &[("handled", WORK_HANDLED)]));
     }
     Ok(out.join("\n"))
 }
@@ -1738,7 +1662,6 @@ async fn decided(
         &store::NewConfirmation {
             scope: &origin.scope(),
             run_id: Some(run),
-            approval_id: None,
             action_hash: None,
             decision: decision.as_str(),
             plan_version: p.plan_version,
@@ -1861,7 +1784,6 @@ async fn unclear(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
-    approvals: &[decide::ApprovalPending],
     question: Option<String>,
     late: Option<String>,
     text: &str,
@@ -1876,191 +1798,13 @@ async fn unclear(
         }
     }
     let head = asked.unwrap_or_else(|| t.unclear.clone());
-    let body = paragraphs(&[late.as_deref(), Some(&head), Some(&options_all(ctx, pending, approvals))]);
+    let body = paragraphs(&[late.as_deref(), Some(&head), Some(&decide::options_text(&ctx.cfg.texts, pending))]);
     if let Some(n) = origin.run() {
         keep_message(ctx, origin, n, text, msg_ref).await?;
     }
     answer(ctx, origin, &body, msg_ref, true).await?;
     store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
     Ok(Outcome::Unclear { answer: body })
-}
-
-// ── approval requests (ADR-040) ──────────────────────────────────────────
-
-/// The open approval requests a DM message is read with: only for the
-/// operator's DM, only while approvals are on. Code-built lines only.
-async fn approval_pending(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::ApprovalPending>> {
-    if !ctx.approvals.enabled || !matches!(origin, Origin::Dm { .. }) {
-        return Ok(Vec::new());
-    }
-    if !ctx.ws.join(crate::approvals::APPROVALS_DB_PATH).exists() {
-        return Ok(Vec::new());
-    }
-    let ep = crate::approvals::epoch::current(&ctx.ws)?;
-    let pool = crate::approvals::store::open(&ctx.ws).await?;
-    crate::approvals::store::close_due(&pool, &ep.token).await?;
-    let rows = crate::approvals::store::open_requests(&pool, &ep.token).await?;
-    pool.close().await;
-    Ok(rows
-        .into_iter()
-        .map(|r| decide::ApprovalPending {
-            request: r.id,
-            dashboard_only: crate::approvals::identity::allow_needs_dashboard(&r.tool),
-            agent: r.agent,
-            what: r.what,
-            action_hash: r.action_hash,
-        })
-        .collect())
-}
-
-/// The option list for the runs and the open approval requests.
-fn options_all(ctx: &Ctx, pending: &[decide::Pending], approvals: &[decide::ApprovalPending]) -> String {
-    let t = &ctx.cfg.texts;
-    if approvals.is_empty() {
-        return decide::options_text(t, pending);
-    }
-    let mut parts = Vec::new();
-    if !pending.is_empty() {
-        parts.push(decide::options_text(t, pending));
-    }
-    let mut lines = vec![ctx.approvals.texts.options_header.clone()];
-    lines.extend(decide::approval_options(&ctx.approvals.texts, approvals));
-    if pending.is_empty() {
-        lines.push(t.options_footer.clone());
-    }
-    parts.push(lines.join("\n"));
-    parts.join("\n\n")
-}
-
-/// The interpreter read an answer to approval request `request`. It runs
-/// only for a request of the list, bound to the hash the list showed.
-/// ADR-036's confirmation rules apply: an answer from a voice note or a
-/// forwarded message, and a request the operator did not name while
-/// several wait, are confirmed first.
-#[allow(clippy::too_many_arguments)]
-async fn approval_decided(
-    ctx: &Ctx,
-    origin: &Origin,
-    pending: &[decide::Pending],
-    approvals: &[decide::ApprovalPending],
-    request: i64,
-    allow: bool,
-    typed: bool,
-    text: &str,
-    msg_ref: &str,
-) -> Result<Outcome> {
-    let a_texts = &ctx.approvals.texts;
-    let Some(a) = approvals.iter().find(|a| a.request == request) else {
-        let refused = fill(&a_texts.not_open, &[("n", &request.to_string())]);
-        let body = paragraphs(&[Some(&refused), Some(&options_all(ctx, pending, approvals))]);
-        answer(ctx, origin, &body, msg_ref, true).await?;
-        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} is not open"))).await?;
-        return Ok(Outcome::Refused { answer: body });
-    };
-    // A publication is allowed only where its diff is shown (review N2):
-    // a WhatsApp "allow" is refused with the dashboard link, before any
-    // confirmation question.
-    if allow && a.dashboard_only {
-        let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
-        let body = fill(&a_texts.dashboard_only, &[("n", &request.to_string()), ("link", &link)]);
-        answer(ctx, origin, &body, msg_ref, false).await?;
-        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} can be allowed only on the dashboard"))).await?;
-        return Ok(Outcome::Refused { answer: body });
-    }
-    // Named only when the number cannot also be a run's (review M4); and
-    // "several wait" counts the runs and the requests together, so a bare
-    // "approve" meant for a plan is never run as an approval unconfirmed.
-    let confirm = approval_needs_confirmation(text, request, typed, pending, approvals);
-    if !confirm {
-        return run_approval(ctx, origin, request, allow, &a.action_hash, msg_ref).await;
-    }
-    let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
-    let template = if allow { &a_texts.confirm_allow } else { &a_texts.confirm_deny };
-    let question = crate::work::one_line(&crate::work::fill_once(
-        template,
-        &[("n", &request.to_string()), ("agent", &a.agent), ("what", &a.what), ("link", &link)],
-    ));
-    answer(ctx, origin, &question, msg_ref, true).await?;
-    let expires =
-        (chrono::Utc::now() + chrono::Duration::minutes(CONFIRMATION_MINUTES)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    store::ask_confirmation(
-        &ctx.db,
-        &store::NewConfirmation {
-            scope: &origin.scope(),
-            run_id: None,
-            approval_id: Some(request),
-            action_hash: Some(&a.action_hash),
-            decision: if allow { "allow" } else { "deny" },
-            plan_version: None,
-            hold_hash: None,
-            question: &question,
-            asked_by: msg_ref,
-            expires_at: &expires,
-            epoch: epoch(ctx)?,
-            arrival_id: None,
-        },
-    )
-    .await?;
-    Ok(Outcome::Asked { run: 0, question })
-}
-
-/// ADR-036's confirmation rule for an approval answer read by the
-/// interpreter: a voice note or a forward, a request that was not named
-/// unambiguously while anything else waits, and a number that is also a
-/// run's are confirmed first.
-pub(crate) fn approval_needs_confirmation(
-    text: &str,
-    request: i64,
-    typed: bool,
-    pending: &[decide::Pending],
-    approvals: &[decide::ApprovalPending],
-) -> bool {
-    let clash = pending.iter().any(|p| p.run == request);
-    let named = decide::names_number(text, request) && !clash;
-    let waiting = pending.len() + approvals.len();
-    !typed || clash || (!named && waiting > 1)
-}
-
-/// Apply the operator's answer to approval request `request`, bound to
-/// `hash`, then type it into the waiting session.
-async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, hash: &str, msg_ref: &str) -> Result<Outcome> {
-    use crate::approvals::store as ast;
-    let ep = crate::approvals::epoch::current(&ctx.ws)?;
-    let pool = ast::open(&ctx.ws).await?;
-    let d = ast::Decision { allow, expected_hash: Some(hash), via: origin.via(), cause: msg_ref, notify: true, chat_session: None };
-    let result = ast::decide(&pool, &ep.token, &ctx.approvals, request, &d).await?;
-    let n = request.to_string();
-    let t = &ctx.approvals.texts;
-    let outcome = match result {
-        Ok(r) => {
-            let body = if allow {
-                fill(&t.allowed, &[("n", &n), ("minutes", &ctx.approvals.grant_minutes.to_string())])
-            } else {
-                fill(&t.denied, &[("n", &n)])
-            };
-            answer(ctx, origin, &body, msg_ref, false).await?;
-            store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
-            if let Err(e) = crate::approvals::route::deliver(&ctx.ws, &pool, &ctx.approvals, &r).await {
-                tracing::warn!(request, err = %format!("{e:#}"), "approvals: typing the decision now failed; the tick retries");
-            }
-            Outcome::Approval { request, allow, answer: body }
-        }
-        Err(ast::NotDecided::DashboardOnly) => {
-            let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
-            let body = fill(&t.dashboard_only, &[("n", &n), ("link", &link)]);
-            answer(ctx, origin, &body, msg_ref, false).await?;
-            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&ast::NotDecided::DashboardOnly.to_string())).await?;
-            Outcome::Refused { answer: body }
-        }
-        Err(why) => {
-            let body = fill(&t.not_open, &[("n", &n)]);
-            answer(ctx, origin, &body, msg_ref, false).await?;
-            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&why.to_string())).await?;
-            Outcome::Refused { answer: body }
-        }
-    };
-    pool.close().await;
-    Ok(outcome)
 }
 
 // ── operator actions ─────────────────────────────────────────────────────
@@ -2755,14 +2499,7 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
     })
 }
 
-/// The runner and model for a run session of `level` (ADR-049 C2): the
-/// workspace's table of models (`[models]` in `nucleus.toml`) over the
-/// sessions each provider runs now, without the entries whose model could
-/// not start for this session slot (`role`, the run, the item; review
-/// C2-01). Made at dispatch; the task's links record it and the worker
-/// starts exactly it. `None`: the session waits for a later tick, because
-/// every provider left is at its session limit, or because no entry is
-/// left (then `choice_waits` holds it for the needs-you line).
+/// Choose the configured default model when the work step can start.
 pub(super) async fn choose_session(
     ctx: &Ctx,
     run_id: i64,
@@ -2770,31 +2507,12 @@ pub(super) async fn choose_session(
     role: store::ChoiceRole,
     level: &str,
 ) -> Result<Option<crate::models::Choice>> {
-    let table = crate::models::table_at(&ctx.ws)?;
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
-          WHERE l.rel = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND t.status IN ('queued','running') GROUP BY l.target",
-    )
-    .bind(crate::models::PROVIDER_LINK)
-    .fetch_all(&ctx.tasks_db)
-    .await?;
-    let guard_level = if role == store::ChoiceRole::Reviewer { "hard" } else { level };
-    let guard = session_guard(ctx, run_id, item_id, role, &table, guard_level).await?;
-    let outside_goal = restrict_windowless_for_run(&ctx.ws, &ctx.db, run_id).await?;
-    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard, outside_goal };
+    let guard = session_guard(ctx, run_id, item_id, role).await?;
     let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
-    // The reviewer is not the vendor that built, when the table allows it
-    // (ADR-049 §3.3, C3): decided from the builders' recorded choices.
-    let chosen = if role == store::ChoiceRole::Reviewer {
-        let builders = store::builder_runners(&ctx.db, run_id).await?;
-        crate::models::choose_reviewer(&table, &facts, &skip, &builders)
-    } else {
-        crate::models::choose(&table, level, &facts, &skip)
-    };
-    match chosen {
+    match crate::models::choose_default(guard.as_ref(), &skip) {
         crate::models::Chosen::Use(c) => {
             store::clear_choice_wait(&ctx.db, run_id, item_id, role).await?;
-            if facts.guard.is_some() {
+            if guard.is_some() {
                 store::clear_usage_wait(&ctx.db, run_id).await?;
             }
             Ok(Some(c))
@@ -2804,7 +2522,7 @@ pub(super) async fn choose_session(
             // no attempt); one row per run carries the reason for the run
             // page and one needs-you line. No WhatsApp notice.
             tracing::info!(run = run_id, level, why, "work: the usage guard holds the session");
-            let cause = match &facts.guard {
+            let cause = match &guard {
                 Some(crate::usage::guard::Verdict::Unknown { cause, .. }) => cause.map(|c| c.as_str()),
                 Some(crate::usage::guard::Verdict::PeriodUnclear { .. }) => Some(crate::usage::guard::ProbeCause::PeriodUnclear.as_str()),
                 _ => None,
@@ -2812,15 +2530,8 @@ pub(super) async fn choose_session(
             store::set_usage_wait(&ctx.db, run_id, &why, cause).await?;
             Ok(None)
         }
-        crate::models::Chosen::Wait => {
-            tracing::info!(level, "work: every provider of the level is at its session limit; the session waits");
-            Ok(None)
-        }
         crate::models::Chosen::UsedUp => {
-            tracing::warn!(run = run_id, level, "work: no entry of the level can start for this session; it waits for the operator");
-            if outside_goal {
-                tracing::info!(run = run_id, level, reason = crate::models::OUTSIDE_GOAL_RESTRICTION);
-            }
+            tracing::warn!(run = run_id, level, "work: the default model could not start; the session waits for the operator");
             store::set_choice_wait(&ctx.db, run_id, item_id, role, level).await?;
             Ok(None)
         }
@@ -2855,8 +2566,6 @@ pub(super) async fn session_guard(
     run_id: i64,
     item_id: Option<i64>,
     role: store::ChoiceRole,
-    table: &crate::models::ModelsConfig,
-    level: &str,
 ) -> Result<Option<crate::usage::guard::Verdict>> {
     let going = store::run(&ctx.db, run_id).await?.approved_version.is_some();
     match role {
@@ -2887,12 +2596,10 @@ pub(super) async fn session_guard(
         return Ok(None);
     }
     if let Some(every) = probe_every {
-        if crate::models::level_has_guarded(table, level) {
-            match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, every, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
-                Ok(crate::usage::guard::ProbeRun::Ran(_)) => v = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?.1,
-                Ok(crate::usage::guard::ProbeRun::Skipped) => {}
-                Err(e) => tracing::warn!(err = %format!("{e:#}"), "work: the usage probe failed"),
-            }
+        match crate::usage::guard::probe_if_due(&ctx.ws, &cfg, every, ctx.usage_probe.as_ref(), chrono::Utc::now()).await {
+            Ok(crate::usage::guard::ProbeRun::Ran(_)) => v = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?.1,
+            Ok(crate::usage::guard::ProbeRun::Skipped) => {}
+            Err(e) => tracing::warn!(err = %format!("{e:#}"), "work: the usage probe failed"),
         }
     }
     Ok(Some(v))
@@ -2923,127 +2630,6 @@ impl std::fmt::Display for SlotTaken {
     }
 }
 impl std::error::Error for SlotTaken {}
-
-fn agent_profiles(ctx: &Ctx) -> Result<Vec<crate::agents::profiles::Profile>> {
-    let path = ctx.ws.join("agents.toml");
-    let registry =
-        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
-    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
-    crate::agents::profiles::load(&ctx.ws, &registry, &repos)
-}
-
-/// [`agent_profiles`] from the private registry bytes whose hash was
-/// checked (review M1): what decides where an engineer writes.
-pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Result<Vec<crate::agents::profiles::Profile>> {
-    let path = ctx.ws.join("agents.toml");
-    let registry =
-        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
-    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
-    crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
-}
-
-/// The engineer of the run's repository, from the registry bytes whose
-/// hash was checked (review L5), like every other path the registry
-/// decides.
-async fn run_engineer(ctx: &Ctx, run: &Run) -> Result<Option<crate::agents::profiles::Profile>> {
-    let pool = crate::skill_learner::open(&ctx.ws).await?;
-    let profiles = trusted_agent_profiles(ctx, &pool).await;
-    pool.close().await;
-    let profiles = profiles.context("loading the agent profiles (ADR-042)")?;
-    Ok(crate::agents::profiles::engineer_for_repo(&profiles, &run.repo).cloned())
-}
-
-/// The agent a stage task runs as: the engineer of the run's repository,
-/// with its knowledge appended to the worker's system prompt (ADR-042
-/// §3.6), inside a data fence. Every pipeline repository has an engineer
-/// (a retired one's repository runs without). An error (a broken private
-/// registry, a knowledge file changed outside Nucleus, a directory of
-/// another repository) fails the step: knowledge that code cannot vouch
-/// for never reaches a worker.
-async fn engineer_agent(ctx: &Ctx, run: &Run) -> Result<Option<tasks::TaskAgent>> {
-    let Some(p) = run_engineer(ctx, run).await? else { return Ok(None) };
-    let pool = crate::skill_learner::open(&ctx.ws).await?;
-    // The accepted knowledge and, only here (the profile's own pipeline
-    // sessions), its automatic knowledge (ADR-049 C10 fix round, C10-4).
-    let k = crate::agents::trust::pipeline_knowledge(&ctx.ws, Some(&pool), &p).await;
-    pool.close().await;
-    let k = k?;
-    let context = crate::agents::profiles::pipeline_context(&p, &k).unwrap_or_default();
-    Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
-}
-
-/// Append the run's result to its engineer's work log once (ADR-042
-/// §3.5): run, plan version, result, and the review comments of
-/// collaborators on its pull request. The entry is recorded in work.db's
-/// meta so it is written once per result, and retried on the next tick
-/// when it fails.
-async fn record_work_log(ctx: &Ctx, run: &Run) -> Result<()> {
-    let result = match run.run_state() {
-        Some(RS::Merged) => "merged",
-        Some(RS::NotMerged) => "not_merged",
-        _ => return Ok(()),
-    };
-    let key = format!("worklog:{}:{result}", run.id);
-    if store::meta(&ctx.db, &key).await?.is_some() {
-        return Ok(());
-    }
-    let Some(profile) = run_engineer(ctx, run).await? else {
-        store::set_meta(&ctx.db, &key, "no-engineer").await?;
-        return Ok(());
-    };
-    let mut comments = Vec::new();
-    if let Some(url) = &run.pr_url {
-        let number: u64 = pr_number(url).parse().with_context(|| format!("no pull request number in {url}"))?;
-        let viewer = ctx.viewer().await?.to_string();
-        let gate = ctx.cfg.repo(&run.repo).map(|r| github_adapter(ctx, r)).context("the item's repository is not configured")?;
-        for c in github::pr_comments(&*ctx.gh, &run.repo, number).await? {
-            // Nucleus's own comments are code-owned text; anyone who is not
-            // a collaborator never reaches a profile (ADR-042 §3.7).
-            if c.author.eq_ignore_ascii_case(&viewer) || !gate.is_collaborator(&c.author, true).await.unwrap_or(false) {
-                continue;
-            }
-            comments.push(crate::agents::worklog::ReviewComment {
-                author: c.author,
-                body: c.body,
-                kind: c.kind.to_string(),
-                url: c.url,
-                at: c.at,
-            });
-        }
-    }
-    let entry = crate::agents::worklog::WorkLogEntry {
-        key: crate::agents::worklog::WorkLogEntry::key_for(run.id, result),
-        at: crate::timestamp::now(),
-        item: run.id,
-        repo: run.repo.clone(),
-        plan_version: run.approved_version,
-        result: result.into(),
-        pr_url: run.pr_url.clone(),
-        tests: run.tests_status.clone(),
-        classification: match &run.classification {
-            Some(c) => Some(c.clone()),
-            None => plan_classification(ctx, run).await,
-        },
-        review_comments: comments,
-    };
-    let pool = crate::skill_learner::open(&ctx.ws).await?;
-    let appended = crate::agents::worklog::append(&pool, &ctx.ws, &profile, entry).await;
-    pool.close().await;
-    appended?;
-    store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
-    Ok(())
-}
-
-/// A run's classification for the work log when it has no stored one (a
-/// run since ADR-049 P11, review P11-10): from its approved plan, its item
-/// levels and its result mode (`2 items (hard, simple), draft_pr`).
-async fn plan_classification(ctx: &Ctx, run: &Run) -> Option<String> {
-    let json = store::plan_json(&ctx.db, run.id, run.approved_version?).await.ok().flatten()?;
-    let plan: super::planning::Plan = serde_json::from_str(&json).ok()?;
-    let levels: Vec<&str> = plan.items.iter().map(|i| i.level.as_str()).collect();
-    let n = levels.len();
-    Some(format!("{n} item{} ({}), {}", if n == 1 { "" } else { "s" }, levels.join(", "), plan.result_mode.as_str()))
-}
 
 /// The configured remote of the run's repo (never read from a clone).
 fn remote_for(ctx: &Ctx, repo: &str) -> Result<git::Remote> {
@@ -3154,7 +2740,7 @@ pub(super) async fn post_issue_comment(ctx: &Ctx, run: &Run, ev: &Event, url: &s
         }
     };
     Ok(Some(Commented {
-        set: vec![("comment_state", "posted".into()), ("comment_url", Val::Text(posted)), ("comment_posted_at", crate::timestamp::now().into())],
+        set: vec![("comment_state", "posted".into()), ("comment_url", Val::Text(posted))],
         note: fill_run(&ctx.cfg.texts.comment_posted, &vars, &[("ref", &event_ref(ev))]),
     }))
 }
@@ -3277,64 +2863,6 @@ async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The engineers' repository output (ADR-042 §3.4), at most once per
-/// `[agents] output_check_secs` (every tick with `--force`): each engineer
-/// whose accepted knowledge changed gets its draft pull request or its
-/// `CLAUDE.local.md` ([`super::engineer_pr::run_all`]).
-async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
-    let key = "engineer-output:last";
-    // An approval the operator just granted is used before it expires.
-    let granted = match crate::skill_learner::open_read_only(&ctx.ws).await {
-        Ok(Some(pool)) => {
-            let g = super::engineer_pr::granted_waiting(&ctx.ws, &pool).await;
-            pool.close().await;
-            g
-        }
-        _ => false,
-    };
-    if !force && !granted {
-        if let Ok(Some(t)) = store::meta(&ctx.db, key).await {
-            if chrono::DateTime::parse_from_rfc3339(&t)
-                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < ctx.agents.output_check_secs as i64)
-            {
-                return;
-            }
-        }
-    }
-    let _ = store::set_meta(&ctx.db, key, &crate::timestamp::now()).await;
-    // A cheap look first: most workspaces have no engineer with output.
-    match agent_profiles(ctx) {
-        Ok(p) if !p.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) => {
-            return;
-        }
-        _ => {}
-    }
-    let pool = match crate::skill_learner::open(&ctx.ws).await {
-        Ok(p) => p,
-        Err(e) => {
-            r.errors.push(format!("engineers' output: {e:#}"));
-            return;
-        }
-    };
-    // The profiles used are parsed from the registry bytes that were checked.
-    let profiles = match trusted_agent_profiles(ctx, &pool).await {
-        Ok(p) => p,
-        Err(e) => {
-            r.errors.push(format!("engineers' output: {e:#}"));
-            pool.close().await;
-            return;
-        }
-    };
-    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None, false).await {
-        if line.contains(": failed (") || line.contains(": blocked (") {
-            r.errors.push(format!("engineer output {line}"));
-        } else if !line.ends_with(": unchanged") {
-            r.steps.push(format!("engineer output {line}"));
-        }
-    }
-    pool.close().await;
 }
 
 /// How long the review poll keeps reading a pull request closed without a

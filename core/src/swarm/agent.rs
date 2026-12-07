@@ -941,26 +941,11 @@ enum RunFile {
 #[async_trait::async_trait]
 impl Runner for SessionRunner {
     async fn start(&self, ws: &Path, _title: &str, brief: &str) -> Result<Option<String>> {
-        let mut table = crate::models::table_at(ws)?;
-        table.providers.retain(|provider| provider.runner == "claude-code");
         if let Err(error) = crate::usage::ingest_limits(ws).await {
             tracing::warn!(%error, "swarm agent: current limit readings could not be stored");
         }
         let guard = crate::usage::guard::verdict_at(ws, chrono::Utc::now()).await.ok().map(|(_, v)| v);
-        let pool = crate::tasks::open(ws).await?;
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
-             WHERE l.rel = ?1 AND t.status IN ('queued','running') GROUP BY l.target",
-        ).bind(crate::models::PROVIDER_LINK).fetch_all(&pool).await?;
-        pool.close().await;
-        let live = live_runs().lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-        let mut sessions: std::collections::HashMap<String, u32> = rows.into_iter()
-            .map(|(provider, count)| (provider, (count.max(0) as u32).saturating_add(live))).collect();
-        for provider in &table.providers {
-            sessions.entry(provider.name.clone()).or_insert(live);
-        }
-        let facts = crate::models::Facts { sessions, guard, ..Default::default() };
-        let crate::models::Chosen::Use(choice) = crate::models::choose(&table, "hard", &facts, &[]) else {
+        let crate::models::Chosen::Use(choice) = crate::models::choose_default(guard.as_ref(), &[]) else {
             return Ok(None);
         };
         let _permit = super::gate::act(ws, &super::gate::Action { kind: super::gate::ActionKind::ReconcileTask, max: crate::claude_session::SESSION_START_MAX })?;

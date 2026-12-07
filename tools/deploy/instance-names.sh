@@ -1,27 +1,9 @@
-# Machine-wide names of an instance (ADR-049 §6 step 2), for the install
-# scripts. Source it; do not run it.
+# Resolve a deployment prefix and system paths through
+# `nucleus instance names`. Source this file from install scripts.
 #
-# The names and the rule for a test instance's prefix live in one place, the
-# Rust code (core/src/instance_names.rs), reached through
-# `nucleus instance names`. This file only asks it and checks the answer.
-#
-# instance_names <workspace root> [linux|macos] sets
-#   INSTANCE_KIND     test or live
-#   INSTANCE_PREFIX   NUCLEUS_LAUNCHD_PREFIX, dev.nucleus for the live default
-#   INSTANCE_DEFAULT  1 for the default prefix, else empty
-#   NAME_BASE UNIT_PREFIX NODE_LIB NODE_ETC NODE_USER_UNIT NODE_LABEL
-#   SIGNER_USER SIGNER_LIB SIGNER_ETC SIGNER_STATE SIGNER_SOCKET SIGNER_KEY
-#   SIGNER_UNIT SIGNER_LABEL DECIDER_BASE DECIDER_UNIT DECIDER_CERT_STATUS
-# and returns 1, with the reason on stderr, when the names are refused (a
-# test instance with a missing or invalid prefix, or names that exist on the
-# machine without its install marker). It never falls back to the live names
-# for a test instance.
-#
-# The binary is $NUCLEUS_BIN, else <root>/target/release/nucleus. Only when it
-# gives no answer (not built yet, or older than this file), and the
-# workspace's nucleus.toml cannot mark a test instance (it does not contain
-# the word `instance`) and the prefix is unset or the default, are the live
-# names used without it.
+# instance_names <workspace root> [linux|macos] sets INSTANCE_PREFIX,
+# INSTANCE_DEFAULT (1 for dev.nucleus), and the node, signer and decider
+# paths. An older or missing binary can use the default names only.
 
 # The file an install script writes into each folder it creates for a
 # non-default prefix (instance_names::MARKER_FILE).
@@ -68,7 +50,7 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
     if [ -z "$prefix" ] && [ -f "$root/.env" ]; then
       prefix="$(sed -n 's/^\(export \)\{0,1\}NUCLEUS_LAUNCHD_PREFIX=//p' "$root/.env" | tail -1 | tr -d "\"'" | tr -d '[:space:]')"
     fi
-    if { [ -z "$prefix" ] || [ "$prefix" = dev.nucleus ]; } && ! { [ -e "$root/nucleus.toml" ] && grep -q instance "$root/nucleus.toml" 2>/dev/null; }; then
+    if { [ -z "$prefix" ] || [ "$prefix" = dev.nucleus ]; }; then
       _instance_live_defaults "$os"
       return 0
     fi
@@ -89,7 +71,7 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
     keys=$((keys + 1))
   done <<< "$out"
   [ "$keys" = 19 ] || { echo "instance names: incomplete answer ($keys of 19 names)" >&2; return 1; }
-  case "$INSTANCE_KIND" in test|live) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
+  case "$INSTANCE_KIND" in live) ;; *) echo "instance names: unknown kind" >&2; return 1 ;; esac
   if [ "$INSTANCE_PREFIX" = dev.nucleus ]; then INSTANCE_DEFAULT=1; else INSTANCE_DEFAULT=""; fi
   return 0
 }
@@ -134,8 +116,8 @@ check_dest() {
   return 0
 }
 
-# P2-08: one signer per workspace OS user and kind. Refused when a signer of
-# the other kind (live default names, or a folder with another prefix's
+# P2-08: one signer per workspace OS user. Refused when a signer of
+# another deployment (default names, or a folder with another prefix's
 # marker) is installed whose configuration names the same workspace uid, or
 # whose configuration cannot be read.
 #   check_other_kind_signer <workspace uid> <os>
@@ -158,9 +140,9 @@ check_other_kind_signer() {
       [ -n "$c" ] && [ "$c" != "$uid" ] && continue
     fi
     local what="the live instance's signer"
-    [ -n "$marker" ] && what="the signer of the test instance $marker"
+    [ -n "$marker" ] && what="the signer for prefix $marker"
     [ -r "$f" ] || what="$what (its configuration cannot be read)"
-    echo "refused: one signer per workspace OS user (P2-08): $what is installed at $d for this workspace user. Each instance, live or test, needs its own OS user: use a separate OS user for this instance, or remove that signer first." >&2
+    echo "refused: one signer per workspace OS user (P2-08): $what is installed at $d for this workspace user. Each signer needs its own OS user: use a separate OS user for this instance, or remove that signer first." >&2
     return 1
   done
   return 0
@@ -190,46 +172,6 @@ installed_for_this_instance() {
 # True when <path> is <folder> or inside it, after the deepest existing
 # ancestor of <path> is resolved (pwd -P); false for a <path> that is a
 # symbolic link itself.
-path_inside() {  # <path> <folder>
-  local p="$1" f="$2" up rest="" real
-  [ -L "$p" ] && return 1
-  f="$(cd "$f" 2>/dev/null && pwd -P)" || return 1
-  up="$p"
-  while [ ! -d "$up" ]; do rest="/$(basename "$up")$rest"; up="$(dirname "$up")"; done
-  real="$(cd "$up" && pwd -P)$rest"
-  case "$real" in "$f"|"$f"/*) return 0 ;; *) return 1 ;; esac
-}
-
-# P2-04: the installers that write a Claude settings file, a hook or a hook
-# configuration. In a test instance they write only into the instance's own
-# Claude folder, <workspace>/claude-config (the CLAUDE_CONFIG_DIR of its
-# sessions), and refuse any other destination; a script run from a checkout
-# of the other kind than the workspace it resolves is refused. Sets
-# INSTANCE_CLAUDE_HOME to that folder in a test instance, to "" otherwise.
-#   instance_claude_home <workspace> <checkout of the script>
-instance_claude_home() {
-  local ws="$1" checkout="$2" ws_kind
-  INSTANCE_CLAUDE_HOME=""
-  instance_names "$ws" "" --skip-user-launch-agents || return 1
-  ws_kind="$INSTANCE_KIND"
-  if [ -e "$checkout/nucleus.toml" ] && [ "$checkout" != "$ws" ]; then
-    instance_names "$checkout" "" --skip-user-launch-agents || return 1
-    if [ "$INSTANCE_KIND" != "$ws_kind" ]; then
-      echo "refused: this script's checkout $checkout is a $INSTANCE_KIND instance and the workspace $ws a $ws_kind one" >&2
-      return 1
-    fi
-    instance_names "$ws" "" --skip-user-launch-agents || return 1
-  fi
-  if [ "$ws_kind" = test ]; then
-    INSTANCE_CLAUDE_HOME="$ws/claude-config"
-    if [ -L "$INSTANCE_CLAUDE_HOME" ]; then
-      echo "refused: $INSTANCE_CLAUDE_HOME is a symbolic link" >&2
-      return 1
-    fi
-  fi
-  return 0
-}
-
 # A file root runs, copies or trusts (review H3, M7): prints its resolved
 # path (use that path, not the given one), or refuses with the reason. The
 # file and every folder above it up to / must be owned by root and not

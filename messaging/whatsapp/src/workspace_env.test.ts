@@ -60,19 +60,15 @@ test("clock failures carry a bounded diagnosis instead of becoming silent unknow
   }finally{fs.rmSync(ws,{recursive:true,force:true});}
 });
 
-test("later model, sandbox and checked-output policy children use the same fresh environment",async()=>{
-  const {realSandboxDeps}=await import("./sandbox.js");
+test("a later model policy child use the same fresh environment",async()=>{
   const {fallbackModel,newWindowArgs}=await import("./claude_session.js");
-  const {nucleusActionStores}=await import("./checked_output.js");
   const ws=fs.mkdtempSync(path.join(os.tmpdir(),"wa-policy-env-"));const key="NUCLEUS_DECIDER_URL",prior=process.env[key];delete process.env[key];
   try {
     importWorkspaceEnv(ws,key,"http://127.0.0.1:17001");
-    fs.writeFileSync(path.join(ws,"nucleus.toml"),"[swarm]\nenabled=false\n[sandbox]\nenabled=false\n");
+    fs.writeFileSync(path.join(ws,"nucleus.toml"),"[swarm]\nenabled=false\n");
     const bin=path.join(ws,"policy");
-    fs.writeFileSync(bin,`#!${process.execPath}\nif(process.env.NUCLEUS_DECIDER_URL)process.exit(1);if(process.argv[2]==='models')console.log(JSON.stringify({fallback:'fixture-model'}));else if(process.argv[2]==='actions')console.log(JSON.stringify({findings:[]}));else console.log('sandbox-ok');\n`,{mode:0o755});
-    assert.equal(realSandboxDeps.run(bin,[],ws),"sandbox-ok\n");
+    fs.writeFileSync(bin,`#!${process.execPath}\nif(process.env.NUCLEUS_DECIDER_URL)process.exit(1);if(process.argv[2]==='models')console.log(JSON.stringify({fallback:'fixture-model'}));\n`,{mode:0o755});
     assert.equal(fallbackModel(ws,bin),"fixture-model");
-    assert.deepEqual(await nucleusActionStores(bin,ws,{warn(){}}).check("reply",0,null),{findings:[]});
     fs.writeFileSync(path.join(ws,"nucleus.toml"),"");
     const opts={workspaceRoot:ws,tmuxSession:"fixture",env:{}};
     assert.match(newWindowArgs(opts,"session",false,"window",undefined,{}).at(-1)!,/env -u NUCLEUS_DECIDER_URL/);

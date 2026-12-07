@@ -469,6 +469,14 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 27, name: "the model table's choices", step: crate::migrate::Step::Sql(SCHEMA_V27) },
     crate::migrate::Migration { version: 28, name: "choice outcomes, waits and unlisted models", step: crate::migrate::Step::Sql(SCHEMA_V28) },
     crate::migrate::Migration { version: 29, name: "confirmations of intake arrivals", step: crate::migrate::Step::Sql(SCHEMA_V29) },
+    crate::migrate::Migration {
+        version: 30,
+        name: "remove tool approval confirmations",
+        step: crate::migrate::Step::Sql(
+            "DELETE FROM confirmations WHERE approval_id IS NOT NULL OR decision IN ('allow', 'deny');
+             ALTER TABLE confirmations DROP COLUMN approval_id;",
+        ),
+    },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -570,9 +578,7 @@ DROP TABLE confirmations;
 ALTER TABLE confirmations_v13 RENAME TO confirmations;
 CREATE INDEX idx_confirmations_scope ON confirmations(scope, state, id)";
 
-/// When the pipeline pushed an item's branch, opened its draft pull request
-/// and posted its issue comment (ADR-044): the action list and the check of
-/// statements in replies read these.
+/// Historical action timestamps retained for existing migration ledgers.
 const SCHEMA_V14: &str = "
 ALTER TABLE items ADD COLUMN pushed_at TEXT;
 ALTER TABLE items ADD COLUMN pr_opened_at TEXT;
@@ -787,7 +793,7 @@ UPDATE items SET state = 'collected', current_task_id = NULL
 /// The highest migration of work.db (review P11F-02): a reader (the
 /// dashboard) treats a database below it as not ready.
 /// `schema_version_is_the_highest_migration` keeps it equal to the ledger.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -2311,7 +2317,7 @@ pub async fn inbound_finish(pool: &SqlitePool, msg_ref: &str, state: &str, error
 pub struct Confirmation {
     pub id: i64,
     pub scope: String,
-    /// The run; 0 for a question about an approval request.
+    /// The run, or 0 for an intake confirmation.
     pub run_id: i64,
     pub decision: String,
     pub plan_version: Option<i64>,
@@ -2322,9 +2328,6 @@ pub struct Confirmation {
     pub state: String,
     pub created_at: String,
     pub expires_at: String,
-    /// A question about approval request `approval_id` (ADR-040), bound to
-    /// the action hash it showed.
-    pub approval_id: Option<i64>,
     pub action_hash: Option<String>,
     /// The authorization epoch it was asked in (ADR-043 §4).
     pub epoch: i64,
@@ -2333,14 +2336,13 @@ pub struct Confirmation {
 }
 
 const CONFIRMATION_COLUMNS: &str = "id, scope, COALESCE(run_id, 0) AS run_id, decision, plan_version, hold_hash, question, \
-     asked_by, answer_ref, state, created_at, expires_at, approval_id, action_hash, epoch, arrival_id";
+     asked_by, answer_ref, state, created_at, expires_at, action_hash, epoch, arrival_id";
 
 /// What a new confirmation binds to.
 pub struct NewConfirmation<'a> {
     pub scope: &'a str,
-    /// The run; `None` for a question about an approval request.
+    /// The run, or `None` for an intake confirmation.
     pub run_id: Option<i64>,
-    pub approval_id: Option<i64>,
     pub action_hash: Option<&'a str>,
     pub decision: &'a str,
     pub plan_version: Option<i64>,
@@ -2368,8 +2370,8 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
         .await?;
     let id = sqlx::query(
         "INSERT INTO confirmations (scope, run_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at,
-                                    approval_id, action_hash, epoch, arrival_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12, ?13)",
+                                    action_hash, epoch, arrival_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(c.scope)
     .bind(c.run_id)
@@ -2380,7 +2382,6 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     .bind(c.asked_by)
     .bind(&now)
     .bind(c.expires_at)
-    .bind(c.approval_id)
     .bind(c.action_hash)
     .bind(epoch_i64(c.epoch)?)
     .bind(c.arrival_id)
@@ -3097,7 +3098,7 @@ pub(crate) mod tests {
         assert_eq!(plan_versions(&pool, 7).await.unwrap().iter().map(|p| (p.version, p.text.as_str())).collect::<Vec<_>>(), [(1, "plan one"), (2, "plan two")]);
         let c = confirmation(&pool, 9).await.unwrap();
         assert_eq!((c.run_id, c.decision.as_str(), c.plan_version), (7, "approve_plan", Some(2)));
-        assert_eq!(confirmation(&pool, 10).await.unwrap().run_id, 0, "a question about an approval request names no run");
+        assert!(confirmation(&pool, 10).await.is_err(), "legacy tool approval confirmations are removed");
         assert!(inbound_state(&pool, "m1").await.unwrap().is_some());
 
         // Constraints under the new names: one open run per event, and the

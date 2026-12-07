@@ -14,7 +14,6 @@ pub fn router(ws: PathBuf, totp: String, gate: Arc<super::operator_gate::Operato
     Routes::new(PREFIX, gate)
         .read(Get, "/status", status)
         .act(Post, "/push/key", push_key)
-        .act(Post, "/approvals-reviewed", approvals_reviewed)
         .act(Post, "/push-subscription", subscribe)
         .read(Get, "/returns", list)
         .read(Get, "/whatsapp-backlog", whatsapp_backlog)
@@ -160,8 +159,6 @@ struct SwarmNotice {
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct SwarmSnapshot {
-    #[ts(type = "number | null")]
-    approval_review_term: Option<u64>,
     enabled: bool,
     state: String,
     nodes: Vec<SwarmNode>,
@@ -187,7 +184,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
     use swarm_proto::clock::{Clock, SystemClock};
     let local = Local::load(&s.ws).map_err(error)?;
     let mut result = SwarmSnapshot {
-        approval_review_term: None,
         enabled: local.cfg.enabled,
         state: if local.cfg.enabled {
             "No primary permit is confirmed on this dashboard."
@@ -231,10 +227,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
         } else {
             "The decider answer has expired. This dashboard shows the last known state; check every node. WhatsApp waits without a permit.".into()
         };
-        result.approval_review_term = nucleus_core::swarm::notices::input_or_default(
-            "dashboard-approvals-review",
-            nucleus_core::swarm::notices::approval_review_term(&s.ws, &local, &a),
-        );
         for receipt in &a.push_receipts {
             result.messages.push(SwarmNotice {
                 node: "decider".into(),
@@ -395,64 +387,6 @@ async fn status(State(s): State<Arc<SwarmState>>) -> Result<Json<SwarmSnapshot>,
     Ok(Json(result))
 }
 
-#[derive(Deserialize, ts_rs::TS)]
-#[ts(export)]
-struct ApprovalsReviewedReq {
-    #[ts(type = "number")]
-    term: u64,
-}
-async fn approvals_reviewed(
-    State(s): State<Arc<SwarmState>>,
-    Json(q): Json<ApprovalsReviewedReq>,
-) -> Result<Json<serde_json::Value>, Error> {
-    nucleus_core::swarm::notices::acknowledge_approvals(&s.ws, q.term).map_err(error)?;
-    Ok(Json(serde_json::json!({"ok":true})))
-}
-
-#[cfg(test)]
-mod s13_tests {
-    use super::*;
-    #[tokio::test]
-    async fn sent_status_follows_the_unique_key_after_a_clone_remaps_integer_ids() {
-        tokio::time::timeout(std::time::Duration::from_secs(20),async {
-            let d=tempfile::tempdir().unwrap();let ws=d.path();
-            let ledger=nucleus_core::swarm::store::open(ws).await.unwrap();
-            let queue=nucleus_core::whatsapp_queue::open(ws).await.unwrap();
-            let wrong=nucleus_core::whatsapp_queue::enqueue_text_once(&queue,"dm","Another notice","swarm","other").await.unwrap();
-            nucleus_core::whatsapp_queue::enqueue_text_once(&queue,"dm","Nucleus needs you. /swarm","swarm","wanted").await.unwrap();
-            sqlx::query("UPDATE outbound_queue SET status='sent' WHERE dedup_key='wanted'").execute(&queue).await.unwrap();
-            sqlx::query("INSERT INTO operator_notices(problem_key,node,kind,body,queued_at,outbound_id) VALUES ('wanted','node-a','action','Nucleus needs you. /swarm',1,?)").bind(wrong).execute(&ledger).await.unwrap();
-            ledger.close().await;queue.close().await;
-            std::fs::write(ws.join("nucleus.toml"), "[instance]\ntest = true\n[swarm]\nenabled = true\n").unwrap();
-            let Json(snapshot)=status(State(Arc::new(SwarmState {ws:ws.to_path_buf(),totp:ws.join("secret/totp").display().to_string()}))).await.unwrap();
-            assert_eq!(snapshot.messages.len(),1);assert_eq!(snapshot.messages[0].state,"sent");
-            std::fs::write(ws.join("nucleus.toml"), "[swarm]\nenabled = false\n").unwrap();
-            let Json(snapshot) = status(State(Arc::new(SwarmState { ws: ws.to_path_buf(), totp: String::new() }))).await.unwrap();
-            assert_eq!(snapshot.state, "Swarm is off.");
-            assert!(snapshot.messages.is_empty());
-        }).await.unwrap();
-    }
-}
-
-#[cfg(test)]
-mod fix_round_tests {
-    use super::*;
-    #[tokio::test]
-    async fn f7_a_damaged_answer_keeps_the_dashboard_snapshot_available() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled=true\n[instance]\ntest=true\n").unwrap();
-        std::fs::create_dir_all(d.path().join("memory/swarm")).unwrap();
-        std::fs::write(d.path().join("memory/swarm/answer.json"), "broken").unwrap();
-        let Json(snapshot) = status(State(Arc::new(SwarmState {
-            ws: d.path().to_path_buf(),
-            totp: String::new(),
-        })))
-        .await
-        .unwrap();
-        assert!(snapshot.enabled);
-        assert!(snapshot.state.contains("No primary permit is confirmed"));
-    }
-}
 
 #[cfg(test)]
 mod copy_tests {

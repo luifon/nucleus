@@ -221,10 +221,10 @@ pub fn prune_folder(workspace_root: &Path, max: usize) {
 /// The session's Claude configuration folder: `CLAUDE_CONFIG_DIR` of the
 /// session (the status line command inherits it), else the workspace's
 /// (a test instance's own folder, or `~/.claude`).
-pub fn session_claude_dir(workspace_root: &Path) -> PathBuf {
+pub fn session_claude_dir(_workspace_root: &Path) -> PathBuf {
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         Some(d) => PathBuf::from(d),
-        None => crate::instance::claude_home(workspace_root),
+        None => crate::instance::claude_home(),
     }
 }
 

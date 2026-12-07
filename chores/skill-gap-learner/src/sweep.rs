@@ -1057,7 +1057,7 @@ mod tests {
                 if !*self.up.lock().unwrap() {
                     anyhow::bail!("forward-unreachable: nothing was queued");
                 }
-                let r = filing::apply_filing(&self.pool, &self.ws, &self.roots, &[], 8_000, f, "node-w").await?;
+                let r = filing::apply_filing(&self.pool, &self.ws, &self.roots, f, "node-w").await?;
                 assert!(r.failed.is_empty(), "{:?}", r.failed);
                 Ok(nucleus_core::swarm::forward::Answer {
                     outcome: nucleus_core::swarm::forward::Outcome { code: 0, stdout: String::new(), stderr: String::new(), cut: false },

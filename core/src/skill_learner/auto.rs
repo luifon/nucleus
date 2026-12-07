@@ -47,20 +47,17 @@ pub async fn lock(workspace_root: &Path) -> Result<AutoLock> {
 #[ts(export)]
 pub enum TargetKind {
     Skill,
-    Knowledge,
 }
 
 impl TargetKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Skill => "skill",
-            Self::Knowledge => "knowledge",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "skill" => Some(Self::Skill),
-            "knowledge" => Some(Self::Knowledge),
             _ => None,
         }
     }

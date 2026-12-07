@@ -76,7 +76,9 @@ pub const FORMAT: u32 = 1;
 /// stopped, and the settings have `install_wait_timeout`. A protocol-4
 /// supervisor undoes an install interrupted while it prepared and starts
 /// the jobs an install stopped.
-pub const PROTOCOL: u32 = 4;
+/// Protocol 5 uses the same files and never starts rollback for failed checks.
+pub const PROTOCOL: u32 = 5;
+pub const AUTOMATIC_ROLLBACK_PROTOCOL: u32 = 4;
 
 /// Generations kept (ADR-043 §6).
 pub const KEEP: usize = 3;
@@ -312,6 +314,9 @@ pub const PREVIOUS_PROTOCOL: u32 = 3;
 /// shares: a window, or a journal of a rollback. An install journal of that
 /// protocol has another format and is left to the binary that wrote it.
 fn same_format_under(v: &serde_json::Value, found: Option<u64>) -> bool {
+    if found == Some(AUTOMATIC_ROLLBACK_PROTOCOL as u64) {
+        return true;
+    }
     if found != Some(PREVIOUS_PROTOCOL as u64) {
         return false;
     }

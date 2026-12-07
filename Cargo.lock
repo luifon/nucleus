@@ -2020,7 +2020,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
- "brush-parser",
  "cbc",
  "chrono",
  "chrono-tz",
@@ -3585,16 +3584,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "swarm-fault-proxy"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "nucleus-core",
- "nucleus-decider",
- "sqlx",
- "swarm-proto",
  "tempfile",
  "tokio",
- "toml",
 ]
 
 [[package]]

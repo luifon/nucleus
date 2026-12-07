@@ -13,7 +13,7 @@ dashboard deployment".
 | `deploy-logins-dashboard.sh` | the deployment, a dry run unless `--apply` (root); `--render DIR` writes the rendered files only |
 | `logins-dashboard.plist.example` | the LaunchDaemon (macOS), run as the dashboard user |
 | `logins-dashboard.service.example` | the system unit (Linux) |
-| `logins-dashboard.toml.example` | its `nucleus.toml`: `[approvals.dashboard]` only |
+| `logins-dashboard.toml.example` | its `nucleus.toml`: `[operator_auth]` only |
 
 These templates are not under `tools/launchd/`: that installer loads every
 template there as a LaunchAgent of the workspace user, which could then edit

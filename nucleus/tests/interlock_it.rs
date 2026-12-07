@@ -1,10 +1,7 @@
 //! ADR-049 fix round of S10, H7: the interlock in the binary that a build
 //! with every target produces (this test's own build: `cargo test` builds
 //! the binary together with the test targets and their dev-dependencies).
-//! A workspace that is not a test instance refuses `[swarm] enabled = true`;
-//! a test instance accepts it.
-
-mod common;
+//! The binary refuses `[swarm] enabled = true` while takeover is incomplete.
 
 use std::path::Path;
 use std::process::Command;
@@ -42,59 +39,50 @@ fn the_binary_refuses_the_swarm_on_a_live_instance() {
         assert_ne!(code, 0, "{args:?}: {out}");
         assert!(out.contains("swarm-incomplete: this build's takeover half is incomplete"), "{args:?}: {out}");
     }
-    // A test instance may enable it.
-    let t = tempfile::tempdir().unwrap();
-    let tws = t.path().canonicalize().unwrap();
-    let toml = swarm_on(&tws);
-    std::fs::write(tws.join("nucleus.toml"), common::test_instance(&tws, &toml)).unwrap();
-    let (_, out) = run(&tws, &["swarm", "status"]);
-    assert!(!out.contains("swarm-incomplete"), "{out}");
+
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn a_scratch_binary_and_its_connector_hook_only_read_the_off_setting() {
-    let d = tempfile::tempdir().unwrap();
-    let ws = d.path().canonicalize().unwrap();
-    let config = ws.join("nucleus.toml");
-    std::fs::write(&config, "[swarm]\nenabled = false\n").unwrap();
-    // A read of this broken database would make the normal transfer gate refuse.
-    std::fs::create_dir(ws.join("memory")).unwrap();
-    std::fs::write(ws.join("memory/tasks.db"), b"invalid sqlite").unwrap();
+fn retired_settings_are_ignored_with_one_warning_each() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    let example = include_str!("../../nucleus.toml.example")
+        .replacen("[skill_learner]", "[skill_learner]\nnotify = true", 1);
+    std::fs::write(ws.join("nucleus.toml"), format!(
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\n"
+    )).unwrap();
+    std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
-    let bin = ws.join("scratch-nucleus");
-    let deployed = Path::new(env!("CARGO_BIN_EXE_nucleus"));
-    if std::fs::hard_link(deployed, &bin).is_err() {
-        std::fs::copy(deployed, &bin).unwrap();
+    let (code, out) = run(&ws, &["reminders", "list"]);
+    assert_eq!(code, 0, "{out}");
+    for section in ["approvals", "sandbox", "checked_output", "instance"] {
+        let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
+        assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
-    let hook = format!("cd '{}' && '{}' approvals connector-gate || exit 2", ws.display(), bin.display());
-    let installed_hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/hooks/approvals-hook.sh");
-    for (program, args) in [
-        (installed_hook.as_os_str(), vec![std::ffi::OsStr::new("tool")]),
-        (bin.as_os_str(), vec![std::ffi::OsStr::new("approvals"), std::ffi::OsStr::new("connector-gate")]),
-        (std::ffi::OsStr::new("/bin/sh"), vec![std::ffi::OsStr::new("-c"), std::ffi::OsStr::new(&hook)]),
+    for warning in [
+        "warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth]",
+        "warning: ignoring legacy [[service]] entries",
+        "warning: ignoring removed [[models.level]] entries",
+        "warning: ignoring the removed skill learner WhatsApp notice settings",
+        "warning: ignoring the removed agent profile settings",
     ] {
-        use std::io::Write;
-        let mut child = Command::new("strace")
-            .args(["-f", "-qq", "-e", "trace=open,openat,openat2"])
-            .arg(program).args(args)
-            .current_dir(&ws)
-            .env("NUCLEUS_WORKSPACE_ROOT", &ws)
-            .env("NUCLEUS_APPROVALS_WORKSPACE", &ws)
-            .env("NUCLEUS_APPROVALS_BIN", &bin)
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-            .spawn().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let _ = writeln!(stdin, r#"{{"hook_event_name":"PreToolUse","tool_name":"Artifact","session_id":"db818ea2-9fd0-4ecb-941b-0010cda2b7ab"}}"#);
-        drop(stdin);
-        let out = child.wait_with_output().unwrap();
-        let trace = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && out.stdout.is_empty(), "{trace}");
-        let app_reads: Vec<_> = trace.lines().filter(|line| {
-            line.contains("nucleus.toml") || line.contains(&*ws.to_string_lossy())
-                || line.contains("tasks.db") || line.contains(".env")
-        }).collect();
-        assert_eq!(app_reads.len(), 1, "{trace}");
-        assert!(app_reads[0].contains("nucleus.toml"), "{trace}");
+        assert_eq!(out.matches(warning).count(), 1, "{out}");
+    }
+}
+
+#[test]
+fn sessions_cannot_bypass_rollback_confirmation_with_yes() {
+    let temp = tempfile::tempdir().unwrap();
+    for session in ["whatsapp", "skill-fire", "worker"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+            .args(["rollback", "--yes", "--root"])
+            .arg(temp.path())
+            .env("NUCLEUS_SESSION", session)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{session}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("operator's own terminal"), "{session}: {out:?}");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }

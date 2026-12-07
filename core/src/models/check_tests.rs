@@ -306,57 +306,6 @@ async fn the_record_counts_per_model_from_work_db() {
     .await
 }
 
-/// A level that chose only fallback entries for more than 7 days is one
-/// line; one choice of its first entry removes it.
-#[tokio::test]
-async fn a_level_on_its_fallback_for_more_than_seven_days_and_back() {
-    limited(async {
-        let d = ws();
-        let pool = work(d.path()).await;
-        run(&pool, 1, None).await;
-        let now = chrono::Utc::now();
-        let ago = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(20), Some("done")).await;
-        choice(&pool, 1, None, "builder", "hard", "m-small", 1, &ago(8), None).await;
-        choice(&pool, 1, None, "builder", "hard", "m-small", 1, &ago(1), None).await;
-        choice(&pool, 1, None, "builder", "simple", "m-small", 1, &ago(3), None).await;
-        assert_eq!(levels_on_fallback(&pool, now).await.unwrap(), vec![("hard", 8)], "simple: only 3 days");
-        // Review C6R-1: a first-entry choice refused as unavailable, or not
-        // started yet, does not end the line; one that ran does.
-        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(0), Some("unavailable")).await;
-        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(0), None).await;
-        assert_eq!(levels_on_fallback(&pool, now).await.unwrap(), vec![("hard", 8)]);
-        choice(&pool, 1, None, "builder", "hard", "m-large", 0, &ago(0), Some("done")).await;
-        assert!(levels_on_fallback(&pool, now).await.unwrap().is_empty());
-        pool.close().await;
-    })
-    .await
-}
-
-#[test]
-fn a_pin_is_due_on_its_review_date() {
-    let t = table(
-        r#"[[provider]]
-name = "probe"
-runner = "claude-code"
-
-[[level]]
-level = "hard"
-use = [{ provider = "probe", model = "m-large", reason = "r", review_on = "2026-11-19" }, { provider = "probe" }, { provider = "probe", model = "m-old", reason = "r", review_on = "2026-11-01" }]
-
-[[level]]
-level = "lead"
-use = [{ provider = "probe", model = "m-large", reason = "r", review_on = "2027-02-01" }]
-"#,
-    );
-    let today = NaiveDate::from_ymd_opt(2026, 11, 19).unwrap();
-    assert_eq!(
-        pins_due(&t, today),
-        vec![PinDue { level: "hard", position: 0, days_over: 0 }, PinDue { level: "hard", position: 2, days_over: 18 }]
-    );
-    assert!(pins_due(&t, NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()).is_empty());
-}
-
 #[tokio::test]
 async fn the_comparison_gets_the_ids_in_a_data_fence_and_one_recommendation_is_open() {
     limited(async {
@@ -381,73 +330,6 @@ async fn the_comparison_gets_the_ids_in_a_data_fence_and_one_recommendation_is_o
         assert!(open_recommendation(&pool).await.unwrap().is_none());
         assert!(file_recommendation(d.path(), "  ").await.is_err());
         pool.close().await;
-    })
-    .await
-}
-
-/// The needs-you source: one line per due pin, one per level on its
-/// fallback, and the open recommendation with its text as source text
-/// (dashboard only), each gone when its condition ends.
-#[tokio::test]
-async fn the_needs_you_lines_of_the_table() {
-    use crate::needs_you::{Kind, Source, collect};
-    limited(async {
-        let d = ws();
-        std::fs::write(
-            d.path().join("nucleus.toml"),
-            r#"[models]
-[[models.provider]]
-name = "probe"
-runner = "claude-code"
-main_vendor = true
-no_training = { checked_on = "2026-11-01", source = "https://example.com/terms" }
-allowed = ["m-large"]
-allow_default = true
-
-[[models.level]]
-level = "lead"
-use = [{ provider = "probe", model = "m-large", reason = "r", review_on = "2026-01-01" }]
-
-[[models.level]]
-level = "hard"
-use = [{ provider = "probe" }]
-
-[[models.level]]
-level = "simple"
-use = [{ provider = "probe" }]
-"#,
-        )
-        .unwrap();
-        let pool = work(d.path()).await;
-        run(&pool, 1, None).await;
-        let ago = (chrono::Utc::now() - chrono::Duration::days(9)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        choice(&pool, 1, None, "builder", "simple", "m-small", 1, &ago, None).await;
-        pool.close().await;
-        file_recommendation(d.path(), "Use probe-b for hard.").await.unwrap();
-        let sources: Vec<Box<dyn Source>> = vec![Box::new(crate::needs_you::sources::ModelTable { workspace_root: d.path().to_path_buf() })];
-        let list = collect(&sources, &crate::secret_filter::CredentialRules::default()).await;
-        assert!(list.unreadable.is_empty(), "{:?}", list.unreadable);
-        let by = |k: Kind| list.lines.iter().filter(|l| l.kind == k).collect::<Vec<_>>();
-        let pins = by(Kind::ModelPin);
-        assert_eq!(pins.len(), 1);
-        assert!(pins[0].text.starts_with("model pin · the pin at entry 0 of level lead reached its review date"), "{}", pins[0].text);
-        let fb = by(Kind::ModelFallback);
-        assert_eq!(fb.len(), 1);
-        assert!(fb[0].text.contains("level simple has run only on fallback entries for 9 days"), "{}", fb[0].text);
-        let rec = by(Kind::Model);
-        assert_eq!(rec.len(), 1);
-        assert_eq!(rec[0].source_text.as_deref(), Some("Use probe-b for hard."));
-        assert!(!rec[0].text.contains("probe-b"), "the line never carries the model's text");
-        // The conditions end: the lines go.
-        let pool = crate::work::store::open(d.path()).await.unwrap();
-        // A first-entry choice whose task ran on its model (C6R-1).
-        choice(&pool, 1, None, "builder", "simple", "m-large", 0, &crate::timestamp::now(), Some("done")).await;
-        pool.close().await;
-        let pool = open(d.path()).await.unwrap();
-        dismiss_recommendation(&pool).await.unwrap();
-        pool.close().await;
-        let list = collect(&sources, &crate::secret_filter::CredentialRules::default()).await;
-        assert!(list.lines.iter().all(|l| l.kind == Kind::ModelPin), "{:?}", list.lines);
     })
     .await
 }

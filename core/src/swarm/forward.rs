@@ -95,14 +95,8 @@ pub enum Command {
     SkillsAccept,
     SkillsReject,
     SkillsEdit,
-    AgentsKnowledgeAccept,
-    AgentsKnowledgeReject,
-    AgentsKnowledgeEdit,
-    AgentsKnowledgeSuggest,
-    AgentsReviewDecide,
     EventsEmit,
     ModelsRecommendationDismiss,
-    AgentsKnowledgeAcceptAuto,
     /// Fix round of S6 (N3 b): one reviewed window of a worker's learner
     /// sweep or session review (`core::skill_learner::filing`).
     LearnerFile,
@@ -122,8 +116,6 @@ impl Command {
             WorkStart | WorkReply | WorkApprovePlan | WorkCancel | WorkRetry | WorkRelease => "nucleus work list",
             IntakeWords => "nucleus intake latest",
             SkillsSuggest | SkillsRevert | SkillsAccept | SkillsReject | SkillsEdit => "nucleus skills suggestions list",
-            AgentsKnowledgeAccept | AgentsKnowledgeReject | AgentsKnowledgeEdit | AgentsKnowledgeSuggest | AgentsKnowledgeAcceptAuto => "nucleus agents knowledge list",
-            AgentsReviewDecide => "nucleus agents review list",
             EventsEmit => "nucleus events list",
             ModelsRecommendationDismiss => "nucleus models recommendation show",
             LearnerFile => "nucleus skill-gap-learner backlog",
@@ -162,7 +154,6 @@ const fn refused(family: &'static str, path: &'static [&'static str], why: &'sta
 
 const CONTROL_JOB: &str = "a control job of the primary's machine (package S6 decides where control jobs run)";
 const OWN_FILE: &str = "records the SHA-256 of a file on the machine that runs the agents; run it on the primary";
-const CHECKOUT: &str = "works on a checkout of this machine and its knowledge files; run it on the primary";
 
 /// Every subcommand of every family that writes a shared database. A test
 /// walks each family's command tree and fails on a subcommand not listed.
@@ -181,11 +172,6 @@ pub const TABLE: &[Entry] = &[
     fwd("needs-me", &["holiday", "remove"], Command::AttentionHolidayRemove),
     refused("needs-me", &["materialize"], CONTROL_JOB),
     fwd("reminders", &["add"], Command::RemindersAdd),
-    refused(
-        "reminders",
-        &["authorize"],
-        "records commands under this machine's approvals key after a confirmation typed on its terminal (ADR-041 M7); run it on the primary",
-    ),
     fwd("reminders", &["set-condition"], Command::RemindersSetCondition),
     fwd("reminders", &["set-fallback-cmd"], Command::RemindersSetFallback),
     fwd("reminders", &["set-title"], Command::RemindersSetTitle),
@@ -233,26 +219,9 @@ pub const TABLE: &[Entry] = &[
         &["record-use"],
         "the skill-use hook runs in every tool call of a session; a worker does not record its sessions' skill use until a later package decides it (a forward per tool call would make each call wait on the network)",
     ),
-    local("agents", &["list"]),
-    local("agents", &["knowledge", "list"]),
-    local("agents", &["knowledge", "show"]),
-    fwd("agents", &["knowledge", "accept"], Command::AgentsKnowledgeAccept),
-    fwd("agents", &["knowledge", "reject"], Command::AgentsKnowledgeReject),
-    fwd("agents", &["knowledge", "accept-auto"], Command::AgentsKnowledgeAcceptAuto),
-    fwd("agents", &["knowledge", "edit"], Command::AgentsKnowledgeEdit),
-    fwd("agents", &["knowledge", "suggest"], Command::AgentsKnowledgeSuggest),
-    refused("agents", &["knowledge", "draft"], CHECKOUT),
-    refused("agents", &["knowledge", "size-review"], CHECKOUT),
-    refused("agents", &["reviews"], CONTROL_JOB),
     local("agents", &["auto", "list"]),
     refused("agents", &["auto", "run"], CONTROL_JOB),
     refused("agents", &["auto", "digest"], CONTROL_JOB),
-    local("agents", &["track-record"]),
-    refused("agents", &["review", "run"], CONTROL_JOB),
-    local("agents", &["review", "list"]),
-    fwd("agents", &["review", "decide"], Command::AgentsReviewDecide),
-    refused("agents", &["trust", "knowledge"], OWN_FILE),
-    refused("agents", &["trust", "registry"], OWN_FILE),
     refused("agents", &["trust", "reviewer"], OWN_FILE),
     local("agents", &["trust", "list"]),
     fwd("events", &["emit"], Command::EventsEmit),
@@ -267,8 +236,6 @@ pub const TABLE: &[Entry] = &[
     refused("skill-gap-learner", &["promote"], CONTROL_JOB),
     refused("skill-gap-learner", &["forget"], "changes the primary's review record; run it on the primary"),
     local("events", &["list"]),
-    refused("services", &["check"], CONTROL_JOB),
-    local("services", &["show"]),
     // The join with C6: the table of models (`memory/models.db`, shared).
     local("models", &["show"]),
     local("models", &["fallback"]),
@@ -290,7 +257,6 @@ pub const FAMILIES: &[(&str, &str)] = &[
     ("skills", "skill_learner.db"),
     ("agents", "skill_learner.db"),
     ("events", "work.db"),
-    ("services", "services.db"),
     ("models", "models.db"),
 ];
 
@@ -317,7 +283,7 @@ impl Command {
             Command::WorkReply => &["text"],
             Command::IntakeWords => &["words"],
             Command::SkillsSuggest => &["file", "edits"],
-            Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
+            Command::SkillsEdit => &["file"],
             Command::EventsEmit => &["body"],
             Command::LearnerFile => &["filing"],
             _ => &[],
@@ -328,7 +294,7 @@ impl Command {
     fn file_args(self) -> &'static [&'static str] {
         match self {
             Command::SkillsSuggest => &["file", "edits"],
-            Command::SkillsEdit | Command::AgentsKnowledgeEdit | Command::AgentsKnowledgeSuggest => &["file"],
+            Command::SkillsEdit => &["file"],
             _ => &[],
         }
     }
@@ -479,26 +445,11 @@ pub fn check(cmd: Command, p: &Parsed, caller: &ForwardedCaller) -> std::result:
             }
         }
     }
-    // A command a session sets waits for an ADR-040 approval, which belongs
-    // to the session's own machine: only the operator's terminal sets one
-    // from a worker (it records at once, as on the primary).
-    let sets_command = match cmd {
-        Command::RemindersSetCondition | Command::RemindersSetFallback => true,
-        Command::RemindersAdd => p.raw("condition").is_some() || p.raw("fallback_cmd").is_some(),
-        _ => false,
-    };
     // Fix round of S6 (N3 b): a learner filing comes only from the learner
     // job of a worker (a detached process), never from a session or a
     // person's command.
     if cmd == Command::LearnerFile && caller.role != StatedRole::Detached {
         return Err("a learner filing comes only from the learner job".into());
-    }
-    let human_terminal = caller.role == StatedRole::Operator && !caller.in_session && caller.inbound_hop == 0;
-    if sets_command && !human_terminal {
-        return Err(
-            "a condition or fallback command set by a session waits for an approval on the session's own machine; from a worker only the operator's terminal sets one"
-                .into(),
-        );
     }
     let dashes = cmd.stdin_args().iter().filter(|id| p.raw(id).is_some_and(|v| v.iter().any(|x| x == "-"))).count();
     if dashes > 1 {
@@ -1035,7 +986,7 @@ pub async fn serve(ws: &Path, from: &str, r: Request, runner: std::sync::Arc<dyn
     if !running().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
         return Served::InProgress;
     }
-    let token = match crate::approvals::random_hex(16) {
+    let token = match crate::operator_auth::random_hex(16) {
         Ok(t) => t,
         Err(e) => {
             running().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -1264,7 +1215,7 @@ pub async fn decide(ws: &Path, family: &str, args: &[String], tree: Option<clap:
             let wants_stdin = check(cmd, &p, &stated).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
             let stdin = if wants_stdin { Some(read_stdin().map_err(|why| ForwardError::NotForwardable { command: name(), why })?) } else { None };
             let term = super::role::load(ws).ok().flatten().map(|a| a.highest_term).unwrap_or(0);
-            let id = crate::approvals::random_hex(16).map_err(|e| ForwardError::NotForwardable { command: name(), why: format!("{e:#}") })?;
+            let id = crate::operator_auth::random_hex(16).map_err(|e| ForwardError::NotForwardable { command: name(), why: format!("{e:#}") })?;
             let r = Request { id, command: cmd, args: p.rest.clone().unwrap_or_default(), stdin, caller: stated, term };
             bounded(&r).map_err(|why| ForwardError::NotForwardable { command: name(), why })?;
             Ok(Start::Forward(Box::new(r)))

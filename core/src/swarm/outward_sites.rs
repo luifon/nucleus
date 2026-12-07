@@ -78,8 +78,6 @@ pub const SITES: &[Site] = &[
     s("core/src/swarm/receive.rs", "Command::new(exe)", 1, Local("the clone receiver starts this binary's `swarm receive` (S5); the sender holds the transfer's permit")),
     s("news/fetcher/src/feed.rs", "reqwest::Client::builder(", 1, Local("the feeds' HTTP client; each GET takes a read permit in news/fetcher/src/lib.rs (GATED_CALLS)")),
     s("news/fetcher/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
-    s("tools/hooks/delete-guard/src/approval.rs", "Command::new(&link.program)", 1, Local("the delete guard runs this binary's approval request on this machine")),
-    s("tools/hooks/delete-guard/src/policy.rs", "Command::new(&link.program)", 1, Local("the delete guard identifies its caller in the local process tree")),
     s("tools/hooks/delete-guard/src/docker.rs", "UnixStream::connect(", 1, Local("the local Docker socket: lists this machine's containers")),
     s("tools/hooks/delete-guard/src/gitro.rs", "Command::new(&bin)", 1, LOCAL_GIT),
     s("tools/swarm-test/fault-proxy/src/lib.rs", "TcpStream::connect(", 1, Local("the test fault proxy's upstream on loopback (a test tool)")),
@@ -107,12 +105,7 @@ pub const SITES: &[Site] = &[
     s("chores/skill-gap-learner/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
     s("core/src/agent_msg.rs", "Command::new(\"tmux\")", 1, TMUX),
     s("core/src/agents/private_git.rs", "Command::new(&pin.path)", 2, LOCAL_GIT),
-    s("core/src/agents/repo_key.rs", "Command::new(&pin.path)", 1, LOCAL_GIT),
     s("core/src/agents/trust.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
-    s("core/src/approvals/remote.rs", "UnixStream::connect(", 1, Local("the approvals socket on this machine")),
-    s("core/src/approvals/resolve.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
-    s("core/src/approvals/route.rs", "Command::new(\"tmux\")", 2, TMUX),
-    s("core/src/approvals/shell.rs", "\"new-window\"", 1, Local("a word in the shell parser's list, not a start")),
     s("core/src/broker/chrome/cdp.rs", ".send_message(", 2, Local("the broker's DevTools pipe to its own browser process")),
     s("core/src/broker/chrome/mod.rs", "Command::new(&self.executable)", 1, Local("the login broker's browser; every request to the broker is gated in the workspace-side client (Q4 i)")),
     s("core/src/broker/chrome/proxy.rs", "TcpStream::connect(", 1, Local("the broker browser's egress proxy; requests to the broker are gated in the workspace-side client (Q4 i)")),
@@ -121,7 +114,6 @@ pub const SITES: &[Site] = &[
     s("core/src/claude_session.rs", "\"new-window\"", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "tokio::time::timeout(SESSION_START_MAX" }),
     s("core/src/claude_session.rs", "Command::new(\"tmux\")", 30, TMUX),
     s("core/src/claude_session.rs", "Command::new(claude_bin())", 1, Local("`claude --version`, which reaches nothing")),
-    s("core/src/claude_session.rs", "Command::new(&path)", 1, Local("the resolved Claude Code executable reports its version locally")),
     s("core/src/credential_scan/redact.rs", "Command::new(\"lsof\")", 1, PS),
     s("core/src/credential_scan/redact.rs", "Command::new(\"ps\")", 1, PS),
     s("core/src/credential_scan/redact.rs", "Command::new(\"tmux\")", 1, TMUX),
@@ -145,9 +137,6 @@ pub const SITES: &[Site] = &[
     s("core/src/runner/opencode.rs", "Command::new(&wrapper)", 1, Gated {gate:"crate::swarm::gate::act_long(",limit:"SESSION_START_MAX"}),
     s("core/src/runner/codex.rs", "Command::new(&program)", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "SESSION_START_MAX" }),
     s("core/src/sandbox/command.rs", "Command::new(&prog)", 1, Local("the command sandbox's probe with a fixed probe command")),
-    s("core/src/sandbox/doctor.rs", "Command::new(program)", 1, Local("the sandbox doctor's probes on this machine")),
-    s("core/src/services/check.rs", "TcpStream::connect(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a TCP connect to a watched service (no bytes sent); tailnet and loopback targets are reason (d)" }),
-    s("core/src/services/check.rs", "reqwest::Client::builder(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a GET of a watched service; tailnet and loopback targets are reason (d)" }),
     s("core/src/skill_learner/auto_edit.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh on a text")),
     s("core/src/swarm/forward.rs", "Command::new(&self.exe)", 1, Local("the node daemon starts this binary's `swarm-forwarded` for a forwarded command (S4b); its acts take their own permits")),
     s("core/src/swarm/forward.rs", "Command::new(exe)", 1, OWN_BINARY),
@@ -163,7 +152,7 @@ pub const SITES: &[Site] = &[
     s("core/src/vault/sync/syncthing.rs", "reqwest::Client::builder(", 1, Local("the file-sync tool's API on localhost (Q4 iii)")),
     s("core/src/work/git.rs", "Command::new(&program)", 1, Local("a repository's test command in the command sandbox; what it does inside the sandbox is the sandbox's matter")),
     s("core/src/work/publish.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh in no-git mode")),
-    s("core/src/work/tools.rs", "Command::new(&git.path)", 2, LOCAL_GIT),
+    s("core/src/work/tools.rs", "Command::new(&git.path)", 1, LOCAL_GIT),
     s("core/src/work/tools.rs", "Command::new(&runner)", 1, Local("the pinned PID-namespace launcher for a permitted command")),
     s("core/src/work/tools.rs", "Command::new(&self.path)", 2, Local("Pin::command and Pin::start, the pinned git and gh: their network commands take the permit in work::git (git_command_net, mirror_git_remote) and work::github (GhCli::run), checked in GATED_CALLS")),
     s("messaging/discord/src/lib.rs", ".create_followup(", 1, Gated { gate: "post(&self.workspace_root, cmd.create_followup(", limit: "tokio::time::timeout(permit.max(), f)" }),
@@ -191,7 +180,6 @@ pub const SITES: &[Site] = &[
 /// outside effect; the primary gates that effect. The hook still gates tools.
 pub const LOCAL_REVIEW_CALLERS: &[(&str, Class)] = &[
     ("chores/skill-gap-learner/src/lib.rs", Reason("(f) the every-node learner's no-tools transcript sweep")),
-    ("core/src/agents/knowledge_review.rs", Reason("(f) the every-node no-tools operator-session knowledge review")),
 ];
 
 /// Every gated site that is not found by a form (it is a call through a
@@ -224,11 +212,6 @@ pub const GATED_CALLS: &[(&str, &str)] = &[
     ("core/src/skill_learner/filing.rs", "crate::swarm::gate::control_unit(ws)"),
     // S3-08: the news fetcher's feed reads.
     ("news/fetcher/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;"),
-    // S3 fix round, S3-01: the approvals hook takes a permit before every
-    // outward tool call of a session Nucleus started (one site).
-    ("core/src/approvals/outward.rs", "act_at_max(ws, ActionKind::SessionToolCall)"),
-    ("core/src/approvals/hook.rs", "super::outward::authorize(ws)"),
-    ("core/src/cmd/approvals.rs", "approvals::outward::authorize(&ws)"),
     ("core/src/cmd/tasks.rs", "task_command_permit(&ws)"),
     ("core/src/agent_msg.rs", "act(&opts.workspace_root, &Action { kind: ActionKind::SessionPrompt, max: SEND_MAX })"),
     ("chores/reminders/src/lib.rs", "schedule_permit(workspace_root)"),
@@ -256,8 +239,6 @@ pub const NODE_ROUTES: &[(&str, Class)] = &[
     ("/v1/sessions/{id}/delivery", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}/owned-result", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/sessions/{id}", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
-    ("/v1/sessions/{id}/approvals", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
-    ("/v1/sessions/{id}/approvals/{ask}", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/swarm/promise", Reason("(a) the promise protocol's own request (S2b)")),
     ("/v1/clones", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),
     ("/v1/clones/{id}/bundle", Gated { gate: "ActionKind::NodeCall", limit: "Duration::ZERO" }),

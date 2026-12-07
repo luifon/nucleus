@@ -6,9 +6,9 @@
 //!   documents' files, the approvals' full request, the login broker's steps
 //!   and frames, anything with a token, key or OTP secret). It needs this
 //!   browser's short unlock (ADR-040 §6: a one-time code or a passkey,
-//!   `[approvals.dashboard] unlock_minutes`).
+//!   `[operator_auth] unlock_minutes`).
 //! - [`Class::Read`]: every other route that returns private or operational
-//!   content. Device mode needs the device cookie (`nucleus_core::approvals::device`,
+//!   content. Device mode needs the device cookie (`nucleus_core::operator_auth::device`,
 //!   given with every unlock, lasting `device_days`) or the short unlock. The
 //!   device cookie never allows an act.
 //! - [`Class::Open`]: the gate's own routes, the health route and the static

@@ -1,12 +1,11 @@
 import PageShell from "@/components/PageShell";
 import {usePolling} from "@/lib/hooks";
-import {getSwarm,reviewedApprovals} from "@/lib/api/swarm";
+import {getSwarm} from "@/lib/api/swarm";
 import type {SwarmSnapshot} from "@/lib/api/generated/SwarmSnapshot";
 export default function SwarmPage() {
   const s=usePolling((signal?:AbortSignal)=>getSwarm(signal),5_000);
   return <PageShell title="swarm" subtitle="Each dashboard reads its own copy. Unknown or expired answers require checking the other nodes.">
     {s.error&&<p role="alert">{s.error}</p>}
-    {s.data?.approval_review_term!=null&&<div className="mb-4 text-sm"><p>The former primary reported waiting approvals. Review and re-request any still needed on this primary.</p><button onClick={()=>reviewedApprovals({term:s.data!.approval_review_term!}).then(s.refetch)} className="rounded border px-3 py-2">I reviewed the approvals</button></div>}
     <SwarmView snapshot={s.data}/>
   </PageShell>;
 }

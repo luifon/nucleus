@@ -115,8 +115,7 @@ impl Handler {
         Some((false, cleaned))
     }
 
-    /// One turn. Returns whether code added ADR-044 notes to the reply.
-    async fn process(&self, http: Arc<Http>, job: Job) -> Result<bool> {
+    async fn process(&self, http: Arc<Http>, job: Job) -> Result<()> {
         // One typing indicator (it shows for a few seconds), through the
         // gate; a refusal shows none.
         let _ = post(&self.workspace_root, job.channel_id.broadcast_typing(&http)).await;
@@ -148,26 +147,8 @@ impl Handler {
         )
         .await?;
 
-        let mut noted = false;
-        let reply = if result.reply.trim().is_empty() {
-            "(no response)".to_string()
-        } else {
-            // ADR-044: code adds its notes (tool failures the reply does not
-            // mention, action statements no store confirms) before it is sent.
-            nucleus_core::checked_output::check_reply(
-                &self.workspace_root,
-                &self.settings.checked_output,
-                &nucleus_core::checked_output::ListScope::Operator,
-                &result.reply,
-                &result.tool_failures,
-                result.turn_started,
-            )
-            .await
-        };
-        if reply != result.reply && !result.reply.trim().is_empty() {
-            noted = true;
-        }
-        send_chunked(&self.workspace_root, &http, job.channel_id, &reply).await?;
+        let reply = if result.reply.trim().is_empty() { "(no response)" } else { &result.reply };
+        send_chunked(&self.workspace_root, &http, job.channel_id, reply).await?;
 
         // Diary auto-append.
         let summary = format!(
@@ -184,7 +165,7 @@ impl Handler {
             &summary,
             diary::Tag::Observation,
         );
-        Ok(noted)
+        Ok(())
     }
 }
 
@@ -291,11 +272,7 @@ impl EventHandler for Handler {
         let started = chrono::Utc::now().to_rfc3339();
         let result = self.process(http.clone(), job).await;
         // ADR-042 §8: the turn's record for the track record.
-        let (ok, noted) = match &result {
-            Ok(n) => (true, *n),
-            Err(_) => (false, false),
-        };
-        if let Err(e) = nucleus_core::venue_turns::record(&self.pool, &started, ok, noted).await {
+        if let Err(e) = nucleus_core::venue_turns::record(&self.pool, &started, result.is_ok()).await {
             tracing::warn!(error = ?e, "discord: recording the turn failed");
         }
         match result {
@@ -593,7 +570,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         let sessions = sessions.clone();
         let db_pool = pool.clone();
         let root = workspace_root.clone();
-        let checked = settings.checked_output.clone();
         tokio::spawn(async move {
             loop {
                 let _lock = nucleus_core::compaction_lock::wait_for_daily_compaction(&root, AGENT_NAME).await;
@@ -609,7 +585,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                         AGENT_NAME,
                         stored,
                         nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET,
-                        nucleus_core::checked_output::operator_action_list(&root, &checked).await.as_deref(),
                     )
                     .await;
                 tracing::info!(
@@ -678,35 +653,6 @@ async fn wait_until_worker(role: &nucleus_core::swarm::switch::RoleWatch) {
 }
 
 #[cfg(test)]
-mod role_tests {
-    use nucleus_core::swarm::switch::RoleWatch;
-    use nucleus_core::swarm::test_support::{self, Gate, PRIMARY};
-
-    /// ADR-049 S7: the bot waits on a worker and connects when the node is
-    /// the primary; once connected it leaves when the node is a worker
-    /// again (each within one role read).
-    #[tokio::test]
-    async fn the_bot_connects_only_on_the_primary() {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let d = test_support::ws(Gate::NotPrimary);
-            let ws = d.path().to_path_buf();
-            let role = RoleWatch::new(&ws);
-            let waiting = tokio::time::timeout(std::time::Duration::from_millis(300), super::wait_until_primary(&role)).await;
-            assert!(waiting.is_err(), "a worker does not connect");
-            test_support::set_gate(&ws, PRIMARY, "");
-            super::wait_until_primary(&role).await;
-            test_support::set_gate(&ws, Gate::NotPrimary, "");
-            super::wait_until_worker(&role).await;
-            // [swarm] off: connects at once.
-            let off = test_support::ws(Gate::Off);
-            super::wait_until_primary(&RoleWatch::new(off.path())).await;
-        })
-        .await
-        .expect("time limit");
-    }
-}
-
-#[cfg(test)]
 mod gate_tests {
     /// Package S3: a post of the Discord bot takes its permit before its
     /// request is made: refused, the request future is never polled; with
@@ -735,7 +681,10 @@ mod gate_tests {
         polled.store(false, Ordering::SeqCst);
         std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nenabled = true\ninternet_probe = \"127.0.0.1:9\"\n[instance]\ntest = true\n").unwrap();
         let e = super::post(d.path(), ran()).await.unwrap_err();
-        assert_eq!(nucleus_core::swarm::gate::waits(&e).map(|w| w.refusal.code()), Some("no-answer"));
+        assert_eq!(
+            nucleus_core::swarm::gate::waits(&e).map(|wait| &wait.refusal),
+            Some(&nucleus_core::swarm::gate::Refusal::Settings),
+        );
         assert!(!polled.load(Ordering::SeqCst), "the request was not made");
     }
 }

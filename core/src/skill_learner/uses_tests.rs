@@ -35,7 +35,6 @@ fn nucleus(agent: Option<&str>, worker: Option<&str>, session: Option<&str>) -> 
         scope: None,
         worker: worker.map(str::to_string),
         session_id: session.map(str::to_string),
-        automation: None,
         node: None, forwarded: None })
 }
 

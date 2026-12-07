@@ -15,18 +15,8 @@
 //! set of agents, not their individual executions.
 
 pub mod private_git;
-pub mod profiles;
-pub mod profile_task;
-pub mod knowledge_review;
-pub mod refs;
-pub mod repo_output;
-pub mod repo_sessions;
-pub mod repo_key;
-pub mod session_hook;
-pub mod track_record;
 pub mod trust;
 pub mod evidence;
-pub mod worklog;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -149,11 +139,7 @@ impl Agent {
 pub struct Registry {
     #[serde(default, rename = "agent")]
     pub agents: Vec<Agent>,
-    /// Every agent profile (ADR-042): the venue agents above, and the
-    /// engineers and areas of the private registry. Filled by
-    /// [`Registry::load_workspace`]; empty after [`Registry::load_from`].
-    #[serde(skip)]
-    pub profiles: Vec<profiles::Profile>,
+
 }
 
 impl Registry {
@@ -168,28 +154,9 @@ impl Registry {
         Ok(registry)
     }
 
-    /// Load `agents.toml` and the private registry under `.nucleus/` of
-    /// `workspace_root` into one list ([`Registry::profiles`]). Every
-    /// repository of `pipeline_repos` (`owner/name`, the ADR-036
-    /// `[[work.repos]]`) gets an engineer when no registry entry names it.
-    /// A missing private registry leaves only the venue agents and the
-    /// pipeline engineers.
-    pub fn load_workspace(workspace_root: &Path, pipeline_repos: &[String]) -> Result<Self> {
-        let mut registry = Self::load_from(workspace_root.join("agents.toml"))?;
-        registry.profiles = profiles::load(workspace_root, &registry, pipeline_repos)?;
-        Ok(registry)
-    }
-
-    /// [`Registry::load_workspace`] with the pipeline repositories of the
-    /// workspace's settings.
+    /// Load the venue registry of this workspace.
     pub fn load_for_settings(settings: &crate::config::Settings) -> Result<Self> {
-        let ws = settings.workspace_root()?;
-        Self::load_workspace(&ws, &pipeline_repos(settings))
-    }
-
-    /// The profile named `name`.
-    pub fn profile(&self, name: &str) -> Option<&profiles::Profile> {
-        self.profiles.iter().find(|p| p.name == name)
+        Self::load_from(settings.workspace_root()?.join("agents.toml"))
     }
 
     /// Look up an agent by name.
