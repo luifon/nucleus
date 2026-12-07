@@ -46,6 +46,20 @@ widgets = [
 # Recent Notes. Empty by default.
 # recent_exclude_folders = ["private-folder"]
 
+# Local pages (ADR-053): static pages whose content is yours and stays out of
+# this repository. Each entry adds a sidebar item that shows the folder's
+# index.html at /pages/<slug> in a sandboxed frame (scripts run, with no
+# access to the dashboard, and load nothing outside the page's own folder;
+# a page can still navigate its own frame elsewhere). slug: 1-32 of a-z, 0-9 and -;
+# title: 1-40 characters; dir: an absolute path to a folder with index.html.
+# A wrong entry is skipped and shown as not available, with the reason.
+# The pages are under the dashboard's read policy ([operator_auth] reads):
+# anyone who can read the dashboard can read them.
+# [[dashboard.local_pages]]
+# slug = "example"
+# title = "Example"
+# dir = "/absolute/path/to/a/folder/with/index.html"
+
 # Where the operator's list is (ADR-051, "One list on the homelab"). Without
 # this table, or with mode = "local", it is memory/attention.db of this
 # workspace. With mode = "remote", every reader and writer on this machine

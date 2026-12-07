@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, test } from "vitest";
-import App, { ROUTES, SIDEBAR_GROUPS } from "./App";
+import App, { LocalPagesNav, ROUTES, SIDEBAR_GROUPS } from "./App";
+import type { LocalPageView } from "./lib/api";
 
 describe("sidebar", () => {
   test("three groups in order: daily, manage, observability", () => {
@@ -18,6 +19,50 @@ describe("sidebar", () => {
   test("home and system status have separate routes", () => {
     expect(ROUTES.find((route) => route.label === "home")?.path).toBe("/");
     expect(ROUTES.find((route) => route.label === "status")?.path).toBe("/status");
+  });
+});
+
+describe("local pages (ADR-053)", () => {
+  const page = (slug: string, title: string): LocalPageView => ({
+    slug,
+    title,
+    available: true,
+    reason: null,
+    frame_url: `/local-pages/${slug}/1-ab/index.html`,
+  });
+
+  test("the navigation lists each local page after the built-in groups", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={["/pages/beta"]}>
+        <LocalPagesNav pages={[page("alpha", "Alpha"), page("beta", "Beta")]} onNavigate={() => {}} />
+      </MemoryRouter>,
+    );
+    expect(html).toContain(">local</div>");
+    expect(html).toContain('href="/pages/alpha"');
+    expect(html).toContain('href="/pages/beta"');
+    expect(html.indexOf("Alpha")).toBeLessThan(html.indexOf("Beta"));
+    // The open page is marked active with the accent colour.
+    expect(html).toMatch(/href="\/pages\/beta"[^>]*aria-current="page"|aria-current="page"[^>]*href="\/pages\/beta"/);
+    expect(html).not.toContain("<iframe");
+  });
+
+  test("no local pages, no section", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <LocalPagesNav pages={[]} onNavigate={() => {}} />
+      </MemoryRouter>,
+    );
+    expect(html).toBe("");
+  });
+
+  test("every page of the web app is a slug the server refuses", () => {
+    const rust = readFileSync(new URL("../../api/src/handlers/local_pages.rs", import.meta.url), "utf8");
+    const reserved = rust.match(/RESERVED_SLUGS: &\[&str\] = &\[([^\]]*)\]/)?.[1] ?? "";
+    for (const r of ROUTES) {
+      const first = r.path.split("/")[1];
+      if (first) expect(reserved, r.path).toContain(`"${first}"`);
+    }
+    expect(reserved).toContain('"pages"');
   });
 });
 

@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   BellDot,
   KeyRound,
+  AppWindow,
   Menu,
   X,
   type LucideIcon,
@@ -35,8 +36,9 @@ import TasksPage from "./pages/TasksPage";
 import OperatorPage from "./pages/OperatorPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
 import LoginsPage from "./pages/LoginsPage";
-import { usePolling } from "./lib/hooks";
-import { getNeedsYou } from "./lib/api";
+import LocalPage from "./pages/LocalPage";
+import { useFetch, usePolling } from "./lib/hooks";
+import { getLocalPages, getNeedsYou, localPagePath, type LocalPageView } from "./lib/api";
 import { badgeText, waitingCount } from "./lib/needsYou";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import UnlockPanel from "./components/UnlockPanel";
@@ -100,6 +102,9 @@ export default function App() {
   // sidebar and the top bar.
   const needsYou = usePolling((signal?: AbortSignal) => getNeedsYou(signal), NEEDS_YOU_POLL_MS);
   const waiting = waitingCount(needsYou.data);
+  // ADR-053: the operator's local pages, after the built-in ones.
+  const localPages = useFetch((signal) => getLocalPages(signal));
+  const available = (localPages.data ?? []).filter((p) => p.available);
 
   // Close the mobile drawer whenever the route changes.
   useEffect(() => {
@@ -116,9 +121,9 @@ export default function App() {
           aria-hidden
         />
       )}
-      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} waiting={waiting} />
+      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} waiting={waiting} localPages={available} />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} waiting={waiting} />
+        <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} waiting={waiting} localPages={localPages.data ?? []} />
         <div className="flex-1 overflow-auto">
           {/* Keyed by pathname so navigating away from a crashed page
               auto-resets the boundary; sidebar/topbar stay alive. */}
@@ -140,6 +145,7 @@ export default function App() {
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />
+              <Route path={localPagePath(":slug")} element={<LocalPage />} />
               {ROUTES.filter((r) => r.impl === "pending").map((r) => (
                 <Route key={r.path} path={r.path} element={<PendingPage label={r.label} Icon={r.icon} />} />
               ))}
@@ -155,7 +161,17 @@ export default function App() {
 /** How often the always-visible "Blocked" count refreshes. */
 const NEEDS_YOU_POLL_MS = 60_000;
 
-function Sidebar({ open, onClose, waiting }: { open: boolean; onClose: () => void; waiting: number }) {
+function Sidebar({
+  open,
+  onClose,
+  waiting,
+  localPages,
+}: {
+  open: boolean;
+  onClose: () => void;
+  waiting: number;
+  localPages: LocalPageView[];
+}) {
 
   return (
     <nav
@@ -192,6 +208,7 @@ function Sidebar({ open, onClose, waiting }: { open: boolean; onClose: () => voi
             <SidebarSection label={g} items={ROUTES.filter((r) => r.group === g)} onNavigate={onClose} waiting={waiting} />
           </div>
         ))}
+        <LocalPagesNav pages={localPages} onNavigate={onClose} />
       </div>
 
       <div className="border-t border-[var(--color-nucleus-border)] px-4 py-3 text-xs text-[var(--color-nucleus-faint)]">
@@ -201,6 +218,41 @@ function Sidebar({ open, onClose, waiting }: { open: boolean; onClose: () => voi
         </div>
       </div>
     </nav>
+  );
+}
+
+/** The class of a sidebar link. */
+function navLinkClass({ isActive }: { isActive: boolean }, pending = false): string {
+  return [
+    "group flex items-center gap-2.5 rounded px-2 py-1.5 text-sm transition-colors",
+    isActive
+      ? "bg-[color-mix(in_srgb,var(--color-nucleus-accent)_12%,transparent)] text-[var(--color-nucleus-accent)]"
+      : "text-[var(--color-nucleus-text)] hover:bg-[var(--color-nucleus-bg)] hover:text-[var(--color-nucleus-accent)]",
+    pending ? "opacity-55" : "",
+  ].join(" ");
+}
+
+/** The available local pages (ADR-053), after the built-in groups; nothing
+ *  when there are none. */
+export function LocalPagesNav({ pages, onNavigate }: { pages: LocalPageView[]; onNavigate: () => void }) {
+  if (pages.length === 0) return null;
+  return (
+    <div>
+      <div className="my-4 border-t border-[var(--color-nucleus-border)]" />
+      <div className="mb-1.5 px-2 text-[10px] uppercase tracking-widest text-[var(--color-nucleus-faint)] opacity-70">
+        local
+      </div>
+      <ul className="space-y-0.5">
+        {pages.map((p) => (
+          <li key={p.slug}>
+            <NavLink to={localPagePath(p.slug)} onClick={onNavigate} className={(s) => navLinkClass(s)}>
+              <AppWindow size={15} strokeWidth={1.75} className="shrink-0" />
+              <span className="truncate">{p.title}</span>
+            </NavLink>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -227,15 +279,7 @@ function SidebarSection({
               to={r.path}
               end={r.path === HOME_PATH}
               onClick={onNavigate}
-              className={({ isActive }) =>
-                [
-                  "group flex items-center gap-2.5 rounded px-2 py-1.5 text-sm transition-colors",
-                  isActive
-                    ? "bg-[color-mix(in_srgb,var(--color-nucleus-accent)_12%,transparent)] text-[var(--color-nucleus-accent)]"
-                    : "text-[var(--color-nucleus-text)] hover:bg-[var(--color-nucleus-bg)] hover:text-[var(--color-nucleus-accent)]",
-                  r.impl === "pending" ? "opacity-55" : "",
-                ].join(" ")
-              }
+              className={(s) => navLinkClass(s, r.impl === "pending")}
             >
               <r.icon size={15} strokeWidth={1.75} className="shrink-0" />
               <span>{r.label}</span>
@@ -255,9 +299,22 @@ function SidebarSection({
   );
 }
 
-function TopBar({ onMenuToggle, navOpen, waiting }: { onMenuToggle: () => void; navOpen: boolean; waiting: number }) {
+function TopBar({
+  onMenuToggle,
+  navOpen,
+  waiting,
+  localPages,
+}: {
+  onMenuToggle: () => void;
+  navOpen: boolean;
+  waiting: number;
+  localPages: LocalPageView[];
+}) {
   const location = useLocation();
-  const current = ROUTES.filter((r) => (r.path === HOME_PATH ? location.pathname === HOME_PATH : location.pathname.startsWith(r.path))).sort((a,b)=>b.path.length-a.path.length)[0];
+  const localSlug = location.pathname.startsWith(localPagePath("")) ? location.pathname.slice(localPagePath("").length) : null;
+  const current = localSlug !== null
+    ? { icon: AppWindow, label: localPages.find((p) => p.slug === localSlug)?.title || localSlug }
+    : ROUTES.filter((r) => (r.path === HOME_PATH ? location.pathname === HOME_PATH : location.pathname.startsWith(r.path))).sort((a,b)=>b.path.length-a.path.length)[0];
   const Icon = current?.icon ?? LayoutDashboard;
 
   return (

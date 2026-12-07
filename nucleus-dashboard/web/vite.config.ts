@@ -23,6 +23,7 @@ export default defineConfig({
       "/tasks/api": "http://localhost:8092",
       "/work/api": "http://localhost:8092",
       "/skills/api": "http://localhost:8092",
+      "/local-pages": "http://localhost:8092",
     },
   },
   build: {

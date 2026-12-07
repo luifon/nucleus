@@ -13,6 +13,9 @@ mod handlers;
 /// ADR-049 S11: chat.db's write function for a returning node's records.
 pub mod route_policy;
 
+/// The Content-Security-Policy of every local page file (ADR-053).
+pub use handlers::local_pages::CSP as LOCAL_PAGE_CSP;
+
 /// chat.db and its migrations (ADR-043).
 pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
 
@@ -297,6 +300,15 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     });
     app = app.nest(handlers::needs_you::PREFIX, handlers::needs_you::router(needs_you_state, operator_gate.clone()));
 
+    // Local pages (ADR-053) — the operator's own static pages, named in
+    // `[[dashboard.local_pages]]`. A wrong entry is logged and listed as not
+    // available; it never stops the dashboard.
+    let local_pages = Arc::new(handlers::local_pages::LocalPagesState::load(
+        &settings.dashboard.local_pages,
+        Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME)?),
+    ));
+    app = app.merge(handlers::local_pages::mounted(local_pages, operator_gate.clone()));
+
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.
     let diary_root = workspace_root.join(&settings.diary.root);
@@ -449,6 +461,10 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
                 // legible (this is what turned the /cron→/reminders deploy lag
                 // into a scary "syntax error").
                 let p = uri.path();
+                // ADR-053: no path of the local pages' prefix gets the shell.
+                if handlers::local_pages::under_prefix(p) {
+                    return handlers::local_pages::prefix_not_found();
+                }
                 if p.contains("/api/") || p.ends_with("/api") {
                     return (
                         axum::http::StatusCode::NOT_FOUND,
@@ -469,7 +485,16 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
                 }
             }
         })
-        .layer(TraceLayer::new_for_http())
+        // The span carries the path with a local page's grant replaced
+        // (ADR-053): a grant opens its page for its lifetime.
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+            tracing::debug_span!(
+                "request",
+                method = %req.method(),
+                uri = %handlers::local_pages::redacted_uri(req.uri()),
+                version = ?req.version(),
+            )
+        }))
 }
 
 /// The tailnet proxy's uids (`NUCLEUS_DASHBOARD_PROXY_UIDS`, comma-separated;

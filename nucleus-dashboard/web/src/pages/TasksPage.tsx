@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { RefreshCw, ListChecks, MessagesSquare } from "lucide-react";
 import PageShell from "@/components/PageShell";
+import EmptyBox from "@/components/EmptyBox";
 import Tabs from "@/components/Tabs";
 import TaskRow from "@/components/tasks/TaskRow";
 import TurnRowItem from "@/components/tasks/TurnRowItem";
@@ -150,21 +151,6 @@ function ErrorBox({ message }: { message: string }) {
   return (
     <div className="rounded border border-[var(--color-status-down)] bg-[var(--color-nucleus-surface)] px-3 py-2 text-sm text-[var(--color-status-down)]">
       {message}
-    </div>
-  );
-}
-
-function EmptyBox({
-  Icon,
-  children,
-}: {
-  Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex items-center gap-2 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-6 text-sm text-[var(--color-nucleus-faint)]">
-      <Icon size={14} strokeWidth={1.75} />
-      {children}
     </div>
   );
 }

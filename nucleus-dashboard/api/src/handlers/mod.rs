@@ -15,3 +15,4 @@ pub mod tasks;
 pub mod vault;
 
 pub mod home;
+pub mod local_pages;

@@ -22,7 +22,13 @@ fn write(p: &Path, text: &str) {
 
 /// A concrete path for a route pattern.
 fn concrete(path: &str) -> String {
-    path.replace("{id}", "x").replace("{step}", "x").replace("{file}", "x.pdf").replace("{page}", "some-page")
+    path.replace("{id}", "x")
+        .replace("{step}", "x")
+        .replace("{file}", "x.pdf")
+        .replace("{page}", "some-page")
+        .replace("{scope}", "example")
+        .replace("{grant}", "x")
+        .replace("{*path}", "index.html")
 }
 
 async fn request(app: &axum::Router, e: &Entry, cookie: Option<&str>) -> (StatusCode, String) {
@@ -48,6 +54,12 @@ async fn request(app: &axum::Router, e: &Entry, cookie: Option<&str>) -> (Status
 
 fn class_refusal(status: StatusCode, body: &str) -> bool {
     status == StatusCode::UNAUTHORIZED && body.contains("\"needs_confirmation\":true")
+}
+
+/// The refusal of a grant route without a valid grant (ADR-053): 401, and no
+/// unlock asked, since an unlock does not give a grant.
+fn grant_refusal(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::UNAUTHORIZED && body.contains("\"needs_confirmation\":false")
 }
 
 /// The refusal of an act route: the class's, or for the login broker's act
@@ -85,6 +97,12 @@ async fn every_route_answers_by_its_class() {
             1,
         );
     assert!(toml.contains("confirmation = \"totp\"") && toml.contains(&root.join("vault").display().to_string()));
+    // One local page (ADR-053) in a made-up folder.
+    write(&root.join("pages/example/index.html"), "<!doctype html>example");
+    let toml = format!(
+        "{toml}\n[[dashboard.local_pages]]\nslug = \"example\"\ntitle = \"Example\"\ndir = \"{}\"\n",
+        root.join("pages/example").display()
+    );
     write(&ws.join("nucleus.toml"), &toml);
     std::fs::create_dir_all(root.join("vault")).unwrap();
     std::fs::create_dir_all(ws.join("memory/documents")).unwrap();
@@ -120,7 +138,7 @@ async fn every_route_answers_by_its_class() {
     for prefix in [
         "/api/health", "/news/api", "/reminders/api", "/agents/api", "/usage/api", "/broker/api", "/vault/api", "/api/dashboard", "/api/home",
         "/chat/api", "/skills/api", "/tasks/api", "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
-        "/documents/files",
+        "/documents/files", "/api/local-pages", "/local-pages",
     ] {
         assert!(routes.iter().any(|e| e.path.starts_with(prefix)), "no route under {prefix}");
     }
@@ -171,7 +189,7 @@ async fn every_route_answers_by_its_class() {
         .find(|c| c.starts_with("nucleus_device="))
         .expect("an unlock gives the device cookie");
 
-    let mut counts = [0usize; 3];
+    let mut counts = [0usize; 4];
     for e in &routes {
         counts[e.class as usize] += 1;
         let (status, body) = request(&app, e, None).await;
@@ -179,6 +197,7 @@ async fn every_route_answers_by_its_class() {
             Class::Act => assert!(act_refusal(e, status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
             Class::Read => assert!(class_refusal(status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
             Class::Open => assert!(!body.contains("no such API route"), "{}: {status} {body}", e.path),
+            Class::Grant => assert!(grant_refusal(status, &body), "{} without a grant: {status} {body}", e.path),
         }
         // `/vault/api/search` starts the current executable to reindex: its
         // handler is not run here.
@@ -193,8 +212,50 @@ async fn every_route_answers_by_its_class() {
                 assert!(!body.contains("no such API route"), "{} is mounted at its prefix: {body}", e.path);
             }
             Class::Open => {}
+            // The device cookie does not replace the grant.
+            Class::Grant => assert!(grant_refusal(status, &body), "{} with only the device cookie: {status} {body}", e.path),
         }
     }
+    // The list (class read) gives a grant in the frame URL; the file route
+    // serves that page with it, and only that page.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/local-pages")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &device)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!((list[0]["slug"].as_str(), list[0]["available"].as_bool()), (Some("example"), Some(true)), "{list}");
+    let frame = list[0]["frame_url"].as_str().unwrap().to_string();
+    // The frame's requests are cross-site and carry no cookie.
+    let frame_get = |uri: String| {
+        app.clone().oneshot(Request::get(uri).header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap())
+    };
+    let r = frame_get(frame.clone()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-security-policy"], nucleus_dashboard::LOCAL_PAGE_CSP);
+    assert_eq!(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()[..], b"<!doctype html>example");
+    assert_eq!(frame_get(frame.replace("/example/", "/other/")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let grant = frame.split('/').nth(3).unwrap();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/local-pages")
+                .header("authorization", format!("Bearer {grant}"))
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(!r.headers().contains_key("access-control-allow-origin"));
     for mode in [DashboardReads::Open, DashboardReads::Device] {
         settings.operator_auth.reads = mode;
         settings.operator_auth.confirmation = "none".into();
@@ -212,11 +273,12 @@ async fn every_route_answers_by_its_class() {
                     assert!(body.contains("\"needs_confirmation\":true") || body.contains("not_through_proxy"), "{}: {body}", e.path);
                 }
                 Class::Open => {}
+                Class::Grant => assert!(grant_refusal(status, &body), "{}: {status} {body}", e.path),
             }
         }
     }
 
-    eprintln!("routes by class: act {}, read {}, open {}", counts[0], counts[1], counts[2]);
+    eprintln!("routes by class: act {}, read {}, open {}, grant {}", counts[0], counts[1], counts[2], counts[3]);
     for e in &routes {
         eprintln!("{:5} {:6} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path);
     }

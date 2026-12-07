@@ -17,3 +17,4 @@ export * from "./tasks";
 export * from "./operator";
 export * from "./needsYou";
 export * from "./broker";
+export * from "./localPages";
