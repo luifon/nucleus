@@ -89,6 +89,36 @@ because an unlock does not give a grant. Neither the device cookie nor the
 unlock cookie replaces the grant. Relative links in the page keep the grant,
 since it is a path segment of the page's own URL.
 
+#### What a grant allows, and for how long
+
+A grant is a bearer credential: it is not bound to a browser, a device or a
+sign-in. Whoever holds a copy of a frame URL can read every file the file
+route serves from that page's folder until the grant expires, that is up to
+12 hours after it was issued, or until the dashboard restarts (the key is
+made at start and kept only in memory, so a restart ends every grant).
+Signing out, locking the dashboard or removing a device does not end a
+grant already issued. This 12-hour replay window is accepted: the content
+is static pages the operator's own read policy already lets the holder
+read through the list.
+
+Where a grant URL can be found, and what the dashboard does about each:
+
+- The dashboard's request log: the request span writes the path with the
+  grant segment replaced by `<grant>` (`handlers::local_pages::redacted_uri`,
+  used by the `TraceLayer` in `with_spa`); no warning of the route prints a
+  path. A reverse proxy in front of the dashboard writes its own access log
+  if one is configured; that log is outside this repository and holds the
+  full path.
+- The `Referer` header: every answer of the route carries `Referrer-Policy:
+  no-referrer`, and the frame has `referrerpolicy="no-referrer"`. A page's
+  own HTML can set another policy on its own links and requests (a
+  `<meta name="referrer">`, a `referrerpolicy` attribute), and its scripts
+  can read their own URL, so a page can give its grant away; only the
+  operator's own pages are configured.
+- Browser history: the address bar of the dashboard shows `/pages/<slug>`
+  without a grant, but the frame's own session history, and the history of
+  a tab where a frame URL was opened directly, hold the grant URL.
+
 `tests/route_classes.rs` checks the class like the others: without a grant,
 and with only the device cookie, the route is refused; the frame URL from the
 list opens the page with a cross-site request and no cookie, and does not

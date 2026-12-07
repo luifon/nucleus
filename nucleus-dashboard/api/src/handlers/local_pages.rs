@@ -440,6 +440,30 @@ async fn list(State(s): State<Arc<LocalPagesState>>) -> Json<Vec<LocalPageView>>
     Json(views)
 }
 
+/// The request's path and query for logs: in a path of the file route, the
+/// grant segment is replaced by `<grant>`. A grant opens its page for its
+/// lifetime, so it must not be written to a log.
+pub fn redacted_uri(uri: &axum::http::Uri) -> String {
+    let full = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let Some(rest) = full.strip_prefix(FILES_PREFIX).and_then(|r| r.strip_prefix('/')) else {
+        return full.to_string();
+    };
+    // `rest` is `{slug}/{grant}/{path}`: the second segment is replaced, and
+    // so is any other segment with a grant's form (`{expiry}-{hex}`), for a
+    // path with extra or missing slashes.
+    let looks_like_grant = |s: &str| {
+        s.split_once('-').is_some_and(|(e, h)| {
+            !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()) && h.len() >= 16 && h.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    let parts: Vec<&str> = rest
+        .split('/')
+        .enumerate()
+        .map(|(i, s)| if i == 1 || looks_like_grant(s.split(['?', '#']).next().unwrap_or(s)) { "<grant>" } else { s })
+        .collect();
+    format!("{FILES_PREFIX}/{}", parts.join("/"))
+}
+
 fn refuse(code: StatusCode, why: &str) -> Response {
     (code, Json(serde_json::json!({ "error": why }))).into_response()
 }
@@ -947,6 +971,65 @@ mod tests {
         assert!(open_in_root(&root, &["a", "back.html"]).is_ok());
         assert_eq!(open_in_root(&root, &["loop1.css"]).unwrap_err(), Refusal::NotFound);
         assert_eq!(open_in_root(&root, &["a"]).unwrap_err(), Refusal::Type);
+    }
+
+    #[test]
+    fn redacted_uri_replaces_the_grant() {
+        let g = "1700000000-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let r = |p: &str| redacted_uri(&p.parse().unwrap());
+        assert_eq!(r(&format!("/local-pages/site/{g}/css/a.css")), "/local-pages/site/<grant>/css/a.css");
+        assert_eq!(r(&format!("/local-pages//site/{g}/a.css")), "/local-pages//<grant>/<grant>/a.css");
+        assert_eq!(r(&format!("/local-pages/site/{g}")), "/local-pages/site/<grant>");
+        assert_eq!(r(&format!("/local-pages/site/{g}?x=1")), "/local-pages/site/<grant>");
+        assert_eq!(r("/local-pages/site"), "/local-pages/site");
+        assert_eq!(r("/api/local-pages?x=1"), "/api/local-pages?x=1");
+        assert_eq!(r("/news"), "/news");
+    }
+
+    /// The request span of the app (`with_spa`) never holds a grant: an
+    /// answered file, a refused file and a path with extra slashes.
+    #[tokio::test]
+    async fn no_grant_reaches_the_log() {
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let f = fixture(OperatorGate::open_for_tests());
+        let web = page_dir(f._t.path(), "web");
+        let app = crate::with_spa(f.app.clone(), &web);
+        let grant = f.state.grants.issue(FILES_PREFIX, "site");
+        // Tests on other threads register the same callsites without a
+        // subscriber, and a callsite can keep the interest "never" it got
+        // then. Hit every callsite once, recompute the interest with this
+        // subscriber present, and start the log from there.
+        get(&app, &format!("{FILES_PREFIX}/site/{grant}/index.html")).await;
+        tracing::callsite::rebuild_interest_cache();
+        buf.0.lock().unwrap().clear();
+        for path in ["index.html", "out.css", "missing.css"] {
+            get(&app, &format!("{FILES_PREFIX}/site/{grant}/{path}")).await;
+        }
+        get(&app, &format!("{FILES_PREFIX}//site/{grant}/index.html")).await;
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("/local-pages/site/<grant>/index.html"), "{log}");
+        assert!(!log.contains(&grant), "{log}");
+        let tag = grant.split_once('-').unwrap().1;
+        assert!(!log.contains(tag), "{log}");
     }
 
     /// Every path under the prefix that is not a file request gets the

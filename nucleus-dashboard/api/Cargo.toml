@@ -39,4 +39,5 @@ libc = "0.2"
 [dev-dependencies]
 nucleus-core = { workspace = true, features = ["test-soft"] }
 tempfile = "3"
+tracing-subscriber = { workspace = true }
 base64 = "0.22"

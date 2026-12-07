@@ -485,7 +485,16 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
                 }
             }
         })
-        .layer(TraceLayer::new_for_http())
+        // The span carries the path with a local page's grant replaced
+        // (ADR-053): a grant opens its page for its lifetime.
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+            tracing::debug_span!(
+                "request",
+                method = %req.method(),
+                uri = %handlers::local_pages::redacted_uri(req.uri()),
+                version = ?req.version(),
+            )
+        }))
 }
 
 /// The tailnet proxy's uids (`NUCLEUS_DASHBOARD_PROXY_UIDS`, comma-separated;
