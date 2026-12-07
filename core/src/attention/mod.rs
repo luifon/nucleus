@@ -1,16 +1,19 @@
 //! Operator actions surfaced by the vault home and other local clients.
 pub mod backup;
+pub mod handover;
 pub mod holidays;
+pub mod ops;
 pub mod pending;
 pub mod remote;
 pub mod series;
 pub mod snapshot;
+pub mod unconfirmed;
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::path::Path;
 
 const INITIAL_SCHEMA: &str = "
@@ -114,25 +117,29 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
         },
         crate::migrate::Migration {
             version: 6,
-            name: "applied changes, pending files and problems",
+            name: "operations, pending files and problems",
             step: crate::migrate::Step::Rust(homelab_tables),
         },
     ],
 };
 
 /// Tables of the ledger on the homelab (ADR-051, "One list on the
-/// homelab"). `applied_changes`: the change id of every add that came with
-/// one (an add over SSH or a pending file) and the task it filed, written in
-/// the add's own transaction, so the same change applied twice files one
-/// task. `pending_seen`: when the homelab first saw each pending file.
+/// homelab"). `operations`: every operation that came with an operation id
+/// (a change sent over SSH, a pending add) with the digest of its content
+/// and its result, written in the change's own transaction (`ops`).
+/// `pending_seen`: when the homelab first saw each pending file.
 /// `problems`: failed and long-waiting pending files for the agents to
 /// report. `attention_items.requested_at`: when the add was requested (the
 /// requesting machine's time), for the window that joins repeated adds.
 const HOMELAB_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS applied_changes (
-    change_id TEXT PRIMARY KEY,
-    item_id TEXT NOT NULL REFERENCES attention_items(id),
-    applied_at TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS operations (
+    op_id TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    payload_sha256 TEXT,
+    outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'given_up')),
+    result TEXT,
+    requested_at TEXT,
+    recorded_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS pending_seen (
     name TEXT PRIMARY KEY,
@@ -400,18 +407,36 @@ pub async fn open_existing(workspace: &Path) -> Result<Option<SqlitePool>> {
     open_at(&path).await.map(Some)
 }
 
+/// The local ledger. A file that was handed over to the homelab is refused
+/// before it is opened, so local mode chosen by mistake (a settings file
+/// read wrongly) never writes to the old list.
 pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
+    handover::check_file(path).await?;
     let pool = crate::db::open_private(path).await?;
     crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
 /// Open the ledger at a literal file path outside a Nucleus workspace (the
-/// homelab program). A missing file is created only with `create`, so a
-/// mistyped path is an error, not a new empty list. An existing file gets
-/// mode 0600. A file written by a newer program is refused before anything
-/// is written.
+/// homelab program). A missing file is created only with `create`; without
+/// it, neither the file nor its folder is ever created (also when the file
+/// disappears after the check), so a mistyped path is an error, not a new
+/// empty list. The file gets mode 0600 and its folder 0700 when this
+/// account owns them. A file written by a newer program, a file that was
+/// handed over, and a file whose tables differ from this program's schema
+/// after migration are refused.
 pub async fn open_file(path: &Path, create: bool) -> Result<SqlitePool> {
+    let pool = open_file_unmigrated(path, create).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
+    if let Err(e) = check_shape(&pool).await {
+        pool.close().await;
+        return Err(e);
+    }
+    Ok(pool)
+}
+
+/// [`open_file`] without the migration (`restore` checks versions itself).
+pub async fn open_file_unmigrated(path: &Path, create: bool) -> Result<SqlitePool> {
     ensure!(
         path.parent().and_then(Path::file_name).is_none_or(|name| name != "memory"),
         "keep the homelab ledger in a folder that is not named memory: {}",
@@ -424,9 +449,95 @@ pub async fn open_file(path: &Path, create: bool) -> Result<SqlitePool> {
         );
     }
     crate::migrate::fence_file_as(path, &SCHEMA).await?;
-    let pool = crate::db::open_private(path).await?;
-    crate::migrate::migrate(&pool, &SCHEMA).await?;
+    handover::check_file(path).await?;
+    let pool = if create { crate::db::open_private(path).await? } else { crate::db::open_private_existing(path).await? };
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(parent)?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
     Ok(pool)
+}
+
+/// The tables, columns, foreign keys and indexes of a ledger, in a form
+/// that does not depend on the order of migration steps.
+pub(crate) async fn shape(db: &SqlitePool) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let mut conn = db.acquire().await?;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = std::collections::BTreeMap::new();
+    for table in tables {
+        let mut lines: Vec<String> = sqlx::query_as::<_, (String, String, i64, Option<String>, i64)>(
+            r#"SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)"#,
+        )
+        .bind(&table)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(name, ty, notnull, default, pk)| format!("column {name} {ty} {notnull} {} {pk}", default.unwrap_or_default()))
+        .collect();
+        let keys: Vec<(String, String, String)> =
+            sqlx::query_as(r#"SELECT "table", "from", "to" FROM pragma_foreign_key_list(?)"#)
+                .bind(&table)
+                .fetch_all(&mut *conn)
+                .await?;
+        lines.extend(keys.into_iter().map(|(to, from, col)| format!("foreign key {from} -> {to}({col})")));
+        let indexes: Vec<(String, i64)> =
+            sqlx::query_as(r#"SELECT name, "unique" FROM pragma_index_list(?) WHERE name NOT LIKE 'sqlite_autoindex_%'"#)
+                .bind(&table)
+                .fetch_all(&mut *conn)
+                .await?;
+        for (index, unique) in indexes {
+            let columns: Vec<String> = sqlx::query_scalar("SELECT coalesce(name, '') FROM pragma_index_info(?) ORDER BY seqno")
+                .bind(&index)
+                .fetch_all(&mut *conn)
+                .await?;
+            lines.push(format!("index {index} unique={unique} ({})", columns.join(",")));
+        }
+        lines.sort();
+        out.insert(table, lines);
+    }
+    Ok(out)
+}
+
+/// Refuse a ledger whose shape differs from what this program's migrations
+/// make (for example a version number another branch used for other
+/// tables).
+async fn check_shape(db: &SqlitePool) -> Result<()> {
+    let expected = {
+        let memory = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().in_memory(true).foreign_keys(true))
+            .await?;
+        crate::migrate::migrate_steps(&memory, SCHEMA.migrations).await?;
+        let expected = shape(&memory).await;
+        memory.close().await;
+        expected?
+    };
+    let mut found = shape(db).await?;
+    found.remove("schema_migrations");
+    let mut expected = expected;
+    expected.remove("schema_migrations");
+    if found != expected {
+        let mut differences = Vec::new();
+        for table in expected.keys().chain(found.keys()).collect::<std::collections::BTreeSet<_>>() {
+            match (expected.get(table), found.get(table)) {
+                (Some(_), None) => differences.push(format!("{table} is missing")),
+                (None, Some(_)) => differences.push(format!("{table} is not part of this program's schema")),
+                (Some(a), Some(b)) if a != b => differences.push(format!("{table}: expected {a:?}, found {b:?}")),
+                _ => {}
+            }
+        }
+        bail!("the list's schema differs from this program's: {}", differences.join("; "));
+    }
+    Ok(())
 }
 
 fn timestamp() -> String {
@@ -449,12 +560,29 @@ pub struct UnknownCategory(pub String);
 /// True when `error` is the ledger refusing the request itself, as opposed
 /// to a busy database, a missing file or another failure of the machine.
 pub fn is_refusal(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<Refused>()
-            || cause.is::<UnknownCategory>()
+    refusal_kind(error).is_some()
+}
+
+/// What kind of refusal `error` is: `unknown_category` (the add waits for
+/// the category), `operation_reused`, `given_up`, or `rules` (any other
+/// rule of the list). `None` for a failure of the machine.
+pub fn refusal_kind(error: &anyhow::Error) -> Option<&'static str> {
+    error.chain().find_map(|cause| {
+        if cause.is::<UnknownCategory>() {
+            Some("unknown_category")
+        } else if cause.is::<ops::OperationReused>() {
+            Some("operation_reused")
+        } else if cause.is::<ops::OperationGivenUp>() {
+            Some("given_up")
+        } else if cause.is::<Refused>()
             || cause.is::<FilingConflict>()
             || cause.is::<Conflict>()
             || matches!(cause.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound))
+        {
+            Some("rules")
+        } else {
+            None
+        }
     })
 }
 
@@ -511,18 +639,31 @@ fn date(value: Option<&str>) -> Result<Option<String>> {
 }
 
 pub async fn add_category(db: &SqlitePool, name: &str) -> Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    add_category_in(&mut tx, name).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn add_category_in(conn: &mut SqliteConnection, name: &str) -> Result<()> {
     required(name, "category", 80)?;
-    ensure!(name.trim() == name, "trim the category name");
+    if name.trim() != name {
+        return Err(Refused("trim the category name".into()).into());
+    }
     sqlx::query("INSERT OR IGNORE INTO categories(name) VALUES (?)")
         .bind(name)
-        .execute(db)
+        .execute(conn)
         .await?;
     Ok(())
 }
 
 pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
+    listing_in(&mut *db.acquire().await?, history).await
+}
+
+pub(crate) async fn listing_in(conn: &mut SqliteConnection, history: bool) -> Result<Listing> {
     let categories = sqlx::query_scalar("SELECT name FROM categories ORDER BY name COLLATE NOCASE")
-        .fetch_all(db)
+        .fetch_all(&mut *conn)
         .await?;
     let mut items: Vec<Item> = sqlx::query_as(
         "SELECT * FROM attention_items
@@ -530,16 +671,16 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
         ORDER BY created_at DESC, id",
     )
     .bind(history)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    let calendars = series::calendars(db).await?;
+    let calendars = series::calendars(&mut *conn).await?;
     for item in &mut items {
         if let (Some(series), Some(AttentionDate::Day(day))) = (
             &item.series_id,
             item.due_at.as_deref().and_then(AttentionDate::parse),
         ) {
             if let Some(names) = calendars.get(series).filter(|names| !names.is_empty()) {
-                item.holiday = holidays::note(db, names, day).await?;
+                item.holiday = holidays::note(&mut *conn, names, day).await?;
             }
         }
         if let Some(record) = &item.source_record {
@@ -558,6 +699,10 @@ pub struct AttentionHistory {
     #[ts(type = "unknown")]
     pub original: Option<Value>,
     pub events: Vec<AttentionEvent>,
+    /// With the list on the homelab: where this history was read from.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<remote::Origin>,
 }
 
 #[derive(Serialize, Deserialize, ts_rs::TS)]
@@ -571,10 +716,14 @@ pub struct AttentionEvent {
 }
 
 pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
+    history_in(&mut *db.acquire().await?, id).await
+}
+
+pub(crate) async fn history_in(conn: &mut SqliteConnection, id: &str) -> Result<AttentionHistory> {
     let original: Option<String> =
         sqlx::query_scalar("SELECT source_record FROM attention_items WHERE id=?")
             .bind(id)
-            .fetch_one(db)
+            .fetch_one(&mut *conn)
             .await
             .context("task not found")?;
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -582,7 +731,7 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
          WHERE item_id=? ORDER BY occurred_at,id",
     )
     .bind(id)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let events = rows
         .into_iter()
@@ -598,6 +747,7 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
     Ok(AttentionHistory {
         original: original.as_deref().map(serde_json::from_str).transpose()?,
         events,
+        origin: None,
     })
 }
 
@@ -611,12 +761,15 @@ async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Re
 
 const TITLE_MAX_BYTES: usize = 300;
 
-/// An add without a source key joins an open task with the same source and
-/// the same details whose add was requested within this time before or
-/// after it (a rolling window, so two requests a few seconds apart always
-/// match, whatever the hour). It catches an add repeated by hand after its
-/// answer was lost. Two tasks with the same details within this time need
-/// different text or a source key.
+/// On the homelab, an add without a source key joins the task whose
+/// original filing (as recorded when it was filed, whatever was edited or
+/// completed since) has the same source and details and whose add was
+/// requested within this time before or after it (a rolling window, so two
+/// requests a few seconds apart always match, whatever the hour). It
+/// catches an add repeated by hand after its answer was lost. Two tasks
+/// with the same details within this time need different text or a source
+/// key. The same request sent twice is recognised by its operation id
+/// (`ops`), not by this window. Local mode (`add`) does not join.
 pub const REPEAT_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
 /// The checked fields of an add, before any database work.
@@ -653,53 +806,81 @@ fn micros(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+/// File a task in local mode: no operation id, no repeat window (each call
+/// files its own task, as before the homelab list).
 pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
-    add_with(db, input, None, Utc::now()).await
+    let value = ops::run(db, None, async |conn| {
+        Ok(serde_json::to_value(add_in(conn, input, Utc::now(), None, false).await?)?)
+    })
+    .await?;
+    Ok(serde_json::from_value(value)?)
 }
 
-/// File a task. `change_id`, when given, is recorded with the task in the
-/// same transaction; the same id given again returns that task and changes
-/// nothing. `requested_at` is when the add was requested (for an add kept
-/// on another machine, that machine's time when it was kept); it places the
-/// add in the [`REPEAT_WINDOW`].
+/// The content of an add that identifies it with its operation id: the
+/// input and the time it was requested. An add over SSH and the pending
+/// file of the same add give the same content.
+pub fn add_payload(input: &NewItem, requested_at: DateTime<Utc>) -> Value {
+    serde_json::json!({"input": input, "requested_at": micros(requested_at)})
+}
+
+/// File a task on the homelab. `op_id`, when given, is the operation id:
+/// it is recorded with the task in the same transaction, the same id with
+/// the same content returns the stored task and changes nothing, and the
+/// same id with other content is refused (`ops`). `requested_at` is when
+/// the add was requested (for an add kept on another machine, that
+/// machine's time when it was kept); it places the add in the
+/// [`REPEAT_WINDOW`].
 pub async fn add_with(
     db: &SqlitePool,
     input: NewItem,
-    change_id: Option<&str>,
+    op_id: Option<&str>,
     requested_at: DateTime<Utc>,
 ) -> Result<Item> {
+    let payload = add_payload(&input, requested_at);
+    let op = op_id.map(|id| ops::Op { id, command: "add", payload: &payload, requested_at });
+    let value = ops::run(db, op, async |conn| {
+        Ok(serde_json::to_value(add_in(conn, input, requested_at, op_id, true).await?)?)
+    })
+    .await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// The original filing of the task `id`, as its `created` event recorded it.
+async fn original_filing(conn: &mut SqliteConnection, id: &str) -> Result<Option<Value>> {
+    let detail: Option<String> = sqlx::query_scalar(
+        "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(detail.as_deref().map(serde_json::from_str::<Value>).transpose()?.and_then(|d| d.get("filing").cloned()))
+}
+
+/// File a task inside the caller's transaction. With `join_repeats`, an
+/// unkeyed add whose original filing matches a task requested within the
+/// [`REPEAT_WINDOW`] returns that task.
+pub(crate) async fn add_in(
+    conn: &mut SqliteConnection,
+    input: NewItem,
+    requested_at: DateTime<Utc>,
+    op_id: Option<&str>,
+    join_repeats: bool,
+) -> Result<Item> {
     let CheckedNew { input, due_at, planned_at, urgent } = check_new(input)?;
-    if let Some(change) = change_id {
-        required(change, "change id", 100)?;
-    }
     let now = timestamp();
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(change) = change_id {
-        let applied: Option<String> =
-            sqlx::query_scalar("SELECT item_id FROM applied_changes WHERE change_id = ?")
-                .bind(change)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some(item_id) = applied {
-            let item = sqlx::query_as::<_, Item>("SELECT * FROM attention_items WHERE id = ?")
-                .bind(item_id)
-                .fetch_one(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            return Ok(item);
-        }
-    }
-    let category = canonical_category(&mut tx, &input.category).await?;
+    let tx = conn;
+    let category = canonical_category(&mut *tx, &input.category).await?;
     let filing = serde_json::json!({
         "title": input.title.trim(), "category": category, "description": input.description,
         "source_url": input.source_url, "due_at": due_at, "planned_at": planned_at, "urgent": urgent,
     });
     let repeated = match input.source_key {
         Some(_) => None,
+        None if !join_repeats => None,
         None => {
             let candidates: Vec<Item> = sqlx::query_as(
                 "SELECT * FROM attention_items
-                 WHERE source = ? AND source_key IS NULL AND status = 'open'
+                 WHERE source = ? AND source_key IS NULL
                    AND requested_at IS NOT NULL AND requested_at >= ? AND requested_at <= ?
                  ORDER BY requested_at DESC, id",
             )
@@ -708,15 +889,14 @@ pub async fn add_with(
             .bind(micros(requested_at + REPEAT_WINDOW))
             .fetch_all(&mut *tx)
             .await?;
-            candidates.into_iter().find(|prior| {
-                prior.title == input.title.trim()
-                    && prior.category == category
-                    && prior.description == input.description
-                    && prior.source_url == input.source_url
-                    && prior.due_at == due_at
-                    && prior.planned_at == planned_at
-                    && (prior.priority == "urgent") == urgent
-            })
+            let mut found = None;
+            for prior in candidates {
+                if original_filing(&mut *tx, &prior.id).await?.as_ref() == Some(&filing) {
+                    found = Some(prior);
+                    break;
+                }
+            }
+            found
         }
     };
     let item = if let Some(prior) = repeated {
@@ -736,8 +916,8 @@ pub async fn add_with(
         match item {
             Some(item) => {
                 let mut detail = serde_json::json!({"filing": filing});
-                if let Some(change) = change_id {
-                    detail["change_id"] = Value::from(change);
+                if let Some(op) = op_id {
+                    detail["op_id"] = Value::from(op);
                 }
                 sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, ?)")
                     .bind(uuid::Uuid::new_v4().to_string())
@@ -794,15 +974,6 @@ pub async fn add_with(
             }
         }
     };
-    if let Some(change) = change_id {
-        sqlx::query("INSERT INTO applied_changes(change_id, item_id, applied_at) VALUES (?,?,?)")
-            .bind(change)
-            .bind(&item.id)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
     Ok(item)
 }
 
@@ -822,6 +993,20 @@ pub async fn edit(
     actor: &str,
 ) -> Result<Item> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let item = edit_in(&mut tx, id, input, fields, actor).await?;
+    tx.commit().await?;
+    Ok(item)
+}
+
+/// [`edit`] inside the caller's transaction.
+pub(crate) async fn edit_in(
+    conn: &mut SqliteConnection,
+    id: &str,
+    input: Edit,
+    fields: &Value,
+    actor: &str,
+) -> Result<Item> {
+    let tx = conn;
     let previous: Item = sqlx::query_as("SELECT * FROM attention_items WHERE id=?")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -975,7 +1160,6 @@ pub async fn edit(
         .bind(detail.to_string())
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     Ok(item)
 }
 
@@ -986,9 +1170,17 @@ fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
-    required(&input.source, "source", 120)?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let category = canonical_category(&mut tx, &input.category).await?;
+    let value = import_in(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+/// [`import`] inside the caller's transaction.
+pub(crate) async fn import_in(conn: &mut SqliteConnection, input: Import) -> Result<Value> {
+    required(&input.source, "source", 120)?;
+    let tx = conn;
+    let category = canonical_category(&mut *tx, &input.category).await?;
     let mut task_ids = std::collections::HashSet::new();
     let mut event_ids = std::collections::HashSet::new();
     for row in &input.tasks {
@@ -1064,7 +1256,6 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
             );
         }
     }
-    tx.commit().await?;
     Ok(serde_json::json!({"tasks":task_ids.len(),"events":event_ids.len()}))
 }
 

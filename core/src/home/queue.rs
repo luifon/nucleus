@@ -277,6 +277,7 @@ mod tests {
                     detail: serde_json::json!({"source_date": occurred_at}),
                 })
                 .collect(),
+                origin: None,
             },
             chrono_tz::America::Los_Angeles,
         );

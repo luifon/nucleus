@@ -14,7 +14,7 @@ use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 /// Occurrences one materialization pass may file per series. A schedule
 /// that has been off for years stops here instead of filing thousands.
@@ -200,7 +200,7 @@ struct Checked {
     holiday_calendars: Vec<String>,
 }
 
-async fn check(db: &SqlitePool, mut value: Checked, starts_on: NaiveDate, zone: Tz) -> Result<Checked> {
+async fn check(db: &mut SqliteConnection, mut value: Checked, starts_on: NaiveDate, zone: Tz) -> Result<Checked> {
     required(&value.title, "title", 300)?;
     value.title = value.title.trim().to_owned();
     if let Some(text) = &value.description {
@@ -208,7 +208,7 @@ async fn check(db: &SqlitePool, mut value: Checked, starts_on: NaiveDate, zone: 
     }
     let known: Option<String> = sqlx::query_scalar("SELECT name FROM categories WHERE name=?")
         .bind(&value.category)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?;
     value.category = known.with_context(|| {
         format!("unknown category {:?}; add it with `needs-me category-add`", value.category)
@@ -245,7 +245,7 @@ async fn check(db: &SqlitePool, mut value: Checked, starts_on: NaiveDate, zone: 
     }
     for (i, calendar) in value.holiday_calendars.iter().enumerate() {
         ensure!(
-            holidays::known_calendar(db, calendar).await?,
+            holidays::known_calendar(&mut *db, calendar).await?,
             "unknown holiday calendar {calendar:?}; built-in ones are {:?}",
             holidays::BUILT_IN
         );
@@ -255,7 +255,7 @@ async fn check(db: &SqlitePool, mut value: Checked, starts_on: NaiveDate, zone: 
 }
 
 async fn record(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SqliteConnection,
     series: &str,
     kind: &str,
     now: &str,
@@ -267,21 +267,26 @@ async fn record(
         .bind(kind)
         .bind(now)
         .bind(detail.to_string())
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }
 
-async fn fetch(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Series> {
+async fn fetch(tx: &mut SqliteConnection, id: &str) -> Result<Series> {
     let row: Row = sqlx::query_as("SELECT * FROM attention_series WHERE id=?")
         .bind(id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?
         .context("series not found")?;
     row.try_into()
 }
 
 pub async fn list(db: &SqlitePool) -> Result<Vec<Series>> {
+    list_in(&mut *db.acquire().await?).await
+}
+
+/// [`list`] on one connection (inside the caller's read transaction).
+pub(crate) async fn list_in(db: &mut SqliteConnection) -> Result<Vec<Series>> {
     let rows: Vec<Row> =
         sqlx::query_as("SELECT * FROM attention_series ORDER BY active DESC, title, id")
             .fetch_all(db)
@@ -290,13 +295,21 @@ pub async fn list(db: &SqlitePool) -> Result<Vec<Series>> {
 }
 
 pub async fn add(db: &SqlitePool, input: NewSeries, now: DateTime<Utc>, zone: Tz) -> Result<Series> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let series = add_in(&mut tx, input, now, zone).await?;
+    tx.commit().await?;
+    Ok(series)
+}
+
+/// [`add`] inside the caller's transaction.
+pub(crate) async fn add_in(tx: &mut SqliteConnection, input: NewSeries, now: DateTime<Utc>, zone: Tz) -> Result<Series> {
     let today = now.with_timezone(&zone).date_naive();
     let starts_on = match &input.starts_on {
         Some(day) => civil_day(day, "starts_on")?,
         None => today,
     };
     let value = check(
-        db,
+        &mut *tx,
         Checked {
             category: input.category,
             title: input.title,
@@ -313,7 +326,6 @@ pub async fn add(db: &SqlitePool, input: NewSeries, now: DateTime<Utc>, zone: Tz
     .await?;
     let id = uuid::Uuid::new_v4().to_string();
     let stamp = timestamp();
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO attention_series
          (id,category,title,description,parts,rrule,reminder_id,lead_days,holiday_calendars,
@@ -334,9 +346,8 @@ pub async fn add(db: &SqlitePool, input: NewSeries, now: DateTime<Utc>, zone: Tz
     .bind(&stamp)
     .execute(&mut *tx)
     .await?;
-    let series = fetch(&mut tx, &id).await?;
-    record(&mut tx, &id, "created", &stamp, serde_json::to_value(&series)?).await?;
-    tx.commit().await?;
+    let series = fetch(&mut *tx, &id).await?;
+    record(&mut *tx, &id, "created", &stamp, serde_json::to_value(&series)?).await?;
     Ok(series)
 }
 
@@ -350,17 +361,29 @@ pub async fn edit(
     now: DateTime<Utc>,
     zone: Tz,
 ) -> Result<Series> {
-    let previous = {
-        let mut tx = db.begin().await?;
-        fetch(&mut tx, id).await?
-    };
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let series = edit_in(&mut tx, id, input, fields, now, zone).await?;
+    tx.commit().await?;
+    Ok(series)
+}
+
+/// [`edit`] inside the caller's transaction.
+pub(crate) async fn edit_in(
+    tx: &mut SqliteConnection,
+    id: &str,
+    input: SeriesEdit,
+    fields: &Value,
+    now: DateTime<Utc>,
+    zone: Tz,
+) -> Result<Series> {
+    let previous = fetch(&mut *tx, id).await?;
     if previous.updated_at != input.expected_updated_at {
         return Err(super::Conflict.into());
     }
     let present = |key: &str| fields.get(key).is_some();
     let starts_on = civil_day(&previous.starts_on, "starts_on")?;
     let value = check(
-        db,
+        &mut *tx,
         Checked {
             category: input.category.unwrap_or(previous.category.clone()),
             title: input.title.unwrap_or(previous.title.clone()),
@@ -378,7 +401,6 @@ pub async fn edit(
     let active = input.active.unwrap_or(previous.active);
     let through = cursor_after_edit(&previous, &value, active, now.with_timezone(&zone).date_naive())?;
     let stamp = timestamp();
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let changed = sqlx::query(
         "UPDATE attention_series SET category=?,title=?,description=?,parts=?,rrule=?,reminder_id=?,
          lead_days=?,holiday_calendars=?,active=?,materialized_through=?,updated_at=?
@@ -403,10 +425,8 @@ pub async fn edit(
     if changed == 0 {
         return Err(super::Conflict.into());
     }
-    record(&mut tx, id, "updated", &stamp, fields.clone()).await?;
-    let series = fetch(&mut tx, id).await?;
-    tx.commit().await?;
-    Ok(series)
+    record(&mut *tx, id, "updated", &stamp, fields.clone()).await?;
+    fetch(&mut *tx, id).await
 }
 
 /// The cursor after an edit. A changed rule, lead time or trigger moves it
@@ -439,7 +459,7 @@ fn cursor_after_edit(
 }
 
 async fn file(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SqliteConnection,
     series: &Series,
     day: NaiveDate,
     due: Option<NaiveDate>,
@@ -475,7 +495,7 @@ async fn file(
         .bind(stamp)
         .bind(stamp)
         .bind(&series.id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(item) = item {
             sqlx::query("INSERT INTO attention_events VALUES (?,?,'created',?,?)")
@@ -490,7 +510,7 @@ async fn file(
                     })
                     .to_string(),
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
             filed.push(item);
         }
@@ -538,6 +558,7 @@ async fn materialize_one(db: &SqlitePool, id: &str, today: NaiveDate, zone: Tz) 
     {
         let stamp = timestamp();
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        super::handover::refuse_if_handed_over(&mut tx).await?;
         let series = fetch(&mut tx, id).await?;
         let (Some(rule), true) = (&series.rrule, series.active) else {
             return Ok(filed);
@@ -579,34 +600,39 @@ async fn materialize_one(db: &SqlitePool, id: &str, today: NaiveDate, zone: Tz) 
 /// `slot` is the local day of the fire's scheduled time, so a retried
 /// fire of the same slot files nothing new.
 pub async fn reminder_fired(db: &SqlitePool, reminder_id: i64, slot: NaiveDate) -> Result<Vec<Item>> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let filed = reminder_fired_in(&mut tx, reminder_id, slot).await?;
+    tx.commit().await?;
+    Ok(filed)
+}
+
+/// [`reminder_fired`] inside the caller's transaction: every series of the
+/// reminder in one transaction.
+pub(crate) async fn reminder_fired_in(tx: &mut SqliteConnection, reminder_id: i64, slot: NaiveDate) -> Result<Vec<Item>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM attention_series WHERE active AND reminder_id=? ORDER BY id",
     )
     .bind(reminder_id)
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await?;
     let mut filed = Vec::new();
+    let stamp = timestamp();
     for id in ids {
-        let stamp = timestamp();
-        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        let series = fetch(&mut tx, &id).await?;
-        if series.active && series.reminder_id == Some(reminder_id) {
-            filed.extend(file(&mut tx, &series, slot, None, &stamp).await?);
-            sqlx::query(
-                "UPDATE attention_series SET materialized_through=max(coalesce(materialized_through,''),?) WHERE id=?",
-            )
-            .bind(slot.to_string())
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
+        let series = fetch(&mut *tx, &id).await?;
+        filed.extend(file(&mut *tx, &series, slot, None, &stamp).await?);
+        sqlx::query(
+            "UPDATE attention_series SET materialized_through=max(coalesce(materialized_through,''),?) WHERE id=?",
+        )
+        .bind(slot.to_string())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     }
     Ok(filed)
 }
 
 /// Holiday calendars of each series, for the listing's notes.
-pub(super) async fn calendars(db: &SqlitePool) -> Result<std::collections::HashMap<String, Vec<String>>> {
+pub(super) async fn calendars(db: &mut SqliteConnection) -> Result<std::collections::HashMap<String, Vec<String>>> {
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT id,holiday_calendars FROM attention_series")
             .fetch_all(db)

@@ -148,7 +148,7 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     give_mode(dir, 0o700)
 }
 
-fn give_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn give_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -159,6 +159,21 @@ fn give_mode(path: &Path, mode: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Clear the group and other permission bits of a file that arrived from
+/// another machine; the owner's bits stay as they are.
+fn remove_group_and_other_access(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let current = meta.permissions().mode() & 0o777;
+            if current & 0o077 != 0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(current & 0o700));
+            }
+        }
+    }
 }
 
 /// Make a rename or delete in `dir` durable.
@@ -240,11 +255,54 @@ pub struct PendingBlock {
     pub adds: Vec<PendingEntry>,
     /// Files the homelab could not apply.
     pub failed: Vec<PendingEntry>,
+    /// Changes other than adds that the Mac sent without getting an answer,
+    /// and their outcome once the homelab answered (`unconfirmed`).
+    #[serde(default)]
+    pub changes: Vec<ChangeEntry>,
 }
 
 impl PendingBlock {
     pub fn is_empty(&self) -> bool {
-        self.adds.is_empty() && self.failed.is_empty()
+        self.adds.is_empty() && self.failed.is_empty() && self.changes.is_empty()
+    }
+}
+
+/// A change the Mac sent without getting an answer.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct ChangeEntry {
+    pub op_id: String,
+    /// The command as sent, for example `edit <task id>`.
+    pub command: String,
+    pub made_at: String,
+    /// `unconfirmed`, `applied` or `not_applied`.
+    pub outcome: String,
+    /// One sentence for the operator.
+    pub note: String,
+}
+
+impl ChangeEntry {
+    pub fn from_record(record: &super::unconfirmed::Record) -> Self {
+        let outcome = record
+            .resolution
+            .as_ref()
+            .map(|r| r.outcome.clone())
+            .filter(|o| o != "unknown")
+            .unwrap_or_else(|| "unconfirmed".into());
+        let command = record.args.join(" ");
+        let note = match outcome.as_str() {
+            "applied" => format!("The change `{command}` sent at {} was made (confirmed by the homelab).", record.made_at),
+            "not_applied" => format!(
+                "The change `{command}` sent at {} was not made (confirmed by the homelab). Do it again if it is still needed.",
+                record.made_at
+            ),
+            _ => format!(
+                "The change `{command}` sent at {} got no answer ({}). It is not known yet whether it was made; each read asks the homelab.",
+                record.made_at,
+                record.reason.as_deref().unwrap_or("no answer")
+            ),
+        };
+        Self { op_id: record.op_id.clone(), command, made_at: record.made_at.clone(), outcome, note }
     }
 }
 
@@ -309,7 +367,7 @@ pub fn block(dir: &SyncDir, applied: &std::collections::HashSet<String>) -> Resu
         if file.ends_with(REASON_SUFFIX) || file.starts_with('.') {
             continue;
         }
-        let reason = std::fs::read_to_string(dir.failed().join(format!("{file}{REASON_SUFFIX}"))).ok();
+        let reason = read_reason(&dir.failed(), &file);
         let add: Option<PendingAdd> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         out.failed.push(PendingEntry {
             file,
@@ -317,10 +375,17 @@ pub fn block(dir: &SyncDir, applied: &std::collections::HashSet<String>) -> Resu
             made_at: add.as_ref().map(|a| a.made_at.clone()),
             category: add.as_ref().map(|a| a.input.category.clone()),
             title: add.map(|a| a.input.title),
-            reason: Some(reason.map(|r| r.trim().to_owned()).unwrap_or_else(|| "no reason file".into())),
+            reason: Some(reason),
         });
     }
     Ok(out)
+}
+
+/// The reason text of `failed/<file>`, or a note that it has none.
+fn read_reason(failed: &Path, file: &str) -> String {
+    std::fs::read_to_string(failed.join(format!("{file}{REASON_SUFFIX}")))
+        .map(|r| r.trim().to_owned())
+        .unwrap_or_else(|_| "no reason file".into())
 }
 
 /// The change ids of the adds in `pending/` (for the homelab to say which
@@ -335,17 +400,35 @@ pub fn pending_ids(dir: &SyncDir) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The ids among `ids` that the ledger has applied.
-pub async fn applied_among(db: &SqlitePool, ids: &[String]) -> Result<Vec<String>> {
-    let mut found = Vec::new();
-    for id in ids {
-        let hit: Option<String> = sqlx::query_scalar("SELECT change_id FROM applied_changes WHERE change_id = ?")
-            .bind(id)
-            .fetch_optional(db)
-            .await?;
-        found.extend(hit);
+/// Mac: move the kept `add` to `failed/` with `reason` (the homelab
+/// refused it for good). Returns the name in `failed/`.
+pub fn fail_kept(dir: &SyncDir, add: &PendingAdd, reason: &str) -> Result<String> {
+    move_to_failed(dir, &add.file_name()?, reason)
+}
+
+/// Mac: the add kept in `failed/<file>`, for `refile`.
+pub fn read_failed(dir: &SyncDir, file: &str) -> Result<PendingAdd> {
+    anyhow::ensure!(
+        !file.is_empty() && !file.contains('/') && !file.starts_with('.') && file.ends_with(SUFFIX),
+        "name a .json file of {}",
+        dir.failed().display()
+    );
+    let bytes = std::fs::read(dir.failed().join(file)).with_context(|| format!("reading {}", dir.failed().join(file).display()))?;
+    let add: PendingAdd = serde_json::from_slice(&bytes).context("the file is not a pending add; file the task again by hand")?;
+    Ok(add)
+}
+
+/// Mac: delete `failed/<file>` and its reason file after the add was filed
+/// again.
+pub fn forget_failed(dir: &SyncDir, file: &str) -> Result<()> {
+    for name in [file.to_owned(), format!("{file}{REASON_SUFFIX}")] {
+        match std::fs::remove_file(dir.failed().join(&name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("deleting {name}")),
+        }
     }
-    Ok(found)
+    sync_dir(&dir.failed())
 }
 
 // ── the homelab pass ────────────────────────────────────────────────────
@@ -460,16 +543,29 @@ pub async fn ack(db: &SqlitePool, id: &str, now: DateTime<Utc>) -> Result<bool> 
     Ok(done.rows_affected() == 1)
 }
 
+/// The longest file name the program writes into `failed/`, reason file
+/// included (file systems allow 255 bytes; the rest is margin).
+const MAX_FAILED_NAME: usize = 240;
+
 /// A free name in `failed/` for `name`: the name itself, else
-/// `<stem>.<n>.json`. Existing files are never replaced.
+/// `<stem>.<n>.json`. A name too long to carry a reason file next to it
+/// becomes `failed-<UTC time>-<uuid>.json`; the reason file then names the
+/// original file. Existing files are never replaced.
 fn free_name(failed: &Path, name: &str) -> String {
+    let fits = |candidate: &str| candidate.len() + REASON_SUFFIX.len() <= MAX_FAILED_NAME;
     let stem = name.strip_suffix(SUFFIX).unwrap_or(name);
+    let generated = || {
+        format!("failed-{}-{}{SUFFIX}", Utc::now().format("%Y%m%dT%H%M%S%6fZ"), uuid::Uuid::new_v4())
+    };
     std::iter::once(name.to_owned())
         .chain((1..).map(|n| format!("{stem}.{n}{SUFFIX}")))
+        .take(1000)
         .find(|candidate| {
-            !failed.join(candidate).exists() && !failed.join(format!("{candidate}{REASON_SUFFIX}")).exists()
+            fits(candidate)
+                && !failed.join(candidate).exists()
+                && !failed.join(format!("{candidate}{REASON_SUFFIX}")).exists()
         })
-        .expect("an unbounded sequence has a free name")
+        .unwrap_or_else(generated)
 }
 
 /// Move `pending/<name>` to `failed/` with a reason file. The file is moved
@@ -480,11 +576,12 @@ fn move_to_failed(dir: &SyncDir, name: &str, reason: &str) -> Result<String> {
     let failed = dir.failed();
     private_dir(&failed)?;
     let source = dir.pending().join(name);
+    let mut attempts = 0;
     let target_name = loop {
         let candidate = free_name(&failed, name);
         match std::fs::hard_link(&source, failed.join(&candidate)) {
             Ok(()) => break candidate,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 100 => attempts += 1,
             Err(e) => return Err(e).with_context(|| format!("moving {name} to failed/")),
         }
     };
@@ -497,16 +594,22 @@ fn move_to_failed(dir: &SyncDir, name: &str, reason: &str) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let text = if target_name == name { format!("{reason}\n") } else { format!("{reason}\noriginal file name: {name}\n") };
     match options.open(failed.join(format!("{target_name}{REASON_SUFFIX}"))) {
         Ok(mut file) => {
-            file.write_all(format!("{reason}\n").as_bytes())?;
+            file.write_all(text.as_bytes())?;
             file.sync_all()?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     sync_dir(&failed)?;
-    std::fs::remove_file(&source).with_context(|| format!("deleting {name} after moving it"))?;
+    match std::fs::remove_file(&source) {
+        Ok(()) => {}
+        // Syncthing removed it in the meantime; the copy in failed/ stays.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("deleting {name} after moving it")),
+    }
     sync_dir(&dir.pending())?;
     Ok(target_name)
 }
@@ -544,62 +647,17 @@ async fn fail(
 ///   the move and the record is completed by the next).
 pub async fn apply_pass(db: &SqlitePool, dir: &SyncDir, now: DateTime<Utc>, settings: &Settings) -> Result<PassReport> {
     let mut report = PassReport::default();
+    // The folders hold the operator's tasks: private also when Syncthing
+    // or a person created them with other modes.
+    if dir.pending().is_dir() {
+        private_dir(&dir.pending())?;
+    }
     for (name, path) in files(&dir.pending())? {
-        let kind = classify(&name);
-        let name = name.to_string_lossy().into_owned();
-        let (at, change_id) = match kind {
-            Kind::Other => continue,
-            Kind::ConflictCopy => {
-                fail(db, dir, &name, "a Syncthing conflict copy; it is never applied. Compare it with the list and add the task again if it is missing.".into(), &mut report, now).await?;
-                continue;
-            }
-            Kind::Add { at, change_id } => (at, change_id),
-        };
-        let add = match read_add(&path, &change_id, at) {
-            Ok(add) => add,
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
-                // Gone or unreadable for now: try again on the next pass.
-                report.waiting.push((name, format!("{e:#}")));
-                continue;
-            }
-            Err(e) => {
-                fail(db, dir, &name, format!("the file is not a valid pending add: {e:#}"), &mut report, now).await?;
-                continue;
-            }
-        };
-        let (seen, reported) = first_seen(db, &name, now).await?;
-        let made_at = add.made_at()?;
-        match add_with(db, add.input.clone(), Some(&add.change_id), made_at).await {
-            Ok(_) => {
-                std::fs::remove_file(&path).with_context(|| format!("deleting the applied file {name}"))?;
-                sync_dir(&dir.pending())?;
-                seen_done(db, &name).await;
-                report.applied.push(name);
-                continue;
-            }
-            Err(e) if e.chain().any(|c| c.is::<UnknownCategory>()) && now - seen < settings.category_wait => {
-                report.waiting.push((name.clone(), format!("{e:#}")));
-            }
-            Err(e) if e.chain().any(|c| c.is::<UnknownCategory>()) => {
-                let hours = settings.category_wait.num_hours();
-                fail(db, dir, &name, format!("{e:#}; the homelab did not get that category within {hours} hours"), &mut report, now).await?;
-                continue;
-            }
-            Err(e) if is_refusal(&e) => {
-                fail(db, dir, &name, format!("{e:#}"), &mut report, now).await?;
-                continue;
-            }
-            Err(e) => {
-                report.waiting.push((name.clone(), format!("{e:#}")));
-            }
-        }
-        if !reported && now - seen >= WAITING_REPORT_AFTER {
-            let why = report.waiting.last().map(|w| w.1.clone()).unwrap_or_default();
-            let detail = json!({"file": name, "first_seen_at": stamp(seen), "reason": why});
-            if record_problem(db, "pending-waiting", &name, detail, now).await? {
-                report.problems += 1;
-            }
-            sqlx::query("UPDATE pending_seen SET reported = 1 WHERE name = ?").bind(&name).execute(db).await?;
+        let display = name.to_string_lossy().into_owned();
+        // One file's error never stops the pass: it is reported and the
+        // file waits for the next pass.
+        if let Err(e) = apply_file(db, dir, &name, &path, now, settings, &mut report).await {
+            report.waiting.push((display, format!("{e:#}")));
         }
     }
     for (name, _) in files(&dir.failed())? {
@@ -607,12 +665,106 @@ pub async fn apply_pass(db: &SqlitePool, dir: &SyncDir, now: DateTime<Utc>, sett
         if file.ends_with(REASON_SUFFIX) || file.starts_with('.') {
             continue;
         }
-        let reason = std::fs::read_to_string(dir.failed().join(format!("{file}{REASON_SUFFIX}")))
-            .map(|r| r.trim().to_owned())
-            .unwrap_or_else(|_| "no reason file".into());
+        let reason = read_reason(&dir.failed(), file);
         if record_problem(db, "failed-file", file, json!({"file": file, "reason": reason}), now).await? {
             report.problems += 1;
         }
     }
     Ok(report)
+}
+
+/// Report a file that waited [`WAITING_REPORT_AFTER`] or longer since the
+/// homelab first saw it, once, also when it is applied in the same pass.
+async fn report_wait(
+    db: &SqlitePool,
+    name: &str,
+    seen: DateTime<Utc>,
+    reported: bool,
+    why: &str,
+    now: DateTime<Utc>,
+    report: &mut PassReport,
+) -> Result<()> {
+    if reported || now - seen < WAITING_REPORT_AFTER {
+        return Ok(());
+    }
+    let detail = json!({"file": name, "first_seen_at": stamp(seen), "reason": why});
+    if record_problem(db, "pending-waiting", name, detail, now).await? {
+        report.problems += 1;
+    }
+    sqlx::query("UPDATE pending_seen SET reported = 1 WHERE name = ?").bind(name).execute(db).await?;
+    Ok(())
+}
+
+async fn apply_file(
+    db: &SqlitePool,
+    dir: &SyncDir,
+    name: &OsStr,
+    path: &Path,
+    now: DateTime<Utc>,
+    settings: &Settings,
+    report: &mut PassReport,
+) -> Result<()> {
+    let kind = classify(name);
+    let name = name.to_string_lossy().into_owned();
+    let (at, change_id) = match kind {
+        Kind::Other => return Ok(()),
+        Kind::ConflictCopy => {
+            return fail(db, dir, &name, "a Syncthing conflict copy; it is never applied. Compare it with the list and add the task again if it is missing.".into(), report, now).await;
+        }
+        Kind::Add { at, change_id } => (at, change_id),
+    };
+    // Recorded before the file is read, so a file that cannot be read is
+    // reported after the wait too.
+    let (seen, reported) = first_seen(db, &name, now).await?;
+    remove_group_and_other_access(path);
+    let add = match read_add(path, &change_id, at) {
+        Ok(add) => add,
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {
+            // Gone since the folder was listed (Syncthing removed it).
+            seen_done(db, &name).await;
+            return Ok(());
+        }
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
+            // Unreadable for now: try again on the next pass.
+            let why = format!("{e:#}");
+            report_wait(db, &name, seen, reported, &why, now, report).await?;
+            report.waiting.push((name, why));
+            return Ok(());
+        }
+        Err(e) => {
+            return fail(db, dir, &name, format!("the file is not a valid pending add: {e:#}"), report, now).await;
+        }
+    };
+    let made_at = add.made_at()?;
+    match add_with(db, add.input.clone(), Some(&add.change_id), made_at).await {
+        Ok(_) => {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("deleting the applied file {name}")),
+            }
+            sync_dir(&dir.pending())?;
+            report_wait(db, &name, seen, reported, "applied late", now, report).await?;
+            seen_done(db, &name).await;
+            report.applied.push(name);
+        }
+        Err(e) if e.chain().any(|c| c.is::<UnknownCategory>()) && now - seen < settings.category_wait => {
+            let why = format!("{e:#}");
+            report_wait(db, &name, seen, reported, &why, now, report).await?;
+            report.waiting.push((name, why));
+        }
+        Err(e) if e.chain().any(|c| c.is::<UnknownCategory>()) => {
+            let hours = settings.category_wait.num_hours();
+            fail(db, dir, &name, format!("{e:#}; the homelab did not get that category within {hours} hours"), report, now).await?;
+        }
+        Err(e) if is_refusal(&e) => {
+            fail(db, dir, &name, format!("{e:#}"), report, now).await?;
+        }
+        Err(e) => {
+            let why = format!("{e:#}");
+            report_wait(db, &name, seen, reported, &why, now, report).await?;
+            report.waiting.push((name, why));
+        }
+    }
+    Ok(())
 }

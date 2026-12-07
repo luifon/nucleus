@@ -1,6 +1,6 @@
 //! sqlx pool helpers. Each binary owns its own SQLite file under `nucleus/memory/`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::path::Path;
 
@@ -42,19 +42,39 @@ fn gated(path: &Path) -> SqlitePoolOptions {
 /// default is fail-fast on a held write lock — 5s of retry absorbs any
 /// realistic cross-process contention at this scale (ADR-020).
 pub async fn open(path: &Path) -> Result<SqlitePool> {
-    open_with_permissions(path, false).await
+    open_with_permissions(path, false, true).await
 }
 
 pub(crate) async fn open_private(path: &Path) -> Result<SqlitePool> {
-    open_with_permissions(path, true).await
+    open_with_permissions(path, true, true).await
 }
 
-async fn open_with_permissions(path: &Path, private: bool) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// [`open_private`] of a database that must exist: neither the file nor its
+/// folder is created, so a file removed after a check is an error, not a
+/// new empty database.
+pub(crate) async fn open_private_existing(path: &Path) -> Result<SqlitePool> {
+    open_with_permissions(path, true, false).await
+}
+
+async fn open_with_permissions(path: &Path, private: bool, create: bool) -> Result<SqlitePool> {
+    if create {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     admit(path).await?;
-    if private {
+    if private && !create {
+        #[cfg(unix)]
+        if crate::restore_gate::root_of_db(path).is_none() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::metadata(path).with_context(|| format!("opening {}", path.display()))?;
+            // SAFETY: geteuid has no preconditions.
+            if meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    if private && create {
         let mut file = std::fs::OpenOptions::new();
         file.write(true).create_new(true);
         #[cfg(unix)]
@@ -84,7 +104,7 @@ async fn open_with_permissions(path: &Path, private: bool) -> Result<SqlitePool>
     // so `%20` or `?` in a name selects that literal file.
     let opts = SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(true)
+        .create_if_missing(create)
         .foreign_keys(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .busy_timeout(std::time::Duration::from_secs(5));

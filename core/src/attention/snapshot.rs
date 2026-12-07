@@ -27,7 +27,7 @@ pub const LEDGER_TABLES: &[&str] = &[
     "attention_series",
     "attention_series_events",
     "holidays",
-    "applied_changes",
+    "operations",
 ];
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -60,64 +60,93 @@ fn hex(bytes: &[u8]) -> String {
 /// ordered by every column. Any SQLite error, and a missing table, is an
 /// error.
 pub async fn digest(db: &SqlitePool, tables: Option<&[&str]>) -> Result<Digest> {
-    let names: Vec<String> = match tables {
-        Some(list) => list.iter().map(|t| (*t).to_owned()).collect(),
-        None => sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-        )
-        .fetch_all(db)
-        .await?,
-    };
     let mut conn = db.acquire().await?;
     // One read transaction, so every table comes from the same state.
     sqlx::query("BEGIN").execute(&mut *conn).await?;
-    let result = async {
-        let mut out = BTreeMap::new();
-        for table in &names {
-            let columns: Vec<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
-                "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid",
-            )
-            .bind(table)
-            .fetch_all(&mut *conn)
-            .await?;
-            ensure!(!columns.is_empty(), "the table {table} is missing");
-            let list = columns.iter().map(|c| quote_ident(&c.0)).collect::<Vec<_>>().join(",");
-            let rows: Vec<String> = sqlx::query_scalar(&format!(
-                "SELECT json_array({list}) FROM {} ORDER BY {list}",
-                quote_ident(table)
-            ))
-            .fetch_all(&mut *conn)
-            .await
-            .with_context(|| format!("reading the table {table}"))?;
-            let columns: Vec<String> = columns
-                .into_iter()
-                .map(|(name, ty, notnull, default, pk)| format!("{name} {ty} {notnull} {} {pk}", default.unwrap_or_default()))
-                .collect();
-            let mut hash = Sha256::new();
-            for column in &columns {
-                hash.update(column.as_bytes());
-                hash.update(b"\n");
-            }
-            hash.update(b"--\n");
-            for row in &rows {
-                hash.update(row.as_bytes());
-                hash.update(b"\n");
-            }
-            out.insert(
-                table.clone(),
-                TableDigest { columns, rows: rows.len() as i64, sha256: hex(&hash.finalize()) },
-            );
-        }
-        Ok::<_, anyhow::Error>(out)
-    }
-    .await;
+    let result = digest_in(&mut conn, tables, None).await;
     let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-    let tables = result?;
+    result
+}
+
+/// [`digest`] on one connection, inside the caller's transaction. With
+/// `columns`, each table is read with those columns only (the columns of a
+/// reference copy), so a copy can be compared with the same rows after a
+/// migration added columns.
+pub async fn digest_in(
+    conn: &mut sqlx::SqliteConnection,
+    tables: Option<&[&str]>,
+    columns: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<Digest> {
+    let names: Vec<String> = match (tables, columns) {
+        (Some(list), _) => list.iter().map(|t| (*t).to_owned()).collect(),
+        (None, Some(reference)) => reference.keys().cloned().collect(),
+        (None, None) => sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(&mut *conn)
+        .await?,
+    };
+    let mut out = BTreeMap::new();
+    for table in &names {
+        let found: Vec<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid",
+        )
+        .bind(table)
+        .fetch_all(&mut *conn)
+        .await?;
+        ensure!(!found.is_empty(), "the table {table} is missing");
+        let found: Vec<(String, String)> = found
+            .into_iter()
+            .map(|(name, ty, notnull, default, pk)| {
+                let line = format!("{name} {ty} {notnull} {} {pk}", default.unwrap_or_default());
+                (name, line)
+            })
+            .collect();
+        let chosen: Vec<(String, String)> = match columns.and_then(|c| c.get(table)) {
+            Some(wanted) => wanted
+                .iter()
+                .map(|line| {
+                    let name = line.split(' ').next().unwrap_or_default();
+                    found
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .cloned()
+                        .with_context(|| format!("the column {table}.{name} is missing"))
+                })
+                .collect::<Result<_>>()?,
+            None => found,
+        };
+        let list = chosen.iter().map(|c| quote_ident(&c.0)).collect::<Vec<_>>().join(",");
+        let rows: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT json_array({list}) FROM {} ORDER BY {list}",
+            quote_ident(table)
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .with_context(|| format!("reading the table {table}"))?;
+        let columns: Vec<String> = match columns.and_then(|c| c.get(table)) {
+            // The reference's own column lines, so equal content gives
+            // equal digests across a migration that changed nothing else.
+            Some(wanted) => wanted.clone(),
+            None => chosen.into_iter().map(|(_, line)| line).collect(),
+        };
+        let mut hash = Sha256::new();
+        for column in &columns {
+            hash.update(column.as_bytes());
+            hash.update(b"\n");
+        }
+        hash.update(b"--\n");
+        for row in &rows {
+            hash.update(row.as_bytes());
+            hash.update(b"\n");
+        }
+        out.insert(table.clone(), TableDigest { columns, rows: rows.len() as i64, sha256: hex(&hash.finalize()) });
+    }
     let mut all = Sha256::new();
-    for (name, table) in &tables {
+    for (name, table) in &out {
         all.update(format!("{name} {}\n", table.sha256).as_bytes());
     }
-    Ok(Digest { tables, content_sha256: hex(&all.finalize()) })
+    Ok(Digest { tables: out, content_sha256: hex(&all.finalize()) })
 }
 
 /// The row a published snapshot carries.
@@ -166,6 +195,10 @@ pub async fn publish(db: &SqlitePool, dir: &SyncDir, now: DateTime<Utc>, max_age
                 let fresh = DateTime::parse_from_rfc3339(&info.taken_at)
                     .is_ok_and(|taken| now - taken.to_utc() < max_age && taken.to_utc() <= now);
                 if info.content_sha256 == current.content_sha256 && fresh {
+                    // Private also when the folder or file existed with
+                    // other modes.
+                    private_dir(&dir.snapshot_dir())?;
+                    super::pending::give_mode(&path, 0o600)?;
                     return Ok(None);
                 }
             }

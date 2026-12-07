@@ -61,7 +61,23 @@ fn copy_time(name: &str) -> Option<DateTime<Utc>> {
     NaiveDateTime::parse_from_str(stamp, TIME_FORMAT).ok().map(|t| t.and_utc())
 }
 
-/// Scheduled copies in `dir`, newest first.
+/// Whether `path` looks like a copy this program wrote: a regular file (not
+/// a link or a folder) that starts with SQLite's header and has at least one
+/// page. An empty file or a folder with a copy's name does not count as a
+/// backup, so it can neither stop new copies nor take a kept place.
+fn is_copy(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if !meta.file_type().is_file() || meta.len() < 512 {
+        return false;
+    }
+    let mut header = [0u8; 16];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok_and(|()| &header == b"SQLite format 3\0")
+}
+
+/// Scheduled copies in `dir`, newest first. Only names of scheduled copies
+/// whose file passes [`is_copy`].
 pub fn copies(dir: &Path) -> Result<Vec<(DateTime<Utc>, PathBuf)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -72,7 +88,9 @@ pub fn copies(dir: &Path) -> Result<Vec<(DateTime<Utc>, PathBuf)>> {
     for entry in entries {
         let entry = entry?;
         if let Some(time) = entry.file_name().to_str().and_then(copy_time) {
-            found.push((time, entry.path()));
+            if is_copy(&entry.path()) {
+                found.push((time, entry.path()));
+            }
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
@@ -120,12 +138,14 @@ pub fn due(dir: &Path, now: DateTime<Utc>, every: TimeDelta) -> Result<bool> {
 }
 
 /// Delete scheduled copies beyond the newest `hourly_keep` copies and the
-/// newest copy of each of the newest `daily_keep` days (UTC). Copies made
-/// before a restore are kept. Returns the deleted paths.
+/// newest copy of each of the newest `daily_keep` days (UTC). The newest
+/// copy is always kept, whatever the settings. Copies made before a
+/// restore, and files that are not copies ([`is_copy`]), are never deleted.
+/// Returns the deleted paths.
 pub fn prune(dir: &Path, hourly_keep: usize, daily_keep: usize) -> Result<Vec<PathBuf>> {
     let all = copies(dir)?;
     let mut keep: std::collections::HashSet<PathBuf> =
-        all.iter().take(hourly_keep).map(|(_, p)| p.clone()).collect();
+        all.iter().take(hourly_keep.max(1)).map(|(_, p)| p.clone()).collect();
     let mut days: BTreeMap<chrono::NaiveDate, &PathBuf> = BTreeMap::new();
     for (time, path) in &all {
         // Newest first, so the first copy seen for a day is its newest.
@@ -217,9 +237,22 @@ pub struct RestoreReport {
     /// Open tasks in each (what the list shows).
     pub current_open_items: i64,
     pub copy_open_items: i64,
+    /// Tasks of the ledger that the copy does not have: the restore removes
+    /// them (they stay in the copy saved before the restore).
+    pub removed_items: Vec<RemovedItem>,
+    /// Tasks of the copy that the ledger does not have: the restore brings
+    /// them back.
+    pub returned_items: i64,
     /// The copy of the state before the restore (not written in a dry run).
     pub saved_before_restore: Option<String>,
     pub restored: bool,
+}
+
+#[derive(Serialize, Debug, sqlx::FromRow)]
+pub struct RemovedItem {
+    pub id: String,
+    pub title: String,
+    pub status: String,
 }
 
 /// Check the copy at `path` against the ledger: SQLite's integrity and
@@ -258,6 +291,11 @@ async fn check_copy(db: &SqlitePool, path: &Path) -> Result<(BTreeMap<String, i6
             }
         };
         let (ours, theirs) = (versions(db).await?, versions(&copy).await?);
+        let program = super::SCHEMA.versions();
+        ensure!(
+            ours == program,
+            "the list has the migration versions {ours:?}, this program {program:?}; run any other needs-me command once to migrate it, then check the restore again"
+        );
         ensure!(ours == theirs, "the copy has the migration versions {theirs:?}, the ledger {ours:?}");
         Ok::<_, anyhow::Error>((counts(&copy).await?, open_items(&copy).await?))
     }
@@ -272,12 +310,20 @@ async fn check_copy(db: &SqlitePool, path: &Path) -> Result<(BTreeMap<String, i6
 /// file is checked and read, so the named file cannot change between the
 /// check and the restore. Refused while the homelab job holds its lock
 /// (unless `while_job_runs`); the lock is held during the restore, so the
-/// job cannot start in the middle. The restore takes the ledger's write
-/// lock first, then saves the current state as
+/// job cannot start in the middle. The ledger must already have this
+/// program's migration versions (a restore never migrates). The restore
+/// takes the ledger's write lock first, then saves the current state as
 /// `<backups>/attention-pre-restore-<time>.db` from another connection
 /// (readers are not blocked by the write lock), then replaces every table's
-/// rows and commits: a write by another program waits for the lock and
-/// lands after the restore, never between the saved copy and the restore.
+/// rows, checks the foreign keys and commits: a write by another program
+/// waits for the lock and lands after the restore, never between the saved
+/// copy and the restore.
+///
+/// A dry run does all of this except saving the state, and rolls back
+/// instead of committing: every constraint of the ledger (unique indexes,
+/// CHECKs, triggers, foreign keys) is checked exactly as in the real run.
+/// The `needs-me restore` command asks for a confirmation that names the
+/// copy before a real run.
 pub async fn restore(
     db: &SqlitePool,
     db_path: &Path,
@@ -317,19 +363,31 @@ async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &P
         copy: copy_counts,
         current_open_items: open_items(db).await?,
         copy_open_items,
+        removed_items: Vec::new(),
+        returned_items: 0,
         saved_before_restore: None,
         restored: false,
     };
-    if dry_run {
-        return Ok(report);
-    }
     let path = staged.to_str().context("the backup folder's path must be UTF-8")?;
     let mut conn = db.acquire().await?;
     sqlx::query("ATTACH DATABASE ? AS restore_source").bind(path).execute(&mut *conn).await?;
     let result = async {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let copied = async {
-            let saved = write_copy(db, backups, PRE_RESTORE, Utc::now()).await?;
+            super::handover::refuse_if_handed_over(&mut conn).await?;
+            report.removed_items = sqlx::query_as(
+                "SELECT id, title, status FROM main.attention_items
+                 WHERE id NOT IN (SELECT id FROM restore_source.attention_items) ORDER BY created_at, id",
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+            report.returned_items = sqlx::query_scalar(
+                "SELECT count(*) FROM restore_source.attention_items
+                 WHERE id NOT IN (SELECT id FROM main.attention_items)",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            let saved = if dry_run { None } else { Some(write_copy(db, backups, PRE_RESTORE, Utc::now()).await?) };
             sqlx::query("PRAGMA defer_foreign_keys = ON").execute(&mut *conn).await?;
             for table in data_tables(db).await? {
                 let quoted = table.replace('"', "\"\"");
@@ -345,10 +403,18 @@ async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &P
                 .execute(&mut *conn)
                 .await?;
             }
+            // The deferred foreign keys are checked at COMMIT; a dry run
+            // checks them here, as it rolls back.
+            let broken = sqlx::query("PRAGMA main.foreign_key_check").fetch_all(&mut *conn).await?;
+            ensure!(broken.is_empty(), "the restored rows break {} foreign key reference(s)", broken.len());
             Ok::<_, anyhow::Error>(saved)
         }
         .await;
         match copied {
+            Ok(saved) if dry_run => {
+                sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+                Ok(saved)
+            }
             Ok(saved) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
                 Ok(saved)
@@ -363,7 +429,10 @@ async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &P
     let detached = sqlx::query("DETACH DATABASE restore_source").execute(&mut *conn).await;
     drop(conn);
     let saved = result?;
-    report.saved_before_restore = Some(saved.display().to_string());
+    if dry_run {
+        return Ok(report);
+    }
+    report.saved_before_restore = saved.map(|s| s.display().to_string());
     if let Err(e) = detached {
         bail!("the restore is committed, but detaching the copy failed: {e}");
     }

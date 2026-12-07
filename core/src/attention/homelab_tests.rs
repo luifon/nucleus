@@ -1,7 +1,7 @@
 //! Tests of the list on the homelab (ADR-051, "One list on the homelab").
 //! Each test names the review finding it covers.
 use super::pending::{self, Kind, PendingAdd, Settings, SyncDir};
-use super::remote::{self, Added, Offline, Read, Remote, Section};
+use super::remote::{self, Added, NotConfirmed, Offline, Read, Remote, Section};
 use super::{add_category, add_with, backup, listing, open_at, open_file, snapshot, NewItem};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::ffi::OsStr;
@@ -72,7 +72,7 @@ async fn the_same_change_id_files_one_task_also_when_delivered_twice() {
     pending::apply_pass(&db, &homelab, Utc::now(), &Settings::default()).await.unwrap();
     assert_eq!(listing(&db, false).await.unwrap().items.len(), 1);
     assert!(names(&homelab.pending()).is_empty());
-    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM applied_changes").fetch_one(&db).await.unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM operations").fetch_one(&db).await.unwrap();
     assert_eq!(receipts, 1);
 }
 
@@ -94,7 +94,7 @@ async fn different_payload_with_the_same_change_id_is_preserved_as_failed() {
 async fn the_change_id_and_the_task_commit_together() {
     let dir = tempfile::tempdir().unwrap();
     let db = ledger(dir.path()).await;
-    sqlx::query("CREATE TRIGGER no_receipt BEFORE INSERT ON applied_changes BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    sqlx::query("CREATE TRIGGER no_receipt BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'refused'); END")
         .execute(&db)
         .await
         .unwrap();
@@ -265,8 +265,9 @@ async fn an_add_with_a_category_the_homelab_does_not_have_yet_waits_then_fails()
     add_category(&db, "Garden").await.unwrap();
     let second = pending::apply_pass(&db, &homelab, start + TimeDelta::hours(2), &settings).await.unwrap();
     assert_eq!(second.applied, [garden.file_name().unwrap()]);
-    // Waiting 10 minutes is reported once.
-    assert_eq!(second.problems, 1);
+    // Waiting 10 minutes is reported once per file: the one applied late
+    // and the one still waiting.
+    assert_eq!(second.problems, 2);
     // The other never gets its category: failed with a reason and a problem.
     let last = pending::apply_pass(&db, &homelab, start + TimeDelta::hours(25), &settings).await.unwrap();
     assert_eq!(last.failed.len(), 1);
@@ -274,7 +275,7 @@ async fn an_add_with_a_category_the_homelab_does_not_have_yet_waits_then_fails()
     let reason = std::fs::read_to_string(homelab.failed().join(format!("{}.reason.txt", trips.file_name().unwrap()))).unwrap();
     assert!(reason.contains("within 24 hours"));
     let kinds: Vec<String> = pending::problems(&db, false).await.unwrap().into_iter().map(|p| p.kind).collect();
-    assert_eq!(kinds, ["pending-waiting", "failed-file"]);
+    assert_eq!(kinds, ["pending-waiting", "pending-waiting", "failed-file"]);
 }
 
 // ── section 4, point 1: a non-refusal error never deletes the only copy ──
@@ -464,11 +465,14 @@ async fn backups_keep_48_hourly_and_30_daily_and_a_future_copy_does_not_stop_the
     let backups = dir.path().join("backups");
     std::fs::create_dir(&backups).unwrap();
     let start = at("2026-10-01T00:00:00Z");
+    // A file with SQLite's header and one page stands in for a copy.
+    let mut page = b"SQLite format 3\0".to_vec();
+    page.resize(512, 0);
     for hour in 0..(24 * 40) {
         let time = start + TimeDelta::hours(hour);
-        std::fs::write(backups.join(format!("attention-{}.db", time.format("%Y%m%dT%H%M%SZ"))), b"").unwrap();
+        std::fs::write(backups.join(format!("attention-{}.db", time.format("%Y%m%dT%H%M%SZ"))), &page).unwrap();
     }
-    std::fs::write(backups.join("attention-pre-restore-20261001T000000Z.db"), b"").unwrap();
+    std::fs::write(backups.join("attention-pre-restore-20261001T000000Z.db"), &page).unwrap();
     backup::prune(&backups, 48, 30).unwrap();
     let kept = backup::copies(&backups).unwrap();
     // 48 newest hours span two days; 28 older days keep one copy each.
@@ -567,6 +571,7 @@ fn the_call_deadline_stays_below_freedesks_limits() {
         ssh_host: Some("h".into()),
         program: Some("/p".into()),
         sync_dir: Some("/s".into()),
+        state_dir: Some("/state".into()),
         call_timeout_secs: call,
         connect_timeout_secs: 2,
         ssh_program: "ssh".into(),
@@ -609,14 +614,14 @@ async fn the_database_path_is_literal_and_never_created_by_mistake() {
 
 /// A stand-in for `ssh`: records the pending folder at the time of the call
 /// in `seen`, then runs `body` (shell text that prints the reply; `$ID` is
-/// the change id of an add).
+/// the operation id of a change).
 fn fake_ssh(dir: &Path, sync: &SyncDir, body: &str) -> String {
     let script = dir.join("ssh");
     let seen = dir.join("seen");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor last; do :; done\ncat > /dev/null\nls '{}' > '{}' 2>/dev/null\nID=$(printf '%s' \"$last\" | sed -n \"s/.*'--change-id' '\\([^']*\\)'.*/\\1/p\")\n{body}\n",
+            "#!/bin/sh\nfor last; do :; done\ncat > /dev/null\nls '{}' > '{}' 2>/dev/null\nID=$(printf '%s' \"$last\" | sed -n \"s/.*'--op-id' '\\([^']*\\)'.*/\\1/p\")\n{body}\n",
             sync.pending().display(),
             seen.display()
         ),
@@ -632,6 +637,7 @@ fn remote_with(ssh: String, sync: &SyncDir, call: u64) -> Remote {
         ssh_host: Some("homelab-test".into()),
         program: Some("/needs-me".into()),
         sync_dir: Some(sync.root.clone()),
+        state_dir: Some(sync.root.with_file_name("mac-state")),
         call_timeout_secs: call,
         connect_timeout_secs: 1,
         ssh_program: ssh,
@@ -649,16 +655,16 @@ async fn the_mac_keeps_an_add_before_the_call_and_deletes_it_only_on_an_answer_a
     let reply = |status: &str, extra: &str| {
         format!("printf '%s' '{{\"needs_me_reply\":1,\"status\":\"{status}\"{extra}}}'")
     };
-    // Confirmed with the same change id: deleted, and the file existed
+    // Confirmed with the same operation id: deleted, and the file existed
     // during the call.
     let ok = remote_with(fake_ssh(dir.path(), &sync, &format!(
-        "cat <<EOF\n{{\"needs_me_reply\":1,\"status\":\"ok\",\"change_id\":\"$ID\",\"result\":{ITEM}}}\nEOF"
+        "cat <<EOF\n{{\"needs_me_reply\":1,\"status\":\"ok\",\"op_id\":\"$ID\",\"result\":{ITEM}}}\nEOF"
     )), &sync, 4);
     assert!(matches!(ok.add(new_item("A", "Home")).await.unwrap(), Added::Filed(_)));
     assert_eq!(std::fs::read_to_string(dir.path().join("seen")).unwrap().lines().count(), 1);
     assert!(names(&sync.pending()).is_empty());
     // An answer about another change: kept.
-    let other = remote_with(fake_ssh(dir.path(), &sync, &reply("ok", &format!(",\"change_id\":\"other\",\"result\":{ITEM}"))), &sync, 4);
+    let other = remote_with(fake_ssh(dir.path(), &sync, &reply("ok", &format!(",\"op_id\":\"other\",\"result\":{ITEM}"))), &sync, 4);
     assert!(matches!(other.add(new_item("B", "Home")).await.unwrap(), Added::Kept(..)));
     // A homelab error that is not a refusal of the input (the database
     // moved away): kept.
@@ -671,14 +677,31 @@ async fn the_mac_keeps_an_add_before_the_call_and_deletes_it_only_on_an_answer_a
     let garbage = remote_with(fake_ssh(dir.path(), &sync, "echo hello"), &sync, 4);
     assert!(matches!(garbage.add(new_item("E", "Home")).await.unwrap(), Added::Kept(..)));
     assert_eq!(names(&sync.pending()).len(), 4);
-    // A clear refusal of the input: deleted, and an error.
-    let refused = remote_with(fake_ssh(dir.path(), &sync, &reply("refused", ",\"error\":\"category not found: Nope\"")), &sync, 4);
-    let error = refused.add(new_item("F", "Nope")).await.unwrap_err();
-    assert!(error.to_string().contains("category not found"));
-    assert_eq!(names(&sync.pending()).len(), 4);
+    // A category the homelab does not have yet: kept, never dropped.
+    let waiting = remote_with(
+        fake_ssh(dir.path(), &sync, &reply("refused", ",\"refusal\":\"unknown_category\",\"error\":\"category not found: Nope\"")),
+        &sync,
+        4,
+    );
+    let Added::Kept(_, note) = waiting.add(new_item("F", "Nope")).await.unwrap() else { panic!("not kept") };
+    assert!(note.contains("does not have this category yet"), "{note}");
+    assert_eq!(names(&sync.pending()).len(), 5, "5 adds and no failed folder yet");
+    // Any other refusal: the add moves to failed/ with the reason, and the
+    // error says how to file it again.
+    let refused = remote_with(
+        fake_ssh(dir.path(), &sync, &reply("refused", ",\"refusal\":\"rules\",\"error\":\"This request already filed a task\"")),
+        &sync,
+        4,
+    );
+    let error = refused.add(new_item("G", "Home")).await.unwrap_err();
+    assert!(error.to_string().contains("already filed a task") && error.to_string().contains("refile"), "{error}");
+    assert_eq!(names(&sync.pending()).len(), 6, "5 adds and the failed folder");
+    let failed = names(&sync.failed());
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(failed.iter().any(|n| n.ends_with(".reason.txt")));
     // Input the Mac can check itself is refused before anything is kept.
     assert!(refused.add(new_item(" ", "Home")).await.is_err());
-    assert_eq!(names(&sync.pending()).len(), 4);
+    assert_eq!(names(&sync.pending()).len(), 6);
 }
 
 #[tokio::test]
@@ -704,14 +727,360 @@ async fn a_slow_homelab_costs_one_deadline_and_the_read_comes_from_the_snapshot(
     assert_eq!(viewed.value["items"].as_array().unwrap().len(), 1);
     let output = viewed.into_output();
     assert_eq!(output["origin"]["source"], "snapshot");
-    // Any other write is refused with one plain message.
+    // A change sent without an answer is not reported as unmade: its
+    // outcome is unknown, the question about it got no answer either, and
+    // it is recorded for the next read.
     let error = slow.write(&["edit".into(), "t1".into()], "{}").await.unwrap_err();
-    assert!(error.is::<Offline>());
-    assert!(error.to_string().starts_with("The homelab is not reachable (no answer within 2 s). The change was not made."));
+    assert!(error.is::<NotConfirmed>(), "{error}");
+    assert!(error.to_string().starts_with("The homelab did not answer (no answer within 2 s). It is not confirmed whether the change was made"));
+    assert!(!error.to_string().contains("The change was not made"));
     assert!(!error.to_string().contains('\n'));
+    let viewed = slow.read(&Read::List { history: false }).await.unwrap();
+    assert_eq!(viewed.pending.changes.len(), 1);
+    assert_eq!(viewed.pending.changes[0].outcome, "unconfirmed");
+    // SSH that fails before the program runs: not made, nothing recorded.
+    let down = remote_with(fake_ssh(dir.path(), &sync, "echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255"), &sync, 2);
+    let error = down.write(&["edit".into(), "t1".into()], "{}").await.unwrap_err();
+    assert!(error.is::<Offline>());
+    assert!(error.to_string().starts_with("The homelab is not reachable (ssh: connect to host h port 22: Connection refused). The change was not made."));
     // An add already applied (its id is in the copy) is not shown as pending.
     add_with(&db, kept.input.clone(), Some(&kept.change_id), kept.made_at().unwrap()).await.unwrap();
     snapshot::publish(&db, &sync, Utc::now(), TimeDelta::hours(1)).await.unwrap();
     let viewed = slow.read(&Read::List { history: false }).await.unwrap();
     assert!(viewed.pending.adds.is_empty());
+}
+
+// ── operation ids (review 3, findings 2, 3 and 7) ─────────────────────────
+
+fn env_with(op: Option<&str>) -> crate::cmd::attention::Env {
+    crate::cmd::attention::Env {
+        zone: chrono_tz::UTC,
+        join_repeats: true,
+        op: op.map(|id| crate::cmd::attention::OpRequest { id: id.into(), requested_at: Utc::now() }),
+    }
+}
+
+async fn edit_op(db: &sqlx::SqlitePool, id: &str, body: serde_json::Value, op: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    let command = crate::cmd::attention::Command::Edit { from_dashboard: false, id: id.into() };
+    crate::cmd::attention::execute(db, command, &body.to_string(), &env_with(op)).await
+}
+
+async fn updates(db: &sqlx::SqlitePool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM attention_events WHERE item_id = ? AND event_type = 'updated'")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_same_operation_id_twice_changes_once_and_returns_the_stored_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let task = add_with(&db, new_item("Pay bill", "Home"), None, Utc::now()).await.unwrap();
+    let body = serde_json::json!({"expected_updated_at": task.updated_at, "status": "completed"});
+    let first = edit_op(&db, &task.id, body.clone(), Some("op-done")).await.unwrap();
+    // The same request again (its answer was lost): no second change, and
+    // not a conflict although the task changed since.
+    let again = edit_op(&db, &task.id, body, Some("op-done")).await.unwrap();
+    assert_eq!(first, again);
+    assert_eq!(updates(&db, &task.id).await, 1);
+    // Without an operation id the same body is a stale edit.
+    let stale = edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": task.updated_at, "status": "open"}), None).await;
+    assert!(stale.unwrap_err().is::<super::Conflict>());
+}
+
+#[tokio::test]
+async fn the_same_operation_id_with_other_content_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let task = add_with(&db, new_item("Pay bill", "Home"), None, Utc::now()).await.unwrap();
+    let first = edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": task.updated_at, "title": "Pay bill A"}), Some("op-x")).await.unwrap();
+    let error = edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": first["updated_at"], "title": "Pay bill B"}), Some("op-x"))
+        .await
+        .unwrap_err();
+    assert!(error.is::<super::ops::OperationReused>(), "{error:#}");
+    assert_eq!(super::refusal_kind(&error), Some("operation_reused"));
+    assert_eq!(listing(&db, false).await.unwrap().items[0].title, "Pay bill A");
+    assert_eq!(updates(&db, &task.id).await, 1);
+    // An add whose id was used for an edit is refused too.
+    let error = add_with(&db, new_item("Other", "Home"), Some("op-x"), Utc::now()).await.unwrap_err();
+    assert!(error.is::<super::ops::OperationReused>());
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_found_by_id_and_a_change_that_never_arrived_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let task = add_with(&db, new_item("Pay bill", "Home"), None, Utc::now()).await.unwrap();
+    // Committed, then the process died before its reply left the homelab.
+    let committed = edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": task.updated_at, "status": "completed"}), Some("op-lost"))
+        .await
+        .unwrap();
+    let found = super::ops::resolve(&db, &["op-lost".into()], true).await.unwrap();
+    assert_eq!(found[0].outcome, "applied");
+    assert_eq!(found[0].result.as_ref(), Some(&committed));
+    // Asked about before it arrived: recorded as given up, so the answer
+    // "not applied" stays true when the change arrives later.
+    let found = super::ops::resolve(&db, &["op-late".into()], true).await.unwrap();
+    assert_eq!(found[0].outcome, "not_applied");
+    let late = edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": committed["updated_at"], "status": "open"}), Some("op-late"))
+        .await
+        .unwrap_err();
+    assert!(late.is::<super::ops::OperationGivenUp>(), "{late:#}");
+    assert_eq!(listing(&db, true).await.unwrap().items[0].status, "completed");
+    // A question that does not give up writes nothing.
+    let found = super::ops::resolve(&db, &["op-other".into()], false).await.unwrap();
+    assert_eq!(found[0].outcome, "unknown");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM operations WHERE op_id = 'op-other'").fetch_one(&db).await.unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn a_change_and_its_operation_record_commit_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let task = add_with(&db, new_item("Pay bill", "Home"), None, Utc::now()).await.unwrap();
+    sqlx::query("CREATE TRIGGER no_record BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'crash before the record'); END")
+        .execute(&db)
+        .await
+        .unwrap();
+    let error = edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": task.updated_at, "status": "completed"}), Some("op-c"))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("crash before the record"));
+    assert_eq!(listing(&db, true).await.unwrap().items[0].status, "open", "no change without its record");
+    assert_eq!(updates(&db, &task.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_repeat_by_hand_is_matched_against_the_original_filing_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let start = at("2026-12-06T09:59:59Z");
+    let first = add_with(&db, new_item("Pay rent", "Home"), Some("a1"), start).await.unwrap();
+    // Edited to other details: a repeat of the original details still joins.
+    let fields = serde_json::json!({"expected_updated_at": first.updated_at, "title": "Pay rent (December)"});
+    super::edit(&db, &first.id, super::Edit::parse(&fields).unwrap(), &fields, "cli").await.unwrap();
+    let again = add_with(&db, new_item("Pay rent", "Home"), Some("a2"), start + TimeDelta::seconds(5)).await.unwrap();
+    assert_eq!(again.id, first.id);
+    // Local mode never joins two adds.
+    let one = super::add(&db, new_item("Same", "Home")).await.unwrap();
+    let two = super::add(&db, new_item("Same", "Home")).await.unwrap();
+    assert_ne!(one.id, two.id);
+}
+
+// ── the Mac: refused adds, refile, unconfirmed changes (findings 1, 3) ───
+
+#[tokio::test]
+async fn a_refused_pending_add_moves_to_failed_and_can_be_filed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let refused = remote_with(
+        fake_ssh(dir.path(), &sync, "printf '%s' '{\"needs_me_reply\":1,\"status\":\"refused\",\"refusal\":\"rules\",\"error\":\"filing conflict\"}'"),
+        &sync,
+        4,
+    );
+    assert!(refused.add(new_item("Keep me", "Home")).await.is_err());
+    let failed: Vec<String> = names(&sync.failed()).into_iter().filter(|n| !n.ends_with(".reason.txt")).collect();
+    assert_eq!(failed.len(), 1);
+    // The read shows it as a failed file with the reason.
+    let block = pending::block(&sync, &Default::default()).unwrap();
+    assert_eq!(block.failed[0].title.as_deref(), Some("Keep me"));
+    assert!(block.failed[0].reason.as_deref().unwrap().contains("filing conflict"));
+    // Filed again with a change: a new pending add with the change; the
+    // failed file and its reason are gone.
+    let down = remote_with(fake_ssh(dir.path(), &sync, "echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255"), &sync, 4);
+    let Added::Kept(kept, _) = down.refile(&failed[0], &serde_json::json!({"category": "Work"})).await.unwrap() else { panic!("not kept") };
+    assert_eq!((kept.input.title.as_str(), kept.input.category.as_str()), ("Keep me", "Work"));
+    assert!(names(&sync.failed()).is_empty());
+}
+
+// ── the pending pass (findings 6, 10, 13) ─────────────────────────────────
+
+#[tokio::test]
+async fn an_add_applied_late_and_an_unreadable_file_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let start = Utc::now();
+    let late = PendingAdd::new(new_item("Late", "Garden"), start);
+    pending::keep(&sync, &late).unwrap();
+    let unreadable = PendingAdd::new(new_item("Unreadable", "Home"), start);
+    let path = pending::keep(&sync, &unreadable).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let settings = Settings::default();
+    pending::apply_pass(&db, &sync, start, &settings).await.unwrap();
+    add_category(&db, "Garden").await.unwrap();
+    // 11 minutes later the first file applies; the second still cannot be
+    // read (unless the tests run as root, which reads it anyway).
+    let pass = pending::apply_pass(&db, &sync, start + TimeDelta::minutes(11), &settings).await.unwrap();
+    assert_eq!(pass.applied.first(), Some(&late.file_name().unwrap()));
+    let subjects: Vec<String> = pending::problems(&db, false).await.unwrap().into_iter().map(|p| p.subject).collect();
+    assert!(subjects.contains(&late.file_name().unwrap()), "{subjects:?}");
+    if !pass.applied.contains(&unreadable.file_name().unwrap()) {
+        assert!(subjects.contains(&unreadable.file_name().unwrap()), "{subjects:?}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
+}
+
+#[tokio::test]
+async fn the_homelab_pass_makes_inbound_folders_and_files_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    std::fs::create_dir_all(sync.pending()).unwrap();
+    std::fs::set_permissions(sync.pending(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let add = PendingAdd::new(new_item("Waits", "Garden"), Utc::now());
+    let name = add.file_name().unwrap();
+    std::fs::write(sync.pending().join(&name), serde_json::to_vec(&add).unwrap()).unwrap();
+    std::fs::set_permissions(sync.pending().join(&name), std::fs::Permissions::from_mode(0o644)).unwrap();
+    pending::apply_pass(&db, &sync, Utc::now(), &Settings::default()).await.unwrap();
+    assert_eq!((mode(&sync.pending()), mode(&sync.pending().join(&name))), (0o700, 0o600));
+    // The snapshot's folder and file too, also on the unchanged fast path.
+    snapshot::publish(&db, &sync, Utc::now(), TimeDelta::hours(1)).await.unwrap();
+    std::fs::set_permissions(sync.snapshot_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(sync.snapshot(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(snapshot::publish(&db, &sync, Utc::now(), TimeDelta::hours(1)).await.unwrap().is_none());
+    assert_eq!((mode(&sync.snapshot_dir()), mode(&sync.snapshot())), (0o700, 0o600));
+    // The database's folder.
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    open_file(&data.join("attention.db"), true).await.unwrap().close().await;
+    assert_eq!(mode(&data), 0o700);
+}
+
+// ── backups (finding 11) ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn only_real_copies_count_as_backups_and_the_newest_is_always_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let backups = dir.path().join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    let now = at("2026-12-07T03:00:30Z");
+    // An empty file and a folder with a copy's name.
+    std::fs::write(backups.join("attention-20261207T030000Z.db"), b"").unwrap();
+    std::fs::create_dir(backups.join("attention-20261207T025900Z.db")).unwrap();
+    assert!(backup::copies(&backups).unwrap().is_empty());
+    assert!(backup::due(&backups, now, TimeDelta::hours(1)).unwrap(), "a fake copy does not stop the backup");
+    let written = backup::write_backup(&db, &backups, now + TimeDelta::seconds(1)).await.unwrap();
+    // Retention 0 and 0 still keeps the newest copy.
+    backup::prune(&backups, 0, 0).unwrap();
+    assert!(written.is_file());
+    assert_eq!(backup::copies(&backups).unwrap().len(), 1);
+}
+
+// ── settings and the hand-over mark (finding 12, procedures 4 and 8) ─────
+
+#[test]
+fn the_settings_are_an_error_when_the_needs_me_table_cannot_be_read_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = dir.path().join("nucleus.toml");
+    let load = |text: &str| {
+        std::fs::write(&toml, text).unwrap();
+        remote::load_section(dir.path())
+    };
+    // An escaped spelling of the key in a file that does not parse.
+    assert!(load("[\"needs\\u005fme\"]\nmode = \"remote\"\n[broken\n").is_err());
+    assert!(load("[\"NEEDS\\u005Fme\"]\n[broken\n").is_err());
+    // A valid table without mode.
+    assert!(load("[needs_me]\nssh_host = \"h\"\n").is_err());
+    // No file and no table: local.
+    std::fs::remove_file(&toml).unwrap();
+    assert_eq!(remote::load_section(dir.path()).unwrap().mode, remote::Mode::Local);
+}
+
+#[tokio::test]
+async fn a_handed_over_list_refuses_every_later_change_and_the_copy_is_equal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let task = add_with(&db, new_item("Before the move", "Home"), None, Utc::now()).await.unwrap();
+    let source = dir.path().join("attention.db");
+    let target = dir.path().join("moved.db");
+    // A writer that holds the lock stops the export.
+    let mut writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let blocked = super::handover::export(&source, &target, Some("test")).await;
+    assert!(format!("{:#}", blocked.unwrap_err()).contains("a writer is still running"));
+    assert!(!target.exists());
+    writer.rollback().await.unwrap();
+    // The pool opened before the export stays open, as a running process
+    // would keep its connections.
+    let exported = super::handover::export(&source, &target, Some("moved to the homelab")).await.unwrap();
+    assert!(exported.handed_over_at.is_some());
+    assert_eq!(exported.lock, "EXCLUSIVE");
+    let compared = super::handover::compare(&source, &target).await.unwrap();
+    assert!(compared.same, "{:?}", compared.different);
+    // Every later change on the old list is refused in its own transaction.
+    let fields = serde_json::json!({"expected_updated_at": task.updated_at, "status": "completed"});
+    let error = edit_op(&db, &task.id, fields, Some("after")).await.unwrap_err();
+    assert!(error.is::<super::handover::HandedOver>(), "{error:#}");
+    assert!(add_with(&db, new_item("After", "Home"), None, Utc::now()).await.unwrap_err().is::<super::handover::HandedOver>());
+    // The local open refuses it; the copy opens.
+    assert!(open_at(&source).await.unwrap_err().is::<super::handover::HandedOver>());
+    let copy = open_at(&target).await.unwrap();
+    assert_eq!(listing(&copy, false).await.unwrap().items[0].title, "Before the move");
+}
+
+#[tokio::test]
+async fn compare_finds_a_changed_row_after_a_migration_added_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_with(&db, new_item("Same", "Home"), None, Utc::now()).await.unwrap();
+    let copy = dir.path().join("copy.db");
+    super::handover::export(&dir.path().join("attention.db"), &copy, None).await.unwrap();
+    // A column the reference does not have is left out of the comparison.
+    sqlx::query("ALTER TABLE attention_events ADD COLUMN later TEXT").execute(&db).await.unwrap();
+    assert!(super::handover::compare(&dir.path().join("attention.db"), &copy).await.unwrap().same);
+    sqlx::query("UPDATE attention_items SET title = 'Changed'").execute(&db).await.unwrap();
+    let found = super::handover::compare(&dir.path().join("attention.db"), &copy).await.unwrap();
+    assert_eq!(found.different, ["attention_items"]);
+}
+
+#[tokio::test]
+async fn a_ledger_with_another_shape_under_the_same_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/attention.db");
+    open_file(&path, true).await.unwrap().close().await;
+    {
+        let db = crate::db::open_own_copy(&path).await.unwrap();
+        sqlx::query("DROP TABLE problems").execute(&db).await.unwrap();
+        sqlx::query("CREATE TABLE problems (id TEXT PRIMARY KEY)").execute(&db).await.unwrap();
+        db.close().await;
+    }
+    let error = open_file(&path, false).await.unwrap_err();
+    assert!(format!("{error:#}").contains("problems"), "{error:#}");
+}
+
+// ── reads within FreeDesk's limit, and without any copy (finding 9) ──────
+
+#[tokio::test]
+async fn a_read_with_the_longest_deadline_answers_within_freedesks_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    snapshot::publish(&db, &sync, Utc::now(), TimeDelta::hours(1)).await.unwrap();
+    let slow = remote_with(fake_ssh(dir.path(), &sync, "sleep 30"), &sync, remote::MAX_CALL_SECS);
+    let started = std::time::Instant::now();
+    let viewed = slow.read(&Read::List { history: false }).await.unwrap();
+    // FreeDesk stops a read after 8 s; the SSH part gets at most
+    // READ_BUDGET - SNAPSHOT_RESERVE, the copy the rest.
+    assert!(started.elapsed() < remote::READ_BUDGET, "{:?}", started.elapsed());
+    assert_eq!(viewed.origin.source, "snapshot");
+}
+
+#[tokio::test]
+async fn without_any_usable_copy_the_list_read_still_shows_the_kept_adds() {
+    let dir = tempfile::tempdir().unwrap();
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let down = remote_with(fake_ssh(dir.path(), &sync, "echo 'ssh: Could not resolve hostname h' >&2; exit 255"), &sync, 2);
+    let Added::Kept(..) = down.add(new_item("Kept", "Home")).await.unwrap() else { panic!("not kept") };
+    let viewed = down.read(&Read::List { history: false }).await.unwrap();
+    assert_eq!(viewed.origin.source, "unavailable");
+    assert!(viewed.origin.note.as_deref().unwrap().contains("cannot be shown"));
+    assert!(viewed.value["items"].as_array().unwrap().is_empty());
+    assert_eq!(viewed.pending.adds[0].title.as_deref(), Some("Kept"));
+    // Other reads have no empty form: an error that says why.
+    assert!(down.read(&Read::History { id: "x".into() }).await.is_err());
 }

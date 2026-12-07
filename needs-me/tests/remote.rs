@@ -48,6 +48,8 @@ fn remote(ssh: String, sync: &Path) -> Remote {
         run_as: String::new(),
         program: Some(PROGRAM.into()),
         sync_dir: Some(sync.to_owned()),
+        // The Mac's records of unconfirmed changes, outside the synced folder.
+        state_dir: Some(sync.with_file_name("mac-state")),
         connect_timeout_secs: 2,
         call_timeout_secs: 6,
         ssh_program: ssh,
@@ -265,4 +267,178 @@ fn a_restore_without_confirmation_leaves_the_live_rows_in_place() {
         .args(["restore", "--from", backup["written"].as_str().unwrap()])
         .output().unwrap();
     assert_eq!(program(&config, &["list"], "")["items"][0]["title"], "Keep this task", "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+// ── operation ids with the real program (review 3, findings 1, 3, 5) ────
+
+/// `ssh` that runs the remote command, except that a command containing
+/// `trigger` gets `action`: `lose-reply` runs it and drops the reply as a
+/// broken connection would, `hang` runs it and then never answers, `drop`
+/// does not run it and never answers. The last command line is saved in
+/// `<dir>/last-<name>`.
+fn ssh_with(dir: &Path, config: &Path, name: &str, trigger: &str, action: &str) -> String {
+    let script = dir.join(name);
+    let last = dir.join(format!("last-{name}"));
+    let act = match action {
+        "lose-reply" => format!("NEEDS_ME_CONFIG='{}' sh -c \"$last\" > /dev/null; echo 'Connection to h closed by remote host.' >&2; exit 255", config.display()),
+        "hang" => format!("NEEDS_ME_CONFIG='{}' sh -c \"$last\" > /dev/null; exec sleep 10", config.display()),
+        "drop" => "cat > /dev/null; exec sleep 10".to_owned(),
+        other => panic!("{other}"),
+    };
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in *{trigger}*) printf '%s' \"$last\" > '{}'; {act};; esac\nNEEDS_ME_CONFIG='{}' exec sh -c \"$last\"\n",
+            last.display(),
+            config.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+fn homelab(dir: &Path) -> std::path::PathBuf {
+    let config = dir.join("needs-me.toml");
+    std::fs::write(&config, format!("database = 'data/attention.db'\nsync_dir = '{}'\n", dir.join("sync").display())).unwrap();
+    program(&config, &["init"], "");
+    program(&config, &["category-add", "Home"], "");
+    config
+}
+
+fn updated_events(config: &Path, id: &str) -> usize {
+    program(config, &["history", id], "")["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_type"] == "updated")
+        .count()
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_resolved_by_id_before_the_mac_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let task = program(&config, &["add"], &serde_json::to_string(&item("Pay bill")).unwrap());
+    let client = remote(ssh_with(dir.path(), &config, "ssh-lose", "'edit'", "lose-reply"), &dir.path().join("sync"));
+    let body = json!({"expected_updated_at": task["updated_at"], "status": "completed"}).to_string();
+    let edited = client.write(&["edit".into(), task["id"].as_str().unwrap().into()], &body).await.unwrap();
+    assert_eq!(edited["status"], "completed", "applied, found by its operation id");
+    assert_eq!(updated_events(&config, task["id"].as_str().unwrap()), 1);
+    assert!(client.unconfirmed.all().unwrap().is_empty(), "nothing left to check");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_change_is_shown_and_resolved_by_the_next_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let task = program(&config, &["add"], &serde_json::to_string(&item("Pay bill")).unwrap());
+    let sync = dir.path().join("sync");
+    // The change commits, its reply never comes, and the question about it
+    // does not get through either.
+    let mut cut = remote(ssh_with(dir.path(), &config, "ssh-hang", "needs-me", "hang"), &sync);
+    cut.call_timeout = std::time::Duration::from_secs(2);
+    let body = json!({"expected_updated_at": task["updated_at"], "status": "completed"}).to_string();
+    let error = cut.write(&["edit".into(), task["id"].as_str().unwrap().into()], &body).await.unwrap_err();
+    assert!(error.to_string().contains("not confirmed whether the change was made"), "{error}");
+    assert_eq!(cut.unconfirmed.all().unwrap().len(), 1);
+    // The next read reaches the homelab: the change is shown as made.
+    let online = remote(ssh(dir.path(), &config, false), &sync);
+    let viewed = online.read(&Read::List { history: true }).await.unwrap();
+    assert_eq!(viewed.pending.changes.len(), 1);
+    assert_eq!(viewed.pending.changes[0].outcome, "applied", "{:?}", viewed.pending.changes);
+    assert!(viewed.pending.changes[0].note.contains("was made"));
+    // Shown again on the next read, not asked again.
+    let again = online.read(&Read::List { history: true }).await.unwrap();
+    assert_eq!(again.pending.changes[0].outcome, "applied");
+    assert_eq!(updated_events(&config, task["id"].as_str().unwrap()), 1);
+}
+
+#[tokio::test]
+async fn a_change_that_never_arrived_is_given_up_and_never_made_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let task = program(&config, &["add"], &serde_json::to_string(&item("Pay bill")).unwrap());
+    let sync = dir.path().join("sync");
+    let mut lost = remote(ssh_with(dir.path(), &config, "ssh-drop", "'edit'", "drop"), &sync);
+    lost.call_timeout = std::time::Duration::from_secs(2);
+    let body = json!({"expected_updated_at": task["updated_at"], "status": "completed"}).to_string();
+    let error = lost.write(&["edit".into(), task["id"].as_str().unwrap().into()], &body).await.unwrap_err();
+    assert!(error.to_string().contains("The change was not made"), "{error}");
+    assert!(error.to_string().contains("will not be made later"), "{error}");
+    // The change arrives late with its operation id: refused, nothing changes.
+    let sent = std::fs::read_to_string(dir.path().join("last-ssh-drop")).unwrap();
+    let op_id = sent.split("'--op-id' '").nth(1).unwrap().split('\'').next().unwrap().to_owned();
+    let late = Command::new(PROGRAM)
+        .arg("--config").arg(&config)
+        .args(["--envelope", "--op-id", &op_id, "edit", task["id"].as_str().unwrap()])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut child = late;
+        child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        let reply: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+        assert_eq!(reply["status"], "refused");
+        assert_eq!(reply["refusal"], "given_up");
+    }
+    assert_eq!(program(&config, &["list"], "")["items"][0]["status"], "open");
+}
+
+#[tokio::test]
+async fn an_add_with_an_unknown_outcome_is_kept_with_its_id_and_filed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let sync = dir.path().join("sync");
+    // The add commits and its reply is lost; the question finds it applied.
+    let found = remote(ssh_with(dir.path(), &config, "ssh-lose-add", "'add'", "lose-reply"), &sync);
+    let Added::Filed(task) = found.add(item("Found by id")).await.unwrap() else { panic!("not found") };
+    assert_eq!(task.title, "Found by id");
+    assert!(std::fs::read_dir(sync.join("pending")).unwrap().next().is_none());
+    // The add commits, and neither its reply nor the question gets back:
+    // kept with the same id, and the homelab's pass does not file it again.
+    let mut cut = remote(ssh_with(dir.path(), &config, "ssh-hang-add", "needs-me", "hang"), &sync);
+    cut.call_timeout = std::time::Duration::from_secs(2);
+    let Added::Kept(kept, note) = cut.add(item("Kept by id")).await.unwrap() else { panic!("not kept") };
+    assert!(note.contains("same id"), "{note}");
+    program(&config, &["sync", "apply"], "");
+    let titles: Vec<String> = program(&config, &["list"], "")["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(titles.iter().filter(|t| *t == "Kept by id").count(), 1, "{titles:?}");
+    assert!(!sync.join("pending").join(kept.file_name().unwrap()).exists());
+}
+
+#[test]
+fn a_restore_needs_the_copy_named_twice_and_its_dry_run_never_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let backup = program(&config, &["sync", "backup"], "");
+    let copy = backup["written"].as_str().unwrap();
+    let run = |args: &[&str]| Command::new(PROGRAM).arg("--config").arg(&config).args(args).output().unwrap();
+    // Without --confirm, and with --confirm naming another file: refused.
+    let refused = run(&["restore", "--from", copy]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--confirm"));
+    let wrong = run(&["restore", "--from", copy, "--confirm", "/nonexistent.db"]);
+    assert!(!wrong.status.success());
+    // Named twice: restored.
+    let done = run(&["restore", "--from", copy, "--confirm", copy]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    // A list at an older schema version: the dry run refuses and does not
+    // migrate it.
+    let db = dir.path().join("data/attention.db");
+    let sql = |statement: &str| {
+        let out = Command::new("sqlite3").arg(&db).arg(statement).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    sql("DELETE FROM schema_migrations WHERE version = 6");
+    let dry = run(&["restore", "--from", copy, "--dry-run"]);
+    assert!(!dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("migration versions"), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert_eq!(sql("SELECT count(*) FROM schema_migrations WHERE version = 6"), "0", "not migrated");
 }
