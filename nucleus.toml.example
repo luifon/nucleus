@@ -52,6 +52,8 @@ widgets = [
 # access to the dashboard or the network). slug: 1-32 of a-z, 0-9 and -;
 # title: 1-40 characters; dir: an absolute path to a folder with index.html.
 # A wrong entry is skipped and shown as not available, with the reason.
+# The pages are under the dashboard's read policy ([operator_auth] reads):
+# anyone who can read the dashboard can read them.
 # [[dashboard.local_pages]]
 # slug = "example"
 # title = "Example"
