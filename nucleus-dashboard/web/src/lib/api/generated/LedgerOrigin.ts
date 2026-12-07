@@ -6,7 +6,7 @@
 export type LedgerOrigin = {
 /**
  * `homelab`, `snapshot`, or `unavailable` (no answer and no usable
- * copy: the list is empty because it cannot be shown).
+ * copy: the list cannot be shown).
  */
 source: string,
 /**

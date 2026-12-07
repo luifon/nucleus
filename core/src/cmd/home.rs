@@ -36,8 +36,8 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
     let output = match cli.command {
         Command::Attention => match attention::remote::Remote::for_workspace(&workspace)? {
             Some(remote) => {
-                let (listing, origin, pending) = remote.listing(true).await?;
-                serde_json::to_value(home::attention_home_from(listing, origin, pending, now, zone))?
+                let (listing, origin, notes) = remote.listing(true).await?;
+                serde_json::to_value(home::attention_home_from(listing, origin, notes, now, zone))?
             }
             None => {
                 let db = attention::open(&workspace).await?;

@@ -3,9 +3,9 @@
 //! database comes from `--db`, `NEEDS_ME_DB` or `database` in the
 //! configuration file next to the program.
 use super::{execute, stdin_text, Command, Env, OpRequest};
-use crate::attention::pending::{self, SyncDir};
-use crate::attention::remote::{ReadRequest, Reply};
-use crate::attention::{self, backup, handover, ops, series, snapshot};
+use crate::attention::remote::Reply;
+use crate::attention::snapshot::SyncDir;
+use crate::attention::{self, backup, notes, ops, problems, series, snapshot, transfer};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{TimeDelta, Utc};
 use clap::{Parser, Subcommand};
@@ -29,11 +29,11 @@ struct Standalone {
     #[arg(long, global = true, hide = true)]
     envelope: bool,
     /// The operation id of a change (made by the Mac). The change and the
-    /// operation are recorded in one transaction; the same id again returns
-    /// the stored result.
+    /// operation are recorded in one transaction; the same id with the same
+    /// content again returns the stored result.
     #[arg(long, global = true, hide = true)]
     op_id: Option<String>,
-    /// When the operation was requested (RFC 3339).
+    /// When the operation was requested (RFC 3339); recorded with it.
     #[arg(long, global = true, hide = true)]
     requested_at: Option<String>,
     #[command(subcommand)]
@@ -47,18 +47,25 @@ enum Top {
     /// Create the database. Every other command refuses a database file
     /// that does not exist, so a mistyped path does not make a new list.
     Init,
-    /// The pending folder, the snapshot and the backups.
+    /// The snapshot, the backups and the job that runs them.
     Sync {
         #[command(subcommand)]
         command: SyncCommand,
     },
-    /// Problems for the agents to report: files that could not be applied
-    /// and files that waited too long.
+    /// The offline notes in the vault's notes folder (`notes_dir`), for the
+    /// filing job's session.
+    Note {
+        #[command(subcommand)]
+        command: NoteCommand,
+    },
+    /// Problems for the agents to report: notes that could not be read as
+    /// tasks and failed runs of the filing job.
     Problems {
         #[command(subcommand)]
         command: ProblemsCommand,
     },
-    /// What the list knows about operation ids (used by the Mac).
+    /// What the list knows about an operation id (used by the Mac after a
+    /// lost reply). Writes nothing.
     #[command(hide = true)]
     Op {
         #[command(subcommand)]
@@ -67,7 +74,8 @@ enum Top {
     /// Replace the list with a backup copy, after saving the current state.
     /// Run it with --dry-run first: the dry run does the whole restore and
     /// rolls it back, and reports the tasks it would remove. The real run
-    /// needs --confirm with the same copy.
+    /// needs --confirm with the same copy. The records of operations and
+    /// problems are kept.
     Restore {
         /// The copy, usually `backups/attention-<time>.db`.
         #[arg(long)]
@@ -103,10 +111,9 @@ enum Top {
         file: Option<PathBuf>,
     },
     /// Copy a list for a move: take its write lock (fails while a writer
-    /// runs), write a consistent copy to a new file, check that the copy's
-    /// tables equal the list's under the lock, and with --hand-over mark
-    /// the list as handed over in the same transaction, so every later
-    /// change to it is refused. Works on any list file (also the Mac's
+    /// runs), write a consistent copy to a new file, and check that the
+    /// copy's tables equal the list's under the lock. The list itself is
+    /// not changed. Works on any list file (also the Mac's
     /// `memory/attention.db`); never migrates it.
     Export {
         /// The list to copy (default: the configured database).
@@ -115,40 +122,63 @@ enum Top {
         /// The new file; must not exist.
         #[arg(long)]
         to: PathBuf,
-        /// Mark the list as handed over, with this note.
-        #[arg(long)]
-        hand_over: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
 enum OpCommand {
-    /// The outcome of each id, without writing (`unknown` when there is no
-    /// record).
-    Status { ids: Vec<String> },
-    /// The outcome of each id; an id without a record is recorded as given
-    /// up, so it is not applied if it arrives later.
-    Resolve { ids: Vec<String> },
+    /// The outcome of the id: `applied` with the stored result, or
+    /// `unknown` when there is no record.
+    Status { id: String },
 }
 
 #[derive(Subcommand)]
 enum SyncCommand {
-    /// Apply the pending files once.
-    Apply,
     /// Publish the snapshot if it is needed.
     Snapshot,
     /// Write a backup copy now and delete copies beyond the kept ones.
     Backup,
-    /// Run until stopped: apply pending files every --interval seconds,
-    /// file due recurring tasks every minute, publish the snapshot when it
-    /// is needed (checked every --snapshot-every seconds), and write a
-    /// backup copy every `backup_every_minutes`. Stops when the list was
-    /// handed over.
+    /// Run until stopped: file due recurring tasks every minute, publish
+    /// the snapshot when it is needed (checked every --snapshot-every
+    /// seconds), write a backup copy every `backup_every_minutes`, and
+    /// delete operation records older than 30 days once a day.
     Run {
         #[arg(long, default_value_t = 10)]
         interval: u64,
         #[arg(long, default_value_t = 30)]
         snapshot_every: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum NoteCommand {
+    /// The notes to file now (not changed in the last --settle-secs), the
+    /// list's categories, the notes still settling and the conflict copies.
+    Waiting {
+        #[arg(long, default_value_t = notes::SETTLE.as_secs())]
+        settle_secs: u64,
+    },
+    /// File one note: add its tasks in one transaction (source
+    /// `offline-note`, a source key from the note's name, the digest of its
+    /// text and the task's position), append their ids to the note and move
+    /// it to `filed/<YYYY-MM>/`. The tasks are a JSON object
+    /// `{"items": [{"category", "title", "description"?, "due_at"?,
+    /// "planned_at"?, "urgent"?, "source_url"?}, …]}` given with --items or
+    /// on stdin. A note whose tasks an earlier run added is only moved.
+    File {
+        /// The note's file name in the notes folder.
+        name: String,
+        /// The tasks (else read from stdin).
+        #[arg(long)]
+        items: Option<String>,
+    },
+    /// Record that a note cannot be read as tasks; the note stays.
+    Problem {
+        /// The note's file name in the notes folder.
+        name: String,
+        /// One or two sentences for the operator.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -161,6 +191,17 @@ enum ProblemsCommand {
     },
     /// Mark a problem as reported to the operator.
     Ack { id: String },
+    /// Record a problem (the filing job's script records its own failures
+    /// here). Recorded once per kind and subject.
+    Add {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+        /// One or two sentences for the operator.
+        #[arg(long)]
+        detail: String,
+    },
 }
 
 /// `needs-me.toml`. Relative paths are relative to the file's folder.
@@ -171,10 +212,11 @@ struct Config {
     /// IANA time zone for recurring series and dates (default NUCLEUS_TZ,
     /// then TZ, then UTC).
     time_zone: Option<String>,
-    /// The hidden sync folder of the vault, for the sync commands.
+    /// The hidden sync folder of the vault, for the snapshot.
     sync_dir: Option<PathBuf>,
-    /// Hours an add with an unknown category is retried (24).
-    category_wait_hours: Option<i64>,
+    /// The vault's notes folder (`<vault>/0-Inbox/Needs-me`), for the note
+    /// commands.
+    notes_dir: Option<PathBuf>,
     /// The snapshot is published again when older than this (60).
     snapshot_max_age_minutes: Option<i64>,
     /// The backup folder (default `backups/` next to the database).
@@ -267,13 +309,13 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
         Top::Digest { file } => return digest_file(&file.clone().map_or_else(need_db, Ok)?).await,
         Top::Compare { to, file } => {
             let ledger = file.clone().map_or_else(need_db, Ok)?;
-            let found = handover::compare(&ledger, to).await?;
+            let found = transfer::compare(&ledger, to).await?;
             ensure!(found.same, "the tables {:?} differ between {} and {}", found.different, ledger.display(), to.display());
             return Ok(serde_json::to_value(found)?);
         }
-        Top::Export { from, to, hand_over } => {
+        Top::Export { from, to } => {
             let source = from.clone().map_or_else(need_db, Ok)?;
-            return Ok(serde_json::to_value(handover::export(&source, to, hand_over.as_deref()).await?)?);
+            return Ok(serde_json::to_value(transfer::export(&source, to).await?)?);
         }
         _ => {}
     }
@@ -290,9 +332,7 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
             .map(SyncDir::new)
             .context("`sync_dir` is not set in needs-me.toml")
     };
-    let settings = pending::Settings {
-        category_wait: config.category_wait_hours.map_or(pending::Settings::default().category_wait, TimeDelta::hours),
-    };
+    let notes_dir = || config.notes_dir.clone().map(resolve).context("`notes_dir` is not set in needs-me.toml");
     let max_age = TimeDelta::minutes(config.snapshot_max_age_minutes.unwrap_or(60).max(1));
     let backups = config.backup_dir.clone().map(resolve).unwrap_or_else(|| backup::backup_dir(&db_path));
     if let Top::Restore { from, dry_run, confirm, while_job_runs } = &cli.command {
@@ -325,6 +365,8 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
     let op = match (&cli.op_id, &cli.requested_at) {
         (Some(id), at) => {
             ops::check_id(id)?;
+            // The time is recorded with the operation and is not part of
+            // its identity, so a repeat without it is still recognised.
             let requested_at = match at {
                 Some(text) => chrono::DateTime::parse_from_rfc3339(text)
                     .map_err(|e| attention::Refused(format!("--requested-at: {e}")))?
@@ -338,82 +380,83 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
     };
     // After the command the write-ahead log is moved into the database file
     // and the pool is closed, so a copy of the file alone is complete.
-    let result: Result<Value> = async { Ok(match cli.command {
-        Top::Init => json!({"database": db_path.display().to_string()}),
-        Top::Digest { .. } | Top::Compare { .. } | Top::Export { .. } | Top::Restore { .. } => {
-            unreachable!("handled above")
-        }
-        Top::Op { command } => match command {
-            OpCommand::Status { ids } => serde_json::to_value(ops::resolve(&db, &ids, false).await?)?,
-            OpCommand::Resolve { ids } => serde_json::to_value(ops::resolve(&db, &ids, true).await?)?,
-        },
-        Top::Shared(command) => {
-            if let Some(read) = command.as_read() {
-                ensure!(op.is_none(), "a read takes no operation id");
-                if cli.envelope {
-                    let text = stdin_text()?;
-                    let request: ReadRequest =
-                        if text.trim().is_empty() { ReadRequest::default() } else { serde_json::from_str(&text)? };
-                    // The answers about unconfirmed changes first (a write),
-                    // then the list and the applied pending ids in one read
-                    // transaction, so a pending add that commits meanwhile is
-                    // in both or in neither.
-                    reply.resolved = ops::resolve(&db, &request.resolve_ids, true).await?;
-                    let mut conn = db.acquire().await?;
-                    sqlx::query("BEGIN").execute(&mut *conn).await?;
-                    let result = async {
-                        let applied = ops::applied_among(&mut conn, &request.pending_ids).await?;
-                        let value = read.run_in(&mut conn).await?;
-                        Ok::<_, anyhow::Error>((applied, value))
-                    }
-                    .await;
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                    let (applied, value) = result?;
-                    reply.applied_ids = applied;
-                    return Ok(value);
+    let result: Result<Value> = async {
+        Ok(match cli.command {
+            Top::Init => json!({"database": db_path.display().to_string()}),
+            Top::Digest { .. } | Top::Compare { .. } | Top::Export { .. } | Top::Restore { .. } => {
+                unreachable!("handled above")
+            }
+            Top::Op { command: OpCommand::Status { id } } => ops::status(&db, &id).await?,
+            Top::Shared(command) => {
+                if let Some(read) = command.as_read() {
+                    ensure!(op.is_none(), "a read takes no operation id");
+                    return read.run(&db).await;
                 }
-                return read.run(&db).await;
+                reply.op_id = op.as_ref().map(|op| op.id.clone());
+                let stdin = if command.takes_stdin() { stdin_text()? } else { String::new() };
+                execute(&db, command, &stdin, &Env { zone, op }).await?
             }
-            reply.op_id = op.as_ref().map(|op| op.id.clone());
-            let stdin = if command.takes_stdin() { stdin_text()? } else { String::new() };
-            execute(&db, command, &stdin, &Env { zone, join_repeats: true, op }).await?
-        }
-        Top::Sync { command } => match command {
-            SyncCommand::Apply => serde_json::to_value(pending::apply_pass(&db, &sync_dir()?, Utc::now(), &settings).await?)?,
-            SyncCommand::Snapshot => json!({"published": snapshot::publish(&db, &sync_dir()?, Utc::now(), max_age).await?}),
-            SyncCommand::Backup => {
-                let written = backup::write_backup(&db, &backups, Utc::now()).await?;
-                let deleted = backup::prune(&backups, config.backup_hourly_keep.unwrap_or(48), config.backup_daily_keep.unwrap_or(30))?;
-                json!({"written": written.display().to_string(), "deleted": deleted.len()})
-            }
-            SyncCommand::Run { interval, snapshot_every } => {
-                let Some(lock) = backup::try_job_lock(&db_path)? else {
-                    bail!("another job or a restore holds {}", backup::job_lock_path(&db_path).display());
-                };
-                let job = Job {
-                    db_path: db_path.clone(),
-                    dir: sync_dir()?,
-                    zone,
-                    interval: std::time::Duration::from_secs(interval.max(1)),
-                    snapshot_every: std::time::Duration::from_secs(snapshot_every.max(1)),
-                    settings,
-                    max_age,
-                    backups,
-                    backup_every: TimeDelta::minutes(config.backup_every_minutes.unwrap_or(60).max(1)),
-                    hourly_keep: config.backup_hourly_keep.unwrap_or(48),
-                    daily_keep: config.backup_daily_keep.unwrap_or(30),
-                };
-                let stopped = job.run(&db).await;
-                drop(lock);
-                stopped?;
-                Value::Null
-            }
-        },
-        Top::Problems { command } => match command {
-            ProblemsCommand::List { all } => serde_json::to_value(pending::problems(&db, all).await?)?,
-            ProblemsCommand::Ack { id } => json!({"acknowledged": pending::ack(&db, &id, Utc::now()).await?}),
-        },
-    }) }
+            Top::Sync { command } => match command {
+                SyncCommand::Snapshot => {
+                    json!({"published": snapshot::publish(&db, &sync_dir()?, Utc::now(), max_age).await?})
+                }
+                SyncCommand::Backup => {
+                    let written = backup::write_backup(&db, &backups, Utc::now()).await?;
+                    let deleted = backup::prune(&backups, config.backup_hourly_keep.unwrap_or(48), config.backup_daily_keep.unwrap_or(30))?;
+                    json!({"written": written.display().to_string(), "deleted": deleted.len()})
+                }
+                SyncCommand::Run { interval, snapshot_every } => {
+                    let Some(lock) = backup::try_job_lock(&db_path)? else {
+                        bail!("another job or a restore holds {}", backup::job_lock_path(&db_path).display());
+                    };
+                    let job = Job {
+                        dir: sync_dir()?,
+                        zone,
+                        interval: std::time::Duration::from_secs(interval.max(1)),
+                        snapshot_every: std::time::Duration::from_secs(snapshot_every.max(1)),
+                        max_age,
+                        backups,
+                        backup_every: TimeDelta::minutes(config.backup_every_minutes.unwrap_or(60).max(1)),
+                        hourly_keep: config.backup_hourly_keep.unwrap_or(48),
+                        daily_keep: config.backup_daily_keep.unwrap_or(30),
+                    };
+                    job.run(&db).await;
+                    drop(lock);
+                    Value::Null
+                }
+            },
+            Top::Note { command } => match command {
+                NoteCommand::Waiting { settle_secs } => serde_json::to_value(
+                    notes::waiting(&db, &notes_dir()?, std::time::SystemTime::now(), std::time::Duration::from_secs(settle_secs))
+                        .await?,
+                )?,
+                NoteCommand::File { name, items } => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Items {
+                        items: Vec<notes::NoteItem>,
+                    }
+                    let text = match items {
+                        Some(text) => text,
+                        None => stdin_text()?,
+                    };
+                    let parsed: Items = serde_json::from_str(&text)
+                        .map_err(|e| attention::Refused(format!("the tasks of the note: {e}")))?;
+                    serde_json::to_value(notes::file(&db, &notes_dir()?, &name, parsed.items, Utc::now(), zone).await?)?
+                }
+                NoteCommand::Problem { name, reason } => {
+                    json!({"recorded": notes::problem(&db, &notes_dir()?, &name, &reason, Utc::now()).await?})
+                }
+            },
+            Top::Problems { command } => match command {
+                ProblemsCommand::List { all } => serde_json::to_value(problems::list(&db, all).await?)?,
+                ProblemsCommand::Ack { id } => json!({"acknowledged": problems::ack(&db, &id, Utc::now()).await?}),
+                ProblemsCommand::Add { kind, subject, detail } => json!({
+                    "recorded": problems::record(&db, &kind, &subject, json!({"detail": detail}), Utc::now()).await?
+                }),
+            },
+        })
+    }
     .await;
     // Best effort: another process that reads the list at this moment can
     // keep part of the log; the move procedures copy with `export`, never
@@ -423,16 +466,14 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
     result
 }
 
-/// The homelab job: one process that applies pending files, files due
-/// recurring tasks, publishes the snapshot and writes backup copies. One
-/// JSON line per step that did something, on stdout; errors on stderr.
+/// The homelab job: one process that files due recurring tasks, publishes
+/// the snapshot, writes backup copies and deletes old operation records.
+/// One JSON line per step that did something, on stdout; errors on stderr.
 struct Job {
-    db_path: PathBuf,
     dir: SyncDir,
     zone: chrono_tz::Tz,
     interval: std::time::Duration,
     snapshot_every: std::time::Duration,
-    settings: pending::Settings,
     max_age: TimeDelta,
     backups: PathBuf,
     backup_every: TimeDelta,
@@ -441,9 +482,8 @@ struct Job {
 }
 
 impl Job {
-    /// Runs until the list is handed over (then returns the reason as an
-    /// error, so the service manager shows that it stopped).
-    async fn run(&self, db: &sqlx::SqlitePool) -> Result<()> {
+    /// Runs until the process is stopped.
+    async fn run(&self, db: &sqlx::SqlitePool) {
         println!(
             "{}",
             json!({"at": Utc::now(), "started": {"sync_dir": self.dir.root, "backups": self.backups,
@@ -451,22 +491,12 @@ impl Job {
                 "daily_keep": self.daily_keep}})
         );
         let minute = std::time::Duration::from_secs(60);
+        let day = std::time::Duration::from_secs(24 * 3600);
         let mut last_series: Option<std::time::Instant> = None;
         let mut last_snapshot: Option<std::time::Instant> = None;
+        let mut last_prune: Option<std::time::Instant> = None;
         loop {
-            if let Err(e) = handover::check_file(&self.db_path).await {
-                if e.is::<handover::HandedOver>() {
-                    println!("{}", json!({"at": Utc::now(), "stopped": format!("{e:#}")}));
-                    return Err(e);
-                }
-                eprintln!("{} reading the hand-over mark failed: {e:#}", Utc::now());
-            }
             let now = Utc::now();
-            match pending::apply_pass(db, &self.dir, now, &self.settings).await {
-                Ok(report) if !report.is_empty() => println!("{}", json!({"at": now, "pending": report})),
-                Ok(_) => {}
-                Err(e) => eprintln!("{now} applying pending files failed: {e:#}"),
-            }
             if last_series.is_none_or(|at| at.elapsed() >= minute) {
                 last_series = Some(std::time::Instant::now());
                 match series::materialize(db, now, self.zone).await {
@@ -500,6 +530,14 @@ impl Job {
                 },
                 Ok(false) => {}
                 Err(e) => eprintln!("{now} reading the backup folder failed: {e:#}"),
+            }
+            if last_prune.is_none_or(|at| at.elapsed() >= day) {
+                last_prune = Some(std::time::Instant::now());
+                match ops::prune(db, now).await {
+                    Ok(0) => {}
+                    Ok(deleted) => println!("{}", json!({"at": now, "operations_deleted": deleted})),
+                    Err(e) => eprintln!("{now} deleting old operation records failed: {e:#}"),
+                }
             }
             std::io::Write::flush(&mut std::io::stdout()).ok();
             tokio::time::sleep(self.interval).await;

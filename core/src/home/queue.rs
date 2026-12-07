@@ -38,10 +38,11 @@ pub struct AttentionHome {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::attention::remote::Origin>,
-    /// Adds kept on this machine that are not on the list yet.
+    /// Offline notes in the vault's notes folder that are not on the list
+    /// yet.
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending: Option<crate::attention::pending::PendingBlock>,
+    pub notes: Option<crate::attention::notes::NotesBlock>,
 }
 
 fn instant(value: AttentionDate, zone: Tz, deadline: bool) -> Option<DateTime<Utc>> {
@@ -179,22 +180,22 @@ pub fn attention_home(mut listing: Listing, now: DateTime<Utc>, zone: Tz) -> Att
         overdue,
         urgent,
         origin: None,
-        pending: None,
+        notes: None,
     }
 }
 
 /// [`attention_home`] of a list read from the homelab or its copy, with
-/// where it came from and the pending adds (shown apart from the list).
+/// where it came from and the offline notes (shown apart from the list).
 pub fn attention_home_from(
     listing: Listing,
     origin: crate::attention::remote::Origin,
-    pending: crate::attention::pending::PendingBlock,
+    notes: crate::attention::notes::NotesBlock,
     now: DateTime<Utc>,
     zone: Tz,
 ) -> AttentionHome {
     let mut home = attention_home(listing, now, zone);
     home.origin = Some(origin);
-    home.pending = (!pending.is_empty()).then_some(pending);
+    home.notes = (!notes.is_empty()).then_some(notes);
     home
 }
 

@@ -47,7 +47,22 @@ async fn migrate(root: &Path) -> Result<()> {
         };
     }
     store!(core::agent_msg::SCHEMA, core::agent_msg::log_db(root));
-    store!(core::attention::SCHEMA, core::attention::open(root));
+    // With the list on another machine (ADR-051), the local file is not
+    // opened, created or migrated; settings that cannot be read fail the
+    // run, as the mode is then unknown.
+    match core::attention::remote::Remote::for_workspace(root) {
+        Ok(Some(_)) => println!(
+            "{} - -> - the list is on another machine ([needs_me] mode = \"remote\"); not opened",
+            core::attention::SCHEMA.db
+        ),
+        Ok(None) => {
+            store!(core::attention::SCHEMA, core::attention::open(root));
+        }
+        Err(e) => {
+            eprintln!("{} - the needs_me settings cannot be read: {e:#}", core::attention::SCHEMA.db);
+            failures += 1;
+        }
+    }
     store!(
         core::backup_offsite::SCHEMA,
         core::backup_offsite::open(root)

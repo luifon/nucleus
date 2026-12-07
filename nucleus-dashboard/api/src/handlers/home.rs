@@ -75,8 +75,8 @@ fn unavailable(error: anyhow::Error) -> HomeError {
 }
 
 /// An error of the list on the homelab, by its outcome: not made because
-/// the homelab was not reachable or failed (503), outcome not known yet
-/// (504, the next read shows it), or refused by the list's rules. The
+/// the homelab was not reachable or failed (503), not confirmed (504: the
+/// list shows whether it was made), or refused by the list's rules. The
 /// homelab's refusals arrive as text, so they are recognised by the texts
 /// of the local errors.
 fn remote_error(error: anyhow::Error) -> HomeError {
@@ -233,8 +233,8 @@ async fn queue(
     confirmed: Option<Extension<ConfirmedRead>>,
 ) -> ApiResult<home::AttentionHome> {
     if let Some(remote) = state.remote()? {
-        let (listing, origin, pending) = remote.listing(true).await.map_err(remote_error)?;
-        return Ok(Json(home::attention_home_from(listing, origin, pending, Utc::now(), nucleus_tz())));
+        let (listing, origin, notes) = remote.listing(true).await.map_err(remote_error)?;
+        return Ok(Json(home::attention_home_from(listing, origin, notes, Utc::now(), nucleus_tz())));
     }
     let listing = match state.read_ledger(confirmed.is_some()).await? {
         Some(pool) => attention::listing(&pool, true).await.map_err(unavailable)?,
@@ -266,10 +266,11 @@ async fn file(
         urgent: Some(fields.urgent),
     };
     if let Some(remote) = state.remote()? {
-        // 202: the homelab did not answer; the task is kept and added later.
+        // 202: the homelab is not reachable; the task was written as an
+        // offline note and is added when the note reaches the homelab.
         return Ok(match remote.add(input).await.map_err(remote_error)? {
             Added::Filed(item) => Json(item).into_response(),
-            kept => (StatusCode::ACCEPTED, Json(kept.into_output())).into_response(),
+            noted => (StatusCode::ACCEPTED, Json(noted.into_output())).into_response(),
         });
     }
     Ok(Json(
@@ -625,14 +626,15 @@ mod tests {
     }
 
     /// ADR-051, "One list on the homelab": with the homelab unreachable the
-    /// queue comes from the copy and says so, a filed task is kept (202)
-    /// and shown apart from the list, and an edit is refused with the
-    /// plain message. The local file is never created.
+    /// queue comes from the copy and says so, a filed task is written as an
+    /// offline note (202) and shown apart from the list, and an edit is
+    /// refused with the plain message. The local file is never created.
     #[tokio::test]
-    async fn an_offline_homelab_shows_the_copy_keeps_adds_and_refuses_edits() {
+    async fn an_offline_homelab_shows_the_copy_writes_a_note_and_refuses_edits() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let sync = root.path().join("vault/.needs-me");
+        std::fs::create_dir_all(root.path().join("vault/0-Inbox")).unwrap();
         let ssh = root.path().join("ssh");
         std::fs::write(&ssh, "#!/bin/sh\necho 'ssh: Could not resolve hostname' >&2\nexit 255\n").unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -650,7 +652,7 @@ mod tests {
         attention::add(&homelab, serde_json::from_value(json!({"category":"Example","title":"On the list","source":"cli"})).unwrap())
             .await
             .unwrap();
-        let dir = attention::pending::SyncDir::new(&sync);
+        let dir = attention::snapshot::SyncDir::new(&sync);
         attention::snapshot::publish(&homelab, &dir, Utc::now(), chrono::TimeDelta::hours(1)).await.unwrap();
         let state = Arc::new(HomeState {
             config: home::HomeConfig::default(),
@@ -664,21 +666,24 @@ mod tests {
             "request_id": uuid::Uuid::new_v4(), "title": "Filed offline",
             "category": "Example", "urgent": false
         });
-        let (status, kept) = request(&app, "/attention", Some(file_body)).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{kept}");
-        assert_eq!(kept["pending"]["title"], "Filed offline");
+        let (status, noted) = request(&app, "/attention", Some(file_body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{noted}");
+        let file = noted["offline_note"]["file"].as_str().unwrap();
+        let text = std::fs::read_to_string(root.path().join("vault/0-Inbox/Needs-me").join(file)).unwrap();
+        assert!(text.contains("# Filed offline") && text.contains("- Category: Example"), "{text}");
         let (status, queue) = request(&app, "/attention", None).await;
         assert_eq!(status, StatusCode::OK, "{queue}");
         assert_eq!(queue["origin"]["source"], "snapshot");
         assert!(queue["origin"]["taken_at"].is_string());
-        assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "the kept add is not in the list");
-        assert_eq!(queue["pending"]["label"], "pending, not yet on the list");
-        assert_eq!(queue["pending"]["adds"][0]["title"], "Filed offline");
+        assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "the note is not in the list");
+        assert_eq!(queue["notes"]["label"], "offline notes, not yet on the list");
+        assert_eq!(queue["notes"]["notes"][0]["title"], "Filed offline");
         let id = queue["rows"][0]["item"]["id"].as_str().unwrap().to_owned();
         let edit = json!({"expected_updated_at": queue["rows"][0]["item"]["updated_at"], "status": "completed"});
         let (status, refused) = request(&app, &format!("/attention/{id}"), Some(edit)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(refused["error"].as_str().unwrap().contains("The change was not made. Do it again when the homelab is back."));
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("The change was not made") && error.contains("Do it again when the homelab is back."), "{error}");
         // The history read from the copy says so too.
         let (status, history) = request(&app, &format!("/attention/{id}/history"), None).await;
         assert_eq!(status, StatusCode::OK, "{history}");

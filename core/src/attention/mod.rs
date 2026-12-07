@@ -1,13 +1,14 @@
 //! Operator actions surfaced by the vault home and other local clients.
 pub mod backup;
-pub mod handover;
+pub mod files;
 pub mod holidays;
+pub mod notes;
 pub mod ops;
-pub mod pending;
+pub mod problems;
 pub mod remote;
 pub mod series;
 pub mod snapshot;
-pub mod unconfirmed;
+pub mod transfer;
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -117,34 +118,26 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
         },
         crate::migrate::Migration {
             version: 6,
-            name: "operations, pending files and problems",
+            name: "operations and problems",
             step: crate::migrate::Step::Rust(homelab_tables),
         },
     ],
 };
 
 /// Tables of the ledger on the homelab (ADR-051, "One list on the
-/// homelab"). `operations`: every operation that came with an operation id
-/// (a change sent over SSH, a pending add) with the digest of its content
-/// and its result, written in the change's own transaction (`ops`).
-/// `pending_seen`: when the homelab first saw each pending file.
-/// `problems`: failed and long-waiting pending files for the agents to
-/// report. `attention_items.requested_at`: when the add was requested (the
-/// requesting machine's time), for the window that joins repeated adds.
+/// homelab"). `operations`: every change that came with an operation id
+/// (a change sent from the Mac over SSH) with the digest of its content and
+/// its result, written in the change's own transaction (`ops`).
+/// `problems`: notes the filing job could not read and failed runs of the
+/// job, for the agents to report (`problems`).
 const HOMELAB_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS operations (
     op_id TEXT PRIMARY KEY,
     command TEXT NOT NULL,
-    payload_sha256 TEXT,
-    outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'given_up')),
-    result TEXT,
-    requested_at TEXT,
+    payload_sha256 TEXT NOT NULL,
+    result TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
     recorded_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pending_seen (
-    name TEXT PRIMARY KEY,
-    first_seen_at TEXT NOT NULL,
-    reported INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS problems (
     id TEXT PRIMARY KEY,
@@ -169,13 +162,6 @@ fn homelab_tables(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()
                 .context("missing table name")?;
             crate::migrate::require_table_definition(&mut tx, table, statement).await?;
         }
-        add_item_column(
-            &mut tx,
-            "requested_at",
-            "ALTER TABLE attention_items ADD COLUMN requested_at TEXT",
-            ("TEXT", 0, None, 0),
-        )
-        .await?;
         tx.commit().await?;
         Ok(())
     })
@@ -407,11 +393,8 @@ pub async fn open_existing(workspace: &Path) -> Result<Option<SqlitePool>> {
     open_at(&path).await.map(Some)
 }
 
-/// The local ledger. A file that was handed over to the homelab is refused
-/// before it is opened, so local mode chosen by mistake (a settings file
-/// read wrongly) never writes to the old list.
+/// The local ledger.
 pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
-    handover::check_file(path).await?;
     let pool = crate::db::open_private(path).await?;
     crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
@@ -422,9 +405,8 @@ pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
 /// it, neither the file nor its folder is ever created (also when the file
 /// disappears after the check), so a mistyped path is an error, not a new
 /// empty list. The file gets mode 0600 and its folder 0700 when this
-/// account owns them. A file written by a newer program, a file that was
-/// handed over, and a file whose tables differ from this program's schema
-/// after migration are refused.
+/// account owns them. A file written by a newer program and a file whose
+/// tables differ from this program's schema after migration are refused.
 pub async fn open_file(path: &Path, create: bool) -> Result<SqlitePool> {
     let pool = open_file_unmigrated(path, create).await?;
     crate::migrate::migrate(&pool, &SCHEMA).await?;
@@ -449,7 +431,6 @@ pub async fn open_file_unmigrated(path: &Path, create: bool) -> Result<SqlitePoo
         );
     }
     crate::migrate::fence_file_as(path, &SCHEMA).await?;
-    handover::check_file(path).await?;
     let pool = if create { crate::db::open_private(path).await? } else { crate::db::open_private_existing(path).await? };
     #[cfg(unix)]
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -543,8 +524,8 @@ fn timestamp() -> String {
 
 /// The request breaks the ledger's rules (an empty title, a bad date, an
 /// unknown status). The homelab program answers it as a refusal of the
-/// input, which is the only answer that lets the Mac delete the copy of an
-/// add it kept (ADR-051, "One list on the homelab").
+/// input, so the Mac reports it as refused, not as a failure of the
+/// homelab (ADR-051, "One list on the homelab").
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Refused(pub String);
@@ -560,17 +541,15 @@ pub fn is_refusal(error: &anyhow::Error) -> bool {
     refusal_kind(error).is_some()
 }
 
-/// What kind of refusal `error` is: `unknown_category` (the add waits for
-/// the category), `operation_reused`, `given_up`, or `rules` (any other
-/// rule of the list). `None` for a failure of the machine.
+/// What kind of refusal `error` is: `unknown_category`, `operation_reused`,
+/// or `rules` (any other rule of the list). `None` for a failure of the
+/// machine.
 pub fn refusal_kind(error: &anyhow::Error) -> Option<&'static str> {
     error.chain().find_map(|cause| {
         if cause.is::<UnknownCategory>() {
             Some("unknown_category")
         } else if cause.is::<ops::OperationReused>() {
             Some("operation_reused")
-        } else if cause.is::<ops::OperationGivenUp>() {
-            Some("given_up")
         } else if cause.is::<Refused>()
             || cause.is::<FilingConflict>()
             || cause.is::<Conflict>()
@@ -635,14 +614,10 @@ fn date(value: Option<&str>) -> Result<Option<String>> {
         .transpose()
 }
 
-/// Begin a write transaction (`BEGIN IMMEDIATE`) and refuse it when the
-/// ledger was handed over (`handover`). Every write of the ledger starts
-/// here, so a process that opened the file before a hand-over cannot write
-/// after it.
+/// Begin a write transaction (`BEGIN IMMEDIATE`): it takes the write lock at
+/// once, so two writers never both read and then both write.
 pub(crate) async fn begin_write(db: &SqlitePool) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    handover::refuse_if_handed_over(&mut tx).await?;
-    Ok(tx)
+    Ok(db.begin_with("BEGIN IMMEDIATE").await?)
 }
 
 pub async fn add_category(db: &SqlitePool, name: &str) -> Result<()> {
@@ -768,17 +743,6 @@ async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Re
 
 const TITLE_MAX_BYTES: usize = 300;
 
-/// On the homelab, an add without a source key joins the task whose
-/// original filing (as recorded when it was filed, whatever was edited or
-/// completed since) has the same source and details and whose add was
-/// requested within this time before or after it (a rolling window, so two
-/// requests a few seconds apart always match, whatever the hour). It
-/// catches an add repeated by hand after its answer was lost. Two tasks
-/// with the same details within this time need different text or a source
-/// key. The same request sent twice is recognised by its operation id
-/// (`ops`), not by this window. Local mode (`add`) does not join.
-pub const REPEAT_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
-
 /// The checked fields of an add, before any database work.
 pub struct CheckedNew {
     input: NewItem,
@@ -794,8 +758,8 @@ impl CheckedNew {
 }
 
 /// Check an add's fields without the ledger: every rule except the
-/// category, which only the ledger knows. The Mac runs this before it keeps
-/// an add, so a pending file never holds input the homelab would refuse.
+/// category, which only the ledger knows. The Mac runs this before it sends
+/// an add or writes it into an offline note.
 pub fn check_new(input: NewItem) -> Result<CheckedNew> {
     required(&input.title, "title", TITLE_MAX_BYTES)?;
     required(&input.source, "source", 120)?;
@@ -809,70 +773,44 @@ pub fn check_new(input: NewItem) -> Result<CheckedNew> {
     Ok(CheckedNew { input, due_at, planned_at, urgent })
 }
 
-fn micros(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-}
-
-/// File a task in local mode: no operation id, no repeat window (each call
-/// files its own task, as before the homelab list).
+/// File a task: no operation id; each call files its own task, except an
+/// add whose source and source key name an existing task (`add_in`).
 pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
-    let value = ops::run(db, None, async |conn| {
-        Ok(serde_json::to_value(add_in(conn, input, Utc::now(), None, false).await?)?)
-    })
-    .await?;
+    let value = ops::run(db, None, async |conn| Ok(serde_json::to_value(add_in(conn, input, None).await?)?)).await?;
     Ok(serde_json::from_value(value)?)
 }
 
-/// The content of an add that identifies it with its operation id: the
-/// input and the time it was requested. An add over SSH and the pending
-/// file of the same add give the same content.
-pub fn add_payload(input: &NewItem, requested_at: DateTime<Utc>) -> Value {
-    serde_json::json!({"input": input, "requested_at": micros(requested_at)})
+/// The content of an add that identifies it with its operation id: its
+/// input. The time of the request is recorded with the operation but is not
+/// part of its identity, so the same add sent again with the same id is
+/// recognised whatever time a sender attaches to it.
+pub fn add_payload(input: &NewItem) -> Value {
+    serde_json::json!({"input": input})
 }
 
 /// File a task on the homelab. `op_id`, when given, is the operation id:
 /// it is recorded with the task in the same transaction, the same id with
-/// the same content returns the stored task and changes nothing, and the
-/// same id with other content is refused (`ops`). `requested_at` is when
-/// the add was requested (for an add kept on another machine, that
-/// machine's time when it was kept); it places the add in the
-/// [`REPEAT_WINDOW`].
+/// the same input returns the stored task and changes nothing, and the same
+/// id with other input is refused (`ops`). `requested_at` is when the
+/// sender asked for it, kept in the operation's record.
 pub async fn add_with(
     db: &SqlitePool,
     input: NewItem,
     op_id: Option<&str>,
     requested_at: DateTime<Utc>,
 ) -> Result<Item> {
-    let payload = add_payload(&input, requested_at);
+    let payload = add_payload(&input);
     let op = op_id.map(|id| ops::Op { id, command: "add", payload: &payload, requested_at });
-    let value = ops::run(db, op, async |conn| {
-        Ok(serde_json::to_value(add_in(conn, input, requested_at, op_id, true).await?)?)
-    })
-    .await?;
+    let value = ops::run(db, op, async |conn| Ok(serde_json::to_value(add_in(conn, input, op_id).await?)?)).await?;
     Ok(serde_json::from_value(value)?)
 }
 
-/// The original filing of the task `id`, as its `created` event recorded it.
-async fn original_filing(conn: &mut SqliteConnection, id: &str) -> Result<Option<Value>> {
-    let detail: Option<String> = sqlx::query_scalar(
-        "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(detail.as_deref().map(serde_json::from_str::<Value>).transpose()?.and_then(|d| d.get("filing").cloned()))
-}
-
-/// File a task inside the caller's transaction. With `join_repeats`, an
-/// unkeyed add whose original filing matches a task requested within the
-/// [`REPEAT_WINDOW`] returns that task.
-pub(crate) async fn add_in(
-    conn: &mut SqliteConnection,
-    input: NewItem,
-    requested_at: DateTime<Utc>,
-    op_id: Option<&str>,
-    join_repeats: bool,
-) -> Result<Item> {
+/// File a task inside the caller's transaction. An add with a source key
+/// whose source and key name an existing task returns that task when its
+/// original filing has the same details, and is refused
+/// ([`FilingConflict`]) when they differ. An add without a source key
+/// always files a new task.
+pub(crate) async fn add_in(conn: &mut SqliteConnection, input: NewItem, op_id: Option<&str>) -> Result<Item> {
     let CheckedNew { input, due_at, planned_at, urgent } = check_new(input)?;
     let now = timestamp();
     let tx = conn;
@@ -881,44 +819,17 @@ pub(crate) async fn add_in(
         "title": input.title.trim(), "category": category, "description": input.description,
         "source_url": input.source_url, "due_at": due_at, "planned_at": planned_at, "urgent": urgent,
     });
-    let repeated = match input.source_key {
-        Some(_) => None,
-        None if !join_repeats => None,
-        None => {
-            let candidates: Vec<Item> = sqlx::query_as(
-                "SELECT * FROM attention_items
-                 WHERE source = ? AND source_key IS NULL
-                   AND requested_at IS NOT NULL AND requested_at >= ? AND requested_at <= ?
-                 ORDER BY requested_at DESC, id",
-            )
-            .bind(&input.source)
-            .bind(micros(requested_at - REPEAT_WINDOW))
-            .bind(micros(requested_at + REPEAT_WINDOW))
-            .fetch_all(&mut *tx)
-            .await?;
-            let mut found = None;
-            for prior in candidates {
-                if original_filing(&mut *tx, &prior.id).await?.as_ref() == Some(&filing) {
-                    found = Some(prior);
-                    break;
-                }
-            }
-            found
-        }
-    };
-    let item = if let Some(prior) = repeated {
-        prior
-    } else {
+    let item = {
         let id = uuid::Uuid::new_v4().to_string();
         let item = sqlx::query_as::<_, Item>(
             "INSERT INTO attention_items
-             (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at,requested_at)
-             VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?,?)
+             (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?)
              ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
             .bind(&id).bind(&category).bind(input.title.trim())
             .bind(&input.description).bind(&input.source).bind(&input.source_key)
             .bind(&input.source_url).bind(if urgent {"urgent"} else {"normal"})
-            .bind(&due_at).bind(&planned_at).bind(&now).bind(&now).bind(micros(requested_at))
+            .bind(&due_at).bind(&planned_at).bind(&now).bind(&now)
             .fetch_optional(&mut *tx).await?;
         match item {
             Some(item) => {

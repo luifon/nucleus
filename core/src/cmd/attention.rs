@@ -74,12 +74,6 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: HolidayCommand,
     },
-    /// File again an add that is in `pending/failed/` (remote mode on the
-    /// Mac): the kept input with the fields of an optional JSON object on
-    /// stdin replaced (for example `{"category": "Home"}`). The failed
-    /// file and its reason are deleted once the new add is on the list or
-    /// kept.
-    Refile { file: String },
 }
 
 #[derive(Subcommand, Serialize, Debug)]
@@ -146,7 +140,6 @@ impl Command {
                 | Command::Edit { .. }
                 | Command::Import
                 | Command::ReminderFiredBatch
-                | Command::Refile { .. }
                 | Command::Series { command: SeriesCommand::Add | SeriesCommand::Edit { .. } }
         )
     }
@@ -176,7 +169,6 @@ impl Command {
             Command::Holiday { command: HolidayCommand::List { .. } } => "holiday list",
             Command::Holiday { command: HolidayCommand::Add { .. } } => "holiday add",
             Command::Holiday { command: HolidayCommand::Remove { .. } } => "holiday remove",
-            Command::Refile { .. } => "refile",
         }
     }
 }
@@ -203,9 +195,6 @@ pub(crate) struct OpRequest {
 /// How [`execute`] runs a command.
 pub(crate) struct Env {
     pub zone: chrono_tz::Tz,
-    /// Join an add repeated by hand ([`attention::REPEAT_WINDOW`]); on the
-    /// homelab only.
-    pub join_repeats: bool,
     pub op: Option<OpRequest>,
 }
 
@@ -235,12 +224,9 @@ pub(crate) async fn execute(db: &sqlx::SqlitePool, command: Command, stdin: &str
     match command {
         Command::Add => {
             let input = parse(stdin)?;
-            let requested_at = env.op.as_ref().map_or_else(Utc::now, |op| op.requested_at);
-            let item = if env.join_repeats {
-                attention::add_with(db, input, env.op.as_ref().map(|op| op.id.as_str()), requested_at).await?
-            } else {
-                anyhow::ensure!(env.op.is_none(), "an operation id is only used on the homelab");
-                attention::add(db, input).await?
+            let item = match &env.op {
+                Some(op) => attention::add_with(db, input, Some(&op.id), op.requested_at).await?,
+                None => attention::add(db, input).await?,
             };
             return Ok(serde_json::to_value(item)?);
         }
@@ -256,7 +242,6 @@ pub(crate) async fn execute(db: &sqlx::SqlitePool, command: Command, stdin: &str
             }
             return Ok(Value::Array(out));
         }
-        Command::Refile { .. } => bail!("refile works on the Mac with the list on the homelab"),
         _ => {}
     }
     let body: Value = if stdin.trim().is_empty() { Value::Null } else { serde_json::from_str(stdin).unwrap_or(Value::String(stdin.into())) };
@@ -304,8 +289,7 @@ async fn change(conn: &mut sqlx::SqliteConnection, command: Command, stdin: &str
         | Command::History { .. }
         | Command::Add
         | Command::Materialize
-        | Command::ReminderFiredBatch
-        | Command::Refile { .. } => unreachable!("handled by execute"),
+        | Command::ReminderFiredBatch => unreachable!("handled by execute"),
     })
 }
 
@@ -334,11 +318,6 @@ async fn run_remote(remote: &Remote, command: Command, args: Vec<String>) -> Res
         Command::Add => {
             let input = parse(&stdin_text()?)?;
             Ok(remote.add(input).await?.into_output())
-        }
-        Command::Refile { file } => {
-            let text = stdin_text()?;
-            let overrides: Value = if text.trim().is_empty() { Value::Null } else { parse(&text)? };
-            Ok(remote.refile(&file, &overrides).await?.into_output())
         }
         Command::Materialize => bail!(
             "the homelab job files due recurring tasks every minute; there is nothing to run on the Mac"
@@ -375,7 +354,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
         None => {
             let db = attention::open(&workspace).await.context("opening operator task store")?;
             let stdin = if cli.command.takes_stdin() { stdin_text()? } else { String::new() };
-            let env = Env { zone: crate::claude_session::nucleus_tz(), join_repeats: false, op: None };
+            let env = Env { zone: crate::claude_session::nucleus_tz(), op: None };
             execute(&db, cli.command, &stdin, &env).await?
         }
     };

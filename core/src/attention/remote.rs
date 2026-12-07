@@ -1,5 +1,5 @@
 //! The list on the homelab, used from the Mac (ADR-051, "One list on the
-//! homelab" and "Operation ids and the three outcomes").
+//! homelab").
 //!
 //! With `[needs_me] mode = "remote"` in `nucleus.toml`, every reader and
 //! writer of the list on the Mac goes through [`Remote`]: it runs the
@@ -7,38 +7,35 @@
 //! `memory/attention.db` is not opened in this mode.
 //!
 //! Every change carries an operation id the Mac made (`ops`). A change has
-//! one of three outcomes, never reported as one message:
+//! one of three outcomes, each with its own message:
 //!
-//! - **applied**: the homelab answered for that operation id;
-//! - **not applied**: SSH could not reach the homelab before the program
-//!   ran, the program reported an error (its transaction did not commit),
-//!   or the list's rules refused the change (with the homelab's reason);
-//! - **unknown**: the change was sent and no answer came. The Mac then asks
-//!   the homelab about the id (`op resolve`, which records an id without a
-//!   row as given up, so the answer "not applied" stays true). When that
-//!   question gets no answer either, the change is recorded in
-//!   `unconfirmed` and every later read asks again and shows the outcome.
+//! - **made**: the homelab answered for that operation id;
+//! - **not made**: SSH could not reach the homelab before the program ran
+//!   ([`Offline`]), the program reported an error and committed nothing
+//!   ([`NotMade`]), or the list's rules refused the change
+//!   ([`RefusedThere`]);
+//! - **not confirmed** ([`NotConfirmed`]): the change was sent and no
+//!   answer came. Inside the same command the Mac asks the homelab about
+//!   the id (`op status`, which writes nothing) and, when the homelab has
+//!   no record of it, sends the change once more with the same id (a repeat
+//!   is harmless: the homelab applies an id once). When that gets no answer
+//!   either, the command says the change is not confirmed and that the list
+//!   shows whether it was made. The Mac keeps no record of it.
 //!
-//! An add is written to `pending/` before the call and is deleted only when
-//! the homelab applied that id. An add the homelab cannot place yet (an
-//! unknown category) stays pending; an add refused for any other reason
-//! moves to `pending/failed/` with the reason. An add with an unknown
-//! outcome stays pending with the same id, so it is applied once.
-//!
-//! When the homelab does not answer a read, it comes from the snapshot the
-//! homelab publishes into the sync folder, opened read-only, and says so
-//! with its `origin`. Every read shows the pending adds, the failed files
-//! and the unconfirmed changes in a separate block, never merged into the
-//! list.
-use super::ops::Resolution;
-use super::pending::{self, PendingAdd, PendingBlock, SyncDir};
-use super::unconfirmed::{Record, Unconfirmed};
+//! When SSH cannot reach the homelab, an add is written as one markdown
+//! note into the vault's notes folder
+//! (`super::notes`); the homelab's filing job adds it later. Edit, done,
+//! delete and every other change are refused. A read comes from the
+//! snapshot the homelab publishes into the sync folder, opened read-only,
+//! and says so with its `origin`. Every read lists the notes waiting in the
+//! notes folder in a separate block, never merged into the list.
+use super::notes::{self, NotesBlock};
+use super::snapshot::SyncDir;
 use super::{check_new, holidays, history_in, listing_in, series, AttentionHistory, Item, Listing, NewItem};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,21 +48,20 @@ pub enum Mode {
     Remote,
 }
 
-/// The longest allowed call deadline of a change. FreeDesk stops a write
-/// after 10 s; [`WRITE_BUDGET`] leaves room for the question about an
-/// unanswered change.
+/// The longest allowed call deadline. FreeDesk stops a read after 8 s.
 pub const MAX_CALL_SECS: u64 = 7;
 
 /// The whole time a read may take, the snapshot included. FreeDesk stops a
 /// read after 8 s.
 pub const READ_BUDGET: Duration = Duration::from_secs(7);
 
-/// The part of [`READ_BUDGET`] kept for the snapshot when the homelab does
-/// not answer: the SSH call of a read gets at most the rest.
+/// The part of [`READ_BUDGET`] kept for the snapshot and the notes folder
+/// when the homelab does not answer: the SSH call of a read gets at most
+/// the rest.
 pub const SNAPSHOT_RESERVE: Duration = Duration::from_secs(2);
 
 /// The whole time a change may take, the question about an unanswered
-/// change included. FreeDesk stops a write after 10 s.
+/// change and its repeat included. FreeDesk stops a write after 10 s.
 pub const WRITE_BUDGET: Duration = Duration::from_secs(9);
 
 /// `[needs_me]` of `nucleus.toml`.
@@ -84,12 +80,12 @@ pub struct Section {
     /// Absolute path of the program on the homelab.
     pub program: Option<String>,
     /// Absolute path of the hidden sync folder on this machine
-    /// (`<vault>/.needs-me`).
+    /// (`<vault>/.needs-me`); it holds the homelab's snapshot.
     pub sync_dir: Option<PathBuf>,
-    /// A private folder of this machine for the records of unconfirmed
-    /// changes (default `<workspace>/memory/needs-me`).
+    /// Absolute path of the notes folder on this machine. Default: the
+    /// folder `0-Inbox/Needs-me` of the vault that holds `sync_dir`.
     #[serde(default)]
-    pub state_dir: Option<PathBuf>,
+    pub notes_dir: Option<PathBuf>,
     #[serde(default = "default_connect")]
     pub connect_timeout_secs: u64,
     /// The deadline of one call, connection included (2 to 7 seconds).
@@ -109,7 +105,7 @@ impl Section {
             run_as: String::new(),
             program: None,
             sync_dir: None,
-            state_dir: None,
+            notes_dir: None,
             connect_timeout_secs: default_connect(),
             call_timeout_secs: default_call(),
             ssh_program: default_ssh(),
@@ -127,24 +123,14 @@ fn default_ssh() -> String {
     "ssh".into()
 }
 
-/// True when `text` may name the `needs_me` table outside comment lines,
-/// in any TOML form (`[needs_me]`, `["needs_me"]`, `["needs_me"]`,
-/// `needs_me = { … }`, `needs_me.mode`). It looks for `needs` in any case,
-/// so every escaped spelling of the key is caught.
-fn mentions_section(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        !line.starts_with('#') && line.to_ascii_lowercase().contains("needs")
-    })
-}
+/// The vault folder for offline notes, relative to the vault.
+pub const NOTES_FOLDER: &str = "0-Inbox/Needs-me";
 
 /// Read `[needs_me]` from `<workspace>/nucleus.toml` on its own. A file or
-/// table that does not exist means local mode; the local ledger then
-/// refuses to open when the list was handed over to the homelab
-/// (`super::HandedOver`). A file that does not parse (for example during an
-/// edit) means local mode only when it does not mention `needs` at all;
-/// otherwise the mode cannot be known and the call fails, so no write goes
-/// to the old local file by mistake. A table without `mode` is an error.
+/// table that does not exist means local mode. A file that does not parse
+/// is an error: the mode cannot be known, so the list is not used until the
+/// file parses (no spelling of the table's name can then select the old
+/// local file by mistake). A table without `mode` is an error.
 pub fn load_section(workspace: &Path) -> Result<Section> {
     #[derive(Deserialize)]
     struct Partial {
@@ -156,20 +142,19 @@ pub fn load_section(workspace: &Path) -> Result<Section> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Section::local()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    match toml::from_str::<Partial>(&text) {
-        Ok(partial) => Ok(partial.needs_me.unwrap_or_else(Section::local)),
-        Err(e) if mentions_section(&text) => Err(anyhow::Error::new(e).context(format!(
+    let partial: Partial = toml::from_str(&text).with_context(|| {
+        format!(
             "parsing {}: its needs_me settings decide where the list is, so the list is not used until the file parses",
             path.display()
-        ))),
-        Err(_) => Ok(Section::local()),
-    }
+        )
+    })?;
+    Ok(partial.needs_me.unwrap_or_else(Section::local))
 }
 
 /// SSH could not reach the homelab before the program ran; the change was
-/// not made and not kept.
+/// not made.
 #[derive(Debug, thiserror::Error)]
-#[error("The homelab is not reachable ({0}). The change was not made. Do it again when the homelab is back.")]
+#[error("The homelab is not reachable ({0}). The change was not made: only new tasks can be added while the homelab is offline. Do it again when the homelab is back.")]
 pub struct Offline(pub String);
 
 /// The homelab program ran and reported an error; its transaction did not
@@ -180,13 +165,13 @@ pub struct NotMade(pub String);
 
 /// The list's rules on the homelab refused the change.
 #[derive(Debug, thiserror::Error)]
-#[error("The homelab refused the change: {0}. The change was not made.")]
+#[error("The homelab refused the change: {0}")]
 pub struct RefusedThere(pub String);
 
-/// The change was sent and no answer came, and the question about it got no
-/// answer either. It is recorded; every later read asks again.
+/// The change was sent and no answer came, also to the question about it
+/// and to its repeat. Nothing is recorded on the Mac.
 #[derive(Debug, thiserror::Error)]
-#[error("The homelab did not answer ({0}). It is not confirmed whether the change was made; the next read asks the homelab and shows the outcome.")]
+#[error("The homelab did not answer ({0}). It is not confirmed whether the change was made. Read the list: it shows whether the change is there. Do it again only if it is not.")]
 pub struct NotConfirmed(pub String);
 
 /// Where a read came from.
@@ -194,7 +179,7 @@ pub struct NotConfirmed(pub String);
 #[ts(export, rename = "LedgerOrigin")]
 pub struct Origin {
     /// `homelab`, `snapshot`, or `unavailable` (no answer and no usable
-    /// copy: the list is empty because it cannot be shown).
+    /// copy: the list cannot be shown).
     pub source: String,
     /// For `snapshot`: when the homelab made the copy.
     #[ts(optional)]
@@ -224,31 +209,12 @@ pub struct Reply {
     pub result: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// For `refused`: `unknown_category`, `operation_reused`, `given_up` or
-    /// `rules`.
+    /// For `refused`: `unknown_category`, `operation_reused` or `rules`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     /// For a change: the operation id the homelab answered for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_id: Option<String>,
-    /// For a read: the asked pending ids that the list has applied.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub applied_ids: Vec<String>,
-    /// For a read: the outcome of the asked unconfirmed operation ids.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resolved: Vec<Resolution>,
-}
-
-/// What a read sends on standard input.
-#[derive(Serialize, Deserialize, Debug, Default)]
-pub struct ReadRequest {
-    /// Change ids of the adds in the Mac's `pending/`.
-    #[serde(default)]
-    pub pending_ids: Vec<String>,
-    /// Operation ids without a known outcome; the homelab answers each and
-    /// records an id without a row as given up.
-    #[serde(default)]
-    pub resolve_ids: Vec<String>,
 }
 
 /// The result of one SSH call.
@@ -268,27 +234,43 @@ pub enum Call {
     Unknown(String),
 }
 
-/// SSH's messages for a failure before the remote command starts.
+/// The start of the lines that SSH prints only when it fails before the
+/// remote command starts (name resolution, connection, host key, key
+/// exchange).
 const BEFORE_SESSION: &[&str] = &[
-    "Could not resolve hostname",
-    "connect to host ",
-    "Host key verification failed",
-    "Permission denied (",
-    "kex_exchange_identification",
+    "ssh: Could not resolve hostname",
+    "ssh: connect to host ",
+    "Host key verification failed.",
+    "kex_exchange_identification:",
     "Connection timed out during banner exchange",
-    "No route to host",
-    "Network is unreachable",
-    "Connection refused",
 ];
 
+/// The start of lines that SSH prints only after the session started.
+const IN_SESSION: &[&str] = &["channel ", "Connection to ", "Shared connection to ", "client_loop:"];
+
+/// Whether SSH's error output proves that the remote command never started:
+/// some line is one of [`BEFORE_SESSION`] (or an authentication refusal,
+/// `<user>@<host>: Permission denied (<methods>).`) and no line is one of
+/// [`IN_SESSION`]. Words like "Connection refused" inside other lines (a
+/// forwarded channel's error) prove nothing.
+fn before_session(stderr: &str) -> bool {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let refused_login = |l: &&str| {
+        l.split_once(": Permission denied (").is_some_and(|(who, rest)| !who.contains(' ') && rest.ends_with(")."))
+    };
+    let started = lines.iter().any(|l| IN_SESSION.iter().any(|m| l.starts_with(m)));
+    let before = lines.iter().any(|l| BEFORE_SESSION.iter().any(|m| l.starts_with(m)) || refused_login(l));
+    before && !started
+}
+
 /// Classify an SSH exit that is not 0. Exit 255 is SSH's own error: only
-/// the messages of [`BEFORE_SESSION`] prove that the program did not run.
-/// 126 and 127 mean the program could not be started there.
+/// [`before_session`] proves that the program did not run. 126 and 127
+/// mean the program could not be started there.
 fn failed_exit(code: Option<i32>, stderr: &str) -> Call {
     let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_owned();
     let why = if last.is_empty() { format!("ssh exit {code:?}") } else { last };
     match code {
-        Some(255) if BEFORE_SESSION.iter().any(|m| stderr.contains(m)) => Call::NotRun(why),
+        Some(255) if before_session(stderr) => Call::NotRun(why),
         Some(126 | 127) => Call::NotRun(why),
         _ => Call::Unknown(why),
     }
@@ -333,8 +315,7 @@ impl Read {
         self.run_in(&mut *db.acquire().await?).await
     }
 
-    /// Run the read on one connection (inside the caller's read
-    /// transaction).
+    /// Run the read on one connection.
     pub async fn run_in(&self, conn: &mut sqlx::SqliteConnection) -> Result<Value> {
         Ok(match self {
             Read::List { history: h } => serde_json::to_value(listing_in(conn, *h).await?)?,
@@ -352,19 +333,20 @@ impl Read {
 pub struct Viewed {
     pub value: Value,
     pub origin: Origin,
-    pub pending: PendingBlock,
+    /// The notes waiting in the notes folder.
+    pub notes: NotesBlock,
 }
 
 impl Viewed {
-    /// The value with `origin` and, when not empty, `pending` added. An
-    /// array answer is returned unchanged and the two are printed on
-    /// standard error.
+    /// The value with `origin` and, when not empty, `notes` added. An array
+    /// answer is returned unchanged and the two are printed on standard
+    /// error.
     pub fn into_output(self) -> Value {
         match self.value {
             Value::Object(mut map) => {
                 map.insert("origin".into(), json!(self.origin));
-                if !self.pending.is_empty() {
-                    map.insert("pending".into(), json!(self.pending));
+                if !self.notes.is_empty() {
+                    map.insert("notes".into(), json!(self.notes));
                 }
                 Value::Object(map)
             }
@@ -372,8 +354,8 @@ impl Viewed {
                 if let Some(note) = &self.origin.note {
                     eprintln!("{note}");
                 }
-                if !self.pending.is_empty() {
-                    eprintln!("{}: {}", self.pending.label, json!(self.pending));
+                if !self.notes.is_empty() {
+                    eprintln!("{}: {}", self.notes.label, json!(self.notes));
                 }
                 other
             }
@@ -386,23 +368,21 @@ impl Viewed {
 pub enum Added {
     /// On the list.
     Filed(Item),
-    /// Kept as a pending file, with one sentence for the operator.
-    Kept(PendingAdd, String),
+    /// Written as an offline note, with one sentence for the operator.
+    Noted { path: PathBuf, message: String },
 }
 
 impl Added {
     pub fn into_output(self) -> Value {
         match self {
             Added::Filed(item) => json!(item),
-            Added::Kept(add, note) => json!({
-                "pending": {
-                    "label": pending::PENDING_LABEL,
-                    "change_id": add.change_id,
-                    "made_at": add.made_at,
-                    "category": add.input.category,
-                    "title": add.input.title,
+            Added::Noted { path, message } => json!({
+                "offline_note": {
+                    "label": notes::NOTES_LABEL,
+                    "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    "path": path.display().to_string(),
                 },
-                "note": note,
+                "note": message,
             }),
         }
     }
@@ -414,7 +394,7 @@ pub struct Remote {
     pub run_as: String,
     pub program: String,
     pub sync: SyncDir,
-    pub unconfirmed: Unconfirmed,
+    pub notes_dir: PathBuf,
     pub connect_timeout: Duration,
     pub call_timeout: Duration,
     pub ssh_program: String,
@@ -431,12 +411,9 @@ fn left(started: Instant, budget: Duration) -> Duration {
 impl Remote {
     /// The remote list of `workspace`, or `None` in local mode.
     pub fn for_workspace(workspace: &Path) -> Result<Option<Self>> {
-        let mut section = load_section(workspace)?;
+        let section = load_section(workspace)?;
         if section.mode == Mode::Local {
             return Ok(None);
-        }
-        if section.state_dir.is_none() {
-            section.state_dir = Some(workspace.join("memory/needs-me"));
         }
         Self::from_section(section).map(Some)
     }
@@ -451,11 +428,17 @@ impl Remote {
         ensure!(program.starts_with('/'), "[needs_me] program must be an absolute path");
         let sync_dir = section.sync_dir.context("[needs_me] mode = \"remote\" needs sync_dir")?;
         ensure!(sync_dir.is_absolute(), "[needs_me] sync_dir must be an absolute path");
-        let state_dir = section.state_dir.context("[needs_me] mode = \"remote\" needs state_dir")?;
-        ensure!(state_dir.is_absolute(), "[needs_me] state_dir must be an absolute path");
+        let notes_dir = match section.notes_dir {
+            Some(dir) => dir,
+            None => sync_dir
+                .parent()
+                .context("[needs_me] sync_dir has no parent folder; set notes_dir")?
+                .join(NOTES_FOLDER),
+        };
+        ensure!(notes_dir.is_absolute(), "[needs_me] notes_dir must be an absolute path");
         ensure!(
-            !state_dir.starts_with(&sync_dir),
-            "[needs_me] state_dir must be outside the synced folder sync_dir"
+            !notes_dir.starts_with(&sync_dir) && !sync_dir.starts_with(&notes_dir),
+            "[needs_me] notes_dir and sync_dir must be separate folders"
         );
         ensure!(
             (2..=MAX_CALL_SECS).contains(&section.call_timeout_secs),
@@ -470,7 +453,7 @@ impl Remote {
             run_as: section.run_as,
             program,
             sync: SyncDir::new(sync_dir),
-            unconfirmed: Unconfirmed::new(&state_dir),
+            notes_dir,
             connect_timeout: Duration::from_secs(section.connect_timeout_secs),
             call_timeout: Duration::from_secs(section.call_timeout_secs),
             ssh_program: section.ssh_program,
@@ -535,10 +518,27 @@ impl Remote {
         }
     }
 
+    /// The notes block, read on a blocking thread within `deadline`, so a
+    /// folder that does not answer cannot hold the read past its budget.
+    async fn notes_block(&self, deadline: Duration) -> NotesBlock {
+        let dir = self.notes_dir.clone();
+        let empty = || NotesBlock {
+            label: notes::NOTES_LABEL.into(),
+            folder: self.notes_dir.display().to_string(),
+            ..Default::default()
+        };
+        match tokio::time::timeout(deadline, tokio::task::spawn_blocking(move || notes::block(&dir))).await {
+            Ok(Ok(block)) => block,
+            Ok(Err(e)) => NotesBlock { error: Some(format!("reading the notes folder failed: {e}")), ..empty() },
+            Err(_) => NotesBlock {
+                error: Some(format!("the notes folder did not answer within {} s", deadline.as_secs_f32().round())),
+                ..empty()
+            },
+        }
+    }
+
     /// A read: from the homelab, else from the snapshot, within
-    /// [`READ_BUDGET`]. The same call asks about the unconfirmed changes.
-    /// The pending block leaves out adds that the answering ledger has
-    /// applied.
+    /// [`READ_BUDGET`]. Every answer carries the waiting notes.
     pub async fn read(&self, read: &Read) -> Result<Viewed> {
         let started = Instant::now();
         match tokio::time::timeout(READ_BUDGET, self.read_within(read, started)).await {
@@ -551,35 +551,30 @@ impl Remote {
     }
 
     async fn read_within(&self, read: &Read, started: Instant) -> Result<Viewed> {
-        let ids = pending::pending_ids(&self.sync).unwrap_or_default();
-        let resolve_ids = self.unconfirmed.open_ids().unwrap_or_default();
-        let request = serde_json::to_string(&ReadRequest { pending_ids: ids.clone(), resolve_ids: resolve_ids.clone() })?;
         let deadline = self.call_timeout.min(READ_BUDGET.saturating_sub(SNAPSHOT_RESERVE));
-        let why = match self.call(&read.args(), &request, deadline).await {
+        let why = match self.call(&read.args(), "", deadline).await {
             Call::Done(reply) => {
-                let applied: HashSet<String> = reply.applied_ids.into_iter().collect();
-                let pending = self.block(&applied, &reply.resolved);
-                return Ok(Viewed { value: reply.result, origin: Origin::homelab(), pending });
+                let notes = self.notes_block(left(started, READ_BUDGET)).await;
+                return Ok(Viewed { value: reply.result, origin: Origin::homelab(), notes });
             }
             Call::Refused { message, .. } => bail!(message),
             Call::NotRun(why) | Call::Failed(why) | Call::Unknown(why) => why,
         };
-        let opened = tokio::time::timeout(left(started, READ_BUDGET), super::snapshot::open(&self.sync.snapshot())).await;
-        let (db, info) = match opened {
-            Ok(Ok(found)) => found,
-            Ok(Err(e)) => return self.unavailable(read, &why, &format!("{e:#}")),
-            Err(_) => return self.unavailable(read, &why, "opening it took too long"),
-        };
-        let result = async {
-            let mut conn = db.acquire().await?;
-            let value = read.run_in(&mut conn).await?;
-            let applied: HashSet<String> = super::ops::applied_among(&mut conn, &ids).await?.into_iter().collect();
-            let resolved = super::ops::known(&mut conn, &resolve_ids).await?;
-            Ok::<_, anyhow::Error>((value, applied, resolved))
-        }
+        // The snapshot gets the time left minus a share for the notes.
+        let for_snapshot = left(started, READ_BUDGET).saturating_sub(Duration::from_millis(500));
+        let opened = tokio::time::timeout(for_snapshot, async {
+            let (db, info) = super::snapshot::open(&self.sync.snapshot()).await?;
+            let value = read.run(&db).await;
+            db.close().await;
+            Ok::<_, anyhow::Error>((value?, info))
+        })
         .await;
-        db.close().await;
-        let (value, applied, resolved) = result?;
+        let notes = self.notes_block(left(started, READ_BUDGET)).await;
+        let (value, info) = match opened {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => return self.unavailable(read, &why, &format!("{e:#}"), notes),
+            Err(_) => return self.unavailable(read, &why, "reading it took too long", notes),
+        };
         let note = format!(
             "The homelab is not reachable ({why}). This is the copy of the list from {}; changes after that time are not shown.",
             info.taken_at
@@ -587,53 +582,31 @@ impl Remote {
         Ok(Viewed {
             value,
             origin: Origin { source: "snapshot".into(), taken_at: Some(info.taken_at), note: Some(note) },
-            pending: self.block(&applied, &resolved),
+            notes,
         })
     }
 
-    /// No answer and no usable copy. A list read still returns the pending
-    /// block, with an empty list and an `unavailable` origin that says why;
-    /// any other read is an error.
-    fn unavailable(&self, read: &Read, why: &str, copy: &str) -> Result<Viewed> {
+    /// No answer and no usable copy. A list read still returns the notes,
+    /// with an empty list and an `unavailable` origin that says why; any
+    /// other read is an error.
+    fn unavailable(&self, read: &Read, why: &str, copy: &str, notes: NotesBlock) -> Result<Viewed> {
         let note = format!(
-            "The homelab is not reachable ({why}), and its copy of the list cannot be read ({copy}). The list cannot be shown; only the kept adds and changes are shown."
+            "The homelab is not reachable ({why}), and its copy of the list cannot be read ({copy}). The list cannot be shown; only the offline notes are shown."
         );
         match read {
             Read::List { .. } => Ok(Viewed {
                 value: serde_json::to_value(Listing { categories: Vec::new(), items: Vec::new() })?,
                 origin: Origin { source: "unavailable".into(), taken_at: None, note: Some(note) },
-                pending: self.block(&HashSet::new(), &[]),
+                notes,
             }),
             _ => bail!(note),
         }
     }
 
-    fn block(&self, applied: &HashSet<String>, resolved: &[Resolution]) -> PendingBlock {
-        let mut block = pending::block(&self.sync, applied).unwrap_or_else(|e| PendingBlock {
-            label: pending::PENDING_LABEL.into(),
-            adds: Vec::new(),
-            failed: vec![pending::PendingEntry {
-                file: self.sync.pending().display().to_string(),
-                reason: Some(format!("the pending folder cannot be read: {e:#}")),
-                ..Default::default()
-            }],
-            changes: Vec::new(),
-        });
-        match self.unconfirmed.settle(resolved, Utc::now()) {
-            Ok(records) => block.changes = records.iter().map(pending::ChangeEntry::from_record).collect(),
-            Err(e) => block.changes.push(pending::ChangeEntry {
-                outcome: "unconfirmed".into(),
-                note: format!("The records of unconfirmed changes cannot be read: {e:#}"),
-                ..Default::default()
-            }),
-        }
-        block
-    }
-
     /// The list and its categories, with where they came from.
-    pub async fn listing(&self, history: bool) -> Result<(Listing, Origin, PendingBlock)> {
+    pub async fn listing(&self, history: bool) -> Result<(Listing, Origin, NotesBlock)> {
         let viewed = self.read(&Read::List { history }).await?;
-        Ok((serde_json::from_value(viewed.value)?, viewed.origin, viewed.pending))
+        Ok((serde_json::from_value(viewed.value)?, viewed.origin, viewed.notes))
     }
 
     /// One task's history, with where it came from (also in its `origin`).
@@ -644,115 +617,85 @@ impl Remote {
         Ok((history, viewed.origin))
     }
 
-    /// Ask the homelab about `id`. With `give_up`, an id without a record is
-    /// recorded as given up. `None` when the question got no answer.
-    async fn ask(&self, id: &str, give_up: bool, deadline: Duration) -> Option<Resolution> {
-        if deadline < Duration::from_secs(1) {
-            return None;
-        }
-        let verb = if give_up { "resolve" } else { "status" };
-        let args = vec!["op".to_owned(), verb.into(), id.to_owned()];
-        match self.call(&args, "", deadline).await {
-            Call::Done(reply) => serde_json::from_value::<Vec<Resolution>>(reply.result)
-                .ok()
-                .and_then(|found| found.into_iter().find(|r| r.op_id == id)),
-            _ => None,
-        }
-    }
-
-    /// File a task. The add is checked here and written to `pending/`
-    /// before the call (its change id is its operation id). The file is
-    /// deleted when the homelab applied this id; it moves to `failed/` when
-    /// the homelab refused it for a reason other than an unknown category;
-    /// in every other case it stays and the homelab applies it once.
-    pub async fn add(&self, input: NewItem) -> Result<Added> {
-        let checked = check_new(input)?;
-        let add = PendingAdd::new(checked.input().clone(), Utc::now());
-        pending::keep(&self.sync, &add).context("keeping the add before sending it")?;
-        self.send_add(add).await
-    }
-
-    async fn send_add(&self, add: PendingAdd) -> Result<Added> {
+    /// Send the change `args` (which carry its operation id) with `stdin`.
+    /// When no answer comes, ask the homelab about `op_id` (`op status`,
+    /// read-only) and, when it has no record of it, send the change once
+    /// more with the same id. Only an answer is definite: after an
+    /// unanswered first call, a later failure is still `Unknown`.
+    async fn send(&self, op_id: &str, args: &[String], stdin: &str) -> Call {
         let started = Instant::now();
-        let args = vec![
-            "--op-id".to_owned(),
-            add.change_id.clone(),
-            "--requested-at".into(),
-            add.made_at.clone(),
-            "add".into(),
-        ];
-        let filed = |item: Item, add: &PendingAdd| {
-            if let Err(e) = pending::forget(&self.sync, add) {
-                // The homelab finds this change id applied and deletes it.
-                tracing::warn!(err = %format!("{e:#}"), "deleting the delivered add");
-            }
-            Ok(Added::Filed(item))
-        };
-        let why = match self.call(&args, &serde_json::to_string(&add.input)?, self.call_timeout).await {
-            Call::Done(reply) if reply.op_id.as_deref() == Some(add.change_id.as_str()) => {
-                return filed(serde_json::from_value(reply.result)?, &add);
-            }
+        let why = match self.call(args, stdin, self.call_timeout).await {
+            Call::Done(reply) if reply.op_id.as_deref() == Some(op_id) => return Call::Done(reply),
             Call::Done(_) => "the homelab answered about another change".to_owned(),
-            Call::Refused { message, kind } if kind.as_deref() == Some("unknown_category") => {
-                let note = format!(
-                    "The homelab does not have this category yet ({message}). The task is kept and is added when the category exists; after {} hours without it, it moves to the failed files.",
-                    pending::Settings::default().category_wait.num_hours()
-                );
-                return Ok(Added::Kept(add, note));
-            }
-            Call::Refused { message, .. } => {
-                let moved = pending::fail_kept(&self.sync, &add, &message)
-                    .with_context(|| format!("the homelab refused the task ({message}), and moving it to the failed files failed"))?;
-                bail!(
-                    "The homelab refused the task: {message}. It was not added. It is kept as {} in the failed files; fix it and file it again with `needs-me refile {moved}`.",
-                    self.sync.failed().join(&moved).display()
-                );
-            }
-            Call::NotRun(why) => {
-                return Ok(Added::Kept(
-                    add,
-                    format!("The homelab is not reachable ({why}). The task is kept and is added to the list when the homelab is back."),
-                ));
-            }
-            Call::Failed(why) => {
-                return Ok(Added::Kept(
-                    add,
-                    format!("The homelab could not add the task now ({why}). The task is kept and the homelab adds it on its next pass."),
-                ));
-            }
             Call::Unknown(why) => why,
+            definite => return definite,
         };
-        match self.ask(&add.change_id, false, self.call_timeout.min(left(started, WRITE_BUDGET))).await {
-            Some(found) if found.outcome == "applied" => match found.result.map(serde_json::from_value::<Item>) {
-                Some(Ok(item)) => filed(item, &add),
-                _ => Ok(Added::Kept(add, format!("The homelab did not answer ({why}) but has the task; the pending copy is removed on the next pass."))),
-            },
-            _ => Ok(Added::Kept(
-                add,
-                format!("The homelab did not answer ({why}). It is not confirmed yet whether the task was added. It is kept with the same id and is on the list once, whatever happened."),
-            )),
+        let status = vec!["op".to_owned(), "status".into(), op_id.to_owned()];
+        let deadline = self.call_timeout.min(left(started, WRITE_BUDGET));
+        if deadline < Duration::from_secs(1) {
+            return Call::Unknown(why);
+        }
+        if let Call::Done(reply) = self.call(&status, "", deadline).await {
+            match reply.result.get("outcome").and_then(Value::as_str) {
+                Some("applied") => {
+                    return Call::Done(Reply {
+                        needs_me_reply: 1,
+                        status: "ok".into(),
+                        result: reply.result.get("result").cloned().unwrap_or(Value::Null),
+                        op_id: Some(op_id.to_owned()),
+                        ..Default::default()
+                    });
+                }
+                Some("unknown") => {}
+                _ => return Call::Unknown(why),
+            }
+        }
+        let deadline = self.call_timeout.min(left(started, WRITE_BUDGET));
+        if deadline < Duration::from_secs(1) {
+            return Call::Unknown(why);
+        }
+        match self.call(args, stdin, deadline).await {
+            Call::Done(reply) if reply.op_id.as_deref() == Some(op_id) => Call::Done(reply),
+            refused @ Call::Refused { .. } => refused,
+            _ => Call::Unknown(why),
         }
     }
 
-    /// File again the add kept in `failed/<file>`, with the fields of
-    /// `overrides` (a JSON object, or null) replaced. The failed file and its
-    /// reason are deleted when the new add is on the list or kept.
-    pub async fn refile(&self, file: &str, overrides: &Value) -> Result<Added> {
-        let kept = pending::read_failed(&self.sync, file)?;
-        let mut input = serde_json::to_value(&kept.input)?;
-        match overrides {
-            Value::Null => {}
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    input[key] = value.clone();
-                }
-            }
-            _ => bail!("the changes to the failed add must be a JSON object"),
-        }
-        let input: NewItem = serde_json::from_value(input).context("the changed add")?;
-        let added = self.add(input).await?;
-        pending::forget_failed(&self.sync, file)?;
-        Ok(added)
+    /// `--op-id <new id> --requested-at <now>` followed by `args`.
+    fn with_op(args: &[String]) -> (String, Vec<String>) {
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let mut full = vec![
+            "--op-id".to_owned(),
+            op_id.clone(),
+            "--requested-at".into(),
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        ];
+        full.extend(args.iter().cloned());
+        (op_id, full)
+    }
+
+    /// File a task. Checked here first. When SSH cannot reach the homelab,
+    /// or the program fails without committing, the add is written as an
+    /// offline note (`notes::write`). When the add was sent and no answer
+    /// came, no note is written: the task may be on the list.
+    pub async fn add(&self, input: NewItem) -> Result<Added> {
+        let input = check_new(input)?.input().clone();
+        let (op_id, args) = Self::with_op(&["add".to_owned()]);
+        let why = match self.send(&op_id, &args, &serde_json::to_string(&input)?).await {
+            Call::Done(reply) => return Ok(Added::Filed(serde_json::from_value(reply.result)?)),
+            Call::Refused { message, .. } => return Err(RefusedThere(message).into()),
+            Call::Unknown(why) => return Err(NotConfirmed(why).into()),
+            Call::NotRun(why) => format!("The homelab is not reachable ({why})"),
+            Call::Failed(why) => format!("The homelab could not add the task now ({why})"),
+        };
+        let path = notes::write(&self.notes_dir, &input, Utc::now(), crate::claude_session::nucleus_tz())
+            .with_context(|| format!("{why}, and writing the task as an offline note failed"))?;
+        let message = format!(
+            "{why}. The task was written as the note {} in {}; the homelab adds it to the list when the note reaches it.",
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            self.notes_dir.display()
+        );
+        Ok(Added::Noted { path, message })
     }
 
     /// A change that is repeat-safe by its own keys (the reminders tick):
@@ -767,45 +710,45 @@ impl Remote {
         }
     }
 
-    /// Any change other than `add`, with a new operation id. The record of
-    /// the change is written before the call and deleted on a definite
-    /// answer; see the module text for the three outcomes.
+    /// Any change other than `add`, with a new operation id; see the module
+    /// text for its outcomes.
     pub async fn write(&self, args: &[String], stdin: &str) -> Result<Value> {
-        let started = Instant::now();
-        let op_id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
-        let mut record = Record::new(&op_id, args, now);
-        self.unconfirmed.keep(&record).context("recording the change before sending it")?;
-        let mut full = vec![
-            "--op-id".to_owned(),
-            op_id.clone(),
-            "--requested-at".into(),
-            now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-        ];
-        full.extend(args.iter().cloned());
-        let definite = |result: Result<Value>| {
-            self.unconfirmed.forget(&op_id)?;
-            result
-        };
-        let why = match self.call(&full, stdin, self.call_timeout).await {
-            Call::Done(reply) if reply.op_id.as_deref() == Some(op_id.as_str()) => return definite(Ok(reply.result)),
-            Call::Done(_) => "the homelab answered about another change".to_owned(),
-            Call::Refused { message, .. } => return definite(Err(RefusedThere(message).into())),
-            Call::NotRun(why) => return definite(Err(Offline(why).into())),
-            Call::Failed(why) => return definite(Err(NotMade(why).into())),
-            Call::Unknown(why) => why,
-        };
-        match self.ask(&op_id, true, self.call_timeout.min(left(started, WRITE_BUDGET))).await {
-            Some(found) if found.outcome == "applied" => definite(Ok(found.result.unwrap_or(Value::Null))),
-            Some(found) if found.outcome == "not_applied" => definite(Err(NotMade(format!(
-                "it did not answer ({why}), then confirmed that the change did not arrive; it will not be made later"
-            ))
-            .into())),
-            _ => {
-                record.reason = Some(why.clone());
-                self.unconfirmed.keep(&record)?;
-                Err(NotConfirmed(why).into())
-            }
+        let (op_id, full) = Self::with_op(args);
+        match self.send(&op_id, &full, stdin).await {
+            Call::Done(reply) => Ok(reply.result),
+            Call::Refused { message, .. } => Err(RefusedThere(message).into()),
+            Call::NotRun(why) => Err(Offline(why).into()),
+            Call::Failed(why) => Err(NotMade(why).into()),
+            Call::Unknown(why) => Err(NotConfirmed(why).into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ssh_lines_from_before_the_session_prove_that_the_program_did_not_run() {
+        for stderr in [
+            "ssh: Could not resolve hostname host.invalid: nodename nor servname provided\n",
+            "ssh: connect to host 192.0.2.1 port 22: Operation timed out\n",
+            "ssh: connect to host 192.0.2.1 port 22: Connection refused\n",
+            "user@host: Permission denied (publickey).\n",
+            "Host key verification failed.\n",
+            "kex_exchange_identification: read: Connection reset by peer\n",
+        ] {
+            assert!(matches!(failed_exit(Some(255), stderr), Call::NotRun(_)), "{stderr}");
+        }
+        for stderr in [
+            "channel 2: open failed: connect failed: Connection refused\nConnection to host closed by remote host.\n",
+            "Connection to host closed by remote host.\n",
+            "client_loop: send disconnect: Broken pipe\n",
+            "ssh: connect to host 192.0.2.1 port 22: Connection refused\nchannel 0: open failed\n",
+            "some remote text: Connection refused\n",
+            "",
+        ] {
+            assert!(matches!(failed_exit(Some(255), stderr), Call::Unknown(_)), "{stderr}");
         }
     }
 }

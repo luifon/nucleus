@@ -6,7 +6,7 @@
 //! copies and the newest copy of each of the newest days.
 //! `needs-me restore --from <copy>` replaces the ledger's rows with the
 //! copy's rows; `--dry-run` only checks and compares.
-use super::pending::{private_dir, sync_dir};
+use super::files::{private_dir, sync_dir};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -61,19 +61,31 @@ fn copy_time(name: &str) -> Option<DateTime<Utc>> {
     NaiveDateTime::parse_from_str(stamp, TIME_FORMAT).ok().map(|t| t.and_utc())
 }
 
-/// Whether `path` looks like a copy this program wrote: a regular file (not
-/// a link or a folder) that starts with SQLite's header and has at least one
-/// page. An empty file or a folder with a copy's name does not count as a
-/// backup, so it can neither stop new copies nor take a kept place.
+/// Whether `path` looks like a whole copy this program wrote: a regular file
+/// (not a link or a folder) with SQLite's header, whose size is exactly the
+/// page size times the page count that the header states (the count is
+/// valid: `VACUUM INTO` writes it, and its version number at offset 92
+/// equals the change counter at offset 24). An empty, truncated or extended
+/// file, or a folder with a copy's name, does not count as a backup, so it
+/// can neither stop new copies nor take a kept place.
 fn is_copy(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
     if !meta.file_type().is_file() || meta.len() < 512 {
         return false;
     }
-    let mut header = [0u8; 16];
-    std::fs::File::open(path)
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
-        .is_ok_and(|()| &header == b"SQLite format 3\0")
+    let mut header = [0u8; 100];
+    let read = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
+    if read.is_err() || &header[..16] != b"SQLite format 3\0" {
+        return false;
+    }
+    let word = |at: usize| u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    // Page size: two bytes at offset 16; the value 1 means 65536.
+    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536u64,
+        n => u64::from(n),
+    };
+    let pages = u64::from(word(28));
+    page_size >= 512 && pages >= 1 && word(24) == word(92) && meta.len() == page_size * pages
 }
 
 /// Scheduled copies in `dir`, newest first. Only names of scheduled copies
@@ -197,8 +209,12 @@ async fn schema(db: &SqlitePool) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(out)
 }
 
-/// Tables whose rows a restore replaces: every table except the migration
-/// record.
+/// Tables whose current rows a restore keeps, adding the copy's rows that
+/// are not there (`INSERT OR IGNORE`).
+const KEPT_ON_RESTORE: &[&str] = &["operations", "problems"];
+
+/// Tables whose rows a restore replaces (or, for [`KEPT_ON_RESTORE`],
+/// adds to): every table except the migration record.
 async fn data_tables(db: &SqlitePool) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
@@ -374,7 +390,6 @@ async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &P
     let result = async {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let copied = async {
-            super::handover::refuse_if_handed_over(&mut conn).await?;
             report.removed_items = sqlx::query_as(
                 "SELECT id, title, status FROM main.attention_items
                  WHERE id NOT IN (SELECT id FROM restore_source.attention_items) ORDER BY created_at, id",
@@ -396,6 +411,18 @@ async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &P
                     .fetch_all(&mut *conn)
                     .await?;
                 let list = columns.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect::<Vec<_>>().join(",");
+                if KEPT_ON_RESTORE.contains(&table.as_str()) {
+                    // The list's own records stay: an operation applied
+                    // after the copy keeps its record, so the same id sent
+                    // again returns its stored result instead of applying
+                    // again; problems stay until reported.
+                    sqlx::query(&format!(
+                        "INSERT OR IGNORE INTO main.\"{quoted}\" ({list}) SELECT {list} FROM restore_source.\"{quoted}\""
+                    ))
+                    .execute(&mut *conn)
+                    .await?;
+                    continue;
+                }
                 sqlx::query(&format!("DELETE FROM main.\"{quoted}\"")).execute(&mut *conn).await?;
                 sqlx::query(&format!(
                     "INSERT INTO main.\"{quoted}\" ({list}) SELECT {list} FROM restore_source.\"{quoted}\""

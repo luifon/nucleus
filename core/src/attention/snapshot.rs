@@ -10,14 +10,33 @@
 //! published file cannot be read or its tables do not match its stored
 //! digest. The Mac opens it read-only and immutable, so a read writes
 //! nothing into the synced folder.
-use super::pending::{private_dir, sync_dir, SyncDir};
+use super::files::{give_mode, private_dir, sync_dir};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The hidden sync folder of the vault (`<vault>/.needs-me`); it holds only
+/// the snapshot.
+#[derive(Clone, Debug)]
+pub struct SyncDir {
+    pub root: PathBuf,
+}
+
+impl SyncDir {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+    pub fn snapshot_dir(&self) -> PathBuf {
+        self.root.join("snapshot")
+    }
+    pub fn snapshot(&self) -> PathBuf {
+        self.snapshot_dir().join("attention.db")
+    }
+}
 
 /// The tables whose content the snapshot carries and compares.
 pub const LEDGER_TABLES: &[&str] = &[
@@ -27,8 +46,11 @@ pub const LEDGER_TABLES: &[&str] = &[
     "attention_series",
     "attention_series_events",
     "holidays",
-    "operations",
 ];
+
+/// Tables of the homelab's own records, left out of the snapshot: the Mac
+/// does not read them, and the operation records grow with every change.
+const NOT_IN_SNAPSHOT: &[&str] = &["operations", "problems"];
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct TableDigest {
@@ -198,7 +220,7 @@ pub async fn publish(db: &SqlitePool, dir: &SyncDir, now: DateTime<Utc>, max_age
                     // Private also when the folder or file existed with
                     // other modes.
                     private_dir(&dir.snapshot_dir())?;
-                    super::pending::give_mode(&path, 0o600)?;
+                    give_mode(&path, 0o600)?;
                     return Ok(None);
                 }
             }
@@ -221,6 +243,10 @@ pub async fn publish(db: &SqlitePool, dir: &SyncDir, now: DateTime<Utc>, max_age
     let info = {
         let copy = crate::db::open_own_copy(&temp).await?;
         let made = async {
+            for table in NOT_IN_SNAPSHOT {
+                sqlx::query(&format!("DROP TABLE IF EXISTS {table}")).execute(&copy).await?;
+            }
+            sqlx::query("VACUUM").execute(&copy).await?;
             let found = digest(&copy, Some(LEDGER_TABLES)).await?;
             let info = Info {
                 taken_at: now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),

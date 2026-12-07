@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
-import { historyDetails, keepEditedRow, OfflineNote, PendingAdds } from "./AttentionWidget";
+import type { AttentionHome } from "@/lib/api/generated/AttentionHome";
+import { historyDetails, keepEditedRow, OfflineNote, OfflineNotes, shownList } from "./AttentionWidget";
 import { dateInput, displayDate, SettingWarning } from "./shared";
 
 test("history shows who changed each field and both values", () => {
@@ -41,30 +42,28 @@ test("a list read from the homelab's copy says so with the date and time of the 
     origin={{ source: "unavailable", note: "The homelab is not reachable." }} />)).toContain("the list cannot be shown");
 });
 
-test("pending adds and failed files are listed apart from the list", () => {
-  const html = renderToStaticMarkup(<PendingAdds timezone="UTC" block={{
-    label: "pending, not yet on the list",
-    adds: [{ file: "add-1.json", title: "Water the plants", category: "Home", made_at: "2026-12-06T14:00:00Z" }],
-    failed: [{ file: "add-2.json", title: "Book hotel", reason: "category not found: Trips" }],
-    changes: [],
-  }} />);
-  expect(html).toContain("pending, not yet on the list");
-  expect(html).toContain("Water the plants");
-  expect(html).toContain("Not applied: Book hotel");
-  expect(html).toContain("category not found: Trips");
-});
-
-test("changes without a confirmed outcome are listed with their outcome", () => {
-  const html = renderToStaticMarkup(<PendingAdds timezone="UTC" block={{
-    label: "pending, not yet on the list", adds: [], failed: [],
-    changes: [
-      { op_id: "a", command: "edit t1", made_at: "2026-12-06T14:00:00Z", outcome: "unconfirmed", note: "No answer yet." },
-      { op_id: "b", command: "edit t2", made_at: "2026-12-06T14:01:00Z", outcome: "applied", note: "It was made." },
+test("offline notes and conflict copies are listed apart from the list", () => {
+  const html = renderToStaticMarkup(<OfflineNotes timezone="UTC" block={{
+    label: "offline notes, not yet on the list", folder: "/vault/0-Inbox/Needs-me",
+    notes: [
+      { file: "2026-12-06 140000 Water the plants.md", title: "Water the plants", modified: "2026-12-06T14:00:00Z" },
+      { file: "Trip.sync-conflict-20261206-140100-ABC.md", title: "Book hotel", modified: "2026-12-06T14:01:00Z",
+        note: "A Syncthing conflict copy; it is not filed." },
     ],
   }} />);
-  expect(html).toContain("Not confirmed");
-  expect(html).toContain("No answer yet.");
-  expect(html).toContain("Made");
+  expect(html).toContain("offline notes, not yet on the list");
+  expect(html).toContain("Water the plants");
+  expect(html).toContain("Book hotel");
+  expect(html).toContain("conflict copy");
+});
+
+test("with no answer and no copy there is no list, so no counts and no empty view", () => {
+  const unavailable = { categories: [], rows: [], attention: [], by_date: [], overdue: 0, urgent: 0,
+    origin: { source: "unavailable", note: "The homelab is not reachable." } } as AttentionHome;
+  expect(shownList(unavailable)).toBeNull();
+  const copy = { ...unavailable, origin: { source: "snapshot", taken_at: "2026-12-06T14:05:00Z" } } as AttentionHome;
+  expect(shownList(copy)).toBe(copy);
+  expect(shownList(undefined)).toBeNull();
 });
 
 test("only the affected widget renders a settings note", () => {

@@ -1,7 +1,7 @@
 //! Moving the list between machines (ADR-051, "Cutover and the way back").
 //!
-//! `needs-me export --from <ledger> --to <new file> [--hand-over <note>]`
-//! is the only step that copies a live ledger for a move:
+//! `needs-me export --from <ledger> --to <new file>` is the only step that
+//! copies a live ledger for a move:
 //!
 //! 1. it takes the ledger's write lock (`BEGIN EXCLUSIVE`; in WAL mode
 //!    this blocks every other writer and lets readers continue). When a
@@ -10,70 +10,17 @@
 //!    (`VACUUM INTO` a temporary name, synced, linked to the final name,
 //!    which must not exist);
 //! 3. it computes the digest of every table of the copy and of the ledger
-//!    inside the locked transaction, and fails when they differ;
-//! 4. with `--hand-over`, it writes the table `needs_me_handed_over` into
-//!    the ledger in the same transaction and commits. From then on every
-//!    change to that ledger is refused inside its own transaction
-//!    ([`refuse_if_handed_over`]), the homelab job stops, and the Mac's
-//!    local mode refuses to open it ([`check_file`]). A process that opened
-//!    the file before the export therefore cannot add a write after the
-//!    copy, whatever descriptors it holds.
+//!    inside the locked transaction, and fails when they differ.
 //!
-//! The copy has no such table: it is the list's next home.
+//! The export does not change the ledger. The procedures then move the old
+//! file aside and compare its digest with the export's after the switch:
+//! a write by a process that still had the old file open makes the digests
+//! differ, and the procedure stops ([`compare`], `needs-me digest`).
 use super::snapshot::{self, Digest};
 use anyhow::{bail, ensure, Context, Result};
-use chrono::Utc;
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{ConnectOptions, SqliteConnection};
 use std::path::Path;
-
-/// The table that marks a ledger as handed over.
-pub const HANDED_OVER_TABLE: &str = "needs_me_handed_over";
-
-/// The ledger was moved to another machine; it is kept only as a record.
-#[derive(Debug, thiserror::Error)]
-#[error("this copy of the list was handed over at {at} ({note}); it is no longer used and nothing was written to it. Use the list where it went (check [needs_me] in nucleus.toml on the Mac)")]
-pub struct HandedOver {
-    pub at: String,
-    pub note: String,
-}
-
-/// Refuse inside a write transaction when the ledger was handed over.
-pub async fn refuse_if_handed_over(conn: &mut SqliteConnection) -> Result<()> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .bind(HANDED_OVER_TABLE)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if exists.is_none() {
-        return Ok(());
-    }
-    let row: Option<(String, String)> = sqlx::query_as(&format!("SELECT at, note FROM {HANDED_OVER_TABLE} LIMIT 1"))
-        .fetch_optional(&mut *conn)
-        .await?;
-    let (at, note) = row.unwrap_or_else(|| ("an unknown time".into(), "no note".into()));
-    Err(HandedOver { at, note }.into())
-}
-
-/// Refuse a ledger file that was handed over, before it is opened for
-/// writing: read without writing anything (as the schema fence reads).
-pub async fn check_file(path: &Path) -> Result<()> {
-    if !path.is_file() {
-        return Ok(());
-    }
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .immutable(!Path::new(&wal).exists())
-        .create_if_missing(false)
-        .busy_timeout(std::time::Duration::from_secs(5));
-    let mut conn = opts.connect().await.with_context(|| format!("reading {}", path.display()))?;
-    let result = refuse_if_handed_over(&mut conn).await;
-    let _ = sqlx::Connection::close(conn).await;
-    result
-}
 
 /// What an export did.
 #[derive(Serialize, Debug)]
@@ -86,17 +33,14 @@ pub struct Exported {
     /// The digest of every table of the copy; equal to the ledger's under
     /// the lock.
     pub digest: Digest,
-    /// Set with `--hand-over`.
-    pub handed_over_at: Option<String>,
 }
 
 /// See the module text. `target` must not exist; its folder must.
-pub async fn export(source: &Path, target: &Path, hand_over: Option<&str>) -> Result<Exported> {
+pub async fn export(source: &Path, target: &Path) -> Result<Exported> {
     ensure!(source.is_file(), "no ledger at {}", source.display());
     ensure!(!target.exists(), "{} exists already; name a new file", target.display());
     let folder = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     ensure!(folder.is_dir(), "the folder {} does not exist", folder.display());
-    check_file(source).await?;
     // The restore gate and the schema fence, as for every store.
     crate::db::admit(source).await?;
     let opts = SqliteConnectOptions::new()
@@ -105,18 +49,12 @@ pub async fn export(source: &Path, target: &Path, hand_over: Option<&str>) -> Re
         .busy_timeout(std::time::Duration::from_secs(3));
     let pool = SqlitePoolOptions::new().max_connections(2).connect_with(opts).await
         .with_context(|| format!("opening {}", source.display()))?;
-    let result = export_with(&pool, source, target, folder, hand_over).await;
+    let result = export_with(&pool, source, target, folder).await;
     pool.close().await;
     result
 }
 
-async fn export_with(
-    pool: &sqlx::SqlitePool,
-    source: &Path,
-    target: &Path,
-    folder: &Path,
-    hand_over: Option<&str>,
-) -> Result<Exported> {
+async fn export_with(pool: &sqlx::SqlitePool, source: &Path, target: &Path, folder: &Path) -> Result<Exported> {
     let mut lock = pool.acquire().await?;
     let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&mut *lock).await?;
     // In WAL mode EXCLUSIVE blocks the other writers and not the readers;
@@ -146,7 +84,7 @@ async fn export_with(
         .await;
         let _ = std::fs::remove_file(&temp);
         made?;
-        super::pending::sync_dir(folder)?;
+        super::files::sync_dir(folder)?;
         let copy = crate::db::open_for_reading(target).await?;
         let copied = snapshot::digest(&copy, None).await;
         copy.close().await;
@@ -157,43 +95,21 @@ async fn export_with(
             "the copy differs from the ledger under the lock; the copy {} is not usable",
             target.display()
         );
-        let handed_over_at = match hand_over {
-            Some(note) => {
-                let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-                sqlx::query(&format!("CREATE TABLE {HANDED_OVER_TABLE} (at TEXT NOT NULL, note TEXT NOT NULL)"))
-                    .execute(&mut *lock)
-                    .await?;
-                sqlx::query(&format!("INSERT INTO {HANDED_OVER_TABLE} VALUES (?, ?)"))
-                    .bind(&at)
-                    .bind(note)
-                    .execute(&mut *lock)
-                    .await?;
-                Some(at)
-            }
-            None => None,
-        };
-        Ok::<_, anyhow::Error>((copied, handed_over_at))
+        Ok::<_, anyhow::Error>(copied)
     }
     .await;
-    let (digest, handed_over_at) = match result {
-        Ok(done) => {
-            sqlx::query("COMMIT").execute(&mut *lock).await.context("committing the hand-over")?;
-            done
-        }
-        Err(e) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *lock).await;
-            return Err(e);
-        }
-    };
+    // The transaction wrote nothing; it only held the lock.
+    let _ = sqlx::query("ROLLBACK").execute(&mut *lock).await;
+    let digest = result?;
     Ok(Exported {
         from: source.display().to_string(),
         copy: target.display().to_string(),
         journal_mode,
         lock: begin.trim_start_matches("BEGIN ").to_owned(),
         digest,
-        handed_over_at,
     })
 }
+
 
 /// The result of [`compare`].
 #[derive(Serialize, Debug)]

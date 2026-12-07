@@ -6,7 +6,8 @@ import type { AttentionHistory } from "@/lib/api/generated/AttentionHistory";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
 import type { AttentionItem } from "@/lib/api/generated/AttentionItem";
 import type { LedgerOrigin } from "@/lib/api/generated/LedgerOrigin";
-import type { PendingBlock } from "@/lib/api/generated/PendingBlock";
+import type { NotesBlock } from "@/lib/api/generated/NotesBlock";
+import type { AttentionHome } from "@/lib/api/generated/AttentionHome";
 import { useFetch, usePollWhile } from "@/lib/hooks";
 import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
 
@@ -42,6 +43,13 @@ export function keepEditedRow(rows: AttentionRow[], latest: AttentionRow[], draf
   return [...rows, latest.find(({ item }) => item.id === draft.item.id) ?? draft];
 }
 
+/// The list to show, or null. With no answer and no usable copy there is no
+/// list: no counts, views or filing form (it needs the list's categories);
+/// only the offline note and the offline notes are shown.
+export function shownList(home: AttentionHome | null | undefined): AttentionHome | null {
+  return !home || home.origin?.source === "unavailable" ? null : home;
+}
+
 export default function AttentionWidget({ filters, colors, timezone, refresh, settingsWarning }: {
   filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number; settingsWarning?: boolean;
 }) {
@@ -51,7 +59,7 @@ export default function AttentionWidget({ filters, colors, timezone, refresh, se
   const [categories, setCategories] = useState(new Set(filters));
   const [draft, setDraft] = useState<AttentionRow | null>(null);
   const [filing, setFiling] = useState(false);
-  const data = queue.data;
+  const data = shownList(queue.data);
   const shownRows = data ? (mode === "History" ? data.rows :
     (mode === "By date" ? data.by_date : data.attention).map((index) => data.rows[index]))
     .filter(({ item }) => !categories.size || categories.has(item.category)) : [];
@@ -63,10 +71,10 @@ export default function AttentionWidget({ filters, colors, timezone, refresh, se
       <span className="home-urgent">{data.urgent} urgent</span>
     </div>}>
     <SettingWarning active={settingsWarning} />
-    <SourceError error={queue.error} retained={!!data} />
+    <SourceError error={queue.error} retained={!!queue.data} />
     {queue.loading && <p className="home-muted">Loading tasks…</p>}
-    {data?.origin && <OfflineNote origin={data.origin} timezone={timezone} />}
-    {data?.pending && <PendingAdds block={data.pending} timezone={timezone} />}
+    {queue.data?.origin && <OfflineNote origin={queue.data.origin} timezone={timezone} />}
+    {queue.data?.notes && <OfflineNotes block={queue.data.notes} timezone={timezone} />}
     {data && <>
       <div className="home-controls">
         {(["Attention", "By date", "History"] as const).map((option) =>
@@ -132,34 +140,26 @@ export function OfflineNote({ origin, timezone }: { origin: LedgerOrigin; timezo
   if (origin.source === "unavailable") {
     return <p className="home-offline home-overdue" role="status" title={origin.note}>
       Homelab offline and its copy cannot be read: the list cannot be shown.
-      {" "}Only new tasks can be filed until it is back.
+      {" "}A new task can be written as a note in the vault's Needs-me folder.
     </p>;
   }
   if (origin.source !== "snapshot") return null;
   return <p className="home-offline" role="status" title={origin.note}>
     Homelab offline, copy of {origin.taken_at ? displayDate(origin.taken_at, timezone, copyTime) : "unknown time"}.
-    {" "}Only new tasks can be filed until it is back.
+    {" "}New tasks are written as notes; edits wait until it is back.
   </p>;
 }
 
-/// Adds kept on this machine that are not on the list yet, and the ones the
-/// homelab could not apply. Shown apart from the list.
-export function PendingAdds({ block, timezone }: { block: PendingBlock; timezone: string }) {
+/// Offline notes in the vault's notes folder that are not on the list yet.
+/// Shown apart from the list.
+export function OfflineNotes({ block, timezone }: { block: NotesBlock; timezone: string }) {
   return <section className="home-pending" aria-label={block.label}>
     <h4>{block.label}</h4>
+    {block.error && <p className="home-overdue">{block.error}</p>}
     <ul>
-      {block.adds.map((entry) => <li key={entry.file}>
-        {entry.title ?? entry.file}{entry.category && <small> {entry.category}</small>}
-        {entry.made_at && <small> kept {displayDate(entry.made_at, timezone, copyTime)}</small>}
-        {entry.reason && <small className="home-overdue"> {entry.reason}</small>}
-      </li>)}
-      {block.failed.map((entry) => <li key={entry.file} className="home-overdue">
-        Not applied: {entry.title ?? entry.file}{entry.reason && <small> {entry.reason}</small>}
-      </li>)}
-      {block.changes.map((change) => <li key={change.op_id}
-        className={change.outcome === "applied" ? undefined : "home-overdue"}>
-        {change.outcome === "applied" ? "Made" : change.outcome === "not_applied" ? "Not made" : "Not confirmed"}:
-        {" "}<small>{change.note}</small>
+      {block.notes.map((entry) => <li key={entry.file} className={entry.note ? "home-overdue" : undefined}>
+        {entry.title}<small> {entry.file}, changed {displayDate(entry.modified, timezone, copyTime)}</small>
+        {entry.note && <small> {entry.note}</small>}
       </li>)}
     </ul>
   </section>;
