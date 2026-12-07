@@ -144,14 +144,14 @@ assert_contains "$OUT" "PASS  no nucleus code-signature crash report"
 test_case "--start selects jobs by StartInterval <= 60 from the plist"
 setup_sandbox
 add_job reminders-tick 60
-add_job work-tick 30
+add_job news-fetcher 30
 add_job gmail-metabolism 3600
 add_job discord
 run_script "$CHECK" --start
 assert_eq "$RC" 0
 kicks="$(log_of launchctl | grep kickstart)"
 assert_contains "$kicks" "dev.nucleus.reminders-tick"
-assert_contains "$kicks" "dev.nucleus.work-tick"
+assert_contains "$kicks" "dev.nucleus.news-fetcher"
 assert_not_contains "$kicks" "gmail-metabolism"
 assert_not_contains "$kicks" "discord"
 assert_not_contains "$kicks" "-k"

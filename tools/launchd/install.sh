@@ -42,7 +42,7 @@ NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 # Load .env if present so NUCLEUS_LAUNCHD_PREFIX is visible without manual export.
 refuse_legacy_role() {
   if [ "${NUCLEUS_MACHINE_ROLE+x}" = x ]; then
-    echo "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here" >&2
+    echo "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer" >&2
     exit 2
   fi
 }
@@ -60,7 +60,7 @@ refuse_legacy_role
 check_workspace_root "$WORKSPACE_ROOT" || exit 2
 
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
-# ADR-049: the node job's install paths come from the same prefix
+# ADR-049: job names come from the same prefix
 # (tools/deploy/instance-names.sh); the default prefix changes nothing.
 # shellcheck source=tools/deploy/instance-names.sh
 . "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
@@ -298,7 +298,6 @@ done
 PLAN="$(mktemp -d)"
 trap 'rm -rf "$PLAN"' EXIT
 if [ "$UNINSTALL" = 0 ]; then
-  load_job_switches
   for service in $JOBS $ADOPT_JOBS; do
     wanted_job "$service" || job_selection_error "job $service is disabled or excluded"
   done

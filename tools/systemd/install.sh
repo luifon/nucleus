@@ -45,7 +45,7 @@ GENERATED_TAG="GENERATED from tools/jobs.toml"
 
 refuse_legacy_role() {
   if [ "${NUCLEUS_MACHINE_ROLE+x}" = x ]; then
-    echo "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer; with swarm off every control job would run here" >&2
+    echo "LegacyMachineRole: NUCLEUS_MACHINE_ROLE is no longer used; remove it from .env and the process environment after checking the actual writer" >&2
     exit 2
   fi
 }
@@ -93,7 +93,7 @@ run() {
 # (NUCLEUS_LAUNCHD_PREFIX): `nucleus-<job>` for the live instance (prefix
 # unset or dev.nucleus), `<prefix with . as ->-<job>` for a test instance, so
 # the two never share a unit (core/src/instance.rs systemd_unit_prefix).
-# The node job's install paths come from the same prefix
+# Job names come from the same prefix
 # (tools/deploy/instance-names.sh); the default prefix changes nothing.
 # shellcheck source=tools/deploy/instance-names.sh
 . "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
@@ -164,7 +164,6 @@ PLAN="$(mktemp -d)"
 trap 'rm -rf "$PLAN"' EXIT
 WANTED=""
 if [ "$UNINSTALL" = 0 ]; then
-  load_job_switches
   for job in $JOBS $ADOPT_JOBS; do
     wanted_job "$job" || job_selection_error "job $job is disabled or excluded"
   done
