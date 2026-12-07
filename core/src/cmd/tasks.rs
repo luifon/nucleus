@@ -50,7 +50,7 @@ enum Cmd {
         #[arg(long)]
         brief_file: Option<PathBuf>,
         /// Where the task came from and where its result goes:
-        /// whatsapp-dm | discord-home | cli | dashboard. A chat session's origin is set by its scope.
+        /// whatsapp-dm | cli | dashboard. A chat session's origin is set by its scope.
         #[arg(long)]
         origin: Option<String>,
         /// Venue-specific pointer back to the request; for whatsapp-dm, the

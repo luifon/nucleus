@@ -213,15 +213,15 @@ mod tests {
         let p = write_tmp(
             r#"
 [[agent]]
-name = "discord"
+name = "whatsapp"
 class = "conversational"
 launch = "launchd-daemon"
 runtime = "rust"
-launchd_label = "dev.nucleus.discord"
-tmux_session = "nucleus-discord"
-log_path = "memory/discord.log"
-diary_key = "discord"
-persona_venue = "discord"
+launchd_label = "dev.nucleus.whatsapp"
+tmux_session = "nucleus-whatsapp"
+log_path = "memory/whatsapp.log"
+diary_key = "whatsapp"
+persona_venue = "whatsapp"
 capabilities = ["rotates"]
 
 [[agent]]
@@ -247,16 +247,16 @@ enabled = false
 
         assert_eq!(reg.agents.len(), 3);
 
-        let discord = reg.get("discord").expect("discord present");
-        assert_eq!(discord.class, AgentClass::Conversational);
-        assert_eq!(discord.launch, Launch::LaunchdDaemon);
-        assert!(discord.has_capability(Capability::Rotates));
-        assert!(discord.is_claude_tmux());
-        assert!(discord.enabled, "enabled defaults to true");
+        let whatsapp = reg.get("whatsapp").expect("whatsapp present");
+        assert_eq!(whatsapp.class, AgentClass::Conversational);
+        assert_eq!(whatsapp.launch, Launch::LaunchdDaemon);
+        assert!(whatsapp.has_capability(Capability::Rotates));
+        assert!(whatsapp.is_claude_tmux());
+        assert!(whatsapp.enabled, "enabled defaults to true");
 
         // enabled=false agents are excluded from .enabled()
         let enabled: Vec<_> = reg.enabled().map(|a| a.name.as_str()).collect();
-        assert!(enabled.contains(&"discord"));
+        assert!(enabled.contains(&"whatsapp"));
         assert!(enabled.contains(&"distiller"));
         assert!(!enabled.contains(&"skill-gap-learner"));
     }
@@ -266,12 +266,12 @@ enabled = false
         let p = write_tmp(
             r#"
 [[agent]]
-name = "discord"
+name = "whatsapp"
 class = "conversational"
 launch = "in-process"
 
 [[agent]]
-name = "discord"
+name = "whatsapp"
 class = "infra"
 launch = "in-process"
 "#,

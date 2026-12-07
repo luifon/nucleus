@@ -2,8 +2,8 @@
 //! review H5).
 //!
 //! A restore brings back the queue rows of the snapshot. An action that a
-//! row describes may have happened after the snapshot (a Discord message
-//! posted, a reminder fired, a task run, a WhatsApp notice queued): the
+//! row describes may have happened after the snapshot (a reminder fired, a
+//! task run, a WhatsApp notice queued): the
 //! restored row shows it as still to do, and the restarted services would
 //! do it again.
 //!
@@ -116,8 +116,10 @@ pub const RULES: &[Rule] = &[
         hold: &[("status", "'failed'"), ("last_error", "'{why}'")],
         former: &[],
     },
-    // Discord posts of task results (core/src/tasks.rs `outbox_send`).
-    // `unknown` is the outbox's own "never sent again" state.
+    // Posts of task results through the outbox. Nothing writes the outbox
+    // since the Discord delivery was removed (ADR-052, third round); the
+    // rule stays for snapshots taken before that. `unknown` is the outbox's
+    // own "never sent again" state.
     Rule {
         db: "memory/tasks.db",
         table: "task_outbox",

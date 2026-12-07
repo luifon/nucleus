@@ -86,7 +86,6 @@ async fn migrate(root: &Path) -> Result<()> {
         reminders::store::SCHEMA,
         reminders::store::open(&root.join(reminders::store::SCHEMA.db))
     );
-    store!(discord::SCHEMA, discord::open_store(root));
     store!(
         gmail::SCHEMA,
         gmail::open_store(&root.join(gmail::SCHEMA.db))

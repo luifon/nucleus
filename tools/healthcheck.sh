@@ -139,7 +139,7 @@ HEAD "MANUAL VERIFY (TCC grants — not machine-readable)"
 echo "  • Hammerspoon: Accessibility + Microphone (System Settings ▸ Privacy)."
 echo "    → Test: press ⌥-Space, speak, confirm text pastes into a field."
 echo "  • Full Disk Access for the terminal/claude binary (covered above if PASS)."
-echo "  • If whatsapp/discord show no PID after login, give launchd ~30s, then:"
+echo "  • If whatsapp shows no PID after login, give launchd ~30s, then:"
 echo "    launchctl kickstart -k gui/\$(id -u)/dev.nucleus.whatsapp"
 
 # --- summary ------------------------------------------------------------

@@ -20,7 +20,6 @@ backup = { path = "../chores/backup" }
 delete-guard = { path = "../tools/hooks/delete-guard" }
 generations = { path = "../chores/generations" }
 deploy = { path = "../chores/deploy" }
-discord = { path = "../messaging/discord" }
 gmail = { path = "../messaging/gmail" }
 news-fetcher = { path = "../news/fetcher" }
 nucleus-dashboard = { path = "../nucleus-dashboard/api" }

@@ -23,7 +23,7 @@ use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand};
 use nucleus_core::{
     config::{self, Settings},
-    diary, discord_sdk,
+    diary,
     session_profile::{ProfileContext, SessionProfile},
 };
 use std::path::Path;
@@ -69,10 +69,10 @@ enum Cmd {
         /// Mutually exclusive with --body.
         #[arg(long = "system-prompt", conflicts_with = "body")]
         system_prompt: Option<String>,
-        /// Comma-separated channels. For --body: delivery targets (default:
-        /// discord-home). For --system-prompt: outer-error alert destinations
-        /// (default: [reminders].default_channels in nucleus.toml, falling
-        /// back to discord-home if unset).
+        /// Comma-separated channels. For --body: delivery targets (required).
+        /// For --system-prompt: where the reply and outer-error alerts go
+        /// (default: [reminders].default_channels in nucleus.toml; refused
+        /// when that is empty).
         #[arg(long, value_delimiter = ',')]
         channels: Vec<String>,
         /// ADR-024 condition watcher: shell command run (sh -c) at each due
@@ -256,6 +256,23 @@ impl AddRequest {
     }
 }
 
+/// The channels of a new reminder (ADR-052, third round: there is no
+/// built-in channel). A body-based reminder names its channels. A
+/// system-prompt reminder falls back to `[reminders] default_channels`; when
+/// that is empty too, it is refused, so the reply and outer-error alerts
+/// never go to a channel nobody chose.
+fn resolve_channels(given: Vec<String>, skill_fire: bool, defaults: &[String]) -> Result<Vec<String>> {
+    if !given.is_empty() {
+        Ok(given)
+    } else if skill_fire && !defaults.is_empty() {
+        Ok(defaults.to_vec())
+    } else if skill_fire {
+        bail!("--channels is required: [reminders] default_channels in nucleus.toml is empty (e.g. --channels whatsapp-dm)")
+    } else {
+        bail!("--channels is required for a --body reminder (e.g. --channels whatsapp-dm)")
+    }
+}
+
 async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Result<()> {
     let f = &req.0;
     let (title, at, cron, body, system_prompt) = (f.title.as_deref(), f.at.as_deref(), f.cron.as_deref(), f.body.as_deref(), f.system_prompt.as_deref());
@@ -306,17 +323,7 @@ async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Res
         (None, None) => bail!("must provide --body (text post) or --system-prompt (skill fire)"),
     };
 
-    // Channel resolution. For body-based, default to discord-home. For
-    // system-prompt-based, fall back to settings.reminders.default_channels,
-    // and if that is empty too, still require discord-home so outer-error
-    // alerts have somewhere to land (per Slice-3 channel semantics).
-    let channels = if !channels.is_empty() {
-        channels
-    } else if system_prompt_stored.is_some() && !settings.reminders.default_channels.is_empty() {
-        settings.reminders.default_channels.clone()
-    } else {
-        vec![store::CHANNEL_DISCORD_HOME.to_string()]
-    };
+    let channels = resolve_channels(channels, system_prompt_stored.is_some(), &settings.reminders.default_channels)?;
 
     let pool = open_pool(workspace_root).await?;
 
@@ -672,13 +679,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     if !work.is_empty() {
         tracing::info!(count = work.len(), "delivering due reminders");
     }
-    let mention = settings
-        .discord
-        .allowed_user_ids
-        .first()
-        .map(|id| format!("<@{}> ", id))
-        .unwrap_or_default();
-
     for (reminder, channels) in work {
         if channels.is_empty() {
             if let Err(err) = store::advance_after_fire(&pool, reminder.id).await {
@@ -788,7 +788,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                             let _ = deliver(
                                 settings,
                                 workspace_root,
-                                &mention,
                                 &alert_reminder,
                                 &ch.channel,
                             )
@@ -901,7 +900,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         let forward = deliver(
                             settings,
                             workspace_root,
-                            &mention,
                             &forward_reminder,
                             &ch.channel,
                         )
@@ -1076,7 +1074,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                             let sent = deliver(
                                 settings,
                                 workspace_root,
-                                &mention,
                                 &alert_reminder,
                                 &ch.channel,
                             )
@@ -1116,7 +1113,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         } else {
             // Body-based: deliver per-channel (unchanged from ADR-006).
             for ch in channels {
-                match deliver(settings, workspace_root, &mention, &reminder, &ch.channel).await {
+                match deliver(settings, workspace_root, &reminder, &ch.channel).await {
                     Ok(msg_id) => {
                         store::record_channel_fire_with_filing(
                             &pool,
@@ -1472,10 +1469,8 @@ fn strip_post_marker(reply: &str) -> String {
 
 /// Per-message split sizes by channel. A reminder body longer than the
 /// channel's size is split into several messages (see `split_message`), never
-/// truncated. Discord's hard limit is 2000; stay below it to leave room for
-/// the "🔔 **Reminder:** " prefix added in `deliver()`. WhatsApp and ntfy
-/// accept far larger bodies; the size only keeps each message readable.
-const DISCORD_PART_CHARS: usize = 1800;
+/// truncated. WhatsApp and ntfy accept large bodies; the size only keeps
+/// each message readable.
 const WHATSAPP_PART_CHARS: usize = 3500;
 /// ntfy's limit is a byte count (`nucleus_core::ntfy` caps at 4000 bytes);
 /// stay under it with room for credential redaction, and split by bytes.
@@ -1599,30 +1594,14 @@ impl Drop for TickLock {
 async fn deliver(
     settings: &Settings,
     workspace_root: &Path,
-    mention: &str,
     r: &store::Reminder,
     channel: &str,
 ) -> Result<String> {
     match channel {
-        store::CHANNEL_DISCORD_HOME => {
-            if settings.discord.home_channel_id.is_empty() {
-                bail!("DISCORD_HOME_CHANNEL_ID not set");
-            }
-            // One message per part; the "🔔 **Reminder:** " prefix goes on
-            // the first only, so a follow-on part is not mistaken for a new
-            // reminder.
-            let parts = split_message(&r.body, DISCORD_PART_CHARS);
-            let mut ids = Vec::with_capacity(parts.len());
-            for (i, part) in parts.iter().enumerate() {
-                let body = if i == 0 {
-                    format!("{}🔔 **Reminder:** {}", mention, part)
-                } else {
-                    part.clone()
-                };
-                ids.push(discord_sdk::send_announcement(workspace_root, &settings.discord.home_channel_id, &body).await?);
-            }
-            Ok(ids.join(","))
-        }
+        store::RETIRED_CHANNEL_DISCORD_HOME => bail!(
+            "the {channel} channel was removed with the Discord bot (ADR-052); cancel reminder #{} and add it again with another channel",
+            r.id
+        ),
         store::CHANNEL_WHATSAPP_DM => {
             let target = operator_whatsapp_dm().ok_or_else(|| {
                 anyhow!(
@@ -1865,7 +1844,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 /// Split `text` into whole messages, each at most `max` characters. See
 /// [`split_measured`]. Used for channels whose limit is in characters
-/// (WhatsApp, Discord's 2000-code-point ceiling).
+/// (WhatsApp).
 fn split_message(text: &str, max: usize) -> Vec<String> {
     split_measured(text, max, &|s| s.chars().count())
 }
@@ -2851,7 +2830,7 @@ mod command_cli_tests {
         std::fs::create_dir(root.join("memory")).unwrap();
         let pool = open_pool(root).await.unwrap();
         let id = store::insert_with_channels(
-            &pool, None, "", "*/5 * * * *", false, Utc::now(), &[store::CHANNEL_DISCORD_HOME.into()], "test",
+            &pool, None, "", "*/5 * * * *", false, Utc::now(), &[store::CHANNEL_WHATSAPP_DM.into()], "test",
             Some("run"), Some(("true", "while-true")), None, Some("echo fallback"),
         ).await.unwrap();
         let reminder = store::get(&pool, id).await.unwrap().unwrap();
@@ -2891,4 +2870,60 @@ pub fn command_tree() -> clap::Command {
 mod command_act_tests {
     use super::*;
 
+}
+
+/// ADR-052, third round: the Discord channel is gone and nothing chooses a
+/// channel for the operator.
+#[cfg(test)]
+mod retired_discord_channel_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_reminder_names_its_channels() {
+        let defaults = vec!["whatsapp-dm".to_string()];
+        assert!(format!("{:#}", resolve_channels(vec![], false, &defaults).unwrap_err()).contains("--channels is required for a --body"));
+        assert!(format!("{:#}", resolve_channels(vec![], true, &[]).unwrap_err()).contains("default_channels"));
+        assert_eq!(resolve_channels(vec![], true, &defaults).unwrap(), defaults);
+        assert_eq!(resolve_channels(vec!["ntfy".into()], false, &[]).unwrap(), vec!["ntfy".to_string()]);
+        assert!(nucleus_core::config::RemindersConfig::default().default_channels.is_empty());
+    }
+
+    /// A stored row that names discord-home loads, is listed and is due;
+    /// a new reminder cannot name it.
+    #[tokio::test]
+    async fn stored_discord_rows_load_and_new_ones_are_refused() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::create_dir(root.join("memory")).unwrap();
+        let pool = open_pool(root).await.unwrap();
+        let e = store::insert_with_channels(
+            &pool, None, "b", "*/5 * * * *", false, Utc::now(), &[store::RETIRED_CHANNEL_DISCORD_HOME.into()], "test",
+            None, None, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("unknown channel"), "{e:#}");
+        let id = store::insert_with_channels(
+            &pool, None, "b", "*/5 * * * *", false, Utc::now(), &[store::CHANNEL_WHATSAPP_DM.into()], "test",
+            None, None, None, None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE reminder_channels SET channel = 'discord-home' WHERE reminder_id = ?1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE reminders SET next_fire_at = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind((Utc::now() - chrono::Duration::minutes(1)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(store::get(&pool, id).await.unwrap().is_some());
+        let channels = store::channels_for(&pool, id).await.unwrap();
+        assert_eq!(channels[0].channel, "discord-home");
+        let due = store::due_with_channels(&pool, Utc::now()).await.unwrap();
+        assert!(due.iter().any(|(r, c)| r.id == id && c.iter().any(|c| c.channel == "discord-home")));
+    }
 }

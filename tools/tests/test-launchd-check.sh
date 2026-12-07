@@ -17,15 +17,15 @@ assert_contains "$OUT" "nothing to check"
 
 test_case "loaded job without flags: PASS"
 setup_sandbox
-add_job discord
+add_job nucleus-dashboard
 run_script "$CHECK"
 assert_eq "$RC" 0
-assert_matches "$OUT" "PASS  dev.nucleus.discord — loaded"
+assert_matches "$OUT" "PASS  dev.nucleus.nucleus-dashboard — loaded"
 assert_contains "$OUT" "job check: 1 pass / 0 warn / 0 fail"
 
 test_case "caddy plist is not checked"
 setup_sandbox
-add_job discord
+add_job nucleus-dashboard
 add_job caddy
 job_set caddy loaded ""
 run_script "$CHECK"
@@ -34,7 +34,7 @@ assert_not_contains "$OUT" "caddy"
 
 test_case "a plist with no template here (another project) is not checked"
 setup_sandbox
-add_job discord
+add_job nucleus-dashboard
 add_job other-project
 job_set other-project lwcr "$LWCR_LINE"
 rm "$REPO/tools/launchd/other-project.plist.example"
@@ -45,18 +45,18 @@ assert_contains "$OUT" "job check: 1 pass / 0 warn / 0 fail"
 
 test_case "job not loaded: FAIL"
 setup_sandbox
-add_job discord
-job_set discord loaded ""
+add_job nucleus-dashboard
+job_set nucleus-dashboard loaded ""
 run_script "$CHECK"
 assert_eq "$RC" 1
-assert_matches "$OUT" "FAIL  dev.nucleus.discord — not loaded"
+assert_matches "$OUT" "FAIL  dev.nucleus.nucleus-dashboard — not loaded"
 
 test_case "--jobs checks exactly the requested installed jobs"
 setup_sandbox
-add_job discord
+add_job nucleus-dashboard
 add_job whatsapp
 job_set whatsapp loaded ""
-run_script "$CHECK" --jobs discord
+run_script "$CHECK" --jobs nucleus-dashboard
 assert_eq "$RC" 0
 assert_contains "$OUT" "job check: 1 pass / 0 warn / 0 fail"
 assert_not_contains "$OUT" "whatsapp"
@@ -118,7 +118,7 @@ assert_matches "$OUT" "PASS  dev.nucleus.news — LWCR flags, reinstalled"
 
 test_case "--since reports a newer CODESIGNING crash report and ignores an older one"
 setup_sandbox
-add_job discord
+add_job nucleus-dashboard
 reports="$FAKE_HOME/Library/Logs/DiagnosticReports"
 printf '{"procPath":"nucleus"}\n"termination" : {"namespace" : "CODESIGNING"}\n"arguments" : ["reminders","due"]\n' \
   > "$reports/nucleus-2026-09-20-101010.ips"
@@ -134,7 +134,7 @@ assert_not_contains "$OUT" "nucleus-2026-09-01-101010.ips"
 
 test_case "--since with no matching report: PASS"
 setup_sandbox
-add_job discord
+add_job nucleus-dashboard
 printf 'termination: CODESIGNING\n' > "$FAKE_HOME/Library/Logs/DiagnosticReports/nucleus-old.ips"
 touch -t 202609010000 "$FAKE_HOME/Library/Logs/DiagnosticReports/nucleus-old.ips"
 run_script "$CHECK" --since "$(date +%s)"
@@ -146,14 +146,14 @@ setup_sandbox
 add_job reminders-tick 60
 add_job news-fetcher 30
 add_job gmail-metabolism 3600
-add_job discord
+add_job nucleus-dashboard
 run_script "$CHECK" --start
 assert_eq "$RC" 0
 kicks="$(log_of launchctl | grep kickstart)"
 assert_contains "$kicks" "dev.nucleus.reminders-tick"
 assert_contains "$kicks" "dev.nucleus.news-fetcher"
 assert_not_contains "$kicks" "gmail-metabolism"
-assert_not_contains "$kicks" "discord"
+assert_not_contains "$kicks" "nucleus-dashboard"
 assert_not_contains "$kicks" "-k"
 
 test_case "--start: runs increased and exit 0 → PASS"

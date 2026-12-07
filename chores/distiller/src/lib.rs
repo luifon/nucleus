@@ -557,7 +557,7 @@ Operations:
   PROMOTE — write a NEW file to Tier 2 (shared, auto-loaded into every claude
             session). Use for short, recurring, behaviorally-binding facts the
             bots need every spawn ("user prefers terse replies", "timezone
-            <region/city>", "Discord home channel = X"). One fact per file.
+            <region/city>", "reminders go to the WhatsApp DM"). One fact per file.
   MERGE   — append to an EXISTING Tier 2 file under a dated `## Update` heading.
             `body` is the text that gets appended VERBATIM: write the new fact or
             evidence itself, never an instruction to an editor ('Add a section...',
@@ -595,7 +595,7 @@ ARCHIVE rules (CLAUDE.md Rule 9 — read it if you haven't):
      source: distiller-contemplation
      tags: [free-form-list-or-omit]
      ---
-  5. `filename` is a leaf filename like "2026-W19-discord-routing.md"; the
+  5. `filename` is a leaf filename like "2026-W19-whatsapp-routing.md"; the
      distiller writes it under `bucket/`. If None, defaults to
      `YYYY-Www-<agent>.md`.
   6. Prefer APPEND over a new note (CLAUDE.md Rule 9.4). Before choosing a
@@ -1239,12 +1239,12 @@ mod tests {
         // A window of diary three times the limit is several metabolism asks.
         let body = diary(6, 4_000);
         assert!(body.len() > 3 * cap);
-        let prompts = metabolism_prompts("discord", &body);
+        let prompts = metabolism_prompts("whatsapp", &body);
         assert!(prompts.len() >= 3);
         assert!(prompts.iter().all(|p| p.len() <= cap), "{:?}", prompts.iter().map(String::len).collect::<Vec<_>>());
         // Contemplation: large diary and large pending list.
         let pending: String = (0..4_000).map(|i| format!("- [FACT] (conf 0.80) candidate number {i} about something\n")).collect();
-        let parts = contemplation_prompts("discord", Path::new("/vault"), "vault/\n", 7, &body, &pending);
+        let parts = contemplation_prompts("whatsapp", Path::new("/vault"), "vault/\n", 7, &body, &pending);
         assert_eq!(parts.iter().map(|(_, n)| n).sum::<usize>(), pending.len(), "the parts cover the pending list");
         let prompts: Vec<String> = parts.into_iter().map(|(p, _)| p).collect();
         assert!(prompts.len() > 1);
@@ -1255,7 +1255,7 @@ mod tests {
         }
         assert!(prompts.iter().all(|p| p.contains("older diary entries omitted")));
         // Small inputs stay one prompt with the whole diary.
-        let small = contemplation_prompts("discord", Path::new("/vault"), "vault/\n", 7, "### d\nx\n", "- [FACT] y\n");
+        let small = contemplation_prompts("whatsapp", Path::new("/vault"), "vault/\n", 7, "### d\nx\n", "- [FACT] y\n");
         assert_eq!(small.len(), 1);
         assert!(!small[0].0.contains("omitted"));
     }
@@ -1313,23 +1313,23 @@ mod tests {
     #[tokio::test]
     async fn metabolism_sends_each_diary_entry_once_across_runs() {
         let root = tmp_dir("metab");
-        let agent_dir = root.join("memory/diaries/discord");
+        let agent_dir = root.join("memory/diaries/whatsapp");
         std::fs::create_dir_all(&agent_dir).unwrap();
         let d = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
         entry(&agent_dir, d.pred_opt().unwrap(), "entry-yesterday");
         entry(&agent_dir, d, "entry-alpha");
 
         let mut fake = Fake::default();
-        metabolize_agent(&mut fake, &root, "discord", &agent_dir, d).await.unwrap();
+        metabolize_agent(&mut fake, &root, "whatsapp", &agent_dir, d).await.unwrap();
         entry(&agent_dir, d, "entry-beta");
-        metabolize_agent(&mut fake, &root, "discord", &agent_dir, d).await.unwrap();
+        metabolize_agent(&mut fake, &root, "whatsapp", &agent_dir, d).await.unwrap();
         // Nothing new: no ask at all.
         let asks = fake.prompts.len();
-        metabolize_agent(&mut fake, &root, "discord", &agent_dir, d).await.unwrap();
+        metabolize_agent(&mut fake, &root, "whatsapp", &agent_dir, d).await.unwrap();
         assert_eq!(fake.prompts.len(), asks, "a run with no new diary asks nothing");
         let next = d.succ_opt().unwrap();
         entry(&agent_dir, next, "entry-gamma");
-        metabolize_agent(&mut fake, &root, "discord", &agent_dir, next).await.unwrap();
+        metabolize_agent(&mut fake, &root, "whatsapp", &agent_dir, next).await.unwrap();
 
         let all = fake.prompts.concat();
         for e in ["entry-yesterday", "entry-alpha", "entry-beta", "entry-gamma"] {
@@ -1356,7 +1356,7 @@ mod tests {
     #[tokio::test]
     async fn contemplation_resumes_after_the_last_applied_part() {
         let root = tmp_dir("contemp");
-        let agent_dir = root.join("memory/diaries/discord");
+        let agent_dir = root.join("memory/diaries/whatsapp");
         std::fs::create_dir_all(&agent_dir).unwrap();
         // Enough candidates for several parts.
         let pending: String = (0..4_000).map(|i| format!("- [FACT] (conf 0.80) candidate number {i:04} about something\n")).collect();
@@ -1367,7 +1367,7 @@ mod tests {
             vault_summary: "vault/\n",
             retain_days: 7,
         };
-        let parts = contemplation_prompts("discord", ctx.vault_path, ctx.vault_summary, 7, "", &pending);
+        let parts = contemplation_prompts("whatsapp", ctx.vault_path, ctx.vault_summary, 7, "", &pending);
         assert!(parts.len() >= 3, "{}", parts.len());
 
         // Run 1: part 1 applies; part 2 has a decision that fails.
@@ -1375,14 +1375,14 @@ mod tests {
         fake.replies.push_back(format!("[{}]", decision("part1")));
         fake.replies.push_back(format!("[{}, {}]", decision("part2-ok"), decision("part2-bad")));
         fake.fail_apply.push("part2-bad".into());
-        let out = contemplate_agent(&mut fake, &ctx, "discord", &agent_dir, "").await.unwrap();
+        let out = contemplate_agent(&mut fake, &ctx, "whatsapp", &agent_dir, "").await.unwrap();
         assert_eq!(out, Contemplated::Incomplete);
         assert_eq!(fake.prompts.len(), 2, "stops at the failed part");
         assert!(fake.prompts[0].contains("candidate number 0000"));
 
         // Run 2: resumes at part 2; part 1 is not judged or applied again.
         let mut fake2 = Fake::default();
-        let out = contemplate_agent(&mut fake2, &ctx, "discord", &agent_dir, "").await.unwrap();
+        let out = contemplate_agent(&mut fake2, &ctx, "whatsapp", &agent_dir, "").await.unwrap();
         assert_eq!(out, Contemplated::Complete);
         assert_eq!(fake2.prompts.len(), parts.len() - 1);
         assert!(fake2.prompts.iter().all(|p| !p.contains("candidate number 0000")), "part 1 not judged again");
@@ -1392,10 +1392,10 @@ mod tests {
 
         // After a complete run the file and the mark reset together; new
         // candidates staged later are judged from the start.
-        clear_pending(&root, "discord", &agent_dir).await.unwrap();
+        clear_pending(&root, "whatsapp", &agent_dir).await.unwrap();
         std::fs::write(agent_dir.join("_pending.md"), "- [FACT] (conf 0.9) fresh candidate\n").unwrap();
         let mut fake3 = Fake::default();
-        contemplate_agent(&mut fake3, &ctx, "discord", &agent_dir, "").await.unwrap();
+        contemplate_agent(&mut fake3, &ctx, "whatsapp", &agent_dir, "").await.unwrap();
         assert!(fake3.prompts[0].contains("fresh candidate"));
         let _ = std::fs::remove_dir_all(&root);
     }

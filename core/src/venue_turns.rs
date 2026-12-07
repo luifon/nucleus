@@ -1,6 +1,7 @@
 //! The turn records of the venues other than WhatsApp (ADR-042 §8): one row
-//! per conversational turn of the Discord bot (`memory/discord.db`) and of
-//! the dashboard chat (`memory/chat.db`), written by the venue's own code
+//! per conversational turn of the dashboard chat (`memory/chat.db`; the
+//! removed Discord bot wrote the same table in `memory/discord.db`), written
+//! by the venue's own code
 //! when the turn ends. The agents' track record counts turns and failures.
 //!
 //! - `status`: `ok`, or `failed` when the turn ended in an error (the ask

@@ -90,7 +90,7 @@ impl Services for Recording {
     fn stop_writers(&self, labels: &[String]) -> anyhow::Result<()> {
         self.events.lock().unwrap().push(format!("stop {}", labels.join(",")));
         if *self.refuse_stop.lock().unwrap() {
-            anyhow::bail!("p.discord did not stop");
+            anyhow::bail!("p.dashboard did not stop");
         }
         let mut loaded = self.loaded();
         loaded.retain(|l| !labels.contains(l));
@@ -165,7 +165,7 @@ impl Verifier for Recording {
 }
 impl Recording {
     fn loaded(&self) -> Vec<String> {
-        self.loaded.lock().unwrap().clone().unwrap_or_else(|| vec!["p.discord".into(), "p.reminders-tick".into()])
+        self.loaded.lock().unwrap().clone().unwrap_or_else(|| vec!["p.dashboard".into(), "p.reminders-tick".into()])
     }
     fn deps(&self) -> Deps<'_> {
         Deps { verifier: self, services: self, alerter: self, launcher: self, processes: self }
@@ -809,7 +809,7 @@ fn h2_a_restore_that_fails_on_the_second_database_is_resumed_and_completed() {
     assert!(rec.alert_text("recovered-rollback").contains("completed after an interruption"));
     let ev = rec.events();
     assert_eq!(ev.iter().filter(|e| e.starts_with("stop")).count(), 2, "the recovery stopped the writers again: {ev:?}");
-    assert!(ev.last().unwrap() == "restart" && ev.iter().any(|e| e.starts_with("start p.discord")), "{ev:?}");
+    assert!(ev.last().unwrap() == "restart" && ev.iter().any(|e| e.starts_with("start p.dashboard")), "{ev:?}");
 }
 
 #[test]
@@ -877,7 +877,7 @@ fn h3_writers_are_stopped_for_the_restore_and_a_refused_stop_changes_nothing() {
     // The refused stop was undone (the listed jobs started again); the
     // successful attempt stops them and starts them only at the end.
     let refused = ev.iter().position(|e| e.starts_with("stop")).unwrap();
-    assert!(ev[refused + 1].starts_with("start p.discord,p.reminders-tick"), "{ev:?}");
+    assert!(ev[refused + 1].starts_with("start p.dashboard,p.reminders-tick"), "{ev:?}");
     let stop = ev.iter().rposition(|e| e.starts_with("stop")).unwrap();
     let start = ev.iter().rposition(|e| e.starts_with("start")).unwrap();
     assert!(stop < start, "{ev:?}");
@@ -950,13 +950,13 @@ fn h7_a_crashing_service_prompts_a_notice_when_its_self_test_passes() {
     r.install(&rec, &r.build("good", &[], PASS));
     r.install(&rec, &r.build("crashes", &[], PASS));
     *rec.health.lock().unwrap() = vec![
-        vec![svc("p.discord", true, Some(10), 1, None), svc("p.tick", false, None, 4, Some(0))],
-        vec![svc("p.discord", true, None, 3, Some(101)), svc("p.tick", false, None, 5, Some(1))],
+        vec![svc("p.dashboard", true, Some(10), 1, None), svc("p.tick", false, None, 4, Some(0))],
+        vec![svc("p.dashboard", true, None, 3, Some(101)), svc("p.tick", false, None, 5, Some(1))],
     ];
     r.supervise(&rec);
     assert!(r.window().checks_failed());
     let text = rec.alert_text("failed");
-    assert!(text.contains("service-health") && text.contains("p.discord: not running"), "{text}");
+    assert!(text.contains("service-health") && text.contains("p.dashboard: not running"), "{text}");
     assert!(r.installed_text().contains("build crashes"));
 }
 
@@ -1143,7 +1143,7 @@ fn r2_h2_a_crash_after_the_jobs_stopped_is_undone_and_they_run_again() {
         generations::txn::Recovered::RollbackNotStarted { .. } => {}
         other => panic!("{other:?}"),
     }
-    assert_eq!(rec.loaded(), vec!["p.discord".to_string(), "p.reminders-tick".to_string()], "both jobs run again");
+    assert_eq!(rec.loaded(), vec!["p.dashboard".to_string(), "p.reminders-tick".to_string()], "both jobs run again");
     assert!(!r.layout().txn_path().exists() && !r.gate_closed());
     assert!(r.installed_text().contains("build two"), "nothing changed");
     assert_eq!(r.window().status, Status::Open, "the window decides again");
@@ -1167,7 +1167,7 @@ fn r2_h2_the_journal_stays_until_every_stopped_job_runs_again() {
     r.supervise(&rec);
     assert_eq!(r.window().status, Status::RolledBack);
     assert!(rec.alert_text("rolled-back").contains("Restarting the services failed"), "{}", rec.alert_text("rolled-back"));
-    assert!(rec.alert_text("services-started").contains("p.discord, p.reminders-tick"), "the next pass started them");
+    assert!(rec.alert_text("services-started").contains("p.dashboard, p.reminders-tick"), "the next pass started them");
     assert_eq!(rec.loaded().len(), 2);
     assert!(!r.layout().txn_path().exists() && !r.gate_closed());
 
@@ -1971,7 +1971,7 @@ fn c1_an_install_stops_the_writers_and_waits_before_the_snapshot_and_the_binary(
         ];
         let rep = r.install_recorded(&rec, &r.build("next", &[("memory/a.db", &[1, 2])], PASS)).unwrap();
         let ev = rec.events();
-        let stop = pos(&ev, "stop p.discord,p.reminders-tick");
+        let stop = pos(&ev, "stop p.dashboard,p.reminders-tick");
         // One read names the task workers before the stop; after it, the
         // wait reads until only the task worker runs, then the table is read
         // again before the snapshot and before the binary moves (fix round
@@ -1984,13 +1984,13 @@ fn c1_an_install_stops_the_writers_and_waits_before_the_snapshot_and_the_binary(
             "{ev:?}"
         );
         let verify = pos(&ev, "verify gate=true stopped=true");
-        let start = pos(&ev, "start p.discord,p.reminders-tick");
+        let start = pos(&ev, "start p.dashboard,p.reminders-tick");
         assert!(ev.iter().rposition(|e| e.starts_with("procs")).unwrap() < verify && verify < start, "{ev:?}");
         assert_eq!(ev.iter().filter(|e| e.starts_with("start")).count(), 1, "{ev:?}");
         assert_eq!(*rec.restarts.lock().unwrap(), 0, "no restart after the start");
         assert_eq!(rep.snapshots, vec!["memory/a.db".to_string()]);
         assert!(r.layout().snapshot_dir(1, 2).join("memory/a.db").exists());
-        assert_eq!(rep.stopped, vec!["p.discord".to_string(), "p.reminders-tick".to_string()]);
+        assert_eq!(rep.stopped, vec!["p.dashboard".to_string(), "p.reminders-tick".to_string()]);
         assert_eq!(rep.started.as_ref().unwrap(), &rep.stopped);
         assert_eq!(rep.task_workers.len(), 1, "{:?}", rep.task_workers);
         assert!(rep.task_workers[0].contains("task t-old") && rep.task_workers[0].contains("pid 4242"), "{:?}", rep.task_workers);
@@ -2032,7 +2032,7 @@ fn c1_the_wait_ends_at_its_time_limit_starts_the_jobs_and_changes_nothing() {
         assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1]);
         assert!(!r.layout().txn_path().exists());
         let ev = rec.events();
-        assert!(pos(&ev, "stop ") < pos(&ev, "start p.discord,p.reminders-tick"), "{ev:?}");
+        assert!(pos(&ev, "stop ") < pos(&ev, "start p.dashboard,p.reminders-tick"), "{ev:?}");
         assert!(!ev.iter().any(|e| e.starts_with("verify")), "{ev:?}");
         assert_eq!(rec.loaded().len(), 2, "the jobs run again");
         assert_eq!(rec.procs.lock().unwrap().len(), 2, "no process was ended");
@@ -2057,7 +2057,7 @@ fn c1_a_crash_in_each_install_phase_is_completed_and_the_jobs_run_again() {
         assert_eq!(r.txn_phase().as_deref(), Some("preparing"));
         assert!(rec.loaded().is_empty(), "the crash left the jobs stopped");
         let v: serde_json::Value = store::read_json(&r.layout().txn_path()).unwrap().unwrap();
-        assert_eq!(v["op"]["stopped"], serde_json::json!(["p.discord", "p.reminders-tick"]), "the journal lists them");
+        assert_eq!(v["op"]["stopped"], serde_json::json!(["p.dashboard", "p.reminders-tick"]), "the journal lists them");
         assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallAbandoned { generation: 2, .. }));
         assert_eq!(rec.loaded().len(), 2);
         assert!(r.installed_text().contains("build good") && r.layout().generations().unwrap() == vec![1]);
@@ -2303,7 +2303,7 @@ fn child_install_waiting(r: &Root) -> (std::process::Child, PathBuf, FileFake) {
     let state = r.bins.parent().unwrap().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let fake = FileFake { dir: state.clone() };
-    fake.set_loaded(&["p.discord".to_string(), "p.reminders-tick".to_string()]);
+    fake.set_loaded(&["p.dashboard".to_string(), "p.reminders-tick".to_string()]);
     std::fs::write(state.join("procs.json"), r#"[[999999, "/w/target/release/nucleus vault-check"]]"#).unwrap();
     let cand = r.build("candidate", &[], PASS);
     let err = std::fs::File::create(state.join("install.err")).unwrap();

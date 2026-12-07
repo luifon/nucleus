@@ -16,7 +16,8 @@ export interface BreakerConfig {
   windowMs: number;
   /** Half-open probe interval while the circuit is open. */
   probeMs: number;
-  /** Recovery from an outage longer than this alerts the operator. */
+  /** Recovery from an outage longer than this is logged as a warning (the
+   *  Discord alert was removed, ADR-052). */
   alertAfterOutageMs: number;
 }
 

@@ -15,8 +15,7 @@
 //! stored as UTC RFC3339.
 //!
 //! Channel codes (used in `reminder_channels.channel`):
-//!   - "discord-home"  → DISCORD_HOME_CHANNEL_ID
-//!   - "whatsapp-dm"   → WhatsApp DM to the operator (per
+//!   - "whatsapp-dm"  → WhatsApp DM to the operator (per
 //!                       WHATSAPP_ALLOWED_DM_JIDS; via outbound_queue
 //!                       in memory/whatsapp.db)
 //!   - "calendar"      → Google Calendar event via JARVIS + Claude.ai
@@ -28,6 +27,11 @@
 //!                       recommendation in memory/models.db: a needs-you
 //!                       item whose text the dashboard shows; nothing is
 //!                       sent anywhere
+//!
+//! Rows that name "discord-home" remain from the removed Discord bot
+//! (ADR-052, third round). They load and are listed; a new reminder cannot
+//! name it, and a due one fails on that channel with a message that says how
+//! to change it.
 //!
 //! Brain-dump group routing is NOT exposed as a reminder channel: the
 //! brain-dump pipeline owns that surface (capture-only). Reminders go
@@ -41,7 +45,9 @@ use sqlx::{Row, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 
-pub const CHANNEL_DISCORD_HOME: &str = "discord-home";
+/// The channel of the removed Discord bot (ADR-052, third round). Not in
+/// [`KNOWN_CHANNELS`]: stored rows that name it still load.
+pub const RETIRED_CHANNEL_DISCORD_HOME: &str = "discord-home";
 /// WhatsApp DM to the operator's JID (ADR-005b). Posts to the first
 /// entry of WHATSAPP_ALLOWED_DM_JIDS; the channel is unavailable if
 /// that list is empty.
@@ -56,7 +62,6 @@ pub const CHANNEL_NTFY: &str = "ntfy";
 pub const CHANNEL_MODEL_RECOMMENDATION: &str = "model-recommendation";
 
 pub const KNOWN_CHANNELS: &[&str] = &[
-    CHANNEL_DISCORD_HOME,
     CHANNEL_WHATSAPP_DM,
     CHANNEL_CALENDAR,
     CHANNEL_NTFY,
@@ -1642,7 +1647,7 @@ mod seed_tests {
         system_prompt: None,
         cron: "0 9 * * 1",
         one_shot: false,
-        channels: &[CHANNEL_DISCORD_HOME],
+        channels: &[CHANNEL_WHATSAPP_DM],
         daily_session: false,
         condition: None,
         ntfy_when_configured: false,

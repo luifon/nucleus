@@ -1,10 +1,10 @@
 # Nucleus
 
-A personal-assistant stack that wires the Claude Code CLI into your Discord,
-WhatsApp, and a unified operator dashboard.
+A personal-assistant stack that wires the Claude Code CLI into your
+WhatsApp and a unified operator dashboard.
 
 Every brain call runs as a long-lived interactive `claude` session inside a
-tmux window — so you can `tmux attach -t nucleus-discord` and watch a bot
+tmux window — so you can `tmux attach -t nucleus-whatsapp` and watch a bot
 think in real time. Everything runs locally on your Mac via launchd. The
 brain is your existing Claude subscription — no separate API billing.
 
@@ -12,12 +12,11 @@ brain is your existing Claude subscription — no separate API billing.
 
 | Surface | What you get |
 |---|---|
-| **Discord bot** (Jerry Lewis) | DM or @-mention → wakes Claude → replies with per-channel session continuity. Slash commands: `/status`, `/news`, `/remember`, `/forget`. |
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. Nothing is posted to Discord. See ADR-031. |
+| **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. See ADR-031. |
 | **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (agents, skills, diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
-| **Reminders** | Ask either bot "remind me at 16:45 about dentist" → Claude schedules via the `reminders` CLI. Once-per-minute polling delivers to one or more channels (`discord-home`, `whatsapp-dm` via the bot-drained outbound queue, `calendar`). Supports `--at` (one-shot) and `--cron` (recurring) with pause/resume + per-channel retry. |
+| **Reminders** | Ask the bot "remind me at 16:45 about dentist" → Claude schedules via the `reminders` CLI. Once-per-minute polling delivers to one or more channels (`whatsapp-dm` via the bot-drained outbound queue, `ntfy`, `calendar`). Supports `--at` (one-shot) and `--cron` (recurring) with pause/resume + per-channel retry. |
 
 ## Architecture at a glance
 
@@ -28,7 +27,7 @@ brain is your existing Claude subscription — no separate API billing.
               └──────────────────────┬─────────────────────────────────┘
                                      │
                           ┌──────────▼───────────┐
-   Discord ←─             │ nucleus-dashboard    │  ←── Obsidian vault
+                          │ nucleus-dashboard    │  ←── Obsidian vault
                           │ axum :8092           │
                           │ + React SPA          │
                           └──────────┬───────────┘
@@ -40,18 +39,17 @@ brain is your existing Claude subscription — no separate API billing.
               │  │ gmail-metabolism         │
               │  │ skill-gap-learner (daily)│
               │  │ reminders-tick (60s)     │
-   discord    │  └──────────────────────────┘
+              │  └──────────────────────────┘
               │   (all agents declared in agents.toml — ADR-016;
               │    skill-gap-learner sweeps transcripts — ADR-038)
-   (Rust,     │
-   serenity)  │  ┌──────────────────────────────────────────────┐
+              │
+              │  ┌──────────────────────────────────────────────┐
               │  │  nucleus-core (Rust lib)                     │
    whatsapp ──┘  │  - claude_session::{Session, SessionPool}    │
    (TS,          │       (tmux-hosted long-lived claude — only  │
    Baileys,      │        path to the brain)                    │
    whisper.cpp)  │  - memory (Tier 2 promote/read)              │
                  │  - diary (Tier 1.5 per-agent journals)       │
-                 │  - health::{Check,Registry}                  │
                  └──────────────────────────────────────────────┘
 ```
 
@@ -98,8 +96,6 @@ reaper keeps the tmux server tidy.
   and stay there — the tokens never enter this repo. Without them
   enabled, `gmail-metabolism` and the calendar channel fail at fire
   time with an MCP-unavailable error.
-- **A Discord application + bot** — token in hand. Required intents:
-  `Guilds`, `Guild Messages`, `Direct Messages`, `Message Content`.
 - **A Cloudflare tunnel** (optional, but nucleus-dashboard expects to be
   reachable via a subdomain; you can also just hit `localhost:8092` if you
   don't care about remote access).
@@ -209,9 +205,8 @@ npm run discover    # prints a QR code as PNG (opens in Preview) + ASCII
 ./tools/launchd/install.sh
 # Substitutes __USER_HOME__ → $HOME and __TZ__ → $NUCLEUS_TZ (auto-
 # detected from /etc/localtime if unset) in each plist template, copies
-# to ~/Library/LaunchAgents/, loads via launchctl. 8 services total
-# (discord, whatsapp, nucleus-dashboard, news-fetcher, gmail-metabolism,
-# distiller, reminders-tick, skill-gap-learner).
+# to ~/Library/LaunchAgents/, loads via launchctl. The jobs are listed in
+# tools/launchd/README.md.
 ```
 
 > **Upgrading from a pre-ADR-009 install?** The WhatsApp service was
@@ -244,9 +239,9 @@ curl http://127.0.0.1:8092/agents/api/list | jq   # every agent + live state (AD
 # claude install. Burns one ~15s claude turn.
 cargo test --release -p nucleus-core --test session_smoke -- --ignored --nocapture
 
-# End-to-end: DM your Discord bot. First reply ~5–6s (cold spawn), follow-ups
-# in the same channel ~5s warm. While replying, in another terminal:
-tmux attach -t nucleus-discord       # detach with Ctrl-b d
+# End-to-end: message your WhatsApp bot. First reply ~5–6s (cold spawn),
+# follow-ups in the same chat ~5s warm. While replying, in another terminal:
+tmux attach -t nucleus-whatsapp      # detach with Ctrl-b d
 ```
 
 ### 6. Perimeter — make the dashboard tailnet-private at its real hostname (ADR-011)
@@ -300,13 +295,10 @@ Everything personally identifying lives here so no committed file ever
 encodes who you are or what your accounts are.
 
 ```env
-DISCORD_BOT_TOKEN=...
 NUCLEUS_USER_NAME=YourName
 NUCLEUS_WORKSPACE_ROOT=/absolute/path/to/nucleus
 NUCLEUS_TIER2_DIR=/absolute/path/to/.claude/projects/<encoded-cwd>/memory
 NUCLEUS_TZ=Region/City           # plist scheduling TZ; auto-detected if unset
-DISCORD_HOME_CHANNEL_ID=...
-DISCORD_ALLOWED_USER_IDS=...     # comma-separated, your Discord user ID(s)
 WHATSAPP_ALLOWED_GROUP_NAMES=Alfred
 WHATSAPP_BRAINDUMP_GROUP_NAMES="Brain Dump"
 ```
@@ -475,7 +467,6 @@ nucleus/
 ├── agents.toml             agent registry — single source of truth (ADR-016)
 ├── core/                   shared Rust lib — claude wrapper, config, memory, diary, agents, runlog, …
 ├── messaging/
-│   ├── discord/            Discord bot — bin `discord` (Rust, serenity)
 │   ├── whatsapp/           WhatsApp bot (TS, Baileys, whisper.cpp)
 │   └── gmail/              gmail-metabolism — inbox triage via JARVIS persona (ADR-007)
 ├── news/
@@ -497,7 +488,7 @@ nucleus/
 
 - `docs/ADR-001-architecture.md` — workspace layout, stack, slice roadmap
 - `docs/ADR-002-memory.md` — tier model + path conventions
-- `docs/ADR-003-permissions.md` — Discord/WhatsApp bot security posture
+- `docs/ADR-003-permissions.md` — bot security posture (its Discord parts are history, ADR-052)
 - `docs/ADR-004-diary-and-distillation.md` — journal pattern, promotion ops
 - `docs/ADR-005-second-brain.md` — T3 = PARA-organized Obsidian vault; multi-op brain-dump pipeline
 - `docs/ADR-005a-braindump-review.md` — brain-dump review-before-apply (WhatsApp, in-band)
@@ -551,14 +542,12 @@ nucleus/
 #   open http://127.0.0.1:8092/agents   — or:  curl …/agents/api/list | jq
 
 # Tail any service's log
-tail -f memory/discord.log
 tail -f memory/whatsapp.log
 tail -f memory/news-fetcher.log
 tail -f memory/nucleus-dashboard.log
 
 # Watch a bot think live (the tmux window claude is running in)
-tmux attach -t nucleus-discord            # detach: Ctrl-b d
-tmux attach -t nucleus-whatsapp
+tmux attach -t nucleus-whatsapp          # detach: Ctrl-b d
 tmux attach -t nucleus-chat               # Obsidian chat service
 # One-shot scheduled jobs only have a tmux session while they're running:
 tmux attach -t nucleus-news-fetcher       # if a run is in flight
@@ -567,7 +556,7 @@ tmux attach -t nucleus-skill-gap-learner  # nightly transcript sweep + learn/cur
 tmux attach -t nucleus-gmail              # gmail metabolism + calendar fires (was nucleus-jarvis)
 
 # Reload a specific service after a code change
-./tools/build.sh && ./tools/launchd/install.sh discord
+./tools/build.sh && ./tools/launchd/install.sh --jobs whatsapp
 
 # Stop everything
 ./tools/launchd/install.sh --uninstall
@@ -582,21 +571,21 @@ launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.gmail
 
 # Force a stuck per-chat session to respawn fresh (next message cold-spawns,
 # but with --resume so prior turns are still there)
-tmux kill-window -t nucleus-discord:<window-prefix>
+tmux kill-window -t nucleus-whatsapp:<window-prefix>
 
 # Ad-hoc reminders (the bots usually do this for you via natural language)
 ./target/release/nucleus reminders add \
   --at "2026-05-14T16:45:00<your-tz-offset>" \
   --body "dentist appointment" \
-  --channels discord-home         # or whatsapp-dm | calendar
+  --channels whatsapp-dm          # or ntfy | calendar (required)
 
 # Skill-fire reminder (ADR-008): spawns a one-shot Claude session at fire
 # time, executes the prompt (possibly invoking a skill), forwards the
 # reply to the channels. Use --system-prompt instead of --body.
 ./target/release/nucleus reminders add \
   --cron "20 8 * * 1-5" \
-  --system-prompt "Run pre-meeting-prep skill, post results to discord-home." \
-  --channels discord-home
+  --system-prompt "Run pre-meeting-prep skill, post the result." \
+  --channels whatsapp-dm
 
 ./target/release/nucleus reminders list   # see pending
 

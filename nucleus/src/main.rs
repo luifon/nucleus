@@ -25,7 +25,6 @@ Services (run by launchd):
   distiller             daily diary distillation pass
   reminders <sub>       time-triggered notifications (due|add|list|show|…)
   skill-gap-learner     transcript sweep + curator (learn|sweep|backfill)
-  discord               Discord bot daemon
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
@@ -214,10 +213,6 @@ async fn run_main() -> Result<()> {
         "distiller" => {
             no_args(&name, &sub, "run one daily diary distillation pass")?;
             distiller::run(sub).await
-        }
-        "discord" => {
-            no_args(&name, &sub, "run the Discord bot daemon")?;
-            discord::run(sub).await
         }
         "news-fetcher" => news_fetcher::run(sub).await,
         "dashboard" => {

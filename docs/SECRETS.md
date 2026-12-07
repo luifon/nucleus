@@ -22,11 +22,9 @@ are doing right now, and that drifts daily. Keep those local + gitignored.
 
 ## What lives in `.env` (never committed)
 
-- `DISCORD_BOT_TOKEN` — bot auth
 - `NUCLEUS_USER_NAME` — substituted into personas + prompts at load
 - `NUCLEUS_WORKSPACE_ROOT` — absolute path to this repo on disk
 - `NUCLEUS_TIER2_DIR` — absolute path to shared-memory dir
-- `DISCORD_HOME_CHANNEL_ID`, `DISCORD_ALLOWED_USER_IDS`
 - `WHATSAPP_ALLOWED_CHAT_IDS`
 
 Template lives in `.env.example` with placeholders.
@@ -92,7 +90,7 @@ Substitution happens at install/load time:
 
 ```bash
 # Quick audit — these should return zero matches in committed files:
-git ls-files | xargs grep -l "$NUCLEUS_USER_NAME\|$DISCORD_HOME_CHANNEL_ID" 2>/dev/null
+git ls-files | xargs grep -l "$NUCLEUS_USER_NAME\|$NUCLEUS_PERSONAL_EMAIL" 2>/dev/null
 ```
 
 If anything shows up, route it through env vars before committing.

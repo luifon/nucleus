@@ -65,15 +65,8 @@ explicit_job() { [[ "$JOBS " == *" $1 "* ]]; }
 selected_job() { { [ -z "$JOBS" ] && [ -z "$REMOVE_JOBS" ]; } || explicit_job "$1"; }
 explicit_removal() { [[ "$REMOVE_JOBS " == *" $1 "* ]]; }
 
-job_enabled() {
-  case "$1" in
-    discord) [ -n "${DISCORD_BOT_TOKEN:-}" ] ;;
-    *) return 0 ;;
-  esac
-}
-
 wanted_job() {
-  selected_job "$1" && ! explicit_removal "$1" && job_enabled "$1"
+  selected_job "$1" && ! explicit_removal "$1"
 }
 
 full_job_run() { [ -z "$JOBS$REMOVE_JOBS" ]; }

@@ -22,18 +22,6 @@
 # ── conversational (fixed daemons hosting operator-facing Claude pools) ──
 
 [[agent]]
-name          = "discord"
-class         = "conversational"
-launch        = "launchd-daemon"
-runtime       = "rust"
-launchd_label = "dev.nucleus.discord"
-tmux_session  = "nucleus-discord"
-log_path      = "memory/discord.log"
-diary_key     = "discord"
-persona_venue = "discord"
-capabilities  = ["rotates"]
-
-[[agent]]
 name          = "whatsapp"
 class         = "conversational"
 launch        = "launchd-daemon"

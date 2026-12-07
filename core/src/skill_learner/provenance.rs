@@ -126,7 +126,9 @@ pub fn pipeline_kind(task_kind: &str) -> SourceKind {
     }
 }
 
-/// A chat venue's agent labels (ADR-016 venue names).
+/// A chat venue's agent labels (ADR-016 venue names). `discord` stays for
+/// the transcripts of the removed Discord bot (ADR-052), which the backfill
+/// can still review.
 fn is_chat_label(label: &str) -> bool {
     matches!(label, "whatsapp" | "discord" | "dashboard" | "chat") || label.starts_with("whatsapp-") || label.starts_with("discord-") || label.starts_with("dashboard-")
 }

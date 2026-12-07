@@ -11,7 +11,7 @@ and route through `.env` instead:
 
 - Any user's name (use `${USER_NAME}` in personas/prompts; substituted at
   load via `nucleus_core::config::substitute()`)
-- Any Discord/WhatsApp user, channel, or group ID
+- Any WhatsApp user, chat, or group ID
 - Any specific public hostname (route via `NUCLEUS_*_PUBLIC_URL` env vars)
 - Any absolute path containing a user's home dir
 - **Personal information of any kind** — anything identifying a person,
@@ -84,7 +84,7 @@ real values into the template "as a default."
 mode. Every Nucleus call goes through tmux-hosted long-lived sessions.
 
 - **Rust**: `nucleus_core::claude_session::Session` for one-shot use, or
-  `SessionPool` for keyed-per-chat live sessions (Discord uses this).
+  `SessionPool` for keyed-per-chat live sessions (the dashboard chat uses this).
 - **TypeScript** (`messaging/whatsapp/`): `Session` / `SessionPool` in
   `src/claude_session.ts` — mirrors the Rust API.
 
@@ -103,8 +103,8 @@ in its `EnvironmentVariables` dict:
 - `PATH=__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`
 
 Use `__USER_HOME__` and let `tools/launchd/install.sh` substitute `$HOME`
-at install time. We've hit this once — the discord bot couldn't find
-`claude` when launchd-spawned despite a working shell. Don't recreate.
+at install time. We've hit this once — a bot couldn't find `claude` when
+launchd-spawned despite a working shell. Don't recreate.
 
 The same holds for the systemd user units on Linux (ADR-047). Both sets of
 templates are generated from `tools/jobs.toml`: edit a job there, run
@@ -132,13 +132,12 @@ what both lack.
 
 ## Rule 6 — Outbound messages to shared audiences need explicit user authorization
 
-Both bots can technically send anywhere their accounts are authed for. Before
-sending to a destination that isn't:
+The WhatsApp bot can technically send anywhere its account is authed for.
+Before sending to a destination that isn't:
 
 - A DM from the user / a message in the user's self-group
 - A WhatsApp DM from the operator's JID (per `WHATSAPP_ALLOWED_DM_JIDS`,
   ADR-005b) — replying in the same DM thread is pre-authorized
-- The configured home channel (`DISCORD_HOME_CHANNEL_ID`)
 - A pre-authorized scheduled output (daily news, weekly distillation digest)
 
 …ask. Don't infer "the user probably wants this." For WhatsApp specifically,
@@ -147,10 +146,10 @@ account — accidentally posting in the wrong chat is socially expensive.
 
 ## Rule 7 — Code identity is the venue, not the persona
 
-The two existing messaging surfaces follow this split:
+The messaging surface follows this split:
 
 - **Crate / binary / launchd service / DB / log / diary dir** → named after
-  the **venue** (`discord`, `whatsapp`). This is what shows up in `ps`,
+  the **venue** (`whatsapp`). This is what shows up in `ps`,
   `launchctl list`, file paths.
 - **Persona** (the character voice configured per bot) lives in
   `messaging/<venue>/persona.md` and is decoupled. Substituted into the
@@ -160,7 +159,8 @@ The bot can sign messages with the persona name in user-facing content
 (diary entries, /remember footer, etc.) — that's the character. But code
 identifiers stay venue-based for searchability.
 
-We renamed `jerry` → `discord` once for this reason. Don't recreate. No
+A venue was once renamed from its persona's name to the venue name for
+this reason. Don't recreate. The Discord venue was removed (ADR-052); no
 further venues are planned; if that ever changes, keep the split.
 
 ## Rule 8 — WhatsApp gotchas worth remembering
@@ -304,13 +304,13 @@ unset) to resolve the offset, and resolve relative phrases ("tomorrow",
 "in N hours") against *now*, not session start.
 
 `--channels` is plural, comma-separated, and validates against the
-known set. The CLI's default is `discord-home`; sessions pass
-`--channels whatsapp-dm` unless the operator names another channel (see
-below). Examples:
+known set. A `--body` reminder without `--channels` is refused; sessions
+pass `--channels whatsapp-dm` unless the operator names another channel
+(see below). Examples:
 
 - `--channels whatsapp-dm`
-- `--channels discord-home`
-- `--channels discord-home,whatsapp-dm` (delivers to both, per-channel retry)
+- `--channels ntfy`
+- `--channels ntfy,whatsapp-dm` (delivers to both, per-channel retry)
 
 **Condition watchers (ADR-024).** `--condition "<shell cmd>"` gates the
 fire: at each due tick the command runs (`sh -c`, 15s timeout by default —
@@ -347,8 +347,8 @@ A reminder due at 16:45:00 fires somewhere in
 the past (laptop closed, missed minute, whatever) the next tick fires
 it anyway — one delivery, then advance to the next future match.
 
-Supported `--channels` values:
-- `discord-home` (default) — posts in the configured Discord home channel
+Supported `--channels` values (`discord-home` was removed with the Discord
+bot, ADR-052; a stored reminder that still names it fails on that channel):
 - `whatsapp-dm` — WhatsApp DM to the operator's JID (first entry of
   `WHATSAPP_ALLOWED_DM_JIDS`, ADR-005b). Goes through the outbound_queue
   in `memory/whatsapp.db`; the WhatsApp bot drains every 1s. The
@@ -367,7 +367,7 @@ Supported `--channels` values:
   "schedule the Q3 review for tomorrow 9am". Cron-recurring reminders
   on `--channels calendar` create one event per fire — fine for
   occasional recurrence, wrong for "every weekday" (you'd flood the
-  calendar). Prefer `discord-home` or `whatsapp-dm` for those.
+  calendar). Prefer `whatsapp-dm` or `ntfy` for those.
 - `model-recommendation` — only for the monthly model comparison
   (ADR-049 C6): the skill-fire's reply is filed as the one open model
   recommendation in `memory/models.db` (a needs-you item; the dashboard
@@ -381,12 +381,11 @@ Supported `--channels` values:
 
 Pick the channels based on where the user asked. When he names no
 channel, use `whatsapp-dm`, and always pass `--channels` explicitly: the
-CLI's own default for `--body` is `discord-home`. "Remind me on
-Discord" → `discord-home`. "Push it to my phone" / "notify me on
+CLI has no default for `--body`. "Push it to my phone" / "notify me on
 ntfy" → `ntfy`. "Schedule X" / "put X on my calendar" /
 "invite me to X" → `calendar` (typically combined with `whatsapp-dm`
 for a same-day heads-up: `--channels calendar,whatsapp-dm`).
-Multi-channel ("remind me on Discord AND WhatsApp") works: pass a
+Multi-channel ("remind me on WhatsApp AND ntfy") works: pass a
 comma list. Each channel retries independently up to 3 attempts before
 giving up for that fire; the others aren't redelivered while a laggard
 retries.
@@ -422,9 +421,9 @@ Rules:
 
 - `--body` and `--system-prompt` are **mutually exclusive**. Pick one.
 - `--channels` is **optional** for `--system-prompt` reminders. Falls
-  back to `[reminders].default_channels` in `nucleus.toml`, then to
-  `discord-home` if unset. For `--body` reminders `--channels` keeps
-  its original default of `discord-home`.
+  back to `[reminders].default_channels` in `nucleus.toml`; the reminder
+  is refused when that is empty. For `--body` reminders `--channels` is
+  required.
 - Outer-error alerts (spawn failure, empty reply, ask() timeout) go to
   the listed channels with a `⚠️ Reminder #N fire failed: …` body.
 - Per-tick file lock at `memory/reminders-tick.lock` serializes ticks

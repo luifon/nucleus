@@ -370,7 +370,7 @@ pub struct OneShotOutcome {
     pub ended_clean: bool,
 }
 
-/// Pool profile for interactive conversational venues (Discord, dashboard
+/// Pool profile for interactive conversational venues (the dashboard
 /// chat): returns the `PoolConfig` plus the `AskOptions` every pool turn
 /// should use — `await_turn_complete: false`, since these are short
 /// interactive turns where quiescence is the right doneness signal and a
@@ -391,7 +391,7 @@ pub fn interactive_pool(
             tmux_session: ctx.tmux_session.to_string(),
             idle_timeout,
             agent_label: Some(ctx.agent_label.to_string()),
-            // Chat venues (Discord, the dashboard chat) write where skill
+            // Chat venues (the dashboard chat) write where skill
             // fires do.
             runner: RunnerId::ClaudeCode,
             model: None,

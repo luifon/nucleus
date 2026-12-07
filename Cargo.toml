@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "core",
-    "messaging/discord",
     "messaging/gmail",
     "news/fetcher",
     "chores/distiller",
@@ -42,7 +41,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dotenvy = "0.15"
 figment = { version = "0.10", features = ["toml", "env"] }
 
-serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "rustls_backend"] }
 bollard = "0.18"
 tokio-cron-scheduler = "0.13"
 

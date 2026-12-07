@@ -17,8 +17,8 @@
 //!   session whose token was revoked) is refused.
 //! - **A background task worker** (`NUCLEUS_SESSION=worker`). Workers may not
 //!   start, cancel or read tasks and may not send agent messages.
-//! - **Any other Nucleus session** (reminder fires, the Discord bot, the
-//!   distiller, WhatsApp jobs). It may send agent messages as its own agent;
+//! - **Any other Nucleus session** (reminder fires, the distiller, WhatsApp
+//!   jobs). It may send agent messages as its own agent;
 //!   it may not use background tasks.
 //! - **A detached process** (no `claude` ancestor, no terminal): only the
 //!   harmless `tasks sweep`. **An unreadable process tree**: nothing.

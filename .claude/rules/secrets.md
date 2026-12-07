@@ -11,7 +11,7 @@ into committed files — is the reason this rule has teeth, not just text.
 
 ## What counts as sensitive
 
-- Phone numbers, LIDs, WhatsApp / Discord JIDs
+- Phone numbers, LIDs, WhatsApp JIDs
 - Email addresses (yours and any third party's)
 - API tokens, OAuth credentials, keys
 - Absolute paths under `/Users/<your-user>/` or `/home/<your-user>/`

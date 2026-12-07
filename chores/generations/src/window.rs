@@ -348,14 +348,14 @@ mod tests {
             runs,
             last_exit,
         };
-        let base = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
-        let healthy = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
+        let base = vec![st("dashboard", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
+        let healthy = vec![st("dashboard", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
         assert!(evaluate_services(&base, None, &healthy, None).ok, "an exit before the window does not count");
-        let dead = vec![st("discord", true, None, 2, Some(101)), st("tick", false, None, 5, Some(1))];
+        let dead = vec![st("dashboard", true, None, 2, Some(101)), st("tick", false, None, 5, Some(1))];
         assert!(!evaluate_services(&base, None, &dead, None).ok, "a resident job with no process");
-        let looping = vec![st("discord", true, Some(12), 3, Some(0)), st("tick", false, None, 5, Some(1))];
+        let looping = vec![st("dashboard", true, Some(12), 3, Some(0)), st("tick", false, None, 5, Some(1))];
         assert!(!evaluate_services(&base, None, &looping, None).ok, "a resident job restarted twice");
-        let tick_fails = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 6, Some(1))];
+        let tick_fails = vec![st("dashboard", true, Some(10), 1, None), st("tick", false, None, 6, Some(1))];
         let r = evaluate_services(&base, None, &tick_fails, None);
         assert!(!r.ok && r.detail.contains("tick: exited with 1"), "{}", r.detail);
         let mut unloaded = healthy.clone();

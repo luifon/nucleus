@@ -5,7 +5,8 @@
 //!
 //! Sources, lowest priority first (a later source overwrites):
 //!
-//! 1. venue DBs — `discord.db channel_sessions`, `whatsapp.db chat_sessions`,
+//! 1. venue DBs — `discord.db channel_sessions` (kept from the removed
+//!    Discord bot, ADR-052, for the sessions it recorded), `whatsapp.db chat_sessions`,
 //!    `chat.db obsidian_chats`, `jobs.db jobs`;
 //! 2. `session_index.db indexed_sessions.agent` (ADR-023, long retention);
 //! 3. `memory/logs/<agent>/runs.jsonl` (ADR-016);

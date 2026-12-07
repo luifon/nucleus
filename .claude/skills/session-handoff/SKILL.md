@@ -2,7 +2,7 @@
 name: session-handoff
 description: >
   Hand a topic, brief, or task to another live Nucleus agent session — "continue
-  this on WhatsApp", "brief the bot about X", "tell the discord session…",
+  this on WhatsApp", "brief the bot about X", "tell the chat session…",
   "have it message me". Uses the ADR-021 session-send primitive (attributed,
   idle-gated, verified-submit, logged), the spawn-watcher pattern for sessions
   that don't exist yet, and the outbound queue for proactive messages to the
@@ -23,7 +23,7 @@ notify_on_failure: []
 
 - A conversation or context needs to move from this session into a venue
   bot's session, even if "handoff" is not said: "continue this on WhatsApp",
-  "brief the bot about X", "tell the discord session…".
+  "brief the bot about X", "tell the chat session…".
 - A bot should message the operator ("have it message me"): Procedure step 5.
 - Work should run on its own and report back: Procedure step 4.
 
@@ -70,7 +70,7 @@ notify_on_failure: []
 
    The bot types it within a few seconds, spawning or resuming the DM session
    if needed. The session's reply to it is not sent to WhatsApp.
-3. **Other venues (Discord, chat):** find a live window with `tmux ls` and
+3. **Other venues (the dashboard chat):** find a live window with `tmux ls` and
    `tmux list-windows -t <session>` (a live claude window is any window not
    named `zsh`), then `session-send --to <session>:<window>`.
 

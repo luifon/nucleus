@@ -144,8 +144,8 @@ failed reminder fire with a healthy connection is not this layer.
    Note whether the boots cluster (crash-loop) or are spread across the day
    (network drops, conflicts). The breaker reconnects inside the process for
    reconnectable classes; after 10 failed reconnects in 15 minutes it opens
-   the circuit, keeps outbound rows `pending`, alerts once on `discord-home`
-   and probes every 5 minutes.
+   the circuit, keeps outbound rows `pending`, logs one error line in
+   `memory/whatsapp.log` and probes every 5 minutes.
 2. **Classify before touching anything:**
    - **launchd crash-loop** — the process exits seconds after start and
      `KeepAlive` respawns it. The log shows a stack trace or an immediate

@@ -490,10 +490,10 @@ mod tests {
     #[test]
     fn only_resident_jobs_of_the_installed_binary_restart() {
         let bin = Path::new("/w/target/release/nucleus");
-        let daemon = serde_json::json!({"Label": "p.discord", "ProgramArguments": ["/w/target/release/nucleus", "discord"], "KeepAlive": true});
+        let daemon = serde_json::json!({"Label": "p.dashboard", "ProgramArguments": ["/w/target/release/nucleus", "dashboard"], "KeepAlive": true});
         let tick = serde_json::json!({"Label": "p.reminders-tick", "ProgramArguments": ["/w/target/release/nucleus", "reminders", "due"], "StartInterval": 60});
         let other = serde_json::json!({"Label": "p.whatsapp", "ProgramArguments": ["/usr/bin/npm", "start"], "KeepAlive": {"SuccessfulExit": false}});
-        assert_eq!(resident_label(&daemon, bin).as_deref(), Some("p.discord"));
+        assert_eq!(resident_label(&daemon, bin).as_deref(), Some("p.dashboard"));
         assert_eq!(resident_label(&tick, bin), None);
         assert_eq!(resident_label(&other, bin), None);
     }
@@ -501,8 +501,8 @@ mod tests {
 
     #[test]
     fn launchctl_print_fields_are_read() {
-        let text = "gui/501/p.discord = {\n\tstate = running\n\truns = 7\n\tpid = 4242\n\tlast exit code = 1\n}";
-        let s = parse_print("p.discord", true, text);
+        let text = "gui/501/p.dashboard = {\n\tstate = running\n\truns = 7\n\tpid = 4242\n\tlast exit code = 1\n}";
+        let s = parse_print("p.dashboard", true, text);
         assert_eq!((s.pid, s.runs, s.last_exit), (Some(4242), 7, Some(1)));
         let never = "\tstate = not running\n\truns = 0\n\tlast exit code = (never exited)\n";
         let s = parse_print("p.tick", false, never);
@@ -556,14 +556,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("ws");
         std::fs::create_dir_all(root.join("tools/launchd")).unwrap();
-        std::fs::write(root.join("tools/launchd/discord.plist.example"), "").unwrap();
+        std::fs::write(root.join("tools/launchd/dashboard.plist.example"), "").unwrap();
         std::fs::write(root.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=test.nucleus\n").unwrap();
         let s = LaunchdServices::from_env(&root, Duration::from_secs(1)).unwrap();
         assert_eq!(s.prefix, "test.nucleus", "from the instance's .env");
-        s.check_own(&["test.nucleus.discord".into()]).unwrap();
-        let e = s.check_own(&["dev.nucleus.discord".into()]).unwrap_err();
+        s.check_own(&["test.nucleus.dashboard".into()]).unwrap();
+        let e = s.check_own(&["dev.nucleus.dashboard".into()]).unwrap_err();
         assert!(format!("{e:#}").contains("not a job of this instance"), "{e:#}");
-        assert!(s.stop_writers(&["dev.nucleus.discord".into()]).is_err(), "refused before any launchctl call");
+        assert!(s.stop_writers(&["dev.nucleus.dashboard".into()]).is_err(), "refused before any launchctl call");
         assert!(s.check_own(&["test.nucleus.other".into()]).is_err(), "no template: not a job");
         std::fs::write(root.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=\n").unwrap();
         assert_eq!(LaunchdServices::from_env(&root, Duration::from_secs(1)).unwrap().prefix, "dev.nucleus", "an empty value is unset");

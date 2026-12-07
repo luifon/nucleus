@@ -57,7 +57,7 @@ mod tests {
             "0 9 * * *",
             false,
             chrono::Utc::now(),
-            &["discord-home".to_string()],
+            &["ntfy".to_string()],
             "user",
             None,
             None,
@@ -71,7 +71,7 @@ mod tests {
             reminders::store::record_channel_fire(
                 &pool,
                 id,
-                "discord-home",
+                "ntfy",
                 chrono::Utc::now() - chrono::Duration::minutes(10 - k),
                 reminders::store::FireOutcome { success: false, msg_id: None, error: Some("boom") },
             )

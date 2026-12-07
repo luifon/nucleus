@@ -1,6 +1,6 @@
 //! Daily inbox sweep — spawns a one-shot JARVIS session, has it
-//! search / classify / label / trash via the Gmail MCP, then posts a
-//! one-line digest to Discord.
+//! search / classify / label / trash via the Gmail MCP, then records the
+//! counts in its diary.
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -8,7 +8,7 @@ use chrono_tz::Tz;
 use croner::Cron;
 use nucleus_core::{
     config::{self, Settings},
-    diary, discord_sdk,
+    diary,
     session_profile::{ProfileContext, SessionProfile},
 };
 use serde::Deserialize;
@@ -75,7 +75,7 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
 
     // ADR-049 S6: the sweep session (its mail actions run inside it; its
     // start and prompt take their own permits, package S3), then each
-    // killlist promotion, the watermark and the digest run only while this
+    // killlist promotion, the watermark and the diary entry run only while this
     // node holds a control permit.
 
     // ADR-020: one_shot_mcp pre-approves the Gmail MCP tools JARVIS needs to
@@ -116,15 +116,14 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
     let Some(promoted) = finish(&pool, workspace_root, settings.gmail.killlist_auto_promote_threshold as i64, &tally, now).await? else {
         return Ok(());
     };
-    post_digest(settings, workspace_root, &tally).await?;
-
     let _ = diary::record_observation(
         workspace_root,
         AGENT_NAME,
         "fired",
         &format!(
-            "metabolized {} threads ({} trashed); promoted {} sender(s)",
+            "metabolized {} threads ({}; {} trashed); promoted {} sender(s)",
             tally.counts.values().sum::<i64>(),
+            tally_summary(&tally),
             tally.trashed,
             promoted
         ),
@@ -135,7 +134,7 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
 
 /// After the sweep session: each killlist promotion and the watermark, each
 /// only while this node holds a control permit (ADR-049 S6). `None`: the
-/// permit ended; nothing more runs (no watermark, no digest). Else the
+/// permit ended; nothing more runs (no watermark, no diary entry). Else the
 /// number of senders promoted.
 async fn finish(pool: &sqlx::SqlitePool, workspace_root: &Path, threshold: i64, tally: &Tally, now: chrono::DateTime<Utc>) -> Result<Option<usize>> {
     // Promote candidates whose junk-hit counter has crossed the threshold.
@@ -277,31 +276,10 @@ fn parse_tally(raw: &str) -> Result<Tally> {
     Ok(tally)
 }
 
-async fn post_digest(settings: &Settings, workspace_root: &Path, tally: &Tally) -> Result<()> {
-    if settings.discord.home_channel_id.is_empty() {
-        tracing::warn!("DISCORD_HOME_CHANNEL_ID not set; skipping digest");
-        return Ok(());
-    }
-
-    let total: i64 = tally.counts.values().sum();
-    if total == 0 && tally.trashed == 0 {
-        tracing::info!("metabolism: nothing to report; skipping digest");
-        return Ok(());
-    }
-
-    // One-line digest per ADR — mention the user only if any human mail landed.
-    let human = tally.counts.get("human").copied().unwrap_or(0);
-    let prefix = if human > 0 {
-        settings
-            .discord
-            .allowed_user_ids
-            .first()
-            .map(|id| format!("<@{}> ", id))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-
+/// The per-label counts of a sweep, for the diary entry. This was the text of
+/// the Discord digest, which was removed with the Discord bot (ADR-052, third
+/// round).
+fn tally_summary(tally: &Tally) -> String {
     let parts: Vec<String> = ["transactional", "newsletter/keep", "newsletter/skim", "human", "junk", "review", "unsubscribed"]
         .iter()
         .filter_map(|key| {
@@ -309,28 +287,22 @@ async fn post_digest(settings: &Settings, workspace_root: &Path, tally: &Tally) 
             (n > 0).then(|| format!("{n} {key}"))
         })
         .collect();
-    let body_summary = if parts.is_empty() {
+    if parts.is_empty() {
         "no unread mail".to_string()
     } else {
         parts.join(", ")
-    };
-    let trashed_suffix = if tally.trashed > 0 {
-        format!(" → {} trashed", tally.trashed)
-    } else {
-        String::new()
-    };
-
-    let body = format!(
-        "{}▸ overnight email: {}{}",
-        prefix, body_summary, trashed_suffix
-    );
-    discord_sdk::send_announcement(workspace_root, &settings.discord.home_channel_id, &body)
-        .await
-        .map(|_| ())
+    }
 }
 
 #[cfg(test)]
 mod unit_permit_tests {
     use super::*;
 
+    #[test]
+    fn the_summary_lists_the_labels_with_mail_in_a_fixed_order() {
+        let tally: Tally = serde_json::from_str(r#"{"counts": {"junk": 2, "human": 1}, "trashed": 2}"#).unwrap();
+        assert_eq!(tally_summary(&tally), "1 human, 2 junk");
+        let empty: Tally = serde_json::from_str(r#"{"counts": {}, "trashed": 0}"#).unwrap();
+        assert_eq!(tally_summary(&empty), "no unread mail");
+    }
 }

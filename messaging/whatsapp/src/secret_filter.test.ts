@@ -6,7 +6,7 @@ import { buildRules, filterOutbound, looksRandom, redactCredentials } from "./se
 
 const env = [
   "# comment",
-  "DISCORD_BOT_TOKEN=\"tok-abcdefghijklmnopqrstuvwxyz\"",
+  "CHAT_BOT_TOKEN=\"tok-abcdefghijklmnopqrstuvwxyz\"",
   "WHATSAPP_ALLOWED_DM_JIDS=5511988887777,123456789012345",
   "NUCLEUS_TZ=Europe/Oslo",
   "NUCLEUS_LOG=info",

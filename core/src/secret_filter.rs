@@ -2,7 +2,7 @@
 //!
 //! The WhatsApp bot filters every outbound row itself
 //! (`messaging/whatsapp/src/secret_filter.ts`). Text that Rust sends
-//! directly — a task result posted to Discord — passes through this module
+//! directly — the daily "what needs you" message — passes through this module
 //! first. It applies the credential part of the same rules: `.env` values
 //! whose key names a credential, and credential-shaped tokens. Both
 //! implementations run the vectors in `core/testdata/credential_vectors.json`.
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn env_credentials_are_redacted() {
         let rules = CredentialRules::from_env_text(
-            "# c\nDISCORD_BOT_TOKEN=\"tok-abcdefghijklmnop\"\nNUCLEUS_TZ=Europe/Oslo\nAPI_KEY=short\n",
+            "# c\nCHAT_BOT_TOKEN=\"tok-abcdefghijklmnop\"\nNUCLEUS_TZ=Europe/Oslo\nAPI_KEY=short\n",
         );
         let r = rules.redact("a tok-abcdefghijklmnop b Europe/Oslo");
         assert_eq!(r.text, "a [redacted] b Europe/Oslo");

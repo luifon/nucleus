@@ -197,7 +197,6 @@ pub const NOT_WRITERS: &[&str] = &["caddy", "generations-supervisor"];
 pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
     "backup",
     "bot-restart",
-    "discord",
     "distiller",
     "generations-supervisor",
     "gmail-metabolism",

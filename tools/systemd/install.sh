@@ -204,11 +204,11 @@ for f in "$DEST"/"$UNIT_PREFIX"-*.timer "$DEST"/"$UNIT_PREFIX"-*.service; do
   tmpl="$SCRIPT_DIR/$(template_of_unit "$u").service.example"
   if owned_job_file "$f" && {
     explicit_removal "$job" || [ "$UNINSTALL" = 1 ] ||
-      { full_job_run && { ! is_generated "$tmpl" || ! job_enabled "$job"; }; }
+      { full_job_run && ! is_generated "$tmpl"; }
   }; then
     check_unit_fragment "$f"
     REMOVAL_PATHS+=("$f")
-  elif [ "$UNINSTALL" = 1 ] || ! is_generated "$tmpl" || ! job_enabled "$job"; then
+  elif [ "$UNINSTALL" = 1 ] || ! is_generated "$tmpl"; then
     echo "keep $f (review legacy or excluded job)"
   fi
 done

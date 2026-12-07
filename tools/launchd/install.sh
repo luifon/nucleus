@@ -24,7 +24,7 @@
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
 #   ./tools/launchd/install.sh --dry-run         # print what a full install would do
-#   ./tools/launchd/install.sh --jobs discord,whatsapp # exact job names
+#   ./tools/launchd/install.sh --jobs whatsapp,reminders-tick # exact job names
 #   ./tools/launchd/install.sh --remove-job old-job # explicitly remove one job
 #   ./tools/launchd/install.sh caddy             # just the caddy perimeter daemon
 #   ./tools/launchd/install.sh newsyslog         # just the log-rotation config
@@ -217,11 +217,11 @@ plan_removals() {
     label="$DOMAIN/${PREFIX}.$service"
     if owned_job_file "$plist" && {
       explicit_removal "$service" || [ "$UNINSTALL" = 1 ] ||
-        { full_job_run && { [ ! -f "$SCRIPT_DIR/$service.plist.example" ] || ! job_enabled "$service"; }; }
+        { full_job_run && [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; }
     }; then
       check_loaded_job "$label" "$plist"
       REMOVAL_PATHS+=("$plist")
-    elif [ "$UNINSTALL" = 1 ] || [ ! -f "$SCRIPT_DIR/$service.plist.example" ] || ! job_enabled "$service"; then
+    elif [ "$UNINSTALL" = 1 ] || [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; then
       echo "keep $plist (review legacy or excluded job)"
     fi
   done

@@ -323,7 +323,7 @@ FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --uninstall
 assert_eq "$RC" 1
 # check.sh, with units installed earlier (copied in by hand here).
 mkdir -p "$H/$UNITS"
-cp "$R/tools/systemd/nucleus-discord.service.example" "$H/$UNITS/nucleus-discord.service"
+cp "$R/tools/systemd/nucleus-whatsapp.service.example" "$H/$UNITS/nucleus-whatsapp.service"
 cp "$R/tools/systemd/nucleus-backup.service.example" "$H/$UNITS/nucleus-backup.service"
 cp "$R/tools/systemd/nucleus-backup.timer.example" "$H/$UNITS/nucleus-backup.timer"
 FAKE_BUS_DIR="$BOX/run-user/$(id -u)" FAKE_LIVE=3 run tools/systemd/check.sh
@@ -331,7 +331,7 @@ assert_eq "$RC" 1
 assert_contains "$OUT" "FAIL  cannot read the user units (no user bus"
 assert_eq "$(printf '%s\n' "$OUT" | grep -c 'FAIL')" 1
 assert_not_contains "$OUT" "two control planes"
-assert_not_contains "$OUT" "nucleus-discord"
+assert_not_contains "$OUT" "nucleus-whatsapp"
 FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/check.sh --alert
 assert_eq "$RC" 0
 assert_contains "$OUT" "cannot read the user units"
@@ -365,21 +365,21 @@ assert_matches "$OUT" '^\{"context":"homelab services: .*nucleus-whatsapp.*\}$'
 # Jobs install locally even with obsolete deployment settings.
 test_case "systemd installs every supported job without reading deployment state"
 new_box
-printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
 printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "every job"
-for u in test-copy-discord.service test-copy-whatsapp.service test-copy-reminders-tick.timer test-copy-backup.timer; do
+for u in test-copy-whatsapp.service test-copy-reminders-tick.timer test-copy-backup.timer; do
   [ -f "$H/$UNITS/$u" ] || fail_test "$u missing"
 done
 assert_contains "$(logf systemctl)" "--user enable test-copy-reminders-tick.timer"
-assert_contains "$(logf systemctl)" "--user restart test-copy-discord.service"
+assert_contains "$(logf systemctl)" "--user restart test-copy-whatsapp.service"
 assert_not_contains "$(logf nucleus)" "deploy move live"
 
 test_case "launchd installs every supported job without reading deployment state"
 new_box
-printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
 printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0
@@ -390,7 +390,7 @@ test_case "launchd validates every rendered job template with an XML-sensitive h
 new_box
 mv "$H" "$BOX/home&fixture"
 H="$BOX/home&fixture"
-printf 'DISCORD_BOT_TOKEN=fixture\nNUCLEUS_LAUNCHD_PREFIX=xml.fixture\n' > "$R/.env"
+printf 'NUCLEUS_LAUNCHD_PREFIX=xml.fixture\n' > "$R/.env"
 printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/launchd/install.sh
 assert_eq "$RC" 0 "$OUT"
@@ -528,13 +528,13 @@ assert_eq "$RC" 0 "$OUT"
 for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
   new_box
-  echo DISCORD_BOT_TOKEN=synthetic-token > "$R/.env"
-  run "tools/$installer/install.sh" --dry-run --jobs whatsapp,discord
+  : > "$R/.env"
+  run "tools/$installer/install.sh" --dry-run --jobs whatsapp,distiller
   assert_eq "$RC" 0 "$OUT"
   assert_contains "$OUT" whatsapp
-  assert_contains "$OUT" discord
+  assert_contains "$OUT" distiller
   assert_not_contains "$OUT" reminders-tick
-  run "tools/$installer/install.sh" --dry-run --jobs whats,discord
+  run "tools/$installer/install.sh" --dry-run --jobs whats,distiller
   assert_eq "$RC" 2 "$OUT"
   assert_contains "$OUT" "unknown job: whats"
 done
@@ -570,25 +570,6 @@ for installer in launchd systemd; do
   run "tools/$installer/install.sh" --jobs whatsapp --adopt-job whatsapp
   assert_eq "$RC" 0 "$OUT"
   assert_contains "$(cat "$dest")" "nucleus-instance: dev.nucleus"
-
-  test_case "$installer reconciles Discord after its token is removed"
-  new_box
-  case "$installer" in
-    launchd) dest="$H/Library/LaunchAgents/dev.nucleus.discord.plist" ;;
-    systemd) dest="$H/$UNITS/nucleus-discord.service" ;;
-  esac
-  echo DISCORD_BOT_TOKEN=synthetic-token > "$R/.env"
-  run "tools/$installer/install.sh" --jobs discord
-  assert_eq "$RC" 0 "$OUT"
-  : > "$R/.env"
-  run "tools/$installer/install.sh" --dry-run
-  assert_eq "$RC" 0 "$OUT"
-  assert_contains "$OUT" "remove $dest"
-  assert_contains "$OUT" "would run:"
-  [ -f "$dest" ] || fail_test "dry run pruned Discord"
-  run "tools/$installer/install.sh"
-  assert_eq "$RC" 0 "$OUT"
-  [ ! -e "$dest" ] || fail_test "excluded Discord job was retained"
 done
 
 test_case "launchd install from ~/Development/nucleus: the plists are the old __USER_HOME__ rendering"
@@ -754,16 +735,16 @@ assert_not_contains "$(logf argv)" "t0ken"
 # ── review round 3 ─────────────────────────────────────────────────────────
 test_case "systemd installation under a custom prefix leaves the default units alone"
 new_box
-printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
+: > "$R/.env"
 FAKE_LIVE=0 run tools/systemd/install.sh
 assert_eq "$RC" 0
-[ -f "$H/$UNITS/nucleus-discord.service" ] || fail_test "live discord unit missing"
+[ -f "$H/$UNITS/nucleus-whatsapp.service" ] || fail_test "live whatsapp unit missing"
 live_before="$(cat "$H/$UNITS"/nucleus-*)"
-printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\nDISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
 : > "$L/systemctl.log"
 FAKE_LIVE=0 run tools/systemd/install.sh
 assert_eq "$RC" 0
-[ -f "$H/$UNITS/test-copy-discord.service" ] || fail_test "test discord unit missing"
+[ -f "$H/$UNITS/test-copy-whatsapp.service" ] || fail_test "test whatsapp unit missing"
 [ -f "$H/$UNITS/test-copy-reminders-tick.timer" ] || fail_test "test reminders timer missing"
 assert_eq "$(cat "$H/$UNITS"/nucleus-*)" "$live_before"
 assert_not_contains "$(logf systemctl)" " nucleus-"
@@ -771,7 +752,7 @@ assert_contains "$(logf systemctl)" "--user enable test-copy-reminders-tick.time
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux"
 : > "$L/systemctl.log"
 FAKE_LIVE=0 run tools/restart-bots.sh
-assert_contains "$(logf systemctl)" "--user restart test-copy-discord.service"
+assert_contains "$(logf systemctl)" "--user restart test-copy-whatsapp.service"
 assert_not_contains "$(logf systemctl)" "restart nucleus-"
 EXTRA_ENV=""
 
@@ -779,12 +760,12 @@ test_case "P2-03: another prefix never prunes or uninstalls the live plists or u
 new_box
 mkdir -p "$H/Library/LaunchAgents" "$H/$UNITS"
 echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.node.plist"
-echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.discord.plist"
+echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.whatsapp.plist"
 printf 'NUCLEUS_LAUNCHD_PREFIX=dev\n' > "$R/.env"
 run tools/launchd/install.sh --uninstall
 assert_eq "$RC" 0
 [ -f "$H/Library/LaunchAgents/dev.nucleus.node.plist" ] || fail_test "the live node plist was removed"
-[ -f "$H/Library/LaunchAgents/dev.nucleus.discord.plist" ] || fail_test "the live discord plist was removed"
+[ -f "$H/Library/LaunchAgents/dev.nucleus.whatsapp.plist" ] || fail_test "the live whatsapp plist was removed"
 # A plist of this prefix without its marker is not touched either.
 echo '<plist/>' > "$H/Library/LaunchAgents/dev.node.plist"
 run tools/launchd/install.sh --uninstall
@@ -794,33 +775,33 @@ run tools/launchd/install.sh --uninstall
 [ -f "$H/Library/LaunchAgents/dev.node.plist" ] && fail_test "this prefix's marked plist was kept"
 test_case "systemd check fails a disabled job and daily recycle keeps it paused"
 new_box
-printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
+: > "$R/.env"
 run tools/systemd/install.sh
 assert_eq "$RC" 0
-echo disabled > "$S/nucleus-discord.service.UnitFileState"
+echo disabled > "$S/nucleus-whatsapp.service.UnitFileState"
 run tools/systemd/check.sh
 assert_eq "$RC" 1
-assert_contains "$OUT" "nucleus-discord — installed but disabled"
+assert_contains "$OUT" "nucleus-whatsapp — installed but disabled"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/restart-bots.sh --dry-run --force
 assert_eq "$RC" 0
-assert_contains "$OUT" "SKIP  nucleus-discord — not enabled"
-assert_contains "$OUT" "DRY   nucleus-whatsapp — would systemctl"
+assert_contains "$OUT" "SKIP  nucleus-whatsapp — not enabled"
+assert_contains "$OUT" "DRY   nucleus-dashboard — would systemctl"
 
 test_case "launchd daily recycle keeps a disabled job paused"
 new_box
-printf 'DISCORD_BOT_TOKEN=fixture\n' > "$R/.env"
+: > "$R/.env"
 run tools/launchd/install.sh
 assert_eq "$RC" 0
-FAKE_DISABLED="dev.nucleus.discord" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/restart-bots.sh --dry-run --force
+FAKE_DISABLED="dev.nucleus.whatsapp" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/restart-bots.sh --dry-run --force
 assert_eq "$RC" 0
-assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
-assert_contains "$OUT" "DRY   dev.nucleus.whatsapp — would bootout"
+assert_contains "$OUT" "SKIP  dev.nucleus.whatsapp — disabled"
+assert_contains "$OUT" "DRY   dev.nucleus.nucleus-dashboard — would bootout"
 
 test_case "launchd recycle respects a hold placed after bootout"
 rm -f "$S/bootout" "$L/launchctl.log"
-FAKE_DISABLED="dev.nucleus.whatsapp dev.nucleus.nucleus-dashboard" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin FAKE_DISABLED_ON_BOOTOUT=dev.nucleus.discord" run tools/restart-bots.sh --force
+FAKE_DISABLED="dev.nucleus.whatsapp dev.nucleus.nucleus-dashboard" EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin FAKE_DISABLED_ON_BOOTOUT=dev.nucleus.whatsapp" run tools/restart-bots.sh --force
 assert_eq "$RC" 0
-assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
+assert_contains "$OUT" "SKIP  dev.nucleus.whatsapp — disabled"
 assert_eq "$(grep -c '^launchctl bootstrap ' "$L/launchctl.log")" 0
 
 test_case "launchd install rejects legacy disabled overrides before changing jobs"

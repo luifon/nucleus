@@ -104,8 +104,8 @@ mod tests {
     #[test]
     fn the_lock_holds_pid_and_start_time_and_is_removed_only_by_its_owner() {
         let root = tempfile::tempdir().unwrap();
-        let lock = CompactionLock::take_at(root.path(), "discord", 1_700_000_000).unwrap();
-        assert_eq!(lock.path(), root.path().join("memory/compaction/discord.lock"));
+        let lock = CompactionLock::take_at(root.path(), "whatsapp", 1_700_000_000).unwrap();
+        assert_eq!(lock.path(), root.path().join("memory/compaction/whatsapp.lock"));
         assert_eq!(
             std::fs::read_to_string(lock.path()).unwrap(),
             lock_body(std::process::id(), 1_700_000_000)
@@ -115,7 +115,7 @@ mod tests {
         drop(lock);
         assert!(!path.exists());
         // A lock another process took since is not removed.
-        let mine = CompactionLock::take(root.path(), "discord").unwrap();
+        let mine = CompactionLock::take(root.path(), "whatsapp").unwrap();
         std::fs::write(mine.path(), lock_body(1, 1)).unwrap();
         let path = mine.path().to_path_buf();
         drop(mine);

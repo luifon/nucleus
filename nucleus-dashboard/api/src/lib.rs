@@ -571,7 +571,7 @@ async fn init_chat(
     let persona_display_name = persona.display_name.clone();
     // ADR-012: the canvas spec is a VENUE capability, not part of the
     // persona character — appended here so only chat-hosted sessions ever
-    // learn the block format (Discord/WhatsApp/Gmail stay text-only).
+    // learn the block format (WhatsApp/Gmail stay text-only).
     let persona_body = format!("{}\n\n{}", persona.body, include_str!("canvas_spec.md"));
 
     let (mut pool_config, ask_options) = session_profile::interactive_pool(

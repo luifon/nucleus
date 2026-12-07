@@ -38,7 +38,7 @@
 #
 # Usage:
 #   ./tools/launchd/check.sh
-#   ./tools/launchd/check.sh --jobs discord,whatsapp
+#   ./tools/launchd/check.sh --jobs whatsapp,reminders-tick
 #   ./tools/launchd/check.sh --since "$(date -v-1H +%s)" --repair --start
 
 set -uo pipefail

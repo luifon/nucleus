@@ -35,15 +35,6 @@
 # templates). Jobs run on the local machine.
 
 [[job]]
-name = "discord"
-description = "Nucleus Discord bot"
-command = ["{bin}", "discord"]
-claude = true
-keep_alive = true
-run_at_load = true
-log = "discord.log"
-
-[[job]]
 name = "whatsapp"
 description = "Nucleus WhatsApp bot"
 notes = """

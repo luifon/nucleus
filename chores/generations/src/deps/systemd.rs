@@ -370,7 +370,7 @@ mod tests {
 
     const RUNNING: &str = "LoadState=loaded\nActiveState=active\nMainPID=4242\nNRestarts=1\nExecMainCode=0\nExecMainStatus=0\n\
 ExecMainStartTimestampMonotonic=90000000\nRestart=on-failure\nType=simple\nUnitFileState=enabled\n\
-ExecStart={ path=/w/target/release/nucleus ; argv[]=/w/target/release/nucleus discord ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n";
+ExecStart={ path=/w/target/release/nucleus ; argv[]=/w/target/release/nucleus dashboard ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n";
 
     #[test]
     fn show_output_is_read() {
@@ -394,8 +394,8 @@ ExecMainStartTimestampMonotonic=120000000\nRestart=no\nType=oneshot\nExecStart={
         // A resident unit counts its automatic restarts; a timer job is
         // loaded while its timer is active and counts its starts by time.
         let svc = parse_show(RUNNING);
-        let s = service_state("nucleus-discord", &svc, None);
-        assert_eq!(s, ServiceState { label: "nucleus-discord".into(), resident: true, loaded: true, pid: Some(4242), runs: 1, last_exit: None });
+        let s = service_state("nucleus-dashboard", &svc, None);
+        assert_eq!(s, ServiceState { label: "nucleus-dashboard".into(), resident: true, loaded: true, pid: Some(4242), runs: 1, last_exit: None });
 
         let tick = parse_show("LoadState=loaded\nActiveState=inactive\nMainPID=0\nExecMainCode=1\nExecMainStatus=0\nExecMainStartTimestampMonotonic=5000\nType=oneshot\nRestart=no\n");
         let timer_on = parse_show("LoadState=loaded\nActiveState=active\n");
@@ -437,7 +437,7 @@ exit 0
         let templates = t.path().join("templates");
         std::fs::create_dir_all(&units).unwrap();
         std::fs::create_dir_all(&templates).unwrap();
-        for name in ["nucleus-discord", "nucleus-reminders-tick", "nucleus-generations-supervisor"] {
+        for name in ["nucleus-dashboard", "nucleus-reminders-tick", "nucleus-generations-supervisor"] {
             std::fs::write(units.join(format!("{name}.service")), "").unwrap();
             std::fs::write(templates.join(format!("{name}.service.example")), "").unwrap();
         }
@@ -449,7 +449,7 @@ exit 0
         std::fs::write(units.join("syncthing.service"), "").unwrap();
         let systemctl = fake(t.path());
         let state = t.path().join("state");
-        std::fs::write(state.join("nucleus-discord.service"), RUNNING).unwrap();
+        std::fs::write(state.join("nucleus-dashboard.service"), RUNNING).unwrap();
         std::fs::write(
             state.join("nucleus-reminders-tick.service"),
             "LoadState=loaded\nActiveState=inactive\nMainPID=0\nExecMainCode=1\nExecMainStatus=0\nExecMainStartTimestampMonotonic=7\nType=oneshot\nRestart=no\nExecStart={ path=/w/target/release/nucleus ; argv[]=/w/target/release/nucleus reminders due }\n",
@@ -476,22 +476,22 @@ exit 0
         let bin = Path::new("/w/target/release/nucleus");
         let h = s.health(bin).unwrap();
         let labels: Vec<&str> = h.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, ["nucleus-discord", "nucleus-reminders-tick"], "units without a template and the /bin/sh supervisor are not listed");
+        assert_eq!(labels, ["nucleus-dashboard", "nucleus-reminders-tick"], "units without a template and the /bin/sh supervisor are not listed");
         assert!(h[1].loaded, "the tick's timer is active");
 
         // Only the resident unit of the binary is restarted.
-        assert_eq!(s.restart(bin).unwrap(), ["nucleus-discord"]);
-        assert!(log(&t).contains("restart nucleus-discord.service"));
+        assert_eq!(s.restart(bin).unwrap(), ["nucleus-dashboard"]);
+        assert!(log(&t).contains("restart nucleus-dashboard.service"));
         assert!(!log(&t).contains("restart nucleus-reminders-tick"));
 
         // ADR-047 review H4: a resident unit installed but not enabled (a
         // control job before the import) is never started by a restart.
-        let state = t.path().join("state/nucleus-discord.service");
+        let state = t.path().join("state/nucleus-dashboard.service");
         let text = std::fs::read_to_string(&state).unwrap().replace("UnitFileState=enabled", "UnitFileState=disabled").replace("ActiveState=active", "ActiveState=inactive");
         std::fs::write(&state, text).unwrap();
         std::fs::write(t.path().join("state/log"), "").unwrap();
         assert!(s.restart(bin).unwrap().is_empty());
-        assert!(!log(&t).contains("restart nucleus-discord"));
+        assert!(!log(&t).contains("restart nucleus-dashboard"));
     }
 
     #[test]
@@ -499,22 +499,22 @@ exit 0
         let (t, s) = setup();
         let bin = Path::new("/w/target/release/nucleus");
         let writers = s.writers(bin).unwrap();
-        assert_eq!(writers, ["nucleus-discord", "nucleus-reminders-tick"], "the supervisor's own job is never a writer");
+        assert_eq!(writers, ["nucleus-dashboard", "nucleus-reminders-tick"], "the supervisor's own job is never a writer");
 
         s.stop_writers(&writers).unwrap();
         let l = log(&t);
-        assert!(l.contains("stop nucleus-discord.service"), "{l}");
+        assert!(l.contains("stop nucleus-dashboard.service"), "{l}");
         assert!(l.contains("stop nucleus-reminders-tick.timer nucleus-reminders-tick.service"), "the timer stops with its service: {l}");
         assert!(s.writers(bin).unwrap().is_empty());
 
         assert_eq!(s.start_writers(&writers).unwrap(), writers);
         let l = log(&t);
-        assert!(l.contains("start nucleus-discord.service"), "{l}");
+        assert!(l.contains("start nucleus-dashboard.service"), "{l}");
         assert!(l.contains("start nucleus-reminders-tick.timer"), "{l}");
         assert!(!l.contains("start nucleus-reminders-tick.service"), "a timer job is started by its timer: {l}");
 
         // A unit removed meanwhile is skipped.
-        std::fs::remove_file(s.units_dir.join("nucleus-discord.service")).unwrap();
+        std::fs::remove_file(s.units_dir.join("nucleus-dashboard.service")).unwrap();
         s.stop_writers(&writers).unwrap();
         assert_eq!(s.start_writers(&writers).unwrap(), ["nucleus-reminders-tick"]);
     }
@@ -527,11 +527,11 @@ exit 0
     fn a_test_instance_acts_only_on_its_own_units() {
         let (t, mut s) = setup();
         let state = t.path().join("state");
-        for name in ["test-nucleus-discord", "test-nucleus-reminders-tick"] {
+        for name in ["test-nucleus-dashboard", "test-nucleus-reminders-tick"] {
             std::fs::write(s.units_dir.join(format!("{name}.service")), "").unwrap();
         }
         std::fs::write(s.units_dir.join("test-nucleus-reminders-tick.timer"), "").unwrap();
-        std::fs::write(state.join("test-nucleus-discord.service"), RUNNING.replace("/w/", "/test/")).unwrap();
+        std::fs::write(state.join("test-nucleus-dashboard.service"), RUNNING.replace("/w/", "/test/")).unwrap();
         std::fs::write(
             state.join("test-nucleus-reminders-tick.service"),
             "LoadState=loaded\nActiveState=inactive\nType=oneshot\nRestart=no\nExecStart={ path=/test/target/release/nucleus ; argv[]=/test/target/release/nucleus reminders due }\n",
@@ -540,13 +540,13 @@ exit 0
         std::fs::write(state.join("test-nucleus-reminders-tick.timer"), "LoadState=loaded\nActiveState=active\n").unwrap();
         s.unit_prefix = "test-nucleus".into();
         let writers = s.writers(Path::new("/test/target/release/nucleus")).unwrap();
-        assert_eq!(writers, ["test-nucleus-discord", "test-nucleus-reminders-tick"], "only the test instance's units");
-        let e = s.stop_writers(&["test-nucleus-discord".into(), "nucleus-discord".into()]).unwrap_err();
-        assert!(format!("{e:#}").contains("nucleus-discord is not a unit of this instance"), "{e:#}");
+        assert_eq!(writers, ["test-nucleus-dashboard", "test-nucleus-reminders-tick"], "only the test instance's units");
+        let e = s.stop_writers(&["test-nucleus-dashboard".into(), "nucleus-dashboard".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("nucleus-dashboard is not a unit of this instance"), "{e:#}");
         assert!(!log(&t).contains("stop "), "nothing was stopped: {}", log(&t));
         assert!(s.start_writers(&["nucleus-reminders-tick".into()]).is_err());
         assert!(!log(&t).contains("start "), "nothing was started");
         s.stop_writers(&writers).unwrap();
-        assert!(log(&t).contains("stop test-nucleus-discord.service") && !log(&t).contains("stop nucleus-discord"), "{}", log(&t));
+        assert!(log(&t).contains("stop test-nucleus-dashboard.service") && !log(&t).contains("stop nucleus-dashboard"), "{}", log(&t));
     }
 }

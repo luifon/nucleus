@@ -21,11 +21,6 @@ disallowed_tools = [
   "Skill(claude-in-chrome)",
 ]
 
-[discord]
-# How the Discord bot decides whether to respond.
-mention_only_in_channels = true
-dms_always_respond = true
-
 [obsidian]
 # Path to your Obsidian vault. Tilde-expanded at load.
 vault_path = "~/Documents/Obsidian"
@@ -214,10 +209,10 @@ calendar_default_duration_min = 30
 
 [reminders]
 # Default output routing for system-prompt reminders (ADR-008) when
-# neither the stored prompt nor --channels specifies where results
-# should go. Body-based reminders aren't affected — they always use
-# their own per-reminder channels.
-default_channels = ["discord-home"]
+# --channels does not say where results go. Empty or unset: such a reminder
+# is refused. Body-based reminders aren't affected — they always need
+# their own --channels.
+default_channels = ["whatsapp-dm"]
 
 [ports]
 # Single operator app per ADR-015. Serves dashboard widgets, chat,
@@ -392,7 +387,7 @@ max_runtime_hours = 12
 # digest_timeout_mins = 5
 
 # Status line of a finished task, per final status. Goes to the task's origin
-# (WhatsApp notice, Discord message). {id} = short task id, {title}.
+# (WhatsApp notice). {id} = short task id, {title}.
 [tasks.texts]
 # done = "✅ Task {id} done — {title}"
 # failed = "⚠️ Task {id} failed — {title}"

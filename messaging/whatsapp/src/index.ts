@@ -31,7 +31,7 @@ import { exitCleanlyOnStop } from "./stop.js";
 import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
-import { OutboundDrain, withTimeout } from "./outbound_drain.js";
+import { OutboundDrain } from "./outbound_drain.js";
 import { appendEntry as diaryAppendEntry } from "./diary.js";
 import {
   ChatSessionStore,
@@ -71,7 +71,6 @@ const msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false }
 let supervisor = new ConnectionSupervisor(DEFAULT_BREAKER);
 let hasConnectedOnce = false;
 
-import { alertDiscordHome } from "./discord_alert.js";
 import { formatReply as sharedFormatReply } from "./format.js";
 import { DRAIN_WATCHDOG_MS, sweepOutboundStaging } from "./outbound.js";
 import { handleInboundMedia, type MediaDeps } from "./inbound_media_flow.js";
@@ -631,7 +630,6 @@ async function main() {
     },
     fatal: async (msg) => {
       log.error(msg);
-      await withTimeout(alertDiscordHome(msg), 5_000).catch(() => {});
       process.exit(1);
     },
   });
@@ -784,7 +782,7 @@ async function connect(bot: Bot): Promise<void> {
     if (connection === "open") {
       log.info({ user: sock.user?.id }, "whatsapp: connected");
       // ADR-027: closing an open circuit is worth a diary line; a long
-      // outage additionally tells the operator it's over.
+      // outage additionally gets a warning in the log.
       const opened = supervisor.onOpen();
       if (opened.recovered) {
         const mins = Math.round(opened.outageMs / 60_000);
@@ -795,7 +793,7 @@ async function connect(bot: Bot): Promise<void> {
           "OBSERVATION",
         );
         if (opened.outageMs >= config.breaker.alertAfterOutageMs) {
-          void alertDiscordHome(`✅ WhatsApp link recovered after ${mins}m; queued messages flushing.`);
+          log.warn(`whatsapp: link recovered after ${mins}m; queued messages flushing`);
         }
       }
       // Resolve the allowlist asynchronously so handler is ready before any
@@ -882,8 +880,8 @@ async function connect(bot: Bot): Promise<void> {
               `Circuit OPEN (${outcome.cls}): reconnect storm; probing every ${Math.round(outcome.decision.probeMs / 60_000)}m. Outbound queue holds.`,
               "OBSERVATION",
             );
-            void alertDiscordHome(
-              `⚠️ WhatsApp link circuit OPEN (${outcome.cls} storm) — holding reconnects, probing every ${Math.round(outcome.decision.probeMs / 60_000)}m. Queued messages are safe and will flush on recovery.`,
+            log.error(
+              `whatsapp: link circuit OPEN (${outcome.cls} storm); holding reconnects, probing every ${Math.round(outcome.decision.probeMs / 60_000)}m; queued messages are kept`,
             );
           }
           setTimeout(reconnect, outcome.decision.probeMs);
@@ -891,9 +889,6 @@ async function connect(bot: Bot): Promise<void> {
         }
         case "hold":
           log.error("whatsapp: logged out — device unlinked; operator must re-pair (Rule 8: never automated)");
-          void alertDiscordHome(
-            "🚨 WhatsApp device UNLINKED (loggedOut) — bot is holding. Re-pair the instance device and scan the QR.",
-          );
           break;
       }
     }
@@ -969,7 +964,6 @@ function startOutboundDrain(drain: OutboundDrain): void {
     if (running !== null && running > DRAIN_WATCHDOG_MS) {
       const msg = `⚠️ WhatsApp outbound drain stuck >${Math.round(DRAIN_WATCHDOG_MS / 1000)}s — exiting for launchd respawn.`;
       log.error({ runningMs: running }, msg);
-      await withTimeout(alertDiscordHome(msg), 5_000).catch(() => {});
       process.exit(1);
     }
     await drain.tick().catch((e) => log.error({ err: (e as Error).message }, "whatsapp: outbound drain tick failed"));

@@ -11,7 +11,6 @@ pub struct Settings {
     pub identity: Identity,
     pub public_urls: PublicUrls,
     pub claude: ClaudeConfig,
-    pub discord: DiscordConfig,
     pub whatsapp: WhatsAppConfig,
     /// Push notifications (ADR-037); `None` unless `NUCLEUS_NTFY_URL`,
     /// `NUCLEUS_NTFY_TOPIC` and `NUCLEUS_NTFY_TOKEN` are all set.
@@ -62,18 +61,6 @@ pub struct ClaudeConfig {
     pub binary: String,
     pub permission_mode: String,
     pub disallowed_tools: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct DiscordConfig {
-    /// From DISCORD_ALLOWED_USER_IDS (comma-separated).
-    pub allowed_user_ids: Vec<String>,
-    /// From DISCORD_HOME_CHANNEL_ID.
-    pub home_channel_id: String,
-    /// From [discord] table in nucleus.toml.
-    pub mention_only_in_channels: bool,
-    /// From [discord] table in nucleus.toml.
-    pub dms_always_respond: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -381,10 +368,10 @@ pub struct GmailConfig {
 
 /// Settings for the reminders subsystem (ADR-006 + ADR-008).
 ///
-/// `default_channels` is the fallback for system-prompt reminders when
-/// neither the stored prompt nor the per-reminder `--channels` flag
-/// specifies where outer-error alerts should land. Body-based reminders
-/// always use their own per-reminder channels and ignore this default.
+/// `default_channels` is the fallback for system-prompt reminders when the
+/// per-reminder `--channels` flag does not say where the reply and
+/// outer-error alerts go. Empty by default. Body-based reminders always need
+/// their own `--channels` and ignore this default.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RemindersConfig {
     #[serde(default = "default_reminder_channels")]
@@ -1352,8 +1339,8 @@ pub struct TasksConfig {
 
 /// The status line a finished task's result message starts with, per final
 /// status. `{id}` is the short task id, `{title}` the task title. These go to
-/// the task's origin (WhatsApp or Discord), so they live with the task
-/// ledger, not with one venue.
+/// the task's origin, so they live with the task ledger, not with one
+/// venue.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct TaskTexts {
@@ -1482,8 +1469,10 @@ impl Default for AgentsConfig {
     }
 }
 
+/// No built-in channel: a system-prompt reminder without `--channels` and
+/// without `[reminders] default_channels` is refused (ADR-052, third round).
 fn default_reminder_channels() -> Vec<String> {
-    vec!["discord-home".to_string()]
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1713,7 +1702,6 @@ struct TomlConfig {
     #[serde(default, rename = "service", deserialize_with = "ignore_legacy_services")]
     _legacy_services: (),
     claude: ClaudeConfig,
-    discord: TomlDiscord,
     obsidian: ObsidianConfig,
     diary: DiaryConfig,
     #[serde(default)]
@@ -1760,7 +1748,8 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 9] = [
+    static REMOVED_SECTIONS: [(&str, Once); 10] = [
+        ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
         ("checked_output", Once::new()),
@@ -1794,12 +1783,6 @@ fn warn_retired_settings(text: &str) {
         WARN.call_once(|| eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml"));
     }
 
-}
-
-#[derive(Debug, Deserialize)]
-struct TomlDiscord {
-    mention_only_in_channels: bool,
-    dms_always_respond: bool,
 }
 
 impl Settings {
@@ -1852,13 +1835,6 @@ impl Settings {
             tier2_dir: PathBuf::from(env_required("NUCLEUS_TIER2_DIR")?),
         };
 
-        let discord = DiscordConfig {
-            allowed_user_ids: split_csv(&std::env::var("DISCORD_ALLOWED_USER_IDS").unwrap_or_default()),
-            home_channel_id: std::env::var("DISCORD_HOME_CHANNEL_ID").unwrap_or_default(),
-            mention_only_in_channels: toml.discord.mention_only_in_channels,
-            dms_always_respond: toml.discord.dms_always_respond,
-        };
-
         let whatsapp = WhatsAppConfig {
             allowed_chat_ids: split_csv(&std::env::var("WHATSAPP_ALLOWED_CHAT_IDS").unwrap_or_default()),
         };
@@ -1888,7 +1864,6 @@ impl Settings {
             identity,
             public_urls,
             claude: toml.claude,
-            discord,
             whatsapp,
             ntfy: crate::ntfy::NtfyConfig::from_env(),
             obsidian: toml.obsidian,
@@ -2458,11 +2433,11 @@ mod persona_tests {
             "---\ndisplay_name: ROBOT\n---\n\nHello ${USER_NAME}.\n",
         )
         .unwrap();
-        std::env::set_var("NUCLEUS_PERSONA_DISCORD", "robot");
-        let p = resolve_persona(&ident(&dir), "discord", None).unwrap();
+        std::env::set_var("NUCLEUS_PERSONA_DASHBOARD", "robot");
+        let p = resolve_persona(&ident(&dir), "dashboard", None).unwrap();
         assert_eq!(p.display_name, "ROBOT");
         assert_eq!(p.body.trim(), "Hello Alice.");
-        std::env::remove_var("NUCLEUS_PERSONA_DISCORD");
+        std::env::remove_var("NUCLEUS_PERSONA_DASHBOARD");
     }
 
     #[test]
@@ -2495,11 +2470,11 @@ mod persona_tests {
     fn errors_when_persona_file_missing() {
         let _g = ENV_LOCK.lock().unwrap();
         let dir = tempdir();
-        std::env::set_var("NUCLEUS_PERSONA_DISCORD", "ghost");
-        let err = resolve_persona(&ident(&dir), "discord", None).unwrap_err();
+        std::env::set_var("NUCLEUS_PERSONA_DASHBOARD", "ghost");
+        let err = resolve_persona(&ident(&dir), "dashboard", None).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("ghost") && msg.contains("personas"), "got: {msg}");
-        std::env::remove_var("NUCLEUS_PERSONA_DISCORD");
+        std::env::remove_var("NUCLEUS_PERSONA_DASHBOARD");
     }
 
     #[test]

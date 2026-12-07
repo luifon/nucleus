@@ -412,9 +412,9 @@ mod tests {
     async fn a_watcher_that_broke_once_and_recovered_is_not_listed() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = store::open(&tmp.path().join("reminders.db")).await.unwrap();
-        let delivers = mk(&pool, "0 9 * * *", false, &["discord-home"]).await;
-        let gated = mk(&pool, "0 10 * * *", false, &["discord-home"]).await;
-        let still_broken = mk(&pool, "0 11 * * *", false, &["discord-home"]).await;
+        let delivers = mk(&pool, "0 9 * * *", false, &["ntfy"]).await;
+        let gated = mk(&pool, "0 10 * * *", false, &["ntfy"]).await;
+        let still_broken = mk(&pool, "0 11 * * *", false, &["ntfy"]).await;
         let monday = Utc::now() - chrono::Duration::days(2);
         for id in [delivers, gated, still_broken] {
             broken_watcher(&pool, id, monday).await;
@@ -424,7 +424,7 @@ mod tests {
         // Tuesday: the watcher of the first is healthy and it delivers; the
         // second's watcher is healthy and gates the tick.
         store::record_condition_eval(&pool, delivers, true).await.unwrap();
-        body_tick(&pool, delivers, &[("discord-home", true)], Utc::now()).await;
+        body_tick(&pool, delivers, &[("ntfy", true)], Utc::now()).await;
         store::record_condition_eval(&pool, gated, false).await.unwrap();
         store::advance_after_gate(&pool, gated).await.unwrap();
 
@@ -445,12 +445,12 @@ mod tests {
     async fn a_skill_fire_is_listed_only_once_its_retries_are_used() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = store::open(&tmp.path().join("reminders.db")).await.unwrap();
-        let id = mk(&pool, "0 9 * * *", false, &["discord-home", "whatsapp-dm"]).await;
+        let id = mk(&pool, "0 9 * * *", false, &["ntfy", "whatsapp-dm"]).await;
         let t0 = Utc::now() - mins(10);
-        skill_fail_tick(&pool, id, &["discord-home", "whatsapp-dm"], t0).await;
+        skill_fail_tick(&pool, id, &["ntfy", "whatsapp-dm"], t0).await;
         assert!(texts(&pool, Utc::now()).await.is_empty(), "the 08:59 attempt is retried at 09:00");
-        skill_fail_tick(&pool, id, &["discord-home", "whatsapp-dm"], t0 + mins(1)).await;
-        skill_fail_tick(&pool, id, &["discord-home", "whatsapp-dm"], t0 + mins(2)).await;
+        skill_fail_tick(&pool, id, &["ntfy", "whatsapp-dm"], t0 + mins(1)).await;
+        skill_fail_tick(&pool, id, &["ntfy", "whatsapp-dm"], t0 + mins(2)).await;
         assert_eq!(texts(&pool, Utc::now()).await.len(), 1);
         assert!(texts(&pool, Utc::now()).await[0].contains("(1 in a row)"), "two channels, one occurrence");
     }
@@ -460,9 +460,9 @@ mod tests {
     async fn one_channel_failing_beside_a_delivered_one_is_listed() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = store::open(&tmp.path().join("reminders.db")).await.unwrap();
-        let id = mk(&pool, "0 9 * * *", false, &["discord-home", "whatsapp-dm"]).await;
+        let id = mk(&pool, "0 9 * * *", false, &["ntfy", "whatsapp-dm"]).await;
         let t0 = Utc::now() - mins(10);
-        body_tick(&pool, id, &[("discord-home", true), ("whatsapp-dm", false)], t0).await;
+        body_tick(&pool, id, &[("ntfy", true), ("whatsapp-dm", false)], t0).await;
         body_tick(&pool, id, &[("whatsapp-dm", false)], t0 + mins(1)).await;
         body_tick(&pool, id, &[("whatsapp-dm", false)], t0 + mins(2)).await;
         assert_eq!(texts(&pool, Utc::now()).await.len(), 1);
@@ -473,10 +473,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pool = store::open(&tmp.path().join("reminders.db")).await.unwrap();
         let now = Utc::now();
-        let old = mk(&pool, "0 11 * * *", false, &["discord-home"]).await;
-        let cancelled = mk(&pool, "0 12 * * *", false, &["discord-home"]).await;
-        let paused = mk(&pool, "0 13 1 1 *", true, &["discord-home"]).await;
-        let one_shot = mk(&pool, "0 14 1 1 *", true, &["discord-home"]).await;
+        let old = mk(&pool, "0 11 * * *", false, &["ntfy"]).await;
+        let cancelled = mk(&pool, "0 12 * * *", false, &["ntfy"]).await;
+        let paused = mk(&pool, "0 13 1 1 *", true, &["ntfy"]).await;
+        let one_shot = mk(&pool, "0 14 1 1 *", true, &["ntfy"]).await;
         broken_watcher(&pool, old, now - chrono::Duration::days(FAILED_FIRE_DAYS + 1)).await;
         broken_watcher(&pool, cancelled, now).await;
         store::cancel(&pool, cancelled).await.unwrap();
@@ -484,7 +484,7 @@ mod tests {
         broken_watcher(&pool, paused, now).await;
         store::pause(&pool, paused, None).await.unwrap();
         for k in 0..3 {
-            body_tick(&pool, one_shot, &[("discord-home", false)], now + mins(k)).await;
+            body_tick(&pool, one_shot, &[("ntfy", false)], now + mins(k)).await;
         }
         assert_eq!(
             texts(&pool, now + mins(5)).await,

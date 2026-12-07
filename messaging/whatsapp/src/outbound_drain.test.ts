@@ -132,7 +132,7 @@ test("a quote is passed only when it is a complete message of the target chat (#
 });
 
 test("the secret filter redacts credentials everywhere and withholds identifying progress (#9)", async () => {
-  const t = setup("DISCORD_BOT_TOKEN=abcdefghijklmnop123\nWHATSAPP_ALLOWED_DM_JIDS=5511988887777\n");
+  const t = setup("CHAT_BOT_TOKEN=abcdefghijklmnop123\nWHATSAPP_ALLOWED_DM_JIDS=5511988887777\n");
   const reply = t.store.enqueue({ target: CHAT, body: "token abcdefghijklmnop123 and number 5511988887777", source: "chat-reply" });
   const progress = t.store.enqueue({ target: CHAT, body: "↻ Progress: calling SomeClientName", source: "chat-progress" });
   const group = t.store.enqueue({ target: GROUP, body: `mail me at ${MAIL}, SomeClientName`, source: "chat-reply" });

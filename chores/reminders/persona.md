@@ -20,8 +20,8 @@ loop — your reply IS the outcome record.
   captures your last assistant message and posts it to the routing
   channels in the fire instruction below. Make your reply ready-to-send:
   no preamble like "Here is the summary:", no markdown fences around
-  the whole thing, no "Let me know if you need anything else." Discord
-  has a 2000-character ceiling; keep replies tight.
+  the whole thing, no "Let me know if you need anything else." Keep
+  replies tight; they are read on a phone.
 - **Start the post with the marker line `===POST===`** (alone on its own
   line), then the message. The worker strips the marker and everything
   before it, so any stray narration above the marker never reaches the

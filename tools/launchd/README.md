@@ -49,7 +49,6 @@ changes; orphan templates are pruned within the instance's own prefix.
 
 | Job | Trigger |
 |-----|---------|
-| `discord` | KeepAlive |
 | `whatsapp` | KeepAlive |
 | `nucleus-dashboard` | KeepAlive |
 | `reminders-tick` | StartInterval 60 |

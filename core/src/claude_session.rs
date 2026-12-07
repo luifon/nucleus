@@ -329,7 +329,7 @@ pub struct SpawnOptions {
     pub allowed_tools: Vec<String>,
     /// Extra dirs claude is allowed to touch (`--add-dir`).
     pub add_dirs: Vec<PathBuf>,
-    /// tmux session name (e.g. "nucleus-discord"). Created if missing.
+    /// tmux session name (e.g. "nucleus-whatsapp"). Created if missing.
     pub tmux_session: String,
     /// tmux window name. Defaults to the first 8 chars of the session UUID.
     pub window_name: Option<String>,
@@ -386,7 +386,7 @@ pub struct AskOptions {
     /// thinks between tool calls, and the quiescent heuristic alone tears the
     /// session down mid-task — the bug behind the daily-report skill-fire failures
     /// (2026-05-26). Leave `false` for short interactive turns
-    /// (Discord) where the legacy quiescent behavior is fine and a hung tool
+    /// (the dashboard chat) where the legacy quiescent behavior is fine and a hung tool
     /// shouldn't block up to `max_wait`.
     pub await_turn_complete: bool,
 }
@@ -1110,7 +1110,7 @@ impl Default for PoolConfig {
 /// explicit or via `reap_idle`.
 ///
 /// `chat_key` is whatever string identifies the conversation to the caller —
-/// Discord channel ID, WhatsApp chat JID, "news-fetcher", etc. The pool
+/// WhatsApp chat JID, "news-fetcher", etc. The pool
 /// uses it both as the HashMap key and (truncated to 8 chars) as the tmux
 /// window name.
 pub struct SessionPool {
@@ -3187,7 +3187,7 @@ async fn wait_for_assistant(
                     }
                 }
             } else if last_change.elapsed() > quiescent_window {
-                // Legacy: short interactive turns (Discord). Unchanged.
+                // Legacy: short interactive turns (the dashboard chat). Unchanged.
                 if let Some(text) = extract_last_assistant_text(&buffer) {
                     return Ok(text);
                 }

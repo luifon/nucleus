@@ -7,8 +7,7 @@
 //! origin.
 //!
 //! The ledger is venue-agnostic. `origin` says where a task came from and
-//! where its result goes (`whatsapp-dm`, `discord-home`, `cli`,
-//! `dashboard`); `origin_ref` names the exact chat for `whatsapp-dm`;
+//! where its result goes (`whatsapp-dm`, `cli`, `dashboard`); `origin_ref` names the exact chat for `whatsapp-dm`;
 //! `kind`, `parent_id` and `task_links` let a producer chain tasks and
 //! attach external references without schema changes. Rows with origin
 //! `pipeline` remain from the removed work pipeline (ADR-052): their links
@@ -40,8 +39,9 @@
 //! replaces it under the same key ([`confirm_whatsapp`]). `delivered_at` is
 //! set only when the destination has the message: when the WhatsApp bot
 //! marked the outbound row `sent` (a row that failed for good is replaced by
-//! a notice under a new key), or when Discord returned the message, sent
-//! through the `task_outbox` row that is written before the send.
+//! a notice under a new key). The `task_outbox` table remains in the
+//! schema from the removed Discord delivery (ADR-052, third round); nothing
+//! writes it.
 //!
 //! **Access.** [`Scope`] limits what a caller sees: the operator sees every
 //! task, a WhatsApp chat session only the tasks its chat started (see
@@ -66,7 +66,7 @@ pub const TASKS_TMUX_SESSION: &str = "nucleus-tasks";
 pub const TASKS_AGENT_LABEL: &str = "tasks";
 
 /// Where a task may come from. Result delivery is keyed on this value.
-pub const ORIGINS: &[&str] = &["whatsapp-dm", "discord-home", "cli", "dashboard"];
+pub const ORIGINS: &[&str] = &["whatsapp-dm", "cli", "dashboard"];
 /// Who asked for a task.
 pub const REQUESTERS: &[&str] = &["model", "operator", "cli"];
 
@@ -89,14 +89,9 @@ const DELIVERY_CLAIM_TTL: Duration = Duration::from_secs(300);
 /// only for tasks that finished within [`DELIVERY_RETRY_WINDOW`].
 const DELIVERY_MAX_FAILURES: i64 = 5;
 const DELIVERY_RETRY_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Largest result text copied into the Discord message's source text and
-/// into the chat session's digest request. The ledger keeps the full text;
-/// the request names the command that prints it.
-const DELIVERY_MAX_CHARS: usize = 12_000;
+/// Largest result text copied into the chat session's digest request. The
+/// ledger keeps the full text; the request names the command that prints it.
 const INJECT_MAX_CHARS: usize = 6_000;
-const DISCORD_MAX_CHARS: usize = 1_900;
-/// Discord's own limit for one message; the body after redaction must fit.
-const DISCORD_HARD_LIMIT: usize = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Queued,
@@ -1046,7 +1041,7 @@ async fn retry_deliveries(
         "SELECT {TASK_COLUMNS} FROM tasks t
           WHERE status IN ('done','failed','cancelled','interrupted')
             AND delivered_at IS NULL AND delivery_queued_at IS NULL AND delivery_failed_at IS NULL
-            AND origin IN ('whatsapp-dm','discord-home')
+            AND origin = 'whatsapp-dm'
             AND finished_at > ?1
             AND (SELECT COUNT(*) FROM task_events e
                   WHERE e.task_id = t.id AND e.kind = 'delivery_failed') < ?2"
@@ -1915,19 +1910,6 @@ fn clip(s: &str, max: usize) -> String {
 
 // ── delivery ─────────────────────────────────────────────────────────────
 
-/// Clip the result to the Discord limit, including after redaction.
-fn discord_body(outcome: &str, redact: impl Fn(&str) -> String) -> String {
-    let mut room = DISCORD_MAX_CHARS;
-    loop {
-        let body = redact(&clip(outcome, room));
-        let len = body.chars().count();
-        if len <= DISCORD_HARD_LIMIT || room == 0 {
-            return body;
-        }
-        room = room.saturating_sub(len - DISCORD_HARD_LIMIT + 16);
-    }
-}
-
 /// The operator-facing status line of a finished task.
 fn status_line(t: &Task, texts: &crate::config::TaskTexts) -> String {
     let template = match t.status() {
@@ -1938,16 +1920,6 @@ fn status_line(t: &Task, texts: &crate::config::TaskTexts) -> String {
         TaskStatus::Queued | TaskStatus::Running => &texts.failed,
     };
     template.replace("{id}", t.short_id()).replace("{title}", &t.title)
-}
-
-/// The status line and body for a finished task (the Discord message).
-pub fn outcome_message(t: &Task, texts: &crate::config::TaskTexts) -> String {
-    let head = status_line(t, texts);
-    match (t.status(), &t.result, &t.error) {
-        (TaskStatus::Done, Some(r), _) => format!("{head}\n\n{}", clip(r, DELIVERY_MAX_CHARS)),
-        (TaskStatus::Failed | TaskStatus::Interrupted, _, Some(e)) => format!("{head}\n{}", clip(e, 1_000)),
-        _ => head,
-    }
 }
 
 /// The task's dashboard page, `<NUCLEUS_PUBLIC_URL>/tasks?task=<id>`;
@@ -2010,8 +1982,6 @@ pub fn result_notice(t: &Task, texts: &crate::config::TaskTexts, public_url: Opt
 
 /// What one delivery attempt achieved.
 enum Delivered {
-    /// The destination has the message (Discord).
-    Sent(String),
     /// The message is queued for the WhatsApp bot (outbound row id); it is
     /// delivered when the bot marks that row sent ([`confirm_whatsapp`]).
     Queued { outbound_id: i64, note: String },
@@ -2026,22 +1996,20 @@ enum Delivered {
 /// recorded as an event, and [`sweep`] retries a delivery that did not
 /// complete.
 ///
-/// `delivered_at` means the destination has the message: for Discord, the
-/// API returned the message; for WhatsApp, the bot marked the queued
-/// outbound row sent.
+/// `delivered_at` means the destination has the message: the WhatsApp bot
+/// marked the queued outbound row sent.
 ///
 /// A new message is sent only when the earlier attempt provably never left
 /// this machine: a WhatsApp row the bot's drain refused before its first send
-/// attempt ([`crate::whatsapp_queue::OutboundState::failed_untransmitted`]),
-/// or a Discord request that got no connection or a 4xx answer
-/// ([`crate::discord_sdk::NotSent`]). Such a failure is recorded
+/// attempt ([`crate::whatsapp_queue::OutboundState::failed_untransmitted`]).
+/// Such a failure is recorded
 /// (`delivery_failed`) and retried until [`DELIVERY_MAX_FAILURES`]. A failure
 /// after the message may have reached the destination (a timeout, a closed
 /// connection, a 5xx answer) is never retried with a new message: the
 /// delivery is given up (`delivery_failed_at`), and the operator gets one
 /// note ([`note_given_up_deliveries`]).
 pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig, t: &Task) {
-    if !matches!(t.origin.as_str(), "whatsapp-dm" | "discord-home") || !t.status().is_terminal() {
+    if t.origin != "whatsapp-dm" || !t.status().is_terminal() {
         return;
     }
     let claimed = sqlx::query(
@@ -2073,14 +2041,6 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
     };
     let recorded: Result<()> = async {
         match &res {
-            Ok(Delivered::Sent(msg)) => {
-                sqlx::query("UPDATE tasks SET delivered_at = ?2, delivery_claimed_at = NULL WHERE id = ?1")
-                    .bind(&t.id)
-                    .bind(crate::timestamp::now())
-                    .execute(&mut *tx)
-                    .await?;
-                add_event_on(&mut tx, &t.id, "delivered", msg).await?;
-            }
             Ok(Delivered::Queued { outbound_id, note }) => {
                 sqlx::query(
                     "UPDATE tasks SET delivery_queued_at = ?2, delivery_ref = ?3, delivery_claimed_at = NULL
@@ -2113,11 +2073,7 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
                     .execute(&mut *tx)
                     .await?;
                 add_event_on(&mut tx, &t.id, "delivery_failed", &format!("{e:#}")).await?;
-                if is_ambiguous(&e) {
-                    give_up_on(&mut tx, &t.id, &format!("{e:#}")).await?;
-                } else {
-                    give_up_if_exhausted(&mut tx, &t.id, &format!("{e:#}")).await?;
-                }
+                give_up_if_exhausted(&mut tx, &t.id, &format!("{e:#}")).await?;
             }
         }
         Ok(())
@@ -2131,22 +2087,6 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
     }
 }
 
-/// A send whose outcome is unknown: the message may have reached the
-/// destination. Never answered with a new message.
-#[derive(Debug)]
-struct AmbiguousSend(String);
-
-impl std::fmt::Display for AmbiguousSend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for AmbiguousSend {}
-
-fn is_ambiguous(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<AmbiguousSend>().is_some()
-}
 
 /// Give the delivery up: it is not attempted again, and
 /// [`note_given_up_deliveries`] sends the operator one note.
@@ -2385,8 +2325,7 @@ async fn confirm_whatsapp(workspace_root: &Path, pool: &SqlitePool) -> Result<()
 /// Send the operator one note for every delivery given up and not
 /// delivered: the result may be missing, and it is not sent again. The note
 /// goes to the task's origin under its own key, so a repeated sweep never
-/// queues a second one; a Discord note that provably did not leave is tried
-/// again on the next sweep.
+/// queues a second one.
 async fn note_given_up_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) -> Result<()> {
     let tasks: Vec<Task> = sqlx::query_as(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks
@@ -2414,23 +2353,6 @@ async fn note_given_up_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg:
                     r?;
                     Ok(true)
                 }
-                "discord-home" => {
-                    let channel = std::env::var("DISCORD_HOME_CHANNEL_ID")
-                        .ok()
-                        .filter(|c| !c.trim().is_empty())
-                        .context("DISCORD_HOME_CHANNEL_ID is not set")?;
-                    let ws = workspace_root.to_path_buf();
-                    let res = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
-                        async move { crate::discord_sdk::send_message_once(&ws, &channel, &b, true, &nonce).await }
-                    })
-                    .await;
-                    match res {
-                        Ok(_) => Ok(true),
-                        // Unknown outcome: never a second note.
-                        Err(e) if is_ambiguous(&e) => Ok(true),
-                        Err(e) => Err(e),
-                    }
-                }
                 _ => Ok(true),
             }
         }
@@ -2455,91 +2377,6 @@ async fn note_given_up_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg:
         }
     }
     Ok(())
-}
-
-/// Send `body` once through the Discord outbox. The outbox row (unique
-/// `key`) is written before the send and marked `sent` after it, so a retry
-/// never posts a message the outbox records as sent. A failed send is tried
-/// again only when the failure proves nothing was posted
-/// ([`crate::discord_sdk::NotSent`]); any other failure (a timeout, a closed
-/// connection, a 5xx answer) marks the row `unknown` and returns
-/// [`AmbiguousSend`], and the row is never sent again. A retry after a crash
-/// between the send and the mark sends again with the same Discord nonce,
-/// which Discord deduplicates for a few minutes.
-async fn outbox_send<F, Fut>(
-    pool: &SqlitePool,
-    key: &str,
-    task_id: &str,
-    channel: &str,
-    body: &str,
-    send: F,
-) -> Result<String>
-where
-    F: FnOnce(String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<String>>,
-{
-    sqlx::query(
-        "INSERT OR IGNORE INTO task_outbox (key, task_id, channel, body, status, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-    )
-    .bind(key)
-    .bind(task_id)
-    .bind(channel)
-    .bind(body)
-    .bind(crate::timestamp::now())
-    .execute(pool)
-    .await?;
-    let (status, message_id, stored, last_error): (String, Option<String>, String, Option<String>) =
-        sqlx::query_as("SELECT status, message_id, body, last_error FROM task_outbox WHERE key = ?1")
-            .bind(key)
-            .fetch_one(pool)
-            .await?;
-    match status.as_str() {
-        "sent" => return Ok(message_id.unwrap_or_default()),
-        "unknown" => {
-            return Err(AmbiguousSend(format!(
-                "discord outbox {key}: an earlier send may have posted the message ({}); not sent again",
-                last_error.unwrap_or_default()
-            ))
-            .into())
-        }
-        _ => {}
-    }
-    sqlx::query("UPDATE task_outbox SET attempts = attempts + 1 WHERE key = ?1")
-        .bind(key)
-        .execute(pool)
-        .await?;
-    let nonce: String = crate::caller::scope_token_hash(key).chars().take(25).collect();
-    match send(stored, nonce).await {
-        Ok(id) => {
-            sqlx::query(
-                "UPDATE task_outbox SET status = 'sent', message_id = ?2, sent_at = ?3, last_error = NULL
-                  WHERE key = ?1",
-            )
-            .bind(key)
-            .bind(&id)
-            .bind(crate::timestamp::now())
-            .execute(pool)
-            .await?;
-            Ok(id)
-        }
-        Err(e) if crate::discord_sdk::not_sent(&e) => {
-            sqlx::query("UPDATE task_outbox SET last_error = ?2 WHERE key = ?1")
-                .bind(key)
-                .bind(format!("{e:#}"))
-                .execute(pool)
-                .await?;
-            Err(e)
-        }
-        Err(e) => {
-            sqlx::query("UPDATE task_outbox SET status = 'unknown', last_error = ?2 WHERE key = ?1")
-                .bind(key)
-                .bind(format!("{e:#}"))
-                .execute(pool)
-                .await?;
-            Err(e.context(AmbiguousSend(format!("discord outbox {key}: the send failed after it may have posted"))))
-        }
-    }
 }
 
 /// The WhatsApp chat of a task's messages: the exact chat the task came
@@ -2611,22 +2448,6 @@ async fn deliver_inner(
             };
             wa.close().await;
             res
-        }
-        "discord-home" => {
-            let channel = std::env::var("DISCORD_HOME_CHANNEL_ID")
-                .ok()
-                .filter(|c| !c.trim().is_empty())
-                .context("DISCORD_HOME_CHANNEL_ID is not set")?;
-            let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
-            let body = discord_body(&outcome_message(t, &cfg.texts), |b| rules.redact(b).text);
-            let ws = workspace_root.to_path_buf();
-            let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
-                let channel = channel.clone();
-                let ws = ws.clone();
-                async move { crate::discord_sdk::send_message_once(&ws, &channel, &b, true, &nonce).await }
-            })
-            .await?;
-            Ok(Delivered::Sent(format!("discord message {id}")))
         }
         o => bail!("origin {o} has no delivery"),
     }
@@ -3516,63 +3337,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discord_outbox_does_not_resend_an_ambiguous_failure() {
-        let (_d, pool) = temp_pool().await;
-        let t = create(&pool, new_task("d"), &Scope::Operator).await.unwrap();
-        let sends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let send = |err: Option<bool>| {
-            let sends = sends.clone();
-            move |_body: String, _nonce: String| async move {
-                sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                match err {
-                    Some(true) => Err(crate::discord_sdk::NotSent("discord POST failed: 403".into()).into()),
-                    Some(false) => anyhow::bail!("posting message to discord: operation timed out"),
-                    None => Ok("m1".to_string()),
-                }
-            }
-        };
-        let key = format!("task:{}:done:discord", t.id);
-        // A 4xx proves nothing was posted: tried again.
-        let e = outbox_send(&pool, &key, &t.id, "discord-home", "body", send(Some(true))).await.unwrap_err();
-        assert!(!is_ambiguous(&e));
-        // A timeout may have posted: the row becomes unknown and is not sent again.
-        let e = outbox_send(&pool, &key, &t.id, "discord-home", "body", send(Some(false))).await.unwrap_err();
-        assert!(is_ambiguous(&e), "{e:#}");
-        let e = outbox_send(&pool, &key, &t.id, "discord-home", "body", send(None)).await.unwrap_err();
-        assert!(is_ambiguous(&e), "{e:#}");
-        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn discord_outbox_sends_once() {
-        let (_d, pool) = temp_pool().await;
-        let t = create(&pool, new_task("d"), &Scope::Operator).await.unwrap();
-        let sends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let send = |fail: bool| {
-            let sends = sends.clone();
-            let pool = pool.clone();
-            move |body: String, nonce: String| async move {
-                // The outbox row exists before the message leaves.
-                let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_outbox").fetch_one(&pool).await.unwrap();
-                assert_eq!(n, 1);
-                assert_eq!(nonce.len(), 25);
-                assert_eq!(body, "body");
-                sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if fail {
-                    return Err(crate::discord_sdk::NotSent("discord POST failed: 429".into()).into());
-                }
-                Ok("m1".to_string())
-            }
-        };
-        let key = format!("task:{}:done:discord", t.id);
-        assert!(outbox_send(&pool, &key, &t.id, "discord-home", "body", send(true)).await.is_err());
-        assert_eq!(outbox_send(&pool, &key, &t.id, "discord-home", "body", send(false)).await.unwrap(), "m1");
-        // Once the outbox records it sent, a later retry does not post again.
-        assert_eq!(outbox_send(&pool, &key, &t.id, "discord-home", "body", send(false)).await.unwrap(), "m1");
-        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
     async fn parent_resolves_in_the_callers_scope() {
         let (_d, pool) = temp_pool().await;
         let other = create(&pool, new_task("operator task"), &Scope::Operator).await.unwrap();
@@ -3654,13 +3418,11 @@ mod tests {
     }
 
     #[test]
-    fn outcome_message_shapes() {
+    fn result_notice_shapes() {
         let mut t = sample_task();
         let texts = crate::config::TaskTexts::default();
-        assert_eq!(outcome_message(&t, &texts), "⚠️ Task 01234567 failed — T\nboom");
         t.status = "done".into();
         t.result = Some("r".into());
-        assert_eq!(outcome_message(&t, &texts), "✅ Task 01234567 done — T\n\nr");
 
         assert_eq!(
             result_notice(&t, &texts, None),
