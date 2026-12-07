@@ -92,7 +92,7 @@ rm -f "$work/stopped"
 tmux -L "$socket" kill-session -t "$session" 2> /dev/null || true
 if ! tmux -L "$socket" new-session -d -s "$session" -c "$work" -x 200 -y 50 -- \
   "$claude" --restricted --tools Read,Bash --strict-mcp-config --permission-mode dontAsk \
-  --model "$model" --settings "$work/settings.json" --add-dir "$folder" "$(cat "$work/prompt.md")"; then
+  --model "$model" --settings "$work/settings.json" --add-dir "$folder" -- "$(cat "$work/prompt.md")"; then
   log "the session did not start; notes left: $files"
   problem no-session "The filing job could not start its Claude session; the notes stay in the folder for the next run ($files)."
   exit 1
@@ -110,6 +110,13 @@ while [ $(( $(date +%s) - started )) -lt "$limit" ]; do
     outcome="no-session"
     break
   fi
+  # Claude Code asks whether the working folder, and the notes folder it
+  # adds, are trusted; the install answers both once (by starting claude in
+  # each). Unanswered, the session would wait until the time limit.
+  if tmux -L "$socket" capture-pane -p -t "$session" 2> /dev/null | grep -Eq "Is this a (project|directory) you created or one you trust"; then
+    outcome="untrusted"
+    break
+  fi
   sleep 5
 done
 tmux -L "$socket" capture-pane -p -t "$session" -S -200 > "$work/last-screen.txt" 2> /dev/null || true
@@ -123,6 +130,11 @@ case "$outcome" in
   time-limit)
     log "session did not end within $limit s; closed; notes left: ${left:-none}"
     problem time-limit "The filing job's Claude session did not end within $limit seconds and was closed; the notes left stay for the next run (${left:-none}). Its last screen is in $work/last-screen.txt."
+    exit 1
+    ;;
+  untrusted)
+    log "Claude Code asked whether $work or $folder is trusted; closed; notes left: ${left:-none}"
+    problem untrusted "The filing job's Claude session asked whether its working folder $work or the notes folder $folder is trusted. Start claude once in each of the two folders as this account and answer yes; the notes stay for the next run (${left:-none})."
     exit 1
     ;;
   no-session)

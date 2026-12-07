@@ -278,8 +278,14 @@ timer run). One run:
 4. waits for the mark or the time limit (15 minutes), saves the last screen,
    closes the tmux session and writes one log line;
 5. records a problem through the program when the session could not start,
-   ended before its turn ended, or reached the time limit. The notes stay
-   for the next run.
+   ended before its turn ended, reached the time limit, or showed Claude
+   Code's question whether a folder is trusted. The notes stay for the next
+   run.
+
+Claude Code asks once per folder whether it is trusted, and asks again in
+every session for a folder added with `--add-dir` unless that folder itself
+was trusted. The install answers the question for the working folder and for
+the notes folder by starting `claude` once in each.
 
 The session reads each note and files it with one command:
 `needs-me note file '<file>' --items '{"items": [...]}'`. The program then,
@@ -296,7 +302,9 @@ list does not have is refused for the whole note; the prompt tells the
 session to use the closest existing category and to say so in the task's
 description, never to invent one. A note that is not a task is not filed:
 the session runs `needs-me note problem '<file>' --reason '…'`, the note
-stays, and the problem is recorded once per text of the note.
+stays, and the problem is recorded once per text of the note. `note waiting`
+leaves out a note whose current text has a problem record, so no run starts
+a session for it again until the operator changes or removes it.
 
 The session cannot write files itself: `Edit` and `Write` are denied, and
 the only commands it can run are the program's note commands, which accept

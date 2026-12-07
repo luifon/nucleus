@@ -315,12 +315,21 @@ pub struct Waiting {
     pub notes: Vec<WaitingNote>,
     /// Notes changed in the last [`SETTLE`]; filed by a later run.
     pub settling: usize,
+    /// Notes whose current text already has a problem record; they wait
+    /// for the operator, and a change of their text makes them waiting
+    /// again.
+    pub with_problem: Vec<String>,
     /// Conflict copies; never filed.
     pub conflict_copies: Vec<String>,
 }
 
+/// The problem subject of a note's text.
+fn problem_subject(name: &str, bytes: &[u8]) -> String {
+    format!("{name} {}", &sha256(bytes)[..16])
+}
+
 /// The notes to file now: every note in `dir` not changed in the last
-/// `settle`.
+/// `settle` and without a problem record for its current text.
 pub async fn waiting(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Duration) -> Result<Waiting> {
     let categories = sqlx::query_scalar("SELECT name FROM categories ORDER BY name COLLATE NOCASE").fetch_all(db).await?;
     let mut out = Waiting {
@@ -328,12 +337,28 @@ pub async fn waiting(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Durat
         categories,
         notes: Vec::new(),
         settling: 0,
+        with_problem: Vec::new(),
         conflict_copies: Vec::new(),
     };
     for found in scan(dir)? {
         match found.kind {
             Kind::ConflictCopy => out.conflict_copies.push(found.name),
             Kind::Note if now.duration_since(found.modified).is_ok_and(|age| age >= settle) => {
+                let bytes = match std::fs::read(&found.path) {
+                    Ok(bytes) => bytes,
+                    // Gone since the listing (Syncthing moved it).
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).with_context(|| format!("reading {}", found.path.display())),
+                };
+                let recorded: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM problems WHERE kind = 'note' AND subject = ?")
+                        .bind(problem_subject(&found.name, &bytes))
+                        .fetch_optional(db)
+                        .await?;
+                if recorded.is_some() {
+                    out.with_problem.push(found.name);
+                    continue;
+                }
                 out.notes.push(WaitingNote {
                     path: found.path.display().to_string(),
                     modified: stamp(found.modified.into()),
@@ -499,8 +524,9 @@ fn move_filed(
 }
 
 /// Homelab: record that the note `name` cannot be read as tasks. The note
-/// stays where it is. One record per note text: the same note unchanged is
-/// recorded once. Returns whether the record is new.
+/// stays where it is, and [`waiting`] leaves it out until its text changes.
+/// One record per note text: the same note unchanged is recorded once.
+/// Returns whether the record is new (false: it was recorded before).
 pub async fn problem(db: &SqlitePool, dir: &Path, name: &str, reason: &str, now: DateTime<Utc>) -> Result<bool> {
     let path = note_path(dir, name)?;
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -508,7 +534,7 @@ pub async fn problem(db: &SqlitePool, dir: &Path, name: &str, reason: &str, now:
     problems::record(
         db,
         "note",
-        &format!("{name} {}", &digest[..16]),
+        &problem_subject(name, &bytes),
         json!({"file": name, "reason": reason, "sha256": digest}),
         now,
     )

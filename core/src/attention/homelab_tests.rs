@@ -777,9 +777,20 @@ async fn a_note_problem_is_recorded_once_per_text_of_the_note() {
     let db = ledger(dir.path()).await;
     let (_, folder) = vault(dir.path());
     std::fs::write(folder.join("Unclear.md"), "something about the thing\n").unwrap();
+    let waiting = || async {
+        notes::waiting(&db, &folder, std::time::SystemTime::now(), std::time::Duration::ZERO).await.unwrap()
+    };
+    assert_eq!(waiting().await.notes.len(), 1);
     assert!(notes::problem(&db, &folder, "Unclear.md", "no task in it", Utc::now()).await.unwrap());
     assert!(!notes::problem(&db, &folder, "Unclear.md", "no task in it", Utc::now()).await.unwrap());
+    // With a problem recorded for its text, the note waits for the
+    // operator: no run starts a session for it.
+    let found = waiting().await;
+    assert!(found.notes.is_empty());
+    assert_eq!(found.with_problem, ["Unclear.md"]);
+    // Edited by the operator: waiting again.
     std::fs::write(folder.join("Unclear.md"), "something about the thing, edited\n").unwrap();
+    assert_eq!(waiting().await.notes.len(), 1);
     assert!(notes::problem(&db, &folder, "Unclear.md", "still no task", Utc::now()).await.unwrap());
     let found = super::problems::list(&db, false).await.unwrap();
     assert_eq!(found.len(), 2);

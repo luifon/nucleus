@@ -445,7 +445,9 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
                     serde_json::to_value(notes::file(&db, &notes_dir()?, &name, parsed.items, Utc::now(), zone).await?)?
                 }
                 NoteCommand::Problem { name, reason } => {
-                    json!({"recorded": notes::problem(&db, &notes_dir()?, &name, &reason, Utc::now()).await?})
+                    // `new: false`: the same text of this note was recorded before.
+                    let new = notes::problem(&db, &notes_dir()?, &name, &reason, Utc::now()).await?;
+                    json!({"recorded": true, "new": new})
                 }
             },
             Top::Problems { command } => match command {

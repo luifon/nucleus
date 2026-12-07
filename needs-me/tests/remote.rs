@@ -327,8 +327,12 @@ fn the_filing_job_commands_record_problems_and_never_file_a_note_twice() {
     let files: Vec<&str> = waiting["notes"].as_array().unwrap().iter().map(|n| n["file"].as_str().unwrap()).collect();
     assert_eq!(files, ["Two tasks.md", "Unclear.md"]);
     // A note that is not tasks: a problem record, the note stays.
-    assert_eq!(program(&config, &["note", "problem", "Unclear.md", "--reason", "no task in it"], "")["recorded"], true);
+    assert_eq!(program(&config, &["note", "problem", "Unclear.md", "--reason", "no task in it"], "")["new"], true);
+    let again = program(&config, &["note", "problem", "Unclear.md", "--reason", "no task in it"], "");
+    assert_eq!((again["recorded"].as_bool(), again["new"].as_bool()), (Some(true), Some(false)));
     assert!(notes.join("Unclear.md").exists());
+    let waiting = program(&config, &["note", "waiting", "--settle-secs", "0"], "");
+    assert_eq!(waiting["with_problem"], json!(["Unclear.md"]));
     // Tasks on stdin, with a date.
     let items = json!({"items": [
         {"category": "Home", "title": "Water the plants"},

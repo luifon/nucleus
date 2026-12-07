@@ -20,6 +20,6 @@ Steps:
    If the command is refused because a category does not exist, file the note again with an existing category as described in step 3.
 5. A note that does not hold a task you can file (it is empty, it cannot be understood, or it is not a task at all): do not file it. Run
    `__PROGRAM__ note problem '<file>' --reason '<one or two sentences for the operator: what is in the note and why it was not filed>'`
-   The note stays in the folder for the operator.
+   The note stays in the folder for the operator. The answer `"new": false` means the same note was recorded before; that is fine.
 6. Do not change, write, move or delete any file yourself; the program does it. Do not run any other command.
 7. When every note is filed or has a problem record, reply with one line per note (its file name and what happened) and end your turn.
