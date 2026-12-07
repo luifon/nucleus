@@ -8,19 +8,12 @@ import type { NeedsYouKind, NeedsYouLine, NeedsYouList } from "./api/needsYou";
 export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "login_step", label: "login steps" },
   { kind: "session_start", label: "sessions that do not start" },
-  { kind: "work_item", label: "work items" },
-  { kind: "session_question", label: "questions from sessions" },
   { kind: "skill_suggestion", label: "skill suggestions" },
   { kind: "auto_edit", label: "automatic edits" },
-  { kind: "vault_conflict", label: "vault conflicts" },
   { kind: "backup", label: "off-site backup" },
   { kind: "failed_fire", label: "failed reminder fires" },
   { kind: "job_application", label: "job applications" },
   { kind: "model", label: "models" },
-  { kind: "swarm", label: "swarm" },
-  { kind: "swarm_return", label: "node returns" },
-  { kind: "learner_skipped", label: "skipped learner windows" },
-  { kind: "unowned_transcripts", label: "session transcripts" },
 ];
 
 export type KindGroup = { kind: NeedsYouKind; label: string; lines: NeedsYouLine[] };

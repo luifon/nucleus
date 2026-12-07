@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { Routes, Route, NavLink, Navigate, useLocation } from "react-router-dom";
+import { Routes, Route, NavLink, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
   MessageSquare,
@@ -13,7 +13,6 @@ import {
   Activity,
   Gauge,
   ListChecks,
-  Inbox,
   ShieldCheck,
   BellDot,
   KeyRound,
@@ -33,12 +32,7 @@ import ChatPage from "./pages/ChatPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import TasksPage from "./pages/TasksPage";
-import WorkPage from "./pages/WorkPage";
 import OperatorPage from "./pages/OperatorPage";
-import SwarmReturnsPage from "./pages/SwarmReturnsPage";
-import SwarmPage from "./pages/SwarmPage";
-import SettingsPage from "./pages/SettingsPage";
-import WhatsAppBacklogPage from "./pages/WhatsAppBacklogPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
 import LoginsPage from "./pages/LoginsPage";
 import { usePolling } from "./lib/hooks";
@@ -46,8 +40,6 @@ import { getNeedsYou } from "./lib/api";
 import { badgeText, waitingCount } from "./lib/needsYou";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import UnlockPanel from "./components/UnlockPanel";
-import RoleBanner from "./components/RoleBanner";
-import { legacyRunSearch } from "@/lib/work";
 
 type RouteEntry = {
   path: string;
@@ -71,7 +63,6 @@ export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
   { path: "/needs-you", label: "Blocked", icon: BellDot,         group: "daily",         impl: "scaffolded" },
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
-  { path: "/work",      label: "work",      icon: Inbox,           group: "daily",         impl: "scaffolded" },
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
@@ -82,26 +73,9 @@ export const ROUTES: RouteEntry[] = [
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
   { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
-  { path: "/swarm", label: "swarm", icon: Boxes, group: "observability", impl: "scaffolded" },
-  { path: "/settings", label: "settings", icon: KeyRound, group: "manage", impl: "scaffolded" },
-  { path: "/swarm/returns", label: "node returns", icon: Inbox, group: "observability", impl: "scaffolded" },
-  { path: "/swarm/whatsapp-backlog", label: "WhatsApp backlog", icon: MessageSquare, group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
 ];
-
-/** `/intake?item=n` (the page's address before the rename) → `/work?run=n`,
- *  keeping the rest of the query. */
-export function LegacyWorkRedirect() {
-  const { search } = useLocation();
-  return <Navigate to={legacyWorkTarget(search)} replace />;
-}
-
-/** Where an old `/intake` address goes: the same query under `/work`. */
-export function legacyWorkTarget(search: string): string {
-  const renamed = legacyRunSearch(new URLSearchParams(search));
-  return renamed ? `/work?${renamed.toString()}` : `/work${search}`;
-}
 
 function PendingPage({ label, Icon }: { label: string; Icon: LucideIcon }) {
   return (
@@ -144,7 +118,6 @@ export default function App() {
       )}
       <Sidebar open={navOpen} onClose={() => setNavOpen(false)} waiting={waiting} />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <RoleBanner />
         <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} waiting={waiting} />
         <div className="flex-1 overflow-auto">
           {/* Keyed by pathname so navigating away from a crashed page
@@ -158,17 +131,9 @@ export default function App() {
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/reminders" element={<RemindersPage />} />
               <Route path="/tasks" element={<TasksPage />} />
-              <Route path="/work" element={<WorkPage />} />
               <Route path="/operator" element={<OperatorPage />} />
-              <Route path="/swarm" element={<SwarmPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/swarm/returns" element={<SwarmReturnsPage />} />
-              <Route path="/swarm/whatsapp-backlog" element={<WhatsAppBacklogPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
               <Route path="/logins" element={<LoginsPage />} />
-              {/* The page was /intake before the rename; WhatsApp notices sent
-                  before it still link there. */}
-              <Route path="/intake" element={<LegacyWorkRedirect />} />
               <Route path="/agents" element={<AgentsPage />} />
               <Route path="/vault" element={<VaultPage />} />
               <Route path="/vault/:tab" element={<VaultPage />} />
@@ -260,7 +225,7 @@ function SidebarSection({
           <li key={r.path}>
             <NavLink
               to={r.path}
-              end={r.path === HOME_PATH || r.path === "/swarm"}
+              end={r.path === HOME_PATH}
               onClick={onNavigate}
               className={({ isActive }) =>
                 [

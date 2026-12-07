@@ -84,13 +84,9 @@ describe("COUNT_COLUMNS", () => {
 });
 
 describe("vaultTab", () => {
-  test("the path names the tab; ?conflict=N opens the conflicts tab", () => {
-    const q = (s: string) => new URLSearchParams(s);
-    expect(vaultTab(undefined, q(""))).toBe("recent");
-    expect(vaultTab("check", q(""))).toBe("check");
-    expect(vaultTab("conflicts", q(""))).toBe("conflicts");
-    expect(vaultTab(undefined, q("conflict=3"))).toBe("conflicts");
-    expect(vaultTab("search", q("conflict=3"))).toBe("search");
-    expect(vaultTab("nonsense", q(""))).toBe("recent");
+  test("the path names the tab", () => {
+    expect(vaultTab(undefined)).toBe("recent");
+    expect(vaultTab("check")).toBe("check");
+    expect(vaultTab("nonsense")).toBe("recent");
   });
 });

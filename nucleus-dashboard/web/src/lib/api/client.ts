@@ -1,5 +1,4 @@
 import { isLocked, requestUnlock } from "../gate";
-import { workerRefusal } from "../role";
 
 // Shared HTTP client primitives. One pair (`jsonGet` / `jsonPost`) used
 // by every per-domain api file under this directory.
@@ -53,11 +52,6 @@ export type WriteOptions = {
  *  (`lib/gate.ts`) and, after the unlock, the request is sent once more.
  *  Returns the last response, ok or not; the caller reads it. */
 export async function send(path: string, init: RequestInit, opts: WriteOptions = {}): Promise<Response> {
-  // ADR-049 S7: refuse actions that require the primary before sending.
-  const refused = workerRefusal(path, init.method ?? "GET");
-  if (refused) {
-    return new Response(JSON.stringify({ error: refused, worker: true }), { status: 409, headers: { "Content-Type": "application/json" } });
-  }
   const res = await fetch(path, { ...init, signal: opts.signal });
   if (res.ok || opts.quietWhenLocked || !isLocked(res.status)) return res;
   if (!(await requestUnlock())) return res;
