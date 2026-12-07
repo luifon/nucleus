@@ -8,16 +8,18 @@
 # The program does not create a missing database; run `needs-me init` once.
 database = "../data/attention.db"
 
-# IANA time zone for recurring series and date-only deadlines.
+# IANA time zone for recurring series, date-only deadlines and the month of
+# the filed/ folder of the offline notes.
 time_zone = "Area/City"
 
-# The hidden sync folder at the root of the vault, on this machine. Only the
-# sync job uses it; a container that does not run the job can leave it out.
+# The hidden sync folder at the root of the vault, on this machine. The sync
+# job publishes the snapshot into it; a container that does not run the job
+# can leave it out.
 sync_dir = "/home/__USER__/__VAULT__/.needs-me"
 
-# An add whose category this list does not have is retried for this many
-# hours after the job first saw its file, then moved to pending/failed/.
-# category_wait_hours = 24
+# The vault's folder of offline notes (0-Inbox/Needs-me), on this machine.
+# Only the note commands use it (the filing job's session).
+notes_dir = "/home/__USER__/__VAULT__/0-Inbox/Needs-me"
 
 # The snapshot is published again when it is older than this, also when the
 # list did not change, so the copy's time on the Mac stays recent.

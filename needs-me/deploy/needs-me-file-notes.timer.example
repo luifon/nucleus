@@ -1,0 +1,13 @@
+# Run the filing job of offline notes every 30 minutes (ADR-051). This timer
+# is the guarantee that every note is filed; the path unit only starts a run
+# sooner. See needs-me-file-notes.service.example.
+[Unit]
+Description=File the offline notes of the operator's list every 30 minutes
+
+[Timer]
+OnCalendar=*:00,30
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

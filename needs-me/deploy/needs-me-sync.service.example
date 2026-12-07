@@ -1,24 +1,22 @@
 # The homelab job of the operator's list (ADR-051, "One list on the
 # homelab"). One process that:
-#   - applies the adds kept on the Mac (the vault's .needs-me/pending/)
-#     every 10 seconds;
 #   - files due recurring tasks every minute;
 #   - publishes .needs-me/snapshot/attention.db when the list changed, when
 #     the published copy is older than snapshot_max_age_minutes, or when it
 #     is damaged (checked every 30 seconds);
 #   - writes a backup copy into backups/ every hour (48 hourly and 30 daily
 #     copies kept; settings in needs-me.toml);
-#   - records problems (files that could not be applied, files that waited
-#     longer than 10 minutes) for `needs-me problems list`.
+#   - deletes operation records older than 30 days, once a day.
 # It holds a lock next to the database while it runs, so a second job or a
-# restore cannot run beside it.
+# restore cannot run beside it. Offline notes are filed by another job
+# (needs-me-file-notes.service.example).
 #
 # A system unit that runs as the vault's owner, so it does not depend on a
 # user session or lingering. Replace __USER__ and __PROGRAM_DIR__, then:
 #   cp needs-me-sync.service.example /etc/systemd/system/needs-me-sync.service
 #   systemctl daemon-reload && systemctl enable --now needs-me-sync.service
 [Unit]
-Description=Apply kept adds to the operator's list, publish its snapshot and back it up
+Description=Publish the operator's list's snapshot, file its recurring tasks and back it up
 After=network.target
 
 [Service]

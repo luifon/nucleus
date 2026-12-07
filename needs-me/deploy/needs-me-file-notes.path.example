@@ -1,0 +1,15 @@
+# Start the filing job of offline notes when the notes folder changes
+# (ADR-051): a note that Syncthing delivers is filed within a few minutes
+# instead of at the next half hour. Only a change directly in the folder
+# starts it. The timer stays the guarantee: a change missed here is filed by
+# the next timer run. Replace __NOTES_DIR__ with the vault's
+# 0-Inbox/Needs-me folder. See needs-me-file-notes.service.example.
+[Unit]
+Description=File the offline notes of the operator's list when one arrives
+
+[Path]
+PathChanged=__NOTES_DIR__
+Unit=needs-me-file-notes.service
+
+[Install]
+WantedBy=paths.target
