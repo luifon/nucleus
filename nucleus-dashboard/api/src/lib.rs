@@ -461,6 +461,10 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
                 // legible (this is what turned the /cron→/reminders deploy lag
                 // into a scary "syntax error").
                 let p = uri.path();
+                // ADR-053: no path of the local pages' prefix gets the shell.
+                if handlers::local_pages::under_prefix(p) {
+                    return handlers::local_pages::prefix_not_found();
+                }
                 if p.contains("/api/") || p.ends_with("/api") {
                     return (
                         axum::http::StatusCode::NOT_FOUND,

@@ -210,7 +210,29 @@ pub fn mounted(state: Arc<LocalPagesState>, gate: Arc<super::operator_gate::Oper
         // route: the grant in the path is the only access.
         .layer(SetResponseHeaderLayer::overriding(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("null")))
         .with_state(state);
+    // The nest takes `/local-pages` and every path below it with a
+    // non-empty rest. `/local-pages/` reaches the web app's fallback, which
+    // answers it with [`prefix_not_found`].
     list_routes.merge(Router::new().nest(FILES_PREFIX, files))
+}
+
+/// Whether `path` is the file route's prefix or under it.
+pub fn under_prefix(path: &str) -> bool {
+    path.strip_prefix(FILES_PREFIX).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The answer of the web app's fallback for a path [`under_prefix`] that no
+/// route matched (`/local-pages/`): the file route's 404 with the file
+/// route's headers, never the web app's index.html.
+pub fn prefix_not_found() -> Response {
+    let mut r = refuse(StatusCode::NOT_FOUND, "no such local page file");
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("null"));
+    r
 }
 
 async fn list(State(s): State<Arc<LocalPagesState>>) -> Json<Vec<LocalPageView>> {
@@ -574,6 +596,41 @@ mod tests {
         let (status, headers, _) = get(&app, &format!("{FILES_PREFIX}/")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_file_headers(&headers);
+    }
+
+    /// Every path under the prefix that is not a file request gets the
+    /// route's 404 with its headers, never the web app's index.html.
+    #[tokio::test]
+    async fn no_path_of_the_file_prefix_reaches_the_web_app() {
+        let f = fixture(OperatorGate::open_for_tests());
+        let web = page_dir(f._t.path(), "web");
+        let app = crate::with_spa(f.app.clone(), &web);
+        let grant = f.state.grants.issue(FILES_PREFIX, "site");
+        for path in [
+            FILES_PREFIX.to_string(),
+            format!("{FILES_PREFIX}/"),
+            format!("{FILES_PREFIX}//"),
+            format!("{FILES_PREFIX}/site"),
+            format!("{FILES_PREFIX}/site/"),
+            format!("{FILES_PREFIX}/site/{grant}"),
+            format!("{FILES_PREFIX}/site/{grant}/"),
+            format!("{FILES_PREFIX}/x/y/z/w"),
+        ] {
+            let (status, headers, body) = get(&app, &path).await;
+            assert!(status == StatusCode::NOT_FOUND || status == StatusCode::UNAUTHORIZED, "{path}: {status}");
+            assert_file_headers(&headers);
+            assert!(!String::from_utf8_lossy(&body).contains("example"), "{path}");
+        }
+        // Any method on the bare prefix with a slash.
+        let r = app
+            .clone()
+            .oneshot(axum::http::Request::post(format!("{FILES_PREFIX}/")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_file_headers(r.headers());
+        assert!(under_prefix("/local-pages") && under_prefix("/local-pages/") && under_prefix("/local-pages/x"));
+        assert!(!under_prefix("/local-pagesx") && !under_prefix("/api/local-pages") && !under_prefix("/pages/x"));
     }
 
     /// Not signed in: the list (class read) is refused, so no grant is
