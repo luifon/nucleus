@@ -30,14 +30,20 @@
 //! the same name is a new note. [`take`] first finishes a move that was
 //! interrupted ([`recover`]).
 //!
+//! A note written by the Mac carries the add's operation id and the digest
+//! of the add in its frontmatter. Filing uses that id as the add's operation
+//! id: the same add sent online after the connection returns (the
+//! dashboard's form repeats its request) is the same operation and gives one
+//! task, whichever arrives first.
+//!
 //! The notes are the only offline input. Nothing else is kept on the Mac:
 //! no queue, no record of an unanswered change.
 use super::files::{self, read_bounded};
-use super::{add_in, problems, NewItem, Refused};
+use super::{add_in, ops, problems, NewItem, Refused};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::BTreeMap;
@@ -296,12 +302,62 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The operation an offline note written by the Mac carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteOp {
+    pub op_id: String,
+    /// The digest of the add (`ops::digest("add", add_payload(input))`).
+    pub add_sha256: String,
+}
+
+impl NoteOp {
+    /// The operation of the add `input` written as a note.
+    pub fn for_add(input: &NewItem) -> Self {
+        Self {
+            op_id: ops::add_op_id(&input.source, input.source_key.as_deref()),
+            add_sha256: ops::digest("add", &super::add_payload(input)),
+        }
+    }
+}
+
+/// The value of `key` in the note's frontmatter (`key: value` lines between
+/// a first line `---` and the next `---`).
+fn frontmatter<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        if line.trim() == "---" {
+            return None;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim() == key {
+                return Some(value.trim());
+            }
+        }
+    }
+    None
+}
+
+/// The operation in a note's frontmatter: both `op_id` and `add_sha256`,
+/// well formed. A note without them (a note written by hand) has none.
+pub fn note_op(bytes: &[u8]) -> Option<NoteOp> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let op_id = frontmatter(text, "op_id")?;
+    let add_sha256 = frontmatter(text, "add_sha256")?;
+    let hex = add_sha256.len() == 64 && add_sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    (ops::check_id(op_id).is_ok() && hex).then(|| NoteOp { op_id: op_id.to_owned(), add_sha256: add_sha256.to_owned() })
+}
+
 /// The text of a note for `input`, written by the Mac.
-pub fn render(input: &NewItem, now: DateTime<Utc>, zone: chrono_tz::Tz) -> String {
+pub fn render(input: &NewItem, op: &NoteOp, now: DateTime<Utc>, zone: chrono_tz::Tz) -> String {
     let local = now.with_timezone(&zone);
     let mut text = format!(
-        "---\ncreated: {}\nsource: needs-me-offline\n---\n# {}\n\n- Category: {}\n",
+        "---\ncreated: {}\nsource: needs-me-offline\nop_id: {}\nadd_sha256: {}\n---\n# {}\n\n- Category: {}\n",
         local.format("%Y-%m-%d"),
+        op.op_id,
+        op.add_sha256,
         one_line(&input.title),
         one_line(&input.category)
     );
@@ -341,25 +397,42 @@ fn key_mark(input: &NewItem) -> Option<String> {
 /// Mac: write one note for `input` into `dir` and return its path. The
 /// folder's parent must exist (a mistyped vault path is an error, not a new
 /// folder). The note never replaces a file. Its name has at most
-/// [`MAX_WRITTEN_NAME_BYTES`] bytes. An add with a source key (the
-/// dashboard's form sends one per form) whose note is still waiting in
-/// `dir` returns that note.
+/// [`MAX_WRITTEN_NAME_BYTES`] bytes. Its frontmatter carries the add's
+/// operation ([`NoteOp::for_add`]).
+///
+/// An add with a source key (the dashboard's form sends one per form) whose
+/// note is still waiting in `dir` returns that note when the note carries
+/// the same operation and add; a waiting note of the same request with
+/// another add is a refusal. Two requests that both miss the waiting note
+/// write two notes with the same operation: filing adds one task for them.
 pub fn write(dir: &Path, input: &NewItem, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<PathBuf> {
     let parent = dir.parent().context("the notes folder has no parent folder")?;
     ensure!(parent.is_dir(), "the folder {} does not exist; check notes_dir in [needs_me]", parent.display());
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let op = NoteOp::for_add(input);
     let mark = key_mark(input).unwrap_or_default();
     if !mark.is_empty() {
         let suffix = format!("{mark}.md");
-        if let Some(found) = scan(dir)?.into_iter().find(|n| n.kind == Kind::Note && n.name.ends_with(&suffix)) {
-            return Ok(found.path);
+        for found in scan(dir)?.into_iter().filter(|n| n.kind == Kind::Note && n.name.ends_with(&suffix)) {
+            let Ok(Some(bytes)) = read_bounded(&found.path, MAX_NOTE_BYTES) else { continue };
+            match note_op(&bytes) {
+                Some(waiting) if waiting == op => return Ok(found.path),
+                Some(waiting) if waiting.op_id == op.op_id => {
+                    return Err(Refused(format!(
+                        "the note {} from the same request holds a different task; it waits for the homelab. Change that note instead",
+                        found.name
+                    ))
+                    .into());
+                }
+                _ => {}
+            }
         }
     }
     let date = now.with_timezone(&zone).format("%Y-%m-%d %H%M%S").to_string();
     // The date, a space, the title part, the mark, " 99" and ".md".
     let budget = MAX_WRITTEN_NAME_BYTES.saturating_sub(date.len() + 1 + mark.len() + 3 + 3);
     let base = format!("{date} {}{mark}", name_part(&input.title, budget));
-    let text = render(input, now, zone);
+    let text = render(input, &op, now, zone);
     for n in 1..100 {
         let name = if n == 1 { format!("{base}.md") } else { format!("{base} {n}.md") };
         match files::write_new(dir, &name, text.as_bytes(), 0o600) {
@@ -761,9 +834,13 @@ pub struct Filed {
 /// `sha256` when the tasks `items` were read from them. Nothing is filed
 /// when the note now has other bytes or is gone ([`NoteChanged`]).
 ///
-/// Each task is added with the key `<name>#<position>`. A position whose
-/// key is active already keeps its task. When every active key came from
-/// these same bytes, nothing is added at all.
+/// - A note with an operation ([`note_op`]) gives one task, added with that
+///   operation id and recorded as that add. When the operation is already
+///   recorded (the same add arrived online first, or an earlier run filed
+///   it), nothing is added and its task is the note's task.
+/// - Otherwise each task is added with the key `<name>#<position>`. A
+///   position whose key is active already keeps its task. When every
+///   active key came from these same bytes, nothing is added at all.
 ///
 /// Then the note moves to `filed/<YYYY-MM>/` with the task ids appended.
 pub async fn file(
@@ -792,9 +869,34 @@ async fn file_prepared(
     zone: chrono_tz::Tz,
 ) -> Result<Filed> {
     let bytes = read_expected(path, name, expected)?;
+    let op = note_op(&bytes);
     let mut tx = super::begin_write(db).await?;
     let active = active_keys(&mut tx, name).await?;
-    let (ids, already_filed) = if !active.is_empty() && active.values().all(|(_, from)| from.as_deref() == Some(expected)) {
+    let (ids, already_filed) = if let Some(op) = &op {
+        match ops::stored_in(&mut tx, &op.op_id).await? {
+            Some((digest, result)) if digest == op.add_sha256 => {
+                let result: Value = serde_json::from_str(&result).context("reading the stored result of the operation")?;
+                let id = result.get("id").and_then(Value::as_str).context("the stored add has no task id")?;
+                (vec![id.to_owned()], true)
+            }
+            Some(_) => {
+                return Err(ops::OperationReused(op.op_id.clone()).into());
+            }
+            None => match active.get(&1) {
+                Some((id, _)) => (vec![id.clone()], true),
+                None => {
+                    ensure!(
+                        items.len() == 1,
+                        Refused(format!("a note written by needs-me add holds one task; the answer gave {}", items.len()))
+                    );
+                    let input = items.into_iter().next().expect("one task");
+                    let item = add_keyed(&mut tx, input, name, 1, expected, Some(&op.op_id)).await?;
+                    ops::record_in(&mut tx, &op.op_id, "add", &op.add_sha256, &json!(item), now).await?;
+                    (vec![item.id], false)
+                }
+            },
+        }
+    } else if !active.is_empty() && active.values().all(|(_, from)| from.as_deref() == Some(expected)) {
         (active.values().map(|(id, _)| id.clone()).collect(), true)
     } else {
         let mut ids = Vec::new();

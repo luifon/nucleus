@@ -1043,6 +1043,76 @@ async fn a_filed_folder_that_is_a_link_is_not_used() {
     assert!(names(&elsewhere).is_empty());
 }
 
+// ── the operation id in an offline note (review 5, 4) ─────────────────────
+
+fn keyed(title: &str, key: &str) -> NewItem {
+    let mut input = new_item(title, "Home");
+    input.source = "dashboard".into();
+    input.source_key = Some(key.into());
+    input
+}
+
+/// The dashboard's request reaches the list online first; its offline
+/// note, filed later, adds nothing and names the same task.
+#[tokio::test]
+async fn an_offline_note_filed_after_its_add_arrived_online_adds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let input = keyed("Buy batteries", "form-1");
+    let path = notes::write(&folder, &input, Utc::now(), chrono_tz::UTC).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let op = notes::NoteOp::for_add(&input);
+    assert!(text.contains(&format!("op_id: {}", op.op_id)) && text.contains(&format!("add_sha256: {}", op.add_sha256)), "{text}");
+    let online = add_with(&db, input.clone(), Some(&op.op_id), Utc::now()).await.unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let filed = notes::file(&db, &folder, name, &sha(&path), vec![item("Home", "Buy batteries")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert!(filed.already_filed);
+    assert_eq!(filed.ids, [online.id.clone()]);
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
+    // And the other order: filed first, then the request online again.
+    let second = keyed("Buy cables", "form-2");
+    let path = notes::write(&folder, &second, Utc::now(), chrono_tz::UTC).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let filed = notes::file(&db, &folder, name, &sha(&path), vec![item("Home", "Buy cables")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    let op = notes::NoteOp::for_add(&second);
+    let again = add_with(&db, second, Some(&op.op_id), Utc::now()).await.unwrap();
+    assert_eq!(filed.ids, [again.id]);
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
+}
+
+/// Two notes of one request (two offline requests that both missed the
+/// waiting note) give one task; a note of the same request with another
+/// task is refused on the Mac.
+#[tokio::test]
+async fn two_notes_of_one_request_give_one_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let input = keyed("Buy batteries", "form-1");
+    let first = notes::write(&folder, &input, Utc::now(), chrono_tz::UTC).unwrap();
+    assert_eq!(notes::write(&folder, &input, Utc::now(), chrono_tz::UTC).unwrap(), first, "the waiting note is returned");
+    let copy = folder.join("copy of the same request.md");
+    std::fs::copy(&first, &copy).unwrap();
+    let mut changed = input.clone();
+    changed.title = "Buy other batteries".into();
+    assert!(super::is_refusal(&notes::write(&folder, &changed, Utc::now(), chrono_tz::UTC).unwrap_err()));
+    let name = first.file_name().unwrap().to_str().unwrap();
+    let one = notes::file(&db, &folder, name, &sha(&first), vec![item("Home", "Buy batteries")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    let two = notes::file(&db, &folder, "copy of the same request.md", &sha(&copy), vec![item("Home", "Buy batteries")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert!(two.already_filed);
+    assert_eq!(one.ids, two.ids);
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
+}
+
 // ── size and name limits (review 5, 8–9) ──────────────────────────────────
 
 /// A large note is never read in full and gets one problem record; the

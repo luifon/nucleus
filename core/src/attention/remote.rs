@@ -663,7 +663,11 @@ impl Remote {
 
     /// `--op-id <new id> --requested-at <now>` followed by `args`.
     fn with_op(args: &[String]) -> (String, Vec<String>) {
-        let op_id = uuid::Uuid::new_v4().to_string();
+        Self::with_op_id(uuid::Uuid::new_v4().to_string(), args)
+    }
+
+    /// `--op-id <op_id> --requested-at <now>` followed by `args`.
+    fn with_op_id(op_id: String, args: &[String]) -> (String, Vec<String>) {
         let mut full = vec![
             "--op-id".to_owned(),
             op_id.clone(),
@@ -678,9 +682,15 @@ impl Remote {
     /// or the program fails without committing, the add is written as an
     /// offline note (`notes::write`). When the add was sent and no answer
     /// came, no note is written: the task may be on the list.
+    ///
+    /// An add with a source key (the dashboard's form) has an operation id
+    /// derived from its source and key (`ops::add_op_id`), the same id its
+    /// offline note carries: the form's request sent again after the note
+    /// was filed, or before, is the same operation and gives one task.
     pub async fn add(&self, input: NewItem) -> Result<Added> {
         let input = check_new(input)?.input().clone();
-        let (op_id, args) = Self::with_op(&["add".to_owned()]);
+        let (op_id, args) =
+            Self::with_op_id(super::ops::add_op_id(&input.source, input.source_key.as_deref()), &["add".to_owned()]);
         let why = match self.send(&op_id, &args, &serde_json::to_string(&input)?).await {
             Call::Done(reply) => return Ok(Added::Filed(serde_json::from_value(reply.result)?)),
             Call::Refused { message, .. } => return Err(RefusedThere(message).into()),

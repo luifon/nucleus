@@ -216,8 +216,14 @@ async fn online_offline_and_back_with_the_real_program() {
     assert_eq!(filed["notes"][0]["outcome"], "filed", "{filed}");
     assert_eq!(filed["notes"][0]["ids"].as_array().unwrap().len(), 1);
     assert!(!homelab_notes.join(&name).exists());
-    // A second run finds no note.
+    // A second run finds no note; the same note arriving again adds nothing:
+    // its operation id is recorded.
     assert!(program(&config, &["note", "take", "--work", work_arg, "--settle-secs", "0"], "")["notes"].as_array().unwrap().is_empty());
+    std::fs::copy(&path, homelab_notes.join(&name)).unwrap();
+    program(&config, &["note", "take", "--work", work_arg, "--settle-secs", "0"], "");
+    std::fs::write(work.join("session/answer.json"), answer.to_string()).unwrap();
+    let again = program(&config, &["note", "apply", "--work", work_arg], "");
+    assert_eq!(again["notes"][0]["outcome"], "already_filed", "{again}");
     assert_eq!(titles(&config).iter().filter(|t| *t == "Offline task").count(), 1);
     // Syncthing carries the move back: the Mac shows no waiting note.
     std::fs::remove_file(&path).unwrap();

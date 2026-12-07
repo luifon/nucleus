@@ -90,12 +90,7 @@ where
         Some(op) => {
             check_id(op.id)?;
             let digest = digest(op.command, op.payload);
-            let stored: Option<(String, String)> =
-                sqlx::query_as("SELECT payload_sha256, result FROM operations WHERE op_id = ?")
-                    .bind(op.id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if let Some((stored_digest, result)) = stored {
+            if let Some((stored_digest, result)) = stored_in(&mut tx, op.id).await? {
                 if stored_digest != digest {
                     return Err(OperationReused(op.id.to_owned()).into());
                 }
@@ -110,21 +105,64 @@ where
     };
     let result = change(&mut tx).await?;
     if let (Some(op), Some(digest)) = (&op, digest) {
-        sqlx::query(
-            "INSERT INTO operations(op_id, command, payload_sha256, result, requested_at, recorded_at)
-             VALUES (?,?,?,?,?,?)",
-        )
-        .bind(op.id)
-        .bind(op.command)
-        .bind(digest)
-        .bind(result.to_string())
-        .bind(stamp(op.requested_at))
-        .bind(stamp(Utc::now()))
-        .execute(&mut *tx)
-        .await?;
+        record_in(&mut tx, op.id, op.command, &digest, &result, op.requested_at).await?;
     }
     tx.commit().await?;
     Ok(result)
+}
+
+/// The stored digest and result text of the operation `id`, read inside the
+/// caller's transaction.
+pub(crate) async fn stored_in(conn: &mut SqliteConnection, id: &str) -> Result<Option<(String, String)>> {
+    Ok(sqlx::query_as("SELECT payload_sha256, result FROM operations WHERE op_id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
+/// Record the applied operation `id` inside the caller's transaction. The
+/// filing of an offline note records the add that the note carries this
+/// way, with the digest the Mac computed for that add.
+pub(crate) async fn record_in(
+    conn: &mut SqliteConnection,
+    id: &str,
+    command: &str,
+    digest: &str,
+    result: &Value,
+    requested_at: DateTime<Utc>,
+) -> Result<()> {
+    check_id(id)?;
+    sqlx::query(
+        "INSERT INTO operations(op_id, command, payload_sha256, result, requested_at, recorded_at)
+         VALUES (?,?,?,?,?,?)",
+    )
+    .bind(id)
+    .bind(command)
+    .bind(digest)
+    .bind(result.to_string())
+    .bind(stamp(requested_at))
+    .bind(stamp(Utc::now()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The operation id of an add. An add with a source key (the dashboard's
+/// form sends one per form) gets an id derived from its source and key, so
+/// the same request sent again, also after it was written as an offline
+/// note and filed from it, is the same operation. Any other add gets a new
+/// id.
+pub fn add_op_id(source: &str, source_key: Option<&str>) -> String {
+    match source_key {
+        Some(key) => {
+            let digest: String = Sha256::digest(format!("{source}\0{key}").as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("add-{}", &digest[..40])
+        }
+        None => uuid::Uuid::new_v4().to_string(),
+    }
 }
 
 /// What the ledger knows about `id`, without writing: `{"op_id", "outcome":
