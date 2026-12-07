@@ -10,6 +10,91 @@ use std::process::Command;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_needs-me");
 
+#[tokio::test]
+async fn a_read_does_not_give_up_an_edit_still_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let task = program(&config, &["add"], &item_json("Pay bill"));
+    let path = dir.path().join("ssh-delayed-edit");
+    let started = dir.path().join("edit-started");
+    let release = dir.path().join("release-edit");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in *\"'edit'\"*)\n  touch '{}'\n  while ! test -f '{}'; do sleep .02; done;;\nesac\nNEEDS_ME_CONFIG='{}' exec sh -c \"$last\"\n",
+            started.display(), release.display(), config.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let client = remote(path.display().to_string(), &dir.path().join("sync"));
+    let args = ["edit".to_owned(), task["id"].as_str().unwrap().to_owned()];
+    let input = json!({"expected_updated_at": task["updated_at"], "status": "completed"}).to_string();
+    let mut edit = Box::pin(client.write(&args, &input));
+    tokio::select! {
+        outcome = &mut edit => panic!("the edit finished before release: {outcome:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ! started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }) => result.unwrap(),
+    }
+    let viewed = client.read(&Read::List { history: true }).await.unwrap();
+    std::fs::write(release, "").unwrap();
+    let outcome = edit.await;
+    assert_eq!(viewed.value["items"][0]["status"], "open");
+    assert_eq!(outcome.unwrap()["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_lost_reply_with_ssh_diagnostics_is_still_resolved_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let task = program(&config, &["add"], &item_json("Pay bill"));
+    let path = dir.path().join("ssh-channel-failure");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\nexport NEEDS_ME_CONFIG='{}'\ncase \"$last\" in *\"'edit'\"*)\n  sh -c \"$last\" > /dev/null || exit $?\n  echo 'channel 2: open failed: connect failed: Connection refused' >&2\n  echo 'Connection to homelab closed by remote host.' >&2\n  exit 255;;\nesac\nexec sh -c \"$last\"\n",
+            config.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let client = remote(path.display().to_string(), &dir.path().join("sync"));
+    let id = task["id"].as_str().unwrap();
+    let result = client
+        .write(
+            &["edit".to_owned(), id.to_owned()],
+            &json!({"expected_updated_at": task["updated_at"], "status": "completed"}).to_string(),
+        )
+        .await;
+    assert_eq!(program(&config, &["list", "--history"], "")["items"][0]["status"], "completed");
+    assert_eq!(result.unwrap()["status"], "completed");
+}
+
+#[test]
+fn a_restore_preserves_a_promise_that_a_delayed_edit_will_not_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let task = program(&config, &["add"], &item_json("Pay bill"));
+    let backup = program(&config, &["sync", "backup"], "");
+    let copy = backup["written"].as_str().unwrap();
+    let id = "delayed-completion";
+    assert_eq!(program(&config, &["op", "resolve", id], "")[0]["outcome"], "not_applied");
+    program(&config, &["restore", "--from", copy, "--confirm", copy], "");
+    let late = program(
+        &config,
+        &["--envelope", "--op-id", id, "edit", task["id"].as_str().unwrap()],
+        &json!({"expected_updated_at": task["updated_at"], "status": "completed"}).to_string(),
+    );
+    assert_eq!(late["refusal"], "given_up", "{late}");
+}
+
+fn item_json(title: &str) -> String {
+    serde_json::to_string(&item(title)).unwrap()
+}
+
 fn program(config: &Path, args: &[&str], stdin: &str) -> Value {
     use std::io::Write;
     let mut child = Command::new(PROGRAM)

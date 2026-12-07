@@ -32,6 +32,104 @@ async fn ledger(dir: &Path) -> sqlx::SqlitePool {
     db
 }
 
+#[tokio::test]
+async fn two_connections_replaying_the_same_edit_get_one_result_and_one_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = ledger(dir.path()).await;
+    let second = open_at(&dir.path().join("attention.db")).await.unwrap();
+    let task = super::add(&first, new_item("Pay bill", "Home")).await.unwrap();
+    let body = serde_json::json!({"expected_updated_at": task.updated_at, "status": "completed"});
+    let (a, b) = tokio::join!(
+        edit_op(&first, &task.id, body.clone(), Some("same-edit")),
+        edit_op(&second, &task.id, body, Some("same-edit")),
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(updates(&first, &task.id).await, 1);
+}
+
+#[tokio::test]
+async fn separately_queued_adds_with_the_same_fields_keep_both_operation_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let now = Utc::now();
+    let first = PendingAdd::new(new_item("Call the supplier", "Home"), now);
+    let second = PendingAdd::new(first.input.clone(), now + TimeDelta::minutes(1));
+    pending::keep(&sync, &first).unwrap();
+    pending::keep(&sync, &second).unwrap();
+    let pass = pending::apply_pass(&db, &sync, now + TimeDelta::minutes(2), &Settings::default()).await.unwrap();
+    assert_eq!(pass.applied.len(), 2);
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
+}
+
+#[test]
+fn a_fully_escaped_remote_key_in_broken_toml_does_not_select_local_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nucleus.toml"),
+        r#"["\u006ee\u0065ds_me"]
+mode = "remote"
+[broken
+"#,
+    )
+    .unwrap();
+    assert!(remote::load_section(dir.path()).is_err());
+}
+
+#[tokio::test]
+async fn a_truncated_backup_does_not_suppress_the_hourly_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let backups = dir.path().join("backups");
+    let now = at("2026-12-07T03:00:00Z");
+    let copy = backup::write_backup(&db, &backups, now).await.unwrap();
+    std::fs::OpenOptions::new().write(true).open(copy).unwrap().set_len(512).unwrap();
+    assert!(backup::due(&backups, now + TimeDelta::minutes(15), TimeDelta::hours(1)).unwrap());
+}
+
+#[tokio::test]
+async fn an_old_pending_payload_without_an_id_is_preserved_in_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let mut payload = serde_json::to_value(PendingAdd::new(new_item("Old queued task", "Home"), Utc::now())).unwrap();
+    let add: PendingAdd = serde_json::from_value(payload.clone()).unwrap();
+    payload.as_object_mut().unwrap().remove("change_id");
+    let name = add.file_name().unwrap();
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    std::fs::create_dir_all(sync.pending()).unwrap();
+    std::fs::write(sync.pending().join(&name), &bytes).unwrap();
+
+    let pass = pending::apply_pass(&db, &sync, Utc::now(), &Settings::default()).await.unwrap();
+    assert_eq!(pass.failed[0].0, name);
+    assert_eq!(std::fs::read(sync.failed().join(name)).unwrap(), bytes);
+    assert_eq!(pending::problems(&db, false).await.unwrap().len(), 1);
+    assert!(listing(&db, true).await.unwrap().items.is_empty());
+}
+
+#[tokio::test]
+async fn export_copies_uncheckpointed_rows_and_fences_a_preopened_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("attention.db");
+    let target = dir.path().join("export.db");
+    let db = ledger(dir.path()).await;
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&db).await.unwrap();
+    let mut reader = db.begin().await.unwrap();
+    let old: i64 = sqlx::query_scalar("SELECT count(*) FROM attention_items").fetch_one(&mut *reader).await.unwrap();
+    assert_eq!(old, 0);
+    let task = add_with(&db, new_item("Only in WAL", "Home"), Some("wal-add"), Utc::now()).await.unwrap();
+    let (busy, frames, copied): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)").fetch_one(&db).await.unwrap();
+    assert_eq!(busy, 0);
+    assert!(frames > copied, "the reader must pin uncheckpointed data");
+    let exported = super::handover::export(&source, &target, Some("test move")).await.unwrap();
+    assert_eq!(exported.lock, "EXCLUSIVE");
+    assert!(super::add(&db, new_item("After move", "Home")).await.unwrap_err().is::<super::handover::HandedOver>());
+    reader.rollback().await.unwrap();
+    let moved = open_at(&target).await.unwrap();
+    assert_eq!(listing(&moved, true).await.unwrap().items[0].id, task.id);
+    assert_eq!(super::ops::resolve(&moved, &["wal-add".into()], false).await.unwrap()[0].outcome, "applied");
+}
+
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
