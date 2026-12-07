@@ -260,7 +260,10 @@ pub async fn note(db: &mut SqliteConnection, calendars: &[String], day: NaiveDat
 }
 
 pub async fn add(db: &SqlitePool, calendar: &str, day: NaiveDate, name: &str) -> Result<()> {
-    add_in(&mut *db.acquire().await?, calendar, day, name).await
+    let mut tx = super::begin_write(db).await?;
+    add_in(&mut tx, calendar, day, name).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// [`add`] inside the caller's transaction.
@@ -280,7 +283,10 @@ pub(crate) async fn add_in(db: &mut SqliteConnection, calendar: &str, day: Naive
 }
 
 pub async fn remove(db: &SqlitePool, calendar: &str, day: NaiveDate, name: &str) -> Result<bool> {
-    remove_in(&mut *db.acquire().await?, calendar, day, name).await
+    let mut tx = super::begin_write(db).await?;
+    let removed = remove_in(&mut tx, calendar, day, name).await?;
+    tx.commit().await?;
+    Ok(removed)
 }
 
 /// [`remove`] inside the caller's transaction.

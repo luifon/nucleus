@@ -472,39 +472,49 @@ fn stamp(time: DateTime<Utc>) -> String {
 
 /// The first time the homelab saw the file `name`, recorded on first sight.
 async fn first_seen(db: &SqlitePool, name: &str, now: DateTime<Utc>) -> Result<(DateTime<Utc>, bool)> {
+    let mut tx = super::begin_write(db).await?;
     sqlx::query("INSERT OR IGNORE INTO pending_seen(name, first_seen_at) VALUES (?, ?)")
         .bind(name)
         .bind(stamp(now))
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     let (at, reported): (String, i64) =
         sqlx::query_as("SELECT first_seen_at, reported FROM pending_seen WHERE name = ?")
             .bind(name)
-            .fetch_one(db)
+            .fetch_one(&mut *tx)
             .await?;
+    tx.commit().await?;
     Ok((DateTime::parse_from_rfc3339(&at)?.to_utc(), reported != 0))
 }
 
+/// Run one statement of the pass's own records (`pending_seen`,
+/// `problems`) as a write of the ledger (`super::begin_write`). Returns the
+/// number of changed rows.
+async fn write_record<'q>(db: &SqlitePool, query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>) -> Result<u64> {
+    let mut tx = super::begin_write(db).await?;
+    let changed = query.execute(&mut *tx).await?.rows_affected();
+    tx.commit().await?;
+    Ok(changed)
+}
+
 async fn seen_done(db: &SqlitePool, name: &str) {
-    if let Err(e) = sqlx::query("DELETE FROM pending_seen WHERE name = ?").bind(name).execute(db).await {
-        tracing::warn!(file = name, err = %e, "clearing the first-seen time of a pending file");
+    if let Err(e) = write_record(db, sqlx::query("DELETE FROM pending_seen WHERE name = ?").bind(name)).await {
+        tracing::warn!(file = name, err = %format!("{e:#}"), "clearing the first-seen time of a pending file");
     }
 }
 
 /// Record a problem for the agents, once per kind and subject. Returns
 /// whether it is new.
 pub async fn record_problem(db: &SqlitePool, kind: &str, subject: &str, detail: Value, now: DateTime<Utc>) -> Result<bool> {
-    let done = sqlx::query(
+    let query = sqlx::query(
         "INSERT OR IGNORE INTO problems(id, kind, subject, detail, recorded_at) VALUES (?,?,?,?,?)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(kind)
     .bind(subject)
     .bind(detail.to_string())
-    .bind(stamp(now))
-    .execute(db)
-    .await?;
-    Ok(done.rows_affected() == 1)
+    .bind(stamp(now));
+    Ok(write_record(db, query).await? == 1)
 }
 
 #[derive(Serialize, Debug)]
@@ -535,12 +545,10 @@ pub async fn problems(db: &SqlitePool, all: bool) -> Result<Vec<Problem>> {
 
 /// Mark a problem as reported to the operator.
 pub async fn ack(db: &SqlitePool, id: &str, now: DateTime<Utc>) -> Result<bool> {
-    let done = sqlx::query("UPDATE problems SET reported_at = ? WHERE id = ? AND reported_at IS NULL")
+    let query = sqlx::query("UPDATE problems SET reported_at = ? WHERE id = ? AND reported_at IS NULL")
         .bind(stamp(now))
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(done.rows_affected() == 1)
+        .bind(id);
+    Ok(write_record(db, query).await? == 1)
 }
 
 /// The longest file name the program writes into `failed/`, reason file
@@ -691,7 +699,7 @@ async fn report_wait(
     if record_problem(db, "pending-waiting", name, detail, now).await? {
         report.problems += 1;
     }
-    sqlx::query("UPDATE pending_seen SET reported = 1 WHERE name = ?").bind(name).execute(db).await?;
+    write_record(db, sqlx::query("UPDATE pending_seen SET reported = 1 WHERE name = ?").bind(name)).await?;
     Ok(())
 }
 

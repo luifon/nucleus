@@ -295,7 +295,7 @@ pub(crate) async fn list_in(db: &mut SqliteConnection) -> Result<Vec<Series>> {
 }
 
 pub async fn add(db: &SqlitePool, input: NewSeries, now: DateTime<Utc>, zone: Tz) -> Result<Series> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = super::begin_write(db).await?;
     let series = add_in(&mut tx, input, now, zone).await?;
     tx.commit().await?;
     Ok(series)
@@ -361,7 +361,7 @@ pub async fn edit(
     now: DateTime<Utc>,
     zone: Tz,
 ) -> Result<Series> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = super::begin_write(db).await?;
     let series = edit_in(&mut tx, id, input, fields, now, zone).await?;
     tx.commit().await?;
     Ok(series)
@@ -557,8 +557,7 @@ async fn materialize_one(db: &SqlitePool, id: &str, today: NaiveDate, zone: Tz) 
     let mut filed = Vec::new();
     {
         let stamp = timestamp();
-        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        super::handover::refuse_if_handed_over(&mut tx).await?;
+        let mut tx = super::begin_write(db).await?;
         let series = fetch(&mut tx, id).await?;
         let (Some(rule), true) = (&series.rrule, series.active) else {
             return Ok(filed);
@@ -600,7 +599,7 @@ async fn materialize_one(db: &SqlitePool, id: &str, today: NaiveDate, zone: Tz) 
 /// `slot` is the local day of the fire's scheduled time, so a retried
 /// fire of the same slot files nothing new.
 pub async fn reminder_fired(db: &SqlitePool, reminder_id: i64, slot: NaiveDate) -> Result<Vec<Item>> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = super::begin_write(db).await?;
     let filed = reminder_fired_in(&mut tx, reminder_id, slot).await?;
     tx.commit().await?;
     Ok(filed)

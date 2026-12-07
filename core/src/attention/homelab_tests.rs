@@ -1000,7 +1000,7 @@ async fn a_handed_over_list_refuses_every_later_change_and_the_copy_is_equal() {
     let source = dir.path().join("attention.db");
     let target = dir.path().join("moved.db");
     // A writer that holds the lock stops the export.
-    let mut writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let blocked = super::handover::export(&source, &target, Some("test")).await;
     assert!(format!("{:#}", blocked.unwrap_err()).contains("a writer is still running"));
     assert!(!target.exists());
@@ -1017,6 +1017,15 @@ async fn a_handed_over_list_refuses_every_later_change_and_the_copy_is_equal() {
     let error = edit_op(&db, &task.id, fields, Some("after")).await.unwrap_err();
     assert!(error.is::<super::handover::HandedOver>(), "{error:#}");
     assert!(add_with(&db, new_item("After", "Home"), None, Utc::now()).await.unwrap_err().is::<super::handover::HandedOver>());
+    // Also the pool-level writes of the dashboard and reminders in local
+    // mode, and the job's own records.
+    let fields = serde_json::json!({"expected_updated_at": task.updated_at, "title": "After"});
+    let edited = super::edit(&db, &task.id, super::Edit::parse(&fields).unwrap(), &fields, "dashboard").await;
+    assert!(edited.unwrap_err().is::<super::handover::HandedOver>());
+    assert!(add_category(&db, "Later").await.unwrap_err().is::<super::handover::HandedOver>());
+    let recorded = pending::record_problem(&db, "failed-file", "x", serde_json::json!({}), Utc::now()).await;
+    assert!(recorded.unwrap_err().is::<super::handover::HandedOver>());
+    assert_eq!(listing(&db, false).await.unwrap().items[0].title, "Before the move");
     // The local open refuses it; the copy opens.
     assert!(open_at(&source).await.unwrap_err().is::<super::handover::HandedOver>());
     let copy = open_at(&target).await.unwrap();

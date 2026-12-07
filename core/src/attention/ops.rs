@@ -104,8 +104,7 @@ pub(crate) async fn run<F>(db: &SqlitePool, op: Option<Op<'_>>, change: F) -> Re
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<Value>,
 {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    super::handover::refuse_if_handed_over(&mut tx).await?;
+    let mut tx = super::begin_write(db).await?;
     let digest = match &op {
         Some(op) => {
             check_id(op.id)?;
@@ -168,10 +167,7 @@ pub async fn resolve(db: &SqlitePool, ids: &[String], give_up: bool) -> Result<V
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut conn = if give_up { db.begin_with("BEGIN IMMEDIATE").await? } else { db.begin().await? };
-    if give_up {
-        super::handover::refuse_if_handed_over(&mut conn).await?;
-    }
+    let mut conn = if give_up { super::begin_write(db).await? } else { db.begin().await? };
     let mut out = Vec::new();
     for id in ids {
         check_id(id)?;

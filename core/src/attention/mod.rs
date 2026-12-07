@@ -638,8 +638,18 @@ fn date(value: Option<&str>) -> Result<Option<String>> {
         .transpose()
 }
 
-pub async fn add_category(db: &SqlitePool, name: &str) -> Result<()> {
+/// Begin a write transaction (`BEGIN IMMEDIATE`) and refuse it when the
+/// ledger was handed over (`handover`). Every write of the ledger starts
+/// here, so a process that opened the file before a hand-over cannot write
+/// after it.
+pub(crate) async fn begin_write(db: &SqlitePool) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    handover::refuse_if_handed_over(&mut tx).await?;
+    Ok(tx)
+}
+
+pub async fn add_category(db: &SqlitePool, name: &str) -> Result<()> {
+    let mut tx = begin_write(db).await?;
     add_category_in(&mut tx, name).await?;
     tx.commit().await?;
     Ok(())
@@ -992,7 +1002,7 @@ pub async fn edit(
     fields: &Value,
     actor: &str,
 ) -> Result<Item> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_write(db).await?;
     let item = edit_in(&mut tx, id, input, fields, actor).await?;
     tx.commit().await?;
     Ok(item)
@@ -1170,7 +1180,7 @@ fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_write(db).await?;
     let value = import_in(&mut tx, input).await?;
     tx.commit().await?;
     Ok(value)
