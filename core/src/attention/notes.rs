@@ -6,44 +6,42 @@
 //! Obsidian or by `nucleus needs-me add` on the Mac while the homelab is not
 //! reachable ([`write`]).
 //!
-//! On the homelab the filing job files them in three steps:
+//! On the homelab the filing job files them. Its first step for each note
+//! is to take it ([`take`]): one rename moves the note out of the vault into
+//! a folder of its own under `notes-taken/` next to the database (outside
+//! the vault, not synced). The job chooses that folder's name, the take id
+//! (`<UTC time>-<8 hex digits>`). From then on nothing else writes the
+//! note, so every later step reads the same bytes:
 //!
-//! 1. [`take`]: the program copies every waiting note into the job's
-//!    session folder as `note-<n>.md` and records the SHA-256 of the bytes it
-//!    copied in a manifest. A note larger than [`MAX_NOTE_BYTES`] or with a
-//!    name longer than [`MAX_NAME_BYTES`] is not copied (a problem record;
-//!    the note stays).
-//! 2. One temporary Claude session reads only those copies and writes one
-//!    answer file: per note, its tasks or the reason it cannot be read as a
-//!    task. It runs no command and cannot write anywhere else.
-//! 3. [`apply`]: the program checks the answer against a strict schema and
-//!    files each note with [`file`]: only when the note in the vault still
-//!    has the recorded SHA-256, otherwise the note waits for the next run.
+//! 1. the session reads a copy of the taken note and proposes its tasks or
+//!    the reason it cannot be read as a task, in one answer file;
+//! 2. [`apply`] checks the answer and adds the tasks in one transaction,
+//!    each with the source [`SOURCE`] and the key `<take id>#<position>`;
+//! 3. the job writes the archived note into the vault's `filed/<YYYY-MM>/`
+//!    folder as a new file (never replacing one) and deletes the taken note.
 //!
-//! A task filed from a note has the source [`SOURCE`] and the source key
-//! `<note file name>#<position>`. While the note is in the folder these
-//! keys are active: a run that stopped after adding, followed by an edit of
-//! the note, adds only the positions not yet on the list. The move to
-//! `filed/<YYYY-MM>/` renames the note to a hidden name, checks its bytes
-//! again, writes the filed copy with the task ids, then retires the keys
-//! (`<name>#<position>@<tag>`) and deletes the hidden file. A later note with
-//! the same name is a new note. [`take`] first finishes a move that was
-//! interrupted ([`recover`]).
+//! A run that stops at any point leaves the taken note; the next run
+//! continues from it: with its keys on the list it only writes the archive
+//! (found again by the take id it carries, so a second run writes no second
+//! archive) and deletes the taken note; without them the note goes to the
+//! session again. A note edited or written again in the vault after it was
+//! taken is a new note for a later run.
 //!
-//! A note written by the Mac carries the add's operation id and the digest
-//! of the add in its frontmatter. Filing uses that id as the add's operation
-//! id: the same add sent online after the connection returns (the
-//! dashboard's form repeats its request) is the same operation and gives one
-//! task, whichever arrives first.
+//! A note written by the Mac carries in its file name the operation id of
+//! the add it holds (`<title> (op <id>).md`), and the Mac creates it only
+//! under that name, so the same add written twice is one note. When the
+//! same add reached the list online before its note is filed, the filing
+//! adds nothing for that note and records why. The name never makes the
+//! filing attach a note to an existing task or record an operation.
 //!
 //! The notes are the only offline input. Nothing else is kept on the Mac:
 //! no queue, no record of an unanswered change.
 use super::files::{self, read_bounded};
-use super::{add_in, ops, problems, NewItem, Refused};
+use super::{add_in, problems, NewItem, Refused};
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::BTreeMap;
@@ -67,13 +65,13 @@ pub const NOTES_LABEL: &str = "offline notes, not yet on the list";
 /// the filing job leaves it for a later run.
 pub const SETTLE: Duration = Duration::from_secs(120);
 
-/// The largest note the filing job reads. A larger note is never read in
-/// full: it gets a problem record and stays in the folder.
+/// The largest note the filing job reads. A larger note in the notes folder
+/// is not taken: it gets a problem record and stays there.
 pub const MAX_NOTE_BYTES: u64 = 64 * 1024;
 
-/// The longest note name the filing job files, in bytes. The hidden name of
-/// the move adds 8 bytes and a numbered filed copy 3, so every name the job
-/// makes stays within Linux's 255-byte limit.
+/// The longest note name the filing job takes, in bytes. A numbered
+/// archive name adds at most 3 bytes, so every name the job makes stays
+/// within Linux's 255-byte limit.
 pub const MAX_NAME_BYTES: usize = 240;
 
 /// The longest name of a note the Mac writes, in bytes.
@@ -88,8 +86,18 @@ const MAX_URL_BYTES: usize = 2000;
 const MAX_ANSWER_BYTES: u64 = 512 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The end of the hidden name a note has while it is moved.
-const MOVING: &str = ".filing";
+/// The folder of taken notes, next to the database.
+pub const TAKEN_DIR: &str = "notes-taken";
+
+/// The filing lock, next to the database: the filing job's script holds it
+/// for a whole run, `note file` and `restore` take it.
+pub const LOCK_FILE: &str = "notes-taken.lock";
+
+/// The line of an archived note that names its take id.
+const TAKE_MARK: &str = "needs-me-take:";
+
+/// The part of a note name written by the Mac before the operation id.
+const OP_OPEN: &str = " (op ";
 
 /// The session folder inside the job's working folder, and its parts.
 pub const SESSION_DIR: &str = "session";
@@ -97,10 +105,9 @@ pub const COPIES_DIR: &str = "notes";
 pub const ANSWER_FILE: &str = "answer.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
 
-/// The note changed after it was read, or is gone: it is not filed in this
-/// run.
+/// The note changed after it was read, or is gone: it is not filed now.
 #[derive(Debug, thiserror::Error)]
-#[error("the note {0} changed after it was read, or it is gone; it is not filed in this run")]
+#[error("the note {0} changed after it was read, or it is gone; it is not filed now")]
 pub struct NoteChanged(pub String);
 
 /// The filing session's answer cannot be used; nothing of it was filed.
@@ -302,62 +309,32 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The operation an offline note written by the Mac carries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteOp {
-    pub op_id: String,
-    /// The digest of the add (`ops::digest("add", add_payload(input))`).
-    pub add_sha256: String,
+/// An operation id that a note name can carry: 1 to 100 letters, digits
+/// and `-` (the Mac's ids are a UUID or `add-` and 40 hex digits).
+fn is_name_op_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-impl NoteOp {
-    /// The operation of the add `input` written as a note.
-    pub fn for_add(input: &NewItem) -> Self {
-        Self {
-            op_id: ops::add_op_id(&input.source, input.source_key.as_deref()),
-            add_sha256: ops::digest("add", &super::add_payload(input)),
-        }
-    }
+/// The part of a note name that carries the operation id `op_id`.
+fn op_mark(op_id: &str) -> String {
+    format!("{OP_OPEN}{op_id})")
 }
 
-/// The value of `key` in the note's frontmatter (`key: value` lines between
-/// a first line `---` and the next `---`).
-fn frontmatter<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut lines = text.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    for line in lines {
-        if line.trim() == "---" {
-            return None;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim() == key {
-                return Some(value.trim());
-            }
-        }
-    }
-    None
-}
-
-/// The operation in a note's frontmatter: both `op_id` and `add_sha256`,
-/// well formed. A note without them (a note written by hand) has none.
-pub fn note_op(bytes: &[u8]) -> Option<NoteOp> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let op_id = frontmatter(text, "op_id")?;
-    let add_sha256 = frontmatter(text, "add_sha256")?;
-    let hex = add_sha256.len() == 64 && add_sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    (ops::check_id(op_id).is_ok() && hex).then(|| NoteOp { op_id: op_id.to_owned(), add_sha256: add_sha256.to_owned() })
+/// The operation id a note's file name carries: a name that ends with
+/// ` (op <id>).md` (an archived note may have a number after it).
+pub fn op_in_name(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".md")?;
+    let (_, rest) = stem.rsplit_once(OP_OPEN)?;
+    let id = rest.split_once(')').map(|(id, _)| id)?;
+    is_name_op_id(id).then_some(id)
 }
 
 /// The text of a note for `input`, written by the Mac.
-pub fn render(input: &NewItem, op: &NoteOp, now: DateTime<Utc>, zone: chrono_tz::Tz) -> String {
+pub fn render(input: &NewItem, now: DateTime<Utc>, zone: chrono_tz::Tz) -> String {
     let local = now.with_timezone(&zone);
     let mut text = format!(
-        "---\ncreated: {}\nsource: needs-me-offline\nop_id: {}\nadd_sha256: {}\n---\n# {}\n\n- Category: {}\n",
+        "---\ncreated: {}\nsource: needs-me-offline\n---\n# {}\n\n- Category: {}\n",
         local.format("%Y-%m-%d"),
-        op.op_id,
-        op.add_sha256,
         one_line(&input.title),
         one_line(&input.category)
     );
@@ -385,63 +362,89 @@ pub fn render(input: &NewItem, op: &NoteOp, now: DateTime<Utc>, zone: chrono_tz:
     text
 }
 
-/// The part of a note's file name that identifies an add with a source key
-/// (` k` and 12 hex digits of the digest of its source and key).
-fn key_mark(input: &NewItem) -> Option<String> {
-    input.source_key.as_ref().map(|key| {
-        let digest = sha256(format!("{}\0{key}", input.source).as_bytes());
-        format!(" k{}", &digest[..12])
-    })
-}
-
-/// Mac: write one note for `input` into `dir` and return its path. The
-/// folder's parent must exist (a mistyped vault path is an error, not a new
-/// folder). The note never replaces a file. Its name has at most
-/// [`MAX_WRITTEN_NAME_BYTES`] bytes. Its frontmatter carries the add's
-/// operation ([`NoteOp::for_add`]).
-///
-/// An add with a source key (the dashboard's form sends one per form) whose
-/// note is still waiting in `dir` returns that note when the note carries
-/// the same operation and add; a waiting note of the same request with
-/// another add is a refusal. Two requests that both miss the waiting note
-/// write two notes with the same operation: filing adds one task for them.
-pub fn write(dir: &Path, input: &NewItem, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<PathBuf> {
-    let parent = dir.parent().context("the notes folder has no parent folder")?;
-    ensure!(parent.is_dir(), "the folder {} does not exist; check notes_dir in [needs_me]", parent.display());
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let op = NoteOp::for_add(input);
-    let mark = key_mark(input).unwrap_or_default();
-    if !mark.is_empty() {
-        let suffix = format!("{mark}.md");
-        for found in scan(dir)?.into_iter().filter(|n| n.kind == Kind::Note && n.name.ends_with(&suffix)) {
-            let Ok(Some(bytes)) = read_bounded(&found.path, MAX_NOTE_BYTES) else { continue };
-            match note_op(&bytes) {
-                Some(waiting) if waiting == op => return Ok(found.path),
-                Some(waiting) if waiting.op_id == op.op_id => {
-                    return Err(Refused(format!(
-                        "the note {} from the same request holds a different task; it waits for the homelab. Change that note instead",
-                        found.name
-                    ))
-                    .into());
-                }
-                _ => {}
+/// The note of the operation `op_id` in the notes folder `dir` or in its
+/// `filed/<YYYY-MM>/` folders, if one exists: a regular file whose name
+/// carries the operation id. Reads names only.
+pub fn find_written(dir: &Path, op_id: &str) -> Result<Option<PathBuf>> {
+    let mark = op_mark(op_id);
+    let mut folders = vec![dir.to_owned()];
+    match std::fs::read_dir(dir.join(FILED)) {
+        Ok(months) => {
+            let mut months: Vec<PathBuf> = months
+                .filter_map(|m| m.ok())
+                .filter(|m| m.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|m| m.path())
+                .collect();
+            months.sort();
+            folders.extend(months);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.join(FILED).display())),
+    }
+    for folder in folders {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", folder.display())),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if name.contains(&mark) && entry.file_type().is_ok_and(|t| t.is_file()) {
+                return Ok(Some(entry.path()));
             }
         }
     }
-    let date = now.with_timezone(&zone).format("%Y-%m-%d %H%M%S").to_string();
-    // The date, a space, the title part, the mark, " 99" and ".md".
-    let budget = MAX_WRITTEN_NAME_BYTES.saturating_sub(date.len() + 1 + mark.len() + 3 + 3);
-    let base = format!("{date} {}{mark}", name_part(&input.title, budget));
-    let text = render(input, &op, now, zone);
-    for n in 1..100 {
-        let name = if n == 1 { format!("{base}.md") } else { format!("{base} {n}.md") };
-        match files::write_new(dir, &name, text.as_bytes(), 0o600) {
-            Ok(path) => return Ok(path),
-            Err(e) if is_exists(&e) => continue,
-            Err(e) => return Err(e),
+    Ok(None)
+}
+
+/// The name of the note the Mac writes for `input` with the operation id
+/// `op_id`: the title part, then ` (op <id>).md`, at most
+/// [`MAX_WRITTEN_NAME_BYTES`] bytes.
+pub fn written_name(input: &NewItem, op_id: &str) -> String {
+    let mark = op_mark(op_id);
+    let budget = MAX_WRITTEN_NAME_BYTES.saturating_sub(mark.len() + 3);
+    format!("{}{mark}.md", name_part(&input.title, budget))
+}
+
+/// Mac: write one note for `input` into `dir` with a new operation id of
+/// the add (`ops::add_op_id`); see [`write_for`].
+pub fn write(dir: &Path, input: &NewItem, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<PathBuf> {
+    write_for(dir, input, &super::ops::add_op_id(&input.source, input.source_key.as_deref()), now, zone)
+}
+
+/// Mac: write one note for the add `input` with the operation id `op_id`
+/// into `dir` and return its path. The folder's parent must exist (a
+/// mistyped vault path is an error, not a new folder).
+///
+/// The note's name carries the operation id ([`written_name`]) and is
+/// created only when no file has it (never replacing a file). When a note
+/// of this operation exists already, in the folder or filed, that note is
+/// returned when it has the same name, and the add is refused when it has
+/// another name (the same request with another title).
+pub fn write_for(dir: &Path, input: &NewItem, op_id: &str, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<PathBuf> {
+    ensure!(is_name_op_id(op_id), "the operation id {op_id:?} cannot be written into a note name");
+    let parent = dir.parent().context("the notes folder has no parent folder")?;
+    ensure!(parent.is_dir(), "the folder {} does not exist; check notes_dir in [needs_me]", parent.display());
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = written_name(input, op_id);
+    if let Some(existing) = find_written(dir, op_id)? {
+        let existing_name = existing.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let stem = name.strip_suffix(".md").unwrap_or(&name);
+        if existing_name == name || existing_name.strip_prefix(stem).is_some_and(|rest| rest.ends_with(".md")) {
+            return Ok(existing);
         }
+        return Err(Refused(format!(
+            "the note {existing_name} of the same request holds a different task; change that note instead"
+        ))
+        .into());
     }
-    bail!("no free note name for {base} in {}", dir.display())
+    match files::write_new(dir, &name, render(input, now, zone).as_bytes(), 0o600) {
+        Ok(path) => Ok(path),
+        // Another writer of the same operation created it meanwhile.
+        Err(e) if is_exists(&e) => Ok(dir.join(&name)),
+        Err(e) => Err(e),
+    }
 }
 
 fn is_exists(e: &anyhow::Error) -> bool {
@@ -479,7 +482,7 @@ pub struct WaitingNote {
     pub file: String,
     pub path: String,
     pub modified: String,
-    /// The SHA-256 of the bytes read now.
+    /// The SHA-256 of the bytes read now (for `note file` by hand).
     pub sha256: String,
     pub bytes: u64,
 }
@@ -491,38 +494,28 @@ pub struct Waiting {
     pub folder: String,
     /// The list's categories; a note's task uses one of them.
     pub categories: Vec<String>,
-    /// Notes to file now, by name.
+    /// Notes the next run takes, by name.
     pub notes: Vec<WaitingNote>,
-    /// Notes changed in the last [`SETTLE`]; filed by a later run.
+    /// Notes changed in the last [`SETTLE`]; taken by a later run.
     pub settling: usize,
-    /// Notes whose current text already has a problem record; they wait
-    /// for the operator, and a change of their text makes them waiting
-    /// again.
-    pub with_problem: Vec<String>,
     /// Conflict copies; never filed.
     pub conflict_copies: Vec<String>,
-    /// Notes larger than [`MAX_NOTE_BYTES`]; never read in full or filed.
-    #[serde(default)]
+    /// Notes larger than [`MAX_NOTE_BYTES`]; never taken.
     pub too_large: Vec<String>,
-    /// Notes whose name is longer than [`MAX_NAME_BYTES`]; never filed.
-    #[serde(default)]
+    /// Notes whose name is longer than [`MAX_NAME_BYTES`]; never taken.
     pub name_too_long: Vec<String>,
-    /// Notes that could not be read (with the reason); the others are
-    /// listed as usual.
-    #[serde(default)]
+    /// Notes that could not be read (with the reason); not taken.
     pub unreadable: Vec<String>,
-}
-
-/// The problem subject of a note's text.
-fn problem_subject(name: &str, sha256: &str) -> String {
-    format!("{name} {}", &sha256[..16])
+    /// Notes taken by an earlier run and not finished yet
+    /// (`<take id>/<name>`); the next run finishes them.
+    pub taken: Vec<String>,
 }
 
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The SHA-256 of `bytes`, as notes record it.
+/// The SHA-256 of `bytes`, as `note waiting` reports it.
 pub fn digest_of(bytes: &[u8]) -> String {
     sha256(bytes)
 }
@@ -531,14 +524,36 @@ async fn categories(db: &SqlitePool) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar("SELECT name FROM categories ORDER BY name COLLATE NOCASE").fetch_all(db).await?)
 }
 
-/// The notes to file now, with the bytes read: every note in `dir` not
-/// changed in the last `settle`, not larger than [`MAX_NOTE_BYTES`], with a
-/// name of at most [`MAX_NAME_BYTES`], and without a problem record for its
-/// current text. A note that cannot be read is listed apart and does not
-/// stop the others.
-async fn waiting_read(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Duration) -> Result<(Waiting, Vec<Vec<u8>>)> {
+/// The folder of taken notes of the database at `db_path`.
+pub fn taken_root_for(db_path: &Path) -> PathBuf {
+    db_path.parent().unwrap_or(Path::new(".")).join(TAKEN_DIR)
+}
+
+/// The filing lock of the database at `db_path`.
+pub fn lock_path_for(db_path: &Path) -> PathBuf {
+    db_path.parent().unwrap_or(Path::new(".")).join(LOCK_FILE)
+}
+
+/// The file of the database `db` is open on.
+async fn db_file(db: &SqlitePool) -> Result<PathBuf> {
+    let file: String = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'").fetch_one(db).await?;
+    ensure!(!file.is_empty(), "the list has no file; notes cannot be taken");
+    Ok(PathBuf::from(file))
+}
+
+/// The folder of taken notes of `db`, made private when missing.
+async fn taken_root(db: &SqlitePool) -> Result<PathBuf> {
+    let root = taken_root_for(&db_file(db).await?);
+    files::private_dir(&root)?;
+    Ok(root)
+}
+
+/// The notes the next run takes: every note in `dir` not changed in the
+/// last `settle`, not larger than [`MAX_NOTE_BYTES`], with a name of at most
+/// [`MAX_NAME_BYTES`] and readable now. A note that cannot be read is listed
+/// apart and does not stop the others. Reads only.
+async fn waiting_read(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Duration) -> Result<Waiting> {
     let mut out = Waiting { folder: dir.display().to_string(), categories: categories(db).await?, ..Default::default() };
-    let mut contents = Vec::new();
     for found in scan(dir)? {
         match found.kind {
             Kind::ConflictCopy => out.conflict_copies.push(found.name),
@@ -564,35 +579,28 @@ async fn waiting_read(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Dura
                         continue;
                     }
                 };
-                let digest = sha256(&bytes);
-                let recorded: Option<String> =
-                    sqlx::query_scalar("SELECT id FROM problems WHERE kind = 'note' AND subject = ?")
-                        .bind(problem_subject(&found.name, &digest))
-                        .fetch_optional(db)
-                        .await?;
-                if recorded.is_some() {
-                    out.with_problem.push(found.name);
-                    continue;
-                }
                 out.notes.push(WaitingNote {
                     path: found.path.display().to_string(),
                     modified: stamp(found.modified.into()),
-                    sha256: digest,
+                    sha256: sha256(&bytes),
                     bytes: bytes.len() as u64,
                     file: found.name,
                 });
-                contents.push(bytes);
             }
             Kind::Note => out.settling += 1,
             Kind::Other => {}
         }
     }
-    Ok((out, contents))
+    Ok(out)
 }
 
-/// The notes to file now (see `waiting_read`). Reads only.
+/// The notes to file now and the notes taken and not finished (see
+/// `waiting_read`). Reads only.
 pub async fn waiting(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Duration) -> Result<Waiting> {
-    Ok(waiting_read(db, dir, now, settle).await?.0)
+    let mut out = waiting_read(db, dir, now, settle).await?;
+    let root = taken_root_for(&db_file(db).await?);
+    out.taken = taken_list(&root, false)?.into_iter().map(|t| format!("{}/{}", t.take_id, t.file)).collect();
+    Ok(out)
 }
 
 /// Check that `name` names a note directly in `dir` that the job may file,
@@ -605,18 +613,6 @@ fn note_path(dir: &Path, name: &str) -> Result<PathBuf> {
         return Err(Refused(format!("the note name {name:?} is longer than {MAX_NAME_BYTES} bytes")).into());
     }
     Ok(dir.join(name))
-}
-
-/// The bytes of the note at `path` when they have the SHA-256 `expected`,
-/// else [`NoteChanged`].
-fn read_expected(path: &Path, name: &str, expected: &str) -> Result<Vec<u8>> {
-    match read_bounded(path, MAX_NOTE_BYTES) {
-        Ok(Some(bytes)) if sha256(&bytes) == expected => Ok(bytes),
-        Ok(_) => Err(NoteChanged(name.into()).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NoteChanged(name.into()).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Refused(format!("{name}: {e}")).into()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
 }
 
 /// Levenshtein distance between two strings, by characters.
@@ -677,7 +673,7 @@ fn check_text(value: Option<&str>, field: &str, max: usize) -> Result<()> {
 pub fn prepare(categories: &[String], items: Vec<NoteItem>) -> Result<Vec<NewItem>> {
     ensure!(
         !items.is_empty(),
-        Refused("a note gives at least one task; a note without one gets a problem record".into())
+        Refused("a note gives at least one task; a note without one is answered with cannot_file".into())
     );
     ensure!(items.len() <= MAX_ITEMS, Refused(format!("a note gives at most {MAX_ITEMS} tasks, not {}", items.len())));
     ensure!(!categories.is_empty(), Refused("the list has no categories; add one first".into()));
@@ -726,200 +722,220 @@ pub fn prepare(categories: &[String], items: Vec<NoteItem>) -> Result<Vec<NewIte
     Ok(out)
 }
 
-/// The active source keys of the note `name`: position → (task id, the
-/// SHA-256 of the note text the task was filed from).
-async fn active_keys(conn: &mut SqliteConnection, name: &str) -> Result<BTreeMap<usize, (String, Option<String>)>> {
-    let prefix = format!("{name}#");
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT a.id, a.source_key,
-                (SELECT json_extract(e.detail, '$.note.sha256') FROM attention_events e
-                  WHERE e.item_id = a.id AND e.event_type = 'created' ORDER BY e.occurred_at, e.id LIMIT 1)
-           FROM attention_items a
-          WHERE a.source = ? AND substr(a.source_key, 1, length(?)) = ?",
+// ── taking a note ─────────────────────────────────────────────────────────
+
+/// One taken note: `<root>/<take id>/<file>`.
+#[derive(Debug, Clone)]
+pub struct TakenFile {
+    pub take_id: String,
+    /// The note's name in the notes folder when it was taken.
+    pub file: String,
+    pub path: PathBuf,
+}
+
+impl TakenFile {
+    fn folder(&self) -> &Path {
+        self.path.parent().expect("a taken note is in its take folder")
+    }
+}
+
+fn new_take_id(now: DateTime<Utc>) -> String {
+    format!("{}-{}", now.format("%Y%m%dT%H%M%SZ"), &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+/// The time a take id was made, from its first part.
+fn take_time(take_id: &str) -> Option<DateTime<Utc>> {
+    let (time, rest) = take_id.split_once('-')?;
+    let hex = rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    let time = NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%SZ").ok()?;
+    hex.then(|| time.and_utc())
+}
+
+fn same_file_system(a: &Path, b: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(a).with_context(|| format!("reading {}", a.display()))?.dev()
+        == std::fs::metadata(b).with_context(|| format!("reading {}", b.display()))?.dev())
+}
+
+/// Take the note `dir/name`: make the folder `root/<take id>` and move the
+/// note into it. On the same file system this is one rename; otherwise the
+/// note is copied, the copy synced and compared with the note, and only
+/// then the note deleted (a note that changed meanwhile is left in place
+/// and nothing is taken). `Ok(None)` when the note is gone or changed.
+/// `force_copy` selects the copy for tests.
+pub(crate) fn take_note(dir: &Path, root: &Path, name: &str, now: DateTime<Utc>, force_copy: bool) -> Result<Option<TakenFile>> {
+    let source = note_path(dir, name)?;
+    let take_id = new_take_id(now);
+    let folder = root.join(&take_id);
+    std::fs::create_dir(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    files::give_mode(&folder, 0o700)?;
+    files::sync_dir(root)?;
+    let target = folder.join(name);
+    let abandon = |folder: &Path| {
+        let _ = std::fs::remove_dir(folder);
+        let _ = files::sync_dir(root);
+    };
+    if !force_copy && same_file_system(dir, root)? {
+        match std::fs::rename(&source, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                abandon(&folder);
+                return Ok(None);
+            }
+            Err(e) => {
+                abandon(&folder);
+                return Err(e).with_context(|| format!("taking {}", source.display()));
+            }
+        }
+        files::sync_dir(&folder)?;
+        files::sync_dir(dir)?;
+    } else {
+        let bytes = match read_bounded(&source, MAX_NOTE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                abandon(&folder);
+                return Ok(None);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                abandon(&folder);
+                return Ok(None);
+            }
+            Err(e) => {
+                abandon(&folder);
+                return Err(e).with_context(|| format!("reading {}", source.display()));
+            }
+        };
+        files::write_new(&folder, name, &bytes, 0o600)?;
+        let copied = read_bounded(&target, MAX_NOTE_BYTES).ok().flatten();
+        let still = read_bounded(&source, MAX_NOTE_BYTES).ok().flatten();
+        if copied.as_deref() != Some(&bytes[..]) || still.as_deref() != Some(&bytes[..]) {
+            let _ = std::fs::remove_file(&target);
+            abandon(&folder);
+            return Ok(None);
+        }
+        std::fs::remove_file(&source).with_context(|| format!("deleting {}", source.display()))?;
+        files::sync_dir(dir)?;
+    }
+    Ok(Some(TakenFile { take_id, file: name.to_owned(), path: target }))
+}
+
+/// The taken notes in `root`, by take id. With `tidy`, a take folder
+/// without a note (a run stopped between making it and moving the note in)
+/// is deleted.
+fn taken_list(root: &Path, tidy: bool) -> Result<Vec<TakenFile>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", root.display())),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(take_id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if take_time(&take_id).is_none() || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let mut names: Vec<String> = std::fs::read_dir(entry.path())?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        match names.first() {
+            Some(file) => found.push(TakenFile { path: entry.path().join(file), file: file.clone(), take_id }),
+            None if tidy => {
+                std::fs::remove_dir(entry.path()).with_context(|| format!("deleting {}", entry.path().display()))?;
+            }
+            None => {}
+        }
+    }
+    found.sort_by(|a, b| a.take_id.cmp(&b.take_id));
+    Ok(found)
+}
+
+/// Delete a finished taken note and its take folder.
+fn remove_taken(taken: &TakenFile) -> Result<()> {
+    std::fs::remove_file(&taken.path).with_context(|| format!("deleting {}", taken.path.display()))?;
+    std::fs::remove_dir(taken.folder()).with_context(|| format!("deleting {}", taken.folder().display()))?;
+    if let Some(root) = taken.folder().parent() {
+        files::sync_dir(root)?;
+    }
+    Ok(())
+}
+
+// ── filing a taken note ───────────────────────────────────────────────────
+
+fn key(take_id: &str, position: usize) -> String {
+    format!("{take_id}#{position}")
+}
+
+/// The ids of the tasks filed from the taken note `take_id`, by position.
+async fn filed_ids(conn: &mut SqliteConnection, take_id: &str) -> Result<Vec<String>> {
+    let prefix = format!("{take_id}#");
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, source_key FROM attention_items WHERE source = ? AND substr(source_key, 1, length(?)) = ?",
     )
     .bind(SOURCE)
     .bind(&prefix)
     .bind(&prefix)
     .fetch_all(&mut *conn)
     .await?;
-    let mut found = BTreeMap::new();
-    for (id, key, note_sha) in rows {
-        let rest = &key[prefix.len()..];
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(position) = rest.parse::<usize>() {
-                found.insert(position, (id, note_sha));
-            }
+    let mut by_position: BTreeMap<usize, String> = BTreeMap::new();
+    for (id, key) in rows {
+        if let Ok(position) = key[prefix.len()..].parse::<usize>() {
+            by_position.insert(position, id);
         }
     }
-    Ok(found)
+    Ok(by_position.into_values().collect())
 }
 
-/// Every note name with active source keys.
-async fn active_notes(conn: &mut SqliteConnection) -> Result<Vec<String>> {
-    let keys: Vec<String> =
-        sqlx::query_scalar("SELECT source_key FROM attention_items WHERE source = ? AND source_key IS NOT NULL")
-            .bind(SOURCE)
-            .fetch_all(&mut *conn)
-            .await?;
-    let mut names: Vec<String> = keys
-        .into_iter()
-        .filter_map(|key| {
-            let (name, rest) = key.rsplit_once('#')?;
-            (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then(|| name.to_owned())
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    Ok(names)
+/// What the filing transaction did.
+enum Committed {
+    /// The tasks, in the note's order; `earlier` when an earlier run added
+    /// them.
+    Filed { ids: Vec<String>, earlier: bool },
+    /// The note's name carries the id of an add already on the list.
+    Skipped { op_id: String },
 }
 
-/// Retire the active keys of the note `name`: `<name>#<position>@<tag>`.
-async fn retire(db: &SqlitePool, name: &str, tag: &str) -> Result<usize> {
+/// Add the tasks of a taken note in one transaction, keyed
+/// `<take id>#<position>`. Nothing is added when the take id has tasks
+/// already (an earlier run committed them), or when the note's original
+/// name carries the id of an add the operations table holds.
+async fn commit(db: &SqlitePool, taken: &TakenFile, items: Vec<NewItem>) -> Result<Committed> {
     let mut tx = super::begin_write(db).await?;
-    let active = active_keys(&mut tx, name).await?;
-    for (position, (id, _)) in &active {
-        sqlx::query("UPDATE attention_items SET source_key = ? WHERE id = ?")
-            .bind(format!("{name}#{position}@{tag}"))
-            .bind(id)
-            .execute(&mut *tx)
+    let existing = filed_ids(&mut tx, &taken.take_id).await?;
+    if !existing.is_empty() {
+        tx.commit().await?;
+        return Ok(Committed::Filed { ids: existing, earlier: true });
+    }
+    if let Some(op_id) = op_in_name(&taken.file) {
+        let command: Option<String> = sqlx::query_scalar("SELECT command FROM operations WHERE op_id = ?")
+            .bind(op_id)
+            .fetch_optional(&mut *tx)
             .await?;
+        if command.as_deref() == Some("add") {
+            tx.commit().await?;
+            return Ok(Committed::Skipped { op_id: op_id.to_owned() });
+        }
+    }
+    ensure!(!items.is_empty(), "the taken note {} has no tasks to add", taken.take_id);
+    let mut ids = Vec::new();
+    for (index, mut input) in items.into_iter().enumerate() {
+        input.source = SOURCE.into();
+        input.source_key = Some(key(&taken.take_id, index + 1));
+        let item = add_in(&mut tx, input, None).await?;
+        sqlx::query(
+            "UPDATE attention_events SET detail = json_set(detail, '$.note', json(?))
+              WHERE item_id = ? AND event_type = 'created'",
+        )
+        .bind(json!({"file": taken.file, "take": taken.take_id}).to_string())
+        .bind(&item.id)
+        .execute(&mut *tx)
+        .await?;
+        ids.push(item.id);
     }
     tx.commit().await?;
-    Ok(active.len())
-}
-
-fn retire_tag(now: DateTime<Utc>) -> String {
-    format!("filed-{}-{}", now.format("%Y%m%dT%H%M%SZ"), &uuid::Uuid::new_v4().simple().to_string()[..8])
-}
-
-/// Add one task of a note with the key `<name>#<position>`, and record in
-/// its creation event which note text it came from.
-async fn add_keyed(
-    conn: &mut SqliteConnection,
-    mut input: NewItem,
-    name: &str,
-    position: usize,
-    note_sha: &str,
-    op_id: Option<&str>,
-) -> Result<super::Item> {
-    input.source = SOURCE.into();
-    input.source_key = Some(format!("{name}#{position}"));
-    let item = add_in(&mut *conn, input, op_id).await?;
-    sqlx::query(
-        "UPDATE attention_events SET detail = json_set(detail, '$.note', json(?))
-          WHERE item_id = ? AND event_type = 'created'",
-    )
-    .bind(json!({"file": name, "sha256": note_sha}).to_string())
-    .bind(&item.id)
-    .execute(&mut *conn)
-    .await?;
-    Ok(item)
-}
-
-/// What filing a note did.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Filed {
-    pub note: String,
-    /// The task ids, in the note's order.
-    pub ids: Vec<String>,
-    /// True when nothing was added now: an earlier run added the tasks of
-    /// this text and stopped before the move, or the note's operation was
-    /// already applied (its add arrived online first).
-    pub already_filed: bool,
-    /// The note's new path.
-    pub moved_to: String,
-}
-
-/// Homelab: file the note `name` of `dir` whose bytes had the SHA-256
-/// `sha256` when the tasks `items` were read from them. Nothing is filed
-/// when the note now has other bytes or is gone ([`NoteChanged`]).
-///
-/// - A note with an operation ([`note_op`]) gives one task, added with that
-///   operation id and recorded as that add. When the operation is already
-///   recorded (the same add arrived online first, or an earlier run filed
-///   it), nothing is added and its task is the note's task.
-/// - Otherwise each task is added with the key `<name>#<position>`. A
-///   position whose key is active already keeps its task. When every
-///   active key came from these same bytes, nothing is added at all.
-///
-/// Then the note moves to `filed/<YYYY-MM>/` with the task ids appended.
-pub async fn file(
-    db: &SqlitePool,
-    dir: &Path,
-    name: &str,
-    sha256: &str,
-    items: Vec<NoteItem>,
-    now: DateTime<Utc>,
-    zone: chrono_tz::Tz,
-) -> Result<Filed> {
-    let path = note_path(dir, name)?;
-    let prepared = prepare(&categories(db).await?, items)?;
-    file_prepared(db, dir, name, &path, sha256, prepared, now, zone).await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn file_prepared(
-    db: &SqlitePool,
-    dir: &Path,
-    name: &str,
-    path: &Path,
-    expected: &str,
-    items: Vec<NewItem>,
-    now: DateTime<Utc>,
-    zone: chrono_tz::Tz,
-) -> Result<Filed> {
-    let bytes = read_expected(path, name, expected)?;
-    let op = note_op(&bytes);
-    let mut tx = super::begin_write(db).await?;
-    let active = active_keys(&mut tx, name).await?;
-    let (ids, already_filed) = if let Some(op) = &op {
-        match ops::stored_in(&mut tx, &op.op_id).await? {
-            Some((digest, result)) if digest == op.add_sha256 => {
-                let result: Value = serde_json::from_str(&result).context("reading the stored result of the operation")?;
-                let id = result.get("id").and_then(Value::as_str).context("the stored add has no task id")?;
-                (vec![id.to_owned()], true)
-            }
-            Some(_) => {
-                return Err(ops::OperationReused(op.op_id.clone()).into());
-            }
-            None => match active.get(&1) {
-                Some((id, _)) => (vec![id.clone()], true),
-                None => {
-                    ensure!(
-                        items.len() == 1,
-                        Refused(format!("a note written by needs-me add holds one task; the answer gave {}", items.len()))
-                    );
-                    let input = items.into_iter().next().expect("one task");
-                    let item = add_keyed(&mut tx, input, name, 1, expected, Some(&op.op_id)).await?;
-                    ops::record_in(&mut tx, &op.op_id, "add", &op.add_sha256, &json!(item), now).await?;
-                    (vec![item.id], false)
-                }
-            },
-        }
-    } else if !active.is_empty() && active.values().all(|(_, from)| from.as_deref() == Some(expected)) {
-        (active.values().map(|(id, _)| id.clone()).collect(), true)
-    } else {
-        let mut ids = Vec::new();
-        let mut added = false;
-        let count = items.len();
-        for (index, input) in items.into_iter().enumerate() {
-            let position = index + 1;
-            match active.get(&position) {
-                Some((id, _)) => ids.push(id.clone()),
-                None => {
-                    ids.push(add_keyed(&mut tx, input, name, position, expected, None).await?.id);
-                    added = true;
-                }
-            }
-        }
-        // Tasks filed from an earlier text of the note at later positions
-        // stay on the list and are named with the note.
-        ids.extend(active.range(count + 1..).map(|(_, (id, _))| id.clone()));
-        (ids, !added)
-    };
-    tx.commit().await?;
-    let moved_to = move_filed(db, dir, name, path, &bytes, expected, &ids, now, zone).await?;
-    Ok(Filed { note: name.into(), ids, already_filed, moved_to: moved_to.display().to_string() })
+    Ok(Committed::Filed { ids, earlier: false })
 }
 
 /// `dir/name` as a real folder (created when missing; a link or a file
@@ -936,181 +952,255 @@ fn real_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The folder `filed/<YYYY-MM>/` of `now`.
-fn filed_dir(dir: &Path, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<PathBuf> {
+/// Whether the last 8 KiB of the regular file `path` hold the line `line`.
+fn tail_has_line(path: &Path, line: &str) -> Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = options.open(path) else { return Ok(false) };
+    if !file.metadata()?.file_type().is_file() {
+        return Ok(false);
+    }
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).lines().any(|l| l == line))
+}
+
+/// Write the archived note of `taken` into `dir/filed/<YYYY-MM>/` (the
+/// month of the take) as a new file: the taken note's bytes, then `footer`
+/// and the line `needs-me-take: <take id>`. Created under the note's name,
+/// or `<stem> <n>.md` when that name exists; never replacing a file. When
+/// a file of these names already ends with this take's line (an earlier run
+/// wrote it and stopped before deleting the taken note), that file is the
+/// archive and nothing is written.
+fn archive(dir: &Path, taken: &TakenFile, footer: &str, zone: chrono_tz::Tz) -> Result<PathBuf> {
+    let time = take_time(&taken.take_id).context("the take id has no time")?;
     let filed = real_dir(dir, FILED)?;
-    real_dir(&filed, &now.with_timezone(&zone).format("%Y-%m").to_string())
-}
-
-fn moving_name(name: &str) -> String {
-    format!(".{name}{MOVING}")
-}
-
-/// Write the filed copy of a note: its bytes and the ids, as a new file in
-/// `month` (never replacing one).
-fn write_filed_copy(month: &Path, name: &str, bytes: &[u8], ids: &[String], now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<PathBuf> {
-    let local = now.with_timezone(&zone);
-    let mut text = bytes.to_vec();
-    if !text.ends_with(b"\n") {
-        text.push(b'\n');
-    }
-    text.extend_from_slice(
-        format!("\n---\nFiled on the needs-me list on {} as: {}\n", local.format("%Y-%m-%d %H:%M %:z"), ids.join(", "))
-            .as_bytes(),
-    );
-    let stem = name.strip_suffix(".md").unwrap_or(name);
+    let month = real_dir(&filed, &time.with_timezone(&zone).format("%Y-%m").to_string())?;
+    let mark = format!("{TAKE_MARK} {}", taken.take_id);
+    let meta = std::fs::symlink_metadata(&taken.path).with_context(|| format!("reading {}", taken.path.display()))?;
+    ensure!(meta.file_type().is_file(), "{} is not a regular file", taken.path.display());
+    let stem = taken.file.strip_suffix(".md").unwrap_or(&taken.file);
     for n in 1..100 {
-        let candidate = if n == 1 { name.to_owned() } else { format!("{stem} {n}.md") };
-        match files::write_new(month, &candidate, &text, 0o600) {
-            Ok(target) => return Ok(target),
-            Err(e) if is_exists(&e) => continue,
-            Err(e) => return Err(e),
+        let name = if n == 1 { taken.file.clone() } else { format!("{stem} {n}.md") };
+        let target = month.join(&name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) if tail_has_line(&target, &mark)? => return Ok(target),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", target.display())),
         }
-    }
-    bail!("no free name for {name} in {}", month.display())
-}
-
-/// Give a moved note back its place: its name when that is free, else a
-/// new name, so a file that arrived meanwhile is never replaced.
-fn put_back(dir: &Path, name: &str, moving: &Path) -> Result<PathBuf> {
-    let stem = name.strip_suffix(".md").unwrap_or(name);
-    for n in 0..100 {
-        let candidate = match n {
-            0 => name.to_owned(),
-            1 => format!("{stem} (changed while filed).md"),
-            n => format!("{stem} (changed while filed) {n}.md"),
-        };
-        let target = dir.join(&candidate);
-        match std::fs::hard_link(moving, &target) {
+        let temp = month.join(format!(".needs-me-archive-{}-{n}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        let written = (|| {
+            use std::io::Write;
+            std::fs::copy(&taken.path, &temp).with_context(|| format!("copying {}", taken.path.display()))?;
+            files::give_mode(&temp, 0o600)?;
+            let ends_with_newline = {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::File::open(&temp)?;
+                let len = file.metadata()?.len();
+                let mut last = [0u8; 1];
+                len == 0 || {
+                    file.seek(SeekFrom::Start(len - 1))?;
+                    file.read_exact(&mut last)?;
+                    last[0] == b'\n'
+                }
+            };
+            let mut file = std::fs::OpenOptions::new().append(true).open(&temp)?;
+            let mut text = String::new();
+            if !ends_with_newline {
+                text.push('\n');
+            }
+            text.push_str(&format!("\n---\n{footer}\n{mark}\n"));
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        let linked = std::fs::hard_link(&temp, &target);
+        let _ = std::fs::remove_file(&temp);
+        match linked {
             Ok(()) => {
-                std::fs::remove_file(moving).with_context(|| format!("deleting {}", moving.display()))?;
-                files::sync_dir(dir)?;
+                files::sync_dir(&month)?;
                 return Ok(target);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("putting back {}", target.display())),
+            Err(e) => return Err(e).with_context(|| format!("naming {}", target.display())),
         }
     }
-    bail!("no free name to put back {name} in {}", dir.display())
+    bail!("no free name for {} in {}", taken.file, month.display())
 }
 
-/// Move a filed note: rename it to its hidden name, check that the renamed
-/// file still has the bytes that were filed (else give it back its place
-/// and stop), write the filed copy with the ids, retire the note's keys and
-/// delete the hidden file. An interruption is finished by [`recover`].
-#[allow(clippy::too_many_arguments)]
-async fn move_filed(
+fn local_time(taken: &TakenFile, zone: chrono_tz::Tz) -> String {
+    take_time(&taken.take_id)
+        .map(|t| t.with_timezone(&zone).format("%Y-%m-%d %H:%M %:z").to_string())
+        .unwrap_or_default()
+}
+
+/// What happened to one taken note.
+#[derive(Debug)]
+pub(crate) enum Done {
+    Filed { ids: Vec<String>, earlier: bool, archived: PathBuf },
+    Skipped { archived: PathBuf },
+    NotFiled { archived: PathBuf },
+}
+
+/// How a taken note is to be filed.
+pub(crate) enum Plan {
+    Items(Vec<NewItem>),
+    CannotFile(String),
+}
+
+/// Record a problem of the taken note `taken` (once per take id and kind).
+async fn record_problem(db: &SqlitePool, taken: &TakenFile, kind: &str, reason: &str, archived: Option<&Path>, now: DateTime<Utc>) -> Result<()> {
+    let mut detail = json!({"file": taken.file, "take": taken.take_id, "reason": reason});
+    if let Some(path) = archived {
+        detail["archived"] = json!(path.display().to_string());
+    }
+    problems::record(db, "note", &format!("{} {kind}", taken.take_id), detail, now).await?;
+    Ok(())
+}
+
+/// File the taken note `taken` by `plan`, write its archive into the
+/// notes folder `dir` and delete it. Each step can run again after a stop
+/// (see the module text).
+pub(crate) async fn file_taken(db: &SqlitePool, dir: &Path, taken: &TakenFile, plan: Plan, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<Done> {
+    let done = match plan {
+        Plan::Items(items) => match commit(db, taken, items).await? {
+            Committed::Filed { ids, earlier } => {
+                let footer = format!("Taken on {} and filed on the needs-me list as: {}", local_time(taken, zone), ids.join(", "));
+                let archived = archive(dir, taken, &footer, zone)?;
+                Done::Filed { ids, earlier, archived }
+            }
+            Committed::Skipped { op_id } => {
+                let reason = format!(
+                    "The add with the operation id {op_id} in this note's name was already made online; its task was not added again."
+                );
+                let archived = archive(dir, taken, &format!("Not filed on the needs-me list. {reason}"), zone)?;
+                record_problem(db, taken, "skipped", &reason, Some(&archived), now).await?;
+                Done::Skipped { archived }
+            }
+        },
+        Plan::CannotFile(reason) => {
+            let archived = archive(dir, taken, &format!("Not filed on the needs-me list: {reason}"), zone)?;
+            record_problem(db, taken, "not-filed", &reason, Some(&archived), now).await?;
+            Done::NotFiled { archived }
+        }
+    };
+    remove_taken(taken)?;
+    Ok(done)
+}
+
+/// Finish a taken note whose tasks an earlier run committed: write the
+/// archive (or find it) and delete the note.
+async fn finish_committed(db: &SqlitePool, dir: &Path, taken: &TakenFile, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<Done> {
+    file_taken(db, dir, taken, Plan::Items(Vec::new()), now, zone).await
+}
+
+/// What filing a note by hand did.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Filed {
+    pub note: String,
+    /// `filed`, `already_filed` or `skipped`.
+    pub outcome: String,
+    /// The task ids, in the note's order.
+    pub ids: Vec<String>,
+    /// True when nothing was added now.
+    pub already_filed: bool,
+    /// The archived note.
+    pub moved_to: String,
+}
+
+fn as_filed(note: &str, done: Done) -> Filed {
+    match done {
+        Done::Filed { ids, earlier, archived } => Filed {
+            note: note.into(),
+            outcome: if earlier { "already_filed" } else { "filed" }.into(),
+            ids,
+            already_filed: earlier,
+            moved_to: archived.display().to_string(),
+        },
+        Done::Skipped { archived, .. } => Filed {
+            note: note.into(),
+            outcome: "skipped".into(),
+            ids: Vec::new(),
+            already_filed: true,
+            moved_to: archived.display().to_string(),
+        },
+        Done::NotFiled { archived } => Filed {
+            note: note.into(),
+            outcome: "not_filed".into(),
+            ids: Vec::new(),
+            already_filed: false,
+            moved_to: archived.display().to_string(),
+        },
+    }
+}
+
+/// Homelab, by hand: file the note `name` of `dir` with the tasks `items`,
+/// read from the note's bytes with the SHA-256 `sha256`. Refused while the
+/// filing job or a restore holds the filing lock. The tasks are checked
+/// first; then the note must still have those bytes ([`NoteChanged`]
+/// otherwise; it stays). It is taken like the job takes it; when the taken
+/// bytes differ (it was replaced in the moment between the check and the
+/// take), nothing is filed and the filing job files the taken note in its
+/// next run.
+pub async fn file(
     db: &SqlitePool,
     dir: &Path,
     name: &str,
-    path: &Path,
-    bytes: &[u8],
-    expected: &str,
-    ids: &[String],
+    sha256: &str,
+    items: Vec<NoteItem>,
     now: DateTime<Utc>,
     zone: chrono_tz::Tz,
-) -> Result<PathBuf> {
-    let month = filed_dir(dir, now, zone)?;
-    let moving = dir.join(moving_name(name));
-    ensure!(
-        std::fs::symlink_metadata(&moving).is_err(),
-        "{} exists: an earlier move did not finish; the next run of the filing job finishes it",
-        moving.display()
-    );
-    std::fs::rename(path, &moving).with_context(|| format!("moving {}", path.display()))?;
-    match read_bounded(&moving, MAX_NOTE_BYTES) {
-        Ok(Some(now_bytes)) if sha256(&now_bytes) == expected => {}
-        _ => {
-            put_back(dir, name, &moving)?;
-            return Err(NoteChanged(name.into()).into());
-        }
-    }
-    let target = write_filed_copy(&month, name, bytes, ids, now, zone)?;
-    retire(db, name, &retire_tag(now)).await?;
-    std::fs::remove_file(&moving).with_context(|| format!("deleting {}", moving.display()))?;
-    files::sync_dir(dir)?;
-    Ok(target)
-}
-
-/// Finish what an interrupted run left: a note in its hidden name (moved,
-/// not finished) gets its filed copy when its keys are still active, its
-/// keys are retired and the hidden file is deleted; the active keys of a
-/// note that is no longer in the folder are retired, so a later note with
-/// that name is a new note. Returns the names it finished.
-pub async fn recover(db: &SqlitePool, dir: &Path, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<Vec<String>> {
-    let mut finished = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(finished),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-    };
-    let mut moving = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(file) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        let Some(name) = file.strip_prefix('.').and_then(|n| n.strip_suffix(MOVING)) else { continue };
-        if classify(OsStr::new(name)) != Kind::Note {
-            continue;
-        }
-        if std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_file()) {
-            moving.push((name.to_owned(), entry.path()));
-        }
-    }
-    for (name, path) in moving {
-        let active: Vec<String> = {
-            let mut conn = db.acquire().await?;
-            active_keys(&mut conn, &name).await?.into_values().map(|(id, _)| id).collect()
-        };
-        if !active.is_empty() {
-            let bytes = read_bounded(&path, MAX_NOTE_BYTES)
-                .with_context(|| format!("reading {}", path.display()))?
-                .with_context(|| format!("{} is larger than {MAX_NOTE_BYTES} bytes", path.display()))?;
-            write_filed_copy(&filed_dir(dir, now, zone)?, &name, &bytes, &active, now, zone)?;
-            retire(db, &name, &retire_tag(now)).await?;
-        }
-        std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
-        files::sync_dir(dir)?;
-        finished.push(name);
-    }
-    let names = {
-        let mut conn = db.acquire().await?;
-        active_notes(&mut conn).await?
-    };
-    for name in names {
-        if std::fs::symlink_metadata(dir.join(&name)).is_err() && retire(db, &name, &format!("gone-{}", retire_tag(now))).await? > 0 {
-            finished.push(name);
-        }
-    }
-    Ok(finished)
-}
-
-/// Homelab: record that the note `name` cannot be read as tasks, when it
-/// still has the SHA-256 `sha256` that was read. The note stays where it
-/// is, and [`waiting`] leaves it out until its text changes. One record
-/// per note text. Returns whether the record is new.
-pub async fn problem(db: &SqlitePool, dir: &Path, name: &str, sha256: &str, reason: &str, now: DateTime<Utc>) -> Result<bool> {
+) -> Result<Filed> {
     let path = note_path(dir, name)?;
-    check_text(Some(reason), "reason", MAX_REASON_BYTES)?;
-    read_expected(&path, name, sha256)?;
-    problems::record(
-        db,
-        "note",
-        &problem_subject(name, sha256),
-        json!({"file": name, "reason": reason, "sha256": sha256}),
-        now,
-    )
-    .await
+    let prepared = prepare(&categories(db).await?, items)?;
+    let db_path = db_file(db).await?;
+    let Some(_lock) = files::try_lock(&lock_path_for(&db_path))? else {
+        return Err(Refused("the filing job or a restore is running; file the note when it has ended".into()).into());
+    };
+    match read_bounded(&path, MAX_NOTE_BYTES) {
+        Ok(Some(bytes)) if self::sha256(&bytes) == sha256 => {}
+        Ok(_) => return Err(NoteChanged(name.into()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NoteChanged(name.into()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(Refused(format!("{name}: {e}")).into()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+    let root = taken_root(db).await?;
+    let taken = take_note(dir, &root, name, now, false)?.ok_or_else(|| NoteChanged(name.into()))?;
+    match read_bounded(&taken.path, MAX_NOTE_BYTES) {
+        Ok(Some(bytes)) if self::sha256(&bytes) == sha256 => {}
+        _ => {
+            return Err(anyhow::Error::from(NoteChanged(name.into()))
+                .context(format!("the note was replaced while it was taken; the filing job files it in its next run ({})", taken.take_id)));
+        }
+    }
+    let done = file_taken(db, dir, &taken, Plan::Items(prepared), now, zone).await?;
+    Ok(as_filed(name, done))
 }
 
-/// One note copied for the filing session.
+// ── the job: take, the session's answer, apply ────────────────────────────
+
+/// One taken note copied for the filing session.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TakenNote {
     /// The copy's name in the session's notes folder (`note-<n>.md`).
     pub copy: String,
-    /// The note's name in the notes folder.
+    /// The take id: the taken note is `notes-taken/<take>/<file>`.
+    pub take: String,
+    /// The note's name in the notes folder when it was taken.
     pub file: String,
-    /// The SHA-256 of the copied bytes.
-    pub sha256: String,
     pub bytes: u64,
 }
 
@@ -1125,22 +1215,58 @@ pub struct Taken {
     /// The session's folder; it holds the copies and receives the answer.
     pub session: String,
     pub categories: Vec<String>,
+    /// The taken notes the session reads now.
     pub notes: Vec<TakenNote>,
     pub settling: usize,
-    pub with_problem: Vec<String>,
     pub conflict_copies: Vec<String>,
     pub too_large: Vec<String>,
     pub name_too_long: Vec<String>,
+    /// Notes in the notes folder, and taken notes, that could not be read.
     pub unreadable: Vec<String>,
-    /// Notes whose interrupted move was finished first.
-    pub recovered: Vec<String>,
+    /// Taken notes finished without a session: their tasks were committed
+    /// by an earlier run, or the note was larger than [`MAX_NOTE_BYTES`].
+    pub finished: Vec<String>,
 }
 
-/// Homelab: finish interrupted moves ([`recover`]), then copy every waiting
-/// note into `<work>/session/notes/note-<n>.md` and write the manifest
-/// `<work>/manifest.json` with each note's SHA-256. A note too large or
-/// with too long a name gets a problem record (once) and is not copied.
-/// Earlier copies and an earlier answer are deleted first.
+/// Read a taken note for the session. A note larger than
+/// [`MAX_NOTE_BYTES`] is finished as not filed; a note that cannot be read
+/// stays taken with a problem record (once).
+async fn read_taken(
+    db: &SqlitePool,
+    dir: &Path,
+    taken: TakenFile,
+    now: DateTime<Utc>,
+    zone: chrono_tz::Tz,
+    finished: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
+) -> Result<Option<(TakenFile, Vec<u8>)>> {
+    match read_bounded(&taken.path, MAX_NOTE_BYTES) {
+        Ok(Some(bytes)) => Ok(Some((taken, bytes))),
+        Ok(None) => {
+            file_taken(db, dir, &taken, Plan::CannotFile(too_large_text()), now, zone).await?;
+            finished.push(taken.file);
+            Ok(None)
+        }
+        Err(e) => {
+            let reason = format!("The taken note {} cannot be read ({e}); it is kept for the operator.", taken.path.display());
+            record_problem(db, &taken, "unreadable", &reason, None, now).await?;
+            unreadable.push(format!("{}/{}: {e}", taken.take_id, taken.file));
+            Ok(None)
+        }
+    }
+}
+
+/// Homelab: the filing job's first step, run under the filing lock.
+///
+/// 1. Each note an earlier run took is continued: with tasks committed, its
+///    archive is written and it is deleted; otherwise it goes to the
+///    session again.
+/// 2. Each waiting note of `dir` is taken ([`take_note`]); a note too large
+///    or with too long a name gets a problem record (once) and stays.
+/// 3. Every taken note to read is copied to
+///    `<work>/session/notes/note-<n>.md`, and `<work>/manifest.json` names
+///    the take of each copy. Earlier copies and an earlier answer are
+///    deleted first.
 pub async fn take(
     db: &SqlitePool,
     dir: &Path,
@@ -1150,17 +1276,33 @@ pub async fn take(
     zone: chrono_tz::Tz,
 ) -> Result<Taken> {
     ensure!(std::fs::symlink_metadata(work).is_ok_and(|m| m.file_type().is_dir()), "{} is not a folder", work.display());
-    let recovered = recover(db, dir, now, zone).await?;
-    let (waiting, contents) = waiting_read(db, dir, now.into(), settle).await?;
+    let root = taken_root(db).await?;
+    let mut finished = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut to_read: Vec<(TakenFile, Vec<u8>)> = Vec::new();
+    for taken in taken_list(&root, true)? {
+        let committed = {
+            let mut conn = db.acquire().await?;
+            !filed_ids(&mut conn, &taken.take_id).await?.is_empty()
+        };
+        if committed {
+            finish_committed(db, dir, &taken, now, zone).await?;
+            finished.push(taken.file);
+        } else if let Some(pair) = read_taken(db, dir, taken, now, zone, &mut finished, &mut unreadable).await? {
+            to_read.push(pair);
+        }
+    }
+    let waiting = waiting_read(db, dir, now.into(), settle).await?;
+    for note in &waiting.notes {
+        if let Some(taken) = take_note(dir, &root, &note.file, now, false)? {
+            if let Some(pair) = read_taken(db, dir, taken, now, zone, &mut finished, &mut unreadable).await? {
+                to_read.push(pair);
+            }
+        }
+    }
     for name in &waiting.too_large {
-        problems::record(
-            db,
-            "note",
-            &format!("{name} too large"),
-            json!({"file": name, "reason": too_large_text()}),
-            now,
-        )
-        .await?;
+        problems::record(db, "note", &format!("{name} too large"), json!({"file": name, "reason": too_large_text()}), now)
+            .await?;
     }
     for name in &waiting.name_too_long {
         problems::record(db, "note", &format!("{name} name too long"), json!({"file": name, "reason": long_name_text()}), now)
@@ -1180,11 +1322,12 @@ pub async fn take(
         Err(e) => return Err(e).context("deleting the earlier answer"),
     }
     let mut notes = Vec::new();
-    for (index, (note, bytes)) in waiting.notes.iter().zip(&contents).enumerate() {
+    for (index, (taken, bytes)) in to_read.iter().enumerate() {
         let copy = format!("note-{}.md", index + 1);
         files::write_new(&copies, &copy, bytes, 0o600)?;
-        notes.push(TakenNote { copy, file: note.file.clone(), sha256: note.sha256.clone(), bytes: note.bytes });
+        notes.push(TakenNote { copy, take: taken.take_id.clone(), file: taken.file.clone(), bytes: bytes.len() as u64 });
     }
+    unreadable.extend(waiting.unreadable);
     let taken = Taken {
         taken_at: stamp(now),
         today: now.with_timezone(&zone).format("%Y-%m-%d").to_string(),
@@ -1193,12 +1336,11 @@ pub async fn take(
         categories: waiting.categories,
         notes,
         settling: waiting.settling,
-        with_problem: waiting.with_problem,
         conflict_copies: waiting.conflict_copies,
         too_large: waiting.too_large,
         name_too_long: waiting.name_too_long,
-        unreadable: waiting.unreadable,
-        recovered,
+        unreadable,
+        finished,
     };
     let manifest = work.join(MANIFEST_FILE);
     let temp = work.join(format!(".{MANIFEST_FILE}.tmp"));
@@ -1232,9 +1374,11 @@ struct AnswerNote {
 pub struct AppliedNote {
     pub copy: String,
     pub file: String,
-    /// `filed`, `already_filed`, `changed` (the note changed or is gone; it
-    /// waits for the next run), `problem` (a new problem record),
-    /// `problem_known` or `failed`.
+    pub take: String,
+    /// `filed`, `already_filed` (an earlier run added the tasks),
+    /// `skipped` (its add was already made online), `not_filed` (the
+    /// session could not read it as tasks; a problem record), `gone` (no
+    /// taken note under this take any more) or `failed`.
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<String>,
@@ -1248,21 +1392,17 @@ pub struct AppliedNote {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Applied {
     pub notes: Vec<AppliedNote>,
-    /// Notes whose filing failed; they stay for the next run.
+    /// Notes whose filing failed; they stay taken for the next run.
     pub failed: usize,
 }
 
-enum Plan {
-    Items(Vec<NewItem>),
-    Problem(String),
-}
-
-/// Homelab: read the session's answer `<work>/session/answer.json`, check
-/// it against the manifest and the schema, then file each note. The whole
-/// answer is checked before anything is filed: an answer that is missing,
-/// too large, not the schema, does not name every copied note exactly once,
-/// or has a task that fails its checks is [`AnswerInvalid`] and nothing is
-/// filed. A note that changed since it was copied is not filed in this run.
+/// Homelab: the filing job's last step, run under the filing lock. Read
+/// the session's answer `<work>/session/answer.json`, check it against the
+/// manifest and the schema, then file each taken note ([`file_taken`]). The
+/// whole answer is checked before anything is filed: an answer that is
+/// missing, too large, not the schema, does not name every copied note
+/// exactly once, or has a task that fails its checks is [`AnswerInvalid`]
+/// and nothing is filed; the taken notes stay for the next run.
 pub async fn apply(db: &SqlitePool, dir: &Path, work: &Path, now: DateTime<Utc>, zone: chrono_tz::Tz) -> Result<Applied> {
     let manifest_bytes = read_bounded(&work.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)
         .with_context(|| format!("reading {}", work.join(MANIFEST_FILE).display()))?
@@ -1301,7 +1441,7 @@ pub async fn apply(db: &SqlitePool, dir: &Path, work: &Path, now: DateTime<Utc>,
                 }
             },
             (None, Some(reason)) => match check_text(Some(&reason), "cannot_file", MAX_REASON_BYTES) {
-                Ok(()) => Plan::Problem(reason),
+                Ok(()) => Plan::CannotFile(reason),
                 Err(e) => {
                     errors.push(format!("{}: {e:#}", note.note));
                     continue;
@@ -1322,43 +1462,39 @@ pub async fn apply(db: &SqlitePool, dir: &Path, work: &Path, now: DateTime<Utc>,
     if !errors.is_empty() {
         return Err(invalid(errors.join("; ")));
     }
+    let root = taken_root(db).await?;
     let mut applied = Applied { notes: Vec::new(), failed: 0 };
     for (copy, plan) in plans {
         let taken_note = by_copy[copy.as_str()];
-        let name = taken_note.file.as_str();
         let mut entry = AppliedNote {
             copy: copy.clone(),
-            file: name.to_owned(),
+            file: taken_note.file.clone(),
+            take: taken_note.take.clone(),
             outcome: String::new(),
             ids: Vec::new(),
             moved_to: None,
             error: None,
         };
-        let result: Result<()> = async {
-            let path = note_path(dir, name)?;
-            match plan {
-                Plan::Items(items) => {
-                    let filed = file_prepared(db, dir, name, &path, &taken_note.sha256, items, now, zone).await?;
-                    entry.outcome = if filed.already_filed { "already_filed" } else { "filed" }.into();
-                    entry.ids = filed.ids;
-                    entry.moved_to = Some(filed.moved_to);
-                }
-                Plan::Problem(reason) => {
-                    let new = problem(db, dir, name, &taken_note.sha256, &reason, now).await?;
-                    entry.outcome = if new { "problem" } else { "problem_known" }.into();
-                }
-            }
-            Ok(())
+        let path = root.join(&taken_note.take).join(&taken_note.file);
+        let valid = take_time(&taken_note.take).is_some() && note_path(dir, &taken_note.file).is_ok();
+        if !valid || std::fs::symlink_metadata(&path).is_err() {
+            entry.outcome = "gone".into();
+            applied.notes.push(entry);
+            continue;
         }
-        .await;
-        if let Err(e) = result {
-            if e.chain().any(|c| c.is::<NoteChanged>()) {
-                entry.outcome = "changed".into();
-            } else {
+        let taken_file = TakenFile { take_id: taken_note.take.clone(), file: taken_note.file.clone(), path };
+        match file_taken(db, dir, &taken_file, plan, now, zone).await {
+            Ok(done) => {
+                let filed = as_filed(&taken_note.file, done);
+                entry.outcome = filed.outcome;
+                entry.ids = filed.ids;
+                entry.moved_to = Some(filed.moved_to);
+            }
+            Err(e) => {
                 entry.outcome = "failed".into();
+                entry.error = Some(format!("{e:#}"));
                 applied.failed += 1;
             }
-            entry.error = Some(format!("{e:#}"));
         }
         applied.notes.push(entry);
     }

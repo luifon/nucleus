@@ -4,13 +4,15 @@
 #
 # Run by a systemd user timer every 30 minutes (and by a path unit when the
 # notes folder changes). One run:
-#   1. takes a lock, so one run at a time;
-#   2. `needs-me note take`: the program finishes a move an earlier run left,
-#      then copies every waiting note (markdown notes in the notes folder, not
-#      the README, not Syncthing temporary files or conflict copies, not
-#      changed in the last 2 minutes, not larger than 64 KiB) into
-#      <work>/session/notes/note-<n>.md and records the SHA-256 of each copy
-#      in <work>/manifest.json. None: it exits and no session starts. Only
+#   1. takes the filing lock (`needs-me note paths`, next to the database),
+#      so one run at a time and never during a restore or `note file`;
+#   2. `needs-me note take`: the program continues the notes an earlier run
+#      took, then takes every waiting note (markdown notes in the notes
+#      folder, not the README, not Syncthing temporary files or conflict
+#      copies, not changed in the last 2 minutes, not larger than 64 KiB) out
+#      of the vault into its own folder under notes-taken/ (one rename), and
+#      copies each taken note to read into <work>/session/notes/note-<n>.md
+#      with <work>/manifest.json. None: it exits and no session starts. Only
 #      notes still settling: it waits for them once (a run started by the
 #      path unit);
 #   3. starts ONE temporary interactive Claude Code session in tmux (never
@@ -22,10 +24,10 @@
 #   4. waits for the Stop hook's mark or the time limit, closes the tmux
 #      session (also when the script is stopped) and writes one log line;
 #   5. `needs-me note apply`: the program checks the answer against a strict
-#      schema and files each note whose bytes still have the recorded
-#      SHA-256. A session that did not end, ended without an answer file, or
-#      wrote an answer that fails the checks is a failed run: a problem
-#      record, the notes stay, exit 1.
+#      schema, files each taken note and writes its archive into the vault's
+#      filed/<YYYY-MM>/ folder. A session that did not end, ended without an
+#      answer file, or wrote an answer that fails the checks is a failed run:
+#      a problem record, the taken notes stay for the next run, exit 1.
 #
 # Settings, from the environment (the unit sets them):
 #   NEEDS_ME_PROGRAM          absolute path of the needs-me program
@@ -67,9 +69,13 @@ fail() {
 }
 
 install -d -m 700 "$work"
-exec 9> "$work/lock"
+if ! lock="$("$program" note paths 2> "$work/paths.err" | jq -er '.lock')"; then
+  fail paths "note paths failed: $(tail -n 1 "$work/paths.err")" \
+    "The filing job could not find its lock file ($(tail -n 1 "$work/paths.err")). Nothing was taken."
+fi
+exec 9> "$lock"
 if ! flock -n 9; then
-  log "skipped: another run holds $work/lock"
+  log "skipped: another run, a restore or a filing by hand holds $lock"
   exit 0
 fi
 

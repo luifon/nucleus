@@ -30,25 +30,12 @@ pub fn job_lock_path(db_path: &Path) -> PathBuf {
 }
 
 /// An exclusive lock on the job lock file, held until dropped.
-pub struct JobLock(#[allow(dead_code)] std::fs::File);
+pub type JobLock = super::files::Lock;
 
 /// Take the job lock without waiting; `Ok(None)` when another process (the
 /// running job, or a restore) holds it.
 pub fn try_job_lock(db_path: &Path) -> Result<Option<JobLock>> {
-    let path = job_lock_path(db_path);
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path).with_context(|| format!("opening {}", path.display()))?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(JobLock(file))),
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
-        Err(e) => Err(std::io::Error::from(e)).with_context(|| format!("locking {}", path.display())),
-    }
+    super::files::try_lock(&job_lock_path(db_path))
 }
 
 /// The time of a scheduled copy from its name, or `None` for other files
@@ -434,6 +421,17 @@ async fn restore_checked(
             job_lock_path(db_path).display()
         );
     }
+    // The filing job of offline notes: a restore never runs beside it
+    // (--while-job-runs does not change this). Held for the whole restore,
+    // so a run its timer or path unit starts meanwhile finds the lock held
+    // and does nothing.
+    let filing_lock_path = super::notes::lock_path_for(db_path);
+    let Some(_filing) = super::files::try_lock(&filing_lock_path)? else {
+        bail!(
+            "the filing job of offline notes is running (it holds {}); stop its timer and path units, wait for the run to end, and restore again",
+            filing_lock_path.display()
+        );
+    };
     private_dir(backups)?;
     let staged = backups.join(format!(".restore-source-{}.db", std::process::id()));
     std::fs::copy(from, &staged).with_context(|| format!("copying {}", from.display()))?;

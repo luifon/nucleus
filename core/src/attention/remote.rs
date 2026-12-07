@@ -745,14 +745,30 @@ impl Remote {
     /// offline note (`notes::write`). When the add was sent and no answer
     /// came, no note is written: the task may be on the list.
     ///
-    /// An add with a source key (the dashboard's form) has an operation id
-    /// derived from its source and key (`ops::add_op_id`), the same id its
-    /// offline note carries: the form's request sent again after the note
-    /// was filed, or before, is the same operation and gives one task.
+    /// The offline note's name carries the add's operation id
+    /// (`notes::written_name`). An add with a source key (the dashboard's
+    /// form) has an operation id derived from its source and key
+    /// (`ops::add_op_id`): when a note of that id is in the notes folder or
+    /// in its `filed/` folders, the request was written as that note
+    /// already, and it is not sent again (the note is returned). When the
+    /// add reaches the list online before its note is filed, the filing
+    /// adds nothing for the note (`notes`).
     pub async fn add(&self, input: NewItem) -> Result<Added> {
         let input = check_new(input)?.input().clone();
         let (op_id, args) =
             Self::with_op_id(super::ops::add_op_id(&input.source, input.source_key.as_deref()), &["add".to_owned()]);
+        if input.source_key.is_some() {
+            // A folder that cannot be read is no proof that a note exists;
+            // the add is sent.
+            if let Ok(Some(path)) = notes::find_written(&self.notes_dir, &op_id) {
+                let message = format!(
+                    "This request was written as the offline note {} in {} before; it is not sent again. The homelab adds it to the list from the note (a note in filed/ is on the list already).",
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    path.parent().map(|p| p.display().to_string()).unwrap_or_default()
+                );
+                return Ok(Added::Noted { path, message });
+            }
+        }
         let sent_at = now_text();
         let why = match self.send(&op_id, &args, &serde_json::to_string(&input)?).await {
             Call::Done(reply) => return Ok(Added::Filed(serde_json::from_value(reply.result)?)),
@@ -761,12 +777,12 @@ impl Remote {
             Call::NotRun(why) => format!("The homelab is not reachable ({why})"),
             Call::Failed(why) => format!("The homelab could not add the task now ({why})"),
         };
-        let path = notes::write(&self.notes_dir, &input, Utc::now(), crate::claude_session::nucleus_tz())
+        let path = notes::write_for(&self.notes_dir, &input, &op_id, Utc::now(), crate::claude_session::nucleus_tz())
             .with_context(|| format!("{why}, and writing the task as an offline note failed"))?;
         let message = format!(
             "{why}. The task was written as the note {} in {}; the homelab adds it to the list when the note reaches it.",
             path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            self.notes_dir.display()
+            path.parent().map(|p| p.display().to_string()).unwrap_or_default()
         );
         Ok(Added::Noted { path, message })
     }

@@ -112,11 +112,11 @@ enum Top {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Copy a list for a move: take its write lock (fails while a writer
-    /// runs), write a consistent copy to a new file, and check that the
-    /// copy's tables equal the list's under the lock. The list itself is
-    /// not changed. Works on any list file (also the Mac's
-    /// `memory/attention.db`); never migrates it.
+    /// Copy a list for a move: move the log into the database file, take
+    /// its write lock (fails while a writer runs), write a consistent copy
+    /// to a new file, and check that the copy's tables equal the list's
+    /// under the lock. The list itself is not changed. Works on any list
+    /// file (also the Mac's `memory/attention.db`); never migrates it.
     Export {
         /// The list to copy (default: the configured database).
         #[arg(long)]
@@ -124,12 +124,6 @@ enum Top {
         /// The new file; must not exist.
         #[arg(long)]
         to: PathBuf,
-        /// For a move: still holding the lock, move the list's files (the
-        /// database, `-wal`, `-shm`) into this existing folder on the same
-        /// file system, and make a folder at the list's path, so no program
-        /// can open or recreate the list there.
-        #[arg(long)]
-        retire_source: Option<PathBuf>,
     },
 }
 
@@ -160,18 +154,22 @@ enum SyncCommand {
 
 #[derive(Subcommand)]
 enum NoteCommand {
-    /// The notes to file now (not changed in the last --settle-secs), with
-    /// the SHA-256 of each, the list's categories, the notes still settling,
-    /// the conflict copies and the notes that are too large or have too long
-    /// a name. Reads only.
+    /// The notes the next run takes (not changed in the last
+    /// --settle-secs), with the SHA-256 of each, the list's categories, the
+    /// notes still settling, the conflict copies, the notes that are too
+    /// large or have too long a name, and the notes taken by an earlier run
+    /// and not finished. Reads only.
     Waiting {
         #[arg(long, default_value_t = notes::SETTLE.as_secs())]
         settle_secs: u64,
     },
-    /// The filing job's first step: finish an interrupted move, then copy
-    /// every waiting note into `<work>/session/notes/note-<n>.md` and write
-    /// `<work>/manifest.json` with the SHA-256 of each copy. Run only by the
-    /// filing job, under its lock.
+    /// The folder of taken notes and the filing lock of the configured
+    /// database, as JSON. Opens nothing.
+    Paths,
+    /// The filing job's first step, under the filing lock: continue the
+    /// notes an earlier run took, take every waiting note out of the notes
+    /// folder, copy each taken note to read into
+    /// `<work>/session/notes/note-<n>.md` and write `<work>/manifest.json`.
     Take {
         /// The filing job's working folder.
         #[arg(long)]
@@ -179,22 +177,22 @@ enum NoteCommand {
         #[arg(long, default_value_t = notes::SETTLE.as_secs())]
         settle_secs: u64,
     },
-    /// The filing job's last step: check the session's answer
-    /// `<work>/session/answer.json` against the manifest and the schema and
-    /// file each note whose bytes still have the recorded SHA-256. An
-    /// answer that is missing or fails the checks files nothing, is
-    /// recorded as a `filing-job` problem and exits non-zero; so does a
-    /// note whose filing failed.
+    /// The filing job's last step, under the filing lock: check the
+    /// session's answer `<work>/session/answer.json` against the manifest
+    /// and the schema, file each taken note and archive it. An answer that
+    /// is missing or fails the checks files nothing, is recorded as a
+    /// `filing-job` problem and exits non-zero; so does a note whose filing
+    /// failed. The taken notes stay for the next run.
     Apply {
         #[arg(long)]
         work: PathBuf,
     },
     /// File one note by hand: the tasks read from the note's bytes with the
-    /// SHA-256 --sha256 (see `note waiting`). Nothing is filed when the note
-    /// has other bytes now. The tasks are a JSON object `{"items":
-    /// [{"category", "title", "named_category"?, "description"?, "due_at"?,
-    /// "planned_at"?, "urgent"?, "source_url"?}, …]}` given with --items or
-    /// on stdin. Do not run it while the filing job runs.
+    /// SHA-256 --sha256 (see `note waiting`). Refused while the filing job
+    /// or a restore runs, and when the note has other bytes now. The tasks
+    /// are a JSON object `{"items": [{"category", "title",
+    /// "named_category"?, "description"?, "due_at"?, "planned_at"?,
+    /// "urgent"?, "source_url"?}, …]}` given with --items or on stdin.
     File {
         /// The note's file name in the notes folder.
         name: String,
@@ -204,17 +202,6 @@ enum NoteCommand {
         /// The tasks (else read from stdin).
         #[arg(long)]
         items: Option<String>,
-    },
-    /// Record that a note cannot be read as tasks; the note stays.
-    Problem {
-        /// The note's file name in the notes folder.
-        name: String,
-        /// The SHA-256 of the note's bytes that were read.
-        #[arg(long)]
-        sha256: String,
-        /// One or two sentences for the operator.
-        #[arg(long)]
-        reason: String,
     },
 }
 
@@ -342,11 +329,16 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
             ensure!(found.same, "the tables {:?} differ between {} and {}", found.different, ledger.display(), to.display());
             return Ok(serde_json::to_value(found)?);
         }
-        Top::Export { from, to, retire_source } => {
+        Top::Export { from, to } => {
             let source = from.clone().map_or_else(need_db, Ok)?;
-            return Ok(serde_json::to_value(
-                transfer::export_with_retire(&source, to, retire_source.as_deref()).await?,
-            )?);
+            return Ok(serde_json::to_value(transfer::export(&source, to).await?)?);
+        }
+        Top::Note { command: NoteCommand::Paths } => {
+            let db = need_db()?;
+            return Ok(json!({
+                "taken": notes::taken_root_for(&db).display().to_string(),
+                "lock": notes::lock_path_for(&db).display().to_string(),
+            }));
         }
         _ => {}
     }
@@ -521,11 +513,7 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
                         .map_err(|e| attention::Refused(format!("the tasks of the note: {e}")))?;
                     serde_json::to_value(notes::file(&db, &notes_dir()?, &name, &sha256, parsed.items, Utc::now(), zone).await?)?
                 }
-                NoteCommand::Problem { name, sha256, reason } => {
-                    // `new: false`: the same text of this note was recorded before.
-                    let new = notes::problem(&db, &notes_dir()?, &name, &sha256, &reason, Utc::now()).await?;
-                    json!({"recorded": true, "new": new})
-                }
+                NoteCommand::Paths => unreachable!("handled above"),
             },
             Top::Problems { command } => match command {
                 ProblemsCommand::List { all } => serde_json::to_value(problems::list(&db, all).await?)?,

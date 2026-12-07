@@ -96,12 +96,14 @@ read as tasks, or a run of that job fails, the program records a problem:
 ```
 
 Each problem has `kind` (`note`: a note was not filed, `detail.file` names
-it and `detail.reason` says why; `filing-job`: a run of the job failed,
-`detail.detail` says how, and the notes wait for the next run), `subject`
-and `recorded_at`. Tell him in one or two plain sentences per problem: the
-note's file name, what went wrong, and what he can do (rewrite the note as
-one or more tasks, or delete it). Then `ack` it. Do not edit, move or delete
-a note or anything else to make a problem go away.
+it, `detail.reason` says why, and `detail.archived`, when present, is where
+the note is now, in the folder's `filed/<YYYY-MM>/`; `filing-job`: a run of
+the job failed, `detail.detail` says how, and the notes wait for the next
+run), `subject` and `recorded_at`. Tell him in one or two plain sentences
+per problem: the note's file name, what went wrong, where the note is, and
+what he can do (write the tasks again as a new note in the folder, or
+nothing). Then `ack` it. Do not edit, move or delete a note or anything else
+to make a problem go away.
 
 # Failure modes
 

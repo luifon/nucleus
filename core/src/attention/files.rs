@@ -55,6 +55,27 @@ pub fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     Ok((bytes.len() as u64 <= max).then_some(bytes))
 }
 
+/// An exclusive `flock` on a lock file, held until dropped.
+pub struct Lock(#[allow(dead_code)] std::fs::File);
+
+/// Take an exclusive lock on the file `path` (created when missing, mode
+/// 0600) without waiting; `Ok(None)` when another process holds it.
+pub fn try_lock(path: &Path) -> Result<Option<Lock>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
+        Err(e) => Err(std::io::Error::from(e)).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
 /// Make a rename or delete in `dir` durable.
 pub fn sync_dir(dir: &Path) -> Result<()> {
     std::fs::File::open(dir)

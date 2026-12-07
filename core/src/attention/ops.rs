@@ -120,10 +120,8 @@ pub(crate) async fn stored_in(conn: &mut SqliteConnection, id: &str) -> Result<O
         .await?)
 }
 
-/// Record the applied operation `id` inside the caller's transaction. The
-/// filing of an offline note records the add that the note carries this
-/// way, with the digest the Mac computed for that add.
-pub(crate) async fn record_in(
+/// Record the applied operation `id` inside the caller's transaction.
+async fn record_in(
     conn: &mut SqliteConnection,
     id: &str,
     command: &str,
@@ -149,9 +147,8 @@ pub(crate) async fn record_in(
 
 /// The operation id of an add. An add with a source key (the dashboard's
 /// form sends one per form) gets an id derived from its source and key, so
-/// the same request sent again, also after it was written as an offline
-/// note and filed from it, is the same operation. Any other add gets a new
-/// id.
+/// the same request sent again is the same operation, and its offline note
+/// has the same name (`notes::written_name`). Any other add gets a new id.
 pub fn add_op_id(source: &str, source_key: Option<&str>) -> String {
     match source_key {
         Some(key) => {

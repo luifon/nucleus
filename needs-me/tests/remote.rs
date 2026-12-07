@@ -216,14 +216,9 @@ async fn online_offline_and_back_with_the_real_program() {
     assert_eq!(filed["notes"][0]["outcome"], "filed", "{filed}");
     assert_eq!(filed["notes"][0]["ids"].as_array().unwrap().len(), 1);
     assert!(!homelab_notes.join(&name).exists());
-    // A second run finds no note; the same note arriving again adds nothing:
-    // its operation id is recorded.
+    assert!(dir.path().join("homelab-vault/0-Inbox/Needs-me/filed").is_dir(), "archived in the vault");
+    // A second run finds no note.
     assert!(program(&config, &["note", "take", "--work", work_arg, "--settle-secs", "0"], "")["notes"].as_array().unwrap().is_empty());
-    std::fs::copy(&path, homelab_notes.join(&name)).unwrap();
-    program(&config, &["note", "take", "--work", work_arg, "--settle-secs", "0"], "");
-    std::fs::write(work.join("session/answer.json"), answer.to_string()).unwrap();
-    let again = program(&config, &["note", "apply", "--work", work_arg], "");
-    assert_eq!(again["notes"][0]["outcome"], "already_filed", "{again}");
     assert_eq!(titles(&config).iter().filter(|t| *t == "Offline task").count(), 1);
     // Syncthing carries the move back: the Mac shows no waiting note.
     std::fs::remove_file(&path).unwrap();
@@ -327,26 +322,20 @@ fn the_same_identified_add_without_a_time_is_answered_twice_with_the_same_task()
 }
 
 #[test]
-fn the_filing_job_commands_record_problems_and_never_file_a_note_twice() {
+fn the_filing_commands_file_by_hand_record_problems_and_refuse_a_changed_note() {
     let dir = tempfile::tempdir().unwrap();
     let config = homelab(dir.path());
     let notes = dir.path().join("homelab-vault/0-Inbox/Needs-me");
     std::fs::write(notes.join("README.md"), "# Needs-me notes\n").unwrap();
-    std::fs::write(notes.join("Unclear.md"), "the thing\n").unwrap();
     std::fs::write(notes.join("Two tasks.md"), "- water the plants\n- pay the rent by Friday\n").unwrap();
+    let paths = program(&config, &["note", "paths"], "");
+    assert_eq!(paths["taken"], dir.path().join("data/notes-taken").display().to_string());
+    assert_eq!(paths["lock"], dir.path().join("data/notes-taken.lock").display().to_string());
     let waiting = program(&config, &["note", "waiting", "--settle-secs", "0"], "");
     let files: Vec<&str> = waiting["notes"].as_array().unwrap().iter().map(|n| n["file"].as_str().unwrap()).collect();
-    assert_eq!(files, ["Two tasks.md", "Unclear.md"]);
+    assert_eq!(files, ["Two tasks.md"]);
+    assert_eq!(waiting["taken"], json!([]));
     let two_sha = waiting["notes"][0]["sha256"].as_str().unwrap().to_owned();
-    let unclear_sha = waiting["notes"][1]["sha256"].as_str().unwrap().to_owned();
-    // A note that is not tasks: a problem record, the note stays.
-    let unclear = ["note", "problem", "Unclear.md", "--sha256", &unclear_sha, "--reason", "no task in it"];
-    assert_eq!(program(&config, &unclear, "")["new"], true);
-    let again = program(&config, &unclear, "");
-    assert_eq!((again["recorded"].as_bool(), again["new"].as_bool()), (Some(true), Some(false)));
-    assert!(notes.join("Unclear.md").exists());
-    let waiting = program(&config, &["note", "waiting", "--settle-secs", "0"], "");
-    assert_eq!(waiting["with_problem"], json!(["Unclear.md"]));
     // Tasks on stdin, with a date.
     let items = json!({"items": [
         {"category": "Home", "title": "Water the plants"},
@@ -359,7 +348,7 @@ fn the_filing_job_commands_record_problems_and_never_file_a_note_twice() {
     assert_eq!(failed["recorded"], true);
     let problems = program(&config, &["problems", "list"], "");
     let kinds: Vec<&str> = problems.as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["note", "filing-job"]);
+    assert_eq!(kinds, ["filing-job"]);
     // A note whose bytes are not the ones the tasks were read from is
     // refused in the reply format, and nothing of it is added.
     std::fs::write(notes.join("Garden.md"), "water\n").unwrap();
