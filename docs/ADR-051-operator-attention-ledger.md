@@ -7,17 +7,11 @@ do immediately. Agents ask when ownership or the need to track it is unclear.
 Completion and cancellation preserve the record. Categories are controlled by
 the operator and can be added by an agent after approval.
 
-The `nucleus_core::attention` module owns all access to `memory/attention.db`.
-The `nucleus needs-me` CLI and dashboard API call that module to list, file,
+The `nucleus_core::attention` module owns all access to the ledger: the
+workspace's `memory/attention.db` in local mode, or one database on the
+homelab in remote mode ("One list on the homelab" below). The
+`nucleus needs-me` CLI and dashboard API call that module to list, file,
 reschedule, snooze and resolve tasks.
-On a swarm worker, `needs-me add` forwards filings from the operator's
-terminal, operator-started sessions and detached jobs. The broker checks
-the caller independently. Nucleus-started chat sessions and task workers
-keep the general forwarding restrictions. A session filing keeps its
-agent-message hop, so filing gives it no additional permission to send
-messages or start work. The primary prepares the ledger for replication.
-`needs-me list` on a worker awaiting its first clone reports the unavailable
-ledger and exits 75.
 A planned date, a deadline, and a snooze are independent. The dashboard shows
 global urgent and overdue counts across category filters. A deadline within
 24 hours or an explicit flag makes an open item urgent. An explicitly urgent
@@ -97,7 +91,8 @@ or description updates that occurrence only. Future occurrences still use
 the series template.
 
 The reminders tick (`reminders-tick`, every minute) runs the pending
-reminder filings and then the schedule pass after it delivers reminders, so
+reminder filings and then the schedule pass after it delivers reminders (in
+remote mode the homelab job runs the schedule pass instead), so
 a slow ledger never delays a reminder. `nucleus needs-me materialize` runs
 the schedule pass by hand; with `--workspace` the CLI loads that
 workspace's `.env` first, so `NUCLEUS_TZ` is the same as the worker's. A pass files every occurrence whose filing day has arrived
@@ -138,6 +133,198 @@ one-off days with `needs-me holiday add <calendar> <YYYY-MM-DD> <name>`,
 under a built-in calendar or a new one such as `BR-SP`, and lists them with
 `needs-me holiday list --calendars BR,US --from … --to …`. A reminder series
 has no deadline and takes no calendars.
+
+## One list on the homelab
+
+Status: built 2026-12-07; the live list is not switched yet.
+
+**Requirement.** The operator wants the list to be a proper database with
+backups that the Mac uses, and agents of a separate multi-agent platform on
+the homelab must read and write the same list.
+
+**Decision.** The list is one SQLite database on the homelab. While the
+homelab cannot be reached, the Mac only reads a copy and adds new tasks.
+Every other change waits until the homelab is back.
+
+A first design also let the Mac edit, complete and recategorize tasks while
+the homelab was offline. That needed a merge of changes made on two
+machines, a correction for the difference between their clocks, and rules
+for which change wins. It was built once, reviewed twice, and both reviews
+found loss and ordering defects in that part. It was dropped as more
+machinery than a personal list needs. On 2026-12-06 the operator accepted
+"add only while the homelab is offline".
+
+### The program on the homelab
+
+`needs-me` (crate `needs-me/`) is a standalone program that links the
+attention module and needs no Nucleus workspace. The database comes from
+`--db`, `NEEDS_ME_DB`, or `database` in `needs-me.toml` next to the program;
+relative paths are relative to that file, so the same file works on the host
+and in a container that mounts the program folder read-only and the data
+folder writable. The path is a literal file name. Every command except
+`init` refuses a missing database, and an existing database file gets mode
+0600. It has the same commands and JSON output as `nucleus needs-me`, plus
+`init`, `sync apply|snapshot|backup|run`, `problems list|ack`,
+`restore --from <copy> [--dry-run] [--while-job-runs]`, and
+`digest [--file <db>]` (a SHA-256 of every table's columns and rows, read in
+one transaction, for comparing two copies). The template files are in
+`needs-me/deploy/`; the skill text for the platform's agents is
+`needs-me/agent-skill/needs-me/SKILL.md`.
+
+The program is built as a static Linux binary (musl).
+
+### The Mac in remote mode
+
+`[needs_me] mode = "remote"` in `nucleus.toml` (`nucleus.toml.example` shows
+the keys) sends every reader and writer of the list on the Mac to the
+program over SSH: `nucleus needs-me`, `nucleus home attention` (which
+FreeDesk's producer reads), the dashboard Home handlers, the Obsidian Home
+plugin (through the CLI), and the reminders tick's filings. The local file
+is not opened in this mode. The settings are read on every call, so a mode
+switch needs no restart.
+
+Each call has one deadline for the whole SSH exchange, connection included
+(`call_timeout_secs`, 6 s by default, at most 7 s: FreeDesk stops a read
+after 8 s and a write after 10 s, and the Obsidian plugin after 10 s). A
+read makes one call; the pending change ids travel in the same call.
+
+The homelab "does not answer" when SSH cannot start or connect, the deadline
+passes, the program exits non-zero, its output is not its reply format, or
+it reports an error that is not a refusal of the input (a missing database,
+a busy database, a file error). Then:
+
+- **Reads** come from the snapshot (below), opened read-only and immutable,
+  so a read writes nothing into the synced folder. The answer carries
+  `origin: {source: "snapshot", taken_at, note}`; online it is
+  `{source: "homelab"}`. An array answer (`series list`, `holiday list`)
+  prints the note on standard error.
+- **`add`** is checked on the Mac with the ledger's own rules (all but the
+  category), then written to `<vault>/.needs-me/pending/` before the SSH
+  call (temporary file, synced to disk, renamed, folder synced). The file is
+  deleted only when the homelab answered for that same change id, or
+  refused the input. Every other outcome keeps it, also when the caller
+  stops the command during the call. The output says the task is kept.
+- **Every other write** (edit, done, category changes, series, holidays,
+  import, materialize) is refused with one line: "The homelab is not
+  reachable (…). The change was not made. Do it again when the homelab is
+  back." Nothing is kept. The dashboard answers 503 with that text; FreeDesk
+  shows it as the failure of its button.
+
+An online `add` whose category the homelab does not have is refused at
+once, and its file deleted: categories change only online, so the homelab's
+answer is final. An offline `add` cannot know the categories added since the
+copy, so it is kept and waits on the homelab (below).
+
+Every read shows the pending adds in a separate block,
+`pending: {label: "pending, not yet on the list", adds, failed}`, never
+merged into the list. Adds whose change id the answering list (the homelab,
+or the copy) has applied are left out. `failed` lists the files in
+`pending/failed/` with their reasons.
+
+The reminders tick sends each fire's filing as one call. After the first
+call that gets no answer it makes no more calls in that tick; the filings
+stay in `memory/reminders.db` and are sent on a later tick. In remote mode
+the tick does not run the schedule pass; the homelab job does.
+
+### The sync folder
+
+`<vault>/.needs-me/` is a hidden folder of the vault. Syncthing carries it
+between the Mac and the homelab; Obsidian does not show it. Folders get mode
+0700 and files 0600, also when they existed before.
+
+- `pending/add-<UTC time with microseconds>Z-<change id>.json`: one kept
+  add (`needs_me_pending`, `change_id`, `made_at`, `input`). Only names of
+  exactly this form, whose content repeats the same change id and time, are
+  applied. A name with `.sync-conflict-` (a Syncthing conflict copy) is
+  moved to `failed/` with a reason. Temporary names, other names and names
+  that are not UTF-8 are left alone and do not stop the pass.
+- `pending/failed/<name>` and `<name>.reason.txt`: files the homelab could
+  not apply. A file is moved there by a hard link to a free name and then
+  deleted from `pending/`; an existing file is never replaced (a second
+  file with the same name gets `<stem>.<n>.json`).
+- `snapshot/attention.db`: the homelab's published copy.
+
+### Applying kept adds
+
+`applied_changes` (migration v6) records the change id of every add that came
+with one, in the add's own transaction, so the same change applied twice (an
+SSH call whose answer was lost and the file, or a file delivered twice) files
+one task. An add without a `source_key` also joins an open task with the
+same source and details whose add was requested within 10 minutes before
+or after it (`attention_items.requested_at`, the requesting machine's time;
+a rolling window, so 09:59:59 and 10:00:01 match). This catches an add
+repeated by hand after its answer was lost. Two intended identical tasks
+within 10 minutes need different text or a source key.
+
+The homelab job applies the files in name order. An add refused by the
+ledger's rules moves to `failed/` with the reason. An add whose category
+the homelab does not have waits; it moves to `failed/` only
+`category_wait_hours` (24) after the homelab first saw the file
+(`pending_seen`, stored in the database, so a restart keeps it). Any other
+error (a busy database, an unreadable file) leaves the file for the next
+pass. A file still waiting 10 minutes after the homelab first saw it is
+recorded once as a problem.
+
+### Problems
+
+`problems` (migration v6) holds one row per kind and subject:
+`failed-file` (a file in `failed/`; every pass records one for any file
+there without a row, so a pass stopped between the move and the record is
+completed) and `pending-waiting`. The platform's agents read them with
+`needs-me problems list` and mark each one reported with `problems ack
+<id>` after telling the operator.
+
+### The snapshot
+
+The job publishes `snapshot/attention.db` when the ledger's content differs
+from the published copy's, when the copy is older than
+`snapshot_max_age_minutes` (60), or when the published file cannot be read
+or its ledger tables do not match the digest stored in it. The copy is made
+with `VACUUM INTO` a temporary file in the same folder, switched to a
+rollback journal, given a `snapshot_info` row (time of the copy and the
+digest of its ledger tables computed on the copy itself), synced to disk and
+renamed. The Mac checks the same digest before it uses a copy, so a damaged
+or incomplete copy is reported, not read.
+
+### The homelab job
+
+One long-running process, `needs-me sync run`, as a system unit that runs
+as the vault's owner (`needs-me/deploy/needs-me-sync.service.example`). It
+applies pending files every 10 seconds, runs the recurring-series pass every
+minute (moved off the Mac), checks the snapshot every 30 seconds, and writes
+a backup copy every hour. One process instead of timers, because the
+pending files should be applied within seconds of arriving (timers step in
+minutes), and because the process holds a lock file next to the database
+while it runs, which stops a second job and lets `restore` see that the job
+runs. A system unit with `User=` does not depend on a login session.
+
+### Backups and restore
+
+The job writes `backups/attention-<UTC time>.db` next to the database every
+`backup_every_minutes` (60) with `VACUUM INTO`, mode 0600, synced before it
+is named, and keeps the newest `backup_hourly_keep` (48) copies and the
+newest copy of each of the newest `backup_daily_keep` (30) days. A copy
+dated in the future (the clock was set back) does not delay new copies. The
+homelab's own backup must cover the `backups/` folder; the copies there are
+the consistent ones.
+
+`needs-me restore --from <copy>` copies the named file to a private file
+first and uses only that file. It checks SQLite's integrity and foreign
+keys, and that the copy has the same tables, columns, foreign keys and
+migration versions as the ledger. `--dry-run` stops there and prints the row
+counts of both. A restore is refused while the job holds its lock, unless
+`--while-job-runs` is given, and holds the lock itself. It takes the
+ledger's write lock, saves the current state as
+`backups/attention-pre-restore-<time>.db` from another connection, replaces
+every table's rows, and commits; another writer waits and writes after the
+restore. A restore does not bring back pending files the homelab deleted
+after the copy was made.
+
+### What stays local
+
+The install migration (`nucleus/src/stores.rs`) still migrates
+`memory/attention.db` if it exists. That file is not read in remote mode; it
+is the way back to local mode.
 
 ## First rollout
 

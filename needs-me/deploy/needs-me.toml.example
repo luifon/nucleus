@@ -1,0 +1,32 @@
+# needs-me.toml: put it next to the needs-me program. Relative paths are
+# relative to this file's folder, so the same file works on the host and in
+# a container that mounts the program folder and the data folder at other
+# paths.
+
+# The list database. Keep it outside the vault and outside any folder named
+# `memory`. Its folder must be writable: SQLite creates -wal and -shm files.
+# The program does not create a missing database; run `needs-me init` once.
+database = "../data/attention.db"
+
+# IANA time zone for recurring series and date-only deadlines.
+time_zone = "Area/City"
+
+# The hidden sync folder at the root of the vault, on this machine. Only the
+# sync job uses it; a container that does not run the job can leave it out.
+sync_dir = "/home/__USER__/__VAULT__/.needs-me"
+
+# An add whose category this list does not have is retried for this many
+# hours after the job first saw its file, then moved to pending/failed/.
+# category_wait_hours = 24
+
+# The snapshot is published again when it is older than this, also when the
+# list did not change, so the copy's time on the Mac stays recent.
+# snapshot_max_age_minutes = 60
+
+# Backup copies written by the sync job (default folder: backups/ next to
+# the database). Keep the folder inside a path the machine's own backup
+# covers.
+# backup_dir = "../data/backups"
+# backup_every_minutes = 60
+# backup_hourly_keep = 48
+# backup_daily_keep = 30
