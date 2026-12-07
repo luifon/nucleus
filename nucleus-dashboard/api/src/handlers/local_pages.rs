@@ -430,6 +430,16 @@ mod tests {
         format!("{FILES_PREFIX}/{slug}/{}/{path}", f.state.grants.issue(FILES_PREFIX, slug))
     }
 
+    fn assert_file_headers(headers: &axum::http::HeaderMap) {
+        assert_eq!(headers[header::CONTENT_SECURITY_POLICY], CSP);
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        assert!(!headers.contains_key(header::SET_COOKIE));
+    }
+
     #[tokio::test]
     async fn the_list_gives_each_entry_and_a_frame_url_for_an_available_page() {
         let f = fixture(OperatorGate::open_for_tests());
@@ -471,12 +481,7 @@ mod tests {
             let (status, h, _) = get(&f.app, &url(&f, "site", path)).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(h[header::CONTENT_TYPE], ctype, "{path}");
-            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-            assert_eq!(h[header::CONTENT_SECURITY_POLICY], CSP);
-            assert_eq!(h[header::CACHE_CONTROL], "no-store");
-            assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
-            assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "null");
-            assert!(h.get(header::SET_COOKIE).is_none());
+            assert_file_headers(&h);
         }
         assert!(CSP.contains("connect-src 'none'") && CSP.contains("script-src 'self';") && CSP.contains("frame-ancestors 'self'"));
     }
@@ -492,8 +497,11 @@ mod tests {
             ("css%2F..%2F..%2Foutside.css", StatusCode::NOT_FOUND),
             ("./index.html", StatusCode::NOT_FOUND),
             ("/etc/hosts.css", StatusCode::NOT_FOUND),
+            ("%2Findex.html", StatusCode::NOT_FOUND),
             ("css//site.css", StatusCode::NOT_FOUND),
             ("css\\site.css", StatusCode::NOT_FOUND),
+            ("css%5Csite.css", StatusCode::NOT_FOUND),
+            ("index%00.html", StatusCode::NOT_FOUND),
             // Symlinks that leave the folder, or reach a dotfile or a type
             // that is not served.
             ("out.css", StatusCode::NOT_FOUND),
@@ -515,8 +523,7 @@ mod tests {
         for (path, want) in cases {
             let (status, h, body) = get(&f.app, &url(&f, "site", path)).await;
             assert_eq!(status, want, "{path}: {}", String::from_utf8_lossy(&body));
-            assert_eq!(h[header::CONTENT_SECURITY_POLICY], CSP, "{path}");
-            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
+            assert_file_headers(&h);
             assert!(!String::from_utf8_lossy(&body).contains("p{}"), "{path}");
         }
         // An unknown or unavailable slug, with a grant for it.
@@ -535,6 +542,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_file_headers(post.headers());
+    }
+
+    #[tokio::test]
+    async fn grant_refusal_extractor_error_and_fallback_send_file_headers() {
+        let f = fixture(OperatorGate::open_for_tests());
+        let cases = [
+            (format!("{FILES_PREFIX}/site/123-abc/index.html"), StatusCode::UNAUTHORIZED),
+            (url(&f, "site", "%FF.html"), StatusCode::BAD_REQUEST),
+            (format!("{FILES_PREFIX}/site/index.html"), StatusCode::NOT_FOUND),
+            (FILES_PREFIX.to_string(), StatusCode::NOT_FOUND),
+        ];
+        for (path, expected) in cases {
+            let request = axum::http::Request::get(&path)
+                .header(header::ORIGIN, "null")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap();
+            let response = f.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert_file_headers(response.headers());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_file_prefix_with_a_trailing_slash_has_the_same_policy() {
+        let f = fixture(OperatorGate::open_for_tests());
+        let web = page_dir(f._t.path(), "web");
+        let app = crate::with_spa(f.app, &web);
+        let (status, headers, _) = get(&app, &format!("{FILES_PREFIX}/")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_file_headers(&headers);
     }
 
     /// Not signed in: the list (class read) is refused, so no grant is

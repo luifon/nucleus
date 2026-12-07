@@ -242,6 +242,20 @@ async fn every_route_answers_by_its_class() {
     assert_eq!(r.headers()["content-security-policy"], nucleus_dashboard::LOCAL_PAGE_CSP);
     assert_eq!(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()[..], b"<!doctype html>example");
     assert_eq!(frame_get(frame.replace("/example/", "/other/")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let grant = frame.split('/').nth(3).unwrap();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/local-pages")
+                .header("authorization", format!("Bearer {grant}"))
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(!r.headers().contains_key("access-control-allow-origin"));
     for mode in [DashboardReads::Open, DashboardReads::Device] {
         settings.operator_auth.reads = mode;
         settings.operator_auth.confirmation = "none".into();
