@@ -1,12 +1,20 @@
 //! Operator actions surfaced by the vault home and other local clients.
+pub mod backup;
+pub mod files;
 pub mod holidays;
+pub mod notes;
+pub mod ops;
+pub mod problems;
+pub mod remote;
 pub mod series;
+pub mod snapshot;
+pub mod transfer;
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::path::Path;
 
 const INITIAL_SCHEMA: &str = "
@@ -108,8 +116,56 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
             name: "per-field attention edit times",
             step: crate::migrate::Step::Rust(item_field_times),
         },
+        crate::migrate::Migration {
+            version: 6,
+            name: "operations and problems",
+            step: crate::migrate::Step::Rust(homelab_tables),
+        },
     ],
 };
+
+/// Tables of the ledger on the homelab (ADR-051, "One list on the
+/// homelab"). `operations`: every change that came with an operation id
+/// (a change sent from the Mac over SSH) with the digest of its content and
+/// its result, written in the change's own transaction (`ops`).
+/// `problems`: notes the filing job could not read and failed runs of the
+/// job, for the agents to report (`problems`).
+const HOMELAB_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS operations (
+    op_id TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    result TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS problems (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    reported_at TEXT,
+    UNIQUE(kind, subject)
+);
+";
+
+fn homelab_tables(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in HOMELAB_SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+            let table = statement
+                .trim_start_matches("CREATE TABLE IF NOT EXISTS ")
+                .split_whitespace()
+                .next()
+                .context("missing table name")?;
+            crate::migrate::require_table_definition(&mut tx, table, statement).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    })
+}
 
 fn series_v2(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(async move {
@@ -224,7 +280,7 @@ fn item_field_times(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<
     })
 }
 
-#[derive(FromRow, Serialize, Deserialize, ts_rs::TS)]
+#[derive(FromRow, Serialize, Deserialize, Debug, Clone, ts_rs::TS)]
 #[ts(export, rename = "AttentionItem")]
 pub struct Item {
     pub id: String,
@@ -259,13 +315,13 @@ pub struct Item {
     pub holiday: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Listing {
     pub categories: Vec<String>,
     pub items: Vec<Item>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NewItem {
     pub category: String,
@@ -306,9 +362,11 @@ pub struct Edit {
 impl Edit {
     pub fn parse(fields: &Value) -> Result<Self> {
         for field in ["id", "source", "source_key", "created_at"] {
-            ensure!(fields.get(field).is_none(), "{field} cannot be edited");
+            if fields.get(field).is_some() {
+                return Err(Refused(format!("{field} cannot be edited")).into());
+            }
         }
-        Ok(serde_json::from_value(fields.clone())?)
+        serde_json::from_value(fields.clone()).map_err(|e| Refused(e.to_string()).into())
     }
 }
 
@@ -335,21 +393,181 @@ pub async fn open_existing(workspace: &Path) -> Result<Option<SqlitePool>> {
     open_at(&path).await.map(Some)
 }
 
+/// The local ledger.
 pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open_private(path).await?;
     crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
+/// Open the ledger at a literal file path outside a Nucleus workspace (the
+/// homelab program). A missing file is created only with `create`; without
+/// it, neither the file nor its folder is ever created (also when the file
+/// disappears after the check), so a mistyped path is an error, not a new
+/// empty list. The file gets mode 0600 and its folder 0700 when this
+/// account owns them. A file written by a newer program and a file whose
+/// tables differ from this program's schema after migration are refused.
+pub async fn open_file(path: &Path, create: bool) -> Result<SqlitePool> {
+    let pool = open_file_unmigrated(path, create).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
+    if let Err(e) = check_shape(&pool).await {
+        pool.close().await;
+        return Err(e);
+    }
+    Ok(pool)
+}
+
+/// [`open_file`] without the migration (`restore` checks versions itself).
+pub async fn open_file_unmigrated(path: &Path, create: bool) -> Result<SqlitePool> {
+    ensure!(
+        path.parent().and_then(Path::file_name).is_none_or(|name| name != "memory"),
+        "keep the homelab ledger in a folder that is not named memory: {}",
+        path.display()
+    );
+    if !create && !path.try_exists()? {
+        bail!(
+            "there is no ledger at {}; check the path, or create it with `needs-me init`",
+            path.display()
+        );
+    }
+    crate::migrate::fence_file_as(path, &SCHEMA).await?;
+    let pool = if create { crate::db::open_private(path).await? } else { crate::db::open_private_existing(path).await? };
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(parent)?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(pool)
+}
+
+/// The tables, columns, foreign keys and indexes of a ledger, in a form
+/// that does not depend on the order of migration steps.
+pub(crate) async fn shape(db: &SqlitePool) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let mut conn = db.acquire().await?;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = std::collections::BTreeMap::new();
+    for table in tables {
+        let mut lines: Vec<String> = sqlx::query_as::<_, (String, String, i64, Option<String>, i64)>(
+            r#"SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)"#,
+        )
+        .bind(&table)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(name, ty, notnull, default, pk)| format!("column {name} {ty} {notnull} {} {pk}", default.unwrap_or_default()))
+        .collect();
+        let keys: Vec<(String, String, String)> =
+            sqlx::query_as(r#"SELECT "table", "from", "to" FROM pragma_foreign_key_list(?)"#)
+                .bind(&table)
+                .fetch_all(&mut *conn)
+                .await?;
+        lines.extend(keys.into_iter().map(|(to, from, col)| format!("foreign key {from} -> {to}({col})")));
+        let indexes: Vec<(String, i64)> =
+            sqlx::query_as(r#"SELECT name, "unique" FROM pragma_index_list(?) WHERE name NOT LIKE 'sqlite_autoindex_%'"#)
+                .bind(&table)
+                .fetch_all(&mut *conn)
+                .await?;
+        for (index, unique) in indexes {
+            let columns: Vec<String> = sqlx::query_scalar("SELECT coalesce(name, '') FROM pragma_index_info(?) ORDER BY seqno")
+                .bind(&index)
+                .fetch_all(&mut *conn)
+                .await?;
+            lines.push(format!("index {index} unique={unique} ({})", columns.join(",")));
+        }
+        lines.sort();
+        out.insert(table, lines);
+    }
+    Ok(out)
+}
+
+/// Refuse a ledger whose shape differs from what this program's migrations
+/// make (for example a version number another branch used for other
+/// tables).
+async fn check_shape(db: &SqlitePool) -> Result<()> {
+    let expected = {
+        let memory = crate::db::open_memory().await?;
+        crate::migrate::migrate_steps(&memory, SCHEMA.migrations).await?;
+        let expected = shape(&memory).await;
+        memory.close().await;
+        expected?
+    };
+    let mut found = shape(db).await?;
+    found.remove("schema_migrations");
+    let mut expected = expected;
+    expected.remove("schema_migrations");
+    if found != expected {
+        let mut differences = Vec::new();
+        for table in expected.keys().chain(found.keys()).collect::<std::collections::BTreeSet<_>>() {
+            match (expected.get(table), found.get(table)) {
+                (Some(_), None) => differences.push(format!("{table} is missing")),
+                (None, Some(_)) => differences.push(format!("{table} is not part of this program's schema")),
+                (Some(a), Some(b)) if a != b => differences.push(format!("{table}: expected {a:?}, found {b:?}")),
+                _ => {}
+            }
+        }
+        bail!("the list's schema differs from this program's: {}", differences.join("; "));
+    }
+    Ok(())
+}
+
 fn timestamp() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+/// The request breaks the ledger's rules (an empty title, a bad date, an
+/// unknown status). The homelab program answers it as a refusal of the
+/// input, so the Mac reports it as refused, not as a failure of the
+/// homelab (ADR-051, "One list on the homelab").
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Refused(pub String);
+
+/// The add names a category the ledger does not have.
+#[derive(Debug, thiserror::Error)]
+#[error("category not found: {0}")]
+pub struct UnknownCategory(pub String);
+
+/// True when `error` is the ledger refusing the request itself, as opposed
+/// to a busy database, a missing file or another failure of the machine.
+pub fn is_refusal(error: &anyhow::Error) -> bool {
+    refusal_kind(error).is_some()
+}
+
+/// What kind of refusal `error` is: `unknown_category`, `operation_reused`,
+/// `note_changed` (a note changed after it was read) or `rules` (any other
+/// rule of the list). `None` for a failure of the machine.
+pub fn refusal_kind(error: &anyhow::Error) -> Option<&'static str> {
+    error.chain().find_map(|cause| {
+        if cause.is::<UnknownCategory>() {
+            Some("unknown_category")
+        } else if cause.is::<ops::OperationReused>() {
+            Some("operation_reused")
+        } else if cause.is::<notes::NoteChanged>() {
+            Some("note_changed")
+        } else if cause.is::<Refused>()
+            || cause.is::<FilingConflict>()
+            || cause.is::<Conflict>()
+            || matches!(cause.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound))
+        {
+            Some("rules")
+        } else {
+            None
+        }
+    })
+}
+
 fn required(value: &str, field: &str, max: usize) -> Result<()> {
-    ensure!(
-        !value.trim().is_empty() && value.len() <= max && !value.contains('\0'),
-        "{field} must contain 1 to {max} bytes"
-    );
+    if value.trim().is_empty() || value.len() > max || value.contains('\0') {
+        return Err(Refused(format!("{field} must contain 1 to {max} bytes")).into());
+    }
     Ok(())
 }
 
@@ -393,24 +611,43 @@ fn date(value: Option<&str>) -> Result<Option<String>> {
         .map(|value| match AttentionDate::parse(value) {
             Some(AttentionDate::Day(day)) => Ok(day.to_string()),
             Some(AttentionDate::Instant(instant)) => Ok(instant.to_rfc3339()),
-            _ => bail!("use YYYY-MM-DD or an RFC 3339 timestamp"),
+            _ => Err(Refused("use YYYY-MM-DD or an RFC 3339 timestamp".into()).into()),
         })
         .transpose()
 }
 
+/// Begin a write transaction (`BEGIN IMMEDIATE`): it takes the write lock at
+/// once, so two writers never both read and then both write.
+pub(crate) async fn begin_write(db: &SqlitePool) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    Ok(db.begin_with("BEGIN IMMEDIATE").await?)
+}
+
 pub async fn add_category(db: &SqlitePool, name: &str) -> Result<()> {
+    let mut tx = begin_write(db).await?;
+    add_category_in(&mut tx, name).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn add_category_in(conn: &mut SqliteConnection, name: &str) -> Result<()> {
     required(name, "category", 80)?;
-    ensure!(name.trim() == name, "trim the category name");
+    if name.trim() != name {
+        return Err(Refused("trim the category name".into()).into());
+    }
     sqlx::query("INSERT OR IGNORE INTO categories(name) VALUES (?)")
         .bind(name)
-        .execute(db)
+        .execute(conn)
         .await?;
     Ok(())
 }
 
 pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
+    listing_in(&mut *db.acquire().await?, history).await
+}
+
+pub(crate) async fn listing_in(conn: &mut SqliteConnection, history: bool) -> Result<Listing> {
     let categories = sqlx::query_scalar("SELECT name FROM categories ORDER BY name COLLATE NOCASE")
-        .fetch_all(db)
+        .fetch_all(&mut *conn)
         .await?;
     let mut items: Vec<Item> = sqlx::query_as(
         "SELECT * FROM attention_items
@@ -418,16 +655,16 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
         ORDER BY created_at DESC, id",
     )
     .bind(history)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    let calendars = series::calendars(db).await?;
+    let calendars = series::calendars(&mut *conn).await?;
     for item in &mut items {
         if let (Some(series), Some(AttentionDate::Day(day))) = (
             &item.series_id,
             item.due_at.as_deref().and_then(AttentionDate::parse),
         ) {
             if let Some(names) = calendars.get(series).filter(|names| !names.is_empty()) {
-                item.holiday = holidays::note(db, names, day).await?;
+                item.holiday = holidays::note(&mut *conn, names, day).await?;
             }
         }
         if let Some(record) = &item.source_record {
@@ -440,15 +677,19 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
     Ok(Listing { categories, items })
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct AttentionHistory {
     #[ts(type = "unknown")]
     pub original: Option<Value>,
     pub events: Vec<AttentionEvent>,
+    /// With the list on the homelab: where this history was read from.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<remote::Origin>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct AttentionEvent {
     pub id: String,
@@ -459,10 +700,14 @@ pub struct AttentionEvent {
 }
 
 pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
+    history_in(&mut *db.acquire().await?, id).await
+}
+
+pub(crate) async fn history_in(conn: &mut SqliteConnection, id: &str) -> Result<AttentionHistory> {
     let original: Option<String> =
         sqlx::query_scalar("SELECT source_record FROM attention_items WHERE id=?")
             .bind(id)
-            .fetch_one(db)
+            .fetch_one(&mut *conn)
             .await
             .context("task not found")?;
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -470,7 +715,7 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
          WHERE item_id=? ORDER BY occurred_at,id",
     )
     .bind(id)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let events = rows
         .into_iter()
@@ -486,102 +731,169 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
     Ok(AttentionHistory {
         original: original.as_deref().map(serde_json::from_str).transpose()?,
         events,
+        origin: None,
     })
 }
 
 async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT name FROM categories WHERE name = ?")
+    sqlx::query_scalar::<_, String>("SELECT name FROM categories WHERE name = ?")
         .bind(name)
-        .fetch_one(conn)
-        .await
-        .context("category not found")
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| UnknownCategory(name.to_owned()).into())
 }
 
 const TITLE_MAX_BYTES: usize = 300;
 
-pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
+/// The checked fields of an add, before any database work.
+pub struct CheckedNew {
+    input: NewItem,
+    due_at: Option<String>,
+    planned_at: Option<String>,
+    urgent: bool,
+}
+
+impl CheckedNew {
+    pub fn input(&self) -> &NewItem {
+        &self.input
+    }
+}
+
+/// Check an add's fields without the ledger: every rule except the
+/// category, which only the ledger knows. The Mac runs this before it sends
+/// an add or writes it into an offline note.
+pub fn check_new(input: NewItem) -> Result<CheckedNew> {
     required(&input.title, "title", TITLE_MAX_BYTES)?;
     required(&input.source, "source", 120)?;
+    required(&input.category, "category", 80)?;
     if let Some(key) = &input.source_key {
         required(key, "source key", 500)?;
     }
     let due_at = date(input.due_at.as_deref())?;
     let planned_at = date(input.planned_at.as_deref())?;
     let urgent = input.urgent == Some(true);
-    let id = uuid::Uuid::new_v4().to_string();
+    Ok(CheckedNew { input, due_at, planned_at, urgent })
+}
+
+/// File a task: no operation id; each call files its own task, except an
+/// add whose source and source key name an existing task (`add_in`).
+pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
+    let value = ops::run(db, None, async |conn| Ok(serde_json::to_value(add_in(conn, input, None).await?)?)).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// The content of an add that identifies it with its operation id: its
+/// input. The time of the request is recorded with the operation but is not
+/// part of its identity, so the same add sent again with the same id is
+/// recognised whatever time a sender attaches to it.
+pub fn add_payload(input: &NewItem) -> Value {
+    serde_json::json!({"input": input})
+}
+
+/// File a task on the homelab. `op_id`, when given, is the operation id:
+/// it is recorded with the task in the same transaction, the same id with
+/// the same input returns the stored task and changes nothing, and the same
+/// id with other input is refused (`ops`). `requested_at` is when the
+/// sender asked for it, kept in the operation's record.
+pub async fn add_with(
+    db: &SqlitePool,
+    input: NewItem,
+    op_id: Option<&str>,
+    requested_at: DateTime<Utc>,
+) -> Result<Item> {
+    let payload = add_payload(&input);
+    let op = op_id.map(|id| ops::Op { id, command: "add", payload: &payload, requested_at });
+    let value = ops::run(db, op, async |conn| Ok(serde_json::to_value(add_in(conn, input, op_id).await?)?)).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// File a task inside the caller's transaction. An add with a source key
+/// whose source and key name an existing task returns that task when its
+/// original filing has the same details, and is refused
+/// ([`FilingConflict`]) when they differ. An add without a source key
+/// always files a new task.
+pub(crate) async fn add_in(conn: &mut SqliteConnection, input: NewItem, op_id: Option<&str>) -> Result<Item> {
+    let CheckedNew { input, due_at, planned_at, urgent } = check_new(input)?;
     let now = timestamp();
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let category = canonical_category(&mut tx, &input.category).await?;
+    let tx = conn;
+    let category = canonical_category(&mut *tx, &input.category).await?;
     let filing = serde_json::json!({
         "title": input.title.trim(), "category": category, "description": input.description,
         "source_url": input.source_url, "due_at": due_at, "planned_at": planned_at, "urgent": urgent,
     });
-    let item = sqlx::query_as::<_, Item>(
-        "INSERT INTO attention_items
-         (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?)
-         ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
-        .bind(&id).bind(&category).bind(input.title.trim())
-        .bind(&input.description).bind(&input.source).bind(&input.source_key)
-        .bind(&input.source_url).bind(if urgent {"urgent"} else {"normal"})
-        .bind(&due_at).bind(&planned_at).bind(&now).bind(&now).fetch_optional(&mut *tx).await?;
-    let item = match item {
-        Some(item) => {
-            sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, ?)")
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&id)
-                .bind(&now)
-                .bind(serde_json::json!({"filing": filing}).to_string())
-                .execute(&mut *tx)
-                .await?;
-            item
-        }
-        None => {
-            let prior: Item =
-                sqlx::query_as("SELECT * FROM attention_items WHERE source=? AND source_key=?")
-                    .bind(&input.source)
-                    .bind(&input.source_key)
-                    .fetch_one(&mut *tx)
+    let item = {
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = sqlx::query_as::<_, Item>(
+            "INSERT INTO attention_items
+             (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?)
+             ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
+            .bind(&id).bind(&category).bind(input.title.trim())
+            .bind(&input.description).bind(&input.source).bind(&input.source_key)
+            .bind(&input.source_url).bind(if urgent {"urgent"} else {"normal"})
+            .bind(&due_at).bind(&planned_at).bind(&now).bind(&now)
+            .fetch_optional(&mut *tx).await?;
+        match item {
+            Some(item) => {
+                let mut detail = serde_json::json!({"filing": filing});
+                if let Some(op) = op_id {
+                    detail["op_id"] = Value::from(op);
+                }
+                sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, ?)")
+                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(&id)
+                    .bind(&now)
+                    .bind(detail.to_string())
+                    .execute(&mut *tx)
                     .await?;
-            let detail: Option<String> = sqlx::query_scalar(
-                "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1"
-            ).bind(&prior.id).fetch_optional(&mut *tx).await?;
-            let detail: Value = detail
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
-                .unwrap_or_default();
-            let matches = match detail.get("filing") {
-                Some(original) => {
-                    let mut original = original.clone();
-                    if original
-                        .get("category")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&category))
-                    {
-                        original["category"] = Value::from(category.as_str());
-                    }
-                    original == filing
-                }
-                // Older rows have no original filing receipt. Compare values
-                // still present on the row and refuse an ambiguous mismatch.
-                None => {
-                    prior.title == input.title.trim()
-                        && prior.category.eq_ignore_ascii_case(&category)
-                        && prior.description == input.description
-                        && prior.source_url == input.source_url
-                        && date(prior.due_at.as_deref()).ok().as_ref() == Some(&due_at)
-                        && date(prior.planned_at.as_deref()).ok().as_ref() == Some(&planned_at)
-                        && (prior.priority == "urgent") == urgent
-                }
-            };
-            if !matches {
-                return Err(FilingConflict.into());
+                item
             }
-            prior
+            None => {
+                let prior: Item =
+                    sqlx::query_as("SELECT * FROM attention_items WHERE source=? AND source_key=?")
+                        .bind(&input.source)
+                        .bind(&input.source_key)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let detail: Option<String> = sqlx::query_scalar(
+                    "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1"
+                ).bind(&prior.id).fetch_optional(&mut *tx).await?;
+                let detail: Value = detail
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                let matches = match detail.get("filing") {
+                    Some(original) => {
+                        let mut original = original.clone();
+                        if original
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&category))
+                        {
+                            original["category"] = Value::from(category.as_str());
+                        }
+                        original == filing
+                    }
+                    // Older rows have no original filing receipt. Compare values
+                    // still present on the row and refuse an ambiguous mismatch.
+                    None => {
+                        prior.title == input.title.trim()
+                            && prior.category.eq_ignore_ascii_case(&category)
+                            && prior.description == input.description
+                            && prior.source_url == input.source_url
+                            && date(prior.due_at.as_deref()).ok().as_ref() == Some(&due_at)
+                            && date(prior.planned_at.as_deref()).ok().as_ref() == Some(&planned_at)
+                            && (prior.priority == "urgent") == urgent
+                    }
+                };
+                if !matches {
+                    return Err(FilingConflict.into());
+                }
+                prior
+            }
         }
     };
-    tx.commit().await?;
     Ok(item)
 }
 
@@ -600,7 +912,21 @@ pub async fn edit(
     fields: &Value,
     actor: &str,
 ) -> Result<Item> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_write(db).await?;
+    let item = edit_in(&mut tx, id, input, fields, actor).await?;
+    tx.commit().await?;
+    Ok(item)
+}
+
+/// [`edit`] inside the caller's transaction.
+pub(crate) async fn edit_in(
+    conn: &mut SqliteConnection,
+    id: &str,
+    input: Edit,
+    fields: &Value,
+    actor: &str,
+) -> Result<Item> {
+    let tx = conn;
     let previous: Item = sqlx::query_as("SELECT * FROM attention_items WHERE id=?")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -627,13 +953,12 @@ pub async fn edit(
         &previous.source_url
     };
     let status = input.status.as_deref().unwrap_or(&previous.status);
-    ensure!(
-        matches!(
-            status,
-            "open" | "in_progress" | "waiting" | "deferred" | "completed" | "cancelled"
-        ),
-        "invalid task status"
-    );
+    if !matches!(
+        status,
+        "open" | "in_progress" | "waiting" | "deferred" | "completed" | "cancelled"
+    ) {
+        return Err(Refused("invalid task status".into()).into());
+    }
     let now = timestamp();
     let completed_at = if status == "completed" {
         previous.completed_at.as_deref().or(Some(now.as_str()))
@@ -755,7 +1080,6 @@ pub async fn edit(
         .bind(detail.to_string())
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     Ok(item)
 }
 
@@ -766,9 +1090,17 @@ fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
+    let mut tx = begin_write(db).await?;
+    let value = import_in(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+/// [`import`] inside the caller's transaction.
+pub(crate) async fn import_in(conn: &mut SqliteConnection, input: Import) -> Result<Value> {
     required(&input.source, "source", 120)?;
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let category = canonical_category(&mut tx, &input.category).await?;
+    let tx = conn;
+    let category = canonical_category(&mut *tx, &input.category).await?;
     let mut task_ids = std::collections::HashSet::new();
     let mut event_ids = std::collections::HashSet::new();
     for row in &input.tasks {
@@ -844,9 +1176,11 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
             );
         }
     }
-    tx.commit().await?;
     Ok(serde_json::json!({"tasks":task_ids.len(),"events":event_ids.len()}))
 }
+
+#[cfg(test)]
+mod homelab_tests;
 
 #[cfg(test)]
 mod tests {
@@ -892,7 +1226,7 @@ mod tests {
                     .fetch_all(&db)
                     .await
                     .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
             // Opening again runs nothing.
             open_at(&path).await.unwrap();
         }
@@ -973,7 +1307,7 @@ mod tests {
                     .fetch_all(&db)
                     .await
                     .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
             let name: String =
                 sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version = 2")
                     .fetch_one(&db)

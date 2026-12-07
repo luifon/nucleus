@@ -14,7 +14,9 @@ fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
             "tools/hooks/delete-guard/src/dryrun.rs",
             "SQLITE_OPEN_READ_ONLY",
         ), // lists what a delete would remove
+        ("core/src/attention/transfer.rs", "db::admit"), // the export's lock and copy, after the gates; it writes only the new copy
         ("chores/backup/src/sqlite.rs", "backup"), // copies into a snapshot; writes only the copy
+        ("core/src/attention/backup.rs", "SQLITE_OPEN_READ_ONLY"), // the integrity check of a backup copy reads only that copy (ADR-051)
         ("chores/generations/src/schema.rs", "restore"), // ADR-043, under the gate it holds
         ("chores/generations/src/snapshot.rs", "restore"),
         ("chores/generations/src/reconcile.rs", "restore"),

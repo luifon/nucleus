@@ -44,28 +44,24 @@ truth for every background job on both platforms; the systemd units in
 hand (`nucleus deploy units check` and `cargo test -p deploy` fail on drift).
 `./target/release/nucleus deploy units list` lists the jobs.
 
-Every supported template is installed on every node. The `nucleus-swarm:`
-header declares whether a job acts only on the primary or on every node;
-control jobs take the takeover permit. `install.sh --dry-run` shows the
+Every job runs on the one local machine. `install.sh --dry-run` shows the
 changes; orphan templates are pruned within the instance's own prefix.
 
-| Job | Swarm kind | Trigger |
-|-----|-------|---------|
-| `discord` | control | KeepAlive |
-| `whatsapp` | every-node | KeepAlive |
-| `nucleus-dashboard` | every-node | KeepAlive |
-| `reminders-tick` | control | StartInterval 60 |
-| `work-tick` | control | StartInterval 60 |
-| `distiller` | control | 04:00 |
-| `skill-gap-learner` | control | 04:30 |
-| `gmail-metabolism` | control | StartInterval 3600 |
-| `news-fetcher` | control | 09:00 and 19:00 |
-| `vault-check` | control | StartInterval 3600 (runs when `[vault_check] cron` is due) |
-| `bot-restart` | every-node | 04:00 |
-| `backup` | every-node | :00/:15/:30/:45 (runs when `[backup] cron` is due) |
-| `generations-supervisor` | every-node | StartInterval 60, at load |
-| `vault-sync` | every-node | KeepAlive |
-| `node` | every-node | KeepAlive (root-owned binary in `/usr/local/lib/nucleus-node`) |
+| Job | Trigger |
+|-----|---------|
+| `discord` | KeepAlive |
+| `whatsapp` | KeepAlive |
+| `nucleus-dashboard` | KeepAlive |
+| `reminders-tick` | StartInterval 60 |
+| `distiller` | 04:00 |
+| `skill-gap-learner` | 04:30 |
+| `gmail-metabolism` | StartInterval 3600 |
+| `news-fetcher` | 09:00 and 19:00 |
+| `vault-check` | StartInterval 3600 (runs when `[vault_check] cron` is due) |
+| `bot-restart` | 04:00 |
+| `backup` | :00/:15/:30/:45 (runs when `[backup] cron` is due) |
+| `generations-supervisor` | StartInterval 60, at load |
+| `models-check` | 06:20 |
 
 ## Checking the jobs: `check.sh`
 
@@ -89,7 +85,7 @@ The checks run in this order:
 | `--repair` | For each job with LWCR flags and no running process, run `install.sh <service>` (bootout + bootstrap). A flagged job with a running process (every KeepAlive bot, or a periodic job during a run) is not booted out, because that stops the run and a stopped reminders tick leaves its lock behind; the fix command is printed instead. The installer selects the exact job name. |
 | (always) | Each job is loaded, and `launchctl print` shows no `LWCR` line. |
 | `--since <epoch>` | FAIL for each `nucleus*.ips` in `~/Library/Logs/DiagnosticReports` newer than the epoch that contains `CODESIGNING` or `Code Signature Invalid`. |
-| `--start` | For each job whose installed plist has `StartInterval` ≤ 60 (currently `reminders-tick` and `work-tick`): wait for a running run to end, `launchctl kickstart` the job (no `-k`), and poll `launchctl print`. PASS when `runs` increased and the run exited 0, or is still running at the timeout. FAIL when `runs` did not increase, kickstart failed, or the run ended with a non-zero exit code or a signal. A job still running at the timeout before the kickstart gets a WARN and is not started. A reminders tick sends only reminders that are already due and a work tick only polls, so an early run has no other effect. |
+| `--start` | For each job whose installed plist has `StartInterval` ≤ 60 (currently `reminders-tick` and `generations-supervisor`): wait for a running run to end, `launchctl kickstart` the job (no `-k`), and poll `launchctl print`. PASS when `runs` increased and the run exited 0, or is still running at the timeout. FAIL when `runs` did not increase, kickstart failed, or the run ended with a non-zero exit code or a signal. A job still running at the timeout before the kickstart gets a WARN and is not started. An early reminders tick sends only reminders that are already due. |
 
 `NUCLEUS_JOB_START_TIMEOUT` (default 20 s) and `NUCLEUS_JOB_POLL_INTERVAL`
 (default 2 s) change the wait for `--start`.

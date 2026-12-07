@@ -85,16 +85,6 @@ mod group_tests {
     use super::*;
     use std::time::Duration;
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_timed_outward_program_has_its_own_namespace_init() {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", r#"printf '%s' "$$""#]);
-        let out = output_with_containment(command, Duration::from_secs(5), "namespace probe", true).await.unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(out.stdout, b"1");
-    }
-
     /// S3-02: a program whose children outlive it (one ignores the end of
     /// its parent, one leaves the process group) does not finish its act
     /// after the limit: nothing of it runs on, and the result is

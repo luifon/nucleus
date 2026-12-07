@@ -616,6 +616,23 @@ of the database writes that may be lost, then type `rollback` to confirm.
 Pass `--yes` from that terminal to confirm without a prompt. Bot sessions,
 skill-fires, and other Nucleus sessions cannot use this command.
 
+## Rule 17 — The operator's list (ADR-051)
+
+Read and write the list only with `./target/release/nucleus needs-me`; never
+open `memory/attention.db` or the vault's `.needs-me/` folder directly. With
+`[needs_me] mode = "remote"` in `nucleus.toml` the list is one database on
+the homelab and the command reaches it over SSH. When the homelab is not
+reachable, a read shows the copy and says from when (`origin`), `add` writes
+the task as one markdown note into the vault's `0-Inbox/Needs-me/` folder
+and says so (the homelab files it later; the notes waiting there are listed
+under `notes`), and every other change is refused with "The change was not
+made" (tell the operator; do it again when the homelab is back). A change
+that got no answer ends with "It is not confirmed whether the change was
+made": read the list and repeat the change only if it is not there. "The
+homelab refused the change" means the list's rules refused it (say why). Do
+not retry in a loop, and do not report a task written as a note as being on
+the list.
+
 ## When in doubt
 
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit

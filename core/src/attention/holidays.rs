@@ -9,7 +9,7 @@
 use anyhow::{ensure, Result};
 use chrono::{Datelike, Days, NaiveDate, Weekday};
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 pub const BUILT_IN: [&str; 2] = ["BR", "US"];
 
@@ -150,7 +150,7 @@ pub fn valid_calendar_name(name: &str) -> Result<()> {
 }
 
 /// A calendar a series may name: a built-in one or one with operator rows.
-pub async fn known_calendar(db: &SqlitePool, name: &str) -> Result<bool> {
+pub async fn known_calendar(db: &mut SqliteConnection, name: &str) -> Result<bool> {
     if BUILT_IN.contains(&name) {
         return Ok(true);
     }
@@ -167,6 +167,16 @@ pub async fn known_calendar(db: &SqlitePool, name: &str) -> Result<bool> {
 /// ordered by day and calendar.
 pub async fn between(
     db: &SqlitePool,
+    calendars: &[String],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<Holiday>> {
+    between_in(&mut *db.acquire().await?, calendars, from, to).await
+}
+
+/// [`between`] on one connection (inside the caller's read transaction).
+pub async fn between_in(
+    db: &mut SqliteConnection,
     calendars: &[String],
     from: NaiveDate,
     to: NaiveDate,
@@ -198,7 +208,7 @@ pub async fn between(
         .bind(calendar)
         .bind(from.to_string())
         .bind(to.to_string())
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
         out.extend(rows.into_iter().map(|(day, name)| Holiday {
             calendar: calendar.clone(),
@@ -214,7 +224,7 @@ pub async fn between(
 
 /// The note shown on an item whose deadline is a holiday in one of its
 /// series' calendars, or `None` when the day is no holiday there.
-pub async fn note(db: &SqlitePool, calendars: &[String], day: NaiveDate) -> Result<Option<String>> {
+pub async fn note(db: &mut SqliteConnection, calendars: &[String], day: NaiveDate) -> Result<Option<String>> {
     let mut names: Vec<(String, Vec<String>)> = Vec::new();
     for calendar in calendars {
         let mut found = computed(calendar, day);
@@ -224,7 +234,7 @@ pub async fn note(db: &SqlitePool, calendars: &[String], day: NaiveDate) -> Resu
             )
             .bind(calendar)
             .bind(day.to_string())
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?,
         );
         found.dedup();
@@ -250,6 +260,14 @@ pub async fn note(db: &SqlitePool, calendars: &[String], day: NaiveDate) -> Resu
 }
 
 pub async fn add(db: &SqlitePool, calendar: &str, day: NaiveDate, name: &str) -> Result<()> {
+    let mut tx = super::begin_write(db).await?;
+    add_in(&mut tx, calendar, day, name).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`add`] inside the caller's transaction.
+pub(crate) async fn add_in(db: &mut SqliteConnection, calendar: &str, day: NaiveDate, name: &str) -> Result<()> {
     valid_calendar_name(calendar)?;
     ensure!(
         !name.trim().is_empty() && name.len() <= 120 && name.trim() == name,
@@ -265,6 +283,14 @@ pub async fn add(db: &SqlitePool, calendar: &str, day: NaiveDate, name: &str) ->
 }
 
 pub async fn remove(db: &SqlitePool, calendar: &str, day: NaiveDate, name: &str) -> Result<bool> {
+    let mut tx = super::begin_write(db).await?;
+    let removed = remove_in(&mut tx, calendar, day, name).await?;
+    tx.commit().await?;
+    Ok(removed)
+}
+
+/// [`remove`] inside the caller's transaction.
+pub(crate) async fn remove_in(db: &mut SqliteConnection, calendar: &str, day: NaiveDate, name: &str) -> Result<bool> {
     Ok(
         sqlx::query("DELETE FROM holidays WHERE calendar=? AND day=? AND name=?")
             .bind(calendar)
@@ -313,15 +339,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::attention::open_at(&dir.path().join("a.db")).await.unwrap();
         let both = vec!["BR".to_owned(), "US".to_owned()];
+        let mut conn = db.acquire().await.unwrap();
         assert_eq!(
-            note(&db, &both, d("2026-12-25")).await.unwrap().as_deref(),
+            note(&mut conn, &both, d("2026-12-25")).await.unwrap().as_deref(),
             Some("The deadline, Fri 2026-12-25, is a holiday: Christmas Day (BR, US)")
         );
-        assert_eq!(note(&db, &both, d("2026-12-24")).await.unwrap(), None);
+        assert_eq!(note(&mut conn, &both, d("2026-12-24")).await.unwrap(), None);
         add(&db, "BR-SP", d("2026-07-09"), "Constitutionalist Revolution").await.unwrap();
-        assert!(known_calendar(&db, "BR-SP").await.unwrap());
+        assert!(known_calendar(&mut conn, "BR-SP").await.unwrap());
         assert_eq!(
-            note(&db, &["BR-SP".to_owned()], d("2026-07-09")).await.unwrap().as_deref(),
+            note(&mut conn, &["BR-SP".to_owned()], d("2026-07-09")).await.unwrap().as_deref(),
             Some("The deadline, Thu 2026-07-09, is a holiday: Constitutionalist Revolution (BR-SP)")
         );
         let listed = between(&db, &both, d("2026-12-24"), d("2027-01-01")).await.unwrap();

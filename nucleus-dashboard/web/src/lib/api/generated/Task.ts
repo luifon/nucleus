@@ -42,8 +42,7 @@ delivery_failed_at: string | null,
 delivery_error: string | null,
 /**
  * Directory the worker session runs in; `None` = the workspace root.
- * Set only by in-process producers (the issue pipeline, ADR-036), never
- * from the CLI.
+ * Never set from the CLI.
  */
 workdir: string | null,
 /**

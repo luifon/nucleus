@@ -34,14 +34,20 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
     let zone = nucleus_tz();
     let now = Utc::now();
     let output = match cli.command {
-        Command::Attention => {
-            let db = attention::open(&workspace).await?;
-            serde_json::to_value(home::attention_home(
-                attention::listing(&db, true).await?,
-                now,
-                zone,
-            ))?
-        }
+        Command::Attention => match attention::remote::Remote::for_workspace(&workspace)? {
+            Some(remote) => {
+                let (listing, origin, notes) = remote.listing(true).await?;
+                serde_json::to_value(home::attention_home_from(listing, origin, notes, now, zone))?
+            }
+            None => {
+                let db = attention::open(&workspace).await?;
+                serde_json::to_value(home::attention_home(
+                    attention::listing(&db, true).await?,
+                    now,
+                    zone,
+                ))?
+            }
+        },
         Command::Calendar { date, period } => serde_json::to_value(
             home::calendar(&home::Sources::from_env(), date, period, zone).await?,
         )?,

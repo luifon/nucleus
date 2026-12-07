@@ -665,4 +665,27 @@ mod tests {
         assert!(!list.is_empty());
     }
 
+    /// The Blocked list orders its lines by kind, then by number.
+    #[tokio::test]
+    async fn lines_are_ordered_by_kind_then_number() {
+        let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
+            "mix",
+            vec![
+                Entry::new(Pending::JobApplication { id: 9 }),
+                Entry::new(Pending::FailedFire { reminder: 1, failures: 1, paused: true, one_shot: true }),
+                Entry::new(Pending::JobApplication { id: 2 }),
+                Entry::new(Pending::ModelRecommendation { id: 4 }),
+            ],
+        ))];
+        let list = collect(&sources, &CredentialRules::default()).await;
+        let order: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
+        assert_eq!(
+            order,
+            vec![(Kind::FailedFire, 1), (Kind::JobApplication, 2), (Kind::JobApplication, 9), (Kind::Model, 4)]
+        );
+        assert_eq!(
+            list.lines[0].text,
+            "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"
+        );
+    }
 }

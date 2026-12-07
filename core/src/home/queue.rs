@@ -33,6 +33,16 @@ pub struct AttentionHome {
     pub by_date: Vec<usize>,
     pub overdue: usize,
     pub urgent: usize,
+    /// Set when the list is on the homelab: the homelab itself, or its copy
+    /// when the homelab is not reachable.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::attention::remote::Origin>,
+    /// Offline notes in the vault's notes folder that are not on the list
+    /// yet.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<crate::attention::notes::NotesBlock>,
 }
 
 fn instant(value: AttentionDate, zone: Tz, deadline: bool) -> Option<DateTime<Utc>> {
@@ -169,7 +179,24 @@ pub fn attention_home(mut listing: Listing, now: DateTime<Utc>, zone: Tz) -> Att
         by_date,
         overdue,
         urgent,
+        origin: None,
+        notes: None,
     }
+}
+
+/// [`attention_home`] of a list read from the homelab or its copy, with
+/// where it came from and the offline notes (shown apart from the list).
+pub fn attention_home_from(
+    listing: Listing,
+    origin: crate::attention::remote::Origin,
+    notes: crate::attention::notes::NotesBlock,
+    now: DateTime<Utc>,
+    zone: Tz,
+) -> AttentionHome {
+    let mut home = attention_home(listing, now, zone);
+    home.origin = Some(origin);
+    home.notes = (!notes.is_empty()).then_some(notes);
+    home
 }
 
 #[cfg(test)]
@@ -251,6 +278,7 @@ mod tests {
                     detail: serde_json::json!({"source_date": occurred_at}),
                 })
                 .collect(),
+                origin: None,
             },
             chrono_tz::America::Los_Angeles,
         );

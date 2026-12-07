@@ -46,6 +46,24 @@ widgets = [
 # Recent Notes. Empty by default.
 # recent_exclude_folders = ["private-folder"]
 
+# Where the operator's list is (ADR-051, "One list on the homelab"). Without
+# this table, or with mode = "local", it is memory/attention.db of this
+# workspace. With mode = "remote", every reader and writer on this machine
+# runs the needs-me program on another machine over SSH; when that machine
+# does not answer, reads come from its snapshot in sync_dir, an add is
+# written as a markdown note into notes_dir (the other machine files it
+# later), and every other write is refused.
+# [needs_me]
+# mode = "remote"
+# ssh_host = "your-ssh-alias"
+# run_as = "your-user"                       # through runuser; empty: the SSH login
+# program = "/absolute/path/to/needs-me"     # on the other machine
+# sync_dir = "/absolute/path/to/vault/.needs-me"   # on this machine
+# notes_dir = "/absolute/path/to/vault/0-Inbox/Needs-me"   # default: this folder of the vault of sync_dir
+# connect_timeout_secs = 3
+# call_timeout_secs = 6                      # 2 to 7: FreeDesk stops reads at 8 s
+# `mode` is required once the table exists; a table without it is an error.
+
 [news]
 # Informational — the real schedule is the plist's StartCalendarInterval
 # (09:00 + 19:00 local, ADR-031).

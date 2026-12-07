@@ -1,0 +1,35 @@
+# One run of the filing job of offline notes (ADR-051, "Offline notes and
+# the filing job"): `needs-me-file-notes.sh` files the notes waiting in the
+# vault's notes folder with one temporary Claude Code session, then exits.
+# Started by needs-me-file-notes.timer (every 30 minutes) and
+# needs-me-file-notes.path (when the notes folder changes).
+#
+# A user unit of the vault's owner (the session uses that account's Claude
+# sign-in; the account needs lingering: `loginctl enable-linger __USER__`).
+# Replace __PROGRAM_DIR__ (the folder of the needs-me program, the script
+# and the prompt file), __WORK_DIR__ (a folder for this job only) and
+# __CLAUDE_BIN__, then:
+#   install -m 644 needs-me-file-notes.{service,timer,path} ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+# The session runs in __WORK_DIR__/session and reads nothing outside it.
+# Claude Code asks once per folder whether it is trusted. Answer it before
+# the first run: `install -d -m 700 __WORK_DIR__/session`, start `claude`
+# once in that folder as this account and choose "Yes, I trust this folder"
+# (the script records a problem when it sees the question). Then:
+#   systemctl --user enable --now needs-me-file-notes.timer needs-me-file-notes.path
+[Unit]
+Description=File the offline notes of the operator's list
+
+[Service]
+Type=oneshot
+Environment=NEEDS_ME_PROGRAM=__PROGRAM_DIR__/needs-me
+Environment=NEEDS_ME_FILING_DIR=__WORK_DIR__
+Environment=NEEDS_ME_FILING_PROMPT=__PROGRAM_DIR__/needs-me-file-notes-prompt.md
+Environment=NEEDS_ME_CLAUDE_BIN=__CLAUDE_BIN__
+Environment=NEEDS_ME_FILING_MODEL=sonnet
+Environment=NEEDS_ME_FILING_LIMIT_SECS=900
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=__PROGRAM_DIR__/needs-me-file-notes.sh
+# The time limit of the session plus the waits of the script.
+TimeoutStartSec=1200
+UMask=0077

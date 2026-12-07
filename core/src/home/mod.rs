@@ -1,7 +1,7 @@
 //! Shared read models for the operator's Home views.
 mod calendar;
 mod queue;
-pub use queue::{attention_home, project_history, AttentionHome};
+pub use queue::{attention_home, attention_home_from, project_history, AttentionHome};
 mod vault;
 
 pub use calendar::{calendar, Calendar, CalendarPeriod, Reply};

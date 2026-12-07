@@ -1187,8 +1187,15 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     // delays a reminder. Ledger errors are logged; pending filings stay in
     // reminders.db and are retried on the next tick.
     file_pending_series(&pool, workspace_root).await;
-    if let Err(e) = materialize_series(workspace_root, Utc::now()).await {
-        tracing::warn!(err = %format!("{e:#}"), "recurring series pass failed");
+    match nucleus_core::attention::remote::Remote::for_workspace(workspace_root) {
+        // The homelab job runs the schedule pass next to the list.
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(e) = materialize_series(workspace_root, Utc::now()).await {
+                tracing::warn!(err = %format!("{e:#}"), "recurring series pass failed");
+            }
+        }
+        Err(e) => tracing::warn!(err = %format!("{e:#}"), "reading the needs_me settings failed"),
     }
     Ok(())
 }
@@ -1231,25 +1238,77 @@ async fn file_pending_series(pool: &sqlx::SqlitePool, workspace_root: &Path) {
             return;
         }
     };
-    let db = match nucleus_core::attention::open(workspace_root).await {
-        Ok(db) => Some(db),
+    use nucleus_core::attention::remote::Remote;
+    use nucleus_core::cmd::attention::Fire;
+    // In remote mode all filings of the tick go to the homelab in ONE SSH
+    // call (`reminder-fired-batch`), so a tick spends at most one call
+    // deadline (7 s at most) on the homelab, answered or not. A fire is
+    // filed once per slot by the series' own keys, so a call without an
+    // answer is simply repeated on the next tick.
+    let remote = match Remote::for_workspace(workspace_root) {
+        Ok(remote) => remote,
         Err(e) => {
-            tracing::warn!(err = %format!("{e:#}"), "opening the attention ledger failed");
-            None
+            tracing::warn!(err = %format!("{e:#}"), "reading the needs_me settings failed");
+            return;
         }
     };
-    for (reminder_id, slot, attempts) in pending {
-        let result = match (&db, chrono::NaiveDate::parse_from_str(&slot, "%Y-%m-%d")) {
-            (None, _) => Err(anyhow!("attention ledger unavailable")),
-            (_, Err(e)) => Err(anyhow!("stored slot {slot:?} is not a date: {e}")),
-            (Some(db), Ok(day)) => {
-                nucleus_core::attention::series::reminder_fired(db, reminder_id, day).await
+    let db = match &remote {
+        Some(_) => None,
+        None => match nucleus_core::attention::open(workspace_root).await {
+            Ok(db) => Some(db),
+            Err(e) => {
+                tracing::warn!(err = %format!("{e:#}"), "opening the attention ledger failed");
+                None
             }
+        },
+    };
+    let mut answers: std::collections::HashMap<(i64, String), Result<usize, String>> = std::collections::HashMap::new();
+    if let Some(remote) = &remote {
+        let fires: Vec<Fire> = pending
+            .iter()
+            .filter_map(|(reminder, slot, _)| {
+                chrono::NaiveDate::parse_from_str(slot, "%Y-%m-%d").ok().map(|day| Fire { reminder: *reminder, day })
+            })
+            .collect();
+        if !fires.is_empty() {
+            let body = serde_json::to_string(&fires).unwrap_or_default();
+            match remote.write_repeatable(&["reminder-fired-batch".to_owned()], &body).await {
+                Ok(serde_json::Value::Array(results)) => {
+                    for result in results {
+                        let key = (result["reminder"].as_i64().unwrap_or_default(), result["day"].as_str().unwrap_or_default().to_owned());
+                        let answer = match result["error"].as_str() {
+                            Some(error) => Err(error.to_owned()),
+                            None => Ok(result["filed"].as_u64().unwrap_or(0) as usize),
+                        };
+                        answers.insert(key, answer);
+                    }
+                }
+                Ok(other) => tracing::warn!(answer = %other, "the homelab's answer to the filings is not a list"),
+                Err(e) => {
+                    for fire in &fires {
+                        answers.insert((fire.reminder, fire.day.to_string()), Err(format!("{e:#}")));
+                    }
+                }
+            }
+        }
+    }
+    for (reminder_id, slot, attempts) in pending {
+        let result: Result<usize> = match (&remote, &db, chrono::NaiveDate::parse_from_str(&slot, "%Y-%m-%d")) {
+            (_, _, Err(e)) => Err(anyhow!("stored slot {slot:?} is not a date: {e}")),
+            (Some(_), _, Ok(_)) => match answers.remove(&(reminder_id, slot.clone())) {
+                Some(Ok(filed)) => Ok(filed),
+                Some(Err(error)) => Err(anyhow!(error)),
+                None => Err(anyhow!("the homelab's answer does not name this fire")),
+            },
+            (None, None, _) => Err(anyhow!("attention ledger unavailable")),
+            (None, Some(db), Ok(day)) => nucleus_core::attention::series::reminder_fired(db, reminder_id, day)
+                .await
+                .map(|filed| filed.len()),
         };
         let error = match &result {
             Ok(filed) => {
-                if !filed.is_empty() {
-                    tracing::info!(id = reminder_id, count = filed.len(), %slot, "reminder fire filed series tasks");
+                if *filed > 0 {
+                    tracing::info!(id = reminder_id, count = filed, %slot, "reminder fire filed series tasks");
                 }
                 None
             }
@@ -2200,6 +2259,83 @@ mod series_filing_tests {
         let items = attention::listing(&db, false).await.unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Monthly statements");
+    }
+
+    /// ADR-051, "One list on the homelab": with the list on an unreachable
+    /// homelab, one tick makes one SSH call, the filings stay recorded for
+    /// the next tick, and the local ledger is not created.
+    #[tokio::test]
+    async fn an_unreachable_homelab_costs_one_call_per_tick_and_keeps_the_filings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let calls = root.join("calls");
+        let ssh = root.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\necho call >> '{}'\nexit 255\n", calls.display())).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            root.join("nucleus.toml"),
+            format!(
+                "[needs_me]\nmode = \"remote\"\nssh_host = \"h\"\nprogram = \"/needs-me\"\nsync_dir = \"{}\"\nssh_program = \"{}\"\n",
+                root.join("sync").display(),
+                ssh.display()
+            ),
+        )
+        .unwrap();
+        let pool = store::open(&root.join("memory/reminders.db")).await.unwrap();
+        store::record_series_filing(&pool, 46, "2026-12-01").await.unwrap();
+        store::record_series_filing(&pool, 47, "2026-12-01").await.unwrap();
+        store::record_series_filing(&pool, 48, "2026-12-01").await.unwrap();
+        file_pending_series(&pool, root).await;
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert_eq!(store::pending_series_filings(&pool).await.unwrap().len(), 3);
+        assert!(!root.join("memory/attention.db").exists());
+    }
+
+    /// Review 3, finding 10: a slow homelab that answers costs one call per
+    /// tick for all filings, not one call each.
+    #[tokio::test]
+    async fn a_slow_answering_homelab_gets_all_filings_in_one_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let calls = root.join("calls");
+        let ssh = root.join("ssh");
+        // Answers after a second: reminder 46 filed, 47 failed, the others
+        // not named.
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\ncat > '{}'\necho call >> '{}'\nsleep 1\nprintf '%s' '{{\"needs_me_reply\":1,\"status\":\"ok\",\"result\":[{{\"reminder\":46,\"day\":\"2026-12-01\",\"filed\":1}},{{\"reminder\":47,\"day\":\"2026-12-01\",\"error\":\"series broken\"}}]}}'\n",
+                root.join("body").display(),
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            root.join("nucleus.toml"),
+            format!(
+                "[needs_me]\nmode = \"remote\"\nssh_host = \"h\"\nprogram = \"/needs-me\"\nsync_dir = \"{}\"\nssh_program = \"{}\"\n",
+                root.join("sync").display(),
+                ssh.display()
+            ),
+        )
+        .unwrap();
+        let pool = store::open(&root.join("memory/reminders.db")).await.unwrap();
+        for reminder in 46..58 {
+            store::record_series_filing(&pool, reminder, "2026-12-01").await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        file_pending_series(&pool, root).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("body")).unwrap()).unwrap();
+        assert_eq!(body.as_array().unwrap().len(), 12, "every filing in the one call");
+        // 46 is filed; the other 11 stay for the next tick.
+        assert_eq!(store::pending_series_filings(&pool).await.unwrap().len(), 11);
     }
 }
 
