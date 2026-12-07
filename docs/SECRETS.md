@@ -90,7 +90,7 @@ Substitution happens at install/load time:
 
 ```bash
 # Quick audit — these should return zero matches in committed files:
-git ls-files | xargs grep -l "$NUCLEUS_USER_NAME\|$NUCLEUS_PERSONAL_EMAIL" 2>/dev/null
+git ls-files | xargs grep -l "$NUCLEUS_USER_NAME" 2>/dev/null
 ```
 
 If anything shows up, route it through env vars before committing.

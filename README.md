@@ -657,6 +657,34 @@ fails on that channel when it is due; cancel it and add it again with
 another channel. `memory/discord.db` and `memory/models.db` are no longer
 opened; keep them with the backed-up state or move them to the Trash.
 
+### Remove round 4 jobs and settings (2026-12-07)
+
+Unload and remove the `reminders-tick` and `skill-gap-learner` jobs
+(preview with `--dry-run --remove-job reminders-tick` and
+`--dry-run --remove-job skill-gap-learner`; a full `install.sh` run also
+lists them, because their templates are gone), and install the new
+`needs-you-tick` job (`./tools/launchd/install.sh --jobs needs-you-tick`
+on the Mac, the systemd installer on Linux). The new job runs the
+locked-broker check, the login-step notices and the daily Blocked message
+that the reminders tick ran before.
+
+In `nucleus.toml`, delete `[reminders]`, `[skill_learner]`,
+`calendar_default_duration_min` under `[gmail]`,
+`dashboard_reindex_fresh_secs` and `dashboard_reindex_wait_secs` under
+`[vault_search]`, and `auto_apply_private_skills`, `auto_daily_limit`,
+`auto_max_diff_chars`, `codex_bin` and `reviewer_timeout_secs` under
+`[agents]`. Each loads with one warning until it is removed. In `.env`,
+delete `NUCLEUS_PERSONAL_EMAIL`; keep the `NUCLEUS_NTFY_*` lines if the
+backup or update alerts use ntfy.
+
+The `Skill` hook is gone from the repository's `.claude/settings.json`
+and from the settings Nucleus gives its sessions; restart open Claude
+Code sessions in this checkout to drop it. `memory/reminders.db` stays:
+usage accounting still reads it to name the sessions of past reminder
+fires. `memory/skill_learner.db`, the reminders and learner logs, lock
+files and diaries are no longer written; keep them with the backed-up
+state or move them to the Trash.
+
 ### Remove installed ADR-040 hooks
 
 Run these commands to remove the approvals hooks.
