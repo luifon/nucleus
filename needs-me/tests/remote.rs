@@ -442,3 +442,19 @@ fn a_restore_needs_the_copy_named_twice_and_its_dry_run_never_migrates() {
     assert!(String::from_utf8_lossy(&dry.stderr).contains("migration versions"), "{}", String::from_utf8_lossy(&dry.stderr));
     assert_eq!(sql("SELECT count(*) FROM schema_migrations WHERE version = 6"), "0", "not migrated");
 }
+
+/// Found in the way-back rehearsal: a command's writes must be in the
+/// database file itself when the program ends, so a copy of that file
+/// alone is complete.
+#[test]
+fn a_finished_command_leaves_its_writes_in_the_database_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    program(&config, &["add"], &serde_json::to_string(&item("In the file")).unwrap());
+    let wal = dir.path().join("data/attention.db-wal");
+    assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0, "the log still holds writes");
+    let alone = dir.path().join("alone.db");
+    std::fs::copy(dir.path().join("data/attention.db"), &alone).unwrap();
+    let out = Command::new("sqlite3").arg(&alone).arg("SELECT title FROM attention_items").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "In the file");
+}

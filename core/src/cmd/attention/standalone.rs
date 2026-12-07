@@ -336,7 +336,9 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
         (None, Some(_)) => bail!("--requested-at needs --op-id"),
         (None, None) => None,
     };
-    Ok(match cli.command {
+    // After the command the write-ahead log is moved into the database file
+    // and the pool is closed, so a copy of the file alone is complete.
+    let result: Result<Value> = async { Ok(match cli.command {
         Top::Init => json!({"database": db_path.display().to_string()}),
         Top::Digest { .. } | Top::Compare { .. } | Top::Export { .. } | Top::Restore { .. } => {
             unreachable!("handled above")
@@ -411,7 +413,14 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
             ProblemsCommand::List { all } => serde_json::to_value(pending::problems(&db, all).await?)?,
             ProblemsCommand::Ack { id } => json!({"acknowledged": pending::ack(&db, &id, Utc::now()).await?}),
         },
-    })
+    }) }
+    .await;
+    // Best effort: another process that reads the list at this moment can
+    // keep part of the log; the move procedures copy with `export`, never
+    // with `cp`.
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&db).await;
+    db.close().await;
+    result
 }
 
 /// The homelab job: one process that applies pending files, files due
