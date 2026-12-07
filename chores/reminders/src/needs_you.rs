@@ -172,11 +172,9 @@ impl Source for Unopened {
     }
 }
 
-/// The view as the dashboard shows it: source text filtered with the
-/// workspace's credential rules.
+/// The view as the dashboard shows it.
 pub async fn list(workspace_root: &Path, reminders: Option<SqlitePool>) -> List {
-    let rules = nucleus_core::secret_filter::CredentialRules::from_workspace(workspace_root);
-    needs_you::collect(&sources(workspace_root, reminders), &rules).await
+    needs_you::collect(&sources(workspace_root, reminders)).await
 }
 
 /// The daily message's step of a reminders tick, in `NUCLEUS_TZ`. A
@@ -269,7 +267,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Preview => {
             let all = sources(&ws, pool);
-            let list = needs_you::collect(&all, &nucleus_core::secret_filter::CredentialRules::default()).await;
+            let list = needs_you::collect(&all).await;
             let bodies = daily::messages(&settings.needs_you.texts, &list, settings.public_urls.nucleus.as_deref());
             if bodies.is_empty() {
                 println!("(the list is empty: no message would be sent)");
@@ -346,7 +344,6 @@ mod tests {
     async fn texts(pool: &SqlitePool, now: DateTime<Utc>) -> Vec<String> {
         let list = needs_you::collect(
             &[Box::new(Fixed(failed_fires(pool, now).await.unwrap())) as Box<dyn Source>],
-            &nucleus_core::secret_filter::CredentialRules::default(),
         )
         .await;
         for l in &list.lines {

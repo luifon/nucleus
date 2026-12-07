@@ -3,7 +3,6 @@ import { unlockBrowser, passkeyUnlock } from "./api/operator";
 import { unlockBroker } from "./api/broker";
 import { deleteChat } from "./api/chat";
 import { ApiError, jsonGet, jsonPost, textGet } from "./api/client";
-import { acceptSuggestion, moveSkill } from "./api/skills";
 import { finishUnlock, requestUnlock, subscribeUnlock } from "./gate";
 
 afterEach(() => {
@@ -75,10 +74,8 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
     return { result, asked };
   }
 
-  test("review DG-5: the skills actions and the chat delete open the unlock step and are sent once more", async () => {
+  test("review DG-5: the chat delete opens the unlock step and is sent once more", async () => {
     for (const [name, call, body] of [
-      ["move", () => moveSkill({ path: "/p", name: "x" } as never), { ok: true }],
-      ["accept", () => acceptSuggestion(1, "h"), { ok: true }],
       ["delete chat", () => deleteChat("c1"), { ok: true, deleted: "c1" }],
     ] as const) {
       const replies = [locked(), ok(body)];

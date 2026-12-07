@@ -85,17 +85,6 @@ calendar = [{ hour = 4, minute = 0 }]
 log = "distiller.log"
 
 [[job]]
-name = "skill-gap-learner"
-description = "Nucleus skill-gap learner (ADR-017)"
-notes = """
-The nightly learner reviews transcripts and diaries, files skill suggestions,
-and archives stale skills. It logs its results and sends no message."""
-command = ["{bin}", "skill-gap-learner", "learn"]
-claude = true
-calendar = [{ hour = 4, minute = 30 }]
-log = "skill-gap-learner.log"
-
-[[job]]
 name = "gmail-metabolism"
 description = "Nucleus inbox sweep"
 command = ["{bin}", "gmail-metabolism"]

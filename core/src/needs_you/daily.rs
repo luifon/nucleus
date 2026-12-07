@@ -199,7 +199,7 @@ pub async fn tick<Tz: TimeZone>(
     };
     let day_s = day.format("%Y-%m-%d").to_string();
     // The message never carries source text; the default rules redact none.
-    let list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
+    let list = super::collect(sources).await;
     if !list.unreadable.is_empty() {
         let since = crate::chore_state::watermark(workspace_root, UNREADABLE_SINCE_KEY).await?;
         let first = since
@@ -374,7 +374,7 @@ mod tests {
         let ws = tmp.path();
         let cfg = NeedsYouConfig::default();
         let some: Vec<Box<dyn Source>> =
-            vec![Box::new(Fixed(vec![Entry::new(Pending::JobApplication { id: 3 }).with_source_text("MODEL TEXT")]))];
+            vec![Box::new(Fixed(vec![Entry::new(Pending::JobApplication { id: 3 })]))];
 
         // Before nine: nothing, and the day stays open.
         assert_eq!(tick(ws, &cfg, Some(URL), &some, &at("2026-11-14", "08:00")).await.unwrap(), Outcome::NotDue);

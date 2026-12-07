@@ -24,7 +24,6 @@ Usage: nucleus <command> [args...]
 Services (run by launchd):
   distiller             daily diary distillation pass
   reminders <sub>       time-triggered notifications (due|add|list|show|…)
-  skill-gap-learner     transcript sweep + curator (learn|sweep|backfill)
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
@@ -39,7 +38,6 @@ Operator tools:
   session-search        FTS5 search over session transcripts
   vault-search          FTS5 search over the Obsidian vault
   session-send          send a message into another agent session
-  skills <sub>          skill suggestions (suggestions list|show|accept|…, suggest)
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   needs-you <sub>       what waits on you (list|preview)
@@ -47,7 +45,6 @@ Operator tools:
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   operator-auth <sub>   dashboard operator authentication
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
-  agents <sub>          learned skill edits and reviewer trust
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
   broker <sub>          login broker (serve|status|unlock|lock|login)
@@ -110,25 +107,6 @@ async fn run_main() -> Result<()> {
         return Ok(());
     }
 
-    // `skills record-use` runs inside a session's tool call (the `Skill`
-    // hook): its whole run, start gates included, ends after the deadline.
-    if name == "skills" && argv.get(1).is_some_and(|a| a == "record-use") {
-        // The `--settings` hook names the instance root: the deadline's
-        // failure line goes there (a real, absolute folder with `memory/`).
-        let ws = argv
-            .iter()
-            .position(|a| a == "--workspace")
-            .and_then(|i| argv.get(i + 1))
-            .map(std::path::PathBuf::from)
-            .filter(|w| w.is_absolute() && w.join("memory").is_dir());
-        std::thread::spawn(move || {
-            std::thread::sleep(nucleus_core::cmd::skills::RECORD_DEADLINE);
-            if let Some(w) = &ws {
-                nucleus_core::skill_learner::uses::log_failure(w, "deadline");
-            }
-            std::process::exit(nucleus_core::skill_learner::uses::EXIT_DEADLINE);
-        });
-    }
     // `usage limit-reading` is the status line command of every session
     // Nucleus starts (ADR-049 C4): the same, with its own deadline. Its
     // stdout is the status line, so it prints its fixed text when ended.
@@ -188,13 +166,11 @@ async fn run_main() -> Result<()> {
             | "needs-me"
             | "session-send"
             | "session-search"
-            | "skills"
             | "operator-auth"
             | "generations"
             | "rollback"
             | "self-test"
             | "schema-versions"
-            | "agents"
             | "secrets"
             | "sandbox"
             | "deploy"
@@ -221,14 +197,12 @@ async fn run_main() -> Result<()> {
         }
         "reminders" => reminders::run(sub).await,
         "needs-you" => reminders::needs_you::run(sub).await,
-        "skill-gap-learner" => skill_gap_learner::run(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "session-search" => nucleus_core::cmd::session_search::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,
         "vault-check" => vault_check::run(sub).await,
         "backup" => backup::run(sub).await,
         "session-send" => nucleus_core::cmd::session_send::run(sub).await,
-        "skills" => nucleus_core::cmd::skills::run(sub).await,
         "usage" => nucleus_core::cmd::usage::run(sub).await,
         "home" => nucleus_core::cmd::home::run(sub).await,
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
@@ -241,7 +215,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "print the migration versions of every database as JSON")?;
             generations::print_schema_versions(schemas::ALL)
         }
-        "agents" => nucleus_core::cmd::agents::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
         "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "broker" => nucleus_core::cmd::broker::run(sub).await,

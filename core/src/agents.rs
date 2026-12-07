@@ -14,9 +14,7 @@
 //! the session DBs and the run-log index. The registry describes the fixed
 //! set of agents, not their individual executions.
 
-pub mod private_git;
 pub mod trust;
-pub mod evidence;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

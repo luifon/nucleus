@@ -18,7 +18,6 @@ pub struct Settings {
     pub obsidian: ObsidianConfig,
     pub diary: DiaryConfig,
     pub distiller: DistillerConfig,
-    pub skill_learner: SkillLearnerConfig,
     pub news: NewsConfig,
     pub gmail: GmailConfig,
     pub reminders: RemindersConfig,
@@ -123,169 +122,6 @@ fn default_distiller_cron() -> String {
     "0 4 * * *".to_string()
 }
 
-/// Skill-gap learner settings (ADR-017, ADR-038). All defaulted so an
-/// operator's nucleus.toml without a `[skill_learner]` table still loads.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct SkillLearnerConfig {
-    /// Periodic `learn` schedule (informational; real schedule in the plist).
-    #[serde(default = "default_skill_learner_cron")]
-    pub cron: String,
-    /// Agent-created skills idle this long are marked stale.
-    #[serde(default = "default_stale_days")]
-    pub stale_after_days: u32,
-    /// Agent-created skills idle this long are auto-archived (never deleted).
-    #[serde(default = "default_archive_days")]
-    pub archive_after_days: u32,
-    /// Master switch for the transcript sweep and the backfill (ADR-038).
-    /// The diary gap pass and the curator are gated by whether the launchd
-    /// job is installed.
-    #[serde(default = "default_true_bool")]
-    pub enabled: bool,
-    /// Agent labels whose sessions are automated and never reviewed,
-    /// matched as prefixes (ADR-023's synthetic labels are always skipped
-    /// as well). Bot chats and unlabelled terminal sessions are reviewed.
-    #[serde(default = "default_skip_agents")]
-    pub skip_agents: Vec<String>,
-    /// Pre-filter: a part of a session needs at least this many operator
-    /// turns to be reviewed at all.
-    #[serde(default = "default_min_user_turns")]
-    pub min_user_turns: u32,
-    /// Pre-filter: tool calls in the part that make it worth a review on
-    /// their own.
-    #[serde(default = "default_min_tool_calls")]
-    pub min_tool_calls: u32,
-    /// Pre-filter: operator turns that read as a correction or frustration.
-    #[serde(default = "default_min_corrections")]
-    pub min_corrections: u32,
-    /// Pre-filter: failed tool calls followed later by a successful call of
-    /// the same tool.
-    #[serde(default = "default_min_error_recoveries")]
-    pub min_error_recoveries: u32,
-    /// Pre-filter for sessions read from the session index (no tool calls
-    /// there): operator turns that make the part worth a review without a
-    /// correction.
-    #[serde(default = "default_index_min_user_turns")]
-    pub index_min_user_turns: u32,
-    /// Largest rendered conversation one review sees, in bytes. A longer
-    /// new part is split into consecutive parts of at most this size, each
-    /// reviewed on its own. At most 24 KiB, so the whole review prompt stays
-    /// under the typed-prompt limit.
-    #[serde(default = "default_review_window_bytes")]
-    pub review_window_bytes: usize,
-    /// Most review sessions the live sweep runs in one run; the rest wait
-    /// for the next run.
-    #[serde(default = "default_live_max_reviews")]
-    pub live_max_reviews: u32,
-    /// Most review sessions the backfill runs per night.
-    #[serde(default = "default_backfill_per_night")]
-    pub backfill_per_night: u32,
-    /// The backfill stops for the night once it has created more than this
-    /// many suggestions that day.
-    #[serde(default = "default_backfill_max_new_per_night")]
-    pub backfill_max_new_per_night: u32,
-    /// A candidate workflow (work a review saw that may repeat) is promoted
-    /// to a suggestion once it has evidence on this many distinct local
-    /// dates.
-    #[serde(default = "default_candidate_min_days")]
-    pub candidate_min_days: u32,
-    /// An open candidate that got no new evidence for this many days is
-    /// dropped (its row stays, as `expired`).
-    #[serde(default = "default_candidate_expire_days")]
-    pub candidate_expire_days: u32,
-    /// Most candidate promotions (one review session each) per run; the
-    /// rest wait for the next run.
-    #[serde(default = "default_promotions_per_night")]
-    pub promotions_per_night: u32,
-    // The nightly WhatsApp notice (`notify`, `[skill_learner.texts]`) was
-    // removed by ADR-046: pending suggestions are reported in the daily
-    // "Blocked" message. Serde ignores the old keys, so a
-    // nucleus.toml that still sets them loads.
-}
-
-impl Default for SkillLearnerConfig {
-    fn default() -> Self {
-        Self {
-            cron: default_skill_learner_cron(),
-            stale_after_days: default_stale_days(),
-            archive_after_days: default_archive_days(),
-            enabled: true,
-            skip_agents: default_skip_agents(),
-            min_user_turns: default_min_user_turns(),
-            min_tool_calls: default_min_tool_calls(),
-            min_corrections: default_min_corrections(),
-            min_error_recoveries: default_min_error_recoveries(),
-            index_min_user_turns: default_index_min_user_turns(),
-            review_window_bytes: default_review_window_bytes(),
-            live_max_reviews: default_live_max_reviews(),
-            backfill_per_night: default_backfill_per_night(),
-            backfill_max_new_per_night: default_backfill_max_new_per_night(),
-            candidate_min_days: default_candidate_min_days(),
-            candidate_expire_days: default_candidate_expire_days(),
-            promotions_per_night: default_promotions_per_night(),
-        }
-    }
-}
-
-fn default_skill_learner_cron() -> String {
-    "30 4 * * *".to_string()
-}
-fn default_stale_days() -> u32 {
-    30
-}
-fn default_archive_days() -> u32 {
-    90
-}
-fn default_candidate_min_days() -> u32 {
-    2
-}
-fn default_candidate_expire_days() -> u32 {
-    14
-}
-fn default_promotions_per_night() -> u32 {
-    5
-}
-fn default_skip_agents() -> Vec<String> {
-    [
-        "reminders-fire",
-        "calendar-fire",
-        "news-fetcher",
-        "skill-gap-learner",
-        "distiller",
-        "gmail-metabolism",
-        "jobs",
-        "chat-title",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
-}
-fn default_min_user_turns() -> u32 {
-    2
-}
-fn default_min_tool_calls() -> u32 {
-    40
-}
-fn default_min_corrections() -> u32 {
-    1
-}
-fn default_min_error_recoveries() -> u32 {
-    3
-}
-fn default_index_min_user_turns() -> u32 {
-    8
-}
-fn default_review_window_bytes() -> usize {
-    24 * 1024
-}
-fn default_live_max_reviews() -> u32 {
-    20
-}
-fn default_backfill_per_night() -> u32 {
-    10
-}
-fn default_backfill_max_new_per_night() -> u32 {
-    5
-}
 fn default_true_bool() -> bool {
     true
 }
@@ -1406,28 +1242,11 @@ impl Default for TasksConfig {
     }
 }
 
-/// Agent profiles, engineers, automatic edits and the track record
-/// (ADR-042, `[agents]`). Every number here is a limit code enforces.
+/// The runner programs (`[agents]`). The skill learner's keys were removed
+/// in ADR-052's fourth round; an old key loads with one warning.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentsConfig {
-    /// ADR-049 C10 fix round (ruling C10-1/C10-2): a learned patch of a
-    /// private skill applies without the operator's accept (after the
-    /// source rule, the code checks and the second review). Off (the
-    /// default): every learned skill change waits for him. With it on, text
-    /// that a session read from outside the operator (a web page, a mail,
-    /// a contact's message, an issue) can become instructions in his own
-    /// sessions; the source of a change cannot be proven. A new skill
-    /// always waits.
-    pub auto_apply_private_skills: bool,
-    /// Most learned changes applied by themselves per target per local day.
-    pub auto_daily_limit: u32,
-    /// Largest change an automatic edit may make: the characters removed
-    /// plus the characters added, counted per changed line.
-    pub auto_max_diff_chars: usize,
-    /// The Codex binary of the second review (`codex exec`). launchd has no
-    /// shell PATH (Rule 5); use an absolute path there.
-    pub codex_bin: String,
     /// Third runner: canonical executable path and operator-recorded SHA-256.
     #[serde(default)]
     pub opencode_bin: String,
@@ -1448,22 +1267,15 @@ pub struct AgentsConfig {
     /// Linux machine, where the sandbox was verified. Default false.
     #[serde(default)]
     pub windowless_runners_on_macos: bool,
-    /// The second review is stopped after this many seconds.
-    pub reviewer_timeout_secs: u64,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
         Self {
-            auto_apply_private_skills: false,
-            auto_daily_limit: 3,
-            auto_max_diff_chars: 2_000,
-            codex_bin: "codex".into(),
             opencode_bin: String::new(),
             opencode_sha256: String::new(),
             codex_env: Vec::new(),
             windowless_runners_on_macos: false,
-            reviewer_timeout_secs: 600,
         }
     }
 }
@@ -1705,8 +1517,6 @@ struct TomlConfig {
     diary: DiaryConfig,
     #[serde(default)]
     distiller: DistillerConfig,
-    #[serde(default)]
-    skill_learner: SkillLearnerConfig,
     news: NewsConfig,
     gmail: GmailConfig,
     #[serde(default)]
@@ -1747,7 +1557,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 10] = [
+    static REMOVED_SECTIONS: [(&str, Once); 11] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1758,6 +1568,7 @@ fn warn_retired_settings(text: &str) {
         ("nodes", Once::new()),
         ("swarm", Once::new()),
         ("vault_sync", Once::new()),
+        ("skill_learner", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
@@ -1765,12 +1576,6 @@ fn warn_retired_settings(text: &str) {
         }
     }
     warn_removed_dashboard_auth(value.get("approvals"));
-    if value.get("skill_learner").is_some_and(|settings| {
-        settings.get("notify").is_some() || settings.get("texts").is_some()
-    }) {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner WhatsApp notice settings in nucleus.toml"));
-    }
     if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
         [
             "knowledge_max_chars", "size_review_percent", "auto_apply_operator_session_knowledge",
@@ -1780,6 +1585,14 @@ fn warn_retired_settings(text: &str) {
     }) {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml"));
+    }
+    if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
+        ["auto_apply_private_skills", "auto_daily_limit", "auto_max_diff_chars", "codex_bin", "reviewer_timeout_secs"]
+            .iter()
+            .any(|key| agents.contains_key(*key))
+    }) {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner settings in [agents] in nucleus.toml"));
     }
 
 }
@@ -1868,7 +1681,6 @@ impl Settings {
             obsidian: toml.obsidian,
             diary: toml.diary,
             distiller: toml.distiller,
-            skill_learner: toml.skill_learner,
             news: toml.news,
             gmail,
             reminders: toml.reminders,
@@ -2244,37 +2056,6 @@ mod vault_config_tests {
         assert!(search.credential_content_regex.is_empty());
         assert_eq!(check.cron, "0 20 * * 0");
         assert!(!check.scheduled_apply);
-    }
-}
-
-#[cfg(test)]
-mod skill_learner_config_tests {
-    use super::*;
-
-    /// The documented example and the code defaults must not drift.
-    #[test]
-    fn example_skill_learner_table_matches_defaults() {
-        let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
-        let cfg: SkillLearnerConfig = example["skill_learner"].clone().try_into().unwrap();
-        let d = SkillLearnerConfig::default();
-        assert_eq!(cfg.backfill_max_new_per_night, d.backfill_max_new_per_night);
-        assert_eq!(
-            (cfg.candidate_min_days, cfg.candidate_expire_days, cfg.promotions_per_night),
-            (d.candidate_min_days, d.candidate_expire_days, d.promotions_per_night)
-        );
-        let empty: SkillLearnerConfig = toml::from_str("").unwrap();
-        assert_eq!(empty.promotions_per_night, d.promotions_per_night);
-    }
-
-    /// ADR-046 removed the nightly notice; a nucleus.toml that still sets
-    /// its keys loads.
-    #[test]
-    fn the_removed_notice_keys_still_load() {
-        let cfg: SkillLearnerConfig = toml::from_str(
-            "notify = true\n[texts]\nnotice_one = \"x {link}\"\nnotice_many = \"{count} {link}\"\n",
-        )
-        .unwrap();
-        assert_eq!(cfg.promotions_per_night, SkillLearnerConfig::default().promotions_per_night);
     }
 }
 

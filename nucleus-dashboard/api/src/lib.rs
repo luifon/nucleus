@@ -250,17 +250,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         }
     }
 
-    // Skills router — lists and manages the skill tiers
-    // (`nucleus_core::skills::LibraryRoots`): personal =
-    // `.nucleus/.claude/skills` (gitignored), repo = `.claude/skills`
-    // (committed), global = `$HOME/.claude/skills`, plus both archives. All
-    // tolerated-missing. The reminders pool lets writes refuse to move a
-    // skill a live reminder references.
-    let mut skills_state = handlers::skills::SkillsState::new(&workspace_root, reminders_pool.clone());
-    skills_state.gate = operator_gate.clone();
-    let skills_state = Arc::new(skills_state);
-    app = app.nest(handlers::skills::PREFIX, handlers::skills::router(skills_state));
-
 
     // What needs you (ADR-046) — the code-built list of what waits on the
     // operator, from every source's store. Read-only; always mounted (a
@@ -655,7 +644,7 @@ mod logins_tests {
         assert_eq!(get("/api/health").await.0, axum::http::StatusCode::OK);
         let (status, body) = get("/logins?step=x").await;
         assert_eq!((status, body.as_str()), (axum::http::StatusCode::OK, "<!doctype html>logins"));
-        for path in ["/chat/api/sessions", "/vault/api/recent", "/needs-you/api/list", "/skills/api/list"] {
+        for path in ["/chat/api/sessions", "/vault/api/recent", "/needs-you/api/list"] {
             let (status, body) = get(path).await;
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
             assert!(body.contains("no such API route"), "{path}: {body}");

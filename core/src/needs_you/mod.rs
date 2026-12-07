@@ -5,18 +5,10 @@
 //! item kind, its number, and the few code-owned fields its line needs (a
 //! plan version, a stage, a count). The line and its recommendation are
 //! written here, per item kind ([`Pending::line`]); a source cannot add text
-//! to a line, so no model output or outside text reaches one. A source may
-//! attach the text its store already holds as a recommendation (a
-//! suggestion's rationale, a review's recommendation): that text is shown
-//! only on the dashboard, labelled as the source's, after the secret filter
-//! and [`SOURCE_TEXT_CHARS`] ([`Entry::with_source_text`]). The WhatsApp
-//! message never carries it.
+//! to a line, so no model output or outside text reaches one.
 //!
-//! Sources read the work items (ADR-036), the skill suggestions (ADR-038),
-//! the lead questions of work runs in planning, the knowledge
-//! suggestions that wait, monthly agent reviews and learned changes reverted
-//! after a failed item (ADR-042, ADR-049 C10); the reminders crate adds the failed reminder fires
-//! (ADR-006), and the ADR-045 login items come from the locked-broker store
+//! Sources read the off-site backup problems (ADR-039), the session start
+//! problems, and the ADR-045 login items from the locked-broker store
 //! (`broker::alert`) and the login client's record
 //! ([`sources::BrokerLogins`]). Job applications
 //! have their [`Pending`] variant and line here already; until their store
@@ -30,10 +22,6 @@ pub mod sources;
 use anyhow::Result;
 use serde::Serialize;
 
-/// Longest source text (a rationale, a reviewer's recommendation) the
-/// dashboard shows, in characters, after the secret filter.
-pub const SOURCE_TEXT_CHARS: usize = 280;
-
 /// What kind of thing waits. The dashboard groups and labels lines by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
@@ -44,11 +32,6 @@ pub enum Kind {
     /// A session start that fails on a screen only the operator can clear
     /// (review of the first real run, M5; `runner::start_problems`).
     SessionStart,
-    /// ADR-038 skill suggestions.
-    SkillSuggestion,
-    /// ADR-049 C10: learned changes reverted after a failed item (or that
-    /// could not be reverted), for a few days.
-    AutoEdit,
     /// ADR-039 amendment: the off-site backup copy failed, is near its size
     /// limit, or has not run.
     Backup,
@@ -64,8 +47,6 @@ impl Kind {
         match self {
             Kind::LoginStep => "login",
             Kind::SessionStart => "session start",
-            Kind::SkillSuggestion => "skill suggestion",
-            Kind::AutoEdit => "learned change",
             Kind::Backup => "backup",
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
@@ -92,28 +73,12 @@ pub enum LoginNeed {
     OperatorStep,
 }
 
-/// What an ADR-042 automatic edit changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoEditTarget {
-    Skill,
-}
-
 /// One thing that waits, as code-owned facts. Numbers are the source's own
 /// ids (the work item number, the request number, the suggestion id …).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
     /// ADR-045: a login that needs the operator.
     Login { need: LoginNeed },
-    /// ADR-038, ADR-049 C10 fix round: the learned skill changes that wait
-    /// for the operator, as one line with their number (`patches` of them
-    /// patch an existing skill). Before C10 the list had one line per
-    /// pending suggestion; now it has one line in all.
-    SkillSuggestion { waiting: i64, patches: i64 },
-    /// ADR-049 C10 (rule D10.3): learned change `id` was reverted after a
-    /// failed item (`reverted`), or a failure is linked to it and the
-    /// revert could not be done (`!reverted`). Shown for a few days, once
-    /// per change.
-    AutoEdit { id: i64, target: AutoEditTarget, reverted: bool },
     /// ADR-039 amendment: open row `id` of `backup_offsite.db`
     /// `offsite_items`.
     OffsiteBackup { id: i64, problem: crate::backup_offsite::Problem },
@@ -153,8 +118,6 @@ impl Pending {
     pub fn kind(&self) -> Kind {
         match self {
             Pending::Login { .. } => Kind::LoginStep,
-            Pending::SkillSuggestion { .. } => Kind::SkillSuggestion,
-            Pending::AutoEdit { .. } => Kind::AutoEdit,
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
@@ -202,30 +165,6 @@ impl Pending {
                     "/logins".into(),
                 )
             },
-            Pending::SkillSuggestion { waiting, patches } => Written {
-                numbered: false,
-                ..w(
-                    waiting,
-                    format!(
-                        "{} {} for you ({}, {})",
-                        plural(waiting, "learned skill change", "learned skill changes"),
-                        if waiting == 1 { "waits" } else { "wait" },
-                        plural(patches, "patch", "patches"),
-                        plural(waiting - patches, "new skill", "new skills")
-                    ),
-                    "accept or reject them on the skills page".into(),
-                    "/skills".into(),
-                )
-            },
-            Pending::AutoEdit { id, target, reverted } => w(
-                id,
-                match (target, reverted) {
-                    (AutoEditTarget::Skill, true) => "a learned skill change was reverted after a failed item".into(),
-                    (AutoEditTarget::Skill, false) => "a learned skill change linked to a failed item could not be reverted".into(),
-                },
-                if reverted { "nothing to do; a new change of it will wait for you".to_string() } else { format!("check the file, then undo it with `nucleus skills revert {id}`") },
-                format!("/skills?auto_edit={id}"),
-            ),
             Pending::OffsiteBackup { id, problem } => {
                 use crate::backup_offsite::Problem;
                 let (state, recommendation) = match problem {
@@ -299,44 +238,22 @@ impl Pending {
             state: w.state,
             recommendation: w.recommendation,
             route: w.route,
-            source_label: None,
-            source_text: None,
             since: None,
-        }
-    }
-
-    /// The label of the source text this kind may carry on the dashboard.
-    fn source_label(&self) -> Option<&'static str> {
-        match self {
-            Pending::SkillSuggestion { .. } => {
-                Some("the suggestion's rationale (reviewer text)")
-            }
-            _ => None,
         }
     }
 }
 
-/// What a source reports: one pending item, optionally with the text its
-/// store holds as a recommendation and when it started waiting.
+/// What a source reports: one pending item, and when it started waiting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub pending: Pending,
-    /// Raw source text (a rationale, a reviewer's recommendation): shown on
-    /// the dashboard only, labelled, after the secret filter and the cap.
-    /// Ignored for kinds that carry none.
-    pub source_text: Option<String>,
     /// When the item started waiting (RFC 3339), when the store knows.
     pub since: Option<String>,
 }
 
 impl Entry {
     pub fn new(pending: Pending) -> Self {
-        Entry { pending, source_text: None, since: None }
-    }
-
-    pub fn with_source_text(mut self, text: impl Into<String>) -> Self {
-        self.source_text = Some(text.into());
-        self
+        Entry { pending, since: None }
     }
 
     pub fn since(mut self, at: impl Into<String>) -> Self {
@@ -361,11 +278,6 @@ pub struct Line {
     pub recommendation: String,
     /// The dashboard page where the operator acts on the item.
     pub route: String,
-    /// Whose text `source_text` is. Set only together with it.
-    pub source_label: Option<String>,
-    /// The source's own recommendation, after the secret filter and the
-    /// length cap. Dashboard only.
-    pub source_text: Option<String>,
     /// When the item started waiting (RFC 3339), when the store knows.
     pub since: Option<String>,
 }
@@ -412,25 +324,9 @@ impl Source for NotBuilt {
     }
 }
 
-/// The source text as the dashboard shows it: credentials redacted, on one
-/// line, at most [`SOURCE_TEXT_CHARS`] characters (cut with `…`). `None`
-/// when nothing is left.
-pub fn clean_source_text(rules: &crate::secret_filter::CredentialRules, text: &str) -> Option<String> {
-    let redacted = rules.redact(text).text;
-    let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() {
-        return None;
-    }
-    if line.chars().count() <= SOURCE_TEXT_CHARS {
-        return Some(line);
-    }
-    let cut: String = line.chars().take(SOURCE_TEXT_CHARS - 1).collect();
-    Some(format!("{}…", cut.trim_end()))
-}
-
 /// Build the list from `sources`, in kind order then number order. A source
 /// that fails is named in `unreadable`; the others still report.
-pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::CredentialRules) -> List {
+pub async fn collect(sources: &[Box<dyn Source>]) -> List {
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
     for s in sources {
@@ -446,12 +342,6 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
         .into_iter()
         .map(|e| {
             let mut line = e.pending.line();
-            if let (Some(label), Some(raw)) = (e.pending.source_label(), e.source_text.as_deref()) {
-                if let Some(text) = clean_source_text(rules, raw) {
-                    line.source_label = Some(label.to_string());
-                    line.source_text = Some(text);
-                }
-            }
             line.since = e.since;
             line
         })
@@ -466,8 +356,6 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::StartProblems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
@@ -477,7 +365,6 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secret_filter::CredentialRules;
 
     /// Review T5: the kinds whose stores are not built yet are each one
     /// named source that reports nothing; the built ones read their stores
@@ -491,8 +378,6 @@ mod tests {
             names,
             [
                 "login steps",
-                "skill suggestions",
-                "learned changes",
                 "off-site backup",
                 "session start problems",
                 "job applications"
@@ -501,7 +386,7 @@ mod tests {
         for s in &all {
             assert!(s.pending().await.unwrap().is_empty(), "{} reported something", s.name());
         }
-        let list = collect(&all, &CredentialRules::default()).await;
+        let list = collect(&all).await;
         assert!(list.is_empty());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "no store is created");
     }
@@ -521,14 +406,6 @@ mod tests {
             (
                 Pending::Login { need: LoginNeed::OperatorStep },
                 "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
-            ),
-            (
-                Pending::SkillSuggestion { waiting: 3, patches: 2 },
-                "skill suggestion · 3 learned skill changes wait for you (2 patches, 1 new skill) → accept or reject them on the skills page",
-            ),
-            (
-                Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill, reverted: true },
-                "learned change #11 · a learned skill change was reverted after a failed item → nothing to do; a new change of it will wait for you",
             ),
             (
                 Pending::OffsiteBackup { id: 7, problem: crate::backup_offsite::Problem::Failed { runs: 2 } },
@@ -595,49 +472,24 @@ mod tests {
 
     #[tokio::test]
     async fn each_fixture_gives_exactly_one_line_and_an_empty_source_none() {
-        let rules = CredentialRules::default();
         for (p, want) in fixtures() {
             let sources: Vec<Box<dyn Source>> =
                 vec![Box::new(Fixed("one", vec![Entry::new(p.clone())])), Box::new(Fixed("empty", vec![])), Box::new(NotBuilt { name: "later" })];
-            let list = collect(&sources, &rules).await;
+            let list = collect(&sources).await;
             assert_eq!(list.lines.len(), 1);
             assert_eq!(list.lines[0].text, want);
             assert!(list.unreadable.is_empty());
         }
         let none: Vec<Box<dyn Source>> = vec![Box::new(NotBuilt { name: "a" }), Box::new(Fixed("b", vec![]))];
-        assert!(collect(&none, &rules).await.is_empty());
+        assert!(collect(&none).await.is_empty());
     }
 
-    #[tokio::test]
-    async fn source_text_is_dashboard_only_filtered_capped_and_labelled() {
-        let rules = CredentialRules::from_env_text("API_TOKEN=supersecretvalue123\n");
-        let long = format!("Use it daily with supersecretvalue123. {}", "word ".repeat(200));
-        let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
-            "s",
-            vec![
-                Entry::new(Pending::SkillSuggestion { waiting: 1, patches: 0 }).with_source_text(long),
-                // A kind without a source label never shows source text.
-                Entry::new(Pending::JobApplication { id: 2 }).with_source_text("MODEL TEXT"),
-            ],
-        ))];
-        let list = collect(&sources, &rules).await;
-        let skill = list.lines.iter().find(|l| l.kind == Kind::SkillSuggestion).unwrap();
-        let text = skill.source_text.as_deref().unwrap();
-        assert!(!text.contains("supersecretvalue123"));
-        assert!(text.contains("[redacted]"));
-        assert!(text.chars().count() <= SOURCE_TEXT_CHARS);
-        assert!(text.ends_with('…'));
-        assert!(skill.source_label.as_deref().unwrap().contains("rationale"));
-        assert!(!skill.text.contains("Use it daily"), "the line never carries source text");
-        let work = list.lines.iter().find(|l| l.kind == Kind::JobApplication).unwrap();
-        assert_eq!((work.source_text.as_deref(), work.source_label.as_deref()), (None, None));
-    }
 
     #[tokio::test]
     async fn a_failing_source_is_named_and_the_others_still_report() {
         let sources: Vec<Box<dyn Source>> =
             vec![Box::new(Broken), Box::new(Fixed("ok", vec![Entry::new(Pending::JobApplication { id: 1 })]))];
-        let list = collect(&sources, &CredentialRules::default()).await;
+        let list = collect(&sources).await;
         assert_eq!(list.unreadable, vec!["broken store".to_string()]);
         assert_eq!(list.lines.len(), 1);
         assert!(!list.is_empty());
@@ -654,7 +506,7 @@ mod tests {
                 Entry::new(Pending::JobApplication { id: 2 }),
             ],
         ))];
-        let list = collect(&sources, &CredentialRules::default()).await;
+        let list = collect(&sources).await;
         let order: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
         assert_eq!(order, vec![(Kind::FailedFire, 1), (Kind::JobApplication, 2), (Kind::JobApplication, 9)]);
         assert_eq!(

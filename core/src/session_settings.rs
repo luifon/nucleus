@@ -1,4 +1,4 @@
-//! Limit readings and skill-use records for tool-free Claude Code sessions.
+//! Limit readings for tool-free Claude Code sessions.
 
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -27,16 +27,6 @@ pub fn instance_root(fallback: &Path) -> PathBuf {
 pub fn status_line_command(program: &Path, root: &Path) -> String {
     format!(
         "cd {} && {} usage limit-reading --workspace {}",
-        quote(&root.to_string_lossy()),
-        quote(&program.to_string_lossy()),
-        quote(&root.to_string_lossy())
-    )
-}
-
-/// The skill-use hook command (the binary itself, no script).
-pub fn skill_hook_command(program: &Path, root: &Path) -> String {
-    format!(
-        "cd {} && {} skills record-use --workspace {}",
         quote(&root.to_string_lossy()),
         quote(&program.to_string_lossy()),
         quote(&root.to_string_lossy())
@@ -95,10 +85,6 @@ pub fn build(session: Session<'_>) -> Option<String> {
     }
     Some(json!({
         "statusLine": line,
-        "hooks": { "PostToolUse": [{ "matcher": "Skill", "hooks": [{
-            "type": "command",
-            "command": skill_hook_command(program, session.root),
-        }] }] },
         "permissions": { "deny": deny_rules(program, session.root) },
     }).to_string())
 }

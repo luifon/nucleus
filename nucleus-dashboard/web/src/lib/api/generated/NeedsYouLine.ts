@@ -26,15 +26,6 @@ recommendation: string,
  */
 route: string,
 /**
- * Whose text `source_text` is. Set only together with it.
- */
-source_label: string | null,
-/**
- * The source's own recommendation, after the secret filter and the
- * length cap. Dashboard only.
- */
-source_text: string | null,
-/**
  * When the item started waiting (RFC 3339), when the store knows.
  */
 since: string | null, };

@@ -120,12 +120,6 @@ function NeedsYouRow({ line, marked }: { line: NeedsYouLine; marked: boolean }) 
           </span>
         )}
       </Link>
-      {line.source_text && line.source_label && (
-        <details className="mt-1.5 text-xs text-[var(--color-nucleus-faint)]">
-          <summary className="cursor-pointer select-none">{line.source_label}</summary>
-          <p className="mt-1 whitespace-pre-wrap break-words">{line.source_text}</p>
-        </details>
-      )}
     </li>
   );
 }

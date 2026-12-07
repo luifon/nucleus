@@ -1213,7 +1213,7 @@ async fn the_report_turns_a_failed_status_into_an_item_and_one_alert() {
 
     // The ADR-046 view lists it.
     let src = nucleus_core::needs_you::sources::OffsiteBackup { workspace_root: ws.clone() };
-    let list = nucleus_core::needs_you::collect(&[Box::new(src) as Box<dyn nucleus_core::needs_you::Source>], &Default::default()).await;
+    let list = nucleus_core::needs_you::collect(&[Box::new(src) as Box<dyn nucleus_core::needs_you::Source>]).await;
     assert_eq!(list.lines.len(), 1);
     assert_eq!(list.lines[0].kind, nucleus_core::needs_you::Kind::Backup);
 

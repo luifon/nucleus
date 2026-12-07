@@ -9,8 +9,6 @@ const line = (kind: NeedsYouLine["kind"], number: number): NeedsYouLine => ({
   state: "s",
   recommendation: "r",
   route: `/x?n=${number}`,
-  source_label: null,
-  source_text: null,
   since: null,
 });
 

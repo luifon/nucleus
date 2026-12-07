@@ -1,9 +1,7 @@
 //! The second vendor's coding agent as a runner (ADR-049 §4.2): one
 //! non-interactive `codex exec` run per session.
 //!
-//! The conventions are the ones of the second reviewer's call (ADR-042,
-//! [`crate::skill_learner::auto_edit::CodexReviewer`], which now runs
-//! through this runner): `codex exec --sandbox <mode> --skip-git-repo-check
+//! The conventions: `codex exec --sandbox <mode> --skip-git-repo-check
 //! --ephemeral --ignore-rules --color never -C <working folder> -o <file> -`,
 //! the prompt on stdin, the last message read from the `-o` file, a binary
 //! with a recorded hash checked immediately before the start.
@@ -105,20 +103,6 @@ impl ProgramStop {
             ProgramStop::Login => "task-runner-login: the runner program is not logged in or its login expired; the task did not finish",
         }
     }
-}
-
-/// The pinned Codex binary of a workspace (ADR-049 C3, ruling D3.1): the
-/// program `bin` (`[agents] codex_bin`) at its canonical path with the hash
-/// the operator recorded (`nucleus agents trust reviewer`, the record the
-/// second reviewer uses); [`super::Program::checked_path`] compares it again
-/// immediately before every start. An unrecorded or changed binary is an
-/// error: nothing starts.
-pub async fn pinned(learner: &sqlx::SqlitePool, bin: &str) -> Result<super::Program> {
-    let path = crate::agents::trust::check_reviewer(learner, bin).await?;
-    let (sha, _) = crate::agents::trust::recorded(learner, &crate::agents::trust::reviewer_key(&path))
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("the Codex binary {} is not recorded", path.display()))?;
-    Ok(super::Program { path, sha256: Some(sha) })
 }
 
 /// The variables `[agents] codex_env` may name (review C3-08): an API-key

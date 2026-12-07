@@ -91,23 +91,6 @@ log_path      = "memory/distiller.log"
 diary_key     = "distiller"
 
 [[agent]]
-name          = "skill-gap-learner"
-class         = "maintenance"
-launch        = "launchd-cron"
-runtime       = "rust"
-launchd_label = "dev.nucleus.skill-gap-learner"
-tmux_session  = "nucleus-skill-gap-learner"
-# ADR-017 / ADR-038: the nightly `learn` run first sweeps this workspace's
-# session transcripts (new sessions, then a limited backfill batch of old
-# ones) and files skill suggestions for the operator to accept or reject
-# (`nucleus skills suggestions`), then proposes missing skills across diaries
-# and curates the library. Skills are written only to .nucleus/.claude/skills
-# under the workspace root (operator-personal, gitignored).
-schedule      = "30 4 * * *"
-log_path      = "memory/skill-gap-learner.log"
-diary_key     = "skill-gap-learner"
-
-[[agent]]
 name          = "vault-check"
 class         = "maintenance"
 launch        = "launchd-cron"

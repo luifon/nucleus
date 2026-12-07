@@ -53,7 +53,6 @@ changes; orphan templates are pruned within the instance's own prefix.
 | `nucleus-dashboard` | KeepAlive |
 | `reminders-tick` | StartInterval 60 |
 | `distiller` | 04:00 |
-| `skill-gap-learner` | 04:30 |
 | `gmail-metabolism` | StartInterval 3600 |
 | `news-fetcher` | 09:00 and 19:00 |
 | `vault-check` | StartInterval 3600 (runs when `[vault_check] cron` is due) |

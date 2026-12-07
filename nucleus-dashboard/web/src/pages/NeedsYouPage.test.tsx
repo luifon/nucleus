@@ -8,7 +8,7 @@ import { MemoryRouter } from "react-router-dom";
 import type { NeedsYouKind, NeedsYouLine, NeedsYouList } from "@/lib/api";
 import { NeedsYouView } from "./NeedsYouPage";
 
-function line(kind: NeedsYouKind, number: number, route: string, source?: { label: string; text: string }): NeedsYouLine {
+function line(kind: NeedsYouKind, number: number, route: string): NeedsYouLine {
   return {
     kind,
     number,
@@ -16,8 +16,6 @@ function line(kind: NeedsYouKind, number: number, route: string, source?: { labe
     state: `STATE-${number}`,
     recommendation: `RECOMMEND-${number}`,
     route,
-    source_label: source?.label ?? null,
-    source_text: source?.text ?? null,
     since: null,
   };
 }
@@ -25,7 +23,6 @@ function line(kind: NeedsYouKind, number: number, route: string, source?: { labe
 const FIXTURE: NeedsYouList = {
   lines: [
     line("login_step", 31, "/logins?request=31"),
-    line("skill_suggestion", 5, "/skills?suggestion=5", { label: "the learner's rationale", text: "<b>RATIONALE</b> [redacted]" }),
     line("failed_fire", 21, "/reminders?reminder=21"),
     line("job_application", 8, "/needs-you?application=8"),
     line("backup", 4, "/needs-you?backup=4"),
@@ -56,7 +53,6 @@ describe("NeedsYouView", () => {
     }
     expect(hrefs(html)).toEqual([
       "/logins?request=31",
-      "/skills?suggestion=5",
       "/needs-you?backup=4",
       "/reminders?reminder=21",
       "/needs-you?application=8",
@@ -64,16 +60,6 @@ describe("NeedsYouView", () => {
     for (const h of ["login steps", "failed reminder fires"]) {
       expect(html).toContain(h);
     }
-  });
-
-  test("a source's own recommendation is shown labelled, as text", () => {
-    const html = render(FIXTURE);
-    expect(html).toContain("<summary");
-    expect(html).toContain("the learner&#x27;s rationale");
-    expect(html).toContain("&lt;b&gt;RATIONALE&lt;/b&gt; [redacted]");
-    expect(html).not.toContain("<b>RATIONALE</b>");
-    // Only the line that carries source text has a details block.
-    expect(html.match(/<details/g)?.length).toBe(1);
   });
 
   test("an unreadable source is a warning; an empty list says nothing waits", () => {

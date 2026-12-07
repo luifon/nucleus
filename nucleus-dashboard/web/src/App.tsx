@@ -3,7 +3,6 @@ import { Routes, Route, NavLink, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
   MessageSquare,
-  Sparkles,
   Bell,
   BookOpen,
   Database,
@@ -22,7 +21,6 @@ import {
 import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
 import NewsPage from "./pages/NewsPage";
-import SkillsPage from "./pages/SkillsPage";
 import DiaryPage from "./pages/DiaryPage";
 import RemindersPage from "./pages/RemindersPage";
 import VaultPage from "./pages/VaultPage";
@@ -65,7 +63,6 @@ export const ROUTES: RouteEntry[] = [
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
   { path: "/reminders", label: "reminders", icon: Bell,            group: "manage",        impl: "scaffolded" },
-  { path: "/skills",    label: "skills",    icon: Sparkles,        group: "manage",        impl: "scaffolded" },
   { path: "/vault",     label: "vault",     icon: Database,        group: "manage",        impl: "scaffolded" },
   { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
@@ -126,7 +123,6 @@ export default function App() {
               <Route path={HOME_PATH} element={<HomePage />} />
               <Route path={STATUS_PATH} element={<StatusPage />} />
               <Route path="/news" element={<NewsPage />} />
-              <Route path="/skills" element={<SkillsPage />} />
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/reminders" element={<RemindersPage />} />
               <Route path="/operator" element={<OperatorPage />} />

@@ -69,8 +69,7 @@ export async function jsonGet<T>(path: string, signal?: AbortSignal): Promise<T>
   return res.json() as Promise<T>;
 }
 
-/** A read route that answers plain text (a vault note, a diary entry, a
- *  skill's SKILL.md). */
+/** A read route that answers plain text (a vault note, a diary entry). */
 export async function textGet(path: string, signal?: AbortSignal): Promise<string> {
   const res = await send(path, {}, { signal });
   if (!res.ok) {

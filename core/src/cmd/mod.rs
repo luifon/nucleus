@@ -5,8 +5,6 @@
 //! suggestions) rather than on a service's state.
 
 pub mod operator_auth;
-pub mod agents;
-mod agents_more;
 pub mod broker;
 pub mod attention;
 pub mod instance;
@@ -15,7 +13,6 @@ pub mod secrets;
 pub mod sandbox;
 pub mod session_search;
 pub mod session_send;
-pub mod skills;
 pub mod usage;
 pub mod vault_search;
 pub mod vault_sync;

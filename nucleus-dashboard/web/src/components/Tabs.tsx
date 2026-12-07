@@ -1,9 +1,8 @@
 import { type ReactNode } from "react";
 
 // Generic horizontal tab strip. Pure presentational — owning component
-// controls the active value via `value` + `onChange`. Used by Skills
-// initially; reusable by Reminders, Vault, and any future surface that
-// needs operator/system or active/history splits.
+// controls the active value via `value` + `onChange`. Used by the pages
+// that need operator/system or active/history splits.
 
 export type Tab<T extends string> = {
   value: T;

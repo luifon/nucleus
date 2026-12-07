@@ -6,7 +6,6 @@ members = [
     "news/fetcher",
     "chores/distiller",
     "chores/reminders",
-    "chores/skill-gap-learner",
     "chores/vault-check",
     "chores/backup",
     "chores/generations",

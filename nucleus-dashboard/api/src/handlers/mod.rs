@@ -8,7 +8,6 @@ pub mod documents;
 pub mod needs_you;
 pub mod news;
 pub mod reminders;
-pub mod skills;
 pub mod same_origin;
 pub mod usage;
 pub mod vault;

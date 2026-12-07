@@ -203,7 +203,6 @@ pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
     "news-fetcher",
     "nucleus-dashboard",
     "reminders-tick",
-    "skill-gap-learner",
     "vault-check",
     "whatsapp",
 ];

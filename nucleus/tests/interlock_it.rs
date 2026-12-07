@@ -20,16 +20,15 @@ fn retired_settings_are_ignored_with_one_warning_each() {
     let temp = tempfile::tempdir().unwrap();
     let ws = temp.path().canonicalize().unwrap();
     std::fs::create_dir_all(ws.join("memory")).unwrap();
-    let example = include_str!("../../nucleus.toml.example")
-        .replacen("[skill_learner]", "[skill_learner]\nnotify = true", 1);
+    let example = include_str!("../../nucleus.toml.example");
     std::fs::write(ws.join("nucleus.toml"), format!(
-        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n"
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n"
     )).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
     let (code, out) = run(&ws, &["reminders", "list"]);
     assert_eq!(code, 0, "{out}");
-    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync"] {
+    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner"] {
         let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
@@ -37,7 +36,7 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         "warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth]",
         "warning: ignoring legacy [[service]] entries",
         "warning: ignoring removed [[models.level]] entries",
-        "warning: ignoring the removed skill learner WhatsApp notice settings",
+        "warning: ignoring the removed skill learner settings in [agents]",
         "warning: ignoring the removed agent profile settings",
     ] {
         assert_eq!(out.matches(warning).count(), 1, "{out}");

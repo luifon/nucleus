@@ -16,13 +16,6 @@ act POST /reminders/api/cancel
 act POST /reminders/api/pause
 act POST /reminders/api/resume
 act POST /reminders/api/set-title
-act POST /skills/api/archive
-act POST /skills/api/delete
-act POST /skills/api/move
-act POST /skills/api/restore
-act POST /skills/api/suggestions/accept
-act POST /skills/api/suggestions/edit
-act POST /skills/api/suggestions/reject
 act POST /usage/api/refresh
 grant GET /local-pages/{scope}/{grant}/{*path}
 open GET /api/health
@@ -63,11 +56,6 @@ read GET /news/api/runs
 read GET /news/api/sources
 read GET /reminders/api/history
 read GET /reminders/api/list
-read GET /skills/api/auto-edits
-read GET /skills/api/body
-read GET /skills/api/list
-read GET /skills/api/suggestions
-read GET /skills/api/suggestions/detail
 read GET /usage/api/limits
 read GET /usage/api/nucleus
 read GET /usage/api/projects

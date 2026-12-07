@@ -5,7 +5,7 @@ export type Option = { value: string; label: string; meta?: ReactNode };
 
 // Multi-select dropdown — button + popover with checkboxes.
 // Click-outside closes. Used by NewsPage for source filtering; will be
-// reused by Skills (operator/developer), Reminders (channel), etc.
+// reused by Reminders (channel), etc.
 export default function FilterDropdown({
   label,
   options,

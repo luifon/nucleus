@@ -14,7 +14,7 @@ brain is your existing Claude subscription — no separate API billing.
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
 | **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. See ADR-031. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (skills, diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 | **Reminders** | Ask the bot "remind me at 16:45 about dentist" → Claude schedules via the `reminders` CLI. Once-per-minute polling delivers to one or more channels (`whatsapp-dm` via the bot-drained outbound queue, `ntfy`, `calendar`). Supports `--at` (one-shot) and `--cron` (recurring) with pause/resume + per-channel retry. |
 
@@ -37,11 +37,9 @@ brain is your existing Claude subscription — no separate API billing.
               │  │ news-fetcher (launchd 2x)│ ← claude session
               │  │ distiller (daily)        │
               │  │ gmail-metabolism         │
-              │  │ skill-gap-learner (daily)│
               │  │ reminders-tick (60s)     │
               │  └──────────────────────────┘
-              │   (all agents declared in agents.toml — ADR-016;
-              │    skill-gap-learner sweeps transcripts — ADR-038)
+              │   (all agents declared in agents.toml — ADR-016)
               │
               │  ┌──────────────────────────────────────────────┐
               │  │  nucleus-core (Rust lib)                     │
@@ -332,14 +330,6 @@ widget_feed_dir = "~/Library/Application Support/NotchWidget"
 [distiller]
 cron = "0 4 * * *"          # one consolidated daily pass (ADR-016)
 
-[skill_learner]
-# ADR-017/038: nightly review of completed session turns + backfill batch +
-# candidate workflows + gap pass + curator; every pass files suggestions.
-# Pre-filter thresholds and limits: see nucleus.toml.example.
-stale_after_days = 30
-archive_after_days = 90
-enabled = true
-
 [whatsapp.turns]
 # ADR-033: code-sent acknowledgement, progress rate, safety ceiling.
 ack_after_secs = 30
@@ -411,16 +401,8 @@ go free-form (`"Read today's diary, post a one-line blockers summary."`).
 
 ### Authoring
 
-The skill-gap learner reviews the completed turns of this workspace's sessions
-every night and files **skill suggestions** (a new skill or a full replacement
-of a personal one) instead of writing skills (ADR-038). Its diary gap pass and
-curator file suggestions too, and work seen repeated on several days becomes
-one. `nucleus skill-gap-learner backlog` lists sessions whose turns wait too
-long for review. Review the suggestions with
-`nucleus skills suggestions list|show <id>`, then `accept <id> --draft
-<hash printed by show>`,
-`reject <id> --reason …` or `edit <id> --file <path>`. A session that finds a
-loaded skill wrong files a patch suggestion with `nucleus skills suggest`.
+Skills are written and changed by hand. The skill learner and its
+suggestions were removed (ADR-052, fourth round).
 
 The bot **should not author a skill in one shot.** The recommended flow
 (per ADR-008):
@@ -475,8 +457,7 @@ nucleus/
 │                           subsumes the old dashboard/, chat/, news/api/ crates
 ├── chores/
 │   ├── distiller/          one daily distillation pass (ADR-016; was hourly+weekly)
-│   ├── reminders/          ad-hoc reminders CLI + once-per-minute polling tick
-│   └── skill-gap-learner/  skill learner — transcript sweep, suggestions, curator (ADR-017/038)
+│   └── reminders/          ad-hoc reminders CLI + once-per-minute polling tick
 ├── tools/
 │   ├── launchd/            plist templates + install.sh
 │   └── cloudflared/        tunnel config templates
@@ -504,7 +485,7 @@ nucleus/
 - `docs/ADR-014-obsidian-vault-customization.md` — vault appearance/config for read-mostly operator use
 - `docs/ADR-015-nucleus-dashboard-unified-operator-app.md` — the single operator app + aesthetic guardrails
 - `docs/ADR-016-agent-registry-and-log-capture.md` — `agents.toml` registry, run-log capture, distiller consolidation (its `/agents` page was removed, ADR-052)
-- `docs/ADR-017-skill-gap-learner.md` — autonomous skill learner (periodic gap-detection/curator), the validation gate
+- `docs/ADR-017-skill-gap-learner.md` — the skill learner (removed, ADR-052 fourth round)
 - `docs/ADR-018-whatsapp-media.md` — WhatsApp media + personal document library, encrypted Drive (proposed)
 - `docs/ADR-019-image-generation-surface.md` — local Bonsai image gen + dashboard gallery (withdrawn 2026-09-26)
 - `docs/ADR-020-architecture-hardening.md` — hardening pass: session profiles, migrations, DB ownership rule, ops pruning/rotation, typegen — and the rejected alternatives
@@ -520,7 +501,7 @@ nucleus/
 - `docs/ADR-034-usage-accounting.md` — token and estimated-cost accounting for every Claude Code and Codex session: parsing and dedupe rules, cost-state reconciliation, price table, project and Nucleus attribution, `/usage` surface
 - `docs/ADR-033-turn-engine-and-task-ledger.md` — WhatsApp turn engine (real end of turn, mid-turn messages, ack/progress, quoted replies via the queue, typed input everywhere, outbound idempotency and secret filter) + the background task ledger (`nucleus tasks`, per-chat scopes)
 - `docs/ADR-036-work-items-and-issue-pipeline.md` records the withdrawn work pipeline.
-- `docs/ADR-038-skill-suggestions-and-transcript-sweep.md` — the nightly transcript sweep and backfill, skill suggestions the operator accepts or rejects (`nucleus skills suggestions`)
+- `docs/ADR-038-skill-suggestions-and-transcript-sweep.md` — skill suggestions and the transcript sweep (removed, ADR-052 fourth round)
 - `docs/ADR-039-backup-to-homelab.md` — daily encrypted restic backup of Nucleus's state to the homelab HDD: what is backed up, SQLite copies with the backup API, the HDD guard, Keychain password, retention, alerts, restore (`nucleus backup`). Amended 2026-11-11 with a nightly off-site encrypted copy of the homelab's repositories (`nucleus backup offsite`), and the homelab's own backup under ADR-047
 - `docs/ADR-040-operator-approvals.md` — withdrawn operator approvals
 - `docs/ADR-041-delete-guard-and-write-sandbox.md` — the global delete guard lists targets and issues a single-use token
@@ -552,7 +533,6 @@ tmux attach -t nucleus-chat               # Obsidian chat service
 # One-shot scheduled jobs only have a tmux session while they're running:
 tmux attach -t nucleus-news-fetcher       # if a run is in flight
 tmux attach -t nucleus-distiller          # daily distillation pass
-tmux attach -t nucleus-skill-gap-learner  # nightly transcript sweep + learn/curate (ADR-017/038)
 tmux attach -t nucleus-gmail              # gmail metabolism + calendar fires (was nucleus-jarvis)
 
 # Reload a specific service after a code change

@@ -478,30 +478,9 @@ skill name in two trees — the `~/.claude/skills/` or committed copy wins
 without a warning. Skill bodies refer to their own files through
 `${CLAUDE_SKILL_DIR}`. Do not create `.nucleus/CLAUDE.md`.
 
-**The `skill-gap-learner` learns skills from sessions** (ADR-017, ADR-038).
-Every night it reviews the completed turns of this workspace's session
-transcripts (terminal, bot and dashboard chats, long-lived sessions
-included; automated sessions are skipped), plus a limited backfill batch
-of old sessions, and files **skill suggestions**: a new skill or a patch
-of a personal one (written as edits, stored as the full result). Work it
-sees repeated on two or more days becomes a suggestion through a
-candidate workflow. The diary gap pass and the curator file suggestions
-too; a curator consolidation names the agent-created skills it retires.
-The learner logs its 04:30 run. Pending suggestions appear in the dashboard’s Blocked list. The 09:00 digest sends only when the list has at least one item.
-
-Every skill change waits for the operator by default. With `[agents] auto_apply_private_skills = true`, an eligible patch may apply automatically after the code checks and the second review. A new skill and a consolidation always wait. The code checks cover changes to executable or loading lines, the SKILL.md contract, the secret scanner, the diff size, removed headings and the daily limit. The operator can run `nucleus skills revert <id>`.
-
-Use `nucleus skills suggestions list|show|accept|reject|edit` or the dashboard to decide suggestions. Accepted skills are written into `.nucleus/.claude/skills/`. The learner archives idle unpinned skills it created after `archive_after_days`. Use `nucleus skill-gap-learner backlog` to list sessions awaiting review.
-
-**When a skill you loaded turns out wrong or incomplete**, file a patch
-suggestion before the session ends: take `shasum -a 256` of its SKILL.md
-before you write the draft, then `nucleus skills suggest --kind patch
---name <skill> --base <that hash> --rationale "<what was wrong>" --file -
-<<'EOF'` followed by the complete corrected SKILL.md, or `--edits -` followed
-by a JSON array of edits (`{"old": …, "new": …}` or
-`{"append_to_section": "<heading line>", "new": …}`; use this for a large
-skill). `--kind create` without `--base` for a missing skill. A suggestion from a turn that read an agent
-message waits for the operator.
+Nucleus has no skill learner and no skill suggestions any more (ADR-052,
+fourth round). Skills are written and changed by hand, with the steps
+below.
 
 When invoking `/skill-creator create`, **name the destination path in
 the prompt** rather than letting the model infer it. Example:
@@ -524,9 +503,7 @@ Authoring discipline:
    ADR-008): `flavor: recipe|learned`, `mcp_needed`,
    `last_failure`, `failure_count_30d`, `notify_on_failure`. These
    are bot/operator-edited; Claude Code ignores unknown frontmatter,
-   the bot reads them as part of its system context. The last use of a
-   skill is not a frontmatter field: the `Skill` hook records each use in
-   `memory/skill_learner.db` (`nucleus skills uses`, ADR-049 §4.4).
+   the bot reads them as part of its system context.
 4. **Fires from a reminder**: the spawned session's reply is what
    posts. The persona at `chores/reminders/persona.md` enforces the
    ready-to-send-reply contract — don't undo it.

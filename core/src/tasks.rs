@@ -1418,10 +1418,6 @@ struct Supervisor {
     last_beat: Instant,
 }
 
-/// The longest run of a program without a window (the skill learner's
-/// automatic edit, `skill_learner::auto_edit`).
-pub(crate) const WINDOWLESS_MAX_HOURS: u32 = 12;
-
 impl Supervisor {
 
     fn new(cfg: &TasksConfig, task_id: &str, pid: u32) -> Self {
