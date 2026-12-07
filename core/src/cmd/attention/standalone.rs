@@ -152,22 +152,47 @@ enum SyncCommand {
 
 #[derive(Subcommand)]
 enum NoteCommand {
-    /// The notes to file now (not changed in the last --settle-secs), the
-    /// list's categories, the notes still settling and the conflict copies.
+    /// The notes to file now (not changed in the last --settle-secs), with
+    /// the SHA-256 of each, the list's categories, the notes still settling,
+    /// the conflict copies and the notes that are too large or have too long
+    /// a name. Reads only.
     Waiting {
         #[arg(long, default_value_t = notes::SETTLE.as_secs())]
         settle_secs: u64,
     },
-    /// File one note: add its tasks in one transaction (source
-    /// `offline-note`, a source key from the note's name, the digest of its
-    /// text and the task's position), append their ids to the note and move
-    /// it to `filed/<YYYY-MM>/`. The tasks are a JSON object
-    /// `{"items": [{"category", "title", "description"?, "due_at"?,
+    /// The filing job's first step: finish an interrupted move, then copy
+    /// every waiting note into `<work>/session/notes/note-<n>.md` and write
+    /// `<work>/manifest.json` with the SHA-256 of each copy. Run only by the
+    /// filing job, under its lock.
+    Take {
+        /// The filing job's working folder.
+        #[arg(long)]
+        work: PathBuf,
+        #[arg(long, default_value_t = notes::SETTLE.as_secs())]
+        settle_secs: u64,
+    },
+    /// The filing job's last step: check the session's answer
+    /// `<work>/session/answer.json` against the manifest and the schema and
+    /// file each note whose bytes still have the recorded SHA-256. An
+    /// answer that is missing or fails the checks files nothing, is
+    /// recorded as a `filing-job` problem and exits non-zero; so does a
+    /// note whose filing failed.
+    Apply {
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// File one note by hand: the tasks read from the note's bytes with the
+    /// SHA-256 --sha256 (see `note waiting`). Nothing is filed when the note
+    /// has other bytes now. The tasks are a JSON object `{"items":
+    /// [{"category", "title", "named_category"?, "description"?, "due_at"?,
     /// "planned_at"?, "urgent"?, "source_url"?}, …]}` given with --items or
-    /// on stdin. A note whose tasks an earlier run added is only moved.
+    /// on stdin. Do not run it while the filing job runs.
     File {
         /// The note's file name in the notes folder.
         name: String,
+        /// The SHA-256 of the note's bytes the tasks were read from.
+        #[arg(long)]
+        sha256: String,
         /// The tasks (else read from stdin).
         #[arg(long)]
         items: Option<String>,
@@ -176,6 +201,9 @@ enum NoteCommand {
     Problem {
         /// The note's file name in the notes folder.
         name: String,
+        /// The SHA-256 of the note's bytes that were read.
+        #[arg(long)]
+        sha256: String,
         /// One or two sentences for the operator.
         #[arg(long)]
         reason: String,
@@ -430,7 +458,53 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
                     notes::waiting(&db, &notes_dir()?, std::time::SystemTime::now(), std::time::Duration::from_secs(settle_secs))
                         .await?,
                 )?,
-                NoteCommand::File { name, items } => {
+                NoteCommand::Take { work, settle_secs } => serde_json::to_value(
+                    notes::take(&db, &notes_dir()?, &work, Utc::now(), std::time::Duration::from_secs(settle_secs), zone)
+                        .await?,
+                )?,
+                NoteCommand::Apply { work } => {
+                    let now = Utc::now();
+                    // A failed run is one problem record, made here, so the
+                    // agents tell the operator once.
+                    let record = |detail: String| {
+                        let db = db.clone();
+                        async move {
+                            let subject = format!("apply {}", now.format("%Y-%m-%dT%H:%M:%SZ"));
+                            if let Err(e) = problems::record(&db, "filing-job", &subject, json!({"detail": detail}), now).await {
+                                eprintln!("recording the problem failed: {e:#}");
+                            }
+                        }
+                    };
+                    match notes::apply(&db, &notes_dir()?, &work, now, zone).await {
+                        Ok(applied) => {
+                            let failed = applied.failed;
+                            let value = serde_json::to_value(&applied)?;
+                            if failed > 0 {
+                                let names: Vec<String> = applied
+                                    .notes
+                                    .iter()
+                                    .filter(|n| n.outcome == "failed")
+                                    .map(|n| format!("{} ({})", n.file, n.error.as_deref().unwrap_or("")))
+                                    .collect();
+                                record(format!(
+                                    "The filing job could not file {failed} note(s): {}. They stay for the next run.",
+                                    names.join("; ")
+                                ))
+                                .await;
+                                // The result first, so the job's log has
+                                // every note; then the failure.
+                                println!("{}", serde_json::to_string(&value)?);
+                                bail!("{failed} note(s) could not be filed; they stay for the next run");
+                            }
+                            value
+                        }
+                        Err(e) => {
+                            record(format!("{e:#}. Nothing was filed; the notes stay for the next run.")).await;
+                            return Err(e);
+                        }
+                    }
+                }
+                NoteCommand::File { name, sha256, items } => {
                     #[derive(serde::Deserialize)]
                     #[serde(deny_unknown_fields)]
                     struct Items {
@@ -442,11 +516,11 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
                     };
                     let parsed: Items = serde_json::from_str(&text)
                         .map_err(|e| attention::Refused(format!("the tasks of the note: {e}")))?;
-                    serde_json::to_value(notes::file(&db, &notes_dir()?, &name, parsed.items, Utc::now(), zone).await?)?
+                    serde_json::to_value(notes::file(&db, &notes_dir()?, &name, &sha256, parsed.items, Utc::now(), zone).await?)?
                 }
-                NoteCommand::Problem { name, reason } => {
+                NoteCommand::Problem { name, sha256, reason } => {
                     // `new: false`: the same text of this note was recorded before.
-                    let new = notes::problem(&db, &notes_dir()?, &name, &reason, Utc::now()).await?;
+                    let new = notes::problem(&db, &notes_dir()?, &name, &sha256, &reason, Utc::now()).await?;
                     json!({"recorded": true, "new": new})
                 }
             },

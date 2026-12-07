@@ -686,15 +686,12 @@ fn vault(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn item(category: &str, title: &str) -> NoteItem {
-    NoteItem {
-        category: category.into(),
-        title: title.into(),
-        description: None,
-        source_url: None,
-        due_at: None,
-        planned_at: None,
-        urgent: None,
-    }
+    NoteItem { category: category.into(), title: title.into(), ..Default::default() }
+}
+
+/// The SHA-256 of a note's bytes now, as the filing session would read them.
+fn sha(path: &Path) -> String {
+    notes::digest_of(&std::fs::read(path).unwrap())
 }
 
 #[tokio::test]
@@ -707,7 +704,8 @@ async fn a_note_is_filed_once_with_its_ids_and_moved_by_month() {
     assert_eq!(waiting.notes.len(), 1, "the README is not a note");
     assert_eq!(waiting.categories, ["Home"]);
     let now = at("2026-12-07T15:00:00Z");
-    let filed = notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk"), item("Home", "Call the plumber")], now, chrono_tz::UTC)
+    let read = waiting.notes[0].sha256.clone();
+    let filed = notes::file(&db, &folder, "Errands.md", &read, vec![item("Home", "Buy milk"), item("Home", "Call the plumber")], now, chrono_tz::UTC)
         .await
         .unwrap();
     assert_eq!(filed.ids.len(), 2);
@@ -723,8 +721,10 @@ async fn a_note_is_filed_once_with_its_ids_and_moved_by_month() {
     assert!(items.iter().all(|i| i.source == notes::SOURCE && i.source_key.as_deref().unwrap().starts_with("Errands.md#")));
     // The note is gone from the folder: a second run has nothing to file.
     assert!(notes::waiting(&db, &folder, std::time::SystemTime::now(), std::time::Duration::ZERO).await.unwrap().notes.is_empty());
-    assert!(notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await.is_err());
+    assert!(notes::file(&db, &folder, "Errands.md", &read, vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await.is_err());
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
+    // A filed note's keys are retired: `<name>#<position>@<tag>`.
+    assert!(items.iter().all(|i| i.source_key.as_deref().unwrap().contains('@')), "{items:?}");
 }
 
 /// A run that added a note's tasks and stopped before the move: the next
@@ -740,11 +740,12 @@ async fn a_run_that_stopped_after_adding_moves_the_note_and_adds_nothing_twice()
     // commit.
     std::fs::write(folder.join("filed"), "").unwrap();
     let now = Utc::now();
-    assert!(notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await.is_err());
+    let read = sha(&folder.join("Errands.md"));
+    assert!(notes::file(&db, &folder, "Errands.md", &read, vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await.is_err());
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
     assert!(folder.join("Errands.md").exists(), "the note stays until it is moved");
     std::fs::remove_file(folder.join("filed")).unwrap();
-    let again = notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk"), item("Home", "Other")], now, chrono_tz::UTC)
+    let again = notes::file(&db, &folder, "Errands.md", &read, vec![item("Home", "Buy milk"), item("Home", "Other")], now, chrono_tz::UTC)
         .await
         .unwrap();
     assert!(again.already_filed);
@@ -753,22 +754,42 @@ async fn a_run_that_stopped_after_adding_moves_the_note_and_adds_nothing_twice()
     assert!(!folder.join("Errands.md").exists());
 }
 
+/// The program, not the session, keeps a task inside the list's
+/// categories: a name the list does not have is replaced by the closest
+/// existing one, and the description says so. A bad field refuses the
+/// whole note.
 #[tokio::test]
-async fn a_note_with_an_unknown_category_adds_nothing_and_stays() {
+async fn an_unknown_category_is_replaced_by_the_closest_and_a_bad_task_files_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = ledger(dir.path()).await;
+    add_category(&db, "Health").await.unwrap();
     let (_, folder) = vault(dir.path());
     std::fs::write(folder.join("Mixed.md"), "two tasks\n").unwrap();
-    let error = notes::file(&db, &folder, "Mixed.md", vec![item("Home", "Fine"), item("Garden", "Water")], Utc::now(), chrono_tz::UTC)
+    let read = sha(&folder.join("Mixed.md"));
+    let mut bad_date = item("Home", "Later");
+    bad_date.due_at = Some("next Friday".into());
+    let error = notes::file(&db, &folder, "Mixed.md", &read, vec![item("Home", "Fine"), bad_date], Utc::now(), chrono_tz::UTC)
         .await
         .unwrap_err();
-    assert_eq!(super::refusal_kind(&error), Some("unknown_category"), "{error:#}");
-    assert!(listing(&db, true).await.unwrap().items.is_empty(), "one transaction for the note");
+    assert!(super::is_refusal(&error), "{error:#}");
+    assert!(listing(&db, true).await.unwrap().items.is_empty(), "one check for the note");
     assert!(folder.join("Mixed.md").exists());
     // An empty list of tasks and a name outside the folder are refused.
-    assert!(super::is_refusal(&notes::file(&db, &folder, "Mixed.md", vec![], Utc::now(), chrono_tz::UTC).await.unwrap_err()));
-    assert!(super::is_refusal(&notes::file(&db, &folder, "../attention.db", vec![item("Home", "x")], Utc::now(), chrono_tz::UTC).await.unwrap_err()));
-    assert!(super::is_refusal(&notes::file(&db, &folder, "README.md", vec![item("Home", "x")], Utc::now(), chrono_tz::UTC).await.unwrap_err()));
+    assert!(super::is_refusal(&notes::file(&db, &folder, "Mixed.md", &read, vec![], Utc::now(), chrono_tz::UTC).await.unwrap_err()));
+    assert!(super::is_refusal(&notes::file(&db, &folder, "../attention.db", &read, vec![item("Home", "x")], Utc::now(), chrono_tz::UTC).await.unwrap_err()));
+    assert!(super::is_refusal(&notes::file(&db, &folder, "README.md", &read, vec![item("Home", "x")], Utc::now(), chrono_tz::UTC).await.unwrap_err()));
+    let mut pets = item("Helth", "Take the dog to the vet");
+    pets.named_category = Some("Pets".into());
+    let filed = notes::file(&db, &folder, "Mixed.md", &read, vec![item("home", "Fine"), pets], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    let items = listing(&db, true).await.unwrap().items;
+    let by_id = |id: &str| items.iter().find(|i| i.id == id).unwrap().clone();
+    assert_eq!(by_id(&filed.ids[0]).category, "Home");
+    assert_eq!(by_id(&filed.ids[0]).description, None);
+    let vet = by_id(&filed.ids[1]);
+    assert_eq!(vet.category, "Health");
+    assert_eq!(vet.description.as_deref(), Some("The note named the category Pets, which does not exist; filed under Health."));
 }
 
 #[tokio::test]
@@ -781,8 +802,9 @@ async fn a_note_problem_is_recorded_once_per_text_of_the_note() {
         notes::waiting(&db, &folder, std::time::SystemTime::now(), std::time::Duration::ZERO).await.unwrap()
     };
     assert_eq!(waiting().await.notes.len(), 1);
-    assert!(notes::problem(&db, &folder, "Unclear.md", "no task in it", Utc::now()).await.unwrap());
-    assert!(!notes::problem(&db, &folder, "Unclear.md", "no task in it", Utc::now()).await.unwrap());
+    let read = sha(&folder.join("Unclear.md"));
+    assert!(notes::problem(&db, &folder, "Unclear.md", &read, "no task in it", Utc::now()).await.unwrap());
+    assert!(!notes::problem(&db, &folder, "Unclear.md", &read, "no task in it", Utc::now()).await.unwrap());
     // With a problem recorded for its text, the note waits for the
     // operator: no run starts a session for it.
     let found = waiting().await;
@@ -791,7 +813,11 @@ async fn a_note_problem_is_recorded_once_per_text_of_the_note() {
     // Edited by the operator: waiting again.
     std::fs::write(folder.join("Unclear.md"), "something about the thing, edited\n").unwrap();
     assert_eq!(waiting().await.notes.len(), 1);
-    assert!(notes::problem(&db, &folder, "Unclear.md", "still no task", Utc::now()).await.unwrap());
+    // A problem for the text that was read is not recorded against a
+    // newer text.
+    assert!(super::refusal_kind(&notes::problem(&db, &folder, "Unclear.md", &read, "old", Utc::now()).await.unwrap_err()) == Some("note_changed"));
+    let edited = sha(&folder.join("Unclear.md"));
+    assert!(notes::problem(&db, &folder, "Unclear.md", &edited, "still no task", Utc::now()).await.unwrap());
     let found = super::problems::list(&db, false).await.unwrap();
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].detail["file"], "Unclear.md");
@@ -799,19 +825,25 @@ async fn a_note_problem_is_recorded_once_per_text_of_the_note() {
 }
 
 /// A new note with the name of a filed one (a person reuses `todo.md`) is
-/// a new note: its source keys carry the digest of its text.
+/// a new note: the move retired the first note's keys. Also when the new
+/// note has exactly the bytes of the filed one.
 #[tokio::test]
 async fn a_new_note_with_the_name_of_a_filed_note_is_filed_as_new() {
     let dir = tempfile::tempdir().unwrap();
     let db = ledger(dir.path()).await;
     let (_, folder) = vault(dir.path());
-    std::fs::write(folder.join("todo.md"), "first\n").unwrap();
-    notes::file(&db, &folder, "todo.md", vec![item("Home", "First")], Utc::now(), chrono_tz::UTC).await.unwrap();
-    std::fs::write(folder.join("todo.md"), "second\n").unwrap();
-    let second = notes::file(&db, &folder, "todo.md", vec![item("Home", "Second")], Utc::now(), chrono_tz::UTC).await.unwrap();
+    let todo = folder.join("todo.md");
+    std::fs::write(&todo, "first\n").unwrap();
+    notes::file(&db, &folder, "todo.md", &sha(&todo), vec![item("Home", "First")], Utc::now(), chrono_tz::UTC).await.unwrap();
+    std::fs::write(&todo, "second\n").unwrap();
+    let second = notes::file(&db, &folder, "todo.md", &sha(&todo), vec![item("Home", "Second")], Utc::now(), chrono_tz::UTC).await.unwrap();
     assert!(!second.already_filed);
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
-    assert_eq!(names(&folder.join("filed").join(Utc::now().format("%Y-%m").to_string())), ["todo 2.md", "todo.md"]);
+    std::fs::write(&todo, "first\n").unwrap();
+    let third = notes::file(&db, &folder, "todo.md", &sha(&todo), vec![item("Home", "First")], Utc::now(), chrono_tz::UTC).await.unwrap();
+    assert!(!third.already_filed, "the same bytes as a filed note are a new note");
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 3);
+    assert_eq!(names(&folder.join("filed").join(Utc::now().format("%Y-%m").to_string())), ["todo 2.md", "todo 3.md", "todo.md"]);
 }
 
 #[tokio::test]
@@ -839,14 +871,14 @@ async fn editing_a_note_after_its_tasks_commit_does_not_file_them_again() {
     std::fs::write(&note, "Buy milk\n").unwrap();
     std::fs::write(&filed_folder, "").unwrap();
     let now = Utc::now();
-    assert!(notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC)
+    assert!(notes::file(&db, &folder, "Errands.md", &sha(&note), vec![item("Home", "Buy milk")], now, chrono_tz::UTC)
         .await
         .is_err());
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
 
     std::fs::write(&note, "Buy milk\n\nCheck the price first.\n").unwrap();
     std::fs::remove_file(&filed_folder).unwrap();
-    let _ = notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
+    let _ = notes::file(&db, &folder, "Errands.md", &sha(&note), vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
 
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
 }
@@ -866,7 +898,7 @@ async fn a_synced_replacement_is_not_filed_with_tasks_read_from_the_old_note() {
     let incoming = folder.join(".syncthing.Errands.md.tmp");
     std::fs::write(&incoming, "Buy batteries\n").unwrap();
     std::fs::rename(incoming, &note).unwrap();
-    let _ = notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
+    let _ = notes::file(&db, &folder, "Errands.md", &waiting.notes[0].sha256, vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
 
     assert!(listing(&db, true).await.unwrap().items.is_empty());
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "Buy batteries\n");
@@ -898,6 +930,285 @@ fn an_offline_note_name_fits_on_linux_with_sixty_multibyte_letters() {
     assert!(std::fs::read_to_string(&path).unwrap().contains(&title));
     let name = path.file_name().unwrap().to_str().unwrap();
     assert!(name.len() <= 255, "{name} is {} bytes", name.len());
+}
+
+// ── note identity: the name and the bytes that were read (review 5, 2–3) ──
+
+/// A move that stopped after the note got its hidden name: the next run
+/// writes the filed copy, retires the keys and deletes the hidden file; a
+/// new note with that name, which arrived meanwhile, is a new note.
+#[tokio::test]
+async fn a_move_interrupted_after_the_rename_is_finished_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let note = folder.join("Errands.md");
+    std::fs::write(&note, "Buy milk\n").unwrap();
+    std::fs::write(folder.join("filed"), "").unwrap();
+    let now = Utc::now();
+    assert!(notes::file(&db, &folder, "Errands.md", &sha(&note), vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await.is_err());
+    std::fs::remove_file(folder.join("filed")).unwrap();
+    // The state a stop right after the rename leaves.
+    std::fs::rename(&note, folder.join(".Errands.md.filing")).unwrap();
+    std::fs::write(&note, "Buy bread\n").unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let taken = notes::take(&db, &folder, &work, Utc::now(), std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert_eq!(taken.recovered, ["Errands.md"]);
+    assert!(!folder.join(".Errands.md.filing").exists());
+    let month = folder.join("filed").join(now.format("%Y-%m").to_string());
+    let filed_copy = std::fs::read_to_string(month.join("Errands.md")).unwrap();
+    assert!(filed_copy.starts_with("Buy milk\n"), "{filed_copy}");
+    // The new note is taken as a new note and gets its own task.
+    assert_eq!(taken.notes.len(), 1);
+    let read = taken.notes[0].sha256.clone();
+    let second = notes::file(&db, &folder, "Errands.md", &read, vec![item("Home", "Buy bread")], now, chrono_tz::UTC).await.unwrap();
+    assert!(!second.already_filed);
+    let titles: Vec<String> = listing(&db, true).await.unwrap().items.into_iter().map(|i| i.title).collect();
+    assert_eq!(titles.len(), 2, "{titles:?}");
+}
+
+/// A note deleted after its tasks were added (a run stopped before the
+/// move, then the operator deleted the note): the next run retires its
+/// keys, so a later note with that name is filed as a new note.
+#[tokio::test]
+async fn the_keys_of_a_note_deleted_after_a_partial_filing_are_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let note = folder.join("todo.md");
+    std::fs::write(&note, "Buy milk\n").unwrap();
+    std::fs::write(folder.join("filed"), "").unwrap();
+    let now = Utc::now();
+    let _ = notes::file(&db, &folder, "todo.md", &sha(&note), vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
+    std::fs::remove_file(folder.join("filed")).unwrap();
+    std::fs::remove_file(&note).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let taken = notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert_eq!(taken.recovered, ["todo.md"]);
+    std::fs::write(&note, "Call the bank\n").unwrap();
+    let filed = notes::file(&db, &folder, "todo.md", &sha(&note), vec![item("Home", "Call the bank")], now, chrono_tz::UTC).await.unwrap();
+    assert!(!filed.already_filed);
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
+}
+
+/// After a partial filing, an edit that adds a task adds only that task.
+#[tokio::test]
+async fn an_edit_after_a_partial_filing_adds_only_the_new_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let note = folder.join("Errands.md");
+    std::fs::write(&note, "- Buy milk\n").unwrap();
+    std::fs::write(folder.join("filed"), "").unwrap();
+    let now = Utc::now();
+    let _ = notes::file(&db, &folder, "Errands.md", &sha(&note), vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
+    std::fs::remove_file(folder.join("filed")).unwrap();
+    std::fs::write(&note, "- Buy milk\n- Call the plumber\n").unwrap();
+    let filed = notes::file(
+        &db,
+        &folder,
+        "Errands.md",
+        &sha(&note),
+        vec![item("Home", "Buy milk"), item("Home", "Call the plumber")],
+        now,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    assert!(!filed.already_filed);
+    let mut titles: Vec<String> = listing(&db, true).await.unwrap().items.into_iter().map(|i| i.title).collect();
+    titles.sort();
+    assert_eq!(titles, ["Buy milk", "Call the plumber"]);
+}
+
+/// The filed folder is never followed through a link: the note stays and
+/// nothing is written where the link points.
+#[tokio::test]
+async fn a_filed_folder_that_is_a_link_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder.join("filed")).unwrap();
+    let note = folder.join("Errands.md");
+    std::fs::write(&note, "Buy milk\n").unwrap();
+    let error = notes::file(&db, &folder, "Errands.md", &sha(&note), vec![item("Home", "Buy milk")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("not a folder"), "{error:#}");
+    assert!(note.exists());
+    assert!(names(&elsewhere).is_empty());
+}
+
+// ── size and name limits (review 5, 8–9) ──────────────────────────────────
+
+/// A large note is never read in full and gets one problem record; the
+/// Mac's block names it as too large; small notes are taken as usual.
+#[tokio::test]
+async fn a_large_note_gets_one_problem_and_is_never_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    std::fs::write(folder.join("Small.md"), "Buy milk\n").unwrap();
+    std::fs::File::create(folder.join("Large.md")).unwrap().set_len(notes::MAX_NOTE_BYTES + 1).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    for _ in 0..2 {
+        let taken = notes::take(&db, &folder, &work, Utc::now(), std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+        assert_eq!(taken.too_large, ["Large.md"]);
+        assert_eq!(taken.notes.iter().map(|n| n.file.as_str()).collect::<Vec<_>>(), ["Small.md"]);
+    }
+    assert_eq!(names(&work.join("session/notes")), ["note-1.md"]);
+    let problems = super::problems::list(&db, false).await.unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].detail["file"], "Large.md");
+    let block = notes::block(&folder);
+    let large = block.notes.iter().find(|n| n.file == "Large.md").unwrap();
+    assert!(large.note.as_deref().unwrap().contains("Larger than 64 KiB"));
+}
+
+/// A note name longer than 240 bytes is not filed (the hidden name of the
+/// move must fit Linux's 255 bytes); an unreadable note does not stop the
+/// others.
+#[tokio::test]
+async fn a_long_name_and_an_unreadable_note_do_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let long = format!("{}.md", "a".repeat(notes::MAX_NAME_BYTES));
+    std::fs::write(folder.join(&long), "Buy milk\n").unwrap();
+    let locked = folder.join("Locked.md");
+    std::fs::write(&locked, "secret\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::write(folder.join("Fine.md"), "Call the bank\n").unwrap();
+    let waiting = notes::waiting(&db, &folder, std::time::SystemTime::now(), std::time::Duration::ZERO).await.unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(waiting.name_too_long, [long.clone()]);
+    assert_eq!(waiting.notes.iter().map(|n| n.file.as_str()).collect::<Vec<_>>(), ["Fine.md"]);
+    assert_eq!(waiting.unreadable.len(), 1, "{:?}", waiting.unreadable);
+    assert!(super::is_refusal(
+        &notes::file(&db, &folder, &long, &sha(&folder.join(&long)), vec![item("Home", "Buy milk")], Utc::now(), chrono_tz::UTC)
+            .await
+            .unwrap_err()
+    ));
+}
+
+// ── the filing session reads copies and proposes; the program files ───────
+// (review 5, findings 1, 2 and 10)
+
+fn answer(work: &Path, value: serde_json::Value) {
+    std::fs::write(work.join("session/answer.json"), value.to_string()).unwrap();
+}
+
+/// `take` copies each waiting note under a name of its own with the
+/// digest of the copied bytes; `apply` files from the answer only.
+#[tokio::test]
+async fn take_copies_the_notes_and_apply_files_them_from_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    std::fs::write(folder.join("Errands.md"), "Buy milk and call the plumber\n").unwrap();
+    std::fs::write(folder.join("Unclear.md"), "the blue one??\n").unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let now = Utc::now();
+    let taken = notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert_eq!(taken.notes.len(), 2);
+    for note in &taken.notes {
+        let copied = std::fs::read(work.join("session/notes").join(&note.copy)).unwrap();
+        assert_eq!(notes::digest_of(&copied), note.sha256);
+        assert_eq!(copied, std::fs::read(folder.join(&note.file)).unwrap());
+    }
+    assert!(work.join("manifest.json").is_file());
+    answer(
+        &work,
+        serde_json::json!({"notes": [
+            {"note": "note-1.md", "items": [{"category": "Home", "title": "Buy milk"}, {"category": "Home", "title": "Call the plumber", "due_at": "2026-12-12"}]},
+            {"note": "note-2.md", "cannot_file": "It names no task."}
+        ]}),
+    );
+    let applied = notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap();
+    assert_eq!(applied.failed, 0);
+    let outcomes: Vec<_> = applied.notes.iter().map(|n| (n.file.as_str(), n.outcome.as_str())).collect();
+    assert_eq!(outcomes, [("Errands.md", "filed"), ("Unclear.md", "problem")]);
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
+    assert!(!folder.join("Errands.md").exists());
+    assert!(folder.join("Unclear.md").exists());
+    // The next run takes nothing: the unclear note has a problem record.
+    let again = notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert!(again.notes.is_empty());
+    assert_eq!(again.with_problem, ["Unclear.md"]);
+    assert!(names(&work.join("session/notes")).is_empty(), "earlier copies are deleted");
+}
+
+/// An answer that is missing or fails the schema files nothing; the notes
+/// stay.
+#[tokio::test]
+async fn an_answer_that_is_missing_or_breaks_the_schema_files_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    std::fs::write(folder.join("A.md"), "Buy milk\n").unwrap();
+    std::fs::write(folder.join("B.md"), "Call the bank\n").unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let now = Utc::now();
+    notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    let invalid = |e: anyhow::Error| e.chain().any(|c| c.is::<notes::AnswerInvalid>());
+    assert!(invalid(notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap_err()), "no answer file");
+    let good = serde_json::json!({"category": "Home", "title": "Buy milk"});
+    for bad in [
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}, {"note": "note-2.md", "items": [good]}, {"note": "note-3.md", "items": [good]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}, {"note": "note-1.md", "items": [good]}, {"note": "note-2.md", "items": [good]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good], "cannot_file": "x"}, {"note": "note-2.md", "items": [good]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}, {"note": "note-2.md", "items": [{"category": "Home", "title": "x", "run": "rm -rf /"}]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}, {"note": "note-2.md", "items": [{"category": "Home", "title": "x", "due_at": "Friday"}]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}, {"note": "../A.md", "items": [good]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": []}, {"note": "note-2.md", "items": [good]}]}),
+        serde_json::json!({"notes": [{"note": "note-1.md", "items": [good]}, {"note": "note-2.md", "cannot_file": ""}]}),
+        serde_json::json!([]),
+    ] {
+        answer(&work, bad.clone());
+        assert!(invalid(notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap_err()), "{bad}");
+    }
+    std::fs::write(work.join("session/answer.json"), vec![b' '; 600 * 1024]).unwrap();
+    assert!(invalid(notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap_err()), "too large");
+    assert!(listing(&db, true).await.unwrap().items.is_empty());
+    assert!(folder.join("A.md").exists() && folder.join("B.md").exists());
+}
+
+/// A note that changed after it was copied is not filed in this run, and
+/// its problem is not recorded against the new text.
+#[tokio::test]
+async fn apply_leaves_a_note_that_changed_after_it_was_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    std::fs::write(folder.join("A.md"), "Buy milk\n").unwrap();
+    std::fs::write(folder.join("B.md"), "??\n").unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let now = Utc::now();
+    notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    std::fs::write(folder.join("A.md"), "Buy batteries\n").unwrap();
+    std::fs::write(folder.join("B.md"), "Call the bank\n").unwrap();
+    answer(
+        &work,
+        serde_json::json!({"notes": [
+            {"note": "note-1.md", "items": [{"category": "Home", "title": "Buy milk"}]},
+            {"note": "note-2.md", "cannot_file": "No task."}
+        ]}),
+    );
+    let applied = notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap();
+    assert_eq!(applied.notes.iter().map(|n| n.outcome.as_str()).collect::<Vec<_>>(), ["changed", "changed"]);
+    assert_eq!(applied.failed, 0);
+    assert!(listing(&db, true).await.unwrap().items.is_empty());
+    assert!(super::problems::list(&db, false).await.unwrap().is_empty());
+    assert_eq!(notes::waiting(&db, &folder, std::time::SystemTime::now(), std::time::Duration::ZERO).await.unwrap().notes.len(), 2);
 }
 
 // ── the Mac: reads, offline notes, unanswered changes ─────────────────────

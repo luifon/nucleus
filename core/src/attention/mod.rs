@@ -542,14 +542,16 @@ pub fn is_refusal(error: &anyhow::Error) -> bool {
 }
 
 /// What kind of refusal `error` is: `unknown_category`, `operation_reused`,
-/// or `rules` (any other rule of the list). `None` for a failure of the
-/// machine.
+/// `note_changed` (a note changed after it was read) or `rules` (any other
+/// rule of the list). `None` for a failure of the machine.
 pub fn refusal_kind(error: &anyhow::Error) -> Option<&'static str> {
     error.chain().find_map(|cause| {
         if cause.is::<UnknownCategory>() {
             Some("unknown_category")
         } else if cause.is::<ops::OperationReused>() {
             Some("operation_reused")
+        } else if cause.is::<notes::NoteChanged>() {
+            Some("note_changed")
         } else if cause.is::<Refused>()
             || cause.is::<FilingConflict>()
             || cause.is::<Conflict>()

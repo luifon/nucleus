@@ -5,19 +5,27 @@
 # Run by a systemd user timer every 30 minutes (and by a path unit when the
 # notes folder changes). One run:
 #   1. takes a lock, so one run at a time;
-#   2. asks `needs-me note waiting` for the notes to file (markdown notes in
-#      the notes folder, not the README, not Syncthing temporary files or
-#      conflict copies, not changed in the last 2 minutes). None: it exits
-#      and no session starts. Only notes still settling: it waits for them
-#      once (a run started by the path unit);
+#   2. `needs-me note take`: the program finishes a move an earlier run left,
+#      then copies every waiting note (markdown notes in the notes folder, not
+#      the README, not Syncthing temporary files or conflict copies, not
+#      changed in the last 2 minutes, not larger than 64 KiB) into
+#      <work>/session/notes/note-<n>.md and records the SHA-256 of each copy
+#      in <work>/manifest.json. None: it exits and no session starts. Only
+#      notes still settling: it waits for them once (a run started by the
+#      path unit);
 #   3. starts ONE temporary interactive Claude Code session in tmux (never
-#      `claude -p`), in a working folder made for this job, with a settings
-#      file that allows only reading the notes folder and the note commands
-#      of the program, and a Stop hook that marks the end of its turn;
-#   4. waits for the mark or the time limit, closes the tmux session and
-#      writes one log line;
-#   5. records a problem through the program when the session could not
-#      start or did not end in time; the notes stay for the next run.
+#      `claude -p`) in <work>/session. The session has only the Read and
+#      Write tools and no command tool (`--restricted --tools Read,Write`),
+#      no MCP server, no slash commands, and a settings file that allows
+#      only reading the copies and writing <work>/session/answer.json. It
+#      reads the copies and writes one JSON answer; it files nothing;
+#   4. waits for the Stop hook's mark or the time limit, closes the tmux
+#      session (also when the script is stopped) and writes one log line;
+#   5. `needs-me note apply`: the program checks the answer against a strict
+#      schema and files each note whose bytes still have the recorded
+#      SHA-256. A session that did not end, ended without an answer file, or
+#      wrote an answer that fails the checks is a failed run: a problem
+#      record, the notes stay, exit 1.
 #
 # Settings, from the environment (the unit sets them):
 #   NEEDS_ME_PROGRAM          absolute path of the needs-me program
@@ -27,7 +35,10 @@
 #   NEEDS_ME_CLAUDE_BIN       the claude program (default: claude)
 #   NEEDS_ME_FILING_MODEL     default: sonnet
 #   NEEDS_ME_FILING_LIMIT_SECS  time limit of the session (default: 900)
+#   NEEDS_ME_TMUX_SOCKET      tmux socket name (default: needs-me-file-notes)
 set -euo pipefail
+# `&` in a replacement below is a literal character.
+shopt -u patsub_replacement 2> /dev/null || true
 
 program="${NEEDS_ME_PROGRAM:?set NEEDS_ME_PROGRAM}"
 work="${NEEDS_ME_FILING_DIR:?set NEEDS_ME_FILING_DIR}"
@@ -36,7 +47,7 @@ template="${NEEDS_ME_FILING_PROMPT:-$here/needs-me-file-notes-prompt.md}"
 claude="${NEEDS_ME_CLAUDE_BIN:-claude}"
 model="${NEEDS_ME_FILING_MODEL:-sonnet}"
 limit="${NEEDS_ME_FILING_LIMIT_SECS:-900}"
-socket="needs-me-file-notes"
+socket="${NEEDS_ME_TMUX_SOCKET:-needs-me-file-notes}"
 session="file-notes"
 
 log() { printf '%s needs-me-file-notes: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
@@ -48,6 +59,13 @@ problem() {
   fi
 }
 
+# Log, record a problem, stop with exit 1.
+fail() {
+  log "$2"
+  problem "$1" "$3"
+  exit 1
+}
+
 install -d -m 700 "$work"
 exec 9> "$work/lock"
 if ! flock -n 9; then
@@ -55,47 +73,67 @@ if ! flock -n 9; then
   exit 0
 fi
 
-waiting="$("$program" note waiting)"
-count="$(jq '.notes | length' <<< "$waiting")"
-settling="$(jq '.settling' <<< "$waiting")"
+# The tmux session never outlives the script, also when the script stops on
+# an error or a signal.
+close_session() { tmux -L "$socket" kill-session -t "$session" 2> /dev/null || true; }
+trap close_session EXIT
+trap 'log "stopped by a signal"; exit 1' INT TERM HUP
+
+take() {
+  if ! taken="$("$program" note take --work "$work" 2> "$work/take.err")"; then
+    fail take "note take failed: $(tail -n 1 "$work/take.err")" \
+      "The filing job could not copy the waiting notes ($(tail -n 1 "$work/take.err")). The notes stay for the next run."
+  fi
+  if ! count="$(jq -e '.notes | length' <<< "$taken")" || ! settling="$(jq -e '.settling' <<< "$taken")"; then
+    fail take "note take printed no usable answer" "The filing job could not read the answer of note take. The notes stay for the next run."
+  fi
+}
+
+take
 if [ "$count" -eq 0 ] && [ "$settling" -gt 0 ]; then
   # Started by the path unit while a note is being written or synced.
   sleep 125
-  waiting="$("$program" note waiting)"
-  count="$(jq '.notes | length' <<< "$waiting")"
+  take
 fi
 if [ "$count" -eq 0 ]; then
   log "no notes to file"
   exit 0
 fi
-folder="$(jq -r '.folder' <<< "$waiting")"
-files="$(jq -r '[.notes[].file] | join(", ")' <<< "$waiting")"
+files="$(jq -r '[.notes[] | .copy + " = " + .file] | join(", ")' <<< "$taken")"
+session_dir="$work/session"
+copies="$session_dir/notes"
+answer="$session_dir/answer.json"
 
-# The session's settings: the notes folder can be read, the program's note
-# commands can run, nothing else; the Stop hook marks the end of the turn.
-jq -n --arg folder "$folder" --arg program "$program" --arg mark "$work/stopped" '{
+# The session's settings: the copies can be read and the answer file
+# written (Claude Code checks a Write against `Edit(...)` rules), nothing
+# else: `dontAsk` refuses every use these rules do not allow, `--restricted`
+# refuses every path outside the session folder, and the tools that run
+# commands or reach the network are denied by name (a denied tool is not
+# loaded at all). The Stop hook marks the end of the turn.
+jq -n --arg copies "$copies" --arg answer "$answer" --arg mark "$work/stopped" '{
   permissions: {
     defaultMode: "dontAsk",
-    allow: [
-      ("Read(/" + $folder + "/**)"),
-      ("Bash(" + $program + " note waiting)"),
-      ("Bash(" + $program + " note file *)"),
-      ("Bash(" + $program + " note problem *)")
-    ],
-    deny: ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]
+    allow: [("Read(/" + $copies + "/**)"), ("Edit(/" + $answer + ")")],
+    deny: ["Bash", "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent", "Glob", "Grep"]
   },
   hooks: { Stop: [ { hooks: [ { type: "command", command: ("touch " + ($mark | @sh)) } ] } ] }
 }' > "$work/settings.json"
-sed -e "s|__PROGRAM__|$program|g" -e "s|__NOTES_DIR__|$folder|g" "$template" > "$work/prompt.md"
+
+prompt="$(< "$template")"
+prompt="${prompt//__COPIES_DIR__/$copies}"
+prompt="${prompt//__ANSWER_FILE__/$answer}"
+prompt="${prompt//__NOTES__/$(jq -r '[.notes[].copy] | join(", ")' <<< "$taken")}"
+prompt="${prompt//__CATEGORIES__/$(jq -r '[.categories[] | tojson] | join(", ")' <<< "$taken")}"
+prompt="${prompt//__TODAY__/$(jq -r '.today' <<< "$taken")}"
+printf '%s\n' "$prompt" > "$work/prompt.md"
 rm -f "$work/stopped"
 
-tmux -L "$socket" kill-session -t "$session" 2> /dev/null || true
-if ! tmux -L "$socket" new-session -d -s "$session" -c "$work" -x 200 -y 50 -- \
-  "$claude" --restricted --tools Read,Bash --strict-mcp-config --permission-mode dontAsk \
-  --model "$model" --settings "$work/settings.json" --add-dir "$folder" -- "$(cat "$work/prompt.md")"; then
-  log "the session did not start; notes left: $files"
-  problem no-session "The filing job could not start its Claude session; the notes stay in the folder for the next run ($files)."
-  exit 1
+close_session
+if ! tmux -L "$socket" new-session -d -s "$session" -c "$session_dir" -x 200 -y 50 -- \
+  "$claude" --restricted --tools Read,Write --strict-mcp-config --disable-slash-commands \
+  --permission-mode dontAsk --model "$model" --settings "$work/settings.json" -- "$prompt"; then
+  fail no-session "the session did not start; notes left: $files" \
+    "The filing job could not start its Claude session; the notes stay in the folder for the next run ($files)."
 fi
 log "session started for $count note(s): $files"
 
@@ -110,36 +148,38 @@ while [ $(( $(date +%s) - started )) -lt "$limit" ]; do
     outcome="no-session"
     break
   fi
-  # Claude Code asks whether the working folder, and the notes folder it
-  # adds, are trusted; the install answers both once (by starting claude in
-  # each). Unanswered, the session would wait until the time limit.
+  # Claude Code asks whether the session folder is trusted; the install
+  # answers it once (by starting claude there). Unanswered, the session
+  # would wait until the time limit.
   if tmux -L "$socket" capture-pane -p -t "$session" 2> /dev/null | grep -Eq "Is this a (project|directory) you created or one you trust"; then
     outcome="untrusted"
     break
   fi
-  sleep 5
+  sleep 1
 done
 tmux -L "$socket" capture-pane -p -t "$session" -S -200 > "$work/last-screen.txt" 2> /dev/null || true
-tmux -L "$socket" kill-session -t "$session" 2> /dev/null || true
+close_session
 
-left="$("$program" note waiting --settle-secs 0 | jq -r '[.notes[].file] | join(", ")')"
 case "$outcome" in
-  ended)
-    log "session ended after $(( $(date +%s) - started )) s; notes left: ${left:-none}"
-    ;;
+  ended) ;;
   time-limit)
-    log "session did not end within $limit s; closed; notes left: ${left:-none}"
-    problem time-limit "The filing job's Claude session did not end within $limit seconds and was closed; the notes left stay for the next run (${left:-none}). Its last screen is in $work/last-screen.txt."
-    exit 1
+    fail time-limit "session did not end within $limit s; closed; notes left: $files" \
+      "The filing job's Claude session did not end within $limit seconds and was closed; nothing was filed and the notes stay for the next run ($files). Its last screen is in $work/last-screen.txt."
     ;;
   untrusted)
-    log "Claude Code asked whether $work or $folder is trusted; closed; notes left: ${left:-none}"
-    problem untrusted "The filing job's Claude session asked whether its working folder $work or the notes folder $folder is trusted. Start claude once in each of the two folders as this account and answer yes; the notes stay for the next run (${left:-none})."
-    exit 1
+    fail untrusted "Claude Code asked whether $session_dir is trusted; closed; notes left: $files" \
+      "The filing job's Claude session asked whether its folder $session_dir is trusted. Start claude once in that folder as this account and answer yes; the notes stay for the next run ($files)."
     ;;
   no-session)
-    log "session ended without finishing its turn; notes left: ${left:-none}"
-    problem no-session "The filing job's Claude session ended before it finished; the notes left stay for the next run (${left:-none}). Its last screen is in $work/last-screen.txt."
-    exit 1
+    fail no-session "session ended without finishing its turn; notes left: $files" \
+      "The filing job's Claude session ended before it finished; nothing was filed and the notes stay for the next run ($files). Its last screen is in $work/last-screen.txt."
     ;;
 esac
+
+# The program checks the answer and files; it records its own problem when
+# the answer cannot be used or a note could not be filed.
+if ! applied="$("$program" note apply --work "$work" 2> "$work/apply.err")"; then
+  log "note apply failed after $(( $(date +%s) - started )) s: $(tail -n 1 "$work/apply.err"); result: ${applied:-none}"
+  exit 1
+fi
+log "session ended after $(( $(date +%s) - started )) s; $(jq -c '[.notes[] | {file, outcome}]' <<< "$applied")"

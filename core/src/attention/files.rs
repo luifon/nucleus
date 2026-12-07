@@ -23,6 +23,38 @@ pub fn give_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Read the regular file `path` without following a link, and at most
+/// `max` bytes of it: `Ok(None)` when it is larger (only `max + 1` bytes
+/// are read). A link, a folder or another kind of file is an error of kind
+/// `InvalidInput`.
+pub fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| {
+        // O_NOFOLLOW on a link fails with ELOOP.
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is a link", path.display()))
+        } else {
+            e
+        }
+    })?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max).then_some(bytes))
+}
+
 /// Make a rename or delete in `dir` durable.
 pub fn sync_dir(dir: &Path) -> Result<()> {
     std::fs::File::open(dir)
@@ -32,10 +64,14 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 
 /// Write `bytes` as the new file `dir/name` with `mode`: a hidden temporary
 /// file, synced to disk, then linked to the final name (which must not
-/// exist) and the folder synced. `dir` must exist.
+/// exist) and the folder synced. `dir` must exist. The temporary name is
+/// short and does not contain `name`, so a final name that fits the file
+/// system also has a temporary name that fits.
 pub fn write_new(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let target = dir.join(name);
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".needs-me-{}-{count}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

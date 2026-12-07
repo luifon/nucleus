@@ -11,11 +11,11 @@
 # __CLAUDE_BIN__, then:
 #   install -m 644 needs-me-file-notes.{service,timer,path} ~/.config/systemd/user/
 #   systemctl --user daemon-reload
-# Claude Code asks once per folder whether it is trusted. Answer it for the
-# working folder and for the notes folder before the first run: start
-# `claude` once in each of the two folders as this account and choose
-# "Yes, I trust this folder" (the script records a problem when it sees
-# the question). Then:
+# The session runs in __WORK_DIR__/session and reads nothing outside it.
+# Claude Code asks once per folder whether it is trusted. Answer it before
+# the first run: `install -d -m 700 __WORK_DIR__/session`, start `claude`
+# once in that folder as this account and choose "Yes, I trust this folder"
+# (the script records a problem when it sees the question). Then:
 #   systemctl --user enable --now needs-me-file-notes.timer needs-me-file-notes.path
 [Unit]
 Description=File the offline notes of the operator's list
