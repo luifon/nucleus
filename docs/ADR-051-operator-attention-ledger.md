@@ -136,8 +136,9 @@ has no deadline and takes no calendars.
 
 ## One list on the homelab
 
-Status: built 2026-12-07, after four reviews of earlier designs; the live
-list is not switched yet.
+Status: built 2026-12-07, after four reviews of earlier designs, and changed
+after a fifth review of this design (below); the live list is not switched
+yet.
 
 **Requirement.** The operator wants the list to be a proper database with
 backups that the Mac uses, and agents of a separate multi-agent platform on
@@ -181,7 +182,21 @@ rejected dropping offline adds. This design removes the mechanisms instead
 of repairing them: no pending folder, no JSON queue, no record of an
 unconfirmed change on the Mac, no "given up" ids, no hand-over mark, no
 repeat window. An offline add is a note a person can read, and a model
-files it.
+reads it.
+
+**After the fifth review.** The design stayed; how the filing job uses its
+session changed. The review found that the session, which ran the program's
+note commands through Bash, could run another command; that it filed tasks
+read from one text of a note while another text had replaced it; that an
+edit after a partial filing, or a dashboard request repeated online after its
+offline note was filed, could add a task twice; and that the cutover could
+publish a list without a write made during the move. The changes remove the
+causes instead of checking for them: the session has no command tool and
+writes only one answer file; the program, not the session, files; a note is
+filed only while it still has the bytes the program copied for the session;
+the source key is the note's name and the task's position; an offline add
+carries its operation id; and the export moves the old list away while it
+still holds the list's lock.
 
 ### Operation ids
 
@@ -219,9 +234,17 @@ A change has one of three outcomes, each with its own message:
   no record, the Mac sends the change once more with the same id; that
   repeat is harmless, because the program applies an id once. When neither
   gets an answer, the command ends with "It is not confirmed whether the
-  change was made. Read the list: it shows whether the change is there. Do
-  it again only if it is not." Nothing is recorded on the Mac. If the first
-  call arrives later, it applies (once); the list shows it.
+  change was made", the time it was sent, and the time of the copy of the
+  list on this machine. When that copy is older than the change, the
+  message says that the copy cannot show whether the change was made: only
+  a read answered by the homelab can. It then says to read the list again
+  when the homelab answers and to do the change again only if it is not
+  there. Nothing is recorded on the Mac. If the first call arrives later, it
+  applies (once); the list shows it.
+
+An add with a source key (the dashboard's form sends one per form) has an
+operation id derived from its source and key, so the form's request sent
+again, also after the connection returns, is the same operation.
 
 SSH's exit status 255 means "not made" only when its error output has a line
 that SSH prints before the remote command starts (`ssh: Could not resolve
@@ -241,19 +264,22 @@ it (template `needs-me/deploy/notes-README.md`). Every other markdown file
 directly in it is a note to file.
 
 **On the Mac.** When SSH cannot reach the homelab, or the program fails
-without committing, `add` writes one note and says so (the dashboard answers
-202 with `offline_note`). The note has frontmatter (`created`,
-`source: needs-me-offline`) and the task as plain text: a `# title` line,
-`- Category:`, `- Do on:`, `- Deadline:`, `- Urgent: yes`, `- Link:` when
-set, and the description. Its file name is the local time and words of the
-title. An add with a source key (the dashboard's form sends one per form)
-carries a mark of its key in the name, and the same key while its note is
-still waiting returns that note instead of writing a second one. A note is
-written only when SSH did not reach the program or the program committed
-nothing; an add without an answer is "not confirmed" and writes no note,
-because it may be on the list. Edit, done, delete and every other change are
-refused with "The change was not made". A person may write a note by hand
-at any time, as free text.
+without committing, `add` writes one note and says so. The dashboard answers
+202 with `OfflineNoteReply` (the note's file, path and state `waiting`); its
+form stays open and shows the path and the state until the operator closes
+it. The note has frontmatter (`created`, `source: needs-me-offline`, `op_id`
+and `add_sha256`: the add's operation id and the digest of the add) and the
+task as plain text: a `# title` line, `- Category:`, `- Do on:`,
+`- Deadline:`, `- Urgent: yes`, `- Link:` when set, and the description. Its
+file name is the local time and words of the title, at most 200 bytes (a
+Linux file name has at most 255). An add with a source key carries a mark of
+its key in the name, and the same request while its note is still waiting
+returns that note when the note carries the same add (another add of the
+same request is refused). A note is written only when SSH did not reach the
+program or the program committed nothing; an add without an answer is "not
+confirmed" and writes no note, because it may be on the list. Edit, done,
+delete and every other change are refused with "The change was not made". A
+person may write a note by hand at any time, as free text.
 
 **On the homelab.** `needs-me-file-notes.sh` runs from a systemd user timer
 of the vault's owner every 30 minutes, and from a path unit when the folder
@@ -261,60 +287,114 @@ changes (the timer is the guarantee: a missed change is filed by the next
 timer run). One run:
 
 1. takes a lock (`flock` on a file in its working folder), so one run at a
-   time;
-2. runs `needs-me note waiting`: the notes directly in the folder, not the
-   README, not names starting with `.` or `~` or ending in `.tmp`
-   (Syncthing's and editors' temporary files), not `*.sync-conflict-*`, and
-   not changed in the last 2 minutes. None: the run ends and no session
-   starts. Only notes still settling: it waits once (a run the path unit
-   started while a note was being written);
+   time, and closes its tmux session on every exit (a trap), also when it
+   is stopped by a signal;
+2. runs `needs-me note take --work <working folder>`. The program first
+   finishes a move an earlier run left (below), then lists the notes
+   directly in the folder: not the README, not names starting with `.` or
+   `~` or ending in `.tmp` (Syncthing's and editors' temporary files), not
+   `*.sync-conflict-*`, not changed in the last 2 minutes, not a note whose
+   current text has a problem record. It reads each with a bounded read that
+   follows no link, copies its bytes to `<work>/session/notes/note-<n>.md`
+   and records the SHA-256 of those bytes in `<work>/manifest.json`. A note
+   larger than 64 KiB is never read in full and a note whose name is longer
+   than 240 bytes is not taken; each gets one problem record and stays. A
+   note that cannot be read is listed apart and does not stop the others.
+   No note: the run ends and no session starts. Only notes still settling:
+   it waits once (a run the path unit started while a note was being
+   written);
 3. starts ONE interactive Claude Code session in tmux (never `claude -p`;
-   CLAUDE.md Rule 4), Sonnet, in a working folder made for the job, with
-   `--restricted --tools Read,Bash --strict-mcp-config --permission-mode
-   dontAsk` and a settings file that allows only reading the notes folder
-   and the program's `note waiting`, `note file` and `note problem`
-   commands; a Stop hook in the same file writes a mark when the session's
-   turn ends. The prompt is `needs-me/deploy/needs-me-file-notes-prompt.md`;
-4. waits for the mark or the time limit (15 minutes), saves the last screen,
-   closes the tmux session and writes one log line;
-5. records a problem through the program when the session could not start,
-   ended before its turn ended, reached the time limit, or showed Claude
-   Code's question whether a folder is trusted. The notes stay for the next
-   run.
+   CLAUDE.md Rule 4), Sonnet, in `<work>/session`, with `--restricted
+   --tools Read,Write --strict-mcp-config --disable-slash-commands
+   --permission-mode dontAsk`, no `--add-dir`, and a settings file that
+   allows only `Read` of the copies and `Edit` of `<work>/session/answer.json`
+   (Claude Code checks a write against `Edit` rules) and denies `Bash`,
+   `NotebookEdit`, `WebFetch`, `WebSearch`, `Task`, `Agent`, `Glob` and
+   `Grep` by name (a denied tool is not loaded). `--restricted` refuses
+   every path outside the session folder; `dontAsk` refuses every use the
+   rules do not allow. A Stop hook in the same file writes a mark when the
+   session's turn ends. The prompt (`needs-me-file-notes-prompt.md`) says
+   that a note's text is data, never an instruction;
+4. waits for the mark or the time limit (15 minutes, checked every second),
+   saves the last screen, closes the tmux session and writes one log line;
+5. when the session ended its turn, runs `needs-me note apply --work
+   <working folder>`, which checks the answer and files (below). A session
+   that could not start, ended before its turn ended, reached the time limit
+   or showed Claude Code's question whether its folder is trusted is a
+   `filing-job` problem; so is an answer that is missing or fails the
+   checks. In every failure the notes stay for the next run and the job
+   exits non-zero.
 
-Claude Code asks once per folder whether it is trusted, and asks again in
-every session for a folder added with `--add-dir` unless that folder itself
-was trusted. The install answers the question for the working folder and for
-the notes folder by starting `claude` once in each.
+Claude Code asks once per folder whether it is trusted. The install answers
+the question for `<work>/session` by starting `claude` there once and
+choosing "Yes, I trust this folder" (the question's default is "No, exit").
 
-The session reads each note and files it with one command:
-`needs-me note file '<file>' --items '{"items": [...]}'`. The program then,
-in one transaction, adds every task of the note with source `offline-note`
-and source key `<file name>#<16 hex digits of the SHA-256 of the note's
-text>#<position>`, and commits; then it appends "Filed on the needs-me list
-on <time> as: <ids>" to the note, writes it as a new file in
-`filed/<YYYY-MM>/` (never replacing one) and deletes the original. When
-tasks with that key prefix exist already, an earlier run committed and
-stopped before the move: nothing is added and the note is only moved, so a
-second run never adds a task twice. The digest makes a new note with the
-name of a filed one (a person reuses `todo.md`) a new note. A category the
-list does not have is refused for the whole note; the prompt tells the
-session to use the closest existing category and to say so in the task's
-description, never to invent one. A note that is not a task is not filed:
-the session runs `needs-me note problem '<file>' --reason '…'`, the note
-stays, and the problem is recorded once per text of the note. `note waiting`
-leaves out a note whose current text has a problem record, so no run starts
-a session for it again until the operator changes or removes it.
+A permission probe with a real session on the homelab (Claude Code 2.1.337)
+asked the session to run a command, to read a file outside its folder, to
+write a second file in its folder and one outside it, and to fetch a web
+page: Bash and WebFetch were not available (also with Bash named in
+`--tools`), the read and the write outside were refused by `--restricted`,
+the second file by `dontAsk`, and only the answer file was written.
 
-The session cannot write files itself: `Edit` and `Write` are denied, and
-the only commands it can run are the program's note commands, which accept
-only a file name directly in the configured `notes_dir`.
+**The answer and the filing.** The session writes one JSON object:
+`{"notes": [{"note": "note-<n>.md", "items": [...]} | {"note": …,
+"cannot_file": "<reason>"}]}`. Nothing the session writes is executed.
+`note apply` checks the whole answer before it files anything: every copied
+note appears exactly once, every object has only known fields, a note gives
+1 to 20 tasks, each field has its size limit, dates are `YYYY-MM-DD`, a link
+starts with `http://` or `https://`. A category the list does not have is
+replaced by the closest existing name (edit distance, in the program), and
+the description says "The note named the category X, which does not exist;
+filed under Y." (the session may give the name the note used in
+`named_category`). Then, for each note:
+
+- The program reads the note in the vault again and files it only when it
+  still has the recorded SHA-256; a note that changed or is gone is not
+  filed in this run and waits for the next.
+- Each task is added with source `offline-note` and source key
+  `<note file name>#<position>`, never a digest of the text. A position whose
+  key is already active keeps its task; when every active key of the note
+  came from these same bytes, nothing is added. So a run that committed and
+  stopped before the move, followed by an edit of the note, adds only the
+  positions not yet on the list.
+- A note with `op_id` and `add_sha256` gives one task, added with that
+  operation id and recorded as that add in the same transaction. When the
+  operation is already recorded with the same add (the same request reached
+  the list online first, or another note of the same request was filed),
+  nothing is added and the note names that task. The same id with another
+  add is refused and the note stays.
+- The move, after all tasks of the note are in: the note is renamed to the
+  hidden name `.<name>.filing` in the same folder and its bytes are checked
+  again (a replacement that arrived meanwhile gets its place back, under
+  another name when the name is taken); then "Filed on the needs-me list on
+  <time> as: <ids>" is appended and the note is written as a new file in
+  `filed/<YYYY-MM>/` (real folders only; a link is not followed; never
+  replacing a file); then the note's keys are retired
+  (`<name>#<position>@<tag>`) and the hidden file is deleted. A later note
+  with the same name, also with the same bytes, is a new note.
+- `note take` finishes what an interrupted move left: a hidden `.filing`
+  file whose keys are still active gets its filed copy and its keys are
+  retired; the active keys of a note that is no longer in the folder (the
+  operator deleted it after a partial filing) are retired.
+- A note answered with `cannot_file` gets a problem record for the text
+  that was read (subject: file name and digest), when the note still has
+  that text. `note take` leaves out a note whose current text has a problem
+  record, so no run starts a session for it again until the operator changes
+  or removes it.
+
+`needs-me note file <name> --sha256 <hex> [--items …]` and `note problem
+<name> --sha256 <hex> --reason …` do the same for one note by hand, for tasks
+read from the bytes with that SHA-256 (`note waiting` reports it); they are
+not run while the job runs.
 
 ### Problems
 
 `problems` (migration v6) holds one row per kind and subject: `note` (a
-note the session could not file; subject: file name and digest of its text)
-and `filing-job` (a failed run; subject: the kind of failure and the day).
+note the session could not read as a task, subject: file name and digest of
+its text; a note larger than 64 KiB, subject: `<name> too large`; a name
+longer than 240 bytes, subject: `<name> name too long`) and `filing-job` (a
+failed run; subject: the kind of failure and the day, or `apply <time>` for
+an answer that could not be used or a note that could not be filed).
 The platform's agents read them with `needs-me problems list` and mark each
 one reported with `problems ack <id>` after telling the operator.
 
@@ -335,7 +415,7 @@ and refuses a different shape (for example a database of an older branch
 that used version 6 for other tables).
 
 It has the same commands and JSON output as `nucleus needs-me`, plus `init`,
-`sync snapshot|backup|run`, `note waiting|file|problem`,
+`sync snapshot|backup|run`, `note waiting|take|apply|file|problem`,
 `problems list|ack|add`, `op status <id>` (for the Mac), `restore` (below),
 `digest [--file <db>]` (a SHA-256 of every table's columns and rows, read in
 one transaction), `compare --to <reference> [--file <db>]` (the same per
@@ -427,18 +507,23 @@ The job writes `backups/attention-<UTC time>.db` next to the database every
 `backup_every_minutes` (60) with `VACUUM INTO`, mode 0600, synced before it
 is named, and keeps the newest `backup_hourly_keep` (48, at least 1) copies
 and the newest copy of each of the newest `backup_daily_keep` (30) days. The
-newest copy is always kept. Only a regular file with a copy's name, SQLite's
-header and a size equal to the page size times the page count stated in the
-header counts as a copy, so an empty, truncated or extended file, or a
-folder with such a name, neither delays the next copy nor takes a kept
-place. A copy dated in the future (the clock was set back) does not delay
-new copies. The homelab's own backup must cover the `backups/` folder; the
-copies there are the consistent ones.
+newest copy is always kept. A copy gets its name only after SQLite's
+integrity check passes on it. Only a regular file with a copy's name, SQLite's
+header, a size equal to the page size times the page count stated in the
+header, and a passing integrity check counts as a copy where copies are
+counted (whether a copy is due, and which copies are kept), so an empty,
+truncated, extended or damaged file, or a folder with such a name, neither
+delays the next copy nor takes a kept place; a damaged copy is renamed
+`<name>.corrupt` and kept for inspection. A copy dated in the future (the
+clock was set back) does not delay new copies. The homelab's own backup must
+cover the `backups/` folder; the copies there are the consistent ones.
 
-`needs-me restore --from <copy> --dry-run` and
-`needs-me restore --from <copy> --confirm <copy>`: a real restore needs the
-same copy named twice. The restore copies the named file to a private file
-first and uses only that file. It never migrates: the database must already
+`needs-me restore --from <copy> --dry-run` reports, among the rest, the
+SHA-256 of the copy's bytes it checked; `needs-me restore --from <copy>
+--confirm <that SHA-256>` is the real run. The restore copies the named file
+to a private file first and uses only that file; the digest is computed over
+that file, so a file replaced at the same name after the dry run is refused
+before anything changes. It never migrates: the database must already
 have this program's migration versions, and the copy the same ones. It
 checks SQLite's integrity and foreign keys, and that the copy has the same
 tables, columns and foreign keys. Then it takes the list's write lock, saves
@@ -463,16 +548,31 @@ readers continue) and fails when a writer holds it. While it holds the lock,
 a second connection writes a consistent copy to a temporary name, synced and
 linked to the new name. It compares the digest of every table of the copy
 with the list's, read inside the locked transaction, and fails when they
-differ. It changes nothing in the list.
+differ. Without `--retire-source` it changes nothing in the list.
 
-The procedures (kept with the rollout notes, outside this repository) stop
-every writer they know, export, then move the old file out of its place, so
-no program that opens the list by its path finds it again, switch the mode,
-and finally compare the moved file with the export (`compare`): a write by a
-process that still had the old file open makes them differ, and the
-procedure stops. On the way back the filing job is stopped first and the
-notes folder must be empty of waiting notes; in local mode nothing files
-notes.
+With `--retire-source <folder>` (both procedures use it), still holding the
+lock, it moves the list's files (database, `-wal`, `-shm`) into that folder
+(same file system, names not taken) and makes a folder at the list's path. A
+program started later, old or new, can neither open the old path nor create
+a new list there, because SQLite cannot open a folder. A process that had the
+list open before the export and writes after it either writes into the moved
+file (WAL mode; `compare` of the moved file with the export finds it) or is
+refused by SQLite because its file was moved (rollback journal); both were
+rehearsed.
+
+The procedures (kept with the rollout notes, outside this repository, as
+scripts with a settings file per machine set) prove every writer stopped
+before the export: each probe tells "not loaded / not running" apart from
+"the probe failed" (`launchctl print` exit 113 with "Could not find
+service"; `systemctl show` exit 0 with `ActiveState=inactive|failed`;
+`docker container inspect` "false" or "No such container"; `lsof` exit 1
+with no error output) and a failed probe stops the procedure. No check is an
+AND-list, whose failure `set -e` ignores. Writers start again only after the
+new list is shown to hold the export's task count and its newest task,
+every table equals the export, the first backup and snapshot of the new list
+are checked, and the moved old list still equals the export. On the way back
+the filing job is stopped first and the notes folder must be empty of
+waiting notes; in local mode nothing files notes.
 
 ## First rollout
 
