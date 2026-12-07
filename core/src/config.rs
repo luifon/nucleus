@@ -1404,6 +1404,15 @@ pub struct DashboardConfig {
     /// not an array loads as one entry that names the problem.
     #[serde(deserialize_with = "local_pages_lenient")]
     pub local_pages: Vec<LocalPageEntry>,
+    /// TEST-ONLY, deliberately absent from `nucleus.toml.example`: allow a
+    /// live page on a loopback host (and over plain `http`) although the
+    /// dashboard is served on a loopback host too. Cookies are kept per
+    /// host and not per port, so the app there receives the dashboard's
+    /// cookies; this is for a scratch dashboard with a test app, never for
+    /// the operator's dashboard. The dashboard logs a warning when it is on.
+    /// A setting and not `cfg(test)`: the browser check of ADR-053 runs the
+    /// real binary against a test app on another loopback port.
+    pub live_pages_on_loopback_for_tests: bool,
 }
 
 /// `dashboard.local_pages` without failing: an array gives one entry per
@@ -2116,6 +2125,18 @@ mod dashboard_config_tests {
         assert_eq!((pages[3].url.as_deref(), pages[3].unknown.clone()), (None, vec!["url is not a string".to_string()]));
         let empty: DashboardConfig = toml::from_str("").unwrap();
         assert!(empty.local_pages.is_empty());
+    }
+
+    /// The test-only loopback exception for live pages is off unless set,
+    /// and the committed example file does not name it (ADR-053).
+    #[test]
+    fn the_loopback_exception_is_off_and_not_in_the_example() {
+        let empty: DashboardConfig = toml::from_str("").unwrap();
+        assert!(!empty.live_pages_on_loopback_for_tests);
+        let on: DashboardConfig = toml::from_str("live_pages_on_loopback_for_tests = true").unwrap();
+        assert!(on.live_pages_on_loopback_for_tests);
+        let example = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nucleus.toml.example")).unwrap();
+        assert!(!example.contains("live_pages_on_loopback_for_tests"));
     }
 
     /// `dashboard.local_pages` that is not an array loads as one entry that

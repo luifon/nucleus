@@ -57,8 +57,12 @@ widgets = [
 #
 # A live page: a web app of yours that runs elsewhere, shown in a frame by
 # its address instead of a folder (url instead of dir; exactly one of the
-# two). url: https (http only for a loopback address), no credentials, no
-# fragment, and not on the dashboard's own origin or host. The dashboard
+# two). url: https, no credentials, no fragment, not on the dashboard's own
+# origin or host, and not on a loopback address (localhost, 127.x.x.x): the
+# dashboard is served on one, and cookies are kept per host and not per
+# port, so an app there would receive the dashboard's cookies. Behind a
+# reverse proxy that rewrites the Host header, set NUCLEUS_PUBLIC_URL to the
+# address the browser uses (ADR-053, "Behind a reverse proxy"). The dashboard
 # never fetches it and gives it nothing: it runs with its own origin's
 # storage and cookies. The other app must allow this dashboard's origin to
 # frame it (Content-Security-Policy frame-ancestors on that app).

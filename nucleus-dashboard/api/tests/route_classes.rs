@@ -278,6 +278,27 @@ async fn every_route_answers_by_its_class() {
         }
     }
 
+    // ADR-053: every answer of every route outside the static local-page
+    // route, refusals included, forbids every frame; the local-page route
+    // keeps its own policy (`frame-ancestors 'self'`).
+    for e in &routes {
+        let path = concrete(&e.path);
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method(e.method.as_str()).uri(&path).header("host", "localhost").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let h = resp.headers();
+        let policies: Vec<&str> = h.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
+        if path.starts_with("/local-pages/") {
+            assert!(!h.contains_key("x-frame-options"), "{path}");
+            assert_eq!(policies.first().copied(), Some(nucleus_dashboard::LOCAL_PAGE_CSP), "{path}");
+        } else {
+            assert_eq!(h.get("x-frame-options").map(|v| v.to_str().unwrap()), Some("DENY"), "{} {path}", e.method.as_str());
+            assert!(!policies.is_empty() && policies.iter().all(|p| p.ends_with("frame-ancestors 'none'")), "{path}: {policies:?}");
+        }
+    }
+
     eprintln!("routes by class: act {}, read {}, open {}, grant {}", counts[0], counts[1], counts[2], counts[3]);
     for e in &routes {
         eprintln!("{:5} {:6} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path);

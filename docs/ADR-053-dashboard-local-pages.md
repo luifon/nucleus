@@ -51,12 +51,19 @@ starts (`handlers::local_pages::check`):
 - `dir` or `url`: exactly one of the two. `dir` makes a static page, `url`
   a live page. The list reports an entry as `live` when it has `url` and
   no `dir`, else as `static`.
-- `url` (`handlers::local_pages::check_url`): an absolute URL with scheme
-  `https`, or `http` only for a loopback address (`localhost`,
-  `127.0.0.0/8`), for tests; a host name or an IPv4 address whose name has
-  only letters, digits, `.` and `-` (a Content-Security-Policy source
-  cannot name an IPv6 address); no user name or password; no fragment; and
-  no conflict with the dashboard's own origins (see "Live pages").
+- `url` (`handlers::local_pages::check_live_url`): an absolute URL with
+  scheme `https`; a host name or an IPv4 address whose name has only
+  letters, digits, `.` and `-` (a Content-Security-Policy source cannot
+  name an IPv6 address); no user name or password; no fragment; and no
+  conflict with the dashboard's own origins, which refuses every loopback
+  address (`localhost`, `127.0.0.0/8`) because the dashboard is served on
+  one (see "Live pages"). `http`, and a loopback address at all, only under
+  the test-only setting `live_pages_on_loopback_for_tests` (see "Loopback
+  addresses").
+- A reason never contains the address: it names the entry by its slug
+  (`the url of "<slug>"`) and the rule that failed. An address can hold a
+  user name and password, a path or a query; none of them is written to
+  the log or to the list.
 - `dir`: an absolute path to a directory with an `index.html` that the file
   route would serve (checked with the file route's own routine, below: a
   symlink `index.html` that leaves the folder or reaches a dotfile is
@@ -273,19 +280,65 @@ origin is one of the dashboard's origins (`handlers::local_pages::conflict`):
   passkey_origin` when set, and the loopback address the dashboard listens
   on (`http://127.0.0.1:<port>` and `http://localhost:<port>`,
   `[ports] nucleus_dashboard`), `handlers::local_pages::dashboard_origins`;
-- the one a request used: at every list request, and for the page's
-  `Content-Security-Policy` below, the request's `Host` header read with
-  the address's scheme (the request's own scheme is not known behind the
-  proxy). A page that conflicts with it is not available to that request
-  and its origin is not allowed in that page's `frame-src`.
+- the one a request used, and the configured ones again: at every list
+  request, and for the page's `Content-Security-Policy` below, the
+  request's `Host` header read with the address's scheme (the request's own
+  scheme is not known behind the proxy) and every configured origin above
+  (`handlers::local_pages::live_now`, `LiveRules`). A page that conflicts
+  with one of them is not available to that request and its origin is not
+  allowed in that page's `frame-src`.
 
-The same host on another port or scheme is refused as well, except on a
-loopback address: cookies are kept per host, not per port, so an app there
-could set cookies that the dashboard then receives. The dashboard's cookies
-are `HttpOnly` and its API refuses `same-site` requests, so such an app
-could not read them or use them, but it could replace them. Loopback
-addresses are exempt so that a test app on another loopback port can be
-shown; on a loopback address the operator runs both programs himself.
+The same host on another port or scheme is refused as well: cookies are
+kept per host, not per port, so an app there could set cookies that the
+dashboard then receives. The dashboard's cookies are `HttpOnly` and its
+API refuses `same-site` requests, so such an app could not read them or
+use them, but it could replace them.
+
+#### Loopback addresses
+
+An address on a loopback host (`localhost`, `127.0.0.0/8`) is refused
+whenever the dashboard is served on a loopback host, which it always is
+(it listens on `127.0.0.1:<port>`, and `dashboard_origins` names that
+address by number and by name). Cookies ignore ports, so the browser sends
+the dashboard's cookies, `HttpOnly` ones included, with the frame's first
+request to an app on another loopback port; `SameSite=Strict` does not
+stop it, because that request is same-site. The rule is wider than the
+cookie rule (`localhost` and `127.0.0.1` are different cookie hosts) so
+that it is one check without exceptions by name.
+
+The one exception is the setting `[dashboard]
+live_pages_on_loopback_for_tests = true`. It is test-only: it is absent
+from `nucleus.toml.example` (a core test checks that), the dashboard logs
+a warning at start when it is on, and it allows a loopback address on
+another port, and `http` for it; the dashboard's own loopback origin stays
+refused. It is a setting and not a `cfg(test)` path because the browser
+check below runs the real binary against a test app on another loopback
+port; a `cfg(test)` path exists only in unit-test builds.
+
+`http` is allowed only under the same exception, for a second reason: a
+`frame-src` source with the scheme `http` also matches `https` on the same
+host and port (CSP3 §6.7.2.9, scheme-part matching: "A is an ASCII
+case-insensitive match for "http", and B is an ASCII case-insensitive
+match for "https"" returns "Matches"; the specification's note calls this
+"a secure upgrade from an explicitly insecure expression"). A source
+without a scheme is upgraded the same way (§6.7.2.8). No source form names
+`http` alone, so the operator's dashboard never puts an `http` source in
+its policy. Under the test exception `http://127.0.0.1:<port>` in
+`frame-src` also admits `https://127.0.0.1:<port>`; one port has one
+listening program, so both name the same test app.
+
+#### Behind a reverse proxy
+
+The check knows the dashboard's addresses from two places: the configured
+origins (`NUCLEUS_PUBLIC_URL`, `[operator_auth] passkey_origin`) and the
+request's `Host` header. A proxy that passes the browser's `Host` (Caddy's
+`reverse_proxy` does by default) needs nothing more. A proxy that rewrites
+`Host` to the upstream address (`127.0.0.1:<port>`) hides the address the
+browser used; the operator must then set `NUCLEUS_PUBLIC_URL` to that
+address, and to the only address the proxy serves the dashboard at. An
+alias that the proxy serves and that is neither configured nor passed in
+`Host` is not known to the dashboard: a live page on that alias would be
+accepted and allowed in `frame-src`.
 
 An app on another host of the same site (`app.example.test` beside
 `dash.example.test`) is a different origin: its requests to the dashboard
@@ -331,6 +384,54 @@ A frame of any other origin, or of another path of the dashboard, is
 refused by the browser. A redirect of the app to another origin (a sign-in
 page of another site) is refused too; such an app is opened with the
 new-tab link.
+
+A redirect to the dashboard's own origin is not refused by `frame-src`:
+after a redirect the path of a source is ignored (CSP3 §6.7.2.8, the path
+is compared only when the redirect count is 0), so `<host>/local-pages/`
+then matches every path of the dashboard. Without a second rule the frame
+would show the real dashboard under the live page's title, with the
+dashboard's origin, which can reach its parent through the
+`allow-same-origin` flag.
+
+#### The dashboard never renders in a frame
+
+Every answer of the dashboard outside the static local-page route (the
+page and its deep links, every API answer and refusal, `/assets`, the
+404s and the page's errors) carries `X-Frame-Options: DENY` and
+`frame-ancestors 'none'` (`deny_framing`, `forbid_framing` in `lib.rs`, a
+layer over the whole app in `with_spa`). The directive is added to each
+policy the answer already has (the page's `frame-src` becomes
+`frame-src …; frame-ancestors 'none'`); a `frame-ancestors` already in a
+policy is replaced, because a browser uses the first of two directives
+with one name; an answer without a policy gets `frame-ancestors 'none'`
+as its own. The browser therefore refuses to show any dashboard document
+in any frame, the dashboard's own frames included, and a live page's
+redirect to the dashboard ends in a refused frame.
+
+Every answer under `/local-pages` keeps the route's own policy
+(`frame-ancestors 'self'` with `sandbox allow-scripts`): the dashboard
+frames those files, and their documents have an opaque origin wherever
+they are shown. `tests/route_classes.rs` checks both rules for every route
+of the whole app, and `frame_policy_tests` in `lib.rs` checks each kind of
+answer (the page, a deep link, an open and a read API answer, a refusal,
+an unknown API path, an asset, a missing asset, the page's 500).
+
+#### Known and planned: `__Host-` cookie names
+
+The dashboard's cookies (device, unlock, passkey ceremony) omit `Domain`
+and are `HttpOnly` and `SameSite=Strict`, but they have no `__Host-`
+prefix and are `Secure` only with `[operator_auth] secure_cookie` (default
+false). An app on a sibling or parent host of the dashboard
+(`app.example.test` beside `dash.example.test`) cannot read them, but can
+set cookies with the same names for `example.test`; the cookie parser
+uses the first match, so such a cookie can shadow the dashboard's and
+sign the operator out (a token still has to be valid). This was so
+before live pages. Planned as a separate change: when the dashboard is
+served over `https`, cookie names with the `__Host-` prefix and `Secure`
+always, which a browser accepts only from the exact host, over `https`,
+with `Path=/` and without `Domain`. Changing the names signs the operator
+out of every device and needs a migration (read the old name once, write
+the new one), so it is not part of this change.
 
 #### What the other app must do
 
@@ -380,7 +481,12 @@ shown in the dashboard's empty state with the reason.
   its page, cookies or storage.
 - Fetch, proxy or serve a live page's address, or give a live page any
   cookie, grant or credential of the dashboard. A live page on the
-  dashboard's own origin (or host, except loopback) is refused.
+  dashboard's own origin or host, or on a loopback address, is refused
+  (loopback only with the test-only setting).
+- Render the dashboard itself in a frame: every answer outside
+  `/local-pages` carries `X-Frame-Options: DENY` and `frame-ancestors
+  'none'`.
+- Write a refused address to the log or to the list's reason.
 - Hold the operator's page content, page names, folder paths or addresses
   in this repository. Examples in tracked files are made up.
 
@@ -407,11 +513,19 @@ shown in the dashboard's empty state with the reason.
 - Live pages: `cargo test -p nucleus-dashboard local_pages` checks the
   `url` rules (both keys, neither, a relative address, `http` off loopback,
   other schemes, credentials, a fragment, IPv6, a host a policy cannot name,
-  the dashboard's own origin and host, loopback `http`, a slug shared with a
-  static page), the dashboard's origins, the list's `kind` and address and
-  its refusal for a request that reached the dashboard at the page's host,
-  and the page's `frame-src` with zero, one and two live origins. `npm test`
-  checks the live frame's attributes, the line above it and the hint.
+  the dashboard's own origin and host, every loopback address without the
+  test exception and only another loopback port with it, a slug shared
+  with a static page), that no reason contains the user name, password,
+  path, query or fragment of the address and that it names the slug, the
+  request check against the configured origins under a `Host` rewritten
+  to the loopback address, that the page's policy has an `http` source only
+  under the test exception, the dashboard's origins, the list's `kind` and
+  address and its refusal for a request that reached the dashboard at the
+  page's host, and the page's `frame-src` with zero, one and two live
+  origins. `npm test` checks the live frame's attributes, the line above it
+  and the hint. `frame_policy_tests` and `tests/route_classes.rs` check
+  the framing headers of every answer (see "The dashboard never renders in
+  a frame").
 - A live run of a scratch dashboard on a loopback port with a test app on
   another loopback port in Chromium: in the dashboard's frame the app writes
   and reads its own `localStorage` (the value is kept across visits) and
@@ -421,3 +535,11 @@ shown in the dashboard's empty state with the reason.
   available; an app that sends `X-Frame-Options: DENY` shows the browser's
   error in the frame under the hint and the link; a static page's script
   that navigates its frame to another origin is refused by `frame-src`.
+- A live run after the review fixes, on a scratch dashboard on a loopback
+  port: without the test-only setting, a loopback address and an address
+  with a user name and password are listed and logged as not available by
+  slug and rule, and neither the log nor the list holds any part of either
+  address. With the setting, in Chromium, a test app whose address answers
+  with a redirect to the dashboard's own origin gives a refused frame
+  ("Framing … violates … frame-ancestors 'none'"), while a static page and
+  a normal live page still show in their frames.

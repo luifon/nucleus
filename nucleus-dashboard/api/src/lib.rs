@@ -225,7 +225,10 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         .collect();
     let local_pages = Arc::new(handlers::local_pages::LocalPagesState::load(
         &settings.dashboard.local_pages,
-        &handlers::local_pages::dashboard_origins(&configured, settings.ports.nucleus_dashboard),
+        handlers::local_pages::LiveRules {
+            origins: handlers::local_pages::dashboard_origins(&configured, settings.ports.nucleus_dashboard),
+            loopback_for_tests: settings.dashboard.live_pages_on_loopback_for_tests,
+        },
         Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME)?),
     ));
     app = app.merge(handlers::local_pages::mounted(local_pages.clone(), operator_gate.clone()));
@@ -426,6 +429,9 @@ fn with_spa(app: Router, web_dist: &std::path::Path, local_pages: Option<Arc<han
                 }
             }
         })
+        // ADR-053: the dashboard never renders inside a frame, its own
+        // included; only the static local-page route keeps its own policy.
+        .layer(axum::middleware::from_fn(deny_framing))
         // The span carries the path with a local page's grant replaced
         // (ADR-053): a grant opens its page for its lifetime.
         .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<axum::body::Body>| {
@@ -436,6 +442,64 @@ fn with_spa(app: Router, web_dist: &std::path::Path, local_pages: Option<Arc<han
                 version = ?req.version(),
             )
         }))
+}
+
+/// Every answer of the dashboard outside the static local-page route (the
+/// page with its deep links, API answers and refusals, assets, 404s and
+/// errors) gets [`forbid_framing`]. A live page's frame can be redirected
+/// by its app to any path of the dashboard's origin, and CSP ignores a
+/// source's path after a redirect (CSP3 §6.7.2.8); the browser then
+/// refuses to show the dashboard in the frame. Every answer under
+/// `/local-pages` keeps the route's own policy (`frame-ancestors 'self'`,
+/// with `sandbox`, so its document has an opaque origin) (ADR-053).
+async fn deny_framing(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let own_policy = handlers::local_pages::under_prefix(req.uri().path());
+    let mut r = next.run(req).await;
+    if !own_policy {
+        forbid_framing(r.headers_mut());
+    }
+    r
+}
+
+/// `X-Frame-Options: DENY`, and `frame-ancestors 'none'` in every
+/// `Content-Security-Policy` the answer has (one policy of its own when it
+/// has none). A `frame-ancestors` already in a policy is replaced: a
+/// browser uses the first of two directives with one name and ignores the
+/// second. A policy that is not visible ASCII is kept unchanged, and
+/// `frame-ancestors 'none'` is added as a policy of its own; a browser
+/// enforces every policy it receives.
+fn forbid_framing(h: &mut axum::http::HeaderMap) {
+    use axum::http::{header, HeaderValue};
+    const DENY: &str = "frame-ancestors 'none'";
+    let mut policies: Vec<HeaderValue> = Vec::new();
+    let mut separate = false;
+    for v in h.get_all(header::CONTENT_SECURITY_POLICY) {
+        let merged = v.to_str().ok().and_then(|s| {
+            let mut directives: Vec<&str> = s
+                .split(';')
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .filter(|d| !d.split_ascii_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case("frame-ancestors")))
+                .collect();
+            directives.push(DENY);
+            HeaderValue::from_str(&directives.join("; ")).ok()
+        });
+        match merged {
+            Some(m) => policies.push(m),
+            None => {
+                policies.push(v.clone());
+                separate = true;
+            }
+        }
+    }
+    if policies.is_empty() || separate {
+        policies.push(HeaderValue::from_static(DENY));
+    }
+    h.remove(header::CONTENT_SECURITY_POLICY);
+    for v in policies {
+        h.append(header::CONTENT_SECURITY_POLICY, v);
+    }
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
 }
 
 /// The tailnet proxy's uids (`NUCLEUS_DASHBOARD_PROXY_UIDS`, comma-separated;
@@ -598,6 +662,137 @@ fn spawn_daily_compaction(state: Arc<handlers::chat::ChatState>) {
             );
         }
     });
+}
+
+/// ADR-053: no answer of the dashboard outside the static local-page route
+/// can be shown in a frame: the page and its deep links, API answers and
+/// refusals, assets, 404s and errors.
+#[cfg(test)]
+mod frame_policy_tests {
+    use super::*;
+    use axum::http::{header, HeaderMap, Request, StatusCode};
+    use handlers::local_pages::{LiveRules, LocalPagesState, FILES_PREFIX, LIST_PATH};
+    use nucleus_core::config::LocalPageEntry;
+    use tower::ServiceExt;
+
+    async fn get(app: &Router, path: &str, fetch_site: &str) -> (StatusCode, HeaderMap, String) {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "dash.example.test")
+                    .header("sec-fetch-site", fetch_site)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = r.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        (parts.status, parts.headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn policies(h: &HeaderMap) -> Vec<String> {
+        h.get_all(header::CONTENT_SECURITY_POLICY).iter().map(|v| v.to_str().unwrap().to_string()).collect()
+    }
+
+    fn assert_denied(path: &str, h: &HeaderMap) {
+        assert_eq!(h.get(header::X_FRAME_OPTIONS).map(|v| v.to_str().unwrap()), Some("DENY"), "{path}");
+        let p = policies(h);
+        assert!(!p.is_empty(), "{path}");
+        for policy in &p {
+            assert!(policy.ends_with("frame-ancestors 'none'"), "{path}: {policy}");
+            assert_eq!(policy.matches("frame-ancestors").count(), 1, "{path}: {policy}");
+        }
+    }
+
+    /// The whole set of answer kinds, on an app built like the dashboard's:
+    /// the health route, the local pages, the page, `/assets`.
+    #[tokio::test]
+    async fn every_answer_outside_the_local_page_route_refuses_every_frame() {
+        let t = tempfile::tempdir().unwrap();
+        let web = t.path().join("web");
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html>shell").unwrap();
+        std::fs::write(web.join("assets/app.js"), "console.log(1)").unwrap();
+        let page = t.path().join("page");
+        std::fs::create_dir_all(&page).unwrap();
+        std::fs::write(page.join("index.html"), "<!doctype html>page").unwrap();
+        let entry = LocalPageEntry {
+            slug: Some("example".into()),
+            title: Some("Example".into()),
+            dir: Some(page.canonicalize().unwrap().display().to_string()),
+            ..Default::default()
+        };
+        let gate = Arc::new(handlers::operator_gate::OperatorGate::open_for_tests());
+        let state = Arc::new(LocalPagesState::load(
+            &[entry],
+            LiveRules::default(),
+            Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME).unwrap()),
+        ));
+        let routes = Router::new()
+            .nest("/api", infra_routes(gate.clone()))
+            .merge(handlers::local_pages::mounted(state.clone(), gate));
+        let app = with_spa(routes, &web, Some(state));
+
+        // The page and a deep link; an open API answer; a read API answer;
+        // a refused API request; an unknown API path; an asset; a missing
+        // asset.
+        for (path, site, status) in [
+            ("/", "same-origin", StatusCode::OK),
+            ("/news?x=1", "same-origin", StatusCode::OK),
+            ("/api/health", "same-origin", StatusCode::OK),
+            (LIST_PATH, "same-origin", StatusCode::OK),
+            (LIST_PATH, "cross-site", StatusCode::FORBIDDEN),
+            ("/chat/api/none", "same-origin", StatusCode::NOT_FOUND),
+            ("/assets/app.js", "same-origin", StatusCode::OK),
+            ("/assets/none.js", "same-origin", StatusCode::NOT_FOUND),
+        ] {
+            let (got, h, body) = get(&app, path, site).await;
+            assert_eq!(got, status, "{path} {site}: {body}");
+            assert_denied(path, &h);
+        }
+        // The page keeps its own `frame-src`, merged into one policy.
+        let (_, h, _) = get(&app, "/news", "same-origin").await;
+        assert_eq!(policies(&h), ["frame-src dash.example.test/local-pages/; frame-ancestors 'none'"]);
+
+        // The static local-page route keeps its own policy: a served file
+        // and the prefix's 404 may be framed by the dashboard only.
+        let (_, _, list) = get(&app, LIST_PATH, "same-origin").await;
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let frame = list[0]["frame_url"].as_str().unwrap().to_string();
+        for (path, status) in [(frame.as_str(), StatusCode::OK), ("/local-pages/", StatusCode::NOT_FOUND)] {
+            let (got, h, _) = get(&app, path, "cross-site").await;
+            assert_eq!(got, status, "{path}");
+            assert!(!h.contains_key(header::X_FRAME_OPTIONS), "{path}");
+            let p = policies(&h);
+            assert_eq!(p[0], handlers::local_pages::CSP, "{path}");
+            assert!(p.iter().all(|v| !v.contains("frame-ancestors 'none'")), "{path}: {p:?}");
+        }
+        assert!(frame.starts_with(FILES_PREFIX));
+
+        // The page's error: index.html missing.
+        std::fs::remove_file(web.join("index.html")).unwrap();
+        let (got, h, _) = get(&app, "/news", "same-origin").await;
+        assert_eq!(got, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_denied("/news (error)", &h);
+    }
+
+    #[test]
+    fn forbid_framing_replaces_a_frame_ancestors_and_keeps_the_rest() {
+        use axum::http::HeaderValue;
+        let mut h = HeaderMap::new();
+        h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; FRAME-ANCESTORS *; img-src data:"));
+        h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_bytes(b"img-src \xe9").unwrap());
+        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        forbid_framing(&mut h);
+        let p: Vec<&[u8]> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().map(HeaderValue::as_bytes).collect();
+        assert_eq!(
+            p,
+            [&b"default-src 'self'; img-src data:; frame-ancestors 'none'"[..], &b"img-src \xe9"[..], &b"frame-ancestors 'none'"[..]]
+        );
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+    }
 }
 
 #[cfg(test)]
