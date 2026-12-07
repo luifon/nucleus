@@ -239,7 +239,6 @@ dependencies = [
  "hmac",
  "libc",
  "nucleus-core",
- "reminders",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1941,7 +1940,6 @@ dependencies = [
  "news-fetcher",
  "nucleus-core",
  "nucleus-dashboard",
- "reminders",
  "serde_json",
  "sqlx",
  "tempfile",
@@ -2025,7 +2023,6 @@ dependencies = [
  "libc",
  "news-fetcher",
  "nucleus-core",
- "reminders",
  "reqwest",
  "ring",
  "serde",
@@ -2702,29 +2699,6 @@ name = "regex-syntax"
 version = "0.8.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
-
-[[package]]
-name = "reminders"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "chrono-tz",
- "clap",
- "croner",
- "futures",
- "libc",
- "nucleus-core",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
- "tracing",
- "ts-rs",
-]
 
 [[package]]
 name = "reqwest"
@@ -3966,7 +3940,6 @@ dependencies = [
  "chrono",
  "clap",
  "nucleus-core",
- "reminders",
  "serde_json",
  "sqlx",
  "tempfile",

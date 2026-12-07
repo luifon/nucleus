@@ -136,7 +136,7 @@ async fn every_route_answers_by_its_class() {
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
-        "/api/health", "/news/api", "/reminders/api", "/usage/api", "/broker/api", "/vault/api", "/api/dashboard", "/api/home",
+        "/api/health", "/news/api", "/usage/api", "/broker/api", "/vault/api", "/api/dashboard", "/api/home",
         "/chat/api", "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {

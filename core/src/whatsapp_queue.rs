@@ -4,7 +4,7 @@
 //! cross-process write is a queue table the bot drains (ADR-020 §5). Two such
 //! tables exist:
 //!
-//! - `outbound_queue` — a message the bot sends to a WhatsApp chat (reminders, task results).
+//! - `outbound_queue` — a message the bot sends to a WhatsApp chat (alerts, task results).
 //! - `session_inbox` — a message from another Nucleus process that the bot
 //!   types into one of its own chat sessions as context (task results,
 //!   `session-send --to whatsapp-dm`). The row carries the sender and the
@@ -326,6 +326,38 @@ pub async fn outbound_status(pool: &SqlitePool, id: i64) -> Result<Option<Outbou
 pub async fn enqueue_text_once(pool: &SqlitePool, target: &str, body: &str, source: &str, dedup_key: &str) -> Result<i64> {
     let mut conn = pool.acquire().await?;
     outbound_insert(&mut conn, target, body, source, dedup_key).await
+}
+
+/// Queue one text message unless a row with the same `source` exists
+/// already (any status). `None` when it was queued before. The source is
+/// the once-key: the backup and vault check alerts name the event in it.
+pub async fn enqueue_text_once_per_source(pool: &SqlitePool, target: &str, body: &str, source: &str) -> Result<Option<i64>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let row: Option<(i64,)> = sqlx::query_as(
+        "INSERT INTO outbound_queue (target, body, source, enqueued_at, status, attempts)
+         SELECT ?1, ?2, ?3, ?4, 'pending', 0
+          WHERE NOT EXISTS (SELECT 1 FROM outbound_queue WHERE source = ?3)
+         RETURNING id",
+    )
+    .bind(target)
+    .bind(body)
+    .bind(source)
+    .bind(&now)
+    .fetch_optional(pool)
+    .await
+    .context("enqueue outbound whatsapp (once per source)")?;
+    Ok(row.map(|r| r.0))
+}
+
+/// The operator's WhatsApp DM target (ADR-005b): the first entry of
+/// `WHATSAPP_ALLOWED_DM_JIDS`, or `None` when it is empty.
+pub fn operator_dm_target() -> Option<String> {
+    std::env::var("WHATSAPP_ALLOWED_DM_JIDS")
+        .ok()?
+        .split(',')
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Queue a set of text messages under `key_prefix` as one unit: in one

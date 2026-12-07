@@ -71,8 +71,7 @@ export function useFetch<T>(
 
 /** Like `useFetch` but re-runs every `intervalMs`. Pauses while the tab
  *  is hidden (via `document.visibilityState`). Use for surfaces where
- *  the data drifts on its own — health checks, fetch runs, reminder
- *  queues. */
+ *  the data drifts on its own — health checks, fetch runs. */
 export function usePolling<T>(
   fetcher: () => Promise<T>,
   intervalMs: number,

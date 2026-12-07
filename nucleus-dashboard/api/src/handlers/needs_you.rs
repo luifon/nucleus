@@ -6,22 +6,15 @@
 //! Read-only. The list is built by `nucleus_core::needs_you` from each
 //! source's store; every line and recommendation is code-written per item
 //! kind, and each line links to the page where the operator acts on the
-//! item. A source's own recommendation text (a suggestion's rationale) is
-//! shown labelled, after the secret filter and the length cap. This route
-//! takes no action: approve, accept and unlock happen on the item's own
-//! page, under that page's rules (ADR-040 §6 covers them once it lands).
+//! item. This route takes no action.
 
 use axum::{extract::State, response::Json, Router};
 use nucleus_core::needs_you::List;
-use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct NeedsYouState {
     pub workspace_root: PathBuf,
-    /// The reminders store; `None` when it could not be opened (reported as
-    /// an unreadable source).
-    pub reminders: Option<SqlitePool>,
 }
 
 /// Where this router is mounted.
@@ -37,7 +30,7 @@ pub fn router(state: Arc<NeedsYouState>, gate: Arc<super::operator_gate::Operato
 }
 
 async fn list(State(s): State<Arc<NeedsYouState>>) -> Json<List> {
-    Json(reminders::needs_you::list(&s.workspace_root, s.reminders.clone()).await)
+    Json(nucleus_core::cmd::needs_you::list(&s.workspace_root).await)
 }
 
 #[cfg(test)]
@@ -49,53 +42,37 @@ mod tests {
     async fn the_list_reads_every_source_and_links_each_line() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().to_path_buf();
-        let pool = reminders::store::open(&ws.join("reminders.db")).await.unwrap();
-        let id = reminders::store::insert_with_channels(
-            &pool,
-            None,
-            "body",
-            "0 9 * * *",
-            false,
-            chrono::Utc::now(),
-            &["ntfy".to_string()],
-            "user",
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        // A delivery that used up its retries.
-        for k in 0..reminders::store::MAX_ATTEMPTS {
-            reminders::store::record_channel_fire(
-                &pool,
-                id,
-                "ntfy",
-                chrono::Utc::now() - chrono::Duration::minutes(10 - k),
-                reminders::store::FireOutcome { success: false, msg_id: None, error: Some("boom") },
-            )
-            .await
-            .unwrap();
-        }
+        // A locked broker period with a waiting consumer.
+        let pool = nucleus_core::broker::alert::open(&ws).await.unwrap();
+        let state = nucleus_core::broker::protocol::BrokerState {
+            unlocked: false,
+            store_reachable: true,
+            refused_while_locked: 1,
+            locked_episode: Some("e1".into()),
+            waiting: 1,
+            ..Default::default()
+        };
+        let opened = nucleus_core::broker::alert::observe(&pool, None, &state, None).await.unwrap().opened.unwrap();
+        pool.close().await;
 
-        let s = Arc::new(NeedsYouState { workspace_root: ws.clone(), reminders: Some(pool) });
+        let s = Arc::new(NeedsYouState { workspace_root: ws.clone() });
         let Json(l) = list(State(s)).await;
         assert!(l.unreadable.is_empty(), "missing stores are empty, not unreadable: {:?}", l.unreadable);
         assert_eq!(l.lines.len(), 1);
-        assert_eq!(l.lines[0].kind, Kind::FailedFire);
-        assert_eq!(l.lines[0].route, format!("/reminders?reminder={id}"));
+        assert_eq!(l.lines[0].kind, Kind::LoginStep);
+        assert_eq!(l.lines[0].number, opened);
 
         // Reading needs no store to exist, and creates none.
         let empty = ws.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        let s = Arc::new(NeedsYouState { workspace_root: empty.clone(), reminders: None });
+        let s = Arc::new(NeedsYouState { workspace_root: empty.clone() });
         let Json(l) = list(State(s)).await;
         assert!(l.lines.is_empty());
-        assert_eq!(l.unreadable, vec!["reminders".to_string()]);
+        assert!(l.unreadable.is_empty());
         let created: Vec<_> = walk(&empty);
         assert!(created.is_empty(), "a read created {created:?}");
     }
+
 
     /// Every file and directory under `dir`.
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -9,6 +9,7 @@ pub mod broker;
 pub mod attention;
 pub mod instance;
 pub mod models;
+pub mod needs_you;
 pub mod secrets;
 pub mod sandbox;
 pub mod session_search;

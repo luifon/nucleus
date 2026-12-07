@@ -31,7 +31,7 @@ impl Source for OffsiteBackup {
 ///
 /// - each open locked period with waiting consumers, from the locked-broker
 ///   store ([`crate::broker::alert::open_waits`], `memory/broker_waits.db`),
-///   numbered by its row; the reminders minute tick keeps that store current
+///   numbered by its row; the needs-you minute tick keeps that store current
 ///   from the broker's `status` and sends one WhatsApp alert per period;
 /// - a login that stopped at a step only the operator can do, recorded by
 ///   `nucleus broker login` (chore state

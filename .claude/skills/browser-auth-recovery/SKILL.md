@@ -1,6 +1,6 @@
 ---
 name: browser-auth-recovery
-description: "Recover Playwright browser auth for Nucleus sessions (ADR-022): a browser that fails at launch with `Error reading storage state … ENOENT`, a page that should be logged in but renders logged out or redirects to a login page, or the legacy `Browser is already in use` error. Covers the operator-driven re-auth with `tools/playwright-auth` for any login site and the verification in a fresh session. Use whenever a browser-driven task or reminder fire is blocked by login state, even if auth is not mentioned."
+description: "Recover Playwright browser auth for Nucleus sessions (ADR-022): a browser that fails at launch with `Error reading storage state … ENOENT`, a page that should be logged in but renders logged out or redirects to a login page, or the legacy `Browser is already in use` error. Covers the operator-driven re-auth with `tools/playwright-auth` for any login site and the verification in a fresh session. Use whenever a browser-driven task is blocked by login state, even if auth is not mentioned."
 flavor: recipe
 trigger: model
 mcp_needed: [playwright]
@@ -23,8 +23,7 @@ only in the persistent auth profile `~/.nucleus/playwright-profile`, and only
 
 - A browser launch fails with `Error reading storage state … ENOENT`.
 - A page that should be logged in renders logged out, or redirects to a
-  login path (`/login`, `/signin`, `?redirectTo=…`) after it loads. This
-  applies to a reminder fire and to a manual task alike.
+  login path (`/login`, `/signin`, `?redirectTo=…`) after it loads.
 - A session fails with `Browser is already in use` (legacy, pre-ADR-022).
 - The operator asks to log in to a site for automation, or to refresh a
   login that expired.
@@ -85,10 +84,7 @@ only in the persistent auth profile `~/.nucleus/playwright-profile`, and only
    before the capture still holds the old state.
 
 5. **Resume the blocked work.** Produce the result again from live state
-   instead of re-sending the failure text or old content. For a failed
-   reminder fire, add a one-shot clone of the reminder (same prompt, same
-   channels, `--at` a few minutes out); do not edit or cancel the recurring
-   original.
+   instead of re-sending the failure text or old content.
 
 6. **Close the browser** when done. This frees memory; since ADR-022 it is
    no longer needed to release a lock.

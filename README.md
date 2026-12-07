@@ -14,9 +14,9 @@ brain is your existing Claude subscription — no separate API billing.
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
 | **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. See ADR-031. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (diary, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
-| **Reminders** | Ask the bot "remind me at 16:45 about dentist" → Claude schedules via the `reminders` CLI. Once-per-minute polling delivers to one or more channels (`whatsapp-dm` via the bot-drained outbound queue, `ntfy`, `calendar`). Supports `--at` (one-shot) and `--cron` (recurring) with pause/resume + per-channel retry. |
+| **Blocked list** | One code-built list of what waits on the operator (logins, off-site backup problems, session start problems; ADR-046), on the dashboard and as one daily WhatsApp message when it is not empty. Reminders were removed (ADR-052, fourth round). |
 
 ## Architecture at a glance
 
@@ -37,7 +37,7 @@ brain is your existing Claude subscription — no separate API billing.
               │  │ news-fetcher (launchd 2x)│ ← claude session
               │  │ distiller (daily)        │
               │  │ gmail-metabolism         │
-              │  │ reminders-tick (60s)     │
+              │  │ needs-you-tick (60s)     │
               │  └──────────────────────────┘
               │   (all agents declared in agents.toml — ADR-016)
               │
@@ -85,14 +85,10 @@ reaper keeps the tmux server tidy.
   plugins):
   - **Gmail** — required for the daily inbox metabolism + label-based
     triage (ADR-007). Tools: `mcp__claude_ai_Gmail__*`.
-  - **Google Calendar** — required for the `--channels calendar`
-    reminder path (creates events on your trash account, invites your
-    primary email; ADR-007). Tools:
-    `mcp__claude_ai_Google_Calendar__create_event`.
 
   These auth against your personal Google account through Claude.ai
   and stay there — the tokens never enter this repo. Without them
-  enabled, `gmail-metabolism` and the calendar channel fail at fire
+  enabled, `gmail-metabolism` fails at run
   time with an MCP-unavailable error.
 - **A Cloudflare tunnel** (optional, but nucleus-dashboard expects to be
   reachable via a subdomain; you can also just hit `localhost:8092` if you
@@ -148,7 +144,7 @@ echo "source $PWD/tools/claude-wrapper.zsh" >> ~/.zshenv
 ### 2. Build
 
 Everything ships as one signed binary, `target/release/nucleus`, which
-dispatches to every service (`nucleus distiller`, `nucleus reminders due`, …).
+dispatches to every service (`nucleus distiller`, `nucleus needs-you tick`, …).
 It holds a macOS Full Disk Access grant, and that grant is pinned to the signing
 identity — so build through `tools/build.sh`, never bare `cargo build
 --release`, or the grant stops applying and vault reads fail (ADR-030).
@@ -379,13 +375,9 @@ mechanism with Nucleus-specific frontmatter on top (see ADR-008).
 | `.claude/skills/<name>/SKILL.md` | Skills for *working on* Nucleus (debug helpers, dev workflows) | Yes |
 | `.nucleus/.claude/skills/<name>/SKILL.md` | Skills for the operator's own recurring flows (pre-meeting prep, weekly review, etc.) | No — operator-private; `.nucleus/` is gitignored and is its own local git repo (ADR-032) |
 
-Skills run two ways:
-
-1. **Manually**: invoke from any session with `/<skill-name>`.
-2. **From a reminder**: pass `--system-prompt` (instead of `--body`) to
-   `reminders add`. At fire time the worker spawns a one-shot
-   interactive Claude session, sends the prompt as the first message,
-   captures the reply, and forwards it to the configured channels.
+Invoke a skill from any session with `/<skill-name>`. Scheduled runs of a
+skill moved to the external agent platform with the reminders (ADR-052,
+fourth round).
 
 Nucleus-spawned sessions receive `--add-dir <repo>/.nucleus`
 automatically, which is how they load the operator-private skills.
@@ -419,11 +411,10 @@ The bot **should not author a skill in one shot.** The recommended flow
    `/reload-plugins`. Invoke `/skill-creator create` and let it
    scaffold `SKILL.md`. Hand-edit the Nucleus-specific frontmatter
    additions (`flavor: recipe`, `mcp_needed`, `notify_on_failure`,
-   `last_failure` / `failure_count_30d`). The last use is recorded by
-   the `Skill` hook, not written in the file (`nucleus skills uses`).
+   `last_failure` / `failure_count_30d`).
 4. **Test** from a fresh session — close the exploratory one, open a
-   new one, invoke the skill or fire a one-shot reminder against it.
-5. **Iterate** via `/skill-creator improve` after observing real fires.
+   new one and invoke the skill.
+5. **Iterate** via `/skill-creator improve` after observing real runs.
 
 ### Sensitivity defaults
 
@@ -457,7 +448,6 @@ nucleus/
 │                           subsumes the old dashboard/, chat/, news/api/ crates
 ├── chores/
 │   ├── distiller/          one daily distillation pass (ADR-016; was hourly+weekly)
-│   └── reminders/          ad-hoc reminders CLI + once-per-minute polling tick
 ├── tools/
 │   ├── launchd/            plist templates + install.sh
 │   └── cloudflared/        tunnel config templates
@@ -474,9 +464,9 @@ nucleus/
 - `docs/ADR-005-second-brain.md` — T3 = PARA-organized Obsidian vault; multi-op brain-dump pipeline
 - `docs/ADR-005a-braindump-review.md` — brain-dump review-before-apply (WhatsApp, in-band)
 - `docs/ADR-005b-whatsapp-dm-mode.md` — WhatsApp DM mode: operator-only conversational channel
-- `docs/ADR-006-reminders.md` — reminders as the universal time-triggered notification primitive
+- `docs/ADR-006-reminders.md` — reminders (removed, ADR-052 fourth round)
 - `docs/ADR-007-gmail-calendar-via-mcp.md` — Gmail + Calendar via Claude.ai MCP (JARVIS persona)
-- `docs/ADR-008-skills.md` — procedural memory via Claude Code's native `SKILL.md` mechanism + the reminders `system_prompt` extension
+- `docs/ADR-008-skills.md` — procedural memory via Claude Code's native `SKILL.md` mechanism (its reminders `system_prompt` extension was removed, ADR-052 fourth round)
 - `docs/ADR-009-persona-configurability.md` — venue→persona mapping via `NUCLEUS_PERSONA_<VENUE>`; venue names in code, persona names in config
 - `docs/ADR-010-setup-wizard.md` — guided one-shot Nucleus install (proposed)
 - `docs/ADR-011-perimeter-tailscale.md` — perimeter: Tailscale + Caddy, dashboard at its real hostname
@@ -492,7 +482,7 @@ nucleus/
 - `docs/ADR-021-agent-session-messaging.md` — `session-send`: the one sanctioned agent-to-agent session injection primitive (attributed, idle-gated, logged)
 - `docs/ADR-022-concurrent-browser-automation.md` — Playwright MCP isolated contexts + shared storage state; `tools/playwright-auth/` owns logins
 - `docs/ADR-023-session-search.md` — FTS5 transcript retrieval between T1 and T2, junk-session gate + pruning (`session-search` CLI)
-- `docs/ADR-024-reminder-condition-watchers.md` — cheap script gates on reminder fires; model only on state change (`--condition`)
+- `docs/ADR-024-reminder-condition-watchers.md` — reminder condition watchers (removed with the reminders, ADR-052 fourth round)
 - `docs/ADR-025-pre-rotation-memory-flush.md` — the 04:00 job compacts each chat session in place (`/compact`, same session id) after a summary turn whose DURABLE section is the memory flush; the compaction lock that makes the 04:00 restart wait
 - `docs/ADR-026-heartbeat.md` — HEARTBEAT.md checklist sweep + reply-gated silent fires
 - `docs/ADR-027-adapter-circuit-breaker.md` — WhatsApp connection supervisor: close-reason taxonomy, backoff ladder, open-circuit alerts (proposed)
@@ -533,7 +523,7 @@ tmux attach -t nucleus-chat               # Obsidian chat service
 # One-shot scheduled jobs only have a tmux session while they're running:
 tmux attach -t nucleus-news-fetcher       # if a run is in flight
 tmux attach -t nucleus-distiller          # daily distillation pass
-tmux attach -t nucleus-gmail              # gmail metabolism + calendar fires (was nucleus-jarvis)
+tmux attach -t nucleus-gmail              # gmail metabolism (was nucleus-jarvis)
 
 # Reload a specific service after a code change
 ./tools/build.sh && ./tools/launchd/install.sh --jobs whatsapp
@@ -553,21 +543,9 @@ launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.gmail
 # but with --resume so prior turns are still there)
 tmux kill-window -t nucleus-whatsapp:<window-prefix>
 
-# Ad-hoc reminders (the bots usually do this for you via natural language)
-./target/release/nucleus reminders add \
-  --at "2026-05-14T16:45:00<your-tz-offset>" \
-  --body "dentist appointment" \
-  --channels whatsapp-dm          # or ntfy | calendar (required)
-
-# Skill-fire reminder (ADR-008): spawns a one-shot Claude session at fire
-# time, executes the prompt (possibly invoking a skill), forwards the
-# reply to the channels. Use --system-prompt instead of --body.
-./target/release/nucleus reminders add \
-  --cron "20 8 * * 1-5" \
-  --system-prompt "Run pre-meeting-prep skill, post the result." \
-  --channels whatsapp-dm
-
-./target/release/nucleus reminders list   # see pending
+# What waits on you (ADR-046): the Blocked list and the daily message
+./target/release/nucleus needs-you list
+./target/release/nucleus needs-you preview
 
 # Background tasks (ADR-033). The WhatsApp DM session starts and inspects
 # them for you when you ask in plain language; the CLI is the same.
@@ -586,7 +564,6 @@ tmux attach -t nucleus-tasks                        # watch the workers
 # Search past session transcripts (ADR-023; index refreshes on every run)
 ./target/release/nucleus session-search "what did we decide about X" --days 30
 ./target/release/nucleus session-search --prune            # junk-transcript report (dry-run)
-./target/release/nucleus reminders cancel <id>
 
 # Token and estimated-cost accounting, Claude Code + Codex (ADR-034).
 # The distiller refreshes daily; the dashboard /usage page refreshes on demand.

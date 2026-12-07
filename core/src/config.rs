@@ -20,7 +20,6 @@ pub struct Settings {
     pub distiller: DistillerConfig,
     pub news: NewsConfig,
     pub gmail: GmailConfig,
-    pub reminders: RemindersConfig,
     pub session_search: SessionSearchConfig,
     pub usage: UsageConfig,
     pub vault_search: VaultSearchConfig,
@@ -189,37 +188,11 @@ pub struct GmailConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_model: Option<String>,
     pub killlist_auto_promote_threshold: u32,
-    pub calendar_default_duration_min: u32,
     /// The Gmail trash account JARVIS operates on. Sourced from
     /// `NUCLEUS_GMAIL_ACCOUNT`. Empty when unset; persona/prompt
     /// `${GMAIL_ACCOUNT}` substitutions become empty strings in that case.
     #[serde(default)]
     pub account: String,
-    /// Personal email JARVIS adds as attendee on calendar events.
-    /// Sourced from NUCLEUS_PERSONAL_EMAIL — empty when unset, in which
-    /// case calendar deliveries fail fast at delivery time.
-    #[serde(default)]
-    pub personal_email: String,
-}
-
-/// Settings for the reminders subsystem (ADR-006 + ADR-008).
-///
-/// `default_channels` is the fallback for system-prompt reminders when the
-/// per-reminder `--channels` flag does not say where the reply and
-/// outer-error alerts go. Empty by default. Body-based reminders always need
-/// their own `--channels` and ignore this default.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RemindersConfig {
-    #[serde(default = "default_reminder_channels")]
-    pub default_channels: Vec<String>,
-}
-
-impl Default for RemindersConfig {
-    fn default() -> Self {
-        Self {
-            default_channels: default_reminder_channels(),
-        }
-    }
 }
 
 /// ADR-023 session-search maintenance knobs. `prune_apply` arms the junk
@@ -1280,12 +1253,6 @@ impl Default for AgentsConfig {
     }
 }
 
-/// No built-in channel: a system-prompt reminder without `--channels` and
-/// without `[reminders] default_channels` is refused (ADR-052, third round).
-fn default_reminder_channels() -> Vec<String> {
-    Vec::new()
-}
-
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalHookScope {
@@ -1520,8 +1487,6 @@ struct TomlConfig {
     news: NewsConfig,
     gmail: GmailConfig,
     #[serde(default)]
-    reminders: RemindersConfig,
-    #[serde(default)]
     session_search: SessionSearchConfig,
     #[serde(default)]
     usage: UsageConfig,
@@ -1557,7 +1522,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 11] = [
+    static REMOVED_SECTIONS: [(&str, Once); 12] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1569,6 +1534,7 @@ fn warn_retired_settings(text: &str) {
         ("swarm", Once::new()),
         ("vault_sync", Once::new()),
         ("skill_learner", Once::new()),
+        ("reminders", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
@@ -1593,6 +1559,10 @@ fn warn_retired_settings(text: &str) {
     }) {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner settings in [agents] in nucleus.toml"));
+    }
+    if value.get("gmail").and_then(|gmail| gmail.get("calendar_default_duration_min")).is_some() {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml"));
     }
 
 }
@@ -1660,7 +1630,6 @@ impl Settings {
 
         let mut gmail = toml.gmail;
         gmail.account = std::env::var("NUCLEUS_GMAIL_ACCOUNT").unwrap_or_default();
-        gmail.personal_email = std::env::var("NUCLEUS_PERSONAL_EMAIL").unwrap_or_default();
 
         toml.needs_you.validate().context("loading nucleus.toml")?;
         toml.models.validate().context("loading nucleus.toml")?;
@@ -1683,7 +1652,6 @@ impl Settings {
             distiller: toml.distiller,
             news: toml.news,
             gmail,
-            reminders: toml.reminders,
             session_search: toml.session_search,
             usage: toml.usage,
             vault_search: toml.vault_search,
@@ -1987,7 +1955,7 @@ mod workspace_root_tests {
     #[test]
     fn subdirectory_cwd_resolves_to_root() {
         let ws = temp_ws("subdir", true);
-        let sub = ws.join("chores/reminders/src");
+        let sub = ws.join("chores/backup/src");
         std::fs::create_dir_all(&sub).unwrap();
         assert_eq!(resolve_workspace_root(&ws, Some(&sub)).unwrap(), ws);
         assert!(!sub.join("memory").exists());

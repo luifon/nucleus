@@ -5,7 +5,7 @@
 //! Examples:
 //!   session-send --to nucleus-whatsapp-dm:1 --from main \
 //!     --message "context brief …"
-//!   session-send --to nucleus-gmail --from reminders-fire --await-reply \
+//!   session-send --to nucleus-gmail --from distiller --await-reply \
 //!     --timeout 120 --message "what's the state of the inbox sweep?"
 
 use anyhow::{Context, Result};

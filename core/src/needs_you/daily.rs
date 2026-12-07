@@ -1,11 +1,12 @@
 //! The daily "Blocked" WhatsApp message (ADR-046 §4).
 //!
 //! Once per configured day, from the configured local time on
-//! (`[needs_you]` in nucleus.toml, `NUCLEUS_TZ`), the reminders tick builds
-//! the list and, when it is not empty, queues it to the operator's DM. The
-//! message carries only code-owned lines: the configured header, each
-//! item's code-written line ([`super::Pending::text`]), and the bare
-//! dashboard link from `NUCLEUS_PUBLIC_URL` (none when unset). Source text
+//! (`[needs_you]` in nucleus.toml, `NUCLEUS_TZ`), the minute tick (`nucleus
+//! needs-you tick`, the `needs-you-tick` job) builds the list and, when it
+//! is not empty, queues it to the operator's DM. The message carries only
+//! code-owned lines: the configured header, each item's code-written line
+//! ([`super::Pending::text`]), and the bare dashboard link from
+//! `NUCLEUS_PUBLIC_URL` (none when unset). Source text
 //! never goes into it. A long list is split like the ADR-036 reports: at
 //! most [`MAX_CHARS`] characters per message, at most [`MAX_MESSAGES`]
 //! messages, the rest counted in the last one.

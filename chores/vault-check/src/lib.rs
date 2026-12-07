@@ -98,7 +98,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         let ctx = Scheduled {
             workspace_root: workspace_root.clone(),
             cron: cfg.cron.clone(),
-            notify_target: if cfg.notify { reminders::operator_whatsapp_dm() } else { None },
+            notify_target: if cfg.notify { nucleus_core::whatsapp_queue::operator_dm_target() } else { None },
             notify: cfg.notify,
             link,
             record: !cli.no_record,
@@ -139,7 +139,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     if cli.notify {
         let line = check::summary_line(&report.counts, link.as_deref());
-        match reminders::operator_whatsapp_dm() {
+        match nucleus_core::whatsapp_queue::operator_dm_target() {
             Some(target) => {
                 let pool = nucleus_core::whatsapp_queue::open(&workspace_root).await?;
                 nucleus_core::whatsapp_queue::enqueue_text(&pool, &target, &line, "vault-check").await?;
@@ -210,7 +210,7 @@ async fn run_scheduled(
                 let line = check::summary_line(&report.counts, ctx.link.as_deref());
                 let wa = nucleus_core::whatsapp_queue::open(&ctx.workspace_root).await?;
                 let source = format!("vault-check:{key}");
-                let queued = reminders::store::enqueue_whatsapp_once(&wa, target, &line, &source).await?;
+                let queued = nucleus_core::whatsapp_queue::enqueue_text_once_per_source(&wa, target, &line, &source).await?;
                 tracing::info!(queued = queued.is_some(), "vault-check: summary for this occurrence queued");
             }
             None => tracing::warn!("vault-check: WHATSAPP_ALLOWED_DM_JIDS is empty; summary not sent"),
@@ -241,7 +241,7 @@ async fn due_occurrence(workspace_root: &Path, cron: &str, now: DateTime<Utc>) -
 
 /// The first cron match after `last`.
 fn next_match(cron: &str, last: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    reminders::store::next_match_utc(cron, last, reminders::store::nucleus_tz())
+    nucleus_core::cron::next_match_utc(cron, last, nucleus_core::claude_session::nucleus_tz())
         .with_context(|| format!("[vault_check] cron {cron:?}"))
 }
 
@@ -406,7 +406,7 @@ mod tests {
         let pool = check::open(ws).await.unwrap();
         assert_eq!(check::claim_occurrence(&pool, key, now, chrono::Duration::minutes(30)).await.unwrap(), Claim::Acquired);
         let wa = nucleus_core::whatsapp_queue::open(ws).await.unwrap();
-        reminders::store::enqueue_whatsapp_once(&wa, "x", "line", &format!("vault-check:{key}")).await.unwrap();
+        nucleus_core::whatsapp_queue::enqueue_text_once_per_source(&wa, "x", "line", &format!("vault-check:{key}")).await.unwrap();
 
         let c = ctx(ws);
         // Next hourly wake, claim still fresh: another process may be running.

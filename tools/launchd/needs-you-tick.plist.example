@@ -2,20 +2,21 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
-  Nucleus reminders tick (ADR-006)
+  Nucleus Blocked list tick (ADR-046)
 
-  Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
-  NUCLEUS_CLAUDE_BIN (CLAUDE.md Rule 5).
+  Every minute: the locked-broker check and the login-step notices (ADR-045),
+  then the daily Blocked message when [needs_you] time is due. No claude
+  session. Replaced the reminders tick, which ran these steps (ADR-052).
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>__LAUNCHD_PREFIX__.reminders-tick</string>
+    <string>__LAUNCHD_PREFIX__.needs-you-tick</string>
     <key>ProgramArguments</key>
     <array>
         <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
-        <string>reminders</string>
-        <string>due</string>
+        <string>needs-you</string>
+        <string>tick</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__WORKSPACE_ROOT__</string>
@@ -25,8 +26,6 @@
         <string>__TZ__</string>
         <key>NUCLEUS_LOG</key>
         <string>info</string>
-        <key>NUCLEUS_CLAUDE_BIN</key>
-        <string>__USER_HOME__/.local/bin/claude</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
@@ -35,8 +34,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>__WORKSPACE_ROOT__/memory/reminders.log</string>
+    <string>__WORKSPACE_ROOT__/memory/needs-you.log</string>
     <key>StandardErrorPath</key>
-    <string>__WORKSPACE_ROOT__/memory/reminders.log</string>
+    <string>__WORKSPACE_ROOT__/memory/needs-you.log</string>
 </dict>
 </plist>

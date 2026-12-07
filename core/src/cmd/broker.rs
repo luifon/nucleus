@@ -2,7 +2,7 @@
 //!
 //!   nucleus broker serve --allowlist <file> [--socket <path>]   (as the broker's OS user)
 //!   nucleus broker status | lock                                 (operator terminal)
-//!   nucleus broker alert-check                                   (reminders tick)
+//!   nucleus broker alert-check                                   (needs-you tick)
 //!   /usr/local/libexec/nucleus/nucleus broker unlock             (operator's own OS user)
 //!   nucleus broker login <reference> [--storage-state <file>]
 //!
@@ -72,7 +72,7 @@ enum Cmd {
     Lock,
     /// Check whether the broker is locked with a waiting consumer and, once
     /// per locked period, record the "what needs you" item and queue the
-    /// WhatsApp alert (the reminders tick runs this every minute).
+    /// WhatsApp alert (the needs-you tick runs this every minute).
     AlertCheck,
     /// Log in for a reference and merge the storage state into the shared
     /// file the session browsers load (ADR-022).

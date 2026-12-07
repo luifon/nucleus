@@ -10,13 +10,13 @@
 //!   minus 2 minutes ([`chat_wait_minutes`], review M3), so a larger setting
 //!   still reaches WhatsApp while the step
 //!   lives;
-//! - a login from background work (bots, reminder fires, tasks, pipeline
+//! - a login from background work (bots, tasks, pipeline
 //!   steps; the **background** route): the WhatsApp notice goes out at once.
 //!
 //! The step is answered when it ends: the operator finished it in the
 //! dashboard's live login view, or it expired, was locked or left the
 //! permitted origins (`login_continue` returns). `nucleus broker login`
-//! records the end; the reminders minute tick ([`tick`]) sends due notices
+//! records the end; the needs-you minute tick ([`tick`]) sends due notices
 //! and closes a step whose client died once the broker's own deadline
 //! ([`super::service::STEP_LIFETIME`]) has passed, so a dead step never
 //! reaches WhatsApp late.

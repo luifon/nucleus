@@ -6,7 +6,7 @@
 //! write the workspace's stores. It reports, in `status`, the id of the
 //! current locked period and how many secret requests it refused in it
 //! ([`super::protocol::BrokerState`]). The workspace side reads that
-//! ([`check`], run by the reminders minute tick and by `nucleus broker
+//! ([`check`], run by the needs-you minute tick (`nucleus needs-you tick`) and by `nucleus broker
 //! login` after a `locked` refusal) and keeps one row per locked period
 //! that had a waiting consumer in `memory/broker_waits.db`:
 //!

@@ -9,7 +9,6 @@ export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "login_step", label: "login steps" },
   { kind: "session_start", label: "sessions that do not start" },
   { kind: "backup", label: "off-site backup" },
-  { kind: "failed_fire", label: "failed reminder fires" },
   { kind: "job_application", label: "job applications" },
 ];
 

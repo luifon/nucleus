@@ -27,7 +27,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::usage::schema::SCHEMA,
     &nucleus_core::vault::check::SCHEMA,
     &nucleus_core::vault::index::SCHEMA,
-    &reminders::store::SCHEMA,
     &gmail::SCHEMA,
     &news_fetcher::store::SCHEMA,
     &nucleus_dashboard::CHAT_SCHEMA,
@@ -93,7 +92,6 @@ mod tests {
             (nucleus_core::session_index::SCHEMA.db, nucleus_core::session_index::open(root).await.unwrap()),
             (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
-            (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
         ];
         for (db, pool) in opened {
             let s = ALL.iter().find(|s| s.db == db).unwrap_or_else(|| panic!("{db} is opened but not registered"));

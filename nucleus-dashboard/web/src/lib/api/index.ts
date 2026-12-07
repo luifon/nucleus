@@ -7,7 +7,6 @@ export * from "./client";
 export * from "./health";
 export * from "./news";
 export * from "./diary";
-export * from "./reminders";
 export * from "./vault";
 export * from "./chat";
 export * from "./dashboard";

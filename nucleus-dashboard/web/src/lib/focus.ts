@@ -1,4 +1,4 @@
-// Deep links from Blocked (ADR-046): `/reminders?reminder=N`,
+// Deep links from Blocked (ADR-046):
 // `/vault?conflict=N`, `/needs-you?backup=N`, `/needs-you?application=N`.
 // The page finds the named row, makes it visible, scrolls to it and marks
 // it, or says that it is not in the list.
@@ -15,32 +15,6 @@ export function linkedNumber(param: string | null): number | null {
   if (!/^\d+$/.test(t)) return null;
   const n = Number(t);
   return Number.isSafeInteger(n) && n > 0 ? n : null;
-}
-
-export type ReminderFocus = {
-  id: number;
-  /** The reminder is in the loaded list. */
-  found: boolean;
-  /** Statuses to turn on so it shows (its own, or every hidden one while
-   *  it was not found: the list fetches fired and cancelled rows only when
-   *  they are shown). */
-  show: string[];
-};
-
-/** What the reminders page does for `?reminder=N`. `list` is null while it
- *  loads. */
-export function reminderFocus(
-  param: string | null,
-  list: { id: number; status: string }[] | null,
-  visible: ReadonlySet<string>,
-  statuses: readonly string[],
-): ReminderFocus | null {
-  const id = linkedNumber(param);
-  if (id === null) return null;
-  if (!list) return { id, found: false, show: [] };
-  const r = list.find((x) => x.id === id);
-  if (r) return { id, found: true, show: visible.has(r.status) ? [] : [r.status] };
-  return { id, found: false, show: statuses.filter((s) => !visible.has(s)) };
 }
 
 /** A linked row of a list that is loaded whole (every open item). */

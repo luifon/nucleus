@@ -57,6 +57,7 @@ pub mod runner;
 pub mod sandbox;
 pub mod secret_filter;
 pub mod credential_scan;
+pub mod cron;
 pub mod session_index;
 pub mod session_profile;
 pub mod session_settings;

@@ -1,6 +1,5 @@
 import { Link } from "react-router-dom";
 import {
-  Clock,
   Database,
   BookOpen,
   Newspaper,
@@ -18,15 +17,6 @@ export default function GlancesTile({ data }: { data: Glances | null }) {
   return (
     <Tile label="recent" status="OK" statusKind="ok">
       <ul className="space-y-2 text-[12px]">
-        {data.next_fire && (
-          <Glance
-            to={`/reminders`}
-            Icon={Clock}
-            label="next fire"
-            primary={data.next_fire.title_or_body}
-            secondary={`${fireTime(data.next_fire.next_fire_at)} · ${data.next_fire.channels ?? ""}`}
-          />
-        )}
         {data.latest_vault && (
           <Glance
             to={`/vault`}
@@ -103,18 +93,6 @@ function Glance({
       </Link>
     </li>
   );
-}
-
-function fireTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  return sameDay ? `today ${time}` : `${d.toLocaleDateString("en-GB", { day: "2-digit", month: "2-digit" })} ${time}`;
 }
 
 function relTime(ms: number): string {

@@ -1,9 +1,9 @@
 ---
 name: bot-triage
 description: >
-  Diagnose and recover a Nucleus bot that went silent, answered weirdly, or
-  whose fire failed — "the WhatsApp bot isn't responding", "reminder didn't
-  arrive", "it ignored my message", "the session looks stuck" — and a WhatsApp
+  Diagnose and recover a Nucleus bot that went silent or answered weirdly —
+  "the WhatsApp bot isn't responding", "a message didn't arrive", "it
+  ignored my message", "the session looks stuck" — and a WhatsApp
   connection that keeps dropping (repeated boots, launchd crash-loops, Baileys
   405 loops, stream conflicts, a connected bot that no longer replies). Walks
   the layers in order (tmux session state → delivery DBs → logs → recovery
@@ -23,17 +23,16 @@ notify_on_failure: []
 # When to invoke
 
 - The operator says a bot is silent, answered strangely, or ignored a
-  message; a reminder or other delivery did not arrive; a session looks
-  stuck.
+  message; a delivery did not arrive; a session looks stuck.
 - The WhatsApp agent's diary (`memory/diaries/whatsapp/<date>.md`) shows
   many `boot` entries in one day. A healthy day has 1–2; 5 or more means
   churn → layer 5.
-- The WhatsApp bot is reported offline, does not answer DMs, or reminders
-  queued to `whatsapp-dm` do not arrive.
+- The WhatsApp bot is reported offline, does not answer DMs, or messages
+  queued to the operator's DM do not arrive.
 - After a fix elsewhere (env change, dependency bump, plist edit), to confirm
   that the WhatsApp connection stays up.
-- Something that worked (reminder fires, a bot) started failing after a period
-  of success → layer 6.
+- Something that worked (a bot, a scheduled job) started failing after a
+  period of success → layer 6.
 
 # Steps
 
@@ -68,8 +67,6 @@ Read the pane bottom-up and classify:
 ```bash
 sqlite3 memory/whatsapp.db "SELECT id, status, sent_at IS NOT NULL, source,
   substr(body,1,60) FROM outbound_queue ORDER BY id DESC LIMIT 5;"
-sqlite3 memory/reminders.db "SELECT reminder_id, fired_at, channel, success,
-  COALESCE(error,'-') FROM reminder_fires ORDER BY id DESC LIMIT 5;"
 sqlite3 memory/agent_messages.db "SELECT at, sender, target, delivered,
   COALESCE(error,'-') FROM agent_messages ORDER BY id DESC LIMIT 5;"
 ```
@@ -126,8 +123,8 @@ tail -20 memory/<agent>.log                # WhatsApp: look for "connected"
 ## 5. WhatsApp connection triage
 
 Use this layer when the WhatsApp connection itself is unhealthy: the
-process or the link drops, so nothing queued to `whatsapp-dm` moves. A
-failed reminder fire with a healthy connection is not this layer.
+process or the link drops, so nothing queued to the operator's DM moves. A
+failed session with a healthy connection is not this layer.
 
 1. **Establish the churn shape.** Count `boot` and `reconnect` entries per
    day in `memory/diaries/whatsapp/<date>.md`. Read the close reasons that
@@ -188,15 +185,15 @@ failed reminder fire with a healthy connection is not this layer.
 5. **Verify in the failing path.** Watch `memory/whatsapp.log` and
    `connection_events` for a stable connection over several minutes with no
    new boot entries, and confirm the outbound queue drains (a pending
-   reminder delivery is a good probe). One successful boot does not show
+   queued message is a good probe). One successful boot does not show
    stability.
 
 ## 6. Something that worked stopped working (a regression)
 
-1. Find the window: the last success and the first failure in
-   `nucleus reminders history`, in local time (`NUCLEUS_TZ`). `fired_at` is
-   stored with a `+00:00` offset and SQLite `datetime('now')` has none, so
-   compare with `julianday()` on both sides, never as text.
+1. Find the window: the last success and the first failure in the job's log
+   or the outbound queue, in local time (`NUCLEUS_TZ`). Stored times carry a
+   `+00:00` offset and SQLite `datetime('now')` has none, so compare with
+   `julianday()` on both sides, never as text.
 2. Before reading or changing Nucleus code, list what changed outside the repo
    in that window: `claude --version` and the binary's install time (a host
    update can turn on a feature by default; new `seenNotifications.*` keys in
@@ -209,10 +206,9 @@ failed reminder fire with a healthy connection is not this layer.
    which can show an old frame.
 4. Fix the cause from step 2 first. Keep code changes for other states
    separate and uncommitted until they are proven.
-5. Test without messages to the operator: do not create test reminders that
-   deliver to his DM. Use a fire that is silent when healthy, or record and
-   cancel any test reminder and confirm with `reminders list`.
-6. Call it fixed only after real scheduled fires delivered on their own.
+5. Test without messages to the operator: do not queue test messages to
+   his DM.
+6. Call it fixed only after real scheduled runs delivered on their own.
    Report every affected automation and every lost delivery, without ranking
    one above the others.
 
@@ -221,9 +217,9 @@ failed reminder fire with a healthy connection is not this layer.
 - **Repeated code fixes while the cause is a host change.** Each fix is called
   done and the failures continue. Stop, revert the unproven changes, tell the
   operator the state, and do layer 6 step 2.
-- **Test reminders sent to the operator's DM.** They reach him as real
-  messages and can collide with the launchd tick. Cancel them, close the
-  experiment windows, and tell him which messages were tests.
+- **Test messages sent to the operator's DM.** They reach him as real
+  messages. Close the experiment windows and tell him which messages were
+  tests.
 
 - **Diagnosing from the wrong layer:** "bot ignored me" has four distinct
   causes (wedged TUI, dead process, delivery failure, missing context) with
@@ -264,5 +260,5 @@ failed reminder fire with a healthy connection is not this layer.
 - **Reading benign restarts as a crash-loop** — compare boot times with
   deploys, the 04:00 restart and laptop sleep before changing anything.
 - **Restarting the WhatsApp bot while the outbound queue is sending** — can
-  delay or duplicate a reminder delivery; when the restart is optional,
+  delay or duplicate a delivery; when the restart is optional,
   check that the queue is idle first.

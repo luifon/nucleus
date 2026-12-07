@@ -204,7 +204,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             return Ok(());
         }
         let sched = Schedule {
-            tz: reminders::store::nucleus_tz(),
+            tz: nucleus_core::claude_session::nucleus_tz(),
             alerts: Alerts::from_config(&cfg),
         };
         let job = Job::new(&cfg, ws.clone(), ctx);
@@ -706,7 +706,7 @@ async fn watermark_time(ws: &Path, key: &str) -> Result<Option<DateTime<Utc>>> {
 
 /// The latest cron match after `last` and at or before `now`, if any.
 fn latest_match(cron: &str, last: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> Result<Option<DateTime<Utc>>> {
-    let next = |t| reminders::store::next_match_utc(cron, t, tz).with_context(|| format!("[backup] cron {cron:?}"));
+    let next = |t| nucleus_core::cron::next_match_utc(cron, t, tz).with_context(|| format!("[backup] cron {cron:?}"));
     let mut m = next(last)?;
     if m > now {
         return Ok(None);
@@ -749,7 +749,7 @@ impl Alerts {
     pub fn from_config(cfg: &nucleus_core::config::BackupConfig) -> Alerts {
         Alerts {
             enabled: cfg.notify,
-            target: reminders::operator_whatsapp_dm(),
+            target: nucleus_core::whatsapp_queue::operator_dm_target(),
             channels: cfg.alert_channels.clone(),
             ntfy: nucleus_core::ntfy::NtfyConfig::from_env(),
         }
@@ -882,7 +882,7 @@ async fn notify_whatsapp(ws: &Path, alerts: &Alerts, source: &str, text: &str) -
         anyhow::bail!("WHATSAPP_ALLOWED_DM_JIDS is empty");
     };
     let pool = nucleus_core::whatsapp_queue::open(ws).await?;
-    let queued = reminders::store::enqueue_whatsapp_once(&pool, target, text, source).await;
+    let queued = nucleus_core::whatsapp_queue::enqueue_text_once_per_source(&pool, target, text, source).await;
     pool.close().await;
     Ok(queued?.is_some())
 }

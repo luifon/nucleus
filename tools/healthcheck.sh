@@ -112,8 +112,8 @@ elif ! ls "$VP" >/dev/null 2>&1; then FAIL "vault not listable at \$vault_path"
 elif find "$VP" -maxdepth 2 -name '*.md' -print -quit 2>/dev/null | head -1 | xargs -I{} head -n1 {} >/dev/null 2>&1; then PASS "vault file read OK (FDA intact)"
 else FAIL "vault read EPERM — FDA revoked (System Settings ▸ Privacy ▸ Full Disk Access ▸ re-grant terminal/claude)"; fi
 
-# --- reminders ----------------------------------------------------------
-HEAD "reminders (ticker primitive)"
+# --- nucleus binary -----------------------------------------------------
+HEAD "nucleus binary"
 if [ -x ./target/release/nucleus ]; then
   # ADR-030: the privacy grant is pinned to the signing identity. An unsigned
   # build silently loses Full Disk Access, so the vault reads empty with no
@@ -123,8 +123,8 @@ if [ -x ./target/release/nucleus ]; then
   else
     FAIL "nucleus binary is not signed by the Nucleus identity — run ./tools/build.sh"
   fi
-  if ./target/release/nucleus reminders list >/dev/null 2>&1; then PASS "reminders + db OK ($(./target/release/nucleus reminders list 2>/dev/null | grep -c '^#') active)"
-  else FAIL "reminders list errored (db locked / corrupt?)"; fi
+  if ./target/release/nucleus needs-you list >/dev/null 2>&1; then PASS "needs-you list OK"
+  else FAIL "needs-you list errored (settings or a store unreadable?)"; fi
 else WARN "nucleus binary not built (run ./tools/build.sh)"; fi
 
 # --- whatsapp reconnect (no fresh QR) -----------------------------------

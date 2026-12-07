@@ -12,10 +12,6 @@ act POST /chat/api/chats/{id}/messages
 act POST /news/api/open
 act POST /news/api/vote
 act POST /operator/api/lock-devices
-act POST /reminders/api/cancel
-act POST /reminders/api/pause
-act POST /reminders/api/resume
-act POST /reminders/api/set-title
 act POST /usage/api/refresh
 grant GET /local-pages/{scope}/{grant}/{*path}
 open GET /api/health
@@ -54,8 +50,6 @@ read GET /news/api/items
 read GET /news/api/items/notable
 read GET /news/api/runs
 read GET /news/api/sources
-read GET /reminders/api/history
-read GET /reminders/api/list
 read GET /usage/api/limits
 read GET /usage/api/nucleus
 read GET /usage/api/projects

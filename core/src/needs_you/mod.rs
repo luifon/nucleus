@@ -35,8 +35,6 @@ pub enum Kind {
     /// ADR-039 amendment: the off-site backup copy failed, is near its size
     /// limit, or has not run.
     Backup,
-    /// ADR-006 reminders whose last fire failed.
-    FailedFire,
     /// Job applications that need action.
     JobApplication,
 }
@@ -48,7 +46,6 @@ impl Kind {
             Kind::LoginStep => "login",
             Kind::SessionStart => "session start",
             Kind::Backup => "backup",
-            Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
         }
     }
@@ -82,11 +79,6 @@ pub enum Pending {
     /// ADR-039 amendment: open row `id` of `backup_offsite.db`
     /// `offsite_items`.
     OffsiteBackup { id: i64, problem: crate::backup_offsite::Problem },
-    /// ADR-006: the reminder's last `failures` occurrences in a row failed
-    /// (a delivery that used up its retries, or a broken watcher), read from
-    /// its fire log. `paused` when it was paused for it (a broken watcher of
-    /// a one-shot); `one_shot` when it will not fire again on its own.
-    FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
     /// A standing session start problem: its cause and how many starts
@@ -119,7 +111,6 @@ impl Pending {
         match self {
             Pending::Login { .. } => Kind::LoginStep,
             Pending::OffsiteBackup { .. } => Kind::Backup,
-            Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::StartProblem { .. } => Kind::SessionStart,
         }
@@ -182,21 +173,6 @@ impl Pending {
                     ),
                 };
                 w(id, state, recommendation, format!("/needs-you?backup={id}"))
-            }
-            Pending::FailedFire { reminder, failures, paused, one_shot } => {
-                let state = if paused {
-                    format!("paused after {}", plural(failures, "failed fire", "failed fires in a row"))
-                } else {
-                    format!("last fire failed ({} in a row)", failures)
-                };
-                let recommendation = if paused {
-                    format!("fix reminder #{reminder}, then resume or cancel it")
-                } else if one_shot {
-                    format!("check reminder #{reminder}; it will not fire again on its own")
-                } else {
-                    format!("check reminder #{reminder} before its next fire")
-                };
-                w(reminder, state, recommendation, format!("/reminders?reminder={reminder}"))
             }
             // The dashboard has no page for job applications: the line
             // links to its own mark on the "what needs you" page.
@@ -351,8 +327,7 @@ pub async fn collect(sources: &[Box<dyn Source>]) -> List {
     List { lines, unreadable }
 }
 
-/// The sources core reads, plus the not-yet-built ones. The reminders crate
-/// adds the failed-fire source (`reminders::needs_you::sources`).
+/// Every source of the list, the not-yet-built ones included.
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
@@ -418,10 +393,6 @@ mod tests {
             (
                 Pending::OffsiteBackup { id: 9, problem: crate::backup_offsite::Problem::Overdue },
                 "backup #9 · no off-site backup run was reported recently → check the off-site timer on the homelab",
-            ),
-            (
-                Pending::FailedFire { reminder: 21, failures: 2, paused: false, one_shot: false },
-                "reminder #21 · last fire failed (2 in a row) → check reminder #21 before its next fire",
             ),
             (
                 Pending::JobApplication { id: 3 },
@@ -502,16 +473,16 @@ mod tests {
             "mix",
             vec![
                 Entry::new(Pending::JobApplication { id: 9 }),
-                Entry::new(Pending::FailedFire { reminder: 1, failures: 1, paused: true, one_shot: true }),
+                Entry::new(Pending::OffsiteBackup { id: 1, problem: crate::backup_offsite::Problem::Overdue }),
                 Entry::new(Pending::JobApplication { id: 2 }),
             ],
         ))];
         let list = collect(&sources).await;
         let order: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
-        assert_eq!(order, vec![(Kind::FailedFire, 1), (Kind::JobApplication, 2), (Kind::JobApplication, 9)]);
+        assert_eq!(order, vec![(Kind::Backup, 1), (Kind::JobApplication, 2), (Kind::JobApplication, 9)]);
         assert_eq!(
             list.lines[0].text,
-            "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"
+            "backup #1 · no off-site backup run was reported recently → check the off-site timer on the homelab"
         );
     }
 }

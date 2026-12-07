@@ -23,7 +23,6 @@ function line(kind: NeedsYouKind, number: number, route: string): NeedsYouLine {
 const FIXTURE: NeedsYouList = {
   lines: [
     line("login_step", 31, "/logins?request=31"),
-    line("failed_fire", 21, "/reminders?reminder=21"),
     line("job_application", 8, "/needs-you?application=8"),
     line("backup", 4, "/needs-you?backup=4"),
   ],
@@ -54,10 +53,9 @@ describe("NeedsYouView", () => {
     expect(hrefs(html)).toEqual([
       "/logins?request=31",
       "/needs-you?backup=4",
-      "/reminders?reminder=21",
       "/needs-you?application=8",
     ]);
-    for (const h of ["login steps", "failed reminder fires"]) {
+    for (const h of ["login steps", "off-site backup"]) {
       expect(html).toContain(h);
     }
   });

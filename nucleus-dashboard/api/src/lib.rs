@@ -96,20 +96,13 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, background: bool) -> Result<Router> {
     let settings = settings.clone();
     let workspace_root = settings.workspace_root()?;
-    // Both DBs are tolerated-missing — if the news / reminders subsystem
-    // hasn't been initialized yet on this machine its routes are skipped
+    // The DB is tolerated-missing — if the news subsystem hasn't been
+    // initialized yet on this machine its routes are skipped
     // (requests fall through to a JSON 404) rather than crashing the binary.
     let news_pool = match db::open(&workspace_root.join("memory/news.db")).await {
         Ok(p) => Some(p),
         Err(e) => {
             tracing::warn!("nucleus-dashboard: news.db not openable: {}", e);
-            None
-        }
-    };
-    let reminders_pool = match db::open(&workspace_root.join("memory/reminders.db")).await {
-        Ok(p) => Some(p),
-        Err(e) => {
-            tracing::warn!("nucleus-dashboard: reminders.db not openable: {}", e);
             None
         }
     };
@@ -130,14 +123,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     if let Some(pool) = news_pool.clone() {
         let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
         app = app.nest(handlers::news::PREFIX, handlers::news::router(news_state));
-    }
-
-    // Reminders admin — requires the DB. Mount only when openable.
-    // (The retired /cron surface's upcoming + fire-history views were folded
-    // in here. ADR-016.)
-    if let Some(pool) = reminders_pool.clone() {
-        let state = Arc::new(handlers::reminders::RemindersState { pool, gate: operator_gate.clone() });
-        app = app.nest(handlers::reminders::PREFIX, handlers::reminders::router(state));
     }
 
     // Usage accounting (ADR-034) — read-only over memory/usage.db; refresh
@@ -230,7 +215,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         vault_path: vault_root.clone(),
         diary_root: diary_root_for_dash,
         news_pool: news_pool.clone(),
-        reminders_pool: reminders_pool.clone(),
         chat_pool: chat_pool_for_dash,
         tunnel_probe_url: settings.public_urls.nucleus.clone(),
     });
@@ -250,13 +234,11 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         }
     }
 
-
     // What needs you (ADR-046) — the code-built list of what waits on the
     // operator, from every source's store. Read-only; always mounted (a
     // missing store is an empty source).
     let needs_you_state = Arc::new(handlers::needs_you::NeedsYouState {
         workspace_root: workspace_root.clone(),
-        reminders: reminders_pool.clone(),
     });
     app = app.nest(handlers::needs_you::PREFIX, handlers::needs_you::router(needs_you_state, operator_gate.clone()));
 
@@ -418,8 +400,7 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
                 // HTML 200 for `/x/api/...` makes the frontend's jsonGet throw a
                 // cryptic "Unexpected token '<'" instead of a clean error. Give
                 // a real JSON 404 so a missing/typo'd/not-yet-deployed route is
-                // legible (this is what turned the /cron→/reminders deploy lag
-                // into a scary "syntax error").
+                // legible (a deploy lag once showed as a "syntax error").
                 let p = uri.path();
                 // ADR-053: no path of the local pages' prefix gets the shell.
                 if handlers::local_pages::under_prefix(p) {

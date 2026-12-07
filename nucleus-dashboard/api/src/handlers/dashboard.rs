@@ -23,7 +23,6 @@ pub struct DashboardState {
     pub vault_path: PathBuf,
     pub diary_root: PathBuf,
     pub news_pool: Option<SqlitePool>,
-    pub reminders_pool: Option<SqlitePool>,
     pub chat_pool: Option<SqlitePool>,
     /// Public news URL for the cloudflared probe. None = skip tunnel
     /// tile entirely.
@@ -69,7 +68,6 @@ async fn health(State(s): State<Arc<DashboardState>>) -> Json<HealthOverview> {
     checks.push(check_path("vault", &s.vault_path));
     checks.push(check_path("diary", &s.diary_root));
     checks.push(check_db("news.db", &s.news_pool).await);
-    checks.push(check_db("reminders.db", &s.reminders_pool).await);
     checks.push(check_db("chat.db", &s.chat_pool).await);
     checks.push(check_tmux().await);
 
@@ -155,22 +153,10 @@ async fn check_tmux() -> HealthCheck {
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct Glances {
-    next_fire: Option<NextFireGlance>,
     latest_vault: Option<VaultGlance>,
     latest_diary: Option<DiaryGlance>,
     top_news: Option<NewsGlance>,
     latest_chat: Option<ChatGlance>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-#[ts(export)]
-struct NextFireGlance {
-    // JSON numbers, not bigint — values fit f64 (ADR-020 typegen)
-    #[ts(type = "number")]
-    id: i64,
-    title_or_body: String,
-    next_fire_at: String,
-    channels: Option<String>,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -209,40 +195,10 @@ struct ChatGlance {
 
 async fn glances(State(s): State<Arc<DashboardState>>) -> Json<Glances> {
     Json(Glances {
-        next_fire: glance_next_fire(&s.reminders_pool).await,
         latest_vault: glance_latest_vault(&s.workspace_root, &s.vault_path).await,
         latest_diary: glance_latest_diary(&s.diary_root).await,
         top_news: glance_top_news(&s.news_pool).await,
         latest_chat: glance_latest_chat(&s.chat_pool).await,
-    })
-}
-
-async fn glance_next_fire(pool: &Option<SqlitePool>) -> Option<NextFireGlance> {
-    let pool = pool.as_ref()?;
-    sqlx::query_as::<_, (i64, Option<String>, Option<String>, String, Option<String>, Option<String>)>(
-        "SELECT r.id, r.title, r.body, r.next_fire_at, r.system_prompt,
-                (SELECT GROUP_CONCAT(channel, ' | ')
-                   FROM reminder_channels c WHERE c.reminder_id = r.id)
-           FROM reminders r
-          WHERE r.status IN ('active', 'pending') AND r.next_fire_at IS NOT NULL
-          ORDER BY r.next_fire_at ASC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .map(|(id, title, body, next_fire_at, system_prompt, channels)| {
-        let display = title
-            .filter(|t| !t.trim().is_empty())
-            .or(body.filter(|b| !b.trim().is_empty()))
-            .or_else(|| system_prompt.map(|s| truncate(&s, 60)))
-            .unwrap_or_else(|| "—".into());
-        NextFireGlance {
-            id,
-            title_or_body: display,
-            next_fire_at,
-            channels,
-        }
     })
 }
 
@@ -337,17 +293,6 @@ async fn glance_latest_chat(pool: &Option<SqlitePool>) -> Option<ChatGlance> {
     .ok()
     .flatten()
     .map(|(id, title, last_active)| ChatGlance { id, title, last_active })
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    let flat = s.trim().lines().next().unwrap_or("");
-    if flat.chars().count() <= n {
-        flat.to_string()
-    } else {
-        let mut out: String = flat.chars().take(n.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
 }
 
 // ─── docker ─────────────────────────────────────────────────────────────────

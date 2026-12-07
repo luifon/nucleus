@@ -20,15 +20,15 @@ fn retired_settings_are_ignored_with_one_warning_each() {
     let temp = tempfile::tempdir().unwrap();
     let ws = temp.path().canonicalize().unwrap();
     std::fs::create_dir_all(ws.join("memory")).unwrap();
-    let example = include_str!("../../nucleus.toml.example");
+    let example = include_str!("../../nucleus.toml.example").replacen("[gmail]\n", "[gmail]\ncalendar_default_duration_min = 30\n", 1);
     std::fs::write(ws.join("nucleus.toml"), format!(
-        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n"
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[reminders]\ndefault_channels = ['whatsapp-dm']\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n"
     )).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
-    let (code, out) = run(&ws, &["reminders", "list"]);
+    let (code, out) = run(&ws, &["needs-you", "list"]);
     assert_eq!(code, 0, "{out}");
-    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner"] {
+    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders"] {
         let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
@@ -37,6 +37,7 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         "warning: ignoring legacy [[service]] entries",
         "warning: ignoring removed [[models.level]] entries",
         "warning: ignoring the removed skill learner settings in [agents]",
+        "warning: ignoring the removed [gmail] calendar_default_duration_min",
         "warning: ignoring the removed agent profile settings",
     ] {
         assert_eq!(out.matches(warning).count(), 1, "{out}");

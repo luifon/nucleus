@@ -20,9 +20,8 @@
 # Output: one PASS / WARN / FAIL line per check, then a summary line; exit 1
 # when a check fails.
 #
-# --alert: for an ADR-024 condition watcher. Prints nothing and exits 1 when
-# everything passes; when something fails, prints {"context":"<the FAIL
-# lines>"} and exits 0, so the reminder fires with that evidence.
+# --alert: prints nothing and exits 1 when everything passes; when something
+# fails, prints {"context":"<the FAIL lines>"} and exits 0.
 #
 # --since EPOCH is accepted (and ignored) so the same argument list works as
 # the launchd check's in [generations] service_check.

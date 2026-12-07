@@ -200,9 +200,9 @@ pub(crate) const MAC_CHECKPOINT_JOBS: &[&str] = &[
     "distiller",
     "generations-supervisor",
     "gmail-metabolism",
+    "needs-you-tick",
     "news-fetcher",
     "nucleus-dashboard",
-    "reminders-tick",
     "vault-check",
     "whatsapp",
 ];

@@ -23,7 +23,6 @@ Usage: nucleus <command> [args...]
 
 Services (run by launchd):
   distiller             daily diary distillation pass
-  reminders <sub>       time-triggered notifications (due|add|list|show|…)
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
@@ -40,7 +39,7 @@ Operator tools:
   session-send          send a message into another agent session
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
-  needs-you <sub>       what waits on you (list|preview)
+  needs-you <sub>       what waits on you (list|preview|tick)
   home <sub>           shared Home widget feeds (attention|calendar|study|vault)
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   operator-auth <sub>   dashboard operator authentication
@@ -195,8 +194,7 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "serve the web dashboard and its API")?;
             nucleus_dashboard::run(sub).await
         }
-        "reminders" => reminders::run(sub).await,
-        "needs-you" => reminders::needs_you::run(sub).await,
+        "needs-you" => nucleus_core::cmd::needs_you::run(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "session-search" => nucleus_core::cmd::session_search::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,

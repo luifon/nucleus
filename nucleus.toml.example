@@ -138,7 +138,7 @@ cron = "0 4 * * *"
 
 [needs_you]
 # ADR-046: one WhatsApp message to the operator's DM listing what waits on him
-# (logins, off-site backup problems, session start problems, failed reminder fires),
+# (logins, off-site backup problems, session start problems),
 # sent only on a day whose list is not empty. Code-owned lines only; split at
 # 1 500 characters. The dashboard page /needs-you also shows source read
 # problems, which are logged as warnings.
@@ -156,16 +156,6 @@ continued = "📋 Blocked (continued):"
 metabolism_cron = "0 5 * * *"
 # Auto-promote a sender to the kill-list after this many junk hits.
 killlist_auto_promote_threshold = 3
-# Default duration applied to calendar events scheduled via the
-# `--channel calendar` reminder path when no explicit end time is given.
-calendar_default_duration_min = 30
-
-[reminders]
-# Default output routing for system-prompt reminders (ADR-008) when
-# --channels does not say where results go. Empty or unset: such a reminder
-# is refused. Body-based reminders aren't affected — they always need
-# their own --channels.
-default_channels = ["whatsapp-dm"]
 
 [ports]
 # Single operator app per ADR-015. Serves dashboard widgets, chat,
@@ -400,8 +390,8 @@ max_runtime_hours = 12
 # as none (ruling D5.2): builders on a guarded provider then take the level's
 # next entry or wait; the first lead turn of a new run may start. A run with
 # an approved plan keeps its lead turns, its reviewer and its resolve items;
-# its builders are guarded. Your own sessions, reminders, the bots and the
-# nightly learner are never held. Before a guarded dispatch the work tick
+# its builders are guarded. Your own sessions and the bots are never
+# held. Before a guarded dispatch the work tick
 # stores the pending reading files; when the newest is still too old it
 # starts one usage probe (a one-shot session without tools whose reply is
 # discarded; the program reports its limits after it), at most one per

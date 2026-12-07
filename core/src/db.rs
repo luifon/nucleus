@@ -37,7 +37,7 @@ fn gated(path: &Path) -> SqlitePoolOptions {
 /// anything is written (`crate::migrate::fence_file`).
 ///
 /// `busy_timeout`: several independent processes share files under
-/// `memory/` (reminders-tick writes into whatsapp.db's outbound_queue while
+/// `memory/` (the needs-you tick writes into whatsapp.db's outbound_queue while
 /// the TS bot drains it; the dashboard reads everyone's DBs). SQLite's
 /// default is fail-fast on a held write lock — 5s of retry absorbs any
 /// realistic cross-process contention at this scale (ADR-020).

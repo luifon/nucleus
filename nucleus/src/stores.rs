@@ -81,10 +81,6 @@ async fn migrate(root: &Path) -> Result<()> {
         Ok(core::vault::index::Writer::open(root).await?.pool().clone())
     });
     store!(
-        reminders::store::SCHEMA,
-        reminders::store::open(&root.join(reminders::store::SCHEMA.db))
-    );
-    store!(
         gmail::SCHEMA,
         gmail::open_store(&root.join(gmail::SCHEMA.db))
     );

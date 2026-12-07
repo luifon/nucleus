@@ -64,7 +64,7 @@ data-encoding = "2"
 axum = { workspace = true }
 ring = "0.17"
 base64 = "0.22"
-# ADR-047 vault sync: the history schedule (the same cron crate as reminders).
+# Cron schedules of the backup and vault check settings (`cron`).
 croner = "3"
 # ADR-045 secret-store adapter: Bitwarden client cryptography (master key,
 # type 2 and type 4 cipher strings), memory only.

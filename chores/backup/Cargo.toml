@@ -11,7 +11,6 @@ path = "src/lib.rs"
 
 [dependencies]
 nucleus-core = { workspace = true }
-reminders = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

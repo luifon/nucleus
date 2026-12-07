@@ -11,8 +11,8 @@
 #                  no running process, run `install.sh <service>` (bootout +
 #                  bootstrap). A flagged job with a running process (a
 #                  KeepAlive bot, or a periodic job in the middle of a run) is
-#                  not booted out: that stops the run, and a stopped reminders
-#                  tick leaves its lock behind. The fix command is printed.
+#                  not booted out: that stops the run. The fix command is
+#                  printed.
 #   (always)       each job is loaded, and `launchctl print` shows no LWCR
 #                  flags. launchd refuses to start a job flagged "needs LWCR
 #                  update" with "Unable to get updated LWCR ... error 0x3";
@@ -23,9 +23,9 @@
 #   --start        for each job whose installed plist has StartInterval <= 60,
 #                  wait for a running run to end, start the job with
 #                  `launchctl kickstart` (no -k) and check that it ran and
-#                  exited 0, or is still running at the timeout. A reminders
-#                  tick sends only reminders that are already due and a work
-#                  tick only polls, so an early run has no other effect.
+#                  exited 0, or is still running at the timeout. The
+#                  needs-you tick sends the daily message only when it is
+#                  due, so an early run has no other effect.
 #
 # Without flags the script only reads state.
 #
@@ -38,7 +38,7 @@
 #
 # Usage:
 #   ./tools/launchd/check.sh
-#   ./tools/launchd/check.sh --jobs whatsapp,reminders-tick
+#   ./tools/launchd/check.sh --jobs whatsapp,needs-you-tick
 #   ./tools/launchd/check.sh --since "$(date -v-1H +%s)" --repair --start
 
 set -uo pipefail

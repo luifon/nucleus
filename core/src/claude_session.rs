@@ -3286,7 +3286,7 @@ fn extract_last_assistant_text(buffer: &str) -> Option<String> {
 ///
 /// `extract_last_assistant_text` (and thus `ask`) returns the last *text*
 /// block regardless of what events followed it. That's fine for interactive
-/// callers, but unattended fire paths (the reminders skill-fire) forward the
+/// callers, but unattended paths forward the
 /// reply verbatim to an external audience. When a session crashes or is cut
 /// off mid-action, its final events are `tool_use` calls and the "last text"
 /// is a stale mid-process narration line ("Let me click…", "I accidentally

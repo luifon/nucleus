@@ -1,6 +1,6 @@
 //! `session-search` — FTS5 search over this workspace's session
 //! transcripts (ADR-023). Callable from any session via Bash; skills and
-//! personas can name it directly, same pattern as the `reminders` CLI.
+//! personas can name it directly.
 //!
 //! Examples:
 //!   session-search "orçamento adm fee"
