@@ -127,9 +127,6 @@ fn default_true_bool() -> bool {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NewsConfig {
-    /// Informational — the real schedule is the plist's
-    /// `StartCalendarInterval` (ADR-031: 09:00 and 19:00 local).
-    pub fetch_cron: String,
     /// Vault-relative path of the prose profile of the reader. This note IS
     /// the ranking rubric (ADR-031) — the operator owns it, the fetcher only
     /// reads it, and a run without it fails rather than guessing.
@@ -183,10 +180,6 @@ fn default_news_exclude_title_regex() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GmailConfig {
     pub metabolism_cron: String,
-    /// Accepted for compatibility with main's settings. The metabolism
-    /// session resolves its model through the model policy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub classifier_model: Option<String>,
     pub killlist_auto_promote_threshold: u32,
     /// The Gmail trash account JARVIS operates on. Sourced from
     /// `NUCLEUS_GMAIL_ACCOUNT`. Empty when unset; persona/prompt
@@ -1565,6 +1558,17 @@ fn warn_retired_settings(text: &str) {
     if value.get("gmail").and_then(|gmail| gmail.get("calendar_default_duration_min")).is_some() {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml"));
+    }
+    // ADR-052 fifth round: keys no code read. The news schedule is the
+    // job's (tools/jobs.toml); the inbox sweep resolves its model through
+    // the model policy.
+    if value.get("news").and_then(|news| news.get("fetch_cron")).is_some() {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed [news] fetch_cron in nucleus.toml"));
+    }
+    if value.get("gmail").and_then(|gmail| gmail.get("classifier_model")).is_some() {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml"));
     }
 
 }

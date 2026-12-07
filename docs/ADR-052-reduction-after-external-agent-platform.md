@@ -321,6 +321,13 @@ The home server keeps running its installed binary, which still asks the
 broker, until it is updated; the update needs the key file and the new unit
 line at the same time (README, "Remove round 5 settings").
 
+**Settings no code read.** `[news] fetch_cron` (the schedule is the
+`news-fetcher` job's) and `[gmail] classifier_model` (the inbox sweep
+resolves its model through the model policy) were removed from the
+settings and `nucleus.toml.example`; each loads with one warning. Every
+other key of `nucleus.toml.example` and every variable of `.env.example` is
+read by the binary, the WhatsApp bot or a tool script.
+
 **What the operator loses.** The live login view and the broker's logins
 in its own browser. Browser logins for sessions stay with
 `tools/playwright-auth` (ADR-022). A home server restart no longer stops

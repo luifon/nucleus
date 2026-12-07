@@ -318,7 +318,6 @@ disallowed_tools = ["Bash(rm *)", "Bash(sudo *)", ...]
 vault_path = "~/Documents/Obsidian"
 
 [news]
-fetch_cron = "0 9,19 * * *"          # informational; the plist holds the real schedule
 profile_note = "4-Areas/Nucleus/news-profile.md"   # vault-relative; this note IS the rubric
 min_score = 0.35                     # relevance floor, not a count cap
 widget_feed_dir = "~/Library/Application Support/NotchWidget"
@@ -690,7 +689,10 @@ The logins broker and page were removed (ADR-052, fifth round). In
 `.env`, delete `NUCLEUS_LOGINS_PUBLIC_URL` and
 `NUCLEUS_LOGINS_DASHBOARD_SOCKET` if they are set. `memory/broker_waits.db`
 is no longer opened; keep it with the backed-up state or move it to the
-Trash. A machine that ran a broker or a logins dashboard (`tools/broker/`
+Trash. In `nucleus.toml`, delete `fetch_cron` under `[news]` (the
+schedule is the `news-fetcher` job's) and `classifier_model` under
+`[gmail]`; no code read them, and each now loads with one warning until it
+is removed. A machine that ran a broker or a logins dashboard (`tools/broker/`
 at commit `da5a0668`) stops and removes those services by hand.
 
 The home server's off-site job (`nucleus backup offsite run`) reads its

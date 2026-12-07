@@ -90,9 +90,8 @@ widgets = [
 # `mode` is required once the table exists; a table without it is an error.
 
 [news]
-# Informational — the real schedule is the plist's StartCalendarInterval
-# (09:00 + 19:00 local, ADR-031).
-fetch_cron = "0 9,19 * * *"
+# The schedule is the news-fetcher job's (tools/jobs.toml: 09:00 and 19:00
+# local, ADR-031).
 # Vault-relative prose profile of the reader. This note IS the ranking rubric
 # (ADR-031): the operator writes it, the fetcher only reads it, and a run
 # without it fails rather than guessing.
@@ -284,12 +283,11 @@ retry_minutes = 60                   # after a failed scheduled run
 ssh_connect_timeout_secs = 20
 restic_bin = "restic"
 notify = true                        # alert on a scheduled failure
-alert_channels = ["whatsapp-dm"]     # and/or "ntfy"; swarm workers report problems to the primary
+alert_channels = ["whatsapp-dm"]     # and/or "ntfy"
 # Off-site copy (ADR-039 amendment). The upload itself is configured on the
 # homelab in a root-owned file (tools/systemd/backup-offsite.toml.example);
 # here only where its status file is read from. "ssh:/path" reads it on the
-# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report. Each node
-# reads its own configured status; the swarm primary delivers notices.
+# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report.
 # offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
 offsite_overdue_hours = 30
 
