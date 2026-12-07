@@ -39,15 +39,8 @@ pub enum ReviewerResult {
     Unreachable(String),
     /// Any other failure: no verdict.
     Failed(String),
-    /// Package S3: the reviewer's session waited at the send gate. Not a
-    /// failure: the change is not decided this run.
-    Waits(crate::swarm::gate::Waits),
 }
 
-/// The [`ReviewerResult::Waits`] of an error that is a refused permit.
-fn waited(e: &anyhow::Error) -> Option<ReviewerResult> {
-    crate::swarm::gate::waits(e).map(|w| ReviewerResult::Waits(w.clone()))
-}
 
 #[async_trait::async_trait]
 pub trait Reviewer: Send + Sync {
@@ -78,9 +71,8 @@ impl CodexReviewer {
     pub async fn trusted(pool: &SqlitePool, workspace_root: &Path, agents: &crate::config::AgentsConfig, timeout: Duration) -> Result<CodexReviewer> {
         let path = crate::agents::trust::check_reviewer(pool, &agents.codex_bin).await?;
         let sha256 = crate::agents::trust::hash_file(&path)?;
-        let (swarm, _, _) = crate::config::load_swarm(workspace_root)?;
-        let extra_env = crate::runner::codex::windowless_env(&agents.codex_env, swarm.enabled)?;
-        let use_login_file = !swarm.enabled || extra_env.is_empty();
+        let extra_env = crate::runner::codex::extra_env(&agents.codex_env, |key| std::env::var(key).ok())?;
+        let use_login_file = true;
         let timeout = timeout.min(Duration::from_secs(u64::from(crate::tasks::WINDOWLESS_MAX_HOURS) * 3600));
         Ok(CodexReviewer { path, sha256, timeout, workspace_root: workspace_root.to_path_buf(), extra_env, use_login_file })
     }
@@ -117,8 +109,6 @@ impl Reviewer for CodexReviewer {
             Err(e) => return ReviewerResult::Failed(format!("the runner sandbox: {e:#}")),
         };
         let opts = SpawnOptions {
-            placed_by_primary: false,
-            local_review: None,
             recorded_choice: false,
             runner_sandbox: Some(rs),
             code_writes: false,
@@ -145,9 +135,6 @@ impl Reviewer for CodexReviewer {
         let mut session = match Session::spawn(opts).await {
             Ok(s) => s,
             Err(e) => {
-                if let Some(w) = waited(&e) {
-                    return w;
-                }
                 return match crate::runner::start_error(&e) {
                     Some(StartError::ProgramNotStarted { detail }) => ReviewerResult::Unreachable(detail.clone()),
                     Some(other) => ReviewerResult::Failed(other.to_string()),
@@ -161,7 +148,6 @@ impl Reviewer for CodexReviewer {
         let _ = session.close().await;
         match asked {
             Ok(m) => ReviewerResult::Reply(m),
-            Err(e) if crate::swarm::gate::waits(&e).is_some() => waited(&e).unwrap_or_else(|| ReviewerResult::Failed(e.to_string())),
             Err(e) => match e.downcast_ref::<CodexRunError>() {
                 Some(CodexRunError::TimedOut { .. }) => ReviewerResult::Unreachable(e.to_string()),
                 Some(CodexRunError::Exited { output, .. }) if codex_unreachable(output) => {
@@ -199,7 +185,7 @@ impl Reviewer for ClaudeReviewer {
         match SessionProfile::one_shot_no_tools(&ctx).max_wait(Duration::from_secs(600)).system_prompt(system).window_name("auto-review").run_one_shot(prompt).await {
             Ok(o) if o.ended_clean => ReviewerResult::Reply(o.reply),
             Ok(_) => ReviewerResult::Failed("the review session did not end with a clean reply".into()),
-            Err(e) => waited(&e).unwrap_or_else(|| ReviewerResult::Failed(format!("{e:#}"))),
+            Err(e) => ReviewerResult::Failed(format!("{e:#}")),
         }
     }
 }
@@ -302,7 +288,7 @@ the reason null; refuse with exactly one reason.";
 /// The reviewer's prompt. `evidence`: what code resolved
 /// ([`crate::agents::evidence::Resolved::render`]).
 pub fn review_prompt(kind: TargetKind, name: &str, current: &str, proposed: &str, rationale: &str, evidence: &[String]) -> String {
-    let fence = crate::work::briefs::Fence::new();
+    let fence = crate::prompt_data::Fence::new();
     format!(
         "Target: {} `{name}`.\nThe proposer's rationale (its own words, not evidence):\n{}\n\nThe current file:\n{}\n\nThe proposed file:\n{}\n\nThe evidence, resolved by code from its sources:\n{}",
         kind.as_str(),
@@ -316,21 +302,19 @@ pub fn review_prompt(kind: TargetKind, name: &str, current: &str, proposed: &str
 /// Run the second review: `primary`, and `fallback` when the primary
 /// cannot be reached. Returns the reviewer that answered (or the last
 /// tried), its parsed answer, and the raw text.
-pub async fn second_review(primary: &dyn Reviewer, fallback: &dyn Reviewer, prompt: &str) -> std::result::Result<(String, Option<ReviewAnswer>, String), crate::swarm::gate::Waits> {
+pub async fn second_review(primary: &dyn Reviewer, fallback: &dyn Reviewer, prompt: &str) -> (String, Option<ReviewAnswer>, String) {
     let (name, result) = match primary.review(REVIEW_SYSTEM, prompt).await {
         // Package S3: the fallback would wait too.
-        ReviewerResult::Waits(w) => return Err(w),
         ReviewerResult::Unreachable(why) => {
             tracing::info!("auto-edit: {} cannot be reached ({why}); the fallback reviews", primary.name());
             (fallback.name(), fallback.review(REVIEW_SYSTEM, prompt).await)
         }
         other => (primary.name(), other),
     };
-    Ok(match result {
+    match result {
         ReviewerResult::Reply(text) => (name.to_string(), parse_answer(&text), text),
         ReviewerResult::Unreachable(e) | ReviewerResult::Failed(e) => (name.to_string(), None, e),
-        ReviewerResult::Waits(w) => return Err(w),
-    })
+    }
 }
 
 /// Characters changed between two texts, by an order-sensitive line diff

@@ -16,7 +16,6 @@ use std::ffi::OsString;
 
 mod store;
 /// ADR-049 S11: gmail.db's write function for a returning node's records.
-pub use store::ChangeApplier;
 mod metabolize;
 mod cli;
 

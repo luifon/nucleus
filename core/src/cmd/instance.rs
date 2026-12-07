@@ -21,11 +21,6 @@ enum Cmd {
         #[arg(long)]
         dashboard_chat: bool,
     },
-    /// Print the swarm and node switches for the job installers.
-    JobSwitches {
-        #[arg(long)]
-        workspace_root: std::path::PathBuf,
-    },
     /// Print the machine-wide names of this workspace's instance as
     /// `KEY=value` lines for install scripts.
     Names {
@@ -51,12 +46,6 @@ enum Cmd {
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     match cli.cmd {
-        Cmd::JobSwitches { workspace_root } => {
-            let (swarm, _, _) = crate::config::load_swarm(&workspace_root)?;
-            let (nodes, _) = crate::config::load_vault_sync(&workspace_root)?;
-            println!("{} {}", swarm.enabled, nodes.enabled);
-            Ok(())
-        }
         Cmd::Names { workspace_root, os, sysroot, home, skip_user_launch_agents } => {
             let root = workspace_root
                 .or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(Into::into))
@@ -81,7 +70,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             // A refused nucleus.toml (a broken rule of the table of models,
             // ADR-049 C2, or any other setting) is a finding of the check:
             // printed with its rule's text, exit 1.
-            let mut report = match crate::instance::check(&jobs, dashboard_chat) {
+            let report = match crate::instance::check(&jobs, dashboard_chat) {
                 Ok(r) => r,
                 Err(e) => {
                     println!("{}", settings_refused(&e));
@@ -89,8 +78,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             };
             // The decider's URL, reachability and certificate (only with
-            // the swarm on; a network probe, so not part of the start gate).
-            crate::swarm::decider_tls::add_to(&mut report).await;
             print!("{}", report.render());
             if !report.passes() {
                 std::process::exit(1);

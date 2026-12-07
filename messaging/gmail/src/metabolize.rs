@@ -77,9 +77,6 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
     // start and prompt take their own permits, package S3), then each
     // killlist promotion, the watermark and the digest run only while this
     // node holds a control permit.
-    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "gmail-metabolism") {
-        return Ok(());
-    }
 
     // ADR-020: one_shot_mcp pre-approves the Gmail MCP tools JARVIS needs to
     // do the sweep without per-call classifier prompting — list + read +
@@ -119,9 +116,6 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
     let Some(promoted) = finish(&pool, workspace_root, settings.gmail.killlist_auto_promote_threshold as i64, &tally, now).await? else {
         return Ok(());
     };
-    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "gmail-metabolism") {
-        return Ok(());
-    }
     post_digest(settings, workspace_root, &tally).await?;
 
     let _ = diary::record_observation(
@@ -147,9 +141,6 @@ async fn finish(pool: &sqlx::SqlitePool, workspace_root: &Path, threshold: i64, 
     // Promote candidates whose junk-hit counter has crossed the threshold.
     let mut promoted: Vec<String> = Vec::new();
     for sender in &tally.killlist_candidates {
-        if !nucleus_core::swarm::gate::unit_continues(workspace_root, "gmail-metabolism") {
-            return Ok(None);
-        }
         let hits = store::bump_junk_hit(pool, sender).await?;
         if hits >= threshold {
             let promoted_now = store::killlist_add(pool, sender, Some(&format!("auto-promoted after {hits} junk hits")), "classifier").await?;
@@ -157,9 +148,6 @@ async fn finish(pool: &sqlx::SqlitePool, workspace_root: &Path, threshold: i64, 
                 promoted.push(sender.clone());
             }
         }
-    }
-    if !nucleus_core::swarm::gate::unit_continues(workspace_root, "gmail-metabolism") {
-        return Ok(None);
     }
     // Watermark advance — only on a clean parse; partial JARVIS runs
     // (timeout / parse-failure) leave the watermark in place so the
@@ -345,29 +333,4 @@ async fn post_digest(settings: &Settings, workspace_root: &Path, tally: &Tally) 
 mod unit_permit_tests {
     use super::*;
 
-    /// ADR-049 S6: a pass whose control permit ends between two units stops
-    /// before the second: the first sender is counted, the second not, and
-    /// the watermark is not advanced.
-    #[tokio::test]
-    async fn a_pass_whose_permit_ends_stops_before_its_next_unit() {
-        use nucleus_core::swarm::{gate::unit_hook, test_support};
-        let _serial = unit_hook::serial();
-        let d = tempfile::tempdir().unwrap();
-        let ws = d.path();
-        std::fs::create_dir_all(ws.join("memory")).unwrap();
-        let pool = store::open(&ws.join("memory/gmail.db")).await.unwrap();
-        test_support::set_gate(ws, test_support::PRIMARY, "");
-        unit_hook::set(ws, |ws, n| {
-            if n == 1 {
-                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
-            }
-        });
-        let tally = Tally { counts: BTreeMap::new(), trashed: 0, killlist_candidates: vec!["a@example.com".into(), "b@example.com".into()] };
-        let out = finish(&pool, ws, 1, &tally, Utc::now()).await.unwrap();
-        unit_hook::clear();
-        assert_eq!(out, None, "stopped");
-        let hits: Vec<(String, i64)> = sqlx::query_as("SELECT email, junk_hits FROM sender_hits ORDER BY email").fetch_all(&pool).await.unwrap();
-        assert_eq!(hits, vec![("a@example.com".to_string(), 1)], "the second sender is not counted");
-        assert_eq!(store::read_watermark(&pool).await.unwrap(), None, "no watermark");
-    }
 }

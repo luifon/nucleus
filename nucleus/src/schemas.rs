@@ -22,17 +22,13 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::broker::alert::SCHEMA,
     &nucleus_core::chore_state::SCHEMA,
     &nucleus_core::chore_state::MACHINE_SCHEMA,
-    &nucleus_core::intake::store::SCHEMA,
     &nucleus_core::models::check::SCHEMA,
     &nucleus_core::session_index::SCHEMA,
     &nucleus_core::skill_learner::SCHEMA,
-    &nucleus_core::swarm::store::SCHEMA,
     &nucleus_core::tasks::SCHEMA,
     &nucleus_core::usage::schema::SCHEMA,
     &nucleus_core::vault::check::SCHEMA,
     &nucleus_core::vault::index::SCHEMA,
-    &nucleus_core::vault::sync::conflict::SCHEMA,
-    &nucleus_core::work::store::SCHEMA,
     &reminders::store::SCHEMA,
     &discord::SCHEMA,
     &gmail::SCHEMA,
@@ -84,18 +80,6 @@ mod tests {
         assert_eq!(dbs.len(), ALL.len(), "a database is listed twice");
     }
 
-    /// ADR-049 S4: every registered store has a kind in the shared list
-    /// (`core/src/swarm/shared.rs`): shared, or per machine with a reason.
-    #[test]
-    fn every_registered_store_is_shared_or_per_machine() {
-        for s in ALL {
-            assert!(
-                nucleus_core::swarm::shared::store(s.db).is_some(),
-                "{} is registered but has no kind in core/src/swarm/shared.rs (shared, or per machine with a reason)",
-                s.db
-            );
-        }
-    }
 
     /// The stores open their databases through the registered schema: the
     /// production open functions, run against a temporary root with the
@@ -111,13 +95,9 @@ mod tests {
             (nucleus_core::chore_state::SCHEMA.db, nucleus_core::chore_state::open(root).await.unwrap()),
             (nucleus_core::session_index::SCHEMA.db, nucleus_core::session_index::open(root).await.unwrap()),
             (nucleus_core::skill_learner::SCHEMA.db, nucleus_core::skill_learner::open(root).await.unwrap()),
-            (nucleus_core::swarm::store::SCHEMA.db, nucleus_core::swarm::store::open(root).await.unwrap()),
             (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
-            (nucleus_core::work::store::SCHEMA.db, nucleus_core::work::store::open(root).await.unwrap()),
-            (nucleus_core::intake::store::SCHEMA.db, nucleus_core::intake::store::open(root).await.unwrap()),
             (nucleus_core::models::check::SCHEMA.db, nucleus_core::models::check::open(root).await.unwrap()),
-            (nucleus_core::vault::sync::conflict::SCHEMA.db, nucleus_core::vault::sync::conflict::open(root).await.unwrap()),
             (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
         ];
         for (db, pool) in opened {

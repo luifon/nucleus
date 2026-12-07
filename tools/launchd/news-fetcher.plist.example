@@ -2,7 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
-  nucleus-swarm: control
   Nucleus news fetcher (ADR-031)
 
   Two runs a day (ADR-031). The widget shows a rolling 24h window, so the

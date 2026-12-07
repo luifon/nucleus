@@ -1013,31 +1013,3 @@ mod tests {
         assert_eq!(last_reusable_brief(&f.pool).await.unwrap(), BriefFallback::Empty);
     }
 }
-
-/// ADR-049 S10: the write function of news.db for a returning node's
-/// change records (registered by the binary): the operator's opens and
-/// votes on either node are kept.
-pub struct ChangeApplier;
-
-#[async_trait::async_trait]
-impl nucleus_core::swarm::changes::Applier for ChangeApplier {
-    fn db(&self) -> &'static str {
-        "news.db"
-    }
-
-    async fn apply(
-        &self,
-        ws: &std::path::Path,
-        rec: &nucleus_core::swarm::changes::ChangeRecord,
-        rule: nucleus_core::swarm::rules::Rule,
-    ) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
-        if !matches!(rec.table.as_str(), "opens" | "votes") && !(rule==nucleus_core::swarm::rules::Rule::Exact && nucleus_core::swarm::rules::rule_of("news.db",&rec.table).is_some()) {
-            return Err(format!("news.db:{} takes no records", rec.table));
-        }
-        let pool = nucleus_core::db::open(&ws.join("memory/news.db")).await.map_err(|e| format!("{e:#}"))?;
-        nucleus_core::migrate::migrate(&pool, &SCHEMA).await.map_err(|e| format!("{e:#}"))?;
-        let r = nucleus_core::swarm::changes::apply_with(&pool, rec, rule, &|_| Ok(())).await;
-        pool.close().await;
-        r
-    }
-}

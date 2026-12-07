@@ -141,27 +141,13 @@ pub fn extra_env(names: &[String], get: impl Fn(&str) -> Option<String>) -> Resu
     Ok(out)
 }
 
-pub(crate) fn provider_key(name: &str) -> bool {
-    matches!(name, "OPENAI_API_KEY" | "CODEX_API_KEY")
-}
-
-pub(crate) fn windowless_env(names: &[String], swarm: bool) -> Result<Vec<(String, String)>> {
-    let values = extra_env(names, |key| std::env::var(key).ok())?;
-    if !swarm {
-        return Ok(values);
-    }
-    let keys: Vec<_> = values.into_iter().filter(|(key, value)| provider_key(key) && !value.is_empty()).collect();
-    anyhow::ensure!(keys.len() <= 1, "task-runner-login: configure one Codex provider key");
-    Ok(keys)
-}
-
 /// The variables of the starting process a Codex run gets (ADR-049 C3):
 /// the reduced command environment of the P6 rule
-/// ([`crate::work::git::COMMAND_ENV`]) and `CODEX_HOME`, the folder of the
+/// ([`crate::sandbox::command::COMMAND_ENV`]) and `CODEX_HOME`, the folder of the
 /// program's login and configuration (default `~/.codex`, found through
 /// `HOME`). Nothing else of the starting process passes.
 pub fn passed_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
-    crate::work::git::COMMAND_ENV
+    crate::sandbox::command::COMMAND_ENV
         .iter()
         .copied()
         .chain(["CODEX_HOME"])
@@ -247,12 +233,9 @@ pub struct CodexRun {
     ended_clean: bool,
     /// The run's process group and marker (ADR-049 C3, the P11 rule): the
     /// program starts as a group leader with the marker in
-    /// [`crate::work::git::COMMAND_MARKER`]; a stop or a timeout ends the
+    /// [`crate::sandbox::command::COMMAND_MARKER`]; a stop or a timeout ends the
     /// group and every process of this user that carries the marker.
     group: Option<crate::sandbox::command::CommandRecord>,
-    /// The options' workspace root and whether the daemon started the run
-    /// for the primary (package S3: the prompt's permit).
-    gate: (PathBuf, bool),
 }
 
 impl CodexRun {
@@ -273,7 +256,7 @@ impl CodexRun {
             None => PathBuf::from(DEFAULT_BIN),
         };
         let token = crate::sandbox::command::new_token();
-        let mut runner_vars = vec![(crate::work::git::COMMAND_MARKER.to_string(), token.clone())];
+        let mut runner_vars = vec![(crate::sandbox::command::COMMAND_MARKER.to_string(), token.clone())];
         // Inside Nucleus's command sandbox (review C3-03): the program's
         // home and temporary folder are in the run's private folder.
         let (program, args) = match &opts.runner_sandbox {
@@ -291,21 +274,7 @@ impl CodexRun {
         };
         // Package S3: the start is an outward act (the program reaches its
         // provider); the spawn itself returns at once.
-        let _permit = crate::claude_session::session_permit(opts, crate::swarm::gate::ActionKind::SessionStart, crate::claude_session::SESSION_START_MAX)?;
-        let mut env = super::session_env(opts, runner_vars, account);
-        let root = crate::session_settings::instance_root(opts.state_root.as_deref().unwrap_or(&opts.workspace_root));
-        let (swarm, _, _) = crate::config::load_swarm(&root)?;
-        if swarm.enabled {
-            let rs = opts.runner_sandbox.as_ref().context("task-runner-sandbox: Codex requires the windowless sandbox in a swarm")?;
-            env.retain(|(name, _)| provider_key(name) || [
-                "TMPDIR", "CODEX_HOME", "USER", "LOGNAME", crate::proc_tree::ENV_SESSION,
-                crate::agent_msg::ENV_AGENT, crate::work::git::COMMAND_MARKER,
-            ].contains(&name.as_str()));
-            let keys = env.iter().filter(|(key, _)| provider_key(key)).count();
-            anyhow::ensure!(keys <= 1 && (keys == 0 || rs.ro_files.is_empty()),
-                "task-runner-login: use one Codex provider key or the login file");
-            env.push(("HOME".into(), rs.private.to_string_lossy().into_owned()));
-        }
+        let env = super::session_env(opts, runner_vars, account);
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(args)
             // Only the reduced environment (ADR-049 C3), then the one
@@ -332,7 +301,6 @@ impl CodexRun {
             state: State::Waiting(child),
             answer: None,
             ended_clean: false,
-            gate: (opts.workspace_root.clone(), opts.placed_by_primary),
         })
     }
 
@@ -367,13 +335,6 @@ impl AgentRun for CodexRun {
         let State::Waiting(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
             return Err(RunnerError::Unsupported { runner: RunnerId::Codex, op: Operation::SubmitFollowUp }.into());
         };
-        // Package S3: the prompt's permit (maximum 0), as for a window.
-        if !self.gate.1 {
-            if let Err(e) = crate::swarm::gate::act(&self.gate.0, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::SessionPrompt, max: Duration::ZERO }) {
-                self.state = State::Waiting(child);
-                return Err(e);
-            }
-        }
         if let Some(mut stdin) = child.stdin.take() {
             // A write error shows as the process's own failure at turn end.
             let _ = stdin.write_all(stdin_text(self.system.as_deref(), prompt).as_bytes()).await;
@@ -478,8 +439,6 @@ mod tests {
 
     fn opts(root: &std::path::Path, program: Option<super::super::Program>) -> SpawnOptions {
         SpawnOptions {
-            placed_by_primary: false,
-            local_review: None,
             recorded_choice: false,
             runner_sandbox: None,
             code_writes: false,
@@ -676,7 +635,7 @@ mod tests {
         let env = passed_env(|k| (k != "TZ").then(|| format!("v-{k}")));
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"HOME") && names.contains(&"CODEX_HOME") && !names.contains(&"TZ"));
-        assert_eq!(names.len(), crate::work::git::COMMAND_ENV.len());
+        assert_eq!(names.len(), crate::sandbox::command::COMMAND_ENV.len());
         assert_eq!(ProgramStop::of("Error: 401 Unauthorized"), Some(ProgramStop::Login));
         assert_eq!(ProgramStop::of("the build passed"), None);
     }

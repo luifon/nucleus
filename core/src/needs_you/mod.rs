@@ -34,11 +34,6 @@ use serde::Serialize;
 /// dashboard shows, in characters, after the secret filter.
 pub const SOURCE_TEXT_CHARS: usize = 280;
 
-/// Review M3: the route of the return-tool line, which (unlike the other
-/// swarm lines, whose problems have their own notices) the daily message
-/// carries too.
-pub const RETURN_TOOL_ROUTE: &str = "/swarm?return-tool";
-
 /// What kind of thing waits. The dashboard groups and labels lines by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
@@ -49,17 +44,11 @@ pub enum Kind {
     /// A session start that fails on a screen only the operator can clear
     /// (review of the first real run, M5; `runner::start_problems`).
     SessionStart,
-    /// ADR-036 work items waiting for a decision.
-    WorkItem,
-    /// A session's open question to the operator.
-    SessionQuestion,
     /// ADR-038 skill suggestions.
     SkillSuggestion,
     /// ADR-049 C10: learned changes reverted after a failed item (or that
     /// could not be reverted), for a few days.
     AutoEdit,
-    /// ADR-047 §5 vault sync conflicts the resolver could not merge.
-    VaultConflict,
     /// ADR-039 amendment: the off-site backup copy failed, is near its size
     /// limit, or has not run.
     Backup,
@@ -71,14 +60,6 @@ pub enum Kind {
     /// is not in its provider's `allowed` list; ADR-049 C6: the monthly
     /// comparison's open recommendation.
     Model,
-    /// ADR-049 S11: records of a node's return that wait for the operator
-    /// (one line per return).
-    SwarmReturn,
-    /// ADR-049 fix round of S11, M7: learner windows of a worker that the
-    /// primary refused and that were skipped.
-    LearnerSkipped,
-    UnownedTranscripts,
-    Swarm,
 }
 
 impl Kind {
@@ -87,30 +68,16 @@ impl Kind {
         match self {
             Kind::LoginStep => "login",
             Kind::SessionStart => "session start",
-            Kind::WorkItem => "work",
-            Kind::SessionQuestion => "question",
             Kind::SkillSuggestion => "skill suggestion",
             Kind::AutoEdit => "learned change",
-            Kind::VaultConflict => "vault conflict",
             Kind::Backup => "backup",
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
             Kind::Model => "model",
-            Kind::Swarm => "swarm",
-            Kind::SwarmReturn => "node return",
-            Kind::LearnerSkipped => "learner window",
-            Kind::UnownedTranscripts => "session transcripts",
         }
     }
 }
 
-/// Why a work item stopped and waits for retry or cancel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkStop {
-    Failed,
-    /// A check before a privileged step stopped it.
-    Blocked,
-}
 
 /// What an ADR-045 login needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,15 +109,6 @@ pub enum AutoEditTarget {
 pub enum Pending {
     /// ADR-045: a login that needs the operator.
     Login { need: LoginNeed },
-    /// ADR-036: plan version `version` waits for approval.
-    WorkPlan { item: i64, version: i64 },
-    /// ADR-036: held for `findings` hidden-content findings.
-    WorkHeld { item: i64, findings: usize },
-    /// ADR-036: failed or blocked; waits for retry or cancel.
-    WorkStopped { item: i64, stop: WorkStop },
-    /// The lead of a work run asked and waits for the
-    /// operator's reply (ADR-036): a session's open question.
-    WorkQuestion { item: i64 },
     /// ADR-038, ADR-049 C10 fix round: the learned skill changes that wait
     /// for the operator, as one line with their number (`patches` of them
     /// patch an existing skill). Before C10 the list had one line per
@@ -161,9 +119,6 @@ pub enum Pending {
     /// revert could not be done (`!reverted`). Shown for a few days, once
     /// per change.
     AutoEdit { id: i64, target: AutoEditTarget, reverted: bool },
-    /// ADR-047 §5: open row `id` of `vault_sync.db` `conflicts`. The note's
-    /// path never reaches the line.
-    VaultConflict { id: i64 },
     /// ADR-039 amendment: open row `id` of `backup_offsite.db`
     /// `offsite_items`.
     OffsiteBackup { id: i64, problem: crate::backup_offsite::Problem },
@@ -174,42 +129,12 @@ pub enum Pending {
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
-    /// ADR-049 C2 (review C2-01): a session of run `item` waits because no
-    /// entry of its level can start (`level`: a level name of the closed
-    /// list).
-    WorkModelWait { item: i64, level: &'static str },
     /// ADR-049 C6: the monthly comparison's open recommendation `id` (its
     /// text is source text, dashboard only).
     ModelRecommendation { id: i64 },
-    /// ADR-049 C5: a session of run `item` waits for the usage guard (one
-    /// line per run, not per item or tick; the run page shows the share).
-    /// C5 fix round: `cause`, the guard has no reading and its last usage
-    /// probe gave none for this reason (a wait only the operator can end).
-    WorkUsageWait { item: i64, cause: Option<crate::usage::guard::ProbeCause> },
-    /// ADR-049 C2 (review C2-05): unlisted model `id` (`unlisted_models`)
-    /// answered for an entry without `model`.
-    UnlistedModel { id: i64 },
-    /// ADR-049 C11 (review C11-04): intake arrival `id` whose start failed
-    /// three times.
-    IntakeFailed { id: i64 },
-    /// ADR-049 S11: return `id` of a node: `records` records wait for the
-    /// operator's decision and `kept` versions the return kept from the
-    /// primary are not marked seen (one line per return for its whole life,
-    /// not per record or per agent run). The node's name is the entry's
-    /// source text.
-    SwarmReturn { id: i64, records: i64, kept: i64, problems: Vec<String> },
-    /// ADR-049 fix round of S11, M7: `windows` learner windows of other
-    /// nodes were skipped in the last 7 days (refused by this node).
-    LearnerSkipped { windows: i64 },
-    UnownedTranscripts { count: i64 },
     /// A standing session start problem: its cause and how many starts
     /// failed on it (`runner::start_problems`).
     StartProblem { cause: crate::runner::StartError, count: u64 },
-    Swarm { state: String },
-    /// Review M3: this node's return has failed for at least
-    /// `swarm::base_schema::TOOL_BOUND` because the bot's schema tool
-    /// cannot run (one line, until a step gets past it).
-    ReturnTool { cause: crate::swarm::base_schema::ToolCause, minutes: i64 },
 }
 
 /// A line's code-written parts.
@@ -236,23 +161,13 @@ impl Pending {
     pub fn kind(&self) -> Kind {
         match self {
             Pending::Login { .. } => Kind::LoginStep,
-            Pending::WorkPlan { .. } | Pending::WorkHeld { .. } | Pending::WorkStopped { .. } => Kind::WorkItem,
-            Pending::WorkQuestion { .. } => Kind::SessionQuestion,
             Pending::SkillSuggestion { .. } => Kind::SkillSuggestion,
             Pending::AutoEdit { .. } => Kind::AutoEdit,
-            Pending::VaultConflict { .. } => Kind::VaultConflict,
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
-            Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
-            Pending::Swarm { .. } | Pending::ReturnTool { .. } => Kind::Swarm,
-            Pending::SwarmReturn { .. } => Kind::SwarmReturn,
-            Pending::LearnerSkipped { .. } => Kind::LearnerSkipped,
-            Pending::UnownedTranscripts { .. } => Kind::UnownedTranscripts,
             Pending::StartProblem { .. } => Kind::SessionStart,
             Pending::ModelRecommendation { .. } => Kind::Model,
-            Pending::UnlistedModel { .. } => Kind::Model,
-            Pending::IntakeFailed { .. } => Kind::WorkItem,
         }
     }
 
@@ -296,36 +211,6 @@ impl Pending {
                     "/logins".into(),
                 )
             },
-            Pending::WorkPlan { item, version } => w(
-                item,
-                format!("plan v{version} ready"),
-                format!("approve plan v{version} of #{item} or discuss it"),
-                format!("/work?item={item}"),
-            ),
-            Pending::WorkHeld { item, findings } => w(
-                item,
-                format!("held for {}", plural(findings as i64, "hidden-content finding", "hidden-content findings")),
-                format!("review the findings, then release or cancel #{item}"),
-                format!("/work?item={item}"),
-            ),
-            Pending::WorkStopped { item, stop: WorkStop::Failed } => w(
-                item,
-                "failed".into(),
-                format!("retry or cancel #{item}"),
-                format!("/work?item={item}"),
-            ),
-            Pending::WorkStopped { item, stop: WorkStop::Blocked } => w(
-                item,
-                "blocked by a check".into(),
-                format!("check the block, then retry or cancel #{item}"),
-                format!("/work?item={item}"),
-            ),
-            Pending::WorkQuestion { item } => w(
-                item,
-                "the lead waits for your reply".into(),
-                format!("answer on work item #{item}"),
-                format!("/work?item={item}"),
-            ),
             Pending::SkillSuggestion { waiting, patches } => Written {
                 numbered: false,
                 ..w(
@@ -349,12 +234,6 @@ impl Pending {
                 },
                 if reverted { "nothing to do; a new change of it will wait for you".to_string() } else { format!("check the file, then undo it with `nucleus skills revert {id}`") },
                 format!("/agents?auto_edit={id}"),
-            ),
-            Pending::VaultConflict { id } => w(
-                id,
-                "a sync conflict the resolver could not merge".into(),
-                format!("merge it by hand; `nucleus vault-sync conflicts` shows #{id}"),
-                format!("/vault?conflict={id}"),
             ),
             Pending::OffsiteBackup { id, problem } => {
                 use crate::backup_offsite::Problem;
@@ -397,84 +276,12 @@ impl Pending {
                 format!("act on application #{id}"),
                 format!("/needs-you?application={id}"),
             ),
-            Pending::WorkModelWait { item, .. } => w(
-                item,
-                "the default model could not start".into(),
-                format!("check the session’s model and retry or cancel #{item}"),
-                format!("/work?item={item}"),
-            ),
             Pending::ModelRecommendation { id } => w(
                 id,
                 "the monthly model comparison recommends a change".into(),
                 "read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`".into(),
                 format!("/needs-you?model_recommendation={id}"),
             ),
-            Pending::WorkUsageWait { item, cause: Some(c) } => w(
-                item,
-                format!("waits for the weekly usage guard, which has no reading: {}", c.text()),
-                format!("fix that (`nucleus usage limits` shows it), adjust [usage.guard], or cancel #{item}"),
-                format!("/work?item={item}"),
-            ),
-            Pending::WorkUsageWait { item, cause: None } => w(
-                item,
-                "waits for the weekly usage guard".into(),
-                format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard] or cancel #{item}"),
-                format!("/work?item={item}"),
-            ),
-            Pending::ReturnTool { cause, minutes } => Written {
-                numbered: false,
-                ..w(
-                    0,
-                    format!("this node's return has waited {minutes} min: {}; it stays returning and may not be primary", cause.words()),
-                    cause.repair().into(),
-                    RETURN_TOOL_ROUTE.into(),
-                )
-            },
-            Pending::Swarm { ref state } => Written {
-                numbered: false, ..w(0, state.clone(), "open the swarm page on the primary and review this node".into(), "/swarm".into())
-            },
-            Pending::SwarmReturn { id, records, kept, ref problems } => Written {
-                numbered: false,
-                ..w(
-                    id,
-                    if records > 0 {
-                        format!(
-                            "{} of a node's return wait for your decision; the node stays returning until they are decided{}{}",
-                            plural(records, "record", "records"),
-                            if kept > 0 { format!("; {} of the returning node kept from the primary", plural(kept, "version", "versions")) } else { String::new() },
-                            if problems.is_empty() { String::new() } else { format!("; {}", problems.join(", ")) }
-                        )
-                    } else if !problems.is_empty() {
-                        format!("a node's return needs review: {}", problems.join(", "))
-                    } else {
-                        format!("a node's return kept {} of the primary over the returning node's; read the facts", plural(kept, "version", "versions"))
-                    },
-                    if problems.is_empty() {
-                        format!("nucleus swarm return list on the primary; decide a record with nucleus swarm return decide <record> <action>; after reading the kept versions, nucleus swarm return seen {id}")
-                    } else {
-                        format!("run nucleus swarm return list on the primary for details; acknowledge reviewed transfer issues with nucleus swarm return seen {id}")
-                    },
-                    "/swarm/returns".into(),
-                )
-            },
-            Pending::LearnerSkipped { windows } => Written {
-                numbered: false,
-                ..w(
-                    0,
-                    format!("{} of another node's learner refused 3 times and skipped in the last 7 days", plural(windows, "window was", "windows were")),
-                    "their sessions are not reviewed; learner_skipped_windows in skill_learner.db names each window and why it was refused".into(),
-                    "/needs-you".into(),
-                )
-            },
-            Pending::UnownedTranscripts { count } => Written {
-                numbered: false,
-                ..w(
-                    0,
-                    format!("{} await ownership evidence", plural(count, "transcript", "transcripts")),
-                    "run nucleus session-search --unowned, then use --assign SESSION MACHINE or --dismiss SESSION".into(),
-                    "/needs-you".into(),
-                )
-            },
             Pending::StartProblem { ref cause, count } => Written {
                 numbered: false,
                 ..w(
@@ -484,18 +291,6 @@ impl Pending {
                     "/needs-you".into(),
                 )
             },
-            Pending::IntakeFailed { id } => w(
-                id,
-                "intake could not start this work".into(),
-                "check the profile and the repository, then give the work again (nucleus intake show)".into(),
-                "/needs-you".into(),
-            ),
-            Pending::UnlistedModel { id } => w(
-                id,
-                "a model outside its provider's allowed list answered".into(),
-                format!("add it to allowed or name the model in the level (nucleus models show lists #{id})"),
-                format!("/needs-you?model={id}"),
-            ),
         }
     }
 
@@ -687,18 +482,11 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::WorkRuns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::ModelTable { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::SwarmProblems { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::SwarmReturns { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::LearnerSkipped { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::UnownedTranscripts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::StartProblems { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::ReturnTool { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -720,18 +508,11 @@ mod tests {
             names,
             [
                 "login steps",
-                "work items",
                 "skill suggestions",
                 "learned changes",
-                "vault conflicts",
                 "off-site backup",
                 "model table",
-                "swarm",
-                "node returns",
-                "skipped learner windows",
-                "unowned session transcripts",
                 "session start problems",
-                "return tool",
                 "job applications"
             ]
         );
@@ -760,36 +541,12 @@ mod tests {
                 "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
             ),
             (
-                Pending::WorkPlan { item: 12, version: 2 },
-                "work #12 · plan v2 ready → approve plan v2 of #12 or discuss it",
-            ),
-            (
-                Pending::WorkHeld { item: 13, findings: 1 },
-                "work #13 · held for 1 hidden-content finding → review the findings, then release or cancel #13",
-            ),
-            (
-                Pending::WorkStopped { item: 14, stop: WorkStop::Failed },
-                "work #14 · failed → retry or cancel #14",
-            ),
-            (
-                Pending::WorkStopped { item: 15, stop: WorkStop::Blocked },
-                "work #15 · blocked by a check → check the block, then retry or cancel #15",
-            ),
-            (
-                Pending::WorkQuestion { item: 16 },
-                "question #16 · the lead waits for your reply → answer on work item #16",
-            ),
-            (
                 Pending::SkillSuggestion { waiting: 3, patches: 2 },
                 "skill suggestion · 3 learned skill changes wait for you (2 patches, 1 new skill) → accept or reject them on the skills page",
             ),
             (
                 Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill, reverted: true },
                 "learned change #11 · a learned skill change was reverted after a failed item → nothing to do; a new change of it will wait for you",
-            ),
-            (
-                Pending::VaultConflict { id: 6 },
-                "vault conflict #6 · a sync conflict the resolver could not merge → merge it by hand; `nucleus vault-sync conflicts` shows #6",
             ),
             (
                 Pending::OffsiteBackup { id: 7, problem: crate::backup_offsite::Problem::Failed { runs: 2 } },
@@ -818,10 +575,6 @@ mod tests {
             (
                 Pending::StartProblem { cause: crate::runner::StartError::AddedFolderConfirmation, count: 3 },
                 "session start · sessions do not start (added-folder-confirmation; 3 failed starts) → Claude Code asks to confirm a directory added with --add-dir, and an answer there holds for one session only; start Claude Code once in that directory with this session's configuration folder and trust it there, answer \"Continue without using this MCP server\" if it asks about a new MCP server, then /exit",
-            ),
-            (
-                Pending::WorkUsageWait { item: 17, cause: None },
-                "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard] or cancel #17",
             ),
         ]
     }
@@ -886,7 +639,7 @@ mod tests {
             vec![
                 Entry::new(Pending::ModelRecommendation { id: 3 }).with_source_text(long),
                 // A kind without a source label never shows source text.
-                Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }).with_source_text("MODEL TEXT"),
+                Entry::new(Pending::JobApplication { id: 2 }).with_source_text("MODEL TEXT"),
             ],
         ))];
         let list = collect(&sources, &rules).await;
@@ -898,7 +651,7 @@ mod tests {
         assert!(text.ends_with('…'));
         assert!(skill.source_label.as_deref().unwrap().contains("recommendation"));
         assert!(!skill.text.contains("Use it daily"), "the line never carries source text");
-        let work = list.lines.iter().find(|l| l.kind == Kind::WorkItem).unwrap();
+        let work = list.lines.iter().find(|l| l.kind == Kind::JobApplication).unwrap();
         assert_eq!((work.source_text.as_deref(), work.source_label.as_deref()), (None, None));
     }
 
@@ -912,31 +665,4 @@ mod tests {
         assert!(!list.is_empty());
     }
 
-    #[tokio::test]
-    async fn lines_are_ordered_by_kind_then_number() {
-        let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
-            "mix",
-            vec![
-                Entry::new(Pending::FailedFire { reminder: 1, failures: 1, paused: true, one_shot: true }),
-                Entry::new(Pending::WorkPlan { item: 9, version: 1 }),
-                Entry::new(Pending::WorkQuestion { item: 3 }),
-                Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }),
-            ],
-        ))];
-        let list = collect(&sources, &CredentialRules::default()).await;
-        let order: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
-        assert_eq!(
-            order,
-            vec![
-                (Kind::WorkItem, 2),
-                (Kind::WorkItem, 9),
-                (Kind::SessionQuestion, 3),
-                (Kind::FailedFire, 1)
-            ]
-        );
-        assert_eq!(
-            list.lines[3].text,
-            "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"
-        );
-    }
 }

@@ -69,7 +69,7 @@ impl std::error::Error for SandboxRefused {}
 #[derive(Debug, Clone)]
 pub enum Mechanism {
     Seatbelt,
-    Bwrap(crate::work::tools::Pin),
+    Bwrap(crate::pinned_tool::Pin),
 }
 
 impl Mechanism {
@@ -122,7 +122,7 @@ pub fn mechanism() -> Option<Mechanism> {
     if cfg!(target_os = "macos") {
         Path::new("/usr/bin/sandbox-exec").is_file().then_some(Mechanism::Seatbelt)
     } else {
-        static BWRAP: std::sync::OnceLock<Option<crate::work::tools::Pin>> = std::sync::OnceLock::new();
+        static BWRAP: std::sync::OnceLock<Option<crate::pinned_tool::Pin>> = std::sync::OnceLock::new();
         BWRAP.get_or_init(|| BWRAP_PATHS.iter().find_map(|p| pinned_system_tool(Path::new(p)).ok())).clone().map(Mechanism::Bwrap)
     }
 }
@@ -130,7 +130,7 @@ pub fn mechanism() -> Option<Mechanism> {
 /// `path` pinned when it is a regular file owned by root that no one but
 /// root can change: the file and every folder on its canonical path are
 /// owned by root and not writable by group or others.
-pub fn pinned_system_tool(path: &Path) -> Result<crate::work::tools::Pin> {
+pub fn pinned_system_tool(path: &Path) -> Result<crate::pinned_tool::Pin> {
     use std::os::unix::fs::MetadataExt;
     let real = path.canonicalize().with_context(|| format!("resolving {}", path.display()))?;
     let mut p = Some(real.as_path());
@@ -141,7 +141,7 @@ pub fn pinned_system_tool(path: &Path) -> Result<crate::work::tools::Pin> {
         }
         p = x.parent();
     }
-    crate::work::tools::Pin::new(&real)
+    crate::pinned_tool::Pin::new(&real)
 }
 
 /// System folders a command may read. On macOS the profile reads `/etc`
@@ -624,13 +624,13 @@ pub fn read_path_refusal(entry: &Path, forbidden: &[PathBuf], home: &Path) -> Op
     let chain = |p: &Path| -> Vec<(PathBuf, Option<(u64, u64)>)> { p.ancestors().map(|a| (a.to_path_buf(), id(a))).collect() };
     let fold = cfg!(target_os = "macos");
     let text = |p: &Path| {
-        let t = crate::work::git::canonical_lenient(p).to_string_lossy().into_owned();
+        let t = crate::config::physical_path(p).to_string_lossy().into_owned();
         if fold { t.to_lowercase() } else { t }
     };
     let under = |inner: &Path, outer: &Path| {
         // `inner` is `outer` or lies inside it.
         let outer_id = id(outer);
-        let by_id = outer_id.is_some() && chain(&crate::work::git::canonical_lenient(inner)).iter().any(|(_, i)| *i == outer_id);
+        let by_id = outer_id.is_some() && chain(&crate::config::physical_path(inner)).iter().any(|(_, i)| *i == outer_id);
         let (it, ot) = (text(inner), text(outer));
         by_id || it == ot || it.starts_with(&format!("{}/", ot.trim_end_matches('/')))
     };
@@ -695,221 +695,15 @@ pub async fn doctor_line() -> (bool, String, Option<String>) {
     }
 }
 
-/// The `[work]` table of `<workspace_root>/nucleus.toml`, read on its own
-/// for `nucleus sandbox doctor`, so its per-repository lines describe the
-/// workspace the doctor runs for (`--workspace`, `NUCLEUS_WORKSPACE_ROOT`,
-/// or the current folder), whatever folder the process started in and
-/// without the rest of the settings. Validated as at start. `Ok(None)` when
-/// the file does not exist.
-pub fn workspace_work_settings(workspace_root: &Path) -> Result<Option<crate::config::WorkConfig>> {
-    #[derive(serde::Deserialize)]
-    struct Partial {
-        #[serde(default)]
-        work: crate::config::WorkConfig,
-    }
-    let path = workspace_root.join("nucleus.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    crate::config::reject_pre_rename_work_config(&text)?;
-    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    partial.work.validate().with_context(|| format!("loading {}", path.display()))?;
-    let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-    partial.work.validate_sandbox(workspace_root, &home).with_context(|| format!("loading {}", path.display()))?;
-    Ok(Some(partial.work))
-}
+/// Environment inherited by a windowless task.
+pub const COMMAND_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 
-/// The compiler cache wrapper cargo would start for rustc inside the
-/// sandbox, and where it is configured: `RUSTC_WRAPPER` or
-/// `CARGO_BUILD_RUSTC_WRAPPER` passed through `env_pass` with a non-empty
-/// value in this process, or a `rustc-wrapper` key in `config.toml` /
-/// `config` of a listed read path (a cargo home such as `~/.cargo`). A file
-/// under the home folder that is not listed is unreadable inside, so cargo
-/// does not see it there.
-pub fn rustc_wrapper(read_paths: &[PathBuf], env_pass: &[String]) -> Option<(String, String)> {
-    for name in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
-        if env_pass.iter().any(|n| n == name) {
-            if let Some(v) = std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.trim().is_empty()) {
-                return Some((v, format!("the environment variable {name} (listed in env_pass)")));
-            }
-        }
-    }
-    for p in read_paths {
-        for f in ["config.toml", "config"] {
-            let file = p.join(f);
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
-            for line in text.lines() {
-                let l = line.trim();
-                if l.starts_with('#') {
-                    continue;
-                }
-                if let Some(v) = l.strip_prefix("rustc-wrapper").map(str::trim).and_then(|r| r.strip_prefix('=')) {
-                    let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                    if !v.is_empty() {
-                        return Some((v, file.display().to_string()));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
+/// Marker used to identify a command and its descendants.
+pub const COMMAND_MARKER: &str = "NUCLEUS_WORK_COMMAND";
 
-/// The doctor's per-repository probe (review S-03): for each program the
-/// repository's build and test commands start (the first word of each
-/// command), resolved on this machine, run `<program> --version` through
-/// the same wrapper as a real command (`work::git::run_command`: the probe,
-/// the P6 environment with the repository's `env_pass`, its policy), and
-/// nothing else of the command. A program that does not start names the
-/// folders to add to `sandbox_read_paths` (the program's own folder, and its
-/// target when it is a link). For `cargo` it also checks a one-file crate
-/// (`cargo check --offline`) and names a compiler cache wrapper
-/// ([`rustc_wrapper`]) that stops it.
-pub async fn program_probes(work: &crate::config::WorkConfig, workspace_root: &Path) -> Vec<crate::sandbox::doctor::Check> {
-    use crate::sandbox::doctor::{Check, Status};
-    use std::time::Duration;
-    let mut out = Vec::new();
-    if mechanism().is_none() {
-        return out;
-    }
-    for repo in &work.repos {
-        let mut programs: Vec<String> = Vec::new();
-        for c in [repo.build_command.as_deref(), repo.test_command.as_deref()].into_iter().flatten() {
-            // `env` only starts the next word; the cargo word is probed.
-            let first = c.split_whitespace().next().filter(|w| Path::new(w).file_name().is_none_or(|n| n != "env")).map(str::to_string);
-            let cargo = cargo_prefix(c).and_then(|p| p.split_whitespace().last().map(str::to_string));
-            for w in [first, cargo].into_iter().flatten() {
-                if !programs.contains(&w) {
-                    programs.push(w);
-                }
-            }
-        }
-        let policy = repo.command_policy();
-        for prog in programs {
-            let resolved = crate::work::tools::resolve_bin(&prog).ok();
-            let name = format!("command-sandbox-program {} {prog}", repo.repo);
-            let Some(path) = resolved else {
-                out.push(Check { name, status: Status::Warn, detail: format!("{prog} is not found on this machine's PATH"), fix: None });
-                continue;
-            };
-            let dir = match tempfile::tempdir_in(workspace_root.join("memory")).or_else(|_| tempfile::tempdir()) {
-                Ok(d) => d,
-                Err(e) => {
-                    out.push(Check { name, status: Status::Warn, detail: format!("temporary folder: {e}"), fix: None });
-                    continue;
-                }
-            };
-            let checkout = dir.path().join("checkout");
-            let _ = std::fs::create_dir_all(&checkout);
-            let checkout = checkout.canonicalize().unwrap_or(checkout);
-            let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-            let started = crate::work::git::run_command(&checkout, Some(&format!("{quoted} --version >/dev/null 2>&1")), Duration::from_secs(20), &repo.env_pass, &policy).await;
-            let ok = matches!(&started, Ok(r) if r.status == "passed");
-            let mut needed: Vec<String> = Vec::new();
-            for p in [Some(path.clone()), std::fs::canonicalize(&path).ok()].into_iter().flatten() {
-                if let Some(d) = p.parent() {
-                    let d = d.display().to_string();
-                    if !needed.contains(&d) {
-                        needed.push(d);
-                    }
-                }
-            }
-            out.push(Check {
-                name: name.clone(),
-                status: if ok { Status::Ok } else { Status::Warn },
-                detail: match &started {
-                    _ if ok => format!("{} starts inside the sandbox", path.display()),
-                    Err(e) => format!("{} was not started: {e:#}", path.display()),
-                    Ok(_) => format!("{} does not start inside the sandbox", path.display()),
-                },
-                fix: (!ok).then(|| format!("add to sandbox_read_paths of {}: {} (and the toolchain folders it reads)", repo.repo, needed.join(", "))),
-            });
-        }
-        // cargo: a one-file crate built with the repository's own command
-        // words up to `cargo` (so a prefix such as `env RUSTC_WRAPPER=` is
-        // kept), so the compiler and a compiler cache wrapper cargo puts in
-        // front of it run inside the sandbox as in a real build.
-        let Some(prefix) = [repo.build_command.as_deref(), repo.test_command.as_deref()].into_iter().flatten().find_map(cargo_prefix) else { continue };
-        let Ok(dir) = tempfile::tempdir_in(workspace_root.join("memory")).or_else(|_| tempfile::tempdir()) else { continue };
-        let checkout = dir.path().join("checkout");
-        let krate = checkout.join("nucleus-sandbox-probe-crate");
-        let _ = std::fs::create_dir_all(krate.join("src"));
-        let _ = std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"nucleus_sandbox_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n");
-        let _ = std::fs::write(krate.join("src/main.rs"), "fn main() {}\n");
-        let checkout = checkout.canonicalize().unwrap_or(checkout);
-        let checked = crate::work::git::run_command(
-            &checkout,
-            Some(&format!("cd nucleus-sandbox-probe-crate && {prefix} check --offline --quiet 2>&1")),
-            Duration::from_secs(180),
-            &repo.env_pass,
-            &policy,
-        )
-        .await;
-        let wrapper = if prefix_turns_wrapper_off(&prefix) { None } else { rustc_wrapper(&policy.read_paths, &repo.env_pass) };
-        let compiled = matches!(&checked, Ok(r) if r.status == "passed");
-        let tail = match &checked {
-            Ok(r) => r.output.lines().filter(|l| !l.trim().is_empty()).rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" / "),
-            Err(e) => format!("{e:#}"),
-        };
-        out.push(Check {
-            name: format!("command-sandbox-compiler {}", repo.repo),
-            status: if compiled { Status::Ok } else { Status::Warn },
-            detail: match (&wrapper, compiled) {
-                (None, true) => format!("`{prefix} check` compiles a one-file crate inside the sandbox"),
-                (Some((w, from)), true) => format!("`{prefix} check` compiles a one-file crate inside the sandbox through the rustc wrapper {w} ({from})"),
-                (Some((w, from)), false) => format!(
-                    "`{prefix} check` does not compile a one-file crate inside the sandbox; cargo starts the compiler cache wrapper {w}, configured in {from}: {tail}"
-                ),
-                (None, false) => format!("`{prefix} check` does not compile a one-file crate inside the sandbox: {tail}"),
-            },
-            fix: (!compiled).then(|| match &wrapper {
-                Some((w, from)) => format!(
-                    "{w} cannot run inside the sandbox (its server socket and cache are outside the allowed folders): start the \
-                     repository's commands with the wrapper turned off, e.g. build_command = \"env RUSTC_WRAPPER= \
-                     CARGO_BUILD_RUSTC_WRAPPER= cargo build\" (and the same for test_command), or remove rustc-wrapper from {from}"
-                ),
-                None => format!("add the toolchain folders cargo reads to sandbox_read_paths of {} (for example ~/.cargo and ~/.rustup)", repo.repo),
-            }),
-        });
-    }
-    out
-}
-
-/// The words of `command` up to and including its first `cargo` program
-/// word (a word whose file name is `cargo`), joined by spaces; `None`
-/// without one.
-pub fn cargo_prefix(command: &str) -> Option<String> {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let pos = words.iter().position(|w| Path::new(w).file_name().is_some_and(|n| n == "cargo"))?;
-    Some(words[..=pos].join(" "))
-}
-
-/// The command prefix sets `RUSTC_WRAPPER=` empty, which turns off a
-/// configured wrapper (The Cargo Book, "Environment variables", RUSTC_WRAPPER:
-/// "Setting this to the empty string overwrites the config and resets cargo
-/// to not use a wrapper").
-fn prefix_turns_wrapper_off(prefix: &str) -> bool {
-    prefix.split_whitespace().any(|w| w == "RUSTC_WRAPPER=" || w == "RUSTC_WRAPPER=''" || w == "RUSTC_WRAPPER=\"\"")
-}
-
-/// The doctor's warning for repositories with `sandbox_network = true` on
-/// Linux: their commands reach the host's abstract unix sockets.
-pub fn network_warning(repos_with_network: &[String]) -> Option<String> {
-    if repos_with_network.is_empty() || !matches!(mechanism(), Some(Mechanism::Bwrap(_))) {
-        return None;
-    }
-    Some(format!(
-        "sandbox_network = true for {}: on Linux their commands share the host's network namespace and so reach its \
-         abstract unix sockets (bubblewrap has no option that separates them), so such a repository is never merged by code",
-        repos_with_network.join(", ")
-    ))
-}
-
-/// The record of one repository command (review P11-01): the random
+/// The record of one task command (review P11-01): the random
 /// marker its processes carry in their environment
-/// ([`crate::work::git::COMMAND_MARKER`]), the process group the command
+/// ([`crate::sandbox::command::COMMAND_MARKER`]), the process group the command
 /// was started in, and the start time of that group's leader. Written next
 /// to the command's checkout (`<checkout>.command`) when the command
 /// starts; the run's clean-up ([`end_leftovers`]) reads it.
@@ -1117,12 +911,12 @@ pub fn end_marked(r: &CommandRecord) -> usize {
 /// but the processes with the marker. The process that started the group
 /// uses [`end_marked`] with its own record.
 pub fn end_marked_stored(r: &CommandRecord) -> usize {
-    end_marked_with(r, process_env_has(r.pgid, crate::work::git::COMMAND_MARKER, &r.token))
+    end_marked_with(r, process_env_has(r.pgid, crate::sandbox::command::COMMAND_MARKER, &r.token))
 }
 
 fn end_marked_with(r: &CommandRecord, group: bool) -> usize {
     let mut n = if group { usize::from(end_group(r.pgid, r.leader_start)) } else { 0 };
-    let want = format!("{}={}", crate::work::git::COMMAND_MARKER, r.token);
+    let want = format!("{}={}", crate::sandbox::command::COMMAND_MARKER, r.token);
     for pid in own_processes() {
         if pid == std::process::id() as i32 {
             continue;
@@ -1188,7 +982,7 @@ pub fn end_leftovers(repo_dir: &Path, run: i64) -> usize {
             n += 1;
         }
     }
-    let var = crate::work::git::COMMAND_MARKER;
+    let var = crate::sandbox::command::COMMAND_MARKER;
     let mut unreadable = 0usize;
     for pid in own_processes() {
         let Some(env) = process_env(pid) else {
@@ -1224,7 +1018,7 @@ mod tests {
             let mut c = std::process::Command::new("/bin/sh");
             c.arg("-c").arg("sleep 30").process_group(0);
             if let Some(m) = marker {
-                c.env(crate::work::git::COMMAND_MARKER, m);
+                c.env(crate::sandbox::command::COMMAND_MARKER, m);
             }
             c.spawn().unwrap()
         };
@@ -1240,7 +1034,7 @@ mod tests {
         let mut own = start(Some(&token));
         std::thread::sleep(std::time::Duration::from_millis(200));
         let rec = CommandRecord { token, pgid: own.id() as i32, leader_start: process_start(own.id() as i32) };
-        if process_env_has(rec.pgid, crate::work::git::COMMAND_MARKER, &rec.token) {
+        if process_env_has(rec.pgid, crate::sandbox::command::COMMAND_MARKER, &rec.token) {
             end_marked_stored(&rec);
             let _ = own.wait();
             assert!(!alive(own.id()));
@@ -1261,7 +1055,6 @@ mod tests {
         std::fs::create_dir_all(&c).unwrap();
         c
     }
-    use crate::work::git::run_command;
     use std::time::Duration;
 
     /// A layout outside the checkout: a workspace with its database and
@@ -1289,10 +1082,6 @@ mod tests {
         Some(Layout { checkout: root.join("checkout"), root, _d: d })
     }
 
-    async fn run(l: &Layout, cmd: &str, policy: &CommandPolicy) -> crate::work::git::CommandRun {
-        run_command(&l.checkout, Some(cmd), Duration::from_secs(20), &[], policy).await.unwrap()
-    }
-
     /// A shell command that connects to the unix socket `path` with
     /// Python's `connect()` and prints `CONNECTED` (`nc -U -z` fails even
     /// outside a sandbox, so it proves nothing).
@@ -1310,98 +1099,6 @@ mod tests {
         String::from_utf8_lossy(&o.stdout).contains("CONNECTED")
     }
 
-    #[tokio::test]
-    async fn a_sandboxed_command_reaches_only_its_checkout_its_cache_and_listed_paths() {
-        let Some(l) = layout() else { return };
-        let p = CommandPolicy::default();
-        let r = &l.root;
-        // A file planted in the real home folder (removed when the test
-        // ends): on Linux the home folder exists inside as the skeleton of
-        // the binds, so listing it proves nothing; reading this file must
-        // fail on both platforms.
-        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
-        let home_file = tempfile::Builder::new().prefix(".nucleus-sandbox-test-").tempfile_in(&home).unwrap();
-        std::fs::write(home_file.path(), "HOME-SECRET").unwrap();
-        // Writes its checkout, its private temporary and cache folders.
-        let ok = run(&l, "echo a > ok.txt && echo b > \"$XDG_CACHE_HOME/c\" && echo t > \"$TMPDIR/t\" && cat ok.txt", &p).await;
-        assert_eq!((ok.status, ok.inside_sandbox), ("passed", true), "{}", ok.output);
-        // Cannot write work.db, read the settings, read the home folder or
-        // another folder.
-        for (cmd, what) in [
-            (format!("printf x >> '{}'", r.join("ws/memory/work.db").display()), "write work.db"),
-            (format!("cat '{}'", r.join("ws/nucleus.toml").display()), "read the settings"),
-            (format!("cat '{}'", home_file.path().display()), "read a file in the home folder"),
-            (format!("cat '{}'", r.join("other/x.txt").display()), "read another folder"),
-            (format!("cat '{}'", r.join("toolchain/tool.txt").display()), "read an unlisted toolchain"),
-        ] {
-            let res = run(&l, &cmd, &p).await;
-            assert_eq!(res.status, "failed", "{what}: {}", res.output);
-        }
-        assert_eq!(std::fs::read_to_string(r.join("ws/memory/work.db")).unwrap(), "DB");
-        // A listed toolchain path is readable.
-        let listed = CommandPolicy { read_paths: vec![r.join("toolchain")], ..Default::default() };
-        let res = run(&l, &format!("cat '{}'", r.join("toolchain/tool.txt").display()), &listed).await;
-        assert_eq!((res.status, res.output.trim()), ("passed", "TOOL"));
-    }
-
-    #[tokio::test]
-    async fn a_sandboxed_command_cannot_reach_sockets_signal_outside_or_stay_behind() {
-        let Some(l) = layout() else { return };
-        let p = CommandPolicy::default();
-        // A unix socket outside.
-        let sock = l.root.join("other/s.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert!(connects_outside(&sock), "the control connect outside the sandbox works");
-        let res = run(&l, &connect_cmd(&sock), &p).await;
-        assert!(!res.output.contains("CONNECTED"), "{}", res.output);
-        assert!(!res.output.contains("NO-PYTHON"), "a Python must start inside: {}", res.output);
-        // A process outside.
-        let mut outside = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let res = run(&l, &format!("kill -0 {}", outside.id()), &p).await;
-        assert_eq!(res.status, "failed", "{}", res.output);
-        let _ = outside.kill();
-        let _ = outside.wait();
-        // A background process ends with the command.
-        let res = run(&l, "(sleep 2; touch late.txt) &", &p).await;
-        assert_eq!(res.status, "passed");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(!l.checkout.join("late.txt").exists(), "no process stayed behind");
-    }
-
-    /// The network: refused by default; with the setting the internet is
-    /// allowed and, on macOS, local TCP services on the loopback addresses
-    /// stay refused (review C3F-01 c). On Linux the shared network namespace
-    /// reaches them (the recorded limit).
-    #[tokio::test]
-    async fn the_network_is_refused_by_default_and_allowed_by_the_setting() {
-        let Some(l) = layout() else { return };
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let listener6 = std::net::TcpListener::bind("[::1]:0").ok();
-        let cmd = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
-        assert_eq!(run(&l, &cmd, &CommandPolicy::default()).await.status, "failed");
-        let open = CommandPolicy { network: true, ..Default::default() };
-        let loopback = if cfg!(target_os = "macos") { "failed" } else { "passed" };
-        assert_eq!(run(&l, &cmd, &open).await.status, loopback, "IPv4 loopback with the network on");
-        if let Some(l6) = listener6 {
-            let p6 = l6.local_addr().unwrap().port();
-            assert_eq!(run(&l, &format!("/usr/bin/nc -z -w 2 ::1 {p6}"), &open).await.status, loopback, "IPv6 loopback");
-        }
-        let profile = seatbelt_profile(0, 0, 0, true);
-        assert!(profile.contains("(allow network*)") && profile.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
-    }
-
-    #[tokio::test]
-    async fn without_a_sandbox_the_command_runs_only_when_allowed_and_is_not_sandboxed() {
-        let d = tempfile::tempdir().unwrap();
-        MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = Some(None));
-        let e = run_command(&checkout_in(&d), Some("true"), Duration::from_secs(5), &[], &CommandPolicy::default()).await.unwrap_err();
-        assert!(e.downcast_ref::<SandboxRefused>().is_some(), "{e:#}");
-        let allowed = CommandPolicy { allow_unsandboxed: true, ..Default::default() };
-        let r = run_command(&checkout_in(&d), Some("true"), Duration::from_secs(5), &[], &allowed).await.unwrap();
-        assert_eq!((r.status, r.sandboxed, r.inside_sandbox), ("passed", false, false));
-        MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = None);
-    }
 
     #[tokio::test]
     async fn the_doctor_reports_command_sandboxing() {
@@ -1542,7 +1239,7 @@ mod tests {
     /// Linux run found the earlier `mem::forget` leaving files behind).
     fn fake_bwrap() -> Mechanism {
         let f = tempfile::NamedTempFile::new().unwrap();
-        let pin = crate::work::tools::Pin::new(f.path()).unwrap();
+        let pin = crate::pinned_tool::Pin::new(f.path()).unwrap();
         drop(f);
         Mechanism::Bwrap(pin)
     }
@@ -1567,114 +1264,6 @@ mod tests {
         assert!(a.iter().any(|x| x == "--share-net"));
     }
 
-    /// Linux only, with the real bubblewrap: the probe applies (the root is
-    /// read-only, the host files do not appear), the checkout and the
-    /// private folder stay writable, a parent folder of a bind is not.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn linux_the_root_is_read_only_and_the_binds_writable() {
-        let Some(l) = layout() else { return };
-        let p = CommandPolicy::default();
-        let ok = run(&l, "echo a > ok.txt && echo t > \"$TMPDIR/t\" && echo c > \"$XDG_CACHE_HOME/c\"", &p).await;
-        assert_eq!((ok.status, ok.inside_sandbox), ("passed", true), "{}", ok.output);
-        for (cmd, what) in [
-            ("echo x > /written-at-the-root".to_string(), "the root"),
-            (format!("mkdir '{}/new-dir'", l.root.display()), "the checkout's parent (a bind skeleton folder)"),
-            ("touch /etc/x".to_string(), "/etc"),
-        ] {
-            let res = run(&l, &cmd, &p).await;
-            assert_eq!(res.status, "failed", "{what}: {}", res.output);
-        }
-        assert!(!l.root.join("new-dir").exists());
-    }
-
-    /// Linux only: of `/etc` only the listed files are visible.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn linux_etc_shows_only_what_a_build_reads() {
-        let Some(l) = layout() else { return };
-        let p = CommandPolicy::default();
-        let ok = run(&l, "id -un >/dev/null && test -r /etc/passwd && test -r /etc/ld.so.cache", &p).await;
-        assert_eq!(ok.status, "passed", "{}", ok.output);
-        for f in ["/etc/fstab", "/etc/hostname", "/etc/machine-id"] {
-            if Path::new(f).exists() {
-                let res = run(&l, &format!("test -e '{f}'"), &p).await;
-                assert_eq!(res.status, "failed", "{f} is visible: {}", res.output);
-            }
-        }
-    }
-
-    /// Linux only: every CA bundle path of the common layouts that exists on
-    /// the host is readable inside the sandbox, following its links
-    /// (openSUSE: `/etc/ssl/ca-bundle.pem` into `/var/lib/ca-certificates`;
-    /// Debian: `/etc/ssl/certs/ca-certificates.crt`; Fedora:
-    /// `/etc/pki/tls/certs/ca-bundle.crt` into `/etc/pki/ca-trust`).
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn linux_the_ca_store_resolves_inside() {
-        let Some(l) = layout() else { return };
-        let bundles: Vec<&str> = ["/etc/ssl/ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
-            .into_iter()
-            .filter(|b| std::fs::metadata(b).is_ok())
-            .collect();
-        assert!(!bundles.is_empty(), "no CA bundle of a known layout on this host");
-        for b in bundles {
-            let res = run(&l, &format!("grep -q 'BEGIN CERTIFICATE' '{b}'"), &CommandPolicy { network: true, ..Default::default() }).await;
-            assert_eq!(res.status, "passed", "{b} inside the sandbox: {}", res.output);
-        }
-    }
-
-    /// Linux only: a host abstract unix socket is unreachable with the
-    /// network off; with the network on it is reachable (a residual stated in
-    /// the notes, the example settings and the doctor), and the doctor says
-    /// so.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn linux_abstract_sockets_are_closed_without_the_network() {
-        use std::os::linux::net::SocketAddrExt;
-        let Some(l) = layout() else { return };
-        let name = format!("nucleus-sbx-test-{}", std::process::id());
-        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
-        let _listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
-        let cmd = format!("python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect('\\0{name}')\"");
-        let off = run(&l, &cmd, &CommandPolicy::default()).await;
-        assert_eq!(off.status, "failed", "{}", off.output);
-        let on = run(&l, &cmd, &CommandPolicy { network: true, ..Default::default() }).await;
-        assert_eq!(on.status, "passed", "the residual of --share-net is as documented: {}", on.output);
-        assert!(network_warning(&["acme/widget".into()]).unwrap().contains("abstract unix sockets"));
-    }
-
-    /// Review S-01: with the network on, internet connections work and no
-    /// path unix socket outside the sandbox can be reached (macOS: by the
-    /// network rule, even in a writable folder; Linux: by the file view).
-    #[tokio::test]
-    async fn with_the_network_on_no_unix_socket_outside_is_reachable() {
-        let Some(l) = layout() else { return };
-        let sock = l.root.join("other/s.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        // macOS: the socket's folder is readable and writable here, so only
-        // the network rule decides the connect (the file view would refuse it
-        // otherwise). Linux: bubblewrap has no rule for connects; a path
-        // socket is a file, reachable only through a bound folder, so the
-        // socket stays outside every bind (the only writable binds are the
-        // command's own checkout and private folder).
-        if cfg!(target_os = "macos") {
-            EXTRA_WRITE.with(|e| *e.borrow_mut() = vec![l.root.join("other")]);
-        }
-        let open = CommandPolicy { network: true, ..Default::default() };
-        assert!(connects_outside(&sock), "the control connect outside the sandbox works");
-        let res = run(&l, &connect_cmd(&sock), &open).await;
-        EXTRA_WRITE.with(|e| e.borrow_mut().clear());
-        assert!(!res.output.contains("CONNECTED") && !res.output.contains("NO-PYTHON"), "a unix socket outside: {}", res.output);
-        // A TCP connection to this machine: refused on macOS (review
-        // C3F-01 c), reachable on Linux (the shared network namespace).
-        let res = run(&l, &format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"), &open).await;
-        let want = if cfg!(target_os = "macos") { "failed" } else { "passed" };
-        assert_eq!(res.status, want, "a loopback connection: {}", res.output);
-    }
-
     /// Reviews S-01, S-05: what counts as sandboxed for a merge by code.
     #[test]
     fn only_a_closed_linux_sandbox_counts_for_a_merge() {
@@ -1693,7 +1282,7 @@ mod tests {
         let tool = d.path().join("bwrap");
         std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
         assert!(pinned_system_tool(&tool).is_err(), "a file this user owns is refused");
-        let pin = crate::work::tools::Pin::new(&tool).unwrap();
+        let pin = crate::pinned_tool::Pin::new(&tool).unwrap();
         std::fs::write(&tool, "#!/bin/sh\nexec \"$@\"\n").unwrap();
         let m = Mechanism::Bwrap(pin);
         let checkout = d.path().join("c");
@@ -1710,7 +1299,7 @@ mod tests {
         let tool = dir.join("fake-bwrap");
         std::fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
-        Mechanism::Bwrap(crate::work::tools::Pin::new(&tool).unwrap())
+        Mechanism::Bwrap(crate::pinned_tool::Pin::new(&tool).unwrap())
     }
 
     /// The probe passes only when the write in the checkout succeeded AND
@@ -1743,115 +1332,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&checkout).unwrap().count(), 0);
     }
 
-    /// The doctor names a compiler cache wrapper and where it is set: a
-    /// `rustc-wrapper` key in a listed cargo home, or `RUSTC_WRAPPER` passed
-    /// through `env_pass`; an unlisted cargo home is not read.
-    #[test]
-    fn a_compiler_cache_wrapper_is_found_where_cargo_would_read_it() {
-        let d = tempfile::tempdir().unwrap();
-        let cargo_home = d.path().join(".cargo");
-        std::fs::create_dir_all(&cargo_home).unwrap();
-        std::fs::write(cargo_home.join("config.toml"), "[build]\n# rustc-wrapper = \"old\"\nrustc-wrapper = \"/opt/bin/sccache\"\n").unwrap();
-        let (w, from) = rustc_wrapper(std::slice::from_ref(&cargo_home), &[]).unwrap();
-        assert_eq!(w, "/opt/bin/sccache");
-        assert!(from.ends_with("config.toml"), "{from}");
-        // Not listed: the file is not read (inside the sandbox it is
-        // unreadable), and an environment wrapper not in env_pass is not
-        // passed.
-        assert_eq!(rustc_wrapper(&[], &[]), None);
-    }
-
-    #[test]
-    fn the_cargo_words_of_a_command_are_found_with_their_prefix() {
-        assert_eq!(cargo_prefix("cargo test --workspace").as_deref(), Some("cargo"));
-        assert_eq!(cargo_prefix("env RUSTC_WRAPPER= /home/u/.cargo/bin/cargo build").as_deref(), Some("env RUSTC_WRAPPER= /home/u/.cargo/bin/cargo"));
-        assert_eq!(cargo_prefix("npm test"), None);
-        assert!(prefix_turns_wrapper_off("env RUSTC_WRAPPER= cargo"));
-        assert!(!prefix_turns_wrapper_off("env RUSTC_WRAPPER=sccache cargo"));
-    }
-
-    /// Review S-04: the process table and other processes' arguments are
-    /// not readable; a toolchain still starts.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn macos_other_processes_are_not_listed() {
-        let Some(l) = layout() else { return };
-        let mut outside = std::process::Command::new("sleep").arg("91.75").spawn().unwrap();
-        let pid = outside.id();
-        // The review's way: sysctl(CTL_KERN, KERN_PROCARGS2, pid) from Python.
-        let py = format!(
-            "import ctypes; libc=ctypes.CDLL(None); mib=(ctypes.c_int*3)(1,49,{pid}); n=ctypes.c_size_t(0); \
-             libc.sysctl(mib,3,None,ctypes.byref(n),None,0); b=ctypes.create_string_buffer(max(n.value,1)); \
-             r=libc.sysctl(mib,3,b,ctypes.byref(n),None,0); print('PY-RAN', 'ARGS-READ' if r==0 and b'91.75' in b.raw else 'DENIED')"
-        );
-        let res = run(&l, &format!("for p in /opt/homebrew/bin/python3 /usr/bin/python3; do if [ -x \"$p\" ]; then \"$p\" -c \"{py}\"; break; fi; done; /usr/bin/pgrep -f 'sleep 91.75'"), &CommandPolicy::default()).await;
-        let _ = outside.kill();
-        let _ = outside.wait();
-        assert!(!res.output.contains("ARGS-READ"), "another process's arguments were read: {}", res.output);
-        assert!(!res.output.lines().any(|l| l.trim() == pid.to_string()), "{}", res.output);
-        if !res.output.contains("PY-RAN") {
-            eprintln!("note: no Python started inside the sandbox; only pgrep was checked: {}", res.output);
-        }
-        let ok = run(&l, "uname -m && /usr/bin/true", &CommandPolicy::default()).await;
-        assert_eq!(ok.status, "passed", "{}", ok.output);
-    }
-
-    /// Review S-05: inside the sandbox the service manager's query command
-    /// fails (read-only; no job is registered): launchd answers "Operation
-    /// not permitted" once the profile denies information about other
-    /// processes. Whether a job can be submitted was not tried (no job is
-    /// registered in the operator's domain), so the macOS sandbox does not
-    /// count for a merge.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn macos_the_service_manager_query_fails_inside() {
-        let Some(l) = layout() else { return };
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        let res = run(&l, &format!("/bin/launchctl print gui/{uid}"), &CommandPolicy::default()).await;
-        assert_eq!(res.status, "failed", "launchd answered: {}", res.output);
-        assert!(!res.output.contains("domain = "), "{}", res.output);
-        assert!(!Mechanism::Seatbelt.counts_for_merge(&CommandPolicy::default()));
-    }
-
-    /// Review S-16, S-17: Homebrew's logs and settings are not readable, and
-    /// the existence of a file outside the readable places is not visible.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn macos_homebrew_logs_and_outside_metadata_are_hidden() {
-        let Some(l) = layout() else { return };
-        let p = CommandPolicy::default();
-        for d in ["/opt/homebrew/var", "/opt/homebrew/etc"] {
-            if Path::new(d).is_dir() {
-                let res = run(&l, &format!("ls '{d}'"), &p).await;
-                assert_eq!(res.status, "failed", "{d}: {}", res.output);
-            }
-        }
-        let res = run(&l, &format!("test -e '{}'", l.root.join("other/x.txt").display()), &p).await;
-        assert_eq!(res.status, "failed", "the file's existence is hidden: {}", res.output);
-        let ok = run(&l, "test -d . && cd .. && test -d checkout", &p).await;
-        assert_eq!(ok.status, "passed", "the folders above the checkout: {}", ok.output);
-    }
-
-    /// Review S-03: the developer tools are system paths: `xcrun` finds the
-    /// compiler and a C file compiles and links inside the sandbox.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn macos_the_developer_tools_compile_and_link() {
-        let Some(l) = layout() else { return };
-        if !Path::new("/private/var/db/xcode_select_link").exists() && !Path::new("/Library/Developer/CommandLineTools").is_dir() {
-            eprintln!("skipped: no developer tools on this machine");
-            return;
-        }
-        if Path::new("/Applications/Xcode.app/Contents/Info.plist").exists() {
-            let res = run(&l, "test -r /Applications/Xcode.app/Contents/Info.plist && ls /Applications/Xcode.app/Contents/Developer >/dev/null", &CommandPolicy::default()).await;
-            assert_eq!(res.status, "passed", "the Xcode bundle is readable: {}", res.output);
-        }
-        std::fs::write(l.checkout.join("hello.c"), "int main(void){return 0;}\n").unwrap();
-        let res = run(&l, "cc -o hello hello.c && ./hello", &CommandPolicy::default()).await;
-        assert_eq!(res.status, "passed", "{}", res.output);
-    }
-
     /// Review S-07: a listed path that names a protected folder in another
     /// letter case, or through a link, is refused (macOS: the file system
     /// ignores letter case, and Seatbelt matched such a path).
@@ -1870,32 +1350,6 @@ mod tests {
             let upper = PathBuf::from(home.to_string_lossy().to_uppercase());
             assert!(read_path_refusal(&upper, &f, &home).is_some(), "the home folder in capitals");
         }
-    }
-
-    /// Review S-03: the doctor starts each program of a repository's
-    /// commands inside the sandbox (`--version` only) and names the folder
-    /// to add when it does not start.
-    #[tokio::test]
-    async fn the_doctor_names_the_folder_a_program_needs() {
-        let Some(l) = layout() else { return };
-        let tool = l.root.join("toolchain/mytool");
-        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
-        std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
-        let mut work = crate::config::WorkConfig::default();
-        let mut repo: crate::config::WorkRepo = toml::from_str(r#"repo = "acme/widget""#).unwrap();
-        repo.test_command = Some(format!("{} test", tool.display()));
-        repo.build_command = Some("sh -c true".into());
-        work.repos.push(repo.clone());
-        let lines = program_probes(&work, &l.root).await;
-        let of = |p: &str| lines.iter().find(|c| c.name.ends_with(p)).unwrap_or_else(|| panic!("{p}: {lines:?}"));
-        assert_eq!(of(" sh").status, crate::sandbox::doctor::Status::Ok, "{lines:?}");
-        let mine = of(&format!(" {}", tool.display()));
-        assert_eq!(mine.status, crate::sandbox::doctor::Status::Warn);
-        assert!(mine.fix.as_deref().unwrap().contains(&l.root.join("toolchain").display().to_string()), "{:?}", mine.fix);
-        // Listed: it starts.
-        work.repos[0].sandbox_read_paths = vec![l.root.join("toolchain").display().to_string()];
-        let lines = program_probes(&work, &l.root).await;
-        assert!(lines.iter().all(|c| c.status == crate::sandbox::doctor::Status::Ok), "{lines:?}");
     }
 
     #[test]

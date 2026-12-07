@@ -1,5 +1,4 @@
 # GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
-# nucleus-swarm: control
 # Nucleus daily diary distillation
 #
 # ADR-016: consolidated single daily pass (was distiller-hourly +

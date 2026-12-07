@@ -18,6 +18,9 @@
 //! - `nucleus self-test`, `nucleus schema-versions` — what the window and
 //!   the install read from a build ([`selftest`], [`schema`]).
 
+#[doc(hidden)]
+pub mod clock;
+mod supervisor_check;
 pub mod deps;
 pub mod guard;
 pub mod install;
@@ -116,10 +119,6 @@ enum Cmd {
         /// Stop Nucleus-hosted tmux sessions before capturing the checkpoint.
         #[arg(long, requires = "return_checkpoint")]
         stop_return_tmux: bool,
-        /// On the swarm's primary: go on although the window's supervisor
-        /// does not renew the jobs beat (the role moves for the window).
-        #[arg(long)]
-        move_role: bool,
     },
     /// Stop the candidate and return to a verified standalone Mac checkpoint.
     ReturnPrevious {
@@ -185,21 +184,6 @@ enum Cmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// F-S (after the third upgrade), run by the generations-supervisor job
-    /// with the installed build after the supervisor binary failed: outside
-    /// a check window, when the supervisor refuses the settings or is
-    /// missing (the bounded check of `swarm::supervisor_check`), write the
-    /// jobs beat: the scheduler ran the job. Exits non-zero, writing
-    /// nothing, inside a window or a transaction and for any other failure.
-    /// M2: the directory is the recorded one (`memory/generations-location`,
-    /// the one the job and the check use); a `--dir` that names another is
-    /// refused.
-    BeatWithoutSupervisor {
-        #[arg(long)]
-        root: PathBuf,
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
     /// F-S: make the installed generation the window supervisor
     /// (`supervisor/nucleus`). Only outside a check window and a
     /// transaction, and only when the installed generation is the known
@@ -213,8 +197,6 @@ enum Cmd {
     },
     /// Print the window supervisor protocol of this build.
     Protocol,
-    /// Print the capability words of this build's window supervisor.
-    Capabilities,
     /// Read the files of a protocol probe written by a newer build's
     /// install; prints `ok <protocol>` when this build can supervise them
     /// (review r3 H1).
@@ -261,67 +243,6 @@ pub fn window_or_txn_open(l: &Layout) -> bool {
             Err(_) => true,
         },
     }
-}
-
-/// F-S, the meaning of the jobs beat outside a window: the scheduler ran
-/// this node's generations-supervisor job. When the supervisor binary then
-/// refuses the settings or is missing, it still ran; outside a window and a
-/// transaction (nothing to supervise) the installed build writes the beat.
-/// Inside one, or for any other failure, nothing is written: the window is
-/// not supervised, or the failure says nothing about the scheduler.
-///
-/// M2 (review after the acceptance): it holds the generations lock (the one
-/// an install, a rollback and a supervisor pass take) from the window check
-/// through the beat, so an install cannot open a window between the check
-/// and the write; when the lock is held, this run writes nothing.
-pub fn beat_without_supervisor(l: &Layout, check: &dyn Fn() -> nucleus_core::swarm::supervisor_check::Outcome) -> Result<String> {
-    use nucleus_core::swarm::supervisor_check::Outcome;
-    let Some(_lock) = store::FileLock::try_acquire(&l.lock_path())? else {
-        bail!("generations-supervisor: an install, a rollback or a supervisor pass holds the generations lock, so this run writes no jobs beat");
-    };
-    if window_or_txn_open(l) {
-        bail!("generations-supervisor: a check window or a transaction is open, so the window is not supervised; the jobs beat goes stale");
-    }
-    match check() {
-        Outcome::Cause(c) if c.found_by_check() => {
-            if window_or_txn_open(l) {
-                bail!("generations-supervisor: a check window or a transaction is open, so the window is not supervised; the jobs beat goes stale");
-            }
-            nucleus_core::swarm::beat::record(&l.root, nucleus_core::swarm::beat::Beat::Generations);
-            Ok(format!(
-                "generations-supervisor: the window supervisor {}; no check window is open, so the installed build wrote the jobs beat",
-                c.text()
-            ))
-        }
-        Outcome::Cause(c) => bail!("generations-supervisor: the window supervisor {}; the jobs beat goes stale", c.text()),
-        Outcome::Ok => bail!("generations-supervisor: the supervisor's own settings check passes, so its failure is of another kind; the jobs beat goes stale"),
-        Outcome::NoGeneration => bail!("generations-supervisor: no generation is recorded; the jobs beat goes stale"),
-    }
-}
-
-/// M2: the layout `beat-without-supervisor` works in, derived from the
-/// workspace root as the job and the check derive it: the recorded
-/// generations directory, owned by this root. A `--dir` is accepted only
-/// when it names that same directory (the units of the previous round pass
-/// it); any other is refused, so no caller can point the window check
-/// elsewhere.
-pub fn beat_layout(root: &Path, dir: Option<&Path>) -> Result<Layout> {
-    let Some(recorded) = store::recorded_location(root)? else {
-        bail!("generations-supervisor: no generations directory is recorded; the jobs beat goes stale");
-    };
-    let recorded = nucleus_core::config::physical_path(&recorded);
-    if let Some(d) = dir {
-        if nucleus_core::config::physical_path(d) != recorded {
-            bail!(
-                "generations-supervisor: --dir {} is not the recorded generations directory {}: refused, nothing was written",
-                d.display(),
-                recorded.display()
-            );
-        }
-    }
-    let l = Layout::new(root, &recorded);
-    store::check_owner(&l)?;
-    Ok(l)
 }
 
 /// F-S: `generations supervisor-from-current`. Returns the generation.
@@ -435,10 +356,8 @@ impl Production {
 fn checkpoint_request(root: &Path, cfg: &GenerationsConfig, path: PathBuf, stores: &[PathBuf], stop_tmux: bool) -> Result<checkpoint::Request> {
     #[cfg(target_os = "macos")]
     {
-        let (swarm, _, _) = nucleus_core::config::load_swarm(root)?;
-        let (nodes, _) = nucleus_core::config::load_vault_sync(root)?;
-        anyhow::ensure!(!swarm.enabled && !nodes.enabled && cfg.restart_services,
-            "the first-install checkpoint requires standalone operation and launchd writer control");
+        anyhow::ensure!(cfg.restart_services,
+            "the first-install checkpoint requires launchd writer control");
         let launchd = deps::macos::LaunchdServices::from_env(root, cfg.writer_stop()?)?;
         let agents = launchd.agents_dir.canonicalize().context("resolving LaunchAgents")?;
         let path = checkpoint::location(root, &path)?;
@@ -477,18 +396,12 @@ fn run_sync(cli: Cli) -> Result<()> {
             println!("{}", store::PROTOCOL);
             Ok(())
         }
-        Cmd::Capabilities => {
-            for w in install::CAPABILITIES {
-                println!("{w}");
-            }
-            Ok(())
-        }
         Cmd::AcceptsState { dir } => {
             protocol::read_probe(&dir)?;
             println!("ok {}", store::PROTOCOL);
             Ok(())
         }
-        Cmd::Install { binary, root, built_at, source_rev, without_window, move_role, return_checkpoint, return_store, stop_return_tmux } => {
+        Cmd::Install { binary, root, built_at, source_rev, without_window, return_checkpoint, return_store, stop_return_tmux } => {
             let root = resolve_root(root)?;
             let cfg = nucleus_core::config::load_generations(&root)?;
             let l = layout(&root, &cfg);
@@ -505,7 +418,7 @@ fn run_sync(cli: Cli) -> Result<()> {
                 &l,
                 &cfg,
                 &p.deps(),
-                &install::Args { binary, built_at, source_rev, without_window, manual_checkpoint, move_role, wait: None, handle_signals: true },
+                &install::Args { binary, built_at, source_rev, without_window, manual_checkpoint, wait: None, handle_signals: true },
             )?;
             print_install(&l, &r);
             if let Err(e) = &r.supervisor {
@@ -540,20 +453,7 @@ fn run_sync(cli: Cli) -> Result<()> {
             let p = Production::new(&l, &cfg)?;
             let loader = || nucleus_core::config::load_generations_lenient(&root);
             let r = supervisor::supervise(&l, &loader, &p.deps());
-            // ADR-049 S2: the self-check's evidence that this machine's own
-            // jobs run. Review M2: written by an instance that found another
-            // supervisor only while that one's progress mark is fresh.
-            if r.as_ref().is_ok_and(|s| s.beat()) {
-                nucleus_core::swarm::beat::record(&root, nucleus_core::swarm::beat::Beat::Generations);
-            }
             r.map(|_| ())
-        }
-        Cmd::BeatWithoutSupervisor { root, dir } => {
-            let root = resolve_root(Some(root))?;
-            let l = beat_layout(&root, dir.as_deref())?;
-            let line = beat_without_supervisor(&l, &|| nucleus_core::swarm::supervisor_check::run(&root))?;
-            eprintln!("{line}");
-            Ok(())
         }
         Cmd::SupervisorFromCurrent { root, dir } => {
             let root = resolve_root(root)?;
@@ -899,156 +799,4 @@ pub async fn run_self_test(args: Vec<OsString>, schemas: &[&Schema]) -> Result<(
 pub fn print_schema_versions(schemas: &[&Schema]) -> Result<()> {
     println!("{}", serde_json::to_string(&schema::SchemaVersions::from_schemas(schemas)?)?);
     Ok(())
-}
-
-#[cfg(test)]
-mod fs_tests {
-    //! F-S after the third upgrade, the coordinator's ruling on the jobs
-    //! beat: the four cases (outside or inside a window, a refused settings
-    //! file or another failure).
-    use super::*;
-    use nucleus_core::swarm::supervisor_check::{Outcome, SupervisorCause};
-    use std::os::unix::fs::PermissionsExt;
-
-    fn setup() -> (tempfile::TempDir, Layout) {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path().join("root");
-        std::fs::create_dir_all(root.join("memory/swarm/beats")).unwrap();
-        let dir = t.path().join("gens");
-        std::fs::create_dir_all(&dir).unwrap();
-        let l = Layout::new(&root, &dir);
-        (t, l)
-    }
-    fn beat(l: &Layout) -> bool {
-        l.root.join("memory/swarm/beats/generations").exists()
-    }
-    fn refused() -> Outcome {
-        Outcome::Cause(SupervisorCause::SettingsRefused { key: "clone_failing_after".into() })
-    }
-
-    #[test]
-    fn fs_outside_a_window_a_refused_settings_file_still_writes_the_beat() {
-        let (_t, l) = setup();
-        let line = beat_without_supervisor(&l, &refused).unwrap();
-        assert!(beat(&l), "the scheduler ran the job: the beat is written");
-        assert!(line.contains("`clone_failing_after`") && line.contains("installed build wrote the jobs beat"), "{line}");
-        // A window that ended (accepted) is not open.
-        std::fs::remove_file(l.root.join("memory/swarm/beats/generations")).unwrap();
-        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"accepted"}"#).unwrap();
-        beat_without_supervisor(&l, &|| Outcome::Cause(SupervisorCause::SupervisorMissing)).unwrap();
-        assert!(beat(&l), "a missing supervisor binary outside a window: the beat is written");
-    }
-
-    /// M2 (review after the acceptance): the directory comes from the
-    /// workspace root, never from a caller; the generations lock is held
-    /// through the check and the write, so an install cannot open a window
-    /// in between; a held lock writes nothing.
-    #[test]
-    fn m2_the_beat_reads_the_recorded_directory_and_holds_the_install_lock() {
-        let (t, l) = setup();
-        std::fs::write(l.root.join("memory/generations-location"), format!("{}\n", l.dir.display())).unwrap();
-        // A --dir that names another directory is refused.
-        let empty = t.path().join("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        let e = beat_layout(&l.root, Some(&empty)).unwrap_err();
-        assert!(format!("{e:#}").contains("is not the recorded generations directory"), "{e:#}");
-        // The recorded one, given or not.
-        assert_eq!(beat_layout(&l.root, Some(&l.dir)).unwrap().dir, nucleus_core::config::physical_path(&l.dir));
-        let derived = beat_layout(&l.root, None).unwrap();
-        assert_eq!(derived.dir, nucleus_core::config::physical_path(&l.dir));
-        // An open window in the recorded directory is seen, whatever --dir.
-        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
-        assert!(beat_without_supervisor(&derived, &refused).is_err() && !beat(&l));
-        std::fs::remove_file(l.window_path()).unwrap();
-        // The install's lock is held while the check runs.
-        let lock = l.lock_path();
-        let during = || {
-            assert!(store::FileLock::try_acquire(&lock).unwrap().is_none(), "an install cannot start during the check");
-            refused()
-        };
-        beat_without_supervisor(&derived, &during).unwrap();
-        assert!(beat(&l));
-        std::fs::remove_file(l.root.join("memory/swarm/beats/generations")).unwrap();
-        // A held lock (an install runs): nothing is written.
-        let held = store::FileLock::try_acquire(&lock).unwrap().unwrap();
-        let e = beat_without_supervisor(&derived, &refused).unwrap_err();
-        assert!(format!("{e:#}").contains("holds the generations lock"), "{e:#}");
-        assert!(!beat(&l));
-        drop(held);
-    }
-
-    #[test]
-    fn fs_outside_a_window_another_failure_keeps_the_beat_stale() {
-        let (_t, l) = setup();
-        for other in [Outcome::Cause(SupervisorCause::StartFailed { status: Some(3) }), Outcome::Cause(SupervisorCause::StartFailed { status: None }), Outcome::Ok, Outcome::NoGeneration] {
-            let e = beat_without_supervisor(&l, &|| other.clone()).unwrap_err();
-            assert!(format!("{e:#}").contains("jobs beat goes stale"), "{e:#}");
-            assert!(!beat(&l), "{other:?}: no beat");
-        }
-    }
-
-    #[test]
-    fn fs_inside_a_window_a_refused_settings_file_keeps_the_beat_stale() {
-        let (_t, l) = setup();
-        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
-        let e = beat_without_supervisor(&l, &refused).unwrap_err();
-        assert!(format!("{e:#}").contains("window is not supervised"), "{e:#}");
-        assert!(!beat(&l));
-        // A window file this build cannot read counts as open; so does a
-        // transaction.
-        std::fs::write(l.window_path(), "not json").unwrap();
-        assert!(beat_without_supervisor(&l, &refused).is_err() && !beat(&l));
-        std::fs::remove_file(l.window_path()).unwrap();
-        std::fs::write(l.txn_path(), "{}").unwrap();
-        assert!(beat_without_supervisor(&l, &refused).is_err() && !beat(&l));
-    }
-
-    #[test]
-    fn fs_inside_a_window_another_failure_keeps_the_beat_stale() {
-        let (_t, l) = setup();
-        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
-        assert!(beat_without_supervisor(&l, &|| Outcome::Cause(SupervisorCause::StartFailed { status: Some(126) })).is_err());
-        assert!(!beat(&l));
-    }
-
-    #[test]
-    fn fs_the_current_generation_becomes_the_supervisor_only_outside_a_window_and_when_known_good() {
-        let (_t, l) = setup();
-        let gen_bin = l.gen_bin(7);
-        std::fs::create_dir_all(gen_bin.parent().unwrap()).unwrap();
-        std::fs::write(&gen_bin, format!("#!/bin/sh\n[ \"$1 $2\" = \"generations protocol\" ] && echo {}\n", store::PROTOCOL)).unwrap();
-        std::fs::set_permissions(&gen_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::settle_written(&gen_bin);
-        let rec = store::GenerationRecord {
-            format: store::FORMAT,
-            number: 7,
-            version: "nucleus 0.1.0".into(),
-            built_at: None,
-            source_rev: None,
-            created_at: "now".into(),
-            sha256: store::sha256_file(&gen_bin).unwrap(),
-            migrations: None,
-            adopted: false,
-            installed_over: Some(6),
-            snapshots: None,
-            rolled_back_at: None,
-            absent_before: vec![],
-        };
-        store::write_json(&l.gen_record(7), &rec).unwrap();
-        let state = |installed, known_good| {
-            store::write_json(&l.state_path(), &store::State { format: store::FORMAT, last_number: 7, installed: Some(installed), known_good: Some(known_good) }).unwrap()
-        };
-        // The installed generation is still under check (not known good).
-        state(7, 6);
-        assert!(format!("{:#}", supervisor_from_current(&l).unwrap_err()).contains("not the known good one"));
-        // A window is open: the supervisor stays the rollback target.
-        state(7, 7);
-        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"open"}"#).unwrap();
-        assert!(format!("{:#}", supervisor_from_current(&l).unwrap_err()).contains("rollback target"));
-        assert!(!l.supervisor_bin().exists());
-        // Outside a window, known good: done.
-        std::fs::write(l.window_path(), r#"{"protocol":4,"status":"accepted"}"#).unwrap();
-        assert_eq!(supervisor_from_current(&l).unwrap(), 7);
-        assert_eq!(store::sha256_file(&l.supervisor_bin()).unwrap(), rec.sha256);
-    }
 }

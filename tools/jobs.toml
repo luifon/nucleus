@@ -17,15 +17,6 @@
 # __TZ__. `{bin}` below is the workspace's nucleus binary, `{root}` the
 # workspace root (__WORKSPACE_ROOT__).
 #
-# swarm (ADR-049 S6, required): the job's kind in a swarm (ruling D-S6.1:
-# every supported job is installed and started on every node).
-#   control     acts only on the primary: a job that starts, runs and ends
-#               runs `{bin} <command>`, and that command exits 0 at once with
-#               one log line on a node without a control permit (generated
-#               into core/src/swarm/control_jobs.rs); a resident control job
-#               (the bots) is package S7's.
-#   every-node  runs on every node as it does today.
-#
 # schedule: exactly one of
 #   keep_alive = true                 always running (launchd KeepAlive,
 #                                     systemd Restart=always)
@@ -41,12 +32,11 @@
 # template for that platform), systemd_service (extra [Service] lines),
 # persistent (systemd calendar timers: run a slot missed while the machine
 # was off once at boot; default true), notes (comment text in both
-# templates). Every supported job is installed on every node.
+# templates). Jobs run on the local machine.
 
 [[job]]
 name = "discord"
 description = "Nucleus Discord bot"
-swarm = "control"
 command = ["{bin}", "discord"]
 claude = true
 keep_alive = true
@@ -56,7 +46,6 @@ log = "discord.log"
 [[job]]
 name = "whatsapp"
 description = "Nucleus WhatsApp bot"
-swarm = "every-node"
 notes = """
 Run through a login shell so the node version manager's PATH is set up;
 exec npm so the service manager tracks the right pid. Update the node path
@@ -73,7 +62,6 @@ log = "whatsapp.log"
 [[job]]
 name = "nucleus-dashboard"
 description = "Nucleus dashboard and API"
-swarm = "every-node"
 command = ["{bin}", "dashboard"]
 claude = true
 workspace_env = true
@@ -85,7 +73,6 @@ log = "nucleus-dashboard.log"
 [[job]]
 name = "reminders-tick"
 description = "Nucleus reminders tick (ADR-006)"
-swarm = "control"
 command = ["{bin}", "reminders", "due"]
 notes = """
 Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
@@ -95,28 +82,8 @@ interval = 60
 log = "reminders.log"
 
 [[job]]
-name = "work-tick"
-description = "Nucleus issue pipeline tick (ADR-036)"
-swarm = "control"
-notes = """
-ADR-036 issue pipeline driver: `nucleus work tick` once a minute. It polls
-each configured repo when its poll interval has passed, reads operator
-replies, and advances every open item. A no-op while [work] enabled is
-false. Needs PATH for git, gh and claude (Rule 5): the tick runs git and gh,
-and the task workers it starts run claude. On Linux a task worker the tick
-starts runs in its own transient scope (systemd-run with a user scope,
-`<prefix>-task-<id>`), so it outlives the tick, while the unit keeps the
-default kill mode and the tick's own children (git, gh, the test run) end
-with it (first real run, 2026-11-22, and its review)."""
-command = ["{bin}", "work", "tick"]
-claude = true
-interval = 60
-log = "work.log"
-
-[[job]]
 name = "distiller"
 description = "Nucleus daily diary distillation"
-swarm = "control"
 notes = """
 ADR-016: consolidated single daily pass (was distiller-hourly +
 distiller-weekly). One invocation extracts diary candidates, judges them
@@ -127,24 +94,8 @@ calendar = [{ hour = 4, minute = 0 }]
 log = "distiller.log"
 
 [[job]]
-name = "machine-upkeep"
-description = "Nucleus upkeep of this machine's own stores (ADR-049)"
-swarm = "every-node"
-notes = """
-ADR-049 fix round of S6, N3: the session-search index and the usage refresh
-read only this machine's transcripts and write only its own stores
-(memory/session_index.db, memory/usage.db). With [swarm] on the distiller is
-a control job (the primary only), so this job runs them on every node at the
-distiller's time. With [swarm] off the distiller runs them as before and this
-command does nothing."""
-command = ["{bin}", "machine-upkeep"]
-calendar = [{ hour = 4, minute = 0 }]
-log = "machine-upkeep.log"
-
-[[job]]
 name = "skill-gap-learner"
 description = "Nucleus skill-gap learner (ADR-017)"
-swarm = "control"
 notes = """
 The nightly learner reviews transcripts and diaries, files skill suggestions,
 and archives stale skills. It logs its results and sends no message."""
@@ -154,24 +105,8 @@ calendar = [{ hour = 4, minute = 30 }]
 log = "skill-gap-learner.log"
 
 [[job]]
-name = "skill-learner-machine"
-description = "Nucleus skill learner: this machine's own sessions (ADR-049)"
-swarm = "every-node"
-notes = """
-ADR-049 fix round of S6 (N3 b): the learner's transcript sweep runs on
-each node. On a worker with [swarm] on,
-`nucleus skill-learner-machine` reviews this machine's transcripts and files the
-results with the primary (the forwarded family `skill-gap-learner file`);
-elsewhere it does nothing (the nightly run, a control job, does it)."""
-command = ["{bin}", "skill-learner-machine"]
-claude = true
-calendar = [{ hour = 4, minute = 30 }]
-log = "skill-learner-machine.log"
-
-[[job]]
 name = "gmail-metabolism"
 description = "Nucleus inbox sweep"
-swarm = "control"
 command = ["{bin}", "gmail-metabolism"]
 claude = true
 interval = 3600
@@ -180,7 +115,6 @@ log = "gmail-metabolism.log"
 [[job]]
 name = "news-fetcher"
 description = "Nucleus news fetcher (ADR-031)"
-swarm = "control"
 notes = """
 Two runs a day (ADR-031). The widget shows a rolling 24h window, so the
 evening run refreshes it without discarding the morning's. On the control
@@ -194,7 +128,6 @@ log = "news-fetcher.log"
 [[job]]
 name = "vault-check"
 description = "Nucleus weekly vault check (ADR-035)"
-swarm = "control"
 notes = """
 ADR-035: the weekly vault check. The service manager wakes it hourly; the
 command itself decides whether the [vault_check] cron in nucleus.toml
@@ -208,7 +141,6 @@ log = "vault-check.log"
 [[job]]
 name = "backup"
 description = "Nucleus daily encrypted backup (ADR-039)"
-swarm = "every-node"
 notes = """
 ADR-039: the daily encrypted backup. The service manager wakes it every 15
 minutes (at :00, :15, :30, :45); the command itself decides whether the
@@ -223,7 +155,6 @@ log = "backup.log"
 [[job]]
 name = "bot-restart"
 description = "Nucleus daily recycle of the resident bots"
-swarm = "every-node"
 notes = """
 Daily recycle of the resident bots at 04:00 local. Resident workers
 accumulate in-process state (wedged handlers, stale session-pool entries,
@@ -240,39 +171,8 @@ log = "bot-restart.log"
 [[job]]
 name = "generations-supervisor"
 description = "Nucleus update window supervisor (ADR-043)"
-swarm = "every-node"
-notes = """
-ADR-043 window supervisor. The install starts the supervisor itself; this
-job starts it again every minute and at load, so an open check window, and
-an install or rollback that a crash or a reboot interrupted (txn.json), are
-continued. The generations directory is read from
-memory/generations-location, which every install writes with the configured
-[generations] dir, so the job needs neither nucleus.toml nor the default
-path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
-binary, never target/release/nucleus (the build under check). A second
-supervisor exits at once (supervisor.lock); with no open window and no
-transaction the supervisor exits 0. Before the first install there is no
-location file and the job exits 0. F-L: the job never supervises in its
-own process: it starts the supervisor in the background and ends at once
-(marker `supervisor-detached`), so the timer keeps firing through a window
-and each run that finds the running supervisor writes the swarm's jobs
-beat only while that supervisor's progress mark (written by its loop) is
-fresh; the running supervisor renews it too. KillMode=process (systemd) and
-AbandonProcessGroup (launchd): the background supervisor outlives the job,
-as one the install started does. Finding 5 after the acceptance on the
-final build: the job waits for the background supervisor, up to five
-seconds (L4 of the review after the acceptance: a slow start still counts);
-one that did not start or ended with a non-zero status in that time makes
-the job exit with that status and the cause (one that ended with 0 or still
-runs: exit 0). F-S after the third upgrade: the jobs beat means that the scheduler
-ran this job. When the supervisor binary is missing, or ended non-zero, the
-job runs the installed build's `generations beat-without-supervisor` (it
-reads the recorded generations directory itself and holds the generations
-lock through its check), which writes the beat only outside a check window and a transaction and only when
-the bounded check finds "settings refused by the supervisor" or "supervisor
-binary missing"; inside a window, or for any other failure, the beat goes
-stale."""
-command = ["/bin/sh", "-c", ": supervisor-detached; root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; cur=\"$root/target/release/nucleus\"; if [ ! -x \"$sup\" ]; then [ -x \"$cur\" ] && \"$cur\" generations beat-without-supervisor --root \"$root\"; exit 0; fi; \"$sup\" generations supervise --root \"$root\" --dir \"$dir\" & pid=$!; i=0; while [ \"$i\" -lt 5 ]; do sleep 1; kill -0 \"$pid\" 2>/dev/null || break; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; wait \"$pid\"; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; echo \"generations-supervisor: the window supervisor $sup did not start or ended at once with status $rc\" >&2; [ -x \"$cur\" ] && \"$cur\" generations beat-without-supervisor --root \"$root\" && exit \"$rc\"; echo \"generations-supervisor: no supervisor runs, so no progress mark is written and the jobs beat goes stale\" >&2; exit \"$rc\""]
+notes = """Runs the previous generation’s window supervisor and reports failed checks."""
+command = ["/bin/sh", "-c", 'root="$1"; dir=$(cat "$root/memory/generations-location" 2>/dev/null) || exit 0; [ -n "$dir" ] || exit 0; sup="$dir/supervisor/nucleus"; "$sup" generations supervise --root "$root" --dir "$dir" & pid=$!; i=0; while [ "$i" -lt 5 ]; do sleep 1; kill -0 "$pid" 2>/dev/null || break; i=$((i+1)); done; kill -0 "$pid" 2>/dev/null && exit 0; wait "$pid"', "nucleus-generations-supervisor", "{root}"]
 interval = 60
 run_at_load = true
 claude = true
@@ -281,89 +181,8 @@ launchd_abandon_process_group = true
 log = "generations-supervisor.log"
 
 [[job]]
-name = "vault-sync"
-description = "Nucleus vault sync gate, monitor and resolver (ADR-047 §5)"
-swarm = "every-node"
-notes = """
-ADR-047 §5: `nucleus vault-sync run`, the sync gate and the monitor on every
-machine; on the primary (the homelab) also the conflict resolver and the
-vault's git history. It reads Syncthing's REST API on loopback; Syncthing
-itself is set up by tools/syncthing/setup.sh. Refuses to start unless
-[nodes] enabled and [vault_sync] enabled are both true."""
-command = ["{bin}", "vault-sync", "run"]
-keep_alive = true
-run_at_load = true
-throttle = 30
-log = "vault-sync.log"
-
-[[job]]
-name = "swarm-report"
-description = "Nucleus swarm reporter (ADR-049 S2)"
-swarm = "every-node"
-notes = """
-ADR-049 package S2: `nucleus swarm report`, resident on every node of the
-swarm's ordered list. Every [swarm] report_every it checks this node (the
-internet probe, the disk, its own jobs; as primary also the control ticks and
-WhatsApp), sends a signed report about this node only to the decider at
-NUCLEUS_DECIDER_URL, and stores the signed answer in memory/swarm/answer.json.
-With [swarm] enabled = false it stays idle and does nothing."""
-command = ["{bin}", "swarm", "report"]
-keep_alive = true
-run_at_load = true
-throttle = 30
-log = "swarm-report.log"
-
-[[job]]
-name = "swarm-clone"
-description = "Nucleus data clone sender (ADR-049 S5)"
-swarm = "every-node"
-notes = """
-ADR-049 package S5: `nucleus swarm clone run`, resident on every node of the
-swarm's ordered list. While this node holds a permit (it is the primary) it
-clones every changed shared database to every worker every [swarm]
-clone_every with the pinned sqlite3_rsync, carried over the node daemon's
-clone route. With [swarm] enabled = false, or without a permit, it stays idle
-and sends nothing."""
-command = ["{bin}", "swarm", "clone", "run"]
-keep_alive = true
-run_at_load = true
-throttle = 30
-log = "swarm-clone.log"
-
-[[job]]
-name = "node"
-description = "Nucleus node daemon (ADR-047)"
-swarm = "every-node"
-notes = """
-ADR-047 node daemon: `nucleus node serve` on this machine's tailnet address.
-The daemon's remote workers run as the same user as the daemon, so that user
-must not be able to change the daemon's binary or configuration (the daemon
-refuses to start otherwise): the binary is installed root-owned at
-/usr/local/lib/nucleus-node/nucleus and run from the root-owned
-/etc/nucleus-node, whose .env sets NUCLEUS_WORKSPACE_ROOT to the writable
-workspace (tools/deploy/install-node-binary.sh). The daemon refuses to start
-unless nucleus.toml has [nodes] enabled = true and [nodes] bind is this
-machine's tailnet address. A user unit cannot order itself after tailscaled
-(a system unit), so on boot the bind fails until Tailscale is up and the
-restart retries it. KillMode=process: a stop signals the daemon only; it
-closes its sessions itself within [nodes] shutdown_grace_secs (default 10 s,
-below TimeoutStopSec). The tmux server is not killed with the daemon: it may
-host other sessions of this user, and if the daemon dies without closing its
-windows the next start adopts or ends every window in [nodes] tmux_session
-and logs which (memory/node/reconcile.jsonl)."""
-command = ["/usr/local/lib/nucleus-node/nucleus", "node", "serve"]
-workdir = "/etc/nucleus-node"
-claude = true
-keep_alive = true
-run_at_load = true
-throttle = 10
-systemd_service = ["KillMode=process", "TimeoutStopSec=30", "NoNewPrivileges=yes", "PrivateTmp=no"]
-log = "node.log"
-
-[[job]]
 name = "models-check"
 description = "Nucleus daily read of the providers' model lists (ADR-049 C6)"
-swarm = "control"
 notes = """
 ADR-049 §4.2: each provider's model list is read once a day from the source
 its [models] entry names (model_list); a provider without one is recorded as

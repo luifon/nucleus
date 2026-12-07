@@ -2,7 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
-  nucleus-swarm: control
   Nucleus daily read of the providers' model lists (ADR-049 C6)
 
   ADR-049 §4.2: each provider's model list is read once a day from the source

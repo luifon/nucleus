@@ -37,15 +37,6 @@ struct Cli {
     /// Refresh the index and exit (no query needed).
     #[arg(long)]
     reindex: bool,
-    /// List sessions that await ownership in a shared transcript folder.
-    #[arg(long, conflicts_with_all = ["query", "reindex", "prune", "assign", "dismiss"])]
-    unowned: bool,
-    /// Assign a session to the machine that started it.
-    #[arg(long, num_args = 2, value_names = ["SESSION", "MACHINE"], conflicts_with_all = ["query", "reindex", "prune", "dismiss"])]
-    assign: Option<Vec<String>>,
-    /// Dismiss an unresolved session from review.
-    #[arg(long, value_name = "SESSION", conflicts_with_all = ["query", "reindex", "prune"])]
-    dismiss: Option<String>,
     /// Report ineligible transcripts old enough to delete (dry-run
     /// unless --apply).
     #[arg(long)]
@@ -56,6 +47,7 @@ struct Cli {
     /// Age threshold for --prune, in days.
     #[arg(long, default_value_t = 14)]
     max_age_days: i64,
+
 }
 
 /// Entry point for the `nucleus session-search` subcommand. `args` is the full
@@ -65,24 +57,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     crate::init_tracing();
     let cli = Cli::parse_from(args);
     let workspace_root = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
-    if cli.unowned || cli.assign.is_some() || cli.dismiss.is_some() {
-        let caller = tokio::task::spawn_blocking(crate::proc_tree::origin).await?;
-        if !matches!(caller, crate::proc_tree::Origin::Terminal) {
-            bail!("transcript ownership commands run only in the operator's terminal");
-        }
-        if let Some(assignment) = cli.assign.as_deref() {
-            session_index::resolve_ownership(&workspace_root, &assignment[0],
-                session_index::OwnershipDecision::Assigned(assignment[1].clone())).await?;
-        } else if let Some(session) = cli.dismiss.as_deref() {
-            session_index::resolve_ownership(&workspace_root, session,
-                session_index::OwnershipDecision::Dismissed).await?;
-        } else {
-            for session in session_index::unowned_sessions(&workspace_root).await? {
-                println!("{session}");
-            }
-        }
-        return Ok(());
-    }
     let pool = session_index::open(&workspace_root).await?;
 
     let stats = session_index::update_index(&pool, &workspace_root).await?;

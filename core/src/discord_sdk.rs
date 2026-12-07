@@ -87,18 +87,15 @@ pub async fn send_announcement(ws: &std::path::Path, channel_id: &str, content: 
     post_message(ws, channel_id, body).await
 }
 
-/// The time limit of one post (package S3: the permit's maximum).
+/// The time limit of one post.
 pub const POST_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 
-async fn post_message(ws: &std::path::Path, channel_id: &str, body: serde_json::Value) -> Result<String> {
-    // Package S3: the permit immediately before the post; a refusal is a
-    // `swarm::gate::Waits` error (nothing posted).
-    let permit = crate::swarm::gate::act(ws, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::DiscordSend, max: POST_MAX })?;
+async fn post_message(_ws: &std::path::Path, channel_id: &str, body: serde_json::Value) -> Result<String> {
     let token = token()?;
     let url = format!("{}/channels/{}/messages", API_BASE, channel_id);
     let resp = reqwest::Client::new()
         .post(&url)
-        .timeout(permit.max())
+        .timeout(POST_MAX)
         .header("Authorization", format!("Bot {}", token))
         .json(&body)
         .send()
@@ -121,29 +118,4 @@ async fn post_message(ws: &std::path::Path, channel_id: &str, body: serde_json::
     let parsed: serde_json::Value =
         serde_json::from_str(&text).context("parsing discord response")?;
     Ok(parsed.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string())
-}
-
-#[cfg(test)]
-mod gate_tests {
-    use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
-
-    /// Package S3: a post that waits sends nothing; with the permit (or
-    /// `[swarm]` off) the post goes on to its token check.
-    #[tokio::test]
-    async fn a_discord_post_takes_its_permit_first() {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let e = super::send_message(ws(Gate::NotPrimary).path(), "1", "x", true).await.unwrap_err();
-            assert_eq!(waits_code(&e), Some("names-other"));
-            let e = super::send_announcement(ws(Gate::Primary { remaining: std::time::Duration::from_secs(10) }).path(), "1", "x").await.unwrap_err();
-            assert_eq!(waits_code(&e), Some("too-short"), "the permit must cover the post's 20 s");
-            if std::env::var_os("DISCORD_BOT_TOKEN").is_none() {
-                for g in [Gate::Off, PRIMARY] {
-                    let e = super::send_message_once(ws(g).path(), "1", "x", true, "n").await.unwrap_err();
-                    assert!(super::not_sent(&e) && waits_code(&e).is_none(), "{g:?}: past the gate to the token: {e:#}");
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
 }

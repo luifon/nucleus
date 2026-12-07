@@ -1,6 +1,6 @@
 //! A generation snapshot restore starts a new authorization epoch before
-//! writing a database. Work confirmations store the epoch in which they
-//! were created, so a restored row cannot issue a decision again.
+//! writing a database. The marker also protects requests when returning
+//! to a generation that still uses work confirmations.
 //!
 //! The marker is `memory/authorization-epoch.json`, written only here:
 //!

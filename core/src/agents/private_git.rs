@@ -3,7 +3,7 @@
 //! Every profile change of ADR-042 is a commit there: an accepted knowledge
 //! suggestion, a learned change applied by itself (ADR-049 C10), a revert,
 //! a work-log entry, a registry change. Git is the process's pinned git
-//! (`crate::work::tools::git_pin`, its SHA-256 checked right before each
+//! (`crate::pinned_tool::git_pin`, its SHA-256 checked right before each
 //! start) and runs without the system or global configuration, without
 //! hooks and with an explicit identity, so a commit works on a machine with
 //! no git configuration.
@@ -101,7 +101,7 @@ pub fn check_repository(repo: &Path) -> Result<()> {
 /// [`ALLOWED_CONFIG`], as the pinned git lists them (`config --list
 /// --name-only --includes`), global and system files off.
 pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
-    let pin = crate::work::tools::git_pin()?;
+    let pin = crate::pinned_tool::git_pin()?;
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
     let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
@@ -129,7 +129,7 @@ pub fn unexpected_config(repo: &Path) -> Result<Vec<String>> {
 pub(crate) static AFTER_CHECK: std::sync::Mutex<Option<fn(&Path)>> = std::sync::Mutex::new(None);
 
 fn git(repo: &Path) -> Result<Command> {
-    let pin = crate::work::tools::git_pin()?;
+    let pin = crate::pinned_tool::git_pin()?;
     pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
     check_repository(repo)?;
     #[cfg(test)]
@@ -262,7 +262,7 @@ pub fn text_at(repo: &Path, sha: &str, path: &str) -> Result<Option<String>> {
 #[cfg(test)]
 pub fn init_for_test(repo: &Path) {
     std::fs::create_dir_all(repo).unwrap();
-    let pin = crate::work::tools::git_pin().unwrap();
+    let pin = crate::pinned_tool::git_pin().unwrap();
     let init = Command::new(&pin.path)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -299,7 +299,7 @@ mod tests {
         std::fs::write(d.path().join("agents/a.md"), "a").unwrap();
         std::fs::write(d.path().join(".gitattributes"), "* filter=x\n").unwrap();
         let elsewhere = d.path().join(".elsewhere");
-        let pin = crate::work::tools::git_pin().unwrap();
+        let pin = crate::pinned_tool::git_pin().unwrap();
         // Clone the committed objects rather than copying Git's transient
         // maintenance files while its background process can remove them.
         let cloned = Command::new(&pin.path)

@@ -15,13 +15,6 @@ use std::path::{Path, PathBuf};
 pub const MANIFEST: &str = "tools/jobs.toml";
 /// The first line of every generated template's header.
 pub const GENERATED: &str = "GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.";
-/// ADR-049 S6: the template line naming the job's kind in a swarm.
-pub const SWARM_TAG: &str = "nucleus-swarm:";
-/// ADR-049 S6: the kinds of `swarm = "…"` (ruling D-S6.1: every job is
-/// installed and started on every node; a control job acts only on the
-/// primary).
-pub const SWARM_KINDS: &[&str] = &["control", "every-node"];
-
 /// The workspace root inside the templates: the checkout the install script
 /// runs from, substituted by tools/launchd/install.sh and
 /// tools/systemd/install.sh (never a fixed folder under the home: the
@@ -30,10 +23,6 @@ pub const ROOT: &str = "__WORKSPACE_ROOT__";
 const CLAUDE_BIN: &str = "__USER_HOME__/.local/bin/claude";
 const MAC_PATH: &str = "__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 const LINUX_PATH: &str = "__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin";
-/// ADR-049 S6: the generated list of the control jobs' commands (the role
-/// gate at the start of every command a control job runs).
-pub const CONTROL_JOBS_RS: &str = "core/src/swarm/control_jobs.rs";
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -52,10 +41,6 @@ pub struct At {
 pub struct Job {
     pub name: String,
     pub description: String,
-    /// ADR-049 S6: `control` (acts only on the primary) or `every-node`.
-    /// Required: the generator refuses a job without it.
-    #[serde(default)]
-    pub swarm: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
@@ -174,7 +159,6 @@ impl Job {
     fn header_lines(&self) -> Vec<String> {
         let mut out = vec![
             GENERATED.to_string(),
-            format!("{SWARM_TAG} {}", self.swarm.as_deref().unwrap_or("")),
             self.description.clone(),
         ];
         if let Some(n) = &self.notes {
@@ -211,11 +195,6 @@ impl Manifest {
             if !seen.insert(j.unit()) {
                 bail!("job {}: two jobs map to the unit {}", j.name, j.unit());
             }
-            match j.swarm.as_deref() {
-                Some(k) if SWARM_KINDS.contains(&k) => {}
-                Some(k) => bail!("job {}: swarm = {k:?}; give one of {:?} (ADR-049 S6)", j.name, SWARM_KINDS),
-                None => bail!("job {}: give swarm = \"control\" or \"every-node\" (ADR-049 S6: whether it acts only on the primary)", j.name),
-            }
             if j.command.is_some() == j.shell.is_some() {
                 bail!("job {}: give exactly one of command or shell", j.name);
             }
@@ -236,9 +215,6 @@ impl Manifest {
             j.schedule()?;
             // ADR-049 S6: the role gate covers a control job only when it
             // runs the binary directly.
-            if j.swarm.as_deref() == Some("control") && !j.keep_alive && !j.command.as_deref().is_some_and(|c| c.len() > 1 && c[0] == "{bin}") {
-                bail!("job {}: a control job that starts, runs and ends runs `{{bin}} <command>` (the role gate is at the start of that command)", j.name);
-            }
             for l in j.header_lines() {
                 if l.contains("--") {
                     bail!("job {}: notes and description may not contain `--` (an XML comment)", j.name);
@@ -252,44 +228,9 @@ impl Manifest {
         self.job.iter().find(|j| j.name == name)
     }
 
-    /// ADR-049 S6: the command words (after the binary) of every control job
-    /// that starts, runs and ends (an interval or a calendar job, not a
-    /// resident one: resident processes are package S7's), sorted. A control
-    /// job that does not run the `nucleus` binary directly is refused by
-    /// [`Manifest::validate`]'s rule below.
-    pub fn control_job_commands(&self) -> Vec<Vec<String>> {
-        let mut v: Vec<Vec<String>> = self
-            .job
-            .iter()
-            .filter(|j| j.swarm.as_deref() == Some("control") && !j.keep_alive)
-            .filter_map(|j| match j.command.as_deref() {
-                Some([bin, rest @ ..]) if bin == "{bin}" && !rest.is_empty() => Some(rest.to_vec()),
-                _ => None,
-            })
-            .collect();
-        v.sort();
-        v
-    }
-
-    /// `core/src/swarm/control_jobs.rs`: the role gate's list (ADR-049 S6).
-    pub fn control_jobs_rs(&self) -> String {
-        let list = self
-            .control_job_commands()
-            .iter()
-            .map(|c| {
-                format!("&[{}]", c.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", "))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "// {GENERATED}\n\n/// The command words (after `nucleus`) of every control job that starts,\n/// runs and ends, from `tools/jobs.toml` (`swarm = \"control\"`, not\n/// `keep_alive`): the role gate at the start of each (ADR-049 S6).\npub const CONTROL_JOB_COMMANDS: &[&[&str]] = &[{list}];\n"
-        )
-    }
-
     /// Every generated template: path relative to the workspace root → text.
     pub fn render_all(&self) -> Result<BTreeMap<PathBuf, String>> {
         let mut out = BTreeMap::new();
-        out.insert(PathBuf::from(CONTROL_JOBS_RS), self.control_jobs_rs());
         for j in &self.job {
             if j.launchd {
                 out.insert(PathBuf::from(format!("tools/launchd/{}.plist.example", j.name)), plist(j)?,
@@ -553,171 +494,8 @@ pub fn write(root: &Path, m: &Manifest) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
-    /// ADR-049 S6: the generator refuses a job without `swarm`, with an
-    /// unknown kind, and a control job that starts, runs and ends without
-    /// running the binary directly; the generated list equals the
-    /// manifest's control jobs.
-    #[test]
-    fn the_swarm_key_is_required_and_the_control_list_is_generated() {
-        let job = |extra: &str| {
-            format!("[[job]]\nname = \"x\"\ndescription = \"d\"\n{extra}\nlog = \"x.log\"\ninterval = 60\n")
-        };
-        let e = Manifest::parse(&job("command = [\"{bin}\", \"x\"]")).unwrap_err();
-        assert!(format!("{e:#}").contains("give swarm = \"control\" or \"every-node\""), "{e:#}");
-        let e = Manifest::parse(&job("swarm = \"primary\"\ncommand = [\"{bin}\", \"x\"]")).unwrap_err();
-        assert!(format!("{e:#}").contains("swarm = \"primary\""), "{e:#}");
-        let e = Manifest::parse(&job("swarm = \"control\"\nshell = \"exec true\"")).unwrap_err();
-        assert!(format!("{e:#}").contains("a control job that starts, runs and ends runs"), "{e:#}");
-        let m = Manifest::parse(&job("swarm = \"control\"\ncommand = [\"{bin}\", \"x\", \"run\"]",
-        )).unwrap();
-        assert_eq!(m.control_job_commands(), vec![vec!["x".to_string(), "run".to_string()]]);
-        assert!(m.control_jobs_rs().contains("&[\"x\", \"run\"]"));
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let real = Manifest::load(&root).unwrap();
-        let listed: Vec<Vec<String>> = real.job.iter().filter(|j| j.swarm.as_deref() == Some("control") && !j.keep_alive).map(|j| j.command.clone().unwrap()[1..].to_vec()).collect();
-        let mut listed = listed;
-        listed.sort();
-        assert_eq!(real.control_job_commands(), listed);
-        assert!(real.job.iter().all(|j| j.swarm.is_some()));
-    }
-
     fn repo() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-    }
-
-    /// F-L (takeover acceptance preparation): one path for the window
-    /// supervisor. The minute job never supervises in its own process: it
-    /// starts the supervisor in the background and ends at once (marker
-    /// `supervisor-detached`), so the timer keeps firing through a window
-    /// and each run that finds the running supervisor writes the jobs beat.
-    /// The background process outlives the job: `KillMode=process` on
-    /// systemd, `AbandonProcessGroup` on launchd.
-    #[test]
-    fn f_l_the_supervisor_job_never_supervises_in_its_own_process() {
-        let m = Manifest::load(&repo()).unwrap();
-        let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
-        let shell = j.command.as_ref().unwrap().join(" ");
-        assert!(shell.contains(": supervisor-detached;"), "{shell}");
-        assert!(shell.contains("--dir \"$dir\" & pid=$!") && !shell.contains("exec \"$sup\""), "{shell}");
-        assert!(j.systemd_service.iter().any(|l| l == "KillMode=process"));
-        assert!(j.launchd_abandon_process_group);
-        assert!(plist(j).unwrap().contains("<key>AbandonProcessGroup</key>\n    <true/>"));
-        // Review of the fixes: the job's own command, run as the service
-        // manager runs it, with a supervisor that runs for a long time: the
-        // job ends at once and the supervisor goes on. With the supervisor
-        // in the job's own process (before dc1aa93) the job waited for it.
-        let t = tempfile::tempdir().unwrap();
-        let (root, dir) = (t.path().join("root"), t.path().join("gens"));
-        std::fs::create_dir_all(root.join("memory")).unwrap();
-        std::fs::create_dir_all(dir.join("supervisor")).unwrap();
-        std::fs::write(root.join("memory/generations-location"), dir.to_str().unwrap()).unwrap();
-        let started = dir.join("started");
-        let sup = dir.join("supervisor/nucleus");
-        std::fs::write(&sup, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", started.display())).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let argv: Vec<String> = j.command.clone().unwrap().iter().map(|a| a.replace("{root}", root.to_str().unwrap())).collect();
-        let t0 = std::time::Instant::now();
-        let status = std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
-        assert!(status.success());
-        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the job ended at once: {:?}", t0.elapsed());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !started.exists() {
-            assert!(std::time::Instant::now() < deadline, "the supervisor started in the background");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let pid = std::fs::read_to_string(&started).unwrap().trim().to_string();
-        assert!(std::process::Command::new("kill").arg("-0").arg(&pid).status().unwrap().success(), "the supervisor outlives the job");
-        let _ = std::process::Command::new("kill").arg(&pid).status();
-    }
-
-    /// Finding 5 after the acceptance on the final build: the job exited 0
-    /// when the background supervisor failed to start. It exits with the
-    /// supervisor's status and the cause; nothing then writes a progress
-    /// mark or the jobs beat, so the beat goes stale. A supervisor that ends
-    /// at once with 0 (no window; another one runs) still exits 0.
-    #[test]
-    fn f5_the_supervisor_job_exits_non_zero_when_the_supervisor_fails_to_start() {
-        use std::os::unix::fs::PermissionsExt;
-        let m = Manifest::load(&repo()).unwrap();
-        let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
-        let t = tempfile::tempdir().unwrap();
-        let (root, dir) = (t.path().join("root"), t.path().join("gens"));
-        std::fs::create_dir_all(root.join("memory/swarm/beats")).unwrap();
-        std::fs::create_dir_all(dir.join("supervisor")).unwrap();
-        std::fs::write(root.join("memory/generations-location"), dir.to_str().unwrap()).unwrap();
-        let sup = dir.join("supervisor/nucleus");
-        let argv: Vec<String> = j.command.clone().unwrap().iter().map(|a| a.replace("{root}", root.to_str().unwrap())).collect();
-        let run = || std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).output().unwrap();
-        // A binary the system cannot start (no interpreter line, not ELF).
-        std::fs::write(&sup, b"\x00\x01 not a program").unwrap();
-        std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let o = run();
-        assert!(!o.status.success(), "a supervisor that cannot start fails the job: {o:?}");
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(err.contains("did not start or ended at once with status") && err.contains("jobs beat goes stale"), "{err}");
-        // One that fails at once with its own error.
-        std::fs::write(&sup, "#!/bin/sh\necho 'supervise: the lock cannot be taken' >&2\nexit 3\n").unwrap();
-        let o = run();
-        assert_eq!(o.status.code(), Some(3), "{o:?}");
-        assert!(!root.join("memory/generations-supervisor.progress").exists() && !root.join("memory/swarm/beats/generations").exists(),
-            "no progress mark and no beat: the beat goes stale");
-        // No window (or another supervisor runs): it ends at once with 0.
-        std::fs::write(&sup, "#!/bin/sh\nexit 0\n").unwrap();
-        assert!(run().status.success());
-    }
-
-    /// F-S after the third upgrade: when the supervisor binary fails (here a
-    /// fake older binary that refuses nucleus.toml with "unknown field", as
-    /// a build before the fix does) or is missing, the job asks the
-    /// installed build (`target/release/nucleus generations
-    /// beat-without-supervisor`); its answer decides whether the beat goes
-    /// stale. The installed build is a fake that records its arguments.
-    #[test]
-    fn fs_the_supervisor_job_asks_the_installed_build_after_a_refusal() {
-        use std::os::unix::fs::PermissionsExt;
-        let m = Manifest::load(&repo()).unwrap();
-        let j = m.job.iter().find(|j| j.name == "generations-supervisor").unwrap();
-        let t = tempfile::tempdir().unwrap();
-        let (root, dir) = (t.path().join("root"), t.path().join("gens"));
-        std::fs::create_dir_all(root.join("target/release")).unwrap();
-        std::fs::create_dir_all(dir.join("supervisor")).unwrap();
-        std::fs::create_dir_all(root.join("memory")).unwrap();
-        std::fs::write(root.join("memory/generations-location"), dir.to_str().unwrap()).unwrap();
-        let exe = |p: &std::path::Path, text: &str| {
-            std::fs::write(p, text).unwrap();
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        let (sup, cur, args) = (dir.join("supervisor/nucleus"), root.join("target/release/nucleus"), t.path().join("args"));
-        let argv: Vec<String> = j.command.clone().unwrap().iter().map(|a| a.replace("{root}", root.to_str().unwrap())).collect();
-        let run = || std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).output().unwrap();
-        exe(&sup, "#!/bin/sh\necho 'Error: loading nucleus.toml: unknown field `clone_failing_after`, expected one of `enabled`' >&2\nexit 1\n");
-        // The installed build wrote the beat: the job keeps the supervisor's status, says nothing of a stale beat.
-        exe(&cur, &format!("#!/bin/sh\necho \"$@\" > {}\necho 'generations-supervisor: ... the installed build wrote the jobs beat' >&2\nexit 0\n", args.display()));
-        let o = run();
-        assert_eq!(o.status.code(), Some(1), "{o:?}");
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(err.contains("ended at once with status 1") && !err.contains("jobs beat goes stale"), "{err}");
-        // M2: the installed build reads the recorded directory itself.
-        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), format!("generations beat-without-supervisor --root {}", root.display()));
-        // L4 (review after the acceptance): a refusal that takes longer than
-        // a second (a slow start) is still handled.
-        std::fs::remove_file(&args).ok();
-        exe(&sup, "#!/bin/sh\nsleep 2\necho 'Error: loading nucleus.toml: unknown field `clone_failing_after`' >&2\nexit 1\n");
-        let o = run();
-        assert_eq!(o.status.code(), Some(1), "{o:?}");
-        assert!(std::fs::read_to_string(&args).is_ok_and(|a| a.starts_with("generations beat-without-supervisor")), "the slow refusal is handled: {o:?}");
-        exe(&sup, "#!/bin/sh\necho 'Error: loading nucleus.toml: unknown field `clone_failing_after`, expected one of `enabled`' >&2\nexit 1\n");
-        // It refused (inside a window, or another failure): the beat goes stale.
-        exe(&cur, "#!/bin/sh\nexit 1\n");
-        let err = String::from_utf8_lossy(&run().stderr).into_owned();
-        assert!(err.contains("jobs beat goes stale"), "{err}");
-        // A missing supervisor binary: the installed build is asked, the job exits 0.
-        std::fs::remove_file(&sup).unwrap();
-        std::fs::remove_file(&args).ok();
-        exe(&cur, &format!("#!/bin/sh\necho \"$@\" > {}\nexit 0\n", args.display()));
-        assert!(run().status.success());
-        assert!(std::fs::read_to_string(&args).unwrap().starts_with("generations beat-without-supervisor"));
     }
 
     /// The committed templates are exactly what the manifest generates.
@@ -746,29 +524,6 @@ mod tests {
         }
     }
 
-    /// First real run (2026-11-22) and its review (M3): the work tick
-    /// starts task workers, which on Linux run in their own transient scope
-    /// (`tasks::worker_scope`), so the tick's unit keeps systemd's default
-    /// kill mode: the tick's own children (git, gh, the test run) end with
-    /// it, at its end and at a stop. A job that runs `work tick` never sets
-    /// `KillMode=process`.
-    #[test]
-    fn the_work_tick_ends_its_own_children_with_it() {
-        let m = Manifest::load(&repo()).unwrap();
-        let all = m.render_all().unwrap();
-        let mut seen = 0;
-        for j in &m.job {
-            let starts_workers = j.command.as_deref().is_some_and(|c| c[1..] == ["work".to_string(), "tick".to_string()]);
-            if !starts_workers {
-                continue;
-            }
-            seen += 1;
-            let unit = &all[&PathBuf::from(format!("tools/systemd/nucleus-{}.service.example", j.name))];
-            assert!(!unit.lines().any(|l| l.starts_with("KillMode=")), "{} must keep the default kill mode:\n{unit}", j.name);
-        }
-        assert_eq!(seen, 1, "the work tick is in the manifest");
-    }
-
     /// Every job that launchd runs has a systemd unit, and the reverse.
     #[test]
     fn every_job_exists_on_both_platforms() {
@@ -792,7 +547,6 @@ mod tests {
 [[job]]
 name = "tick"
 description = "A tick"
-swarm = "every-node"
 command = ["{bin}", "reminders", "due"]
 interval = 60
 log = "tick.log"
@@ -800,7 +554,6 @@ log = "tick.log"
 [[job]]
 name = "bot"
 description = "A bot"
-swarm = "every-node"
 shell = "cd {root}/x && exec npm start"
 claude = true
 keep_alive = true
@@ -811,7 +564,6 @@ log = "bot.log"
 [[job]]
 name = "daily"
 description = "Daily"
-swarm = "every-node"
 command = ["/bin/sh", "-c", "a=\"$HOME\"; echo 100%"]
 calendar = [{ hour = 4, minute = 30 }, { minute = 15 }]
 log = "daily.log"
@@ -858,17 +610,17 @@ log = "daily.log"
         let bad = |extra: &str| {
             Manifest::parse(&format!("[[job]]\nname = \"x\"\ndescription = \"d\"\nlog = \"x.log\"\n{extra}")).is_err()
         };
-        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]"), "no schedule");
-        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nkeep_alive = true"), "two schedules");
-        assert!(bad("swarm = \"every-node\"\ninterval = 60"), "no command");
-        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\nshell = \"b\"\ninterval = 60"), "both");
-        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
-        assert!(bad("swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
+        assert!(bad("command = [\"a\"]"), "no schedule");
+        assert!(bad("command = [\"a\"]\ninterval = 60\nkeep_alive = true"), "two schedules");
+        assert!(bad("interval = 60"), "no command");
+        assert!(bad("command = [\"a\"]\nshell = \"b\"\ninterval = 60"), "both");
+        assert!(bad("command = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
+        assert!(bad("command = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
         assert!(!bad(
-            "swarm = \"every-node\"\ncommand = [\"a\"]\ninterval = 60"
+            "command = [\"a\"]\ninterval = 60"
         ));
         assert!(!bad(
-            "swarm = \"every-node\"\ncommand = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"
+            "command = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"
         ));
     }
 

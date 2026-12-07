@@ -25,10 +25,10 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Weekday};
 use std::path::Path;
 
-/// Longest message, in characters (the ADR-036 report limit).
-pub const MAX_CHARS: usize = crate::work::pipeline::REPORT_MAX_CHARS;
+/// Longest message, in characters.
+pub const MAX_CHARS: usize = 1_500;
 /// Most messages one day's list sends; the rest is counted in the last.
-pub const MAX_MESSAGES: usize = crate::work::pipeline::REPORT_MAX_MESSAGES;
+pub const MAX_MESSAGES: usize = 5;
 /// `outbound_queue.source` of the message.
 pub const SOURCE: &str = "needs-you";
 /// The chore-state watermark: the last local date handled.
@@ -123,7 +123,7 @@ pub fn messages(texts: &NeedsYouTexts, list: &List, public_url: Option<&str>) ->
     let link = dashboard_link(public_url);
     let link = if link.chars().count() > LINK_MAX { String::new() } else { link };
     let count = list.lines.len().to_string();
-    let header = clip(&crate::work::fill_once(&texts.header, &[("count", &count)]), NEEDS_YOU_TEXT_MAX);
+    let header = clip(&texts.header.replace("{count}", &count), NEEDS_YOU_TEXT_MAX);
     let continued = clip(&texts.continued, NEEDS_YOU_TEXT_MAX);
     // Room kept in every message for the closing lines of the last one.
     let reserve = more_line(lines.len()).chars().count() + 1 + if link.is_empty() { 0 } else { link.chars().count() + 1 };
@@ -199,13 +199,7 @@ pub async fn tick<Tz: TimeZone>(
     };
     let day_s = day.format("%Y-%m-%d").to_string();
     // The message never carries source text; the default rules redact none.
-    let mut list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
-    // S13: swarm problems have their own once-per-problem notices. Their
-    // dashboard entries must not become a second, daily notification path.
-    // Review M3: the return-tool line has no notice, so the daily message
-    // carries it.
-    list.lines.retain(|line| !matches!(line.kind, super::Kind::Swarm | super::Kind::SwarmReturn) || line.route == super::RETURN_TOOL_ROUTE);
-    list.unreadable.retain(|name| name != "swarm" && name != "node returns");
+    let list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
     if !list.unreadable.is_empty() {
         let since = crate::chore_state::watermark(workspace_root, UNREADABLE_SINCE_KEY).await?;
         let first = since
@@ -246,7 +240,7 @@ pub async fn tick<Tz: TimeZone>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::needs_you::{Entry, NotBuilt, Pending, WorkStop};
+    use crate::needs_you::{Entry, NotBuilt, Pending};
     use chrono_tz::Tz;
 
     const URL: &str = "https://dash.example.test/";
@@ -277,7 +271,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Source for Broken {
         fn name(&self) -> &'static str {
-            "work items"
+            "reminders"
         }
         async fn pending(&self) -> Result<Vec<Entry>> {
             anyhow::bail!("database is locked")
@@ -286,7 +280,7 @@ mod tests {
 
     fn list(n: i64) -> List {
         List {
-            lines: (1..=n).map(|i| Pending::WorkStopped { item: i, stop: WorkStop::Failed }.line()).collect(),
+            lines: (1..=n).map(|i| Pending::JobApplication { id: i }.line()).collect(),
             unreadable: vec![],
         }
     }
@@ -329,14 +323,14 @@ mod tests {
         assert_eq!(
             m,
             vec![
-                "📋 Blocked (2):\n• work #1 · failed → retry or cancel #1\n• work #2 · failed → retry or cancel #2\nhttps://dash.example.test/needs-you"
+                "📋 Blocked (2):\n• job application #1 · needs action → act on application #1\n• job application #2 · needs action → act on application #2\nhttps://dash.example.test/needs-you"
                     .to_string()
             ]
         );
         assert!(!m[0].contains('*'));
         let no_link = messages(&t, &list(1), None);
         assert!(!no_link[0].contains("http"), "{}", no_link[0]);
-        assert!(no_link[0].ends_with("retry or cancel #1"));
+        assert!(no_link[0].ends_with("act on application #1"));
         let empty_url = messages(&t, &list(1), Some("  "));
         assert_eq!(empty_url, no_link);
     }
@@ -373,30 +367,6 @@ mod tests {
         assert!(last.ends_with("/needs-you"));
     }
 
-    #[tokio::test]
-    async fn swarm_dashboard_items_never_repeat_in_the_daily_digest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = NeedsYouConfig::default();
-        let swarm = || {
-            vec![
-                Entry::new(Pending::Swarm { state: "SWARM NOTICE".into() }),
-                Entry::new(Pending::SwarmReturn { id: 9, records: 2, kept: 1, problems: Vec::new() }),
-            ]
-        };
-        let only: Vec<Box<dyn Source>> = vec![Box::new(Fixed(swarm()))];
-        for day in ["2026-11-14", "2026-11-15"] {
-            assert_eq!(tick(tmp.path(), &cfg, Some(URL), &only, &at(day, "09:00")).await.unwrap(), Outcome::Empty);
-        }
-        let mut entries = swarm();
-        entries.push(Entry::new(Pending::WorkPlan { item: 3, version: 1 }));
-        let mixed: Vec<Box<dyn Source>> = vec![Box::new(Fixed(entries))];
-        let Outcome::Queued(rows) = tick(tmp.path(), &cfg, Some(URL), &mixed, &at("2026-11-16", "09:00")).await.unwrap() else { panic!("ordinary daily item remains") };
-        let db = crate::whatsapp_queue::open(tmp.path()).await.unwrap();
-        let body: String = sqlx::query_scalar("SELECT body FROM outbound_queue WHERE id=?").bind(rows[0]).fetch_one(&db).await.unwrap();
-        assert!(body.contains("work #3"));
-        assert!(!body.contains("SWARM NOTICE") && !body.contains("node return"));
-        db.close().await;
-    }
 
     #[tokio::test]
     async fn the_tick_queues_once_a_day_to_the_dm_and_nothing_for_an_empty_list() {
@@ -404,7 +374,7 @@ mod tests {
         let ws = tmp.path();
         let cfg = NeedsYouConfig::default();
         let some: Vec<Box<dyn Source>> =
-            vec![Box::new(Fixed(vec![Entry::new(Pending::WorkPlan { item: 3, version: 1 }).with_source_text("MODEL TEXT")]))];
+            vec![Box::new(Fixed(vec![Entry::new(Pending::JobApplication { id: 3 }).with_source_text("MODEL TEXT")]))];
 
         // Before nine: nothing, and the day stays open.
         assert_eq!(tick(ws, &cfg, Some(URL), &some, &at("2026-11-14", "08:00")).await.unwrap(), Outcome::NotDue);
@@ -422,7 +392,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         let (target, source, body) = &got[0];
         assert_eq!((target.as_str(), source.as_str()), ("dm", SOURCE), "operator-only target");
-        assert!(body.contains("work #3 · plan v1 ready"));
+        assert!(body.contains("job application #3 · needs action"));
         assert!(!body.contains("MODEL TEXT"), "source text never reaches WhatsApp");
 
         // Sunday with nothing pending: no message, the day is handled.
@@ -446,14 +416,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path();
         let cfg = NeedsYouConfig::default();
-        let plan = || Box::new(Fixed(vec![Entry::new(Pending::WorkPlan { item: 4, version: 2 })])) as Box<dyn Source>;
+        let plan = || Box::new(Fixed(vec![Entry::new(Pending::JobApplication { id: 4 })])) as Box<dyn Source>;
         let failing: Vec<Box<dyn Source>> = vec![Box::new(Broken), plan()];
         let healthy: Vec<Box<dyn Source>> = vec![plan()];
 
-        // 09:00: work.db is locked. Nothing is queued and the day stays open.
+        // 09:00: the reminder store is locked. Nothing is queued and the day stays open.
         let o = tick(ws, &cfg, None, &failing, &at("2026-11-12", "09:00")).await.unwrap();
-        assert_eq!(o, Outcome::Retrying(vec!["work items".into()]));
-        assert_eq!(tick(ws, &cfg, None, &failing, &at("2026-11-12", "09:59")).await.unwrap(), Outcome::Retrying(vec!["work items".into()]));
+        assert_eq!(o, Outcome::Retrying(vec!["reminders".into()]));
+        assert_eq!(tick(ws, &cfg, None, &failing, &at("2026-11-12", "09:59")).await.unwrap(), Outcome::Retrying(vec!["reminders".into()]));
         let wa = crate::whatsapp_queue::open(ws).await.unwrap();
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_queue").fetch_one(&wa).await.unwrap();
         assert_eq!(n, 0);
@@ -462,7 +432,7 @@ mod tests {
             panic!("expected the message once the source reads")
         };
         let body: String = sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_one(&wa).await.unwrap();
-        assert!(body.contains("work #4 · plan v2 ready") && !body.contains("Could not read"), "{body}");
+        assert!(body.contains("job application #4 · needs action") && !body.contains("Could not read"), "{body}");
 
         // The next day it stays unreadable: after the hour the message goes
         // out with the item. The window starts again each day.
@@ -473,7 +443,7 @@ mod tests {
         };
         let body: String =
             sqlx::query_scalar("SELECT body FROM outbound_queue WHERE id = ?1").bind(rows[0]).fetch_one(&wa).await.unwrap();
-        assert!(body.contains("work #4") && !body.contains("Could not read"), "{body}");
+        assert!(body.contains("job application #4") && !body.contains("Could not read"), "{body}");
         assert_eq!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "11:00")).await.unwrap(), Outcome::NotDue);
 
         let broken_only: Vec<Box<dyn Source>> = vec![Box::new(Broken)];
@@ -495,7 +465,7 @@ mod tests {
         for url in [Some(URL), Some(long_url.as_str()), None] {
             for n in [1, 60, 400] {
                 let mut l = list(n);
-                l.unreadable = vec!["work items".into(), "reminders".into()];
+                l.unreadable = vec!["reminders".into(), "reminders".into()];
                 let m = messages(&t, &l, url);
                 assert!(!m.is_empty());
                 assert!(m.len() <= MAX_MESSAGES);
@@ -529,7 +499,7 @@ mod tests {
         .await
         .unwrap();
         let many: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
-            (1..=400).map(|i| Entry::new(Pending::WorkStopped { item: i, stop: WorkStop::Failed })).collect(),
+            (1..=400).map(|i| Entry::new(Pending::JobApplication { id: i })).collect(),
         ))];
         let o = tick(ws, &cfg, Some(URL), &many, &at("2026-11-12", "09:05")).await.unwrap();
         assert_eq!(o, Outcome::Queued(vec![old]));

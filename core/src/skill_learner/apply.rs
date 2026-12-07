@@ -33,9 +33,6 @@
 //! operator, who decides it as before. A suggestion is decided once: a
 //! revision is a new suggestion.
 //!
-//! [`revert_on_failure`]: when a pipeline item fails, the learned changes
-//! applied in the 14 days before it that the failure is linked to are
-//! reverted (rule D10.3).
 
 use super::auto_edit::{self, Reviewers, Verdict};
 use super::auto::{self, TargetKind};
@@ -53,7 +50,6 @@ use std::time::Duration;
 /// A change to a target reverted less than this many days ago waits.
 pub const REVERT_HOLD_DAYS: i64 = 30;
 /// A failure reverts changes applied at most this many days before it.
-pub const FAILURE_WINDOW_DAYS: i64 = 14;
 /// The second review is given up after this long: the change waits.
 pub const REVIEW_LIMIT: Duration = Duration::from_secs(15 * 60);
 
@@ -247,10 +243,9 @@ async fn reviewed(
 ) -> Result<std::result::Result<(String, String, i64), String>> {
     let run = auto_edit::second_review(reviewers.primary, reviewers.fallback, prompt);
     let (who, answer, raw) = match tokio::time::timeout(REVIEW_LIMIT, run).await {
-        Ok(Ok(r)) => r,
+        Ok(r) => r,
         // Package S3: the review's session waited at the send gate: nothing
         // is recorded, the suggestion stays undecided.
-        Ok(Err(w)) => return Err(anyhow::Error::new(w)),
         Err(_) => ("-".to_string(), None, "the second review timed out".to_string()),
     };
     let verdict = answer.as_ref().map(|a| a.verdict);
@@ -418,7 +413,6 @@ pub async fn run(
         Ok(Decision::Applied(e)) => Some(format!("{what} #{id}: applied (change {e})")),
         Ok(Decision::Waits(w, _)) => Some(format!("{what} #{id}: waits for the operator ({})", w.text())),
         Ok(Decision::Later(why)) => Some(format!("{what} #{id}: not decided this run ({why})")),
-        Err(e) if crate::swarm::gate::waits(&e).is_some() => Some(format!("{what} #{id}: not decided this run ({e:#})")),
         Err(e) => Some(format!("{what} #{id}: failed: {e:#}")),
     };
     let skills: Vec<i64> = sqlx::query_scalar("SELECT id FROM suggestions WHERE status = 'pending' AND wait_reason IS NULL ORDER BY id")
@@ -429,105 +423,6 @@ pub async fn run(
         lines.extend(line("skill suggestion".into(), id, decide_skill(ws, pool, cfg, roots, id, reviewers).await));
     }
     lines
-}
-
-// ─── revert on failure (rule D10.3) ─────────────────────────────────────────
-
-/// A failed pipeline item, as the revert rule reads it.
-#[derive(Debug, Clone)]
-pub struct FailedItem<'a> {
-    /// `owner/name` of the run's repository.
-    pub repo: &'a str,
-    pub run_id: i64,
-    pub item_seq: i64,
-}
-
-/// The builder tasks of a failed item: (task id, session id).
-async fn builder_sessions(tasks: &SqlitePool, f: &FailedItem<'_>) -> Result<Vec<(String, Option<String>)>> {
-    Ok(sqlx::query_as(
-        "SELECT t.id, t.session_id FROM tasks t JOIN task_links l ON l.task_id = t.id
-          WHERE t.kind = 'work-build' AND t.origin = 'pipeline' AND t.origin_ref = ?1
-            AND l.rel = 'item' AND l.target = ?2",
-    )
-    .bind(format!("work:{}", f.run_id))
-    .bind(f.item_seq.to_string())
-    .fetch_all(tasks)
-    .await?)
-}
-
-/// The learned changes a failed item reverts: (edit id, the reason
-/// reference). A skill change applied within [`FAILURE_WINDOW_DAYS`]
-/// before now and used (C8 record, at least one distinct builder session or
-/// task of the item, after the change applied); a knowledge change of a
-/// profile of the item's repository applied within the window.
-pub async fn linked_changes(pool: &SqlitePool, builders: &[(String, Option<String>)]) -> Result<Vec<i64>> {
-    let since = (chrono::Utc::now() - chrono::Duration::days(FAILURE_WINDOW_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let mut out = Vec::new();
-    let skills: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, name, applied_at FROM auto_edits WHERE review_id IS NOT NULL AND target_kind = 'skill' AND reverted_at IS NULL AND accepted_at IS NULL
-           AND applied_at >= ?1 ORDER BY id",
-    )
-    .bind(&since)
-    .fetch_all(pool)
-    .await?;
-    for (id, name, applied_at) in skills {
-        let mut sessions = std::collections::HashSet::new();
-        for (task, session) in builders {
-            let n: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM skill_uses WHERE tree = 'personal' AND skill = ?1 AND source = 'hook' AND used_at >= ?2
-                   AND (task_id = ?3 OR (?4 IS NOT NULL AND session_id = ?4))",
-            )
-            .bind(&name)
-            .bind(&applied_at)
-            .bind(task)
-            .bind(session.as_deref())
-            .fetch_one(pool)
-            .await?;
-            if n > 0 {
-                sessions.insert(session.clone().unwrap_or_else(|| task.clone()));
-            }
-        }
-        if !sessions.is_empty() {
-            out.push(id);
-        }
-    }
-    Ok(out)
-}
-
-/// Revert the learned changes a failed item is linked to (rule D10.3),
-/// each through [`auto_edit::revert_as`] (restore, one commit in
-/// `.nucleus/`). Each change is reverted, and so reported, once: a later
-/// failure finds it reverted. A revert that cannot be done (the file
-/// changed by hand) is recorded on the row and reported once too.
-/// Returns one line per change.
-pub async fn revert_on_failure(ws: &Path, tasks: &SqlitePool, f: FailedItem<'_>) -> Result<Vec<String>> {
-    let path = ws.join(super::DB_PATH);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let pool = super::open(ws).await?;
-    let builders = builder_sessions(tasks, &f).await?;
-    let reference = format!("run {} item {}", f.run_id, f.item_seq);
-    let mut lines = Vec::new();
-    // Newest first (review C10-6): each revert then finds its own text.
-    let mut ids = linked_changes(&pool, &builders).await?;
-    ids.sort_unstable_by(|a, b| b.cmp(a));
-    for id in ids {
-        match auto_edit::revert_as(ws, &pool, id, auto_edit::RevertBy::Failure(reference.clone())).await {
-            Ok(_) => lines.push(format!("learned change {id} reverted after a failed item ({reference})")),
-            Err(e) => {
-                sqlx::query("UPDATE auto_edits SET revert_error = ?2, revert_ref = ?3 WHERE id = ?1 AND reverted_at IS NULL AND revert_error IS NULL")
-                    .bind(id)
-                    .bind(format!("{e:#}").chars().take(500).collect::<String>())
-                    .bind(&reference)
-                    .execute(&pool)
-                    .await?;
-                lines.push(format!("learned change {id} linked to a failed item could not be reverted: {e:#}"));
-            }
-        }
-    }
-    pool.close().await;
-    Ok(lines)
 }
 
 #[cfg(test)]

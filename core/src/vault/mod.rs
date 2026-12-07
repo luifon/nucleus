@@ -28,12 +28,13 @@
 
 pub mod access;
 pub mod check;
+mod conflict_name;
 pub mod exclude;
 pub mod fsx;
 pub mod index;
 pub mod note;
 pub mod scan;
-pub mod sync;
+pub mod stignore;
 
 /// Largest note the index, the check and the dashboard read. A larger
 /// Markdown file (an export or a pasted log synced into the vault) is

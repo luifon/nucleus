@@ -25,8 +25,6 @@ async fn main() -> Result<()> {
     // Dev REPL — full literals on purpose (Default is gone per ADR-020;
     // real call sites go through session_profile).
     let mut session = Session::spawn(SpawnOptions {
-        placed_by_primary: false,
-            local_review: None,
         recorded_choice: false,
         runner_sandbox: None,
         code_writes: false,

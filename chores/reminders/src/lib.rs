@@ -18,7 +18,6 @@
 pub mod needs_you;
 pub mod store;
 
-
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand};
@@ -211,20 +210,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::History { days, channel, reminder } => {
             history(&workspace_root, days, channel.as_deref(), reminder).await
         }
-        Cmd::Due => {
-            let r = due(&settings, &workspace_root).await;
-            // ADR-049 S2: the self-check's evidence that the tick runs.
-            if r.is_ok() {
-                nucleus_core::swarm::beat::record(&workspace_root, nucleus_core::swarm::beat::Beat::RemindersTick);
-            }
-            r
-        }
+        Cmd::Due => due(&settings, &workspace_root).await,
     }
-}
-
-fn schedule_permit(workspace_root: &Path) -> Result<nucleus_core::swarm::gate::Permit> {
-    use nucleus_core::swarm::gate::{act, Action, ActionKind};
-    act(workspace_root, &Action { kind: ActionKind::ReminderSchedule, max: Duration::from_secs(10) })
 }
 
 async fn open_pool(workspace_root: &Path) -> Result<sqlx::SqlitePool> {
@@ -349,7 +336,6 @@ async fn add(settings: &Settings, workspace_root: &Path, req: AddRequest) -> Res
         }
     };
 
-    let _permit = schedule_permit(workspace_root)?;
     let id = store::insert_with_channels(
         &pool,
         title.filter(|t| !t.trim().is_empty()),
@@ -403,7 +389,6 @@ async fn set_command(workspace_root: &Path, id: i64, kind: CommandKind, command:
         bail!("reminder #{id} is cancelled");
     }
     let cmd = Some(command).filter(|c| !c.trim().is_empty());
-    let _permit = schedule_permit(workspace_root)?;
     let updated = match kind {
         CommandKind::Condition => store::set_condition_cmd(&pool, id, cmd).await?,
         CommandKind::Fallback => store::set_fallback_cmd(&pool, id, cmd).await?,
@@ -556,7 +541,6 @@ async fn show(workspace_root: &Path, id: i64) -> Result<()> {
 async fn set_title(workspace_root: &Path, id: i64, title: &str) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
     let stored = if title.trim().is_empty() { None } else { Some(title) };
-    let _permit = schedule_permit(workspace_root)?;
     let rows = store::set_title(&pool, id, stored).await?;
     if rows == 0 {
         bail!("#{} not found", id);
@@ -570,7 +554,6 @@ async fn set_title(workspace_root: &Path, id: i64, title: &str) -> Result<()> {
 
 async fn cancel(workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
-    let _permit = schedule_permit(workspace_root)?;
     let cancelled = store::cancel(&pool, id).await?;
     if cancelled {
         tracing::info!(id = id, "cancelled reminder");
@@ -587,7 +570,6 @@ async fn pause(workspace_root: &Path, id: i64, until: Option<&str>) -> Result<()
         Some(u) => Some(store::parse_at(u)?.with_timezone(&Utc)),
         None => None,
     };
-    let _permit = schedule_permit(workspace_root)?;
     let ok = store::pause(&pool, id, until_utc).await?;
     if !ok {
         bail!("#{} not found (or not active/pending)", id);
@@ -605,7 +587,6 @@ async fn pause(workspace_root: &Path, id: i64, until: Option<&str>) -> Result<()
 
 async fn resume(workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
-    let _permit = schedule_permit(workspace_root)?;
     let ok = store::resume(&pool, id).await?;
     if !ok {
         bail!("#{} not found or not paused", id);
@@ -691,17 +672,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     if !work.is_empty() {
         tracing::info!(count = work.len(), "delivering due reminders");
     }
-    // Review S2-01r: the reminders tick is a control tick: its permit is
-    // checked before each reminder, and the tick ends when it does not
-    // cover one more (the reminders stay due).
-    let tick = match nucleus_core::swarm::gate::control_permit(workspace_root) {
-        Ok(p) => p,
-        Err(why) => {
-            tracing::info!("reminders tick: no control permit: {}", why.text());
-            return Ok(());
-        }
-    };
-
     let mention = settings
         .discord
         .allowed_user_ids
@@ -709,10 +679,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         .map(|id| format!("<@{}> ", id))
         .unwrap_or_default();
 
-    // Each reminder (its condition, its channel sends, its skill-fire, its
-    // fallback) is one unit (ADR-049 S6); each send takes its own permit
-    // too (package S3).
-    for (reminder, channels) in tick.units(work, "reminders tick") {
+    for (reminder, channels) in work {
         if channels.is_empty() {
             if let Err(err) = store::advance_after_fire(&pool, reminder.id).await {
                 tracing::warn!(id = reminder.id, %err, "closing completed reminder occurrence failed");
@@ -742,22 +709,14 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
             // tick costs a whole day's fire — that is how a 2026-08-24 daily
             // nudge went missing. A watcher is a cheap subprocess; running it
             // twice is far cheaper than losing the delivery.
-            let mut eval = run_condition(workspace_root, reminder.id, &cmd, timeout_secs).await;
-            // Package S3: the condition waited at the send gate; the
-            // reminder is not evaluated this tick (not a broken watcher).
-            if eval.as_ref().err().is_some_and(condition_waits) {
-                continue;
-            }
+            let mut eval = eval_condition(workspace_root, &cmd, timeout_secs).await;
             if let Err(e) = &eval {
                 tracing::warn!(
                     id = reminder.id,
                     err = %format!("{e:#}"),
                     "condition watcher failed; retrying once"
                 );
-                eval = run_condition(workspace_root, reminder.id, &cmd, timeout_secs).await;
-                if eval.as_ref().err().is_some_and(condition_waits) {
-                    continue;
-                }
+                eval = eval_condition(workspace_root, &cmd, timeout_secs).await;
             }
             match eval {
                 Ok(eval) => {
@@ -955,15 +914,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         // failed channel delivery is not a successful fire
                         // for that channel, even if the underlying session
                         // produced a reply.
-                        // Package S3: the forward waited at the send gate; the
-                        // channel stays pending, no attempt counted.
-                        if let Err(e) = &forward {
-                            if nucleus_core::swarm::gate::waits(e).is_some() {
-                                tracing::info!(id = reminder.id, channel = %ch.channel, "skill-fire forward waits at the send gate");
-                                store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
-                                continue;
-                            }
-                        }
                         let (recorded_msg_id, forward_err) = match forward {
                             Ok(fw_msg) => (format!("{}|fwd:{}", msg_id, fw_msg), None),
                             Err(e) => {
@@ -1017,12 +967,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                 // Package S3: the session's start or prompt waited at the send
                 // gate. Not a failure: no streak, no alert, no fallback; every
                 // channel stays pending with no attempt counted.
-                Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
-                    tracing::info!(id = reminder.id, wait = %format!("{e:#}"), "skill-fire waits at the send gate");
-                    for ch in &channels {
-                        store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
-                    }
-                }
                 Err(e) => {
                     // {:#} keeps the whole anyhow chain — persisting only
                     // the outer context ("fire session for reminder #N")
@@ -1064,22 +1008,10 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                     // so a dead session should cost the polish, not the
                     // message (2026-08-28: a day of scheduled reports was lost while
                     // the data script kept working).
-                    'give_up: {
+                    {
                     let giving_up = standing || channels.iter().any(|c| alert_on_this_attempt(c.attempts));
                     let fallback = if giving_up {
-                        // S3 fix round, L-2: a fallback that waits at the send
-                        // gate is no bare alert: every channel stays pending
-                        // with no attempt counted, and no alert is recorded.
-                        let f = match run_fallback_with_permit(workspace_root, reminder.id, reminder.fallback_cmd.as_deref()).await {
-                            Ok(f) => f,
-                            Err(e) => {
-                                tracing::info!(id = reminder.id, wait = %format!("{e:#}"), "the fallback waits at the send gate");
-                                for ch in &channels {
-                                    store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
-                                }
-                                break 'give_up;
-                            }
-                        };
+                        let f = run_fallback(workspace_root, reminder.fallback_cmd.as_deref()).await;
                         match &f {
                             Some(c) => tracing::info!(
                                 id = reminder.id,
@@ -1151,10 +1083,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                             .await;
                             // L-2: an alert that waited is not sent: no attempt,
                             // no cooldown.
-                            if sent.as_ref().err().is_some_and(|e| nucleus_core::swarm::gate::waits(e).is_some()) {
-                                store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
-                                continue;
-                            }
                             // Fallback content is the reminder's content, so
                             // the operator was asked; file its series.
                             if fallback.is_some() && sent.is_ok() {
@@ -1223,10 +1151,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         );
                     }
                     // Package S3: waited at the send gate; pending, no attempt.
-                    Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
-                        tracing::info!(id = reminder.id, channel = %ch.channel, "deliver waits at the send gate");
-                        store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
-                    }
                     Err(e) => {
                         let err = format!("{e:#}");
                         store::record_channel_fire(
@@ -1262,10 +1186,6 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     // ADR-051 recurring series, after delivery so a slow ledger never
     // delays a reminder. Ledger errors are logged; pending filings stay in
     // reminders.db and are retried on the next tick.
-    if let Err(why) = tick.covers_unit() {
-        tracing::info!("reminders tick: recurring series wait: {}", why.text());
-        return Ok(());
-    }
     file_pending_series(&pool, workspace_root).await;
     if let Err(e) = materialize_series(workspace_root, Utc::now()).await {
         tracing::warn!(err = %format!("{e:#}"), "recurring series pass failed");
@@ -2055,47 +1975,13 @@ fn reminder_shell(cmd: &str, workspace_root: &Path) -> tokio::process::Command {
     c
 }
 
-/// The permit of a reminder command (S3-06): its own limit as maximum, a
-/// long act (keyed by the reminder) when that is above `[swarm] act_max`.
-fn command_permit(ws: &Path, max: Duration, key: &str) -> Result<nucleus_core::swarm::gate::Permit> {
-    use nucleus_core::swarm::gate::{act, act_long, Action, ActionKind};
-    let act_max = nucleus_core::swarm::role::Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.act_max).unwrap_or(Duration::from_secs(40));
-    let a = Action { kind: ActionKind::ReminderCommand, max };
-    if max > act_max {
-        act_long(ws, &a, key)
-    } else {
-        act(ws, &a)
-    }
-}
-
 /// A reminder command's output, its whole process group ended at its limit
 /// (S3-06): a child cannot outlive it.
 async fn command_output(cmd: &str, workspace_root: &Path, limit_secs: u64) -> Result<std::process::Output> {
-    let contain = nucleus_core::swarm::role::Local::load(workspace_root)?.cfg.enabled;
-    match nucleus_core::work::tools::output_with_containment(reminder_shell(cmd, workspace_root), Duration::from_secs(limit_secs), "the reminder's command", contain).await {
-        Err(e) if e.downcast_ref::<nucleus_core::work::tools::NotCompleted>().is_some() => Err(anyhow!("timed out after {limit_secs}s")),
+    match nucleus_core::command_output::output_in_group(reminder_shell(cmd, workspace_root), Duration::from_secs(limit_secs), "the reminder's command").await {
+        Err(e) if e.downcast_ref::<nucleus_core::command_output::NotCompleted>().is_some() => Err(anyhow!("timed out after {limit_secs}s")),
         other => other.context("spawn failed"),
     }
-}
-
-fn condition_waits(err: &anyhow::Error) -> bool {
-    nucleus_core::swarm::gate::waits(err).is_some()
-}
-
-async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: u64) -> Result<CondEval> {
-    // S3 fix round, S3-06: a condition is a shell command that
-    // can do anything: an act whose maximum is its own time limit (a long
-    // act above act_max), inside the tick's control permit.
-    let _permit = command_permit(workspace_root, Duration::from_secs(timeout_secs), &format!("reminder-{id}-condition"))?;
-    eval_condition(workspace_root, cmd, timeout_secs).await
-}
-
-async fn run_fallback_with_permit(workspace_root: &Path, id: i64, cmd: Option<&str>) -> Result<Option<String>> {
-    let Some(c) = cmd else { return Ok(None) };
-    // S3-06: an act with the fallback's limit as maximum; a refusal is the
-    // error (the caller withdraws the attempt, L-2).
-    let _permit = command_permit(workspace_root, Duration::from_secs(FALLBACK_TIMEOUT_SECS), &format!("reminder-{id}-fallback"))?;
-    Ok(run_fallback(workspace_root, Some(c)).await)
 }
 
 /// Run a condition watcher command (sh -c, hard timeout). Exit 0 = truthy.
@@ -2833,8 +2719,8 @@ mod command_cli_tests {
             Some("run"), Some(("true", "while-true")), None, Some("echo fallback"),
         ).await.unwrap();
         let reminder = store::get(&pool, id).await.unwrap().unwrap();
-        assert!(run_condition(root, id, reminder.condition_cmd.as_deref().unwrap(), 5).await.unwrap().truthy);
-        assert_eq!(run_fallback_with_permit(root, id, reminder.fallback_cmd.as_deref()).await.unwrap().as_deref(), Some("fallback"));
+        assert!(eval_condition(root, reminder.condition_cmd.as_deref().unwrap(), 5).await.unwrap().truthy);
+        assert_eq!(run_fallback(root, reminder.fallback_cmd.as_deref()).await.as_deref(), Some("fallback"));
     }
 }
 
@@ -2863,61 +2749,10 @@ pub fn command_tree() -> clap::Command {
     <Cli as clap::CommandFactory>::command()
 }
 
-/// ADR-049 S6: a reminders tick whose control permit ends between two
-/// reminders stops before the second (the second stays due).
-#[cfg(test)]
-mod unit_permit_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_tick_whose_permit_ends_stops_before_its_next_reminder() {
-        use nucleus_core::swarm::{gate::unit_hook, test_support};
-        let _serial = unit_hook::serial();
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("memory")).unwrap();
-        let pool = open_pool(d.path()).await.unwrap();
-        let due_at = Utc::now() - chrono::Duration::minutes(1);
-        for t in ["first", "second"] {
-            store::insert_with_channels(&pool, Some(t), "body", "", true, due_at, &["whatsapp-dm".to_string()], "user", None, None, None, None).await.unwrap();
-        }
-        let work = store::due_with_channels(&pool, Utc::now()).await.unwrap();
-        assert!(work.len() >= 2);
-        test_support::set_gate(d.path(), test_support::PRIMARY, "");
-        let tick = nucleus_core::swarm::gate::control_permit(d.path()).unwrap();
-        unit_hook::set(d.path(), |ws, n| {
-            if n == 1 {
-                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
-            }
-        });
-        let delivered: Vec<i64> = tick.units(work, "reminders tick").map(|(r, _)| r.id).collect();
-        unit_hook::clear();
-        assert_eq!(delivered.len(), 1, "the second reminder waits for the next tick");
-    }
-}
-
 /// ADR-049 S3 fix round, S3-06: a reminder command is an act with its own
 /// limit as maximum, in its own process group ended at the limit.
 #[cfg(test)]
 mod command_act_tests {
     use super::*;
 
-    /// A command whose child ignores the end of its parent does not finish
-    /// after the limit; on a worker the command does not get a permit.
-    #[tokio::test]
-    async fn a_command_ends_with_its_children_and_needs_a_permit() {
-        use nucleus_core::swarm::test_support::{self, Gate};
-        let d = tempfile::tempdir().unwrap();
-        let late = d.path().join("late");
-        let cmd = format!("(trap '' HUP TERM; sleep 2; touch {}) & wait", late.display());
-        let e = command_output(&cmd, d.path(), 1).await.unwrap_err();
-        assert!(format!("{e:#}").contains("timed out after 1s"), "{e:#}");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(!late.exists(), "the child did not finish the command");
-        // The permit: the command's limit; a worker gets none.
-        test_support::set_gate(d.path(), test_support::PRIMARY, "");
-        assert_eq!(command_permit(d.path(), Duration::from_secs(15), "reminder-1-condition").unwrap().max(), Duration::from_secs(15));
-        test_support::set_gate(d.path(), Gate::NotPrimary, "");
-        let e = command_permit(d.path(), Duration::from_secs(15), "reminder-1-condition").unwrap_err();
-        assert!(nucleus_core::swarm::gate::waits(&e).is_some());
-    }
 }

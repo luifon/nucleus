@@ -35,7 +35,7 @@ fn nucleus(agent: Option<&str>, worker: Option<&str>, session: Option<&str>) -> 
         scope: None,
         worker: worker.map(str::to_string),
         session_id: session.map(str::to_string),
-        node: None, forwarded: None })
+            })
 }
 
 fn skill_call(name: &str, session: Option<&str>) -> HookFields {

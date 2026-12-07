@@ -9,7 +9,6 @@ use nucleus_core::{
     attention,
     claude_session::nucleus_tz,
     home,
-    swarm::{forward, role},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,82 +51,6 @@ struct FileAttention {
     planned_at: Option<String>,
     due_at: Option<String>,
     urgent: bool,
-}
-
-type ForwardResult = Result<forward::Outcome, forward::ForwardError>;
-type ForwardFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ForwardResult> + Send>>;
-
-#[derive(Clone)]
-struct LedgerForwarder(fn(PathBuf, forward::Command, Vec<String>, String) -> ForwardFuture);
-
-impl Default for LedgerForwarder {
-    fn default() -> Self {
-        Self(|workspace, command, args, stdin| {
-            Box::pin(async move {
-                // Each HTTP attempt has its own forwarding ID. The primary's
-                // filing receipt compares retries using the form's request ID.
-                let id = uuid::Uuid::new_v4().simple().to_string();
-                forward::send_typed(&workspace, &id, command, &args, Some(stdin))
-                    .await
-                    .map(|answer| answer.outcome)
-            })
-        })
-    }
-}
-
-impl LedgerForwarder {
-    async fn write(
-        &self,
-        workspace: &std::path::Path,
-        command: forward::Command,
-        args: Vec<String>,
-        fields: &impl Serialize,
-    ) -> ApiResult<attention::Item> {
-        let stdin = serde_json::to_string(fields).map_err(|error| unavailable(error.into()))?;
-        let outcome = (self.0)(workspace.to_owned(), command, args, stdin)
-            .await
-            .map_err(|error| {
-                tracing::warn!("Home attention forwarding failed: {error}");
-                let message = match error {
-                    forward::ForwardError::UnknownCaller(_)
-                    | forward::ForwardError::NotForwardable { .. }
-                    | forward::ForwardError::Chained => {
-                        "This dashboard process cannot forward attention writes. Open Home on the primary."
-                    }
-                    forward::ForwardError::InProgress(_)
-                    | forward::ForwardError::OutcomeUnknown { .. } => {
-                        "The primary may have saved this change. Check the ledger on the primary before retrying."
-                    }
-                    _ => "Could not reach the primary to save this change. Try again when the primary is available.",
-                };
-                HomeError(StatusCode::SERVICE_UNAVAILABLE, message.into())
-            })?;
-        if outcome.code == 0 && !outcome.cut {
-            return serde_json::from_str(&outcome.stdout)
-                .map(Json)
-                .map_err(|error| unavailable(error.into()));
-        }
-        for message in [
-            attention::Conflict.to_string(),
-            attention::FilingConflict.to_string(),
-        ] {
-            if outcome
-                .stderr
-                .lines()
-                .any(|line| line.trim().strip_prefix("Error: ") == Some(message.as_str()))
-            {
-                return Err(HomeError(StatusCode::CONFLICT, message));
-            }
-        }
-        tracing::warn!(
-            "Home attention write rejected by primary: {}",
-            outcome.stderr.trim()
-        );
-        Err(HomeError(
-            StatusCode::BAD_GATEWAY,
-            "Could not confirm the change on the primary. Check the ledger on the primary before retrying.".into(),
-        ))
-    }
 }
 
 type ApiResult<T> = Result<Json<T>, HomeError>;
@@ -214,19 +137,11 @@ pub fn mounted(state: Arc<HomeState>, gate: Arc<OperatorGate>) -> Router {
 }
 
 pub fn router(state: Arc<HomeState>, gate: Arc<OperatorGate>) -> Router {
-    router_with_forwarder(state, gate, LedgerForwarder::default())
-}
-
-fn router_with_forwarder(
-    state: Arc<HomeState>,
-    gate: Arc<OperatorGate>,
-    forwarder: LedgerForwarder,
-) -> Router {
     Routes::new(PREFIX, gate)
         .read(Method::Get, "/layout", layout)
         .read(Method::Get, "/attention", queue)
-        .forwarded_act(Method::Post, "/attention", file)
-        .forwarded_act(Method::Post, "/attention/{id}", edit)
+        .act(Method::Post, "/attention", file)
+        .act(Method::Post, "/attention/{id}", edit)
         .read(Method::Get, "/attention/{id}/history", history)
         .read(Method::Get, "/calendar", calendar)
         .read(Method::Get, "/study", study)
@@ -236,7 +151,6 @@ fn router_with_forwarder(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
-        .layer(Extension(forwarder))
         .with_state(state)
 }
 
@@ -279,7 +193,6 @@ async fn queue(
 
 async fn file(
     State(state): State<Arc<HomeState>>,
-    Extension(forwarder): Extension<LedgerForwarder>,
     headers: HeaderMap,
     Json(fields): Json<FileAttention>,
 ) -> ApiResult<attention::Item> {
@@ -296,16 +209,6 @@ async fn file(
         due_at: fields.due_at,
         urgent: Some(fields.urgent),
     };
-    if role::shared_writes(&state.workspace).is_err() {
-        return forwarder
-            .write(
-                &state.workspace,
-                forward::Command::AttentionAdd,
-                vec![],
-                &input,
-            )
-            .await;
-    }
     Ok(Json(
         attention::add(&state.ledger().await?, input)
             .await
@@ -315,7 +218,6 @@ async fn file(
 
 async fn edit(
     State(state): State<Arc<HomeState>>,
-    Extension(forwarder): Extension<LedgerForwarder>,
     Path(id): Path<String>,
     headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
@@ -325,16 +227,6 @@ async fn edit(
     let Json(fields) = payload.map_err(|error| HomeError(error.status(), error.body_text()))?;
     let input = attention::Edit::parse(&fields)
         .map_err(|error| HomeError(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
-    if role::shared_writes(&state.workspace).is_err() {
-        return forwarder
-            .write(
-                &state.workspace,
-                forward::Command::AttentionEdit,
-                vec!["--from-dashboard".into(), "--".into(), id],
-                &fields,
-            )
-            .await;
-    }
     Ok(Json(
         attention::edit(&state.ledger().await?, &id, input, &fields, "dashboard")
             .await

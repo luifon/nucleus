@@ -33,7 +33,6 @@ use std::time::Duration;
 const POLL: Duration = Duration::from_secs(1);
 /// F-L: how often a running supervisor renews the swarm's jobs beat (well
 /// inside `[swarm] jobs_within`, default 3 minutes).
-const BEAT_EVERY: Duration = Duration::from_secs(20);
 
 /// Review M2: how young the running supervisor's progress mark must be for
 /// another instance to write the jobs beat for it. Its loop writes the mark
@@ -68,15 +67,15 @@ impl Supervised {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Progress {
     boot_id: String,
-    /// The sleep-counting clock (`swarm_proto::clock::boot_now`) in ms.
+    /// The sleep-counting clock (`crate::clock::boot_now`) in ms.
     boot_ms: u64,
     pid: u32,
 }
 
 /// Write the progress mark: this boot, the sleep-counting clock now.
 pub fn mark_progress(l: &Layout) {
-    let Some(boot_id) = swarm_proto::clock::boot_id() else { return };
-    let p = Progress { boot_id, boot_ms: swarm_proto::clock::boot_now().as_millis() as u64, pid: std::process::id() };
+    let Some(boot_id) = crate::clock::boot_id() else { return };
+    let p = Progress { boot_id, boot_ms: crate::clock::boot_now().as_millis() as u64, pid: std::process::id() };
     if let Err(e) = store::write_json(&l.supervisor_progress(), &p) {
         eprintln!("the window supervisor's progress mark was not written: {e:#}");
     }
@@ -90,10 +89,10 @@ pub fn progress_age(l: &Layout) -> std::result::Result<Duration, String> {
         Ok(None) => return Err("it has written no progress mark".into()),
         Err(e) => return Err(format!("its progress mark cannot be read ({e:#})")),
     };
-    if swarm_proto::clock::boot_id().as_deref() != Some(p.boot_id.as_str()) {
+    if crate::clock::boot_id().as_deref() != Some(p.boot_id.as_str()) {
         return Err("its progress mark is from another boot".into());
     }
-    let age = swarm_proto::clock::boot_now().saturating_sub(Duration::from_millis(p.boot_ms));
+    let age = crate::clock::boot_now().saturating_sub(Duration::from_millis(p.boot_ms));
     if age > PROGRESS_FRESH {
         return Err(format!("its last progress mark is {} s old", age.as_secs()));
     }
@@ -268,20 +267,8 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
     };
     let mut running = Some(_running);
     let mut recovery_alerted: Option<String> = None;
-    let mut beat_at: Option<std::time::Instant> = None;
     loop {
-        // F-L: the swarm's "own jobs" evidence while this supervisor runs:
-        // during a check window it runs for the whole window and the minute
-        // job cannot start again, so its end alone would leave the beat
-        // stale and take the node out of the list for every upgrade. Written
-        // each round while this process holds the supervisor lock; a dead
-        // supervisor writes nothing.
-        // Review M2: the progress mark, each round, from this loop.
         mark_progress(l);
-        if beat_at.is_none_or(|t: std::time::Instant| t.elapsed() >= BEAT_EVERY) {
-            nucleus_core::swarm::beat::record(&l.root, nucleus_core::swarm::beat::Beat::Generations);
-            beat_at = Some(std::time::Instant::now());
-        }
         let now = chrono::Utc::now().timestamp();
         let lock = store::FileLock::acquire(&l.lock_path())?;
 

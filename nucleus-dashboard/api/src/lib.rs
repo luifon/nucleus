@@ -11,7 +11,6 @@
 
 mod handlers;
 /// ADR-049 S11: chat.db's write function for a returning node's records.
-pub use handlers::chat::ChatChangeApplier;
 pub mod route_policy;
 
 /// chat.db and its migrations (ADR-043).
@@ -116,8 +115,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     // dashboard ruling on state-changing routes) or returns secret material.
     let operator_gate = Arc::new(
         handlers::operator_gate::OperatorGate::new(settings.operator_auth.clone())
-            .with_workspace(workspace_root.clone())
-            .with_dashboards(&settings.nodes.peers),
+            .with_workspace(workspace_root.clone()),
     );
 
     let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
@@ -125,7 +123,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         gate: operator_gate.clone(),
         unlock_minutes: settings.operator_auth.unlock_minutes,
     })));
-    app = app.nest(handlers::swarm::PREFIX, handlers::swarm::router(workspace_root.clone(), settings.operator_auth.totp_secret_file.clone(), operator_gate.clone()));
 
     if let Some(pool) = news_pool.clone() {
         let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
@@ -290,26 +287,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     });
     app = app.nest(handlers::tasks::PREFIX, handlers::tasks::router(tasks_state));
 
-    // Work (ADR-036) — the issue pipeline's items. work.db and tasks.db
-    // are read per request and tolerated missing. Text typed on an item page
-    // is read by the same one-shot interpreter as the operator's WhatsApp
-    // messages while the item waits for him.
-    let work_state = Arc::new(handlers::work::WorkState {
-        workspace_root: workspace_root.clone(),
-        work: settings.work.clone(),
-        tasks: settings.tasks.clone(),
-        public_url: settings.public_urls.nucleus.clone(),
-        interpreter: Arc::new(nucleus_core::work::decide::SessionInterpreter {
-            workspace_root: workspace_root.clone(),
-            claude: settings.claude.clone(),
-        }),
-        intake_interpreter: Arc::new(nucleus_core::intake::model::SessionInterpreter {
-            workspace_root: workspace_root.clone(),
-            claude: settings.claude.clone(),
-        }),
-        gate: operator_gate.clone(),
-    });
-    app = app.nest(handlers::work::PREFIX, handlers::work::router(work_state));
 
     // What needs you (ADR-046) — the code-built list of what waits on the
     // operator, from every source's store. Read-only; always mounted (a
@@ -409,7 +386,7 @@ async fn run_logins(socket: PathBuf) -> Result<()> {
 /// The routes of the logins dashboard, the dashboard of its own OS user
 /// (ADR-045 Part 7): the health route, the broker routes behind the ADR-040
 /// §6 gate and its own TOTP secret, and the page. No other surface is
-/// mounted: no chat session, no work interpreter, no database of a
+/// mounted: no chat session or database of a
 /// workspace. A failed unlock gets no immediate alert here (this user
 /// cannot write the workspace's databases); the workspace's minute tick
 /// opens the item and sends the alert. A code lockout queues no notice for
@@ -438,18 +415,10 @@ fn logins_router(
 fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
     route_policy::Routes::new("/api", gate.clone())
         .open(route_policy::Method::Get, "/health", "the process answers; no content", health)
-        .open(route_policy::Method::Get, "/swarm-push-worker.js", "static notification worker code; no instance data", push_worker)
-        .open(route_policy::Method::Get, "/swarm.webmanifest", "static web app manifest; no instance data", push_manifest)
-        .read(route_policy::Method::Get, "/role", node_role)
         .finish()
         .with_state(gate)
 }
 
-async fn node_role(
-    axum::extract::State(gate): axum::extract::State<Arc<handlers::operator_gate::OperatorGate>>,
-) -> Json<handlers::operator_gate::NodeRoleView> {
-    Json(gate.node_role())
-}
 
 /// The page: `/assets` and the SPA fallback (index.html for every path that
 /// is not an API path, a JSON 404 for an unknown API path).
@@ -570,12 +539,7 @@ async fn init_chat(
     // fired, and dashboard.db's sole chat is already present in chat.db.
     let chat_db = workspace_root.join(CHAT_DB_PATH);
     let pool = open_chat_store(&workspace_root).await?;
-    let pool = if settings.swarm.enabled {
-        pool.close().await;
-        None
-    } else {
-        Some(pool)
-    };
+    let pool = Some(pool);
 
     let persona = nucleus_core::config::resolve_persona(&settings.identity, "chat", None)
         .context("resolving chat persona")?;
@@ -695,7 +659,7 @@ mod logins_tests {
         assert_eq!(get("/api/health").await.0, axum::http::StatusCode::OK);
         let (status, body) = get("/logins?step=x").await;
         assert_eq!((status, body.as_str()), (axum::http::StatusCode::OK, "<!doctype html>logins"));
-        for path in ["/chat/api/sessions", "/work/api/items", "/vault/api/recent", "/needs-you/api/list", "/skills/api/list"] {
+        for path in ["/chat/api/sessions", "/vault/api/recent", "/needs-you/api/list", "/skills/api/list"] {
             let (status, body) = get(path).await;
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
             assert!(body.contains("no such API route"), "{path}: {body}");
@@ -719,12 +683,4 @@ mod logins_tests {
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("not_through_proxy"), "{body}");
     }
-}
-
-async fn push_worker()->impl IntoResponse {
-    ([(axum::http::header::CONTENT_TYPE,"application/javascript"),(axum::http::header::CACHE_CONTROL,"no-cache"),(axum::http::HeaderName::from_static("service-worker-allowed"),"/")],include_str!("../../web/public/swarm-push-worker.js"))
-}
-
-async fn push_manifest()->impl IntoResponse {
-    ([(axum::http::header::CONTENT_TYPE,"application/manifest+json")],r##"{"name":"Nucleus","short_name":"Nucleus","start_url":"/","scope":"/","display":"standalone","theme_color":"#0a0a0a","background_color":"#0a0a0a"}"##)
 }

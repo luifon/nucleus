@@ -162,10 +162,6 @@ pub async fn run(env: &Env<'_>, limit: u32, dry_run: bool, backend: &dyn Backend
         }
         // ADR-049 S6: each promotion (a review session and its suggestion)
         // runs only while this node holds a control permit.
-        if !nucleus_core::swarm::gate::unit_continues(env.ws, "skill-gap-learner") {
-            report.remaining = ready.len() - i;
-            break;
-        }
         // An error part-way keeps the report: the suggestions filed before
         // it are stored and still counted.
         let stop = match promote_one(env, c, backend, &mut report).await {
@@ -238,7 +234,7 @@ async fn promote_one(env: &Env<'_>, c: &Candidate, backend: &dyn Backend, report
         }
         Err(e @ ReviewError::Infra(_)) => {
             let msg = e.to_string();
-            ledger::finish_run(env.pool, run_id, if e.waits() { "waited" } else { "failed" }, None, 0, 0, Some(&msg)).await?;
+            ledger::finish_run(env.pool, run_id, "failed", None, 0, 0, Some(&msg)).await?;
             Ok(Step::Stop(msg))
         }
     }

@@ -1,14 +1,10 @@
-//! Rust-side writers for the WhatsApp bot's queue tables (ADR-020 / ADR-033 /
-//! ADR-036).
+//! Rust-side writers for the WhatsApp bot's queue tables (ADR-020 and ADR-033).
 //!
 //! `memory/whatsapp.db` is owned by the TypeScript bot. The one sanctioned
 //! cross-process write is a queue table the bot drains (ADR-020 §5). Two such
 //! tables exist:
 //!
-//! - `outbound_queue` — a message the bot sends to a WhatsApp chat (reminders,
-//!   task results, issue-pipeline notices). The bot routes operator messages
-//!   for pipeline items to its own `work_inbound` table, which Rust only
-//!   reads (ADR-036).
+//! - `outbound_queue` — a message the bot sends to a WhatsApp chat (reminders, task results).
 //! - `session_inbox` — a message from another Nucleus process that the bot
 //!   types into one of its own chat sessions as context (task results,
 //!   `session-send --to whatsapp-dm`). The row carries the sender and the
@@ -115,19 +111,10 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     .await?;
     // ADR-036: LIDs the bot verified as the operator through the live LID
     // mapping, with when. The bot writes it; Rust reads it (task chats).
-    // Must match messaging/whatsapp/src/work.ts.
+    // Must match messaging/whatsapp/src/operator_dm.ts.
     sqlx::query("CREATE TABLE IF NOT EXISTS operator_lid_verified (digits TEXT PRIMARY KEY, verified_at TEXT NOT NULL)")
         .execute(&pool)
         .await?;
-    rename_legacy_work_tables(&pool).await?;
-    // ADR-036: the DM chat session's list of waiting work decisions. One
-    // row; Rust writes it, the bot reads it. Must match
-    // messaging/whatsapp/src/work.ts.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS work_chat_block (id INTEGER PRIMARY KEY CHECK (id = 1), block TEXT NOT NULL, updated_at TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS whatsapp_pending_inbound (
         chat_id TEXT NOT NULL, wa_msg_id TEXT NOT NULL, envelope BLOB NOT NULL,
         PRIMARY KEY (chat_id, wa_msg_id))").execute(&pool).await?;
@@ -372,269 +359,6 @@ pub async fn enqueue_texts_once(
     Ok(ids)
 }
 
-// ── issue pipeline (ADR-036) ─────────────────────────────────────────────
-//
-// Operator messages the bot routes to a pipeline item land in the bot's
-// `work_inbound` table; Rust only reads it.
-
-/// The work tables' names before the ADR-036 rename (the feature was called
-/// intake), and their names now. Must match `LEGACY_TABLES` in
-/// messaging/whatsapp/src/work.ts.
-pub const LEGACY_WORK_TABLES: [(&str, &str); 2] = [("intake_inbound", "work_inbound"), ("intake_chat_block", "work_chat_block")];
-
-/// Rename each legacy work table once, in one `BEGIN IMMEDIATE` transaction
-/// that checks again inside it, so the bot and Rust opening the database at
-/// the same time rename it once. The old unique index of the inbound table
-/// is dropped; the bot creates it again under the new name.
-async fn rename_legacy_work_tables(pool: &SqlitePool) -> Result<()> {
-    let mut pending = false;
-    for (old, new) in LEGACY_WORK_TABLES {
-        pending |= table_exists(pool, old).await? && !table_exists(pool, new).await?;
-    }
-    if !pending {
-        return Ok(());
-    }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    for (old, new) in LEGACY_WORK_TABLES {
-        let count = |name: &'static str| {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1").bind(name)
-        };
-        let has_old = count(old).fetch_one(&mut *tx).await? > 0;
-        let has_new = count(new).fetch_one(&mut *tx).await? > 0;
-        if has_old && !has_new {
-            sqlx::query(&format!("ALTER TABLE {old} RENAME TO {new}")).execute(&mut *tx).await?;
-        }
-    }
-    sqlx::query("DROP INDEX IF EXISTS idx_intake_inbound_msg").execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1")
-        .bind(table)
-        .fetch_one(pool)
-        .await?
-        > 0)
-}
-
-/// One operator message the bot routed to a pipeline item.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct WorkInbound {
-    pub id: i64,
-    pub item_key: String,
-    pub chat_id: String,
-    pub wa_msg_id: String,
-    pub text: String,
-    pub received_at: String,
-    /// `text` when the operator typed it; `voice` (a transcription) or
-    /// `forwarded` otherwise. A decision from anything but typed text is
-    /// always confirmed first.
-    pub input_kind: String,
-    /// `operator` when the bot checked that the sender is the operator's
-    /// own identity; any other value (a table from before the column
-    /// existed reads as `unknown`) is never interpreted.
-    pub sender: String,
-    /// WhatsApp's own `messageTimestamp` of the message (seconds), when the
-    /// bot knew it. `received_at` is the arrival at the bot, stamped before
-    /// the message was handled.
-    pub wa_ts: Option<i64>,
-}
-
-/// The `wa_ts` select expression for `work_inbound` (with a table
-/// `prefix` such as `i.`), or NULL for a table from before the column.
-async fn wa_ts_column(pool: &SqlitePool, prefix: &str) -> Result<String> {
-    let has: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('work_inbound') WHERE name = 'wa_ts'")
-        .fetch_one(pool)
-        .await?;
-    Ok(if has { format!("{prefix}wa_ts") } else { "NULL AS wa_ts".into() })
-}
-
-/// `item_key` of a DM message that names no item (ADR-036): it answers a
-/// question the pipeline asked in the DM.
-pub const WORK_DM_KEY: &str = "dm";
-
-/// `item_key` of an operator DM message that went to the DM chat session
-/// (ADR-036): stored so `nucleus work interpret-latest` can read the
-/// operator's own text; the tick never interprets it by itself.
-pub const WORK_CHAT_KEY: &str = "chat";
-
-/// The newest operator DM message that went to the chat session
-/// (`item_key = chat`, `sender = operator`, not a group), in `chat` when
-/// given.
-pub async fn latest_chat_message(pool: &SqlitePool, chat: Option<&str>) -> Result<Option<WorkInbound>> {
-    if !table_exists(pool, "work_inbound").await? {
-        return Ok(None);
-    }
-    let has_sender: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('work_inbound') WHERE name = 'sender'")
-        .fetch_one(pool)
-        .await?;
-    if !has_sender {
-        return Ok(None);
-    }
-    let wa_ts = wa_ts_column(pool, "").await?;
-    Ok(sqlx::query_as(&format!(
-        "SELECT id, item_key, chat_id, wa_msg_id, text, received_at, input_kind, sender, {wa_ts} FROM work_inbound
-          WHERE item_key = ?1 AND sender = 'operator' AND chat_id NOT LIKE ?2 AND (?3 IS NULL OR chat_id = ?3)
-          ORDER BY id DESC LIMIT 1"
-    ))
-    .bind(WORK_CHAT_KEY)
-    .bind(format!("%@{}", "g.us"))
-    .bind(chat)
-    .fetch_optional(pool)
-    .await?)
-}
-
-/// The operator DM messages (`item_key = chat`, `sender = operator`) that
-/// the running turn of DM chat `chat` covers, oldest first: the turn
-/// engine's `chat_turns` row with `status = 'running'` for the chat, and
-/// the `chat_inbound` rows it marked with that turn, joined to the stored
-/// rows by WhatsApp message id. Empty when the bot tables are missing or no
-/// turn runs.
-/// One stored operator DM row by its id (review C12-04: a row intake
-/// claimed whose arrival was not stored).
-pub async fn chat_message_by_id(pool: &SqlitePool, id: i64) -> Result<Option<WorkInbound>> {
-    if !table_exists(pool, "work_inbound").await? {
-        return Ok(None);
-    }
-    let wa_ts = wa_ts_column(pool, "").await?;
-    Ok(sqlx::query_as(&format!(
-        "SELECT id, item_key, chat_id, wa_msg_id, text, received_at, input_kind, sender, {wa_ts} FROM work_inbound
-          WHERE id = ?1 AND item_key = ?2 AND sender = 'operator'"
-    ))
-    .bind(id)
-    .bind(WORK_CHAT_KEY)
-    .fetch_optional(pool)
-    .await?)
-}
-
-pub async fn current_turn_messages(pool: &SqlitePool, chat: &str) -> Result<Vec<WorkInbound>> {
-    for t in ["work_inbound", "chat_turns", "chat_inbound"] {
-        if !table_exists(pool, t).await? {
-            return Ok(vec![]);
-        }
-    }
-    let has_sender: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('work_inbound') WHERE name = 'sender'")
-        .fetch_one(pool)
-        .await?;
-    if !has_sender {
-        return Ok(vec![]);
-    }
-    let wa_ts = wa_ts_column(pool, "i.").await?;
-    Ok(sqlx::query_as(&format!(
-        "SELECT i.id, i.item_key, i.chat_id, i.wa_msg_id, i.text, i.received_at, i.input_kind, i.sender, {wa_ts}
-           FROM work_inbound i
-           JOIN chat_inbound c ON c.chat_id = i.chat_id AND c.wa_msg_id = i.wa_msg_id
-          WHERE i.chat_id = ?1 AND i.item_key = ?2 AND i.sender = 'operator'
-            AND c.turn_id = (SELECT id FROM chat_turns WHERE chat_id = ?1 AND status = 'running'
-                              ORDER BY started_at DESC LIMIT 1)
-          ORDER BY i.id"
-    ))
-    .bind(chat)
-    .bind(WORK_CHAT_KEY)
-    .fetch_all(pool)
-    .await?)
-}
-
-/// Operator DM messages (`item_key = chat`, `sender = operator`) of the
-/// last 7 days whose chat turn the bot marked `interrupted` on a restart
-/// (the message itself, or the turn that read it), oldest first. The
-/// caller filters out the ones already interpreted.
-pub async fn interrupted_chat_messages(pool: &SqlitePool) -> Result<Vec<WorkInbound>> {
-    for t in ["work_inbound", "chat_turns", "chat_inbound"] {
-        if !table_exists(pool, t).await? {
-            return Ok(vec![]);
-        }
-    }
-    let has_sender: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('work_inbound') WHERE name = 'sender'")
-        .fetch_one(pool)
-        .await?;
-    if !has_sender {
-        return Ok(vec![]);
-    }
-    let wa_ts = wa_ts_column(pool, "i.").await?;
-    let since = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    Ok(sqlx::query_as(&format!(
-        "SELECT DISTINCT i.id, i.item_key, i.chat_id, i.wa_msg_id, i.text, i.received_at, i.input_kind, i.sender, {wa_ts}
-           FROM work_inbound i
-           JOIN chat_inbound c ON c.chat_id = i.chat_id AND c.wa_msg_id = i.wa_msg_id
-           LEFT JOIN chat_turns t ON t.id = c.turn_id
-          WHERE i.item_key = ?1 AND i.sender = 'operator' AND i.received_at >= ?2
-            AND (c.status = 'interrupted' OR t.status = 'interrupted')
-          ORDER BY i.id"
-    ))
-    .bind(WORK_CHAT_KEY)
-    .bind(since)
-    .fetch_all(pool)
-    .await?)
-}
-
-/// When the outbound row with `dedup_key` was sent, if it was: its
-/// `sent_at` (the bot's clock) and WhatsApp's server timestamp of the sent
-/// message in seconds (`wa_ts`, from the send result, when known).
-pub async fn sent_by_dedup(pool: &SqlitePool, dedup_key: &str) -> Result<Option<(String, Option<i64>)>> {
-    Ok(sqlx::query_as(
-        "SELECT sent_at, wa_ts FROM outbound_queue WHERE dedup_key = ?1 AND status = 'sent' AND sent_at IS NOT NULL",
-    )
-    .bind(dedup_key)
-    .fetch_optional(pool)
-    .await?)
-}
-
-/// Add `line` as a new paragraph to the outbound row with `dedup_key` while
-/// it is still `pending` (not claimed by the drain). False when there is no
-/// such row any more (it was sent or is being sent).
-pub async fn append_to_pending(pool: &SqlitePool, dedup_key: &str, line: &str) -> Result<bool> {
-    let res = sqlx::query("UPDATE outbound_queue SET body = body || ?2 WHERE dedup_key = ?1 AND status = 'pending'")
-        .bind(dedup_key)
-        .bind(format!("\n\n{line}"))
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected() == 1)
-}
-
-/// Replace the block the bot adds to every operator message it types into
-/// the DM chat session (`work_chat_block`, one row): what waits for an
-/// work decision. Empty when nothing waits. Rust writes it; the bot only
-/// reads it.
-pub async fn set_work_chat_block(pool: &SqlitePool, block: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO work_chat_block (id, block, updated_at) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET block = excluded.block, updated_at = excluded.updated_at
-         WHERE work_chat_block.block <> excluded.block",
-    )
-    .bind(block)
-    .bind(crate::timestamp::now())
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// The block [`set_work_chat_block`] wrote.
-pub async fn work_chat_block(pool: &SqlitePool) -> Result<String> {
-    Ok(sqlx::query_scalar("SELECT block FROM work_chat_block WHERE id = 1").fetch_optional(pool).await?.unwrap_or_default())
-}
-
-/// Rows of `work_inbound` with an id above `after`, oldest first.
-pub async fn work_inbound_after(pool: &SqlitePool, after: i64, limit: i64) -> Result<Vec<WorkInbound>> {
-    if !table_exists(pool, "work_inbound").await? {
-        return Ok(vec![]);
-    }
-    let has_sender: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('work_inbound') WHERE name = 'sender'")
-        .fetch_one(pool)
-        .await?;
-    let sender = if has_sender { "sender" } else { "'unknown' AS sender" };
-    let wa_ts = wa_ts_column(pool, "").await?;
-    Ok(sqlx::query_as(&format!(
-        "SELECT id, item_key, chat_id, wa_msg_id, text, received_at, input_kind, {sender}, {wa_ts} FROM work_inbound
-          WHERE id > ?1 ORDER BY id LIMIT ?2"
-    ))
-    .bind(after)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?)
-}
-
 /// Digits of the user part of a WhatsApp id or phone number: a formatted
 /// phone number, a `@s.whatsapp.net` JID with or without a `:<device>`
 /// suffix, and an `@lid` id all reduce to their digits. Mirrors `normalizeSenderId` in messaging/whatsapp.
@@ -667,14 +391,16 @@ pub fn operator_lids_env() -> Vec<String> {
 
 /// How long a LID the bot verified as the operator through the live LID
 /// mapping counts (`operator_lid_verified`, ADR-036). Mirrors
-/// `OPERATOR_LID_TTL_MS` in messaging/whatsapp/src/work.ts.
+/// `OPERATOR_LID_TTL_MS` in messaging/whatsapp/src/operator_dm.ts.
 pub const OPERATOR_LID_TTL_SECS: i64 = 600;
 
 /// LIDs the bot verified as the operator through the live mapping within
 /// [`OPERATOR_LID_TTL_SECS`] (`operator_lid_verified`, which the bot writes
 /// and Rust only reads). Empty when the table is missing.
 pub async fn verified_operator_lids(pool: &SqlitePool) -> Result<Vec<String>> {
-    if !table_exists(pool, "operator_lid_verified").await? {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'operator_lid_verified')")
+        .fetch_one(pool).await?;
+    if !exists {
         return Ok(vec![]);
     }
     let since = (chrono::Utc::now() - chrono::Duration::seconds(OPERATOR_LID_TTL_SECS))
@@ -730,7 +456,7 @@ pub fn task_result_chat(chat: &str, operator_lids: &[String]) -> Result<String> 
 }
 
 /// Whether `chat` is the operator's own WhatsApp identity (ADR-036, the
-/// rule of `isOperatorId` in messaging/whatsapp/src/work.ts): the digits of
+/// rule of `isOperatorId` in messaging/whatsapp/src/operator_dm.ts): the digits of
 /// the first `WHATSAPP_ALLOWED_DM_JIDS` entry, or an `@lid` chat in
 /// `operator_lids` ([`accepted_operator_lids`]). The other allowlist
 /// entries are contacts, never the operator.
@@ -835,88 +561,9 @@ mod tests {
         enqueue_inbox(&pool, "dm", "main", "x", "t", Some("k")).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn bot_tables_may_be_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
-        let pool = open(dir.path()).await.unwrap();
-        // Before the bot created its tables, nothing is there to read.
-        assert!(work_inbound_after(&pool, 0, 10).await.unwrap().is_empty());
-        let groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'intake_group%'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(groups, 0, "no group table is created");
-    }
 
-    #[tokio::test]
-    async fn the_legacy_work_tables_are_renamed_once_with_their_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
-        let raw = crate::db::open(&dir.path().join(WHATSAPP_DB_PATH)).await.unwrap();
-        for ddl in [
-            "CREATE TABLE intake_inbound (id INTEGER PRIMARY KEY AUTOINCREMENT, item_key TEXT NOT NULL, chat_id TEXT NOT NULL,
-                wa_msg_id TEXT NOT NULL, text TEXT NOT NULL, received_at TEXT NOT NULL, input_kind TEXT NOT NULL DEFAULT 'text',
-                sender TEXT NOT NULL DEFAULT 'unknown', wa_ts INTEGER)",
-            "CREATE UNIQUE INDEX idx_intake_inbound_msg ON intake_inbound(chat_id, wa_msg_id)",
-            "INSERT INTO intake_inbound (item_key, chat_id, wa_msg_id, text, received_at, sender) VALUES ('1', 'c', 'm', 'hi', 't', 'operator')",
-            "CREATE TABLE intake_chat_block (id INTEGER PRIMARY KEY CHECK (id = 1), block TEXT NOT NULL, updated_at TEXT NOT NULL)",
-            "INSERT INTO intake_chat_block (id, block, updated_at) VALUES (1, 'waiting', 't')",
-        ] {
-            sqlx::query(ddl).execute(&raw).await.unwrap();
-        }
-        raw.close().await;
-        let pool = open(dir.path()).await.unwrap();
-        let rows = work_inbound_after(&pool, 0, 10).await.unwrap();
-        assert_eq!((rows.len(), rows[0].text.as_str(), rows[0].sender.as_str()), (1, "hi", "operator"));
-        assert_eq!(work_chat_block(&pool).await.unwrap(), "waiting");
-        let old: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%intake%'").fetch_one(&pool).await.unwrap();
-        assert_eq!(old, 0, "no table or index keeps the old name");
-        // A second open changes nothing.
-        drop(pool);
-        let pool = open(dir.path()).await.unwrap();
-        assert_eq!(work_inbound_after(&pool, 0, 10).await.unwrap().len(), 1);
-    }
 
-    #[tokio::test]
-    async fn an_append_succeeds_only_on_a_pending_row() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
-        let pool = open(dir.path()).await.unwrap();
-        enqueue_text_once(&pool, "dm", "Question?", "work:ask", "k1").await.unwrap();
-        assert!(append_to_pending(&pool, "k1", "Also received: 'x'").await.unwrap());
-        let body: String = sqlx::query_scalar("SELECT body FROM outbound_queue WHERE dedup_key = 'k1'").fetch_one(&pool).await.unwrap();
-        assert_eq!(body, "Question?\n\nAlso received: 'x'");
-        // Claimed by the drain: the append is refused (the caller queues the
-        // separate note) and the body is unchanged.
-        sqlx::query("UPDATE outbound_queue SET status = 'in_flight' WHERE dedup_key = 'k1'").execute(&pool).await.unwrap();
-        assert!(!append_to_pending(&pool, "k1", "Also received: 'y'").await.unwrap());
-        let body: String = sqlx::query_scalar("SELECT body FROM outbound_queue WHERE dedup_key = 'k1'").fetch_one(&pool).await.unwrap();
-        assert!(!body.contains("'y'"));
-        assert!(!append_to_pending(&pool, "missing", "z").await.unwrap());
-    }
 
-    #[tokio::test]
-    async fn an_inbound_table_without_the_sender_column_reads_as_unknown() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
-        let pool = open(dir.path()).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE work_inbound (id INTEGER PRIMARY KEY AUTOINCREMENT, item_key TEXT NOT NULL, chat_id TEXT NOT NULL,
-             wa_msg_id TEXT NOT NULL, text TEXT NOT NULL, received_at TEXT NOT NULL, input_kind TEXT NOT NULL DEFAULT 'text')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO work_inbound (item_key, chat_id, wa_msg_id, text, received_at) VALUES ('1', 'c', 'm', 'hi', 't')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(work_inbound_after(&pool, 0, 10).await.unwrap()[0].sender, "unknown");
-        sqlx::query("ALTER TABLE work_inbound ADD COLUMN sender TEXT NOT NULL DEFAULT 'unknown'").execute(&pool).await.unwrap();
-        sqlx::query("UPDATE work_inbound SET sender = 'operator'").execute(&pool).await.unwrap();
-        assert_eq!(work_inbound_after(&pool, 0, 10).await.unwrap()[0].sender, "operator");
-    }
 
     #[test]
     fn dm_chat_canonicalization() {
@@ -934,156 +581,14 @@ mod tests {
     }
 }
 
-/// ADR-049 S11: a row of the returning node's bot process that was not
-/// final when that process stopped arrives in the final state the bot gives
-/// it at a restart (`turn_store.sweepInterrupted`, `jobs.sweepOrphans`, the
-/// plan and classification expiry), so the primary's bot does not act on it
-/// (no "interrupted" note, no expiry note): applying a record sends nothing.
-pub fn swarm_final_state(db: &str, table: &str, row: &serde_json::Map<String,serde_json::Value>) -> bool {
-    let status=row.get("status").and_then(|v|v.as_str()).unwrap_or_default();
-    match (db,table) {
-        ("whatsapp.db","outbound_queue") => matches!(status,"sent"|"failed"),
-        ("whatsapp.db","session_inbox") => matches!(status,"delivered"|"failed"),
-        _ => match crate::swarm::rules::rule_of(db,table).map(|r|r.rule) {
-            Some(crate::swarm::rules::Rule::LaterState(crate::swarm::rules::Order::Settled{column,open})) => row.get(column).and_then(|v|v.as_str()).is_some_and(|s|!open.contains(&s)),
-            _ => false,
-        },
-    }
-}
-
-pub(crate) fn settle(rec: &mut crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) {
-    use serde_json::Value;
-    if rule == crate::swarm::rules::Rule::Exact {
-        // An unsent inbox parent imported with an operator dependency group
-        // is historical evidence; it must never be typed into a new session.
-        if rec.table == "session_inbox" && rec.origin.is_some() {
-            if let Some(a)=rec.after.as_mut() {
-                a.insert("status".into(),Value::from("delivered"));
-                a.insert("delivered_at".into(),Value::from(chrono::Utc::now().to_rfc3339()));
-            }
-        }
-        return;
-    }
-    let now = chrono::Utc::now().to_rfc3339();
-    let Some(a) = rec.after.as_mut() else { return };
-    let status = a.get("status").and_then(|v| v.as_str()).map(String::from);
-    let set = |a: &mut serde_json::Map<String, Value>, k: &str, v: &str| {
-        a.insert(k.into(), Value::from(v));
-    };
-    match (rec.db.as_str(), rec.table.as_str(), status.as_deref()) {
-        ("whatsapp.db", "chat_turns", Some("running")) => {
-            set(a, "status", "interrupted");
-            set(a, "error", "the node that ran the turn returned");
-            if a.contains_key("ended_at") {
-                set(a, "ended_at", &now);
-            }
-        }
-        ("whatsapp.db", "chat_inbound", Some("received" | "typed" | "consumed")) => {
-            set(a, "status", "interrupted");
-            set(a, "error", "the node that received the message returned");
-        }
-        ("whatsapp.db", "pending_plans", Some("pending")) => {
-            set(a, "status", "expired");
-            set(a, "resolved_at", &now);
-            set(a, "resolution", "the node that asked returned");
-        }
-        ("whatsapp.db", "pending_classifications", Some("pending")) => set(a, "status", "expired"),
-        ("jobs.db", "jobs", Some("running")) => {
-            set(a, "status", "orphaned");
-            set(a, "finished_at", &now);
-            set(a, "error", "the node that ran the job returned");
-        }
-        _ => {}
-    }
-}
-
-/// Stored payload parts use bounded rows so each record fits the signed
-/// reconciliation route. Files remain the local cache of legacy documents.
-pub(crate) const DOCUMENT_PART_BYTES: usize = 64 * 1024;
-const DOCUMENT_PART_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS document_parts (
-    doc_id TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL,
-    PRIMARY KEY (doc_id, part)
-)";
 pub fn documents_dir(workspace_root: &Path) -> std::path::PathBuf {
     std::env::var_os("WHATSAPP_DOCUMENTS_DIR").map(Into::into)
         .unwrap_or_else(|| workspace_root.join("memory/documents"))
 }
 
 pub fn document_filename(id: &str, ext: &str) -> Option<String> {
-    if !crate::node::is_session_id(id) || !(1..=8).contains(&ext.len()) || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+    if !(id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()) || !(1..=8).contains(&ext.len()) || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
         return None;
     }
     Some(format!("{id}.{ext}"))
-}
-
-/// ADR-049 S11: apply a returning node's record to the WhatsApp package's
-/// other stores: document jobs (`jobs.db`, settled as above) and the
-/// document library (`documents.db`, an agent table: decisions only).
-pub async fn apply_package_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
-    let mut rec = rec.clone();
-    match (rec.db.as_str(), rec.table.as_str()) {
-        ("jobs.db", "jobs") => settle(&mut rec, rule),
-        ("documents.db", "documents") if rule == crate::swarm::rules::Rule::Exact => {}
-        ("documents.db", "doc_audit" | "document_parts") => {}
-        (db, t) => return Err(format!("{db}:{t} takes no records here")),
-    }
-    let path = workspace_root.join("memory").join(&rec.db);
-    if !path.exists() {
-        return Err(format!("{} does not exist on this node", rec.db));
-    }
-    let pool = crate::db::open(&path).await.map_err(|e| format!("{e:#}"))?;
-    if rec.db == "documents.db" && matches!(rec.table.as_str(), "documents" | "document_parts") {
-        sqlx::query(DOCUMENT_PART_SCHEMA).execute(&pool).await.map_err(|e| e.to_string())?;
-    }
-    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &|row| {
-        if rec.db == "documents.db" && rec.table == "documents" {
-            let id = row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
-            let ext = row.get("ext").and_then(serde_json::Value::as_str).unwrap_or_default();
-            if document_filename(id, ext).is_none() {
-                return Err("invalid stored document name".into());
-            }
-            crate::swarm::changes::check_state(row, "status", &["active", "deleted", crate::swarm::changes::TRANSFER_PENDING])?;
-        }
-        Ok(())
-    }).await;
-    pool.close().await;
-    r
-}
-
-/// ADR-049 S10: apply a returning node's change record to whatsapp.db in
-/// one transaction. `outbound_queue`: a sent row stays sent; a row of the
-/// returning node whose send is unknown (pending, or claimed with no
-/// server acknowledgement) is added as pending with its claim cleared, so
-/// the primary's drain sends it once more: ADR-049 §2.4 accepts "in rare
-/// cases a reminder fires twice or a message is answered twice". The seen
-/// and sent message ids and the verified operator mappings are the union.
-pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
-    let mut rec = rec.clone();
-    settle(&mut rec, rule);
-    if rec.table == "outbound_queue" {
-        if let Some(after) = rec.after.as_mut() {
-            // Claimed with no recorded send (`in_flight`): the send is
-            // unknown, the row is added as pending with its claim cleared.
-            // `failed` (the returning node's drain gave up, fix round of
-            // S10, L2) and `sent` stay as they are.
-            if after.get("status").and_then(|v| v.as_str()) == Some("in_flight") {
-                after.insert("status".into(), serde_json::Value::from("pending"));
-                after.insert("in_flight_at".into(), serde_json::Value::Null);
-            }
-        }
-    }
-    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
-    let table = rec.table.clone();
-    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &move |row| {
-        if table == "outbound_queue" {
-            crate::swarm::changes::check_state(row, "status", &["pending", "in_flight", "failed", "sent"])?;
-            if row.get("target").and_then(|v| v.as_str()).is_none_or(|t| t.trim().is_empty()) {
-                return Err("an outbound row names no target".into());
-            }
-        }
-        Ok(())
-    })
-    .await;
-    pool.close().await;
-    r
 }

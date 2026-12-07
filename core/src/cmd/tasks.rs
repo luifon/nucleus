@@ -50,16 +50,14 @@ enum Cmd {
         #[arg(long)]
         brief_file: Option<PathBuf>,
         /// Where the task came from and where its result goes:
-        /// whatsapp-dm | discord-home | cli | dashboard (pipeline is the work
-        /// pipeline's own and refused here). A chat
-        /// session's origin is set by its scope and cannot be given here.
+        /// whatsapp-dm | discord-home | cli | dashboard. A chat session's origin is set by its scope.
         #[arg(long)]
         origin: Option<String>,
         /// Venue-specific pointer back to the request; for whatsapp-dm, the
         /// chat the result goes to (default: the operator's DM chat).
         #[arg(long)]
         origin_ref: Option<String>,
-        /// model | operator | pipeline | cli.
+        /// model | operator | cli.
         #[arg(long, default_value = "cli")]
         requested_by: String,
         /// Free-form task kind (general, research, report, implementation…).
@@ -71,17 +69,6 @@ enum Cmd {
         /// Reference to attach, as `rel=target` (repeatable), e.g. `issue=org/repo#12`.
         #[arg(long = "link")]
         links: Vec<String>,
-        /// Pin the task to a node (ADR-047; needs `[nodes] enabled`).
-        /// Operator only.
-        #[arg(long)]
-        host: Option<String>,
-        /// What the task needs from its node, e.g.
-        /// `os:linux,toolchain:cargo,repo:nucleus,login:gh,app:Mail,ram:8192`;
-        /// `needs:db`, `needs:vault`, `needs:mac` keep it on the control plane
-        /// or the Mac. Without any, the task runs on the control plane
-        /// (ADR-047; needs `[nodes] enabled`). Operator only.
-        #[arg(long)]
-        requires: Option<String>,
     },
     /// List tasks, newest first.
     List {
@@ -109,11 +96,7 @@ enum Cmd {
     /// Internal: the detached worker process for one task. Needs the
     /// one-time run token `tasks start` writes to its stdin.
     #[command(hide = true)]
-    Run {
-        id: String,
-        #[arg(long)]
-        adopt: bool,
-    },
+    Run { id: String },
 }
 
 /// What the caller may do, from `crate::caller` (pure; tested below).
@@ -162,11 +145,6 @@ fn authorize(caller: &Caller, cmd: &Cmd) -> Result<Scope> {
     Ok(scope)
 }
 
-fn task_command_permit(ws: &std::path::Path) -> Result<crate::swarm::gate::Permit> {
-    use crate::swarm::gate::{act, Action, ActionKind};
-    act(ws, &Action { kind: ActionKind::TaskCommand, max: std::time::Duration::from_secs(10) })
-}
-
 /// Entry point for `nucleus tasks`. `args` includes argv[0].
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
@@ -176,14 +154,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         None => settings.workspace_root()?,
     };
 
-    if let Cmd::Run { id, adopt } = &cli.cmd {
+    if let Cmd::Run { id } = &cli.cmd {
         // The detached worker itself: `launch_worker` wrote its one-time run
         // token to stdin. Without the token the task is refused.
         let mut token = String::new();
         std::io::stdin().read_line(&mut token).context("reading the run token")?;
-        if *adopt {
-            return tasks::run_adopted(&settings, &ws, id, &token).await;
-        }
         return tasks::run_worker(&settings, &ws, id, &token).await;
     }
 
@@ -193,18 +168,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let pool = tasks::open(&ws).await?;
     // Every operator-facing command first settles tasks whose worker died
     // and retries unfinished deliveries, so what it prints is true.
-    let swept = tasks::sweep_for_settings(&ws, &pool, &settings).await?;
-    tasks::close_remote_sessions(&settings, &swept).await;
+    let swept = tasks::sweep(&ws, &pool, &settings.tasks).await?;
 
     match cli.cmd {
-        Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links, host, requires } => {
-            refuse_pipeline_task(origin.as_deref(), &kind)?;
-            let requirements = match &requires {
-                Some(spec) => crate::node::placement::Requirements::parse(spec)?,
-                None => Default::default(),
-            };
-            check_placement_args(&scope, settings.nodes.enabled, host.as_deref(), &requirements)?;
-            let requirements = declared_requirements(&scope, requirements);
+        Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links } => {
             let (origin, origin_ref) = match &scope {
                 Scope::Operator => (origin.unwrap_or_else(|| "cli".into()), origin_ref),
                 Scope::Origin { origin: o, origin_ref: r } => {
@@ -236,7 +203,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                         .with_context(|| format!("--link {l:?} must look like rel=target"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let _permit = task_command_permit(&ws)?;
             let task = tasks::create(
                 &pool,
                 NewTask {
@@ -253,13 +219,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     workdir: None,
                     profile: tasks::WorkerProfile::Agentic,
                     agent: None,
-                    host_pin: host,
-                    requirements,
                 },
                 &scope,
             )
             .await?;
-            let _permit = task_command_permit(&ws)?;
             tasks::launch_worker(&ws, &pool, &task.id).await?;
             println!(
                 "started task {} — {:?}. Result goes to {} when it finishes. \
@@ -308,11 +271,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     t.created_at,
                     t.started_at.as_deref().unwrap_or("-"),
                     t.finished_at.as_deref().unwrap_or("-"));
-                if let Some(h) = &t.host {
-                    println!("runs on node {h}");
-                } else if let Some(h) = &t.host_pin {
-                    println!("pinned to node {h}");
-                }
                 if let Some(w) = &t.tmux_window {
                     println!("session window {w} in tmux session {}", settings.tasks.tmux_session);
                 }
@@ -358,7 +316,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
         }
         Cmd::Cancel { id } => {
-            let _permit = task_command_permit(&ws)?;
             let t = tasks::request_cancel(&ws, &pool, &settings.tasks, &id, &scope).await?;
             println!("task {} cancelled", t.short_id());
         }
@@ -373,40 +330,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Run { .. } => unreachable!(),
     }
     Ok(())
-}
-
-/// `--host` and `--requires` choose where a worker runs: the operator only
-/// (a chat session must not choose that), and only with nodes enabled.
-fn check_placement_args(
-    scope: &Scope,
-    nodes_enabled: bool,
-    host: Option<&str>,
-    requirements: &crate::node::placement::Requirements,
-) -> Result<()> {
-    if host.is_none() && requirements.is_empty() {
-        return Ok(());
-    }
-    if !matches!(scope, Scope::Operator) {
-        bail!("--host and --requires are for the operator; a chat session's task runs where Nucleus places it");
-    }
-    if !nodes_enabled {
-        bail!("--host and --requires need [nodes] enabled = true in nucleus.toml (ADR-047); every task runs on this machine");
-    }
-    Ok(())
-}
-
-/// What a task declares about where it may run. A chat session's task
-/// (review H1) works from a conversation whose reminders, tasks and notes
-/// live on the control plane: it needs the databases and the vault, so it
-/// never leaves the control plane, whatever free capacity a node has.
-fn declared_requirements(
-    scope: &Scope,
-    given: crate::node::placement::Requirements,
-) -> crate::node::placement::Requirements {
-    match scope {
-        Scope::Operator => given,
-        Scope::Origin { .. } => crate::node::placement::Requirements { control_plane: true, vault: true, ..given },
-    }
 }
 
 fn line(t: &Task) -> String {
@@ -433,7 +356,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false, forwarded_from: None }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
     }
 
     fn start() -> Cmd {
@@ -447,37 +370,7 @@ mod tests {
             kind: "general".into(),
             parent: None,
             links: vec![],
-            host: None,
-            requires: None,
         }
-    }
-
-    #[test]
-    fn placement_flags_are_for_the_operator_with_nodes_on() {
-        use crate::node::placement::Requirements;
-        let none = Requirements::default();
-        let req = Requirements::parse("os:linux").unwrap();
-        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
-        assert!(check_placement_args(&Scope::Operator, false, None, &none).is_ok());
-        assert!(check_placement_args(&chat, false, None, &none).is_ok());
-        assert!(check_placement_args(&Scope::Operator, false, Some("homelab"), &none).is_err());
-        assert!(check_placement_args(&Scope::Operator, false, None, &req).is_err());
-        assert!(check_placement_args(&chat, true, Some("homelab"), &none).is_err());
-        assert!(check_placement_args(&chat, true, None, &req).is_err());
-        assert!(check_placement_args(&Scope::Operator, true, Some("homelab"), &req).is_ok());
-    }
-
-    /// Review H1: a chat session's task declares the control plane's
-    /// databases and vault; the operator's keeps what he gave.
-    #[test]
-    fn a_chat_task_declares_the_control_plane() {
-        use crate::node::placement::Requirements;
-        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
-        let r = declared_requirements(&chat, Requirements::default());
-        assert!(r.control_plane && r.vault && r.only_control_plane());
-        assert!(declared_requirements(&Scope::Operator, Requirements::default()).is_empty());
-        let op = Requirements::parse("os:linux").unwrap();
-        assert_eq!(declared_requirements(&Scope::Operator, op.clone()), op);
     }
 
     #[test]
@@ -489,7 +382,7 @@ mod tests {
             Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "5511999999999@s.whatsapp.net".into() }
         );
         assert!(authorize(&caller(chat.clone(), 0), &Cmd::Sweep).is_err());
-        assert!(authorize(&caller(chat.clone(), 0), &Cmd::Run { id: "abcd".into(), adopt: false }).is_err());
+        assert!(authorize(&caller(chat.clone(), 0), &Cmd::Run { id: "abcd".into() }).is_err());
         assert!(authorize(&caller(Role::Worker { task_id: None }, 0), &Cmd::List { all: true, limit: 5, json: false }).is_err());
         assert!(authorize(&caller(Role::UnscopedChat, 0), &Cmd::List { all: true, limit: 5, json: false }).is_err());
         // A turn reacting to an agent message may read, not start or cancel.
@@ -498,7 +391,7 @@ mod tests {
         assert!(authorize(&caller(chat, 1), &Cmd::Status { id: "abcd".into(), json: false }).is_ok());
         assert!(authorize(&caller(Role::Operator, 1), &start()).is_err());
         // `tasks run` is never authorized by role: only the run token opens it.
-        assert!(authorize(&caller(Role::Operator, 0), &Cmd::Run { id: "abcd".into(), adopt: false }).is_err());
+        assert!(authorize(&caller(Role::Operator, 0), &Cmd::Run { id: "abcd".into() }).is_err());
         // Other Nucleus sessions, detached and unidentified processes never
         // fall back to the operator.
         let list = || Cmd::List { all: true, limit: 5, json: false };
@@ -510,36 +403,4 @@ mod tests {
         assert!(authorize(&caller(Role::Unknown("x".into()), 0), &list()).is_err());
         assert!(authorize(&caller(Role::Unknown("x".into()), 0), &Cmd::Sweep).is_err());
     }
-}
-
-/// Only the work pipeline creates pipeline tasks (origin `pipeline`, kinds
-/// `work-*`): the signer broker signs a node's clone routes for such a task
-/// (ADR-049 P8 fix round, L2), so the CLI refuses them for every caller.
-pub fn refuse_pipeline_task(origin: Option<&str>, kind: &str) -> Result<()> {
-    if origin == Some("pipeline") {
-        bail!("only the work pipeline starts tasks with origin pipeline; choose another origin");
-    }
-    if kind.starts_with("work-") {
-        bail!("task kinds starting with work- belong to the work pipeline; choose another kind");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod pipeline_task_tests {
-    /// P8 fix round (L2): the CLI never starts a pipeline task.
-    #[test]
-    fn the_cli_refuses_pipeline_tasks() {
-        assert!(super::refuse_pipeline_task(Some("pipeline"), "general").is_err());
-        assert!(super::refuse_pipeline_task(Some("cli"), "work-build").is_err());
-        assert!(super::refuse_pipeline_task(None, "work-review").is_err());
-        assert!(super::refuse_pipeline_task(Some("cli"), "general").is_ok());
-        assert!(super::refuse_pipeline_task(None, "report").is_ok());
-    }
-}
-
-/// The command tree of this family (ADR-049 S4b: every subcommand is
-/// forwarded, run on the replica, or refused on a worker; a test checks it).
-pub fn command_tree() -> clap::Command {
-    <Cli as clap::CommandFactory>::command()
 }

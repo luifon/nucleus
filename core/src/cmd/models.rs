@@ -1,12 +1,4 @@
-//! `nucleus models show` — the one table of models (ADR-049 §4.2, package
-//! C2: `[models]` in `nucleus.toml`, `crate::models`) and the latest choice
-//! made at dispatch per level (`level_choices` in work.db). Read-only.
-//!
-//! Package C6 (`crate::models::check`): `check` (the daily read of each
-//! provider's model list into `memory/models.db`), `record` (per model, from
-//! work.db read only), `due` (exit 0 when the monthly comparison is due:
-//! the condition of its reminder), `recommendation dismiss`. None of them
-//! edits `nucleus.toml`.
+//! Display the model provider settings and run the model list check.
 
 use crate::models::ModelsConfig;
 use anyhow::Result;
@@ -21,7 +13,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print providers, the Claude Code fallback and recent work choices.
+    /// Print providers and the Claude Code fallback.
     Show,
     /// The Claude Code fallback model of the table in the current folder's
     /// nucleus.toml, as JSON `{"fallback": …, "refused": …}`: the model only
@@ -34,14 +26,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Per model: items built, items joined without a resolve, runs whose
-    /// review of the integration commit had no high finding (work.db, read
-    /// only).
+    /// Show the stored provider model lists.
     Record {
         #[arg(long)]
         json: bool,
         /// The monthly comparison's input: the stored lists (ids inside a
-        /// data fence) and the record. Records nothing: the comparison is
+        /// data fence). The comparison is
         /// recorded when its reply is delivered.
         #[arg(long)]
         for_comparison: bool,
@@ -90,15 +80,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Record { json, for_comparison } => {
             let settings = crate::config::Settings::load()?;
             let ws = settings.workspace_root()?;
-            // work.db read only, through the read-only open (C1's fence).
-            let record = if ws.join(crate::work::WORK_DB_PATH).exists() {
-                let pool = crate::work::store::open_read_only(&ws).await?;
-                let r = if crate::work::store::schema_ready(&pool).await { crate::models::check::record(&pool).await? } else { Vec::new() };
-                pool.close().await;
-                r
-            } else {
-                Vec::new()
-            };
             let lists = match crate::models::check::open_read_only(&ws).await? {
                 Some(pool) => {
                     let l = crate::models::check::lists(&pool).await;
@@ -110,19 +91,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if for_comparison {
                 // Review C6R-4: printing the input records nothing; the
                 // fire's delivery records the comparison.
-                print!("{}", crate::models::check::comparison_input(&lists, &record));
+                print!("{}", crate::models::check::comparison_input(&lists));
                 return Ok(());
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&record)?);
-                return Ok(());
-            }
-            println!("{:<16} {:<32} {:>6} {:>13} {:>9} {:>13}", "provider", "model", "built", "joined clean", "reviewed", "review clean");
-            for r in &record {
-                println!(
-                    "{:<16} {:<32} {:>6} {:>13} {:>9} {:>13}",
-                    r.provider, r.model, r.items_built, r.items_joined_clean, r.runs_reviewed, r.runs_review_clean
-                );
+                println!("{}", serde_json::to_string_pretty(&lists)?);
+            } else {
+                for (provider, ids) in lists {
+                    println!("{provider}: {}", ids.join(", "));
+                }
             }
             Ok(())
         }
@@ -166,32 +143,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Show => {
             let settings = crate::config::Settings::load()?;
-            let ws = settings.workspace_root()?;
-            let (latest, unlisted) = if ws.join(crate::work::WORK_DB_PATH).exists() {
-                match crate::work::store::open_read_only(&ws).await {
-                    Ok(pool) if crate::work::store::schema_ready(&pool).await => (
-                        crate::work::store::latest_choices(&pool).await.unwrap_or_default(),
-                        crate::work::store::unlisted_models(&pool).await.unwrap_or_default(),
-                    ),
-                    _ => (Vec::new(), Vec::new()),
-                }
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            print!("{}", render(&settings.models, &latest));
-            if !unlisted.is_empty() {
-                println!("\nModels outside their provider's allowed list that answered (review C2-05):");
-                for m in unlisted {
-                    println!("  #{} {} (provider {}, task {}, {})", m.id, m.model, m.provider, m.task_id.chars().take(8).collect::<String>(), m.seen_at);
-                }
-            }
+            print!("{}", render(&settings.models));
             Ok(())
         }
     }
 }
 
 /// The table and the latest choices as text.
-pub fn render(t: &ModelsConfig, latest: &[crate::work::store::LevelChoice]) -> String {
+pub fn render(t: &ModelsConfig) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         "Claude Code fallback model: {}\n",
@@ -215,23 +174,6 @@ pub fn render(t: &ModelsConfig, latest: &[crate::work::store::LevelChoice]) -> S
         }
     }
     s.push_str("\nNew sessions use the configured Claude Code account’s default model.\n");
-    s.push_str("\nLatest choice per level:\n");
-    if latest.is_empty() {
-        s.push_str("  none yet\n");
-    }
-    for c in latest {
-        s.push_str(&format!(
-            "  {}: {} {} ({}) for run #{} {} at {} — {}\n",
-            c.level,
-            c.runner,
-            c.model,
-            c.provider.as_deref().unwrap_or("default table"),
-            c.run_id,
-            c.role,
-            c.chosen_at,
-            c.why
-        ));
-    }
     s
 }
 

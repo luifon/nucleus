@@ -43,19 +43,6 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// Evidence observed by the signer, independently of the caller's statement.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) async fn forward_evidence(workspace: &Path, origin: &Origin, env: Option<&std::collections::BTreeMap<String, String>>) -> Option<ForwardedCaller> {
-    let env = env?;
-    if !matches!(origin, Origin::Terminal | Origin::OperatorSession { .. } | Origin::Detached)
-        || env.get(proc_tree::ENV_SESSION).is_some_and(|kind| !kind.trim().is_empty())
-    {
-        return None;
-    }
-    let value = |key| env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
-    let caller = caller_for_environment(workspace, origin, value(ENV_CLAUDE_SESSION), value(ENV_TASK_WORKER)).await;
-    ForwardedCaller::of(&caller, "")
-}
 
 /// Set by the WhatsApp bot for its DM chat sessions (a random token).
 pub const ENV_TASK_SCOPE: &str = "NUCLEUS_TASK_SCOPE";
@@ -100,70 +87,13 @@ pub struct Caller {
     /// never the operator himself, even when [`Role::Operator`] lets it
     /// use tasks (ADR-033).
     pub in_session: bool,
-    /// ADR-049 S4b: the command was forwarded from this worker node; the
-    /// fields above are the caller the worker stated, which the node daemon
-    /// passed through unchanged (never the process tree of the daemon).
-    pub forwarded_from: Option<String>,
-}
 
-/// The caller a worker states when it forwards a command (ADR-049 S4b):
-/// what `detect` decided on the worker. The primary applies its own rules to
-/// exactly this caller: it never grants more than stated.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForwardedCaller {
-    /// The worker node (the daemon replaces it with the authenticated caller).
-    pub node: String,
-    pub role: StatedRole,
-    pub in_session: bool,
-    pub inbound_hop: u8,
-    pub agent: Option<String>,
-}
-
-/// [`Role`] as a worker states it. `Unknown` is never forwarded.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum StatedRole {
-    Operator,
-    Chat { origin: String, chat: String },
-    UnscopedChat,
-    Worker { task_id: Option<String> },
-    Session { kind: String },
-    Detached,
-}
-
-impl ForwardedCaller {
-    /// The statement for `c` on node `node`; `None` for a caller that cannot
-    /// be decided (never forwarded).
-    pub fn of(c: &Caller, node: &str) -> Option<ForwardedCaller> {
-        let role = match &c.role {
-            Role::Operator => StatedRole::Operator,
-            Role::Chat { origin, chat } => StatedRole::Chat { origin: origin.clone(), chat: chat.clone() },
-            Role::UnscopedChat => StatedRole::UnscopedChat,
-            Role::Worker { task_id } => StatedRole::Worker { task_id: task_id.clone() },
-            Role::Session { kind } => StatedRole::Session { kind: kind.clone() },
-            Role::Detached => StatedRole::Detached,
-            Role::Unknown(_) => return None,
-        };
-        Some(ForwardedCaller { node: node.to_string(), role, in_session: c.in_session, inbound_hop: c.inbound_hop, agent: c.agent.clone() })
-    }
-
-    fn role(&self) -> Role {
-        match &self.role {
-            StatedRole::Operator => Role::Operator,
-            StatedRole::Chat { origin, chat } => Role::Chat { origin: origin.clone(), chat: chat.clone() },
-            StatedRole::UnscopedChat => Role::UnscopedChat,
-            StatedRole::Worker { task_id } => Role::Worker { task_id: task_id.clone() },
-            StatedRole::Session { kind } => Role::Session { kind: kind.clone() },
-            StatedRole::Detached => Role::Detached,
-        }
-    }
 }
 
 impl Caller {
     /// The operator, for tests and in-process callers.
     pub fn operator() -> Self {
-        Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false, forwarded_from: None }
+        Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false }
     }
 
     /// The operator at a terminal: no Claude session in the process tree.
@@ -210,35 +140,6 @@ pub(crate) async fn caller_for(workspace_root: &Path, origin: &Origin, env_sessi
 }
 
 pub(crate) async fn caller_for_environment(workspace_root: &Path, origin: &Origin, env_session: Option<&str>, env_worker: Option<&str>) -> Caller {
-    // ADR-049 S4b: a command a node daemon runs for a worker carries the
-    // worker's statement in the start environment of `nucleus swarm
-    // forwarded` above it: the caller is exactly that statement, never the
-    // daemon's own process tree (a daemon started from a terminal is not
-    // the operator for the commands it runs). A statement that cannot be
-    // read is an unknown caller. The command's own environment can only
-    // restrict, as for every caller.
-    if let Origin::Nucleus(n) = origin {
-        if n.kind == proc_tree::SESSION_FORWARDED {
-            // The statement counts only while the primary's record holds its
-            // request as running with this token (memory/swarm.db, written
-            // by the node daemon), as a chat scope counts only while
-            // whatsapp.db holds its token.
-            let stated = n.forwarded.as_deref().and_then(|j| serde_json::from_str::<crate::swarm::forward::RunStatement>(j).ok());
-            let unknown = |why: &str| Caller { role: Role::Unknown(why.into()), agent: None, session_id: None, inbound_hop: 0, in_session: true, forwarded_from: None };
-            let Some(s) = stated else {
-                return unknown("a forwarded command without a readable caller statement");
-            };
-            if !crate::swarm::forward::token_ok(workspace_root, &s.id, &s.token, &s.caller).await {
-                return unknown("a forwarded command whose request is not running on this node");
-            }
-            let f = s.caller;
-            let mut role = f.role();
-            if let Some(task_id) = env_worker {
-                role = Role::Worker { task_id: Some(task_id.to_string()) };
-            }
-            return Caller { role, agent: f.agent.clone(), session_id: None, inbound_hop: f.inbound_hop, in_session: f.in_session, forwarded_from: Some(f.node.clone()) };
-        }
-    }
     let session_id = match origin {
         Origin::Nucleus(n) => n.session_id.clone().or_else(|| env_session.map(str::to_string)),
         Origin::OperatorSession { session_id } => session_id.clone().or_else(|| env_session.map(str::to_string)),
@@ -260,7 +161,7 @@ pub(crate) async fn caller_for_environment(workspace_root: &Path, origin: &Origi
     };
     let role = role_for(workspace_root, origin, env_session, env_worker).await;
     let in_session = env_session.is_some() || !matches!(origin, Origin::Terminal);
-    Caller { role, agent, session_id, inbound_hop, in_session, forwarded_from: None }
+    Caller { role, agent, session_id, inbound_hop, in_session }
 }
 
 async fn role_for(workspace_root: &Path, origin: &Origin, env_session: Option<&str>, env_worker: Option<&str>) -> Role {
@@ -518,7 +419,7 @@ mod tests {
                 scope: scope.map(str::to_string),
                 worker: worker.map(str::to_string),
                 session_id: None,
-                node: None, forwarded: None })
+            })
         };
         let ws = dir.path();
         // The operator, unless the environment's session id says otherwise

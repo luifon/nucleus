@@ -109,14 +109,6 @@ pub struct Agent {
     pub enabled: bool,
 }
 
-/// The repositories of the ADR-036 pipeline (`[[work.repos]]`), when it is
-/// enabled.
-pub fn pipeline_repos(settings: &crate::config::Settings) -> Vec<String> {
-    if !settings.work.enabled {
-        return vec![];
-    }
-    settings.work.repos.iter().map(|r| r.repo.clone()).collect()
-}
 
 fn default_true() -> bool {
     true

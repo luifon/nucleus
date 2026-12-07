@@ -392,9 +392,8 @@ fn f_a2_the_first_install_leaves_a_working_supervisor() {
 }
 
 #[test]
-fn m1_an_install_whose_supervisor_refuses_the_settings_refuses_and_records_it() {
+fn m1_an_install_whose_supervisor_refuses_the_settings_refuses() {
     let r = Root::new("1h");
-    std::fs::create_dir_all(r.root.join("memory/swarm")).unwrap();
     let rec = Recording::default();
     let old = r.build("old", &[], PASS);
     let text = std::fs::read_to_string(&old).unwrap().replace(
@@ -408,9 +407,6 @@ fn m1_an_install_whose_supervisor_refuses_the_settings_refuses_and_records_it() 
     assert!(e.contains("would not be supervised") && e.contains("`added_later`") && e.contains("nothing was installed"), "{e}");
     assert!(r.installed_text().contains("# build old"), "nothing was installed");
     assert_eq!(r.layout().generations().unwrap(), vec![1]);
-    let kept = nucleus_core::swarm::supervisor_check::load(&r.root).and_then(|k| k.problem).expect("the refusal is recorded");
-    assert!(kept.install_refused_wall.is_some(), "{kept:?}");
-    assert!(matches!(kept.cause, nucleus_core::swarm::supervisor_check::SupervisorCause::SettingsRefused { ref key } if key == "added_later"));
 }
 
 #[test]
@@ -481,89 +477,6 @@ fn a_snapshot_is_taken_only_for_changed_schemas_and_a_failed_one_stops_the_insta
 /// start again while it runs), so the swarm's "own jobs" beat must come
 /// from the supervisor itself: it is written during the window, not only
 /// when the supervisor ends. A dead supervisor writes nothing.
-#[test]
-fn f_l_the_window_supervisor_writes_the_jobs_beat_while_it_supervises() {
-    let r = Root::new("4s");
-    let rec = Recording::default();
-    r.install(&rec, &r.build("good", &[], PASS));
-    r.install(&rec, &r.build("next", &[], PASS));
-    let beats = r.root.join("memory/swarm/beats");
-    std::fs::create_dir_all(&beats).unwrap();
-    let beat = beats.join("generations");
-    let ends_at = r.window().ends_at;
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watcher = {
-        let (seen, stop, beat) = (seen.clone(), stop.clone(), beat.clone());
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                if beat.exists() && chrono::Utc::now().timestamp() < ends_at {
-                    seen.lock().unwrap().push(chrono::Utc::now().timestamp());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        })
-    };
-    r.supervise(&rec);
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    watcher.join().unwrap();
-    assert!(!seen.lock().unwrap().is_empty(), "the beat was written while the window was open");
-}
-
-/// F-L: on the swarm's primary, what the install says and does depends on
-/// what the window's supervisor (the rollback target) does, asked of that
-/// binary itself: it keeps the role when the target renews the jobs beat
-/// (or there is no window); otherwise the role moves, which needs the
-/// operator's --move-role, and is refused when no other node could take
-/// over.
-#[test]
-fn f_l_an_install_on_the_primary_says_what_happens_to_the_role() {
-    use std::os::unix::fs::PermissionsExt;
-    let r = Root::new("1h");
-    let rec = Recording::default();
-    r.install(&rec, &r.build("old", &[], PASS));
-    let l = r.layout();
-    assert!(!install::target_renews_beat(&l, 1), "a build that does not know the command answers no");
-    // A target whose binary states the capability.
-    let bin = l.gen_bin(1);
-    let text = std::fs::read_to_string(&bin).unwrap();
-    let patched = text.replacen("generations) case \"$2\" in", "generations) case \"$2\" in capabilities) echo supervisor-jobs-beat ;;", 1);
-    assert_ne!(text, patched, "the fake build's generations case");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(&bin, patched).unwrap();
-    assert!(install::target_renews_beat(&l, 1));
-
-    use install::SupervisorUnit::{Background, OwnProcess, Unread};
-    let keeps = install::primary_decision(11, Some(true), &[], false, Background).unwrap().unwrap();
-    assert!(keeps.contains("keeps the role through this install and its check window"), "{keeps}");
-    assert!(install::primary_decision(11, None, &[], false, OwnProcess).unwrap().unwrap().contains("keeps the role"));
-    let e = install::primary_decision(11, Some(false), &["node-b".into()], false, Unread).unwrap_err();
-    assert!(format!("{e:#}").contains("the role will move to another node (node-b)") && format!("{e:#}").contains("--move-role"), "{e:#}");
-    let moves = install::primary_decision(11, Some(false), &["node-b".into()], true, Unread).unwrap().unwrap();
-    assert!(moves.contains("the role moves to another node (node-b)"), "{moves}");
-    let e = install::primary_decision(11, Some(false), &[], true, Unread).unwrap_err();
-    assert!(format!("{e:#}").contains("no other node can take over: the service would stop"), "{e:#}");
-}
-
-/// Finding 3 after the acceptance on the final build: the refusal on a
-/// primary whose own supervisor unit is old said "Upgrade the worker
-/// first"; it names this node's unit and the command that reinstalls it.
-#[test]
-fn f3_the_refusal_names_this_nodes_old_supervisor_unit() {
-    use install::SupervisorUnit::{OwnProcess, Unread};
-    let e = format!("{:#}", install::primary_decision(17, Some(false), &["node-b".into()], false, OwnProcess).unwrap_err());
-    assert!(e.contains("this node's generations-supervisor unit is from an older build"), "{e}");
-    assert!(e.contains(install::UNITS_REINSTALL) && e.contains("install.sh generations-supervisor"), "{e}");
-    assert!(!e.contains("Upgrade the worker"), "{e}");
-    let e = format!("{:#}", install::primary_decision(17, Some(false), &[], false, OwnProcess).unwrap_err());
-    assert!(e.contains("the service would stop") && e.contains(install::UNITS_REINSTALL) && !e.contains("--move-role"), "{e}");
-    // The operator may still let the role move with an old unit.
-    assert!(install::primary_decision(17, Some(false), &["node-b".into()], true, OwnProcess).unwrap().unwrap().contains("the role moves"));
-    // Where the unit cannot be read, the earlier text stays.
-    let e = format!("{:#}", install::primary_decision(17, Some(false), &["node-b".into()], false, Unread).unwrap_err());
-    assert!(e.contains("Upgrade the worker first"), "{e}");
-}
-
 #[tokio::test]
 async fn a_failing_build_alerts_once_and_only_the_operator_rolls_it_back() {
     let r = Root::new("3s");
@@ -723,7 +636,6 @@ fn a_changed_window_length_changes_when_checks_end() {
     assert!(r.window().checks_failed());
 }
 
-
 #[tokio::test]
 async fn manual_rollback_restores_snapshots_and_advances_the_epoch() {
     let fixture = Root::new("1h");
@@ -753,21 +665,6 @@ async fn manual_rollback_restores_snapshots_and_advances_the_epoch() {
 // ── regression tests for the review of ADR-043 (/tmp/review-043.md) ─────────
 
 impl Root {
-    fn confirmations_db(&self) {
-        Connection::open(self.root.join("memory/work.db"))
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS confirmations (id INTEGER PRIMARY KEY, state TEXT NOT NULL, closed_at TEXT);
-                 INSERT INTO confirmations (state) VALUES ('pending');",
-            )
-            .unwrap();
-    }
-    fn confirmation_state(&self) -> String {
-        Connection::open(self.root.join("memory/work.db"))
-            .unwrap()
-            .query_row("SELECT state FROM confirmations ORDER BY id LIMIT 1", [], |r| r.get(0))
-            .unwrap()
-    }
     fn recover(&self, rec: &Recording) -> generations::txn::Recovered {
         *rec.root.lock().unwrap() = Some(self.root.clone());
         let l = self.layout();
@@ -871,7 +768,6 @@ fn h2_a_restore_that_fails_on_the_second_database_is_resumed_and_completed() {
     let rec = Recording::default();
     r.make_db("a.db", &[1]);
     r.make_db("b.db", &[1]);
-    r.confirmations_db();
     r.install(&rec, &r.build("good", &[("memory/a.db", &[1]), ("memory/b.db", &[1])], PASS));
     r.install(&rec, &r.build("bad", &[("memory/a.db", &[1, 2]), ("memory/b.db", &[1, 2])], FAIL));
     for db in ["a.db", "b.db"] {
@@ -909,7 +805,6 @@ fn h2_a_restore_that_fails_on_the_second_database_is_resumed_and_completed() {
     assert_eq!(r.window().status, Status::RolledBack);
     assert_eq!(generations::schema::ledger(&r.db("b.db")).unwrap(), vec![1], "b.db is restored too");
     assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 1, "one new epoch");
-    assert_eq!(r.confirmation_state(), "invalidated", "the confirmation in an unrestored work.db is closed");
     assert!(!l.txn_path().exists() && !r.gate_closed());
     assert!(rec.alert_text("recovered-rollback").contains("completed after an interruption"));
     let ev = rec.events();
@@ -987,22 +882,6 @@ fn h3_writers_are_stopped_for_the_restore_and_a_refused_stop_changes_nothing() {
     let start = ev.iter().rposition(|e| e.starts_with("start")).unwrap();
     assert!(stop < start, "{ev:?}");
     assert!(!r.gate_closed());
-}
-
-#[test]
-fn h4_confirmations_in_a_restored_work_db_are_invalidated() {
-    let r = Root::new("1h");
-    let rec = Recording::default();
-    r.make_db("work.db", &[1]);
-    r.confirmations_db();
-    r.install(&rec, &r.build("good", &[("memory/work.db", &[1])], PASS));
-    r.install(&rec, &r.build("bad", &[("memory/work.db", &[1, 2])], FAIL));
-    // The candidate answers the question (consumed) after the snapshot.
-    r.db("work.db").execute_batch("INSERT INTO schema_migrations VALUES (2, 'm', 'now'); UPDATE confirmations SET state = 'confirmed';").unwrap();
-    supervisor::answer(&r.layout(), Decision::RollBackNow).unwrap();
-    r.supervise(&rec);
-    assert_eq!(r.confirmation_state(), "invalidated", "the restored pending question is closed, never usable again");
-    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 1);
 }
 
 #[test]
@@ -2748,8 +2627,8 @@ fn m2_the_beat_during_a_window_needs_the_supervisors_progress() {
         supervisor::supervise(&l, &loader, &rec.deps()).unwrap()
     };
     let mark_at = |ago: Duration| {
-        let boot_ms = swarm_proto::clock::boot_now().saturating_sub(ago).as_millis() as u64;
-        let text = serde_json::json!({"boot_id": swarm_proto::clock::boot_id().unwrap(), "boot_ms": boot_ms, "pid": 1}).to_string();
+        let boot_ms = generations::clock::boot_now().saturating_sub(ago).as_millis() as u64;
+        let text = serde_json::json!({"boot_id": generations::clock::boot_id().unwrap(), "boot_ms": boot_ms, "pid": 1}).to_string();
         std::fs::write(l.supervisor_progress(), text).unwrap();
     };
     // A supervisor holds the lock (this test, through its own descriptor).
@@ -2779,20 +2658,4 @@ fn m2_the_beat_during_a_window_needs_the_supervisors_progress() {
     assert_eq!(s, supervisor::Supervised::Ran, "this instance supervises itself");
     assert!(s.beat());
     assert!(supervisor::progress_age(&l).is_ok(), "its own loop wrote a fresh mark");
-}
-
-/// Review L8: the install reads the installed generations-supervisor job
-/// (the committed unit and plist templates here) by the exact command
-/// token; the job's comment block names the marker too and alone is not
-/// the background form.
-#[test]
-fn l8_the_detached_job_is_read_from_its_command_not_its_comment() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for f in ["tools/systemd/nucleus-generations-supervisor.service.example", "tools/launchd/generations-supervisor.plist.example"] {
-        let text = std::fs::read_to_string(repo.join(f)).unwrap();
-        assert!(install::job_is_detached(&text), "{f}");
-        let comment_only: String = text.lines().filter(|l| !l.contains(": supervisor-detached;")).collect::<Vec<_>>().join("\n");
-        assert!(comment_only.contains("supervisor-detached"), "{f}: the comment names the marker");
-        assert!(!install::job_is_detached(&comment_only), "{f}: a comment alone is not the background form");
-    }
 }

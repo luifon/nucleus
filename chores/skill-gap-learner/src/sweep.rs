@@ -94,8 +94,6 @@ pub struct PassReport {
     pub pass: &'static str,
     pub sessions: usize,
     pub skipped_agent: usize,
-    /// Sessions that ran on another machine (fix round of S11, M8).
-    pub other_machine: usize,
     pub unknown_machine: usize,
     pub parts_filtered: usize,
     pub reviewed: usize,
@@ -167,32 +165,15 @@ pub struct Env<'a> {
     pub library_summary: &'a (dyn Fn() -> String + Sync),
     /// Unix seconds.
     pub now: i64,
-    /// ADR-049 fix round of S6 (N3 b): on a worker, the writes go to the
-    /// primary as filings; `None`: the store itself (unchanged).
-    pub filer: Option<&'a dyn nucleus_core::skill_learner::filing::Filer>,
+
 }
 
 impl<'a> Env<'a> {
-    /// The write calls (the store, or the filer).
+    /// Writes to the learner store.
     pub fn w(&self) -> nucleus_core::skill_learner::filing::Writer<'a> {
-        nucleus_core::skill_learner::filing::Writer { pool: self.pool, filer: self.filer }
+        nucleus_core::skill_learner::filing::Writer::direct(self.pool)
     }
 
-    /// The end of one reviewed window: a worker sends its filing now.
-    async fn end(&self, key: &str) -> Result<()> {
-        match self.filer {
-            Some(f) => f.end_window(key).await,
-            None => Ok(()),
-        }
-    }
-}
-
-/// The pass stops because the primary did not take a filing; the position
-/// stays and the window is reviewed again at the next run.
-fn stop_unfiled(report: &mut PassReport, e: anyhow::Error, remaining: usize) {
-    report.error = Some(format!("{e:#}"));
-    report.stopped = Some("the primary did not take the filing; the position stays".into());
-    report.remaining = remaining;
 }
 
 /// The live start (see `source::LIVE_START_KEY`), set on the first run.
@@ -391,53 +372,19 @@ async fn run_pass_into(
     backend: &dyn Backend,
     report: &mut PassReport,
 ) -> Result<()> {
-    #[allow(unused_mut)]
-    let mut ledger_rows = ledger::all(env.pool).await?;
-    if env.filer.is_some_and(|f| f.forwards()) {
-        if let Some(node) = env.filer.and_then(|f| f.node()) {
-            nucleus_core::skill_learner::filing::worker_ledger(node, &mut ledger_rows);
-        }
-        nucleus_core::skill_learner::filing::overlay_ledger(env.ws, &mut ledger_rows).await?;
-    }
+    let ledger_rows = ledger::all(env.pool).await?;
     let labels = source::labels(env.ws).await;
     let index_sessions = match env.index {
         Some(p) => session_index::eligible_sessions(p).await?,
         None => Vec::new(),
     };
     let live_start = live_start(env.ws, env.now, !opts.dry_run).await?;
-    let mut inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &index_sessions, live_start);
-    let ownership = session_index::TranscriptOwnership::load(env.ws)?;
-    let owners: std::collections::HashMap<_, _> = index_sessions
-        .iter()
-        .map(|session| (session.session_id.as_str(), session.machine.as_deref()))
-        .collect();
-    let mut here = |c: &source::Candidate| {
-        let owner = owners.get(c.session_id.as_str()).copied().flatten();
-        let local = ownership.local(&c.path, &c.session_id, owner);
-        match local {
-            Some(true) => true,
-            Some(false) => {
-                report.other_machine += 1;
-                false
-            }
-            None => {
-                report.unknown_machine += 1;
-                false
-            }
-        }
-    };
-    inv.live.retain(&mut here);
-    inv.backfill.retain(&mut here);
-    inv.skipped.retain(&mut here);
+    let inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &index_sessions, live_start);
     report.skipped_agent = inv.skipped.len();
     if !opts.dry_run {
         for c in &inv.skipped {
             let mark = ledger::Mark { position: 0, file_size: c.size, head_hash: None, text_turns: None };
             env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::SkippedAgent, None).await?;
-            if let Err(e) = env.end(&format!("skip:{}", c.session_id)).await {
-                stop_unfiled(report, e, 0);
-                return Ok(());
-            }
         }
     }
     let candidates = match pass {
@@ -466,10 +413,6 @@ async fn run_pass_into(
             if c.source == Source::Transcript && !opts.dry_run && loaded.from == c.from && !loaded.deferred {
                 if let Some(size) = c.size {
                     env.w().record_size(&c.session_id, c.from, size).await?;
-                    if let Err(e) = env.end(&format!("size:{}:{size}", c.session_id)).await {
-                        stop_unfiled(report, e, candidates.len() - i);
-                        break 'sessions;
-                    }
                 }
             }
             continue;
@@ -501,9 +444,6 @@ async fn run_pass_into(
             // ADR-049 S6: each review (one part of one session and the
             // suggestions it files) runs only while this node holds a
             // control permit; the ledger stays at the last reviewed part.
-            if !opts.dry_run && env.filer.is_none() && !nucleus_core::swarm::gate::unit_continues(env.ws, "skill-gap-learner") {
-                break 'sessions;
-            }
             let size = if k + 1 == count && !loaded.deferred { c.size } else { None };
             let signals = serde_json::to_string(&part.signals).ok();
             let mark = ledger::Mark {
@@ -518,10 +458,6 @@ async fn run_pass_into(
                     report.lines.push(format!("skip   {} [{}..{}) {:?}", c.session_id, part.from, part.to, part.signals));
                 } else {
                     env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::Filtered, signals.as_deref()).await?;
-                    if let Err(e) = env.end(&format!("{}:{}:{}..{}", pass.as_str(), c.session_id, part.from, part.to)).await {
-                        stop_unfiled(report, e, candidates.len() - i);
-                        break 'sessions;
-                    }
                 }
                 continue;
             };
@@ -597,10 +533,6 @@ async fn run_pass_into(
                     )
                     .await?;
                     env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::Reviewed, signals.as_deref()).await?;
-                    if let Err(e) = env.end(&key).await {
-                        stop_unfiled(report, e, candidates.len() - i);
-                        break 'sessions;
-                    }
                     report.reviewed += 1;
                     report.evidence += o.evidence_for.len();
                     report.lines.push(format!("{} [{}..{}): {detail}", c.session_id, part.from, part.to));
@@ -615,20 +547,13 @@ async fn run_pass_into(
                     if failures >= MAX_FAILURES {
                         env.w().advance(&c.session_id, c.source, c.agent.as_deref(), &mark, Outcome::GaveUp, signals.as_deref()).await?;
                     }
-                    if let Err(e) = env.end(&key).await {
-                        stop_unfiled(report, e, candidates.len() - i);
-                        break 'sessions;
-                    }
                     continue 'sessions;
                 }
                 Err(e @ ReviewError::Infra(_)) => {
                     let msg = e.to_string();
-                    let waited = e.waits();
-                    if env.filer.is_none() {
-                        env.w().finish_run(run_id, if waited { "waited" } else { "failed" }, None, 0, 0, Some(&msg)).await?;
-                    }
-                    report.error = (!waited).then(|| msg.clone());
-                    report.stopped = Some(if waited { "the review waited at the send gate".into() } else { "the reviewer could not be reached".into() });
+                        env.w().finish_run(run_id, "failed", None, 0, 0, Some(&msg)).await?;
+                    report.error = Some(msg.clone());
+                    report.stopped = Some("the reviewer could not be reached".into());
                     report.remaining = candidates.len() - i;
                     break 'sessions;
                 }
@@ -659,17 +584,7 @@ pub async fn waiting(env: &Env<'_>) -> Result<Vec<Waiting>> {
     let live_start = live_start(env.ws, env.now, false).await?;
     let inv = source::inventory(&env.transcripts_dir, env.cfg, &ledger_rows, &labels, &[], live_start);
     let mut out = Vec::new();
-    let ownership = session_index::TranscriptOwnership::load(env.ws)?;
-    let owners = match env.index {
-        Some(index) => session_index::eligible_sessions(index).await?,
-        None => Vec::new(),
-    };
     for c in inv.live.into_iter().filter(|c| c.source == Source::Transcript) {
-        let owner = owners.iter().find(|s| s.session_id == c.session_id)
-            .and_then(|s| s.machine.as_deref());
-        if ownership.local(&c.path, &c.session_id, owner) != Some(true) {
-            continue;
-        }
         let path = c.path.clone();
         let read = match tokio::task::spawn_blocking(move || transcript_events(&path, 0)).await? {
             Ok(r) => r,
@@ -719,9 +634,6 @@ mod tests {
         prompts: Arc<Mutex<Vec<String>>>,
         opened: Arc<Mutex<usize>>,
         fail_open: bool,
-        /// The session start waits at the send gate (a refused permit) in
-        /// this workspace.
-        waits_in: Option<PathBuf>,
         /// SQL run when a review session closes (before its items are
         /// filed), to make a later step of the pass fail.
         on_close: Option<(SqlitePool, &'static str)>,
@@ -765,11 +677,6 @@ mod tests {
             if self.fail_open {
                 anyhow::bail!("spawn failed");
             }
-            if let Some(ws) = &self.waits_in {
-                // The permit ends between the unit's check and the start.
-                nucleus_core::swarm::test_support::set_gate(ws, nucleus_core::swarm::test_support::Gate::NotPrimary, "");
-                nucleus_core::swarm::gate::act(ws, &nucleus_core::swarm::gate::Action::read())?;
-            }
             let mut n = self.opened.lock().unwrap();
             *n += 1;
             Ok(Box::new(FakeSession { fake: self.clone(), id: format!("rev-{n}") }))
@@ -811,7 +718,6 @@ mod tests {
             transcripts_dir: w.dir.clone(),
             library_summary: s,
             now: w.now,
-            filer: None,
         }
     }
 
@@ -892,84 +798,8 @@ mod tests {
         ], 10 * 86_400);
         let fake = Fake::with(&[&reply(vec![])]);
         let report = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
-        assert_eq!((report.unknown_machine, report.sessions, fake.prompts().len()), (0, 1, 1));
+        assert_eq!((report.sessions, fake.prompts().len()), (1, 1));
         assert!(ledger::all(&w.pool).await.unwrap().contains_key("s-unowned"));
-    }
-
-    #[tokio::test]
-    async fn the_sweep_skips_a_transcript_from_another_machine() {
-        let w = world().await;
-        use nucleus_core::swarm::test_support::{PRIMARY, set_named_gate};
-        set_named_gate(&w.ws, PRIMARY, "node-a", "transcripts_shared = true", "");
-        let first = |cwd: &std::path::Path| json!({"type": "user", "cwd": cwd, "message": {"role": "user", "content": "release the build"}}).to_string();
-        let lines = |cwd: &std::path::Path| [first(cwd), asst("Pushed it."), user("no, you forgot to run the tests first"), asst("Running them now.")];
-        transcript(&w, "s-foreign", &lines(&w.ws.with_file_name("other-node")), 10 * 86_400);
-        transcript(&w, "s-local", &lines(&w.ws), 10 * 86_400);
-        let fake = Fake::with(&[&reply(vec![])]);
-        let report = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
-        assert_eq!((report.unknown_machine, report.sessions), (1, 1));
-        assert_eq!(fake.prompts().len(), 1);
-        assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-foreign"));
-    }
-
-    #[tokio::test]
-    async fn identical_workspace_paths_use_the_indexed_machine() {
-        let a = world().await;
-        let mut b = world().await;
-        let a_index = session_index::open(&a.ws).await.unwrap();
-        let b_index = session_index::open(&b.ws).await.unwrap();
-
-        // Both machines see the same file paths, but each keeps its own
-        // index identity and review ledger.
-        b.dir = a.dir.clone();
-        use nucleus_core::swarm::test_support::{PRIMARY, set_named_gate};
-        for (ws, node) in [(&a.ws, "machine-a"), (&b.ws, "machine-b")] {
-            set_named_gate(ws, PRIMARY, node, "transcripts_shared = true", "");
-        }
-        let first = json!({"type": "user", "cwd": a.ws, "message": {"role": "user", "content": "release the build"}}).to_string();
-        let lines = [first, asst("Pushed it."), user("no, run the tests first"), asst("Running them now.")];
-        transcript(&a, "s-a", &lines, 10 * 86_400);
-        transcript(&a, "s-b", &lines, 10 * 86_400);
-        let mut tagged = vec![json!({
-            "type": "nucleus-session-start",
-            "sessionId": "s-foreign",
-            "machine": "machine-a"
-        }).to_string()];
-        tagged.extend(lines.clone());
-        transcript(&a, "s-foreign", &tagged, 10 * 86_400);
-        transcript(&a, "s-unowned", &lines, 10 * 86_400);
-
-
-        for (w, index, machine, own, foreign) in [
-            (&a, &a_index, "machine-a", "s-a", "s-b"),
-            (&b, &b_index, "machine-b", "s-b", "s-a"),
-        ] {
-            sqlx::query("INSERT INTO session_index_machine VALUES (1, ?1)")
-                .bind(machine)
-                .execute(index).await.unwrap();
-            for (id, owner) in [("s-a", "machine-a"), ("s-b", "machine-b")] {
-                sqlx::query("INSERT INTO indexed_sessions
-                    (session_id, path, mtime, size, eligible, turn_count, indexed_at, start_cwd, machine)
-                    VALUES (?1, ?2, 0, 0, 1, 4, '', ?3, ?4)")
-                    .bind(id)
-                    .bind(w.dir.join(format!("{id}.jsonl")).to_string_lossy().as_ref())
-                    .bind(w.ws.to_string_lossy().as_ref())
-                    .bind(owner)
-                    .execute(index).await.unwrap();
-            }
-
-            let fake = Fake::with(&[&reply(vec![]), &reply(vec![])]);
-            let report = pass(w, Some(index), Pass::Backfill, opts(5), &fake).await;
-            let local_start = machine == "machine-a";
-            assert_eq!(report.other_machine, if local_start { 1 } else { 2 });
-            assert_eq!(report.sessions, if local_start { 2 } else { 1 });
-            assert_eq!(report.unknown_machine, 1);
-            let ledger = ledger::all(&w.pool).await.unwrap();
-            assert!(ledger.contains_key(own));
-            assert!(!ledger.contains_key(foreign));
-            assert_eq!(ledger.contains_key("s-foreign"), local_start);
-            assert!(!ledger.contains_key("s-unowned"));
-        }
     }
 
     #[tokio::test]
@@ -1033,71 +863,6 @@ mod tests {
         assert!(p.contains(&format!("#{} create release-build", s.id)), "pending suggestions are shown");
         assert_eq!(suggestions::get(&w.pool, s.id).await.unwrap().unwrap().evidence.len(), 2);
         assert_eq!(ledger::all(&w.pool).await.unwrap()["s-old"].position, 7, "after the turn_duration record");
-    }
-
-    /// ADR-049 fix round of S6 (N3 b): a worker's pass. Its store is the
-    /// replica (never written); each window's writes go to the primary as
-    /// one filing. An unreachable primary stops the pass with the position
-    /// unchanged and nothing queued; at the next run the window is filed,
-    /// the primary has the suggestion with the worker's name, and the
-    /// worker's own copy of the position keeps a late replica from
-    /// reviewing the window again.
-    #[tokio::test]
-    async fn a_worker_files_its_windows_with_the_primary() {
-        use nucleus_core::skill_learner::filing::{self, Filer, Filing, Forward, Send_};
-        struct ToPrimary {
-            ws: std::path::PathBuf,
-            pool: SqlitePool,
-            roots: LibraryRoots,
-            up: std::sync::Mutex<bool>,
-        }
-        #[async_trait]
-        impl Send_ for ToPrimary {
-            async fn send(&self, _id: &str, f: &Filing) -> anyhow::Result<nucleus_core::swarm::forward::Answer> {
-                if !*self.up.lock().unwrap() {
-                    anyhow::bail!("forward-unreachable: nothing was queued");
-                }
-                let r = filing::apply_filing(&self.pool, &self.ws, &self.roots, f, "node-w").await?;
-                assert!(r.failed.is_empty(), "{:?}", r.failed);
-                Ok(nucleus_core::swarm::forward::Answer {
-                    outcome: nucleus_core::swarm::forward::Outcome { code: 0, stdout: String::new(), stderr: String::new(), cut: false },
-                    repeated: false,
-                    primary: "p".into(),
-                })
-            }
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            let w = world().await;
-            let p = world().await;
-            transcript(&w, "s-w", &[user("release the build"), asst("Pushed it."), user("no, you forgot to run the tests first"), asst("Running them now.")], 10 * 86_400);
-            let to = ToPrimary { ws: p.ws.clone(), pool: p.pool.clone(), roots: p.roots.clone(), up: std::sync::Mutex::new(false) };
-            let filer = Forward::new(&w.ws, "node-w", &to, Default::default());
-            let s = summary;
-            let mut e = env(&w, None, &s);
-            e.filer = Some(&filer);
-            let item = reply(vec![create_item("release-build", DRAFT, "you forgot to run the tests first")]);
-            let fake = Fake::with(&[&item, &item]);
-            let r = run_pass(&e, Pass::Backfill, opts(5), &fake).await.unwrap();
-            assert!(r.stopped.as_deref().unwrap_or("").contains("the primary did not take the filing"), "{}", r.summary());
-            assert!(filer.own_position("s-w").await.is_none());
-            assert!(suggestions::list(&p.pool, &[SuggestionStatus::Pending]).await.unwrap().is_empty());
-            *to.up.lock().unwrap() = true;
-            let r = run_pass(&e, Pass::Backfill, opts(5), &fake).await.unwrap();
-            assert_eq!(r.reviewed, 1, "{}", r.summary());
-            let filed = suggestions::list(&p.pool, &[SuggestionStatus::Pending]).await.unwrap();
-            assert_eq!(filed.len(), 1);
-            let from: Option<String> = sqlx::query_scalar("SELECT from_machine FROM suggestions").fetch_one(&p.pool).await.unwrap();
-            assert_eq!(from.as_deref(), Some("node-w"));
-            assert_eq!(ledger::all(&p.pool).await.unwrap()[&filing::worker_session_id("node-w", "s-w")].position, 4);
-            assert!(suggestions::list(&w.pool, &[SuggestionStatus::Pending]).await.unwrap().is_empty(), "the worker's store is not written");
-            assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s-w"));
-            assert_eq!(filer.own_position("s-w").await.map(|p| p.0), Some(4));
-            // The replica has not received the primary's row yet: no second review.
-            let again = run_pass(&e, Pass::Backfill, opts(5), &fake).await.unwrap();
-            assert_eq!((again.sessions, again.reviewed), (0, 0), "{}", again.summary());
-        })
-        .await
-        .expect("time limit");
     }
 
     #[tokio::test]
@@ -1261,47 +1026,6 @@ mod tests {
         let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
         assert!(r.error.is_some(), "{}", r.summary());
         assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s1"));
-    }
-
-    /// S3-05: a review whose session waited at the send gate is recorded as
-    /// waited, not failed; the pass reports no error and the ledger stays.
-    #[tokio::test]
-    async fn a_review_that_waited_is_no_failure() {
-        use nucleus_core::swarm::test_support::{self, Gate};
-        let w = world().await;
-        transcript(&w, "s1", &[user("deploy"), user("no, wrong host"), asst("ok")], 5 * 86_400);
-        test_support::set_gate(&w.ws, test_support::PRIMARY, "");
-        let _ = Gate::Off;
-        let fake = Fake { waits_in: Some(w.ws.clone()), ..Fake::default() };
-        let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
-        assert!(r.error.is_none(), "{}", r.summary());
-        assert!(r.stopped.as_deref().unwrap().contains("waited at the send gate"));
-        let outcome: String = sqlx::query_scalar("SELECT outcome FROM review_runs ORDER BY rowid DESC LIMIT 1").fetch_one(&w.pool).await.unwrap();
-        assert_eq!(outcome, "waited");
-        assert!(!ledger::all(&w.pool).await.unwrap().contains_key("s1"), "the ledger did not move");
-    }
-
-    /// ADR-049 S6: a pass whose control permit ends between two reviews
-    /// stops before the second; the ledger keeps the first.
-    #[tokio::test]
-    async fn a_pass_whose_permit_ends_stops_before_its_next_review() {
-        use nucleus_core::swarm::{gate::unit_hook, test_support};
-        let _serial = unit_hook::serial();
-        let w = world().await;
-        for (i, sid) in ["a", "b", "c"].iter().enumerate() {
-            transcript(&w, sid, &[user("build it"), user("no, wrong target"), asst("ok")], (10 + i as i64) * 86_400);
-        }
-        test_support::set_gate(&w.ws, test_support::PRIMARY, "");
-        unit_hook::set(&w.ws, |ws, n| {
-            if n == 1 {
-                test_support::set_gate(ws, test_support::Gate::NotPrimary, "");
-            }
-        });
-        let fake = Fake::with(&[r#"{"items": []}"#, r#"{"items": []}"#, r#"{"items": []}"#]);
-        let r = pass(&w, None, Pass::Backfill, opts(5), &fake).await;
-        unit_hook::clear();
-        assert_eq!(fake.prompts().len(), 1, "the second review is not asked: {}", r.summary());
-        assert_eq!(r.reviewed, 1);
     }
 
     #[tokio::test]
