@@ -621,16 +621,17 @@ skill-fires, and other Nucleus sessions cannot use this command.
 Read and write the list only with `./target/release/nucleus needs-me`; never
 open `memory/attention.db` or the vault's `.needs-me/` folder directly. With
 `[needs_me] mode = "remote"` in `nucleus.toml` the list is one database on
-the homelab and the command reaches it over SSH. When the homelab does not
-answer, a read shows the copy and says from when (`origin`), `add` keeps the
-task in a block labelled "pending, not yet on the list", and every other
-write ends with one of three messages, which mean different things: "The
-change was not made" (tell the operator it was not made; do it again when
-the homelab is back), "It is not confirmed whether the change was made" (do
-NOT repeat it; the next read asks the homelab and shows the outcome under
-`pending.changes`), or "The homelab refused the change" (say why). A refused
-add moves to `pending/failed/`; file it again with `needs-me refile <file>`.
-Do not retry in a loop, and do not report a kept add as being on the list.
+the homelab and the command reaches it over SSH. When the homelab is not
+reachable, a read shows the copy and says from when (`origin`), `add` writes
+the task as one markdown note into the vault's `0-Inbox/Needs-me/` folder
+and says so (the homelab files it later; the notes waiting there are listed
+under `notes`), and every other change is refused with "The change was not
+made" (tell the operator; do it again when the homelab is back). A change
+that got no answer ends with "It is not confirmed whether the change was
+made": read the list and repeat the change only if it is not there. "The
+homelab refused the change" means the list's rules refused it (say why). Do
+not retry in a loop, and do not report a task written as a note as being on
+the list.
 
 ## When in doubt
 

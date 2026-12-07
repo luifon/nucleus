@@ -55,10 +55,9 @@ Unknown fields are refused. "Do it on X" is `planned_at`; set `due_at` only
 when he says it is a deadline. Resolve relative days ("tomorrow",
 "Saturday") against today in his time zone.
 
-The same add without a `source_key` repeated within 10 minutes (same source,
-title, category, description, link, dates and urgency, item still open)
-returns the first item instead of a second one. If he really wants two
-identical items, make the text differ.
+Every add without a `source_key` files a new item. Before adding an item a
+second time (for example after an error), run `list` and check that it is
+not there already.
 
 ## Edit, done, reopen
 
@@ -86,23 +85,23 @@ category.
 
 ## Problems
 
-Items the operator added on his computer while this machine could not be
-reached are applied here later. When one cannot be applied, or waits longer
-than 10 minutes, the program records a problem:
+Items the operator writes as notes in the vault's `0-Inbox/Needs-me/`
+folder (by hand, or by his computer while this machine could not be
+reached) are filed by a job here every 30 minutes. When a note cannot be
+read as tasks, or a run of that job fails, the program records a problem:
 
 ```bash
 /needs-me/bin/needs-me problems list        # problems not reported yet
 /needs-me/bin/needs-me problems ack <id>    # after you told him
 ```
 
-Each problem has `kind` (`failed-file`: the item could not be applied, the
-`detail.reason` says why; `pending-waiting`: an item has waited more than 10
-minutes, usually for a category this list does not have), `subject` (the
-file name) and `recorded_at`. Tell him in one or two plain sentences per
-problem: the item's title if known, what went wrong, and what he can do
-(add the category, or add the item again). He can file a failed item again
-from his computer (`needs-me refile <file>`). Then `ack` it. Do not edit or
-delete anything to make a problem go away.
+Each problem has `kind` (`note`: a note was not filed, `detail.file` names
+it and `detail.reason` says why; `filing-job`: a run of the job failed,
+`detail.detail` says how, and the notes wait for the next run), `subject`
+and `recorded_at`. Tell him in one or two plain sentences per problem: the
+note's file name, what went wrong, and what he can do (rewrite the note as
+one or more tasks, or delete it). Then `ack` it. Do not edit, move or delete
+a note or anything else to make a problem go away.
 
 # Failure modes
 
@@ -113,11 +112,9 @@ delete anything to make a problem go away.
 - **Unknown field**: a field name is wrong (for example `due` instead of
   `due_at`). Fix the name; do not drop data.
 - **Wrong date field**: "do it on X" is `planned_at`, not `due_at`.
-- **Reused key or repeated add**: the output is an existing item. Check its
-  `created_at` before telling him a new item was added.
+- **Reused key**: the output is an existing item. Check its `created_at`
+  before telling him a new item was added.
 - **The program cannot open the list** (`there is no ledger at …`, a busy
   database): report it to him as an error of the list; do not retry in a
-  loop and do not create a database.
-- **The list was handed over** (`this copy of the list was handed over`):
-  the list moved to another machine. Stop using it and tell him; do not
-  copy or edit the database file.
+  loop and do not create a database. During a move of the list the file is
+  not there: tell him, and do not create or copy one.
