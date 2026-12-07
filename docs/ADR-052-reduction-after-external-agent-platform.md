@@ -1,8 +1,8 @@
 # ADR-052 — Reduction of Nucleus after the move to an external agent platform
 
-Date: 2026-12-06
-Status: accepted. Decision 1 is done on the branch that contains this ADR.
-Decision 3 is a plan for later rounds.
+Date: 2026-12-06 (third round added 2026-12-07)
+Status: accepted. Decision 1, round 2 and the third round are done on the
+branch that contains this ADR. Decision 3 is a plan for later rounds.
 
 ## Context
 
@@ -105,8 +105,8 @@ when the list has at least one item. The list title shown to the operator is
   typed confirmation. They allow a return to a working build.
 - **Store migrations (ADR-020)** — the versioned migrations, so that old
   databases open after every change.
-- **The model check job (ADR-049 C6)** — the monthly model comparison. The
-  platform does not provide it.
+- **The model check job (ADR-049 C6)** — kept in the first round; removed
+  in the third round (below).
 - **The operator's list of things he must do (ADR-051)** — his own tasks in
   his own store (`memory/attention.db`).
 - **The document library (ADR-018)** — his personal documents stay in his
@@ -132,12 +132,62 @@ These functions remain in Nucleus pending a future decision.
 - **Scheduled reminders that an agent runs (ADR-006, ADR-008 skill-fires).**
   The platform runs these as routines. Plain text reminders move with them
   when the platform delivers them to the same places.
-- **The chat venues (the WhatsApp and Discord bots).**
+- **The chat venue (the WhatsApp bot).** The Discord bot was removed in
+  the third round.
+
 The operator set this rule for the migration: a function is removed from
 Nucleus only after the same capability works on the platform. Each removal is
 a new commit. History is not rewritten.
 
+## Third round (2026-12-07)
+
+The agents now run on the external platform. The operator approved each
+removal below on 2026-12-07. Each is its own commit.
+
+**The Discord bot.** Removed: the `discord` crate and `nucleus discord`,
+its job and templates, its persona, `core::discord_sdk` and
+`core::health`, the `[discord]` settings and the `DISCORD_*` variables,
+the `discord-home` reminder channel, the `discord-home` origin of
+background tasks with the outbox send, the mail job's Discord digest (its
+counts now go to the job's diary entry), and the WhatsApp bot's Discord
+alerts on link outages (now error lines in its log). The reminders CLI
+has no built-in channel any more: `--body` needs `--channels`, and a
+`--system-prompt` reminder without `--channels` uses `[reminders]
+default_channels` or is refused. Required was chosen over a `whatsapp-dm`
+default because a default sends text to a place the caller did not name.
+Stored rows that name `discord-home` still load; a due one fails on that
+channel with a message that says to cancel and add it again. The live
+database had only finished and cancelled reminders on that channel.
+
+**The dashboard's agents and tasks pages.** Removed with their API routes,
+DTOs, navigation entries, the status page's agents tile and the dashboard
+link in task result messages. The automatic skill edits list moved to the
+skills page (`/skills?auto_edit=N`). The `nucleus tasks` CLI and the
+`memory/tasks.db` code stay: the WhatsApp chat session starts and reads
+tasks with the CLI, and the bot runs `nucleus tasks sweep`. The operator
+may want a similar view later, built on what the external platform
+provides.
+
+**The model check job (ADR-049 C6).** Removed with `core::models::check`,
+the `models check|record|due|recommendation` commands, the
+`model-recommendation` reminder channel, its Blocked-list line and the
+`memory/models.db` store registration. Nothing else read them.
+`nucleus models show` and `nucleus models fallback` stay.
+
+**What stays.** The documents page, the document library and its send
+path: the operator uses them and wants the page to read the home server's
+library later. Until the switch of WhatsApp to the platform, these stay
+too: the WhatsApp bot, reminders, the brain-dump group, the distiller, the
+diary, the bot restart job and the mail job.
+
+**Not in the code.** The rehearsal jobs are removed from the machine by
+the operator; they have no definition in this repository.
+
 ## Consequences
+
+**At install after round 3.** The README section "Remove round 3 jobs and
+settings" lists the jobs to unload, the `.env` and `nucleus.toml` keys to
+delete and how to handle a stored `discord-home` reminder.
 
 **At install on an existing clone.** A `nucleus.toml` that still has
 `[approvals]`, `[sandbox]`, `[checked_output]`, `[[service]]`, `[instance]`,
