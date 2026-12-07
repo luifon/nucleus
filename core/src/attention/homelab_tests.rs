@@ -763,7 +763,8 @@ async fn a_note_is_filed_once_with_its_ids_and_archived_by_month() {
         .unwrap();
     assert_eq!(filed.ids.len(), 2);
     assert_eq!(filed.outcome, "filed");
-    let archived = folder.join("filed/2026-12/Errands.md");
+    let take_id = keys(&db).await[0].split('#').next().unwrap().to_owned();
+    let archived = folder.join(format!("filed/2026-12/Errands [{take_id}].md"));
     assert_eq!(PathBuf::from(&filed.moved_to), archived);
     let text = std::fs::read_to_string(&archived).unwrap();
     assert!(text.starts_with("Buy milk and call the plumber\n"));
@@ -828,7 +829,7 @@ async fn the_job_continues_a_taken_note_after_a_stop_at_each_step() {
     let third = take().await.unwrap();
     assert!(third.notes.is_empty(), "no session for a committed note");
     assert_eq!(third.finished, ["Errands.md"]);
-    assert_eq!(names(&month), ["Errands.md"]);
+    assert_eq!(names(&month), [format!("Errands [{take_id}].md")]);
     assert!(takes(dir.path()).is_empty());
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
 
@@ -838,53 +839,101 @@ async fn the_job_continues_a_taken_note_after_a_stop_at_each_step() {
     std::fs::write(root.join(&take_id).join("Errands.md"), "Buy milk\n").unwrap();
     let fourth = take().await.unwrap();
     assert_eq!(fourth.finished, ["Errands.md"]);
-    assert_eq!(names(&month), ["Errands.md"], "one archive");
+    assert_eq!(names(&month), [format!("Errands [{take_id}].md")], "one archive");
     assert!(takes(dir.path()).is_empty());
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
 }
 
-/// The archive is created as a new file: an existing file with its name is
-/// never replaced; the archive gets the next number.
+/// Review 3, finding 1: the archive's name comes from the take id
+/// (`<name> [<take id>].md`) and is created only when no file has it. Two
+/// notes of one name get two archives; a file of the archive's name without
+/// the take's line is never replaced and the taken note stays; with the
+/// take's line it is the archive and only the taken note is deleted.
 #[tokio::test]
-async fn the_archived_note_never_replaces_a_file() {
+async fn the_archive_is_named_by_the_take_id_and_never_replaces_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = ledger(dir.path()).await;
     let (_, folder) = vault(dir.path());
+    let work = work_dir(dir.path());
     let month = folder.join("filed/2026-12");
     std::fs::create_dir_all(&month).unwrap();
     std::fs::write(month.join("todo.md"), "an older archive, edited by hand\n").unwrap();
     let now = at("2026-12-07T15:00:00Z");
+    let mut archives = Vec::new();
     for (text, title) in [("first\n", "First"), ("second\n", "Second")] {
         std::fs::write(folder.join("todo.md"), text).unwrap();
         let read = sha(&folder.join("todo.md"));
-        notes::file(&db, &folder, "todo.md", &read, vec![item("Home", title)], now, chrono_tz::UTC).await.unwrap();
+        let filed = notes::file(&db, &folder, "todo.md", &read, vec![item("Home", title)], now, chrono_tz::UTC).await.unwrap();
+        let take_id = keys(&db).await.into_iter().find(|k| !archives.iter().any(|(t, _): &(String, String)| k.starts_with(t.as_str()))).unwrap();
+        let take_id = take_id.split('#').next().unwrap().to_owned();
+        assert_eq!(PathBuf::from(&filed.moved_to), month.join(format!("todo [{take_id}].md")));
+        archives.push((take_id, text.to_owned()));
     }
     assert_eq!(std::fs::read_to_string(month.join("todo.md")).unwrap(), "an older archive, edited by hand\n");
-    assert!(std::fs::read_to_string(month.join("todo 2.md")).unwrap().starts_with("first\n"));
-    assert!(std::fs::read_to_string(month.join("todo 3.md")).unwrap().starts_with("second\n"));
-    assert_eq!(listing(&db, true).await.unwrap().items.len(), 2);
+    for (take_id, text) in &archives {
+        assert!(std::fs::read_to_string(month.join(format!("todo [{take_id}].md"))).unwrap().starts_with(text.as_str()));
+    }
+
+    // A taken note whose archive name is held by another file.
+    let take_id = "20261207T150000Z-0123abcd";
+    let root = dir.path().join(notes::TAKEN_DIR);
+    std::fs::create_dir(root.join(take_id)).unwrap();
+    std::fs::write(root.join(take_id).join("Errands.md"), "Buy milk\n").unwrap();
+    let held = month.join(format!("Errands [{take_id}].md"));
+    std::fs::write(&held, "written by hand\n").unwrap();
+    let taken = notes::take(&db, &folder, &work, Utc::now(), std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert_eq!(taken.notes.len(), 1);
+    answer(&work, serde_json::json!({"notes": [{"note": "note-1.md", "items": [{"category": "Home", "title": "Buy milk"}]}]}));
+    let applied = notes::apply(&db, &folder, &work, Utc::now(), chrono_tz::UTC).await.unwrap();
+    assert_eq!(applied.notes[0].outcome, "failed");
+    assert!(applied.notes[0].error.as_deref().unwrap().contains("is not the archive of the take"), "{applied:?}");
+    assert_eq!(std::fs::read_to_string(&held).unwrap(), "written by hand\n", "never replaced");
+    assert!(root.join(take_id).join("Errands.md").exists(), "the taken note stays");
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 3);
+
+    // The same file with the take's line counts as the archive.
+    std::fs::write(&held, format!("Buy milk\n\n---\nfiled\nneeds-me-take: {take_id}\n")).unwrap();
+    let again = notes::take(&db, &folder, &work, Utc::now(), std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert_eq!(again.finished, ["Errands.md"]);
+    assert!(std::fs::read_to_string(&held).unwrap().starts_with("Buy milk\n"));
+    assert_eq!(names(&month).len(), 4, "the older file, two archives of todo.md and one of Errands.md");
+    assert!(takes(dir.path()).is_empty());
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 3);
 }
 
-/// A note is taken by one rename on the same file system; across file
-/// systems by a copy that is synced and compared before the note is
-/// deleted.
+/// Review 3, finding 2: a note is taken by one rename, and the job takes
+/// nothing when the folder of taken notes is on another file system than
+/// the notes folder.
 #[tokio::test]
-async fn a_note_is_taken_by_a_rename_or_by_a_checked_copy() {
+async fn a_note_is_taken_by_one_rename_on_one_file_system_only() {
     let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
     let (_, folder) = vault(dir.path());
     let root = dir.path().join("taken");
     std::fs::create_dir(&root).unwrap();
     let now = Utc::now();
-    for (name, copy) in [("Renamed.md", false), ("Copied.md", true)] {
-        std::fs::write(folder.join(name), "Buy milk\n").unwrap();
-        let taken = notes::take_note(&folder, &root, name, now, copy).unwrap().unwrap();
-        assert_eq!(std::fs::read(&taken.path).unwrap(), b"Buy milk\n");
-        assert!(!folder.join(name).exists());
-    }
+    std::fs::write(folder.join("Renamed.md"), "Buy milk\n").unwrap();
+    notes::check_same_file_system(&folder, &root).unwrap();
+    let taken = notes::take_note(&folder, &root, "Renamed.md", now).unwrap().unwrap();
+    assert_eq!(std::fs::read(&taken.path).unwrap(), b"Buy milk\n");
+    assert!(!folder.join("Renamed.md").exists());
     // A note gone before the take: nothing is taken and no folder is left.
-    assert!(notes::take_note(&folder, &root, "Gone.md", now, false).unwrap().is_none());
-    assert!(notes::take_note(&folder, &root, "Gone.md", now, true).unwrap().is_none());
-    assert_eq!(names(&root).len(), 2);
+    assert!(notes::take_note(&folder, &root, "Gone.md", now).unwrap().is_none());
+    assert_eq!(names(&root).len(), 1);
+
+    // A notes folder on another file system (`/dev` on macOS, `/proc` on
+    // Linux): the job refuses before it takes or reads anything.
+    use std::os::unix::fs::MetadataExt;
+    let here = std::fs::metadata(dir.path()).unwrap().dev();
+    let Some(other) = ["/dev", "/proc"].into_iter().map(Path::new).find(|p| std::fs::metadata(p).is_ok_and(|m| m.dev() != here)) else {
+        return;
+    };
+    let error = notes::check_same_file_system(other, &root).unwrap_err();
+    assert!(format!("{error:#}").contains("on another file system"), "{error:#}");
+    let error = notes::take(&db, other, &work_dir(dir.path()), now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap_err();
+    assert!(format!("{error:#}").contains("so no note is taken"), "{error:#}");
+    assert!(takes(dir.path()).is_empty());
+    assert!(!dir.path().join("work").join(notes::MANIFEST_FILE).exists());
 }
 
 /// A note written again in the vault after it was taken (an edit that
@@ -962,7 +1011,7 @@ async fn a_note_the_session_cannot_read_is_archived_with_one_problem() {
     answer(&work, serde_json::json!({"notes": [{"note": "note-1.md", "cannot_file": "It names no task."}]}));
     let applied = notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap();
     assert_eq!(applied.notes[0].outcome, "not_filed");
-    let archived = folder.join("filed").join(now.format("%Y-%m").to_string()).join("Unclear.md");
+    let archived = folder.join("filed").join(now.format("%Y-%m").to_string()).join(format!("Unclear [{}].md", applied.notes[0].take));
     let text = std::fs::read_to_string(&archived).unwrap();
     assert!(text.starts_with("the blue one??\n") && text.contains("Not filed on the needs-me list: It names no task."), "{text}");
     let found = super::problems::list(&db, false).await.unwrap();
@@ -1146,6 +1195,53 @@ async fn a_note_of_an_add_made_online_first_adds_nothing() {
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 3);
 }
 
+/// Review 3, finding 3: a note is skipped as added online only when it
+/// still holds exactly the applied add of the id in its name (the digest of
+/// the add read back from the note equals the stored digest). A hand-written
+/// note, or the Mac's note edited by hand, under that name is filed.
+#[tokio::test]
+async fn a_name_with_an_applied_id_does_not_hide_a_different_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let mut input = keyed("Buy batteries", "form-1");
+    input.description = Some("AA, not AAA.\n\nTwo packs.\n".into());
+    input.due_at = Some("2026-12-20".into());
+    input.urgent = Some(false);
+    input.source_url = Some("https://example.com/batteries".into());
+    let op = super::ops::add_op_id("dashboard", Some("form-1"));
+    let path = notes::write(&folder, &input, Utc::now(), chrono_tz::UTC).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(notes::parse_written(&text), Some(input.clone()), "{text}");
+    add_with(&db, input.clone(), Some(&op), Utc::now()).await.unwrap();
+
+    // The Mac's note edited by hand (another title): filed as a new note.
+    std::fs::write(&path, text.replace("# Buy batteries", "# Buy batteries and bulbs")).unwrap();
+    let edited = notes::file(&db, &folder, &name, &sha(&path), vec![item("Home", "Buy batteries and bulbs")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert_eq!(edited.outcome, "filed");
+
+    // A hand-written note under the same name: filed as a new note.
+    std::fs::write(&path, "Call the bank\n").unwrap();
+    let hand = notes::file(&db, &folder, &name, &sha(&path), vec![item("Home", "Call the bank")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert_eq!(hand.outcome, "filed");
+    assert!(super::problems::list(&db, false).await.unwrap().is_empty());
+
+    // The Mac's note unchanged: skipped.
+    std::fs::write(&path, &text).unwrap();
+    let same = notes::file(&db, &folder, &name, &sha(&path), vec![item("Home", "Buy batteries")], Utc::now(), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert_eq!(same.outcome, "skipped");
+    let titles: Vec<String> = listing(&db, true).await.unwrap().items.into_iter().map(|i| i.title).collect();
+    assert_eq!(titles.len(), 3, "{titles:?}");
+    assert!(titles.contains(&"Buy batteries and bulbs".to_owned()) && titles.contains(&"Call the bank".to_owned()));
+}
+
 // ── size and name limits ──────────────────────────────────────────────────
 
 /// A large note is never read in full and gets one problem record; the
@@ -1173,7 +1269,7 @@ async fn a_large_note_gets_one_problem_and_is_never_copied() {
     assert!(large.note.as_deref().unwrap().contains("Larger than 64 KiB"));
 }
 
-/// A note name longer than 240 bytes is not taken; an unreadable note does
+/// A note name longer than 227 bytes is not taken; an unreadable note does
 /// not stop the others.
 #[tokio::test]
 async fn a_long_name_and_an_unreadable_note_do_not_stop_the_others() {

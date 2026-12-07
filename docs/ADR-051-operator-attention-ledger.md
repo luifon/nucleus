@@ -297,7 +297,8 @@ without committing, `add` writes one note and says so. The dashboard answers
 form stays open and shows the path and the state until the operator closes
 it. The note has frontmatter (`created`, `source: needs-me-offline`) and the
 task as plain text: a `# title` line, `- Category:`, `- Do on:`,
-`- Deadline:`, `- Urgent: yes`, `- Link:` when set, and the description. Its
+`- Deadline:`, `- Urgent: yes|no`, `- Link:` when set, `- Source:`,
+`- Source key:` when set, and the description as given. Its
 file name is words of the title followed by ` (op <operation id>).md`, the
 id of the add the command sent, at most 200 bytes (a Linux file name has at
 most 255). The note is created only under that name and never replaces a
@@ -327,13 +328,15 @@ timer run). One run:
    `*.sync-conflict-*`, not changed in the last 2 minutes. It **takes** each
    one before it reads it: it makes the folder `notes-taken/<take id>/` next
    to the database (outside the vault, not synced; the take id is the UTC
-   time and 8 random hex digits) and renames the note into it. On another
-   file system it copies the note there, syncs and compares the copy, checks
-   that the note still has those bytes, and only then deletes the note. From
+   time and 8 random hex digits) and renames the note into it. A take is
+   always this one rename: at its start the program compares the device ids
+   of the notes folder and `notes-taken/`, and when they differ (the
+   database is on another file system than the vault) it takes nothing and
+   exits with an error that says so (`note file` checks the same). From
    then on nothing else writes the taken note. It copies each taken note to
    `<work>/session/notes/note-<n>.md` (a bounded read that follows no link)
    and names the take of each copy in `<work>/manifest.json`. A note larger
-   than 64 KiB and a note whose name is longer than 240 bytes are not taken;
+   than 64 KiB and a note whose name is longer than 227 bytes are not taken;
    each gets one problem record and stays. A note that cannot be read is
    listed apart, is not taken and does not stop the others. No note: the
    run ends and no session starts. Only notes still settling: it waits once
@@ -388,17 +391,27 @@ filed under Y." (the session may give the name the note used in
   (an earlier run committed them), nothing is added.
 - When the note's original file name carries an operation id
   (` (op <id>).md`) that the operations table holds as an applied add (the
-  same request reached the list online before its note was filed), nothing
-  is added for the note, and a problem record and the archive say why. The
-  name is used for this skip only: it never records an operation, never
-  makes the program return an existing task for the note, and a name with an
-  id the table does not hold files the note as a new note.
+  same request reached the list online before its note was filed), and the
+  add read back from the note's text has the digest stored for that
+  operation, nothing is added for the note, and a problem record and the
+  archive say why. The program reads the add back only from the exact form
+  the Mac writes (`notes::parse_written`); a note in any other form, or with
+  any field changed, gives no add or another digest and is filed as a new
+  note, so a name cannot hide a hand-written note. The name is used for
+  this skip only: it never records an operation, never makes the program
+  return an existing task for the note, and a name with an id the table
+  does not hold files the note as a new note.
 - The archive, after the transaction: the taken note's bytes, then "Taken on
   <time> and filed on the needs-me list as: <ids>" and the line
   `needs-me-take: <take id>`, written into the vault's `filed/<YYYY-MM>/`
   (the month of the take; real folders only; a link is not followed) as a
-  new file under the note's name, or `<name> <n>.md` when that name exists.
-  It never replaces a file. Then the taken note and its folder are deleted.
+  new file named `<name without .md> [<take id>].md`, so the name depends
+  only on the take. It is created only when no file has that name and
+  never replaces a file. When that file exists and ends with the take's
+  `needs-me-take:` line, it is the archive; when it exists without that
+  line, nothing is written and the taken note stays for the operator (the
+  run reports the note as failed). Then the taken note and its folder are
+  deleted.
 - A note answered with `cannot_file`, and a taken note larger than 64 KiB,
   are archived the same way with "Not filed on the needs-me list: <reason>"
   and get one problem record that names the archive. A taken note that
@@ -409,9 +422,9 @@ note with the same take id. Stopped before the note was moved into its
 folder: the empty folder is deleted and the note, still in the vault, is
 taken again. Stopped after the take: the taken note goes to the session
 again. Stopped after the transaction: the archive is written without a
-session and nothing is added. Stopped after the archive: a file of the
-archive's names that ends with the take's `needs-me-take:` line is the
-archive, so no second one is written, and the taken note is deleted. A note
+session and nothing is added. Stopped after the archive: the file of the
+archive's name ends with the take's `needs-me-take:` line, so it is the
+archive, no second one is written, and the taken note is deleted. A note
 written again in the vault after it was taken (an edit that Syncthing brings
 back, a copy of a filed note) is a new note for a later run: its tasks are
 added again, and the operator deletes the second task.
@@ -423,13 +436,26 @@ takes it and files it as above. When the taken bytes differ (a replacement
 arrived between the check and the take), nothing is filed and the job files
 the taken note in its next run.
 
+**Known limits.** These cases are accepted and not handled:
+
+- A program that keeps a note open for writing on the homelab across the
+  take and writes to it afterwards writes into the taken note after the
+  session read it; nothing in this setup does that, because Syncthing
+  writes a temporary file and renames it over the note.
+- A person who deletes an archive file between a stopped run and the next
+  run makes that run write the archive again under the same name, while
+  the tasks are not added again.
+- A keyed add repeated online in the short time after its note was taken
+  on the homelab and before the Mac sees the archive can give a second
+  task, which the operator deletes.
+
 ### Problems
 
 `problems` (migration v6) holds one row per kind and subject: `note` (a
 taken note that was not filed, subject: `<take id> not-filed`,
 `<take id> skipped` or `<take id> unreadable`, with the file name, the
 reason and the archive's path; a note larger than 64 KiB in the folder,
-subject: `<name> too large`; a name longer than 240 bytes, subject:
+subject: `<name> too large`; a name longer than 227 bytes, subject:
 `<name> name too long`) and `filing-job` (a
 failed run; subject: the kind of failure and the day, or `apply <time>` for
 an answer that could not be used or a note that could not be filed).
