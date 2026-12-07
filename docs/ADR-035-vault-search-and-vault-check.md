@@ -1,5 +1,7 @@
 # ADR-035 — Vault search and the weekly vault check
 
+**2026-12-07:** The dashboard vault page and its search were removed in ADR-052's fourth round. `nucleus vault-search` and the weekly vault check stay; the check's WhatsApp summary no longer carries a dashboard link.
+
 **Status:** Accepted + built (2026-09-24)
 
 **Builds on:**

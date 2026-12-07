@@ -1,5 +1,7 @@
 # ADR-051 — Operator attention ledger
 
+**2026-12-07:** ADR-052's fourth round removed the reminders and their tick. A series whose trigger is a reminder files nothing any more. In remote mode the home server's sync job runs the schedule pass, as before; in local mode the pass now runs only with `nucleus needs-me materialize`. The `reminder-fired` commands are unchanged.
+
 ## Decision
 
 A task for the operator is a concrete action the operator owns and will not

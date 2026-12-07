@@ -1,5 +1,7 @@
 # ADR-024 — Condition watchers: gate reminder fires on cheap local checks
 
+**2026-12-07:** Withdrawn. Condition watchers were removed with the reminders in ADR-052's fourth round.
+
 Date: 2026-07-18
 Status: accepted + built (2026-07-18)
 

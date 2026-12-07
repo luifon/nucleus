@@ -1,8 +1,9 @@
 # ADR-052 — Reduction of Nucleus after the move to an external agent platform
 
-Date: 2026-12-06 (third round added 2026-12-07)
-Status: accepted. Decision 1, round 2 and the third round are done on the
-branch that contains this ADR. Decision 3 is a plan for later rounds.
+Date: 2026-12-06 (third and fourth rounds added 2026-12-07)
+Status: accepted. Decision 1, round 2, the third round and the fourth
+round are done on the branch that contains this ADR. Decision 3 is a plan
+for later rounds.
 
 ## Context
 
@@ -83,7 +84,8 @@ files, knowledge suggestions, profile-only `nucleus agents` commands,
 dashboard routes and the profile session-start hook. Reason: the
 implementation did not meet the operator's needs, and the agents of the
 platform cover the need. Skill suggestions and the venue agent registry
-(`agents.toml`) stay.
+(`agents.toml`) stayed; the skill suggestions were removed in the fourth
+round.
 
 **The skill learner's own nightly message (ADR-038).** Removed. The 04:30
 run still files suggestions; they appear on the dashboard list.
@@ -112,7 +114,8 @@ when the list has at least one item. The list title shown to the operator is
 - **The document library (ADR-018)** — his personal documents stay in his
   own store and are sent only to his own DM.
 - **Backups (ADR-039)** — encrypted copies of his own data.
-- **Vault search (ADR-035)** — search over his own notes.
+- **Vault search (ADR-035)** — search over his own notes (the CLI; the
+  dashboard vault page was removed in the fourth round).
 - **The dashboard and the home feeds (ADR-015, ADR-031)** — his own view of
   his data, and the news ranking against his own profile note.
 
@@ -130,8 +133,7 @@ These functions remain in Nucleus pending a future decision.
 - **Agent sessions and agent-to-agent messages (ADR-021, ADR-033 tasks).**
   The platform runs agent sessions and passes messages between them.
 - **Scheduled reminders that an agent runs (ADR-006, ADR-008 skill-fires).**
-  The platform runs these as routines. Plain text reminders move with them
-  when the platform delivers them to the same places.
+  Removed in the fourth round; the platform runs these as routines.
 - **The chat venue (the WhatsApp bot).** The Discord bot was removed in
   the third round.
 
@@ -177,17 +179,106 @@ the `models check|record|due|recommendation` commands, the
 **What stays.** The documents page, the document library and its send
 path: the operator uses them and wants the page to read the home server's
 library later. Until the switch of WhatsApp to the platform, these stay
-too: the WhatsApp bot, reminders, the brain-dump group, the distiller, the
-diary, the bot restart job and the mail job.
+too: the WhatsApp bot, reminders (removed in the fourth round), the
+brain-dump group, the distiller, the diary, the bot restart job and the
+mail job.
 
 **Not in the code.** The rehearsal jobs are removed from the machine by
 the operator; they have no definition in this repository.
+
+## Fourth round (2026-12-07)
+
+On 2026-12-07 the operator decided that skills, reminders, the vault page
+and the logins in Nucleus should go, because the agents repository or the
+external platform's setup already has them. On reminders he accepted a
+gap: Nucleus may stop them before the platform's WhatsApp delivery is
+switched on, and he does not get new reminders on WhatsApp until then.
+This is the one exception to the migration rule in Decision 3. Each
+removal below is its own commit.
+
+**Reminders (ADR-006, ADR-008 skill-fires, ADR-024).** Removed: the
+`reminders` crate and `nucleus reminders`, the `reminders-tick` job and
+its templates, the fire sessions and their persona, condition watchers,
+fallback commands, the calendar channel with `[gmail]
+calendar_default_duration_min` and `NUCLEUS_PERSONAL_EMAIL`, the heartbeat
+seed, the failed-fire kind of the Blocked list, the dashboard reminders
+page with its status page glance, `[reminders]`, and CLAUDE.md Rule 10
+(now one line). Before the removal, 13 reminders were live; all but one
+monthly news review have a routine or trigger on the platform.
+
+Kept from it, because something that stays calls it:
+
+- The minute tick also ran the locked-broker check, the login-step
+  notices (ADR-045) and the daily Blocked message (ADR-046). They run
+  unchanged from `nucleus needs-you tick`, started every minute by the new
+  `needs-you-tick` job.
+- The backup and the vault check used the crate for cron matching, the
+  operator's DM target and a queue insert that goes out once per source.
+  These moved to `core::cron` and `core::whatsapp_queue`.
+- The ntfy channel code stays: the backup and update alerts use it.
+- Usage accounting still reads `memory/reminders.db` read-only, so the
+  sessions of past reminder fires keep their labels. Nothing writes the
+  file; it stays on disk and in the backups.
+- The operator's list keeps its recurring series. In remote mode the home
+  server's sync job runs the schedule pass, so the laptop does not need
+  the tick for it. A series whose trigger is a reminder number no longer
+  files tasks, because no reminder fires. The `reminder-fired` commands
+  of `nucleus needs-me` stay unchanged (the needs-me code was not part
+  of this round). In local mode (no `[needs_me] mode = "remote"`) the
+  schedule pass now runs only by hand (`nucleus needs-me materialize`).
+- The delete guard keeps its check of `nucleus reminders add` commands;
+  it was not part of this round. The command no longer exists, so the
+  check never applies.
+- The WhatsApp bot's target policy still lets the `reminders` source
+  reach the DM; the bot was not part of this round.
+
+**The skills page and the skill learner (ADR-017, ADR-038).** Removed: the
+`skill-gap-learner` crate and job (the transcript sweep, the curator and
+the diary gap pass, which only fed suggestions), `core::skill_learner`
+(skill suggestions, automatic edits, the record of skill use),
+`nucleus skills` and `nucleus agents`, the `Skill` use hook in the
+repository settings and in the settings Nucleus gives its sessions, the
+dashboard skills page, the Blocked list kinds for suggestions and learned
+changes with the source-text field only suggestions used, `[skill_learner]`
+and the learner keys of `[agents]`. The skill files in `.claude/skills/`
+and the private tree stay, and so does `--add-dir` for the private tree.
+CLAUDE.md Rule 11 keeps where skills live and the authoring steps.
+
+**The logins broker and page (ADR-045): not removed.** The off-site backup
+job on the home server (`nucleus backup offsite run`, ADR-039 amendment)
+reads its storage key through the broker's value request as a registered
+consumer. Removing the broker would stop the off-site copy, and the backup
+stays. The broker, its socket, its hardened runner, the operational
+account unlock, the logins page and the minute checks stay until the
+off-site job gets its key another way.
+
+**The dashboard vault page (ADR-035).** Removed with its routes, DTOs,
+navigation entry, the status page's latest-note glance, the vault types'
+TypeScript export, the helpers only the page used, and the `[vault_search]`
+dashboard search keys. The vault check's WhatsApp summary linked to the
+page; it now carries the counts only. `nucleus vault-search` and its index
+stay: sessions on the laptop use them. The `vault-check` job stays for
+now; it moves to an agent on the external platform later.
+
+**What stays.** The WhatsApp bot and its chat engine, the outbound queue,
+the `nucleus tasks` CLI the bot uses, the documents page and library, Home
+with the operator's list, the Blocked list, news, operator access, status,
+diary, usage, local pages, vault search and the vault check, backup,
+generations, the logins broker and page (above).
+
+**What the operator loses until the platform's WhatsApp is switched on.**
+No reminder reaches him on WhatsApp from Nucleus or the platform. The
+monthly news review does not run until the news moves to the platform.
 
 ## Consequences
 
 **At install after round 3.** The README section "Remove round 3 jobs and
 settings" lists the jobs to unload, the `.env` and `nucleus.toml` keys to
 delete and how to handle a stored `discord-home` reminder.
+
+**At install after round 4.** The README section "Remove round 4 jobs and
+settings" lists the jobs to unload, the new `needs-you-tick` job, the
+`.env` and `nucleus.toml` keys to delete and the files that stay on disk.
 
 **At install on an existing clone.** A `nucleus.toml` that still has
 `[approvals]`, `[sandbox]`, `[checked_output]`, `[[service]]`, `[instance]`,
@@ -228,14 +319,19 @@ with 4,239 lines added and 62,139 lines removed
 
 | ADR | Status line after this round |
 | --- | --- |
+| ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
+| ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
+| ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
+| ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
+| ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
-| ADR-038 | Amended 2026-12-06: the nightly learner sends no WhatsApp message; suggestions appear on the dashboard. |
+| ADR-038 | Withdrawn 2026-12-07. Skill suggestions and the transcript sweep were removed in the fourth round. |
 | ADR-040 | Withdrawn 2026-12-05. |
 | ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
 | ADR-042 | Withdrawn 2026-12-06. |
 | ADR-043 | Revised 2026-12-05: no automatic rollback; manual rollback from the operator's terminal only. |
 | ADR-044 | Withdrawn 2026-12-05. |
-| ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. |
+| ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. |
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
 | ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |

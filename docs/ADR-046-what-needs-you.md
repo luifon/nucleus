@@ -1,5 +1,7 @@
 # ADR-046 — "Blocked" view
 
+**2026-12-07 update.** ADR-052's fourth round removed the skill suggestion, learned change and failed reminder kinds and the source text of a line. `nucleus needs-you tick` (the `needs-you-tick` job, every minute) sends the daily message; the reminders tick that sent it was removed.
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

@@ -1,5 +1,7 @@
 # ADR-017 — Skill-gap learner
 
+**2026-12-07:** Withdrawn. The skill learner was removed in ADR-052's fourth round.
+
 **Status:** Accepted (2026-05-24) — Implemented (2026-05-24). Arm 1 (the
 on-the-fly review) superseded by [[ADR-038]] (2026-11-03): a nightly
 transcript sweep files skill suggestions for the operator instead. Arm 2

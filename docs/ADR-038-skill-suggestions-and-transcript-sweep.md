@@ -1,5 +1,7 @@
 # ADR-038 — Skill suggestions and the transcript sweep
 
+**2026-12-07:** Withdrawn. Skill suggestions and the transcript sweep were removed in ADR-052's fourth round.
+
 **Status:** Accepted + built (2026-11-03; patches as edits and section
 requests 2026-11-04; completed-turn reading, candidate workflows, the
 backlog check, and suggestions from every pass 2026-11-07). Supersedes arm

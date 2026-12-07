@@ -1,5 +1,7 @@
 # ADR-006 — Reminders as the universal time-triggered notification primitive
 
+**2026-12-07:** Withdrawn. The reminders were removed in ADR-052's fourth round.
+
 **Status:** Accepted (2026-05-15) — Implemented (2026-05-15)
 
 ## Context

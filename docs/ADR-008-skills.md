@@ -1,5 +1,7 @@
 # ADR-008 — Skills: procedural memory via Claude Code's native skill mechanism
 
+**2026-12-07:** The reminder `system_prompt` extension (skill-fires) and the record of skill use were removed in ADR-052's fourth round. Skills and their storage trees stay.
+
 **Status:** Accepted (2026-05-16) — Implemented (2026-05-18) — Superseded in part by ADR-032 (2026-09-23): operator-personal skill location
 
 ## Context
