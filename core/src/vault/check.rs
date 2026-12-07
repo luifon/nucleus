@@ -67,8 +67,7 @@ pub const KIND_SYNC_CONFLICT: &str = "sync_conflict";
 
 // ─── wire types ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS, PartialEq)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Finding {
     /// One of the `KIND_*` values.
     pub kind: String,
@@ -84,68 +83,48 @@ pub struct Finding {
     pub fix_action: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS, PartialEq)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CheckCounts {
     /// Duplicate groups (same name, similar title, dated series, same content).
-    #[ts(type = "number")]
     pub duplicates: i64,
-    #[ts(type = "number")]
     pub broken_links: i64,
-    #[ts(type = "number")]
     pub orphans: i64,
-    #[ts(type = "number")]
     pub stale_inbox: i64,
-    #[ts(type = "number")]
     pub missing_frontmatter: i64,
     /// Notes whose `source:` is outside the vocabulary.
-    #[ts(type = "number")]
     pub unknown_source: i64,
-    #[ts(type = "number")]
     pub empty_files: i64,
     /// Notes over the size limit, not checked.
-    #[ts(type = "number")]
     pub oversized: i64,
     /// Syncthing conflict copies left in the vault (ADR-047).
-    #[ts(type = "number")]
     pub sync_conflicts: i64,
     /// Fixes applied in this run.
-    #[ts(type = "number")]
     pub fixed: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckReport {
-    #[ts(type = "number | null")]
     pub run_id: Option<i64>,
     pub started_at: String,
     pub finished_at: String,
     /// `manual` or `scheduled`.
     pub trigger: String,
     pub applied: bool,
-    #[ts(type = "number")]
     pub notes_scanned: i64,
     /// Files skipped by the exclusion rules (paths and credential notes).
-    #[ts(type = "number")]
     pub files_excluded: i64,
-    #[ts(type = "number")]
     pub duration_ms: i64,
     pub counts: CheckCounts,
     pub findings: Vec<Finding>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckRunSummary {
-    #[ts(type = "number")]
     pub id: i64,
     pub started_at: String,
     pub trigger: String,
     pub applied: bool,
-    #[ts(type = "number")]
     pub notes_scanned: i64,
-    #[ts(type = "number")]
     pub duration_ms: i64,
     pub counts: CheckCounts,
 }
@@ -1437,96 +1416,6 @@ pub async fn runs(pool: &SqlitePool, limit: i64) -> Result<Vec<CheckRunSummary>>
         .collect())
 }
 
-/// The latest run with its findings.
-pub async fn latest(pool: &SqlitePool) -> Result<Option<CheckReport>> {
-    let Some(r) = sqlx::query(&format!("SELECT {RUN_COLUMNS} FROM check_runs ORDER BY id DESC LIMIT 1"))
-        .fetch_optional(pool)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let id: i64 = r.get("id");
-    let findings = sqlx::query(
-        "SELECT kind, path, detail, related, fixed, fix_action FROM check_findings
-          WHERE run_id = ?1 ORDER BY id",
-    )
-    .bind(id)
-    .fetch_all(pool)
-    .await?
-    .iter()
-    .map(|f| Finding {
-        kind: f.get("kind"),
-        path: f.get("path"),
-        detail: f.get("detail"),
-        related: serde_json::from_str(&f.get::<String, _>("related")).unwrap_or_default(),
-        fixed: f.get::<i64, _>("fixed") != 0,
-        fix_action: f.get("fix_action"),
-    })
-    .collect();
-    Ok(Some(CheckReport {
-        run_id: Some(id),
-        started_at: r.get("started_at"),
-        finished_at: r.get("finished_at"),
-        trigger: r.get("trigger"),
-        applied: r.get::<i64, _>("applied") != 0,
-        notes_scanned: r.get("notes_scanned"),
-        files_excluded: r.get("files_excluded"),
-        duration_ms: r.get("duration_ms"),
-        counts: counts_from_row(&r),
-        findings,
-    }))
-}
-
-/// A stored report reduced to what may be shown now. A report is written
-/// under the exclusion rules of its run; a note excluded since then (a new
-/// glob, or a credential written into it) must not stay visible through
-/// it. `allowed` answers for one vault-relative path under the current
-/// rules ([`super::access::may_show`] in the dashboard).
-///
-/// - A finding about a path that is not allowed is dropped.
-/// - A path that is not allowed is removed from `related`. A group finding
-///   left with too few members to be a group is dropped; its detail is
-///   rewritten with the new member count, so the count does not reveal
-///   that a hidden member exists.
-/// - The counts are recomputed from the findings that remain.
-pub fn visible_report(mut r: CheckReport, mut allowed: impl FnMut(&str) -> bool) -> CheckReport {
-    let mut out = Vec::with_capacity(r.findings.len());
-    for mut f in std::mem::take(&mut r.findings) {
-        if f.path.as_deref().is_some_and(|p| !allowed(p)) {
-            continue;
-        }
-        let before = f.related.len();
-        f.related.retain(|p| allowed(p));
-        let after = f.related.len();
-        if after < before {
-            let min = match f.kind.as_str() {
-                KIND_DUPLICATE_NAME | KIND_SIMILAR_TITLE | KIND_DUPLICATE_CONTENT => 2,
-                KIND_DATED_SERIES => DATED_SERIES_MIN,
-                KIND_UNKNOWN_SOURCE => 1,
-                // A broken link's `related` is an optional folder hint.
-                _ => 0,
-            };
-            if after < min {
-                continue;
-            }
-            f.detail = recount_detail(&f.detail, before, after);
-        }
-        out.push(f);
-    }
-    r.findings = out;
-    r.counts = counts_of(&r.findings);
-    r
-}
-
-/// Replace the member count a group finding's detail starts with (`3 notes
-/// share …`, `3 dated notes …`) or carries (`(3 notes)`).
-fn recount_detail(detail: &str, before: usize, after: usize) -> String {
-    if let Some(rest) = detail.strip_prefix(&format!("{before} ")) {
-        return format!("{after} {rest}");
-    }
-    detail.replacen(&format!("({before} notes)"), &format!("({after} notes)"), 1)
-}
-
 /// The counts a report's findings add up to, the way [`analyze`] and
 /// [`apply`] count them.
 pub fn counts_of(findings: &[Finding]) -> CheckCounts {
@@ -1642,7 +1531,7 @@ pub async fn complete_occurrence(
 }
 
 /// One-line WhatsApp summary: non-zero counts only.
-pub fn summary_line(c: &CheckCounts, link: Option<&str>) -> String {
+pub fn summary_line(c: &CheckCounts) -> String {
     let parts: Vec<String> = [
         (c.duplicates, "duplicate", "duplicates"),
         (c.broken_links, "broken link", "broken links"),
@@ -1660,10 +1549,7 @@ pub fn summary_line(c: &CheckCounts, link: Option<&str>) -> String {
     .map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many }))
     .collect();
     let body = if parts.is_empty() { "clean".to_string() } else { parts.join(", ") };
-    match link {
-        Some(l) => format!("🗂️ vault check: {body} — {l}"),
-        None => format!("🗂️ vault check: {body}"),
-    }
+    format!("🗂️ vault check: {body}")
 }
 
 #[cfg(test)]
@@ -2036,7 +1922,7 @@ mod tests {
             }
         }
         assert!(!r.findings.iter().any(|f| f.path.as_deref().is_some_and(|p| p.contains("Box"))));
-        assert!(summary_line(&r.counts, None).contains("1 sync conflict"));
+        assert!(summary_line(&r.counts).contains("1 sync conflict"));
     }
 
     /// Review L5, L6, L10: a clean copy of a credential note is not listed
@@ -2332,8 +2218,7 @@ mod tests {
         );
     }
 
-    /// The counts a report stores are the ones its findings add up to, so
-    /// [`visible_report`] can recompute them after filtering.
+    /// The counts a report stores are the ones its findings add up to.
     #[test]
     fn counts_of_matches_the_run() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2341,47 +2226,6 @@ mod tests {
         let r = run(tmp.path(), &ex(), &opts(false)).unwrap();
         assert!(!r.findings.is_empty());
         assert_eq!(counts_of(&r.findings), r.counts);
-    }
-
-    /// A hidden path leaves the findings and the group member lists; a
-    /// group left too small is dropped; details and counts follow.
-    #[test]
-    fn visible_report_drops_hidden_paths() {
-        let f = |kind: &str, path: Option<&str>, detail: &str, related: &[&str]| Finding {
-            kind: kind.into(),
-            path: path.map(str::to_string),
-            detail: detail.into(),
-            related: related.iter().map(|s| s.to_string()).collect(),
-            fixed: false,
-            fix_action: None,
-        };
-        let findings = vec![
-            f(KIND_ORPHAN, Some("a/hidden.md"), "no other note links here", &[]),
-            f(KIND_ORPHAN, Some("a/shown.md"), "no other note links here", &[]),
-            f(KIND_DUPLICATE_NAME, None, "3 notes share the name \"x\"", &["a/x.md", "b/x.md", "a/hidden.md"]),
-            f(KIND_SIMILAR_TITLE, None, "2 notes with near-identical titles", &["a/shown.md", "a/hidden.md"]),
-            f(KIND_UNKNOWN_SOURCE, None, "source: q (2 notes) is not in [vault_check] source_vocabulary", &["a/hidden.md", "a/shown.md"]),
-        ];
-        let report = CheckReport {
-            run_id: Some(1),
-            started_at: String::new(),
-            finished_at: String::new(),
-            trigger: "manual".into(),
-            applied: false,
-            notes_scanned: 5,
-            files_excluded: 0,
-            duration_ms: 0,
-            counts: counts_of(&findings),
-            findings,
-        };
-        let v = visible_report(report, |p| p != "a/hidden.md");
-        assert!(v.findings.iter().all(|f| f.path.as_deref() != Some("a/hidden.md")
-            && !f.related.iter().any(|r| r == "a/hidden.md")));
-        let kinds: Vec<&str> = v.findings.iter().map(|f| f.kind.as_str()).collect();
-        assert_eq!(kinds, vec![KIND_ORPHAN, KIND_DUPLICATE_NAME, KIND_UNKNOWN_SOURCE]);
-        assert_eq!(v.findings[1].detail, "2 notes share the name \"x\"");
-        assert!(v.findings[2].detail.contains("(1 notes)"), "{}", v.findings[2].detail);
-        assert_eq!((v.counts.orphans, v.counts.duplicates, v.counts.unknown_source), (1, 1, 1));
     }
 
     #[tokio::test]
@@ -2392,18 +2236,13 @@ mod tests {
         let r = run(&vault, &ex(), &opts(false)).unwrap();
         let pool = open_at(&tmp.path().join("check.db")).await.unwrap();
         let id = record(&pool, &r).await.unwrap();
-        let got = latest(&pool).await.unwrap().unwrap();
-        assert_eq!(got.run_id, Some(id));
-        assert_eq!(got.counts, r.counts);
-        assert_eq!(got.findings, r.findings);
+        let first = runs(&pool, 10).await.unwrap();
+        assert_eq!(first[0].id, id);
         record(&pool, &r).await.unwrap();
         assert_eq!(runs(&pool, 10).await.unwrap().len(), 2);
 
-        let line = summary_line(
-            &CheckCounts { duplicates: 3, broken_links: 5, fixed: 2, ..Default::default() },
-            Some("https://example.invalid/vault/check"),
-        );
-        assert_eq!(line, "🗂️ vault check: 3 duplicates, 5 broken links, 2 fixed — https://example.invalid/vault/check");
-        assert_eq!(summary_line(&CheckCounts::default(), None), "🗂️ vault check: clean");
+        let line = summary_line(&CheckCounts { duplicates: 3, broken_links: 5, fixed: 2, ..Default::default() });
+        assert_eq!(line, "🗂️ vault check: 3 duplicates, 5 broken links, 2 fixed");
+        assert_eq!(summary_line(&CheckCounts::default()), "🗂️ vault check: clean");
     }
 }

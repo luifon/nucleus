@@ -56,9 +56,3 @@ read GET /usage/api/projects
 read GET /usage/api/sessions
 read GET /usage/api/status
 read GET /usage/api/summary
-read GET /vault/api/buckets
-read GET /vault/api/check/latest
-read GET /vault/api/check/runs
-read GET /vault/api/file
-read GET /vault/api/recent
-read GET /vault/api/search

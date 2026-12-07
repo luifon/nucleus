@@ -4,7 +4,6 @@ import {
   LayoutDashboard,
   MessageSquare,
   BookOpen,
-  Database,
   Newspaper,
   FolderLock,
   Activity,
@@ -21,7 +20,6 @@ import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
 import NewsPage from "./pages/NewsPage";
 import DiaryPage from "./pages/DiaryPage";
-import VaultPage from "./pages/VaultPage";
 import ChatPage from "./pages/ChatPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
@@ -60,7 +58,6 @@ export const ROUTES: RouteEntry[] = [
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
-  { path: "/vault",     label: "vault",     icon: Database,        group: "manage",        impl: "scaffolded" },
   { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
@@ -124,8 +121,6 @@ export default function App() {
               <Route path="/operator" element={<OperatorPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
               <Route path="/logins" element={<LoginsPage />} />
-              <Route path="/vault" element={<VaultPage />} />
-              <Route path="/vault/:tab" element={<VaultPage />} />
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />

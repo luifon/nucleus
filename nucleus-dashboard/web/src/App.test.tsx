@@ -12,7 +12,7 @@ describe("sidebar", () => {
     expect(SIDEBAR_GROUPS).toEqual(["daily", "manage", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["home", "Blocked", "chat", "operator access", "documents", "news"]);
-    expect(labels("manage")).toEqual(["vault", "logins"]);
+    expect(labels("manage")).toEqual(["logins"]);
     expect(labels("observability")).toEqual(["status", "diary", "usage"]);
   });
 

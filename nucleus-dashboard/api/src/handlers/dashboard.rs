@@ -19,7 +19,6 @@ use tokio::process::Command;
 
 #[derive(Clone)]
 pub struct DashboardState {
-    pub workspace_root: PathBuf,
     pub vault_path: PathBuf,
     pub diary_root: PathBuf,
     pub news_pool: Option<SqlitePool>,
@@ -153,19 +152,9 @@ async fn check_tmux() -> HealthCheck {
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct Glances {
-    latest_vault: Option<VaultGlance>,
     latest_diary: Option<DiaryGlance>,
     top_news: Option<NewsGlance>,
     latest_chat: Option<ChatGlance>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-#[ts(export)]
-struct VaultGlance {
-    relpath: String,
-    bucket: String,
-    #[ts(type = "number")]
-    mtime_unix: i64,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -195,27 +184,10 @@ struct ChatGlance {
 
 async fn glances(State(s): State<Arc<DashboardState>>) -> Json<Glances> {
     Json(Glances {
-        latest_vault: glance_latest_vault(&s.workspace_root, &s.vault_path).await,
         latest_diary: glance_latest_diary(&s.diary_root).await,
         top_news: glance_top_news(&s.news_pool).await,
         latest_chat: glance_latest_chat(&s.chat_pool).await,
     })
-}
-
-/// The most recently changed note, under the same exclusion rules as the
-/// vault page (ADR-035): an excluded or credential note is never named.
-async fn glance_latest_vault(workspace_root: &std::path::Path, vault: &std::path::Path) -> Option<VaultGlance> {
-    let ex = nucleus_core::vault::exclude::Exclusions::load(workspace_root).ok()?;
-    let vault = vault.to_path_buf();
-    let latest = tokio::task::spawn_blocking(move || {
-        nucleus_core::vault::access::recent(&vault, &ex, None, 1, super::vault::hidden_from_feed)
-    })
-    .await
-    .ok()?
-    .ok()?
-    .into_iter()
-    .next()?;
-    Some(VaultGlance { bucket: super::vault::bucket_label(&latest.rel), relpath: latest.rel, mtime_unix: latest.mtime })
 }
 
 async fn glance_latest_diary(diary_root: &std::path::Path) -> Option<DiaryGlance> {

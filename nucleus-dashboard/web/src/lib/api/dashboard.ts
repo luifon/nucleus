@@ -8,7 +8,6 @@ import type { TunnelResp } from "./generated/TunnelResp";
 
 export type { HealthCheck } from "./generated/HealthCheck";
 export type { HealthOverview } from "./generated/HealthOverview";
-export type { VaultGlance } from "./generated/VaultGlance";
 export type { DiaryGlance } from "./generated/DiaryGlance";
 export type { NewsGlance } from "./generated/NewsGlance";
 export type { ChatGlance } from "./generated/ChatGlance";

@@ -155,9 +155,8 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     });
     app = app.nest(handlers::broker::PREFIX, handlers::broker::router(broker_routes));
 
-    // Vault — filesystem mtime feed over the Obsidian vault.
-    // Tilde-expand the configured vault_path since the config loader
-    // doesn't do it for us today.
+    // The Obsidian vault root, for Home and the chat. Tilde-expand the
+    // configured vault_path since the config loader does not do it.
     let vault_path_raw = &settings.obsidian.vault_path;
     let vault_root = if let Some(rest) = vault_path_raw.strip_prefix("~/") {
         std::env::var("HOME")
@@ -170,31 +169,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     } else {
         PathBuf::from(vault_path_raw)
     };
-    // ADR-035 search: the index writer is the `vault-search` command, run
-    // as a subprocess before each search; this process only reads the index.
-    let vault_search = match handlers::vault::subprocess_reindex(workspace_root.clone()) {
-        Ok(reindex) => Some(handlers::vault::VaultSearch {
-            index_db: workspace_root.join(nucleus_core::vault::index::DB_PATH),
-            refresh: handlers::vault::IndexRefresh::new(
-                reindex,
-                handlers::vault::vault_watermark(vault_root.clone(), workspace_root.clone()),
-                std::time::Duration::from_secs(settings.vault_search.dashboard_reindex_fresh_secs),
-                std::time::Duration::from_secs(settings.vault_search.dashboard_reindex_wait_secs),
-            ),
-        }),
-        Err(e) => {
-            tracing::warn!("nucleus-dashboard: cannot locate the nucleus binary: {e:#} — vault search disabled");
-            None
-        }
-    };
-    let vault_state = Arc::new(handlers::vault::VaultState {
-        root: vault_root.clone(),
-        workspace_root: workspace_root.clone(),
-        search: vault_search,
-        check_db: workspace_root.join(nucleus_core::vault::check::DB_PATH),
-        bucket_verdicts: Default::default(),
-    });
-    app = app.nest(handlers::vault::PREFIX, handlers::vault::router(vault_state, operator_gate.clone()));
 
     let home_state = Arc::new(handlers::home::HomeState {
         config: settings.home.clone(),
@@ -211,7 +185,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         Err(_) => None,
     };
     let dashboard_state = Arc::new(handlers::dashboard::DashboardState {
-        workspace_root: workspace_root.clone(),
         vault_path: vault_root.clone(),
         diary_root: diary_root_for_dash,
         news_pool: news_pool.clone(),
@@ -625,7 +598,7 @@ mod logins_tests {
         assert_eq!(get("/api/health").await.0, axum::http::StatusCode::OK);
         let (status, body) = get("/logins?step=x").await;
         assert_eq!((status, body.as_str()), (axum::http::StatusCode::OK, "<!doctype html>logins"));
-        for path in ["/chat/api/sessions", "/vault/api/recent", "/needs-you/api/list"] {
+        for path in ["/chat/api/sessions", "/needs-you/api/list"] {
             let (status, body) = get(path).await;
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
             assert!(body.contains("no such API route"), "{path}: {body}");

@@ -109,7 +109,7 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
     vi.stubGlobal("fetch", vi.fn(async () => replies.shift()!));
     expect((await withUnlockAnswer(true, () => jsonGet("/work/api/list"))).result).toEqual({ status: "fulfilled", value: [1] });
     replies = [locked(), new Response("note", { status: 200 })];
-    expect((await withUnlockAnswer(true, () => textGet("/vault/api/file?path=a.md"))).result).toEqual({ status: "fulfilled", value: "note" });
+    expect((await withUnlockAnswer(true, () => textGet("/diary/api/entry?path=a.md"))).result).toEqual({ status: "fulfilled", value: "note" });
     // Cancelled: the read's own error.
     replies = [locked()];
     const { result } = await withUnlockAnswer(false, () => jsonGet("/work/api/list"));

@@ -1,9 +1,9 @@
-//! What a display surface (the dashboard) may list and open (ADR-035).
+//! What a display surface (Home) may open (ADR-035).
 //!
 //! The exclusion rules that keep credential notes out of the search index
-//! apply to every other way of reaching a note as well: opening a note by
-//! path, the recently-changed feed, and the bucket counts. A caller passes
-//! the rules it just loaded ([`Exclusions::load`]), so a rule added to
+//! apply to opening a note by path as well. A caller passes the rules it
+//! just loaded ([`Exclusions::load`]), so a rule added to nucleus.toml
+//! applies at the next request.
 //! nucleus.toml applies at the next request.
 //!
 //! Paths from a caller are vault-relative. An absolute path, `..`, `.` or
@@ -19,8 +19,8 @@
 //! here returns an absolute path.
 
 use super::exclude::Exclusions;
-use super::fsx::{self, Kind, Root};
-use super::{read_capped, scan, MAX_NOTE_BYTES};
+use super::fsx::{self, Root};
+use super::{read_capped, MAX_NOTE_BYTES};
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -126,160 +126,6 @@ pub fn open_note(vault: &Path, ex: &Exclusions, requested: &str) -> Result<Opene
     Ok(OpenedNote { rel, text })
 }
 
-/// Whether a vault-relative path taken from a stored record (a vault-check
-/// finding) may be shown under `ex`. The path rules decide first. A
-/// markdown note that exists is then opened like [`open_note`] and its text
-/// checked by the credential detector. A note that no longer exists (a
-/// fixed or deleted note; a symlink in its place, which is never followed)
-/// and a note over the size ceiling cannot be checked by content and are
-/// judged by the path rules alone, as the check did when it reported them.
-/// A folder or non-markdown path is judged by the path rules. A read error
-/// hides the path (fail closed).
-pub fn may_show(vault: &Path, ex: &Exclusions, rel: &str) -> bool {
-    match open_note(vault, ex, rel) {
-        Ok(_) => true,
-        Err(AccessError::NotFound | AccessError::TooLarge | AccessError::NotMarkdown) => true,
-        Err(AccessError::Excluded | AccessError::Invalid | AccessError::Io(_)) => false,
-    }
-}
-
-/// The vault-relative folder for a bucket/folder filter. An excluded
-/// folder is refused; a missing one, a file, or a path through a symlink
-/// is `NotFound`.
-pub fn resolve_folder(vault: &Path, ex: &Exclusions, folder: &str) -> Result<String, AccessError> {
-    let (rel_path, rel) = parse_rel(folder)?;
-    if ex.path_excluded(&rel) {
-        return Err(AccessError::Excluded);
-    }
-    let root = Root::open(vault).map_err(io)?;
-    root.open_dir(&rel_path).map_err(|e| open_error(e, AccessError::NotFound))?;
-    Ok(rel)
-}
-
-#[derive(Debug, Clone)]
-pub struct RecentNote {
-    /// Vault-relative path.
-    pub rel: String,
-    pub size: u64,
-    /// Unix seconds.
-    pub mtime: i64,
-}
-
-/// The most recently modified notes that may be shown, newest first. The
-/// walk applies the path rules; every returned note is also read and
-/// passed through the credential detector, and a note over the size
-/// ceiling is left out because its text cannot be checked. `folder` is a
-/// relative folder from [`resolve_folder`]; `skip` drops
-/// surface-specific paths.
-pub fn recent(
-    vault: &Path,
-    ex: &Exclusions,
-    folder: Option<&str>,
-    limit: usize,
-    skip: impl Fn(&str) -> bool,
-) -> anyhow::Result<Vec<RecentNote>> {
-    let mut walk = scan::walk(vault, ex)?;
-    let prefix = folder.map(|f| format!("{f}/"));
-    let mut files: Vec<scan::VaultFile> = std::mem::take(&mut walk.files)
-        .into_iter()
-        .filter(|f| f.is_markdown())
-        .filter(|f| prefix.as_deref().is_none_or(|p| f.rel.starts_with(p)))
-        .filter(|f| !skip(&f.rel))
-        .collect();
-    files.sort_by(|a, b| b.mtime_ns.cmp(&a.mtime_ns).then_with(|| a.rel.cmp(&b.rel)));
-    let mut out = Vec::new();
-    for f in files {
-        if out.len() >= limit {
-            break;
-        }
-        if f.size > MAX_NOTE_BYTES {
-            continue;
-        }
-        match walk.root.read_note(&f.raw_rel) {
-            Ok(Some(text)) if !ex.content_excluded(&text) => {
-                out.push(RecentNote { rel: f.rel, size: f.size, mtime: f.mtime })
-            }
-            _ => continue,
-        }
-    }
-    Ok(out)
-}
-
-/// Which notes the content rules allow, remembered per file identity so a
-/// repeated listing re-reads only notes that changed. Cleared when the
-/// rules change (their fingerprint).
-#[derive(Debug, Default)]
-pub struct ContentVerdicts {
-    fingerprint: String,
-    /// Vault-relative path → identity when read, and whether it may be shown.
-    notes: std::collections::HashMap<String, (scan::IndexIdentity, bool)>,
-}
-
-impl ContentVerdicts {
-    /// Whether the walked note `f` may be shown by content: within the size
-    /// ceiling, readable, and not a credential note. A note over the ceiling
-    /// cannot be checked and is not shown, as in [`recent`].
-    fn allowed(&mut self, walk: &scan::Walk, f: &scan::VaultFile, ex: &Exclusions) -> bool {
-        let id = f.identity();
-        if let Some(&(known, ok)) = self.notes.get(&f.rel) {
-            if known == id {
-                return ok;
-            }
-        }
-        let ok = f.size <= MAX_NOTE_BYTES
-            && matches!(walk.read_note(f), Ok(Some(text)) if !ex.content_excluded(&text));
-        self.notes.insert(f.rel.clone(), (id, ok));
-        ok
-    }
-
-    /// Start a listing under `ex`: forget every verdict made under other
-    /// rules.
-    fn begin(&mut self, ex: &Exclusions) {
-        if self.fingerprint != ex.fingerprint() {
-            self.fingerprint = ex.fingerprint().to_string();
-            self.notes.clear();
-        }
-    }
-
-    /// Forget notes that were not seen in the latest walk.
-    fn retain_seen(&mut self, seen: &std::collections::HashSet<&str>) {
-        self.notes.retain(|rel, _| seen.contains(rel.as_str()));
-    }
-}
-
-/// Top-level folders that may be shown, with their count of markdown notes
-/// that may be shown (allowed by the path rules and by the content rules),
-/// sorted by name. Dot folders and excluded folders are left out.
-/// `verdicts` keeps the content decisions between calls.
-pub fn buckets(vault: &Path, ex: &Exclusions, verdicts: &mut ContentVerdicts) -> anyhow::Result<Vec<(String, usize)>> {
-    let walk = scan::walk(vault, ex)?;
-    verdicts.begin(ex);
-    let mut seen = std::collections::HashSet::new();
-    let mut shown: Vec<&scan::VaultFile> = Vec::new();
-    for f in walk.files.iter().filter(|f| f.is_markdown()) {
-        seen.insert(f.rel.as_str());
-        if verdicts.allowed(&walk, f, ex) {
-            shown.push(f);
-        }
-    }
-    verdicts.retain_seen(&seen);
-    let mut out: Vec<(String, usize)> = Vec::new();
-    for (raw, id) in fsx::list(walk.root.fd())? {
-        if id.kind != Kind::Dir {
-            continue;
-        }
-        let name: String = raw.to_string_lossy().nfc().collect();
-        if name.starts_with('.') || name == "node_modules" || ex.path_excluded(&name) {
-            continue;
-        }
-        let prefix = format!("{name}/");
-        let count = shown.iter().filter(|f| f.rel.starts_with(&prefix)).count();
-        out.push((name, count));
-    }
-    out.sort();
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,7 +186,6 @@ mod tests {
         // A symlinked folder is not followed either.
         std::os::unix::fs::symlink(tmp.path(), vault.join("6-Slipbox/up")).unwrap();
         assert!(matches!(open_note(&vault, &e, "6-Slipbox/up/outside.md"), Err(AccessError::NotFound)));
-        assert!(matches!(resolve_folder(&vault, &e, "6-Slipbox/up"), Err(AccessError::NotFound)));
         // A folder named like a note is not a note.
         fs::create_dir_all(vault.join("6-Slipbox/dir.md")).unwrap();
         assert!(matches!(open_note(&vault, &e, "6-Slipbox/dir.md"), Err(AccessError::NotMarkdown)));
@@ -430,43 +275,4 @@ mod tests {
         t.join().unwrap();
     }
 
-    #[test]
-    fn recent_and_buckets_hide_excluded_notes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let vault = tmp.path().join("vault");
-        fixture(&vault);
-        let e = ex();
-        let all: Vec<String> = recent(&vault, &e, None, 50, |_| false).unwrap().into_iter().map(|n| n.rel).collect();
-        let mut sorted = all.clone();
-        sorted.sort();
-        assert_eq!(sorted, vec!["3-Projects/Alpha/index.md", "6-Slipbox/idea.md"]);
-
-        let f = resolve_folder(&vault, &e, "6-Slipbox").unwrap();
-        let only: Vec<String> = recent(&vault, &e, Some(&f), 50, |_| false).unwrap().into_iter().map(|n| n.rel).collect();
-        assert_eq!(only, vec!["6-Slipbox/idea.md"]);
-        assert!(matches!(resolve_folder(&vault, &e, ".."), Err(AccessError::Invalid)));
-        assert!(matches!(resolve_folder(&vault, &e, "/"), Err(AccessError::Invalid)));
-        assert!(matches!(resolve_folder(&vault, &e, "4-Areas/Homelab"), Err(AccessError::Excluded)));
-        assert!(matches!(resolve_folder(&vault, &e, "3-Projects/Alpha/index.md"), Err(AccessError::NotFound)));
-
-        // Low (round 3): the credential note in 6-Slipbox is not counted.
-        let mut v = ContentVerdicts::default();
-        let b = buckets(&vault, &e, &mut v).unwrap();
-        assert_eq!(
-            b,
-            vec![("3-Projects".to_string(), 1), ("4-Areas".to_string(), 0), ("6-Slipbox".to_string(), 1)]
-        );
-
-        // A credential written into a counted note changes its file
-        // identity, so its remembered verdict is not reused.
-        write(&vault, "6-Slipbox/idea.md", "password: correct horse battery staple\n");
-        let b = buckets(&vault, &e, &mut v).unwrap();
-        assert_eq!(b[2], ("6-Slipbox".to_string(), 0));
-        // New rules clear the remembered verdicts: the unchanged note is
-        // judged again under a content regex that now matches it.
-        write(&vault, "6-Slipbox/idea.md", "# Idea\n");
-        assert_eq!(buckets(&vault, &e, &mut v).unwrap()[2], ("6-Slipbox".to_string(), 1));
-        let e2 = Exclusions::new(&[], "^# Idea").unwrap();
-        assert_eq!(buckets(&vault, &e2, &mut v).unwrap()[2], ("6-Slipbox".to_string(), 0));
-    }
 }

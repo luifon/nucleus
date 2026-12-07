@@ -2,6 +2,5 @@
 import type { ChatGlance } from "./ChatGlance";
 import type { DiaryGlance } from "./DiaryGlance";
 import type { NewsGlance } from "./NewsGlance";
-import type { VaultGlance } from "./VaultGlance";
 
-export type Glances = { latest_vault: VaultGlance | null, latest_diary: DiaryGlance | null, top_news: NewsGlance | null, latest_chat: ChatGlance | null, };
+export type Glances = { latest_diary: DiaryGlance | null, top_news: NewsGlance | null, latest_chat: ChatGlance | null, };

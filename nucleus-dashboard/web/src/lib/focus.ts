@@ -1,5 +1,5 @@
-// Deep links from Blocked (ADR-046):
-// `/vault?conflict=N`, `/needs-you?backup=N`, `/needs-you?application=N`.
+// Deep links from Blocked (ADR-046): `/needs-you?backup=N`,
+// `/needs-you?application=N`.
 // The page finds the named row, makes it visible, scrolls to it and marks
 // it, or says that it is not in the list.
 

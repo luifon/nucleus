@@ -9,7 +9,6 @@ pub mod needs_you;
 pub mod news;
 pub mod same_origin;
 pub mod usage;
-pub mod vault;
 
 pub mod home;
 pub mod local_pages;

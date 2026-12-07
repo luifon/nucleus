@@ -322,8 +322,7 @@ fn path_words(rel: &str) -> String {
         .join(" ")
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VaultSearchHit {
     /// Vault-relative path.
     pub path: String,
@@ -351,8 +350,7 @@ pub struct SearchOpts<'a> {
     pub limit: i64,
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VaultSearchResult {
     pub hits: Vec<VaultSearchHit>,
     /// `all` = every term matched; `any` = no note had all terms, so the

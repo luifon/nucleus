@@ -314,17 +314,6 @@ pub struct VaultSearchConfig {
     /// built-in detector.
     #[serde(default)]
     pub credential_content_regex: String,
-    /// Dashboard search: skip the index update when the last successful
-    /// update started less than this many seconds ago and the vault's
-    /// watermark (every note's path, size, mtime and inode, plus the
-    /// exclusion rules) has not changed since.
-    #[serde(default = "default_reindex_fresh_secs")]
-    pub dashboard_reindex_fresh_secs: u64,
-    /// Dashboard search: the longest a request waits for an index update
-    /// before it answers 503. The update keeps running; later requests
-    /// share it.
-    #[serde(default = "default_reindex_wait_secs")]
-    pub dashboard_reindex_wait_secs: u64,
 }
 
 impl Default for VaultSearchConfig {
@@ -332,18 +321,8 @@ impl Default for VaultSearchConfig {
         Self {
             exclude: default_vault_exclude(),
             credential_content_regex: String::new(),
-            dashboard_reindex_fresh_secs: default_reindex_fresh_secs(),
-            dashboard_reindex_wait_secs: default_reindex_wait_secs(),
         }
     }
-}
-
-fn default_reindex_fresh_secs() -> u64 {
-    30
-}
-
-fn default_reindex_wait_secs() -> u64 {
-    20
 }
 
 /// `[vault_search]` as `<workspace_root>/nucleus.toml` states it now, read
@@ -1560,6 +1539,12 @@ fn warn_retired_settings(text: &str) {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner settings in [agents] in nucleus.toml"));
     }
+    if value.get("vault_search").is_some_and(|search| {
+        search.get("dashboard_reindex_fresh_secs").is_some() || search.get("dashboard_reindex_wait_secs").is_some()
+    }) {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| eprintln!("warning: ignoring the removed dashboard search settings in [vault_search] in nucleus.toml"));
+    }
     if value.get("gmail").and_then(|gmail| gmail.get("calendar_default_duration_min")).is_some() {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml"));
@@ -2006,8 +1991,6 @@ mod vault_config_tests {
         let (ds, dc) = (VaultSearchConfig::default(), VaultCheckConfig::default());
         assert_eq!(search.exclude, ds.exclude);
         assert_eq!(search.credential_content_regex, ds.credential_content_regex);
-        assert_eq!(search.dashboard_reindex_fresh_secs, ds.dashboard_reindex_fresh_secs);
-        assert_eq!(search.dashboard_reindex_wait_secs, ds.dashboard_reindex_wait_secs);
         assert_eq!(check.cron, dc.cron);
         assert_eq!(check.inbox_max_age_days, dc.inbox_max_age_days);
         assert_eq!(check.required_frontmatter, dc.required_frontmatter);

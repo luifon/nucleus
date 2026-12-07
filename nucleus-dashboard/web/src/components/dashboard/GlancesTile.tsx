@@ -1,13 +1,11 @@
 import { Link } from "react-router-dom";
 import {
-  Database,
   BookOpen,
   Newspaper,
   MessageSquare,
   Sparkles,
 } from "lucide-react";
 import Tile from "@/components/Tile";
-import BucketBadge from "@/components/vault/BucketBadge";
 import { type Glances } from "@/lib/api";
 
 export default function GlancesTile({ data }: { data: Glances | null }) {
@@ -17,16 +15,6 @@ export default function GlancesTile({ data }: { data: Glances | null }) {
   return (
     <Tile label="recent" status="OK" statusKind="ok">
       <ul className="space-y-2 text-[12px]">
-        {data.latest_vault && (
-          <Glance
-            to={`/vault`}
-            Icon={Database}
-            label="vault"
-            primary={data.latest_vault.relpath}
-            secondary={`touched ${relTime(data.latest_vault.mtime_unix * 1000)}`}
-            leading={<BucketBadge bucket={data.latest_vault.bucket} />}
-          />
-        )}
         {data.latest_diary && (
           <Glance
             to={`/diary?agent=${encodeURIComponent(data.latest_diary.agent)}`}

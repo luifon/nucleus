@@ -40,8 +40,6 @@ use nucleus_core::vault::exclude::Exclusions;
 use std::path::{Path, PathBuf};
 
 const WATERMARK_KEY: &str = "vault-check.scheduled";
-/// Dashboard route that shows the latest report.
-const DASHBOARD_ROUTE: &str = "/vault/check";
 /// A claim older than this with no completion belongs to a process that
 /// died; the next hourly wake takes it over.
 const STALE_CLAIM_MINUTES: i64 = 30;
@@ -86,11 +84,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cfg = &settings.vault_check;
     let vault = settings.obsidian.vault_dir();
     let ex = Exclusions::load(&workspace_root)?;
-    let link = settings
-        .public_urls
-        .nucleus
-        .as_deref()
-        .map(|u| format!("{}{DASHBOARD_ROUTE}", u.trim_end_matches('/')));
 
     if cli.scheduled {
         let mut opts = CheckOptions::from_config(cfg, cfg.scheduled_apply, "scheduled")?;
@@ -100,7 +93,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             cron: cfg.cron.clone(),
             notify_target: if cfg.notify { nucleus_core::whatsapp_queue::operator_dm_target() } else { None },
             notify: cfg.notify,
-            link,
             record: !cli.no_record,
         };
         let outcome = run_scheduled(&ctx, Utc::now(), move || check::run(&vault, &ex, &opts)).await?;
@@ -116,7 +108,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 &workspace_root,
                 "vault-check",
                 "weekly",
-                &check::summary_line(&report.counts, None),
+                &check::summary_line(&report.counts),
                 nucleus_core::diary::Tag::Routine,
             );
         }
@@ -138,7 +130,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         print_report(&report, cli.show);
     }
     if cli.notify {
-        let line = check::summary_line(&report.counts, link.as_deref());
+        let line = check::summary_line(&report.counts);
         match nucleus_core::whatsapp_queue::operator_dm_target() {
             Some(target) => {
                 let pool = nucleus_core::whatsapp_queue::open(&workspace_root).await?;
@@ -156,7 +148,6 @@ struct Scheduled {
     cron: String,
     notify: bool,
     notify_target: Option<String>,
-    link: Option<String>,
     record: bool,
 }
 
@@ -207,7 +198,7 @@ async fn run_scheduled(
     if ctx.notify {
         match &ctx.notify_target {
             Some(target) => {
-                let line = check::summary_line(&report.counts, ctx.link.as_deref());
+                let line = check::summary_line(&report.counts);
                 let wa = nucleus_core::whatsapp_queue::open(&ctx.workspace_root).await?;
                 let source = format!("vault-check:{key}");
                 let queued = nucleus_core::whatsapp_queue::enqueue_text_once_per_source(&wa, target, &line, &source).await?;
@@ -273,7 +264,7 @@ fn print_counts(r: &CheckReport) {
         .filter(|f| f.fix_action.as_deref().is_some_and(|a| a.starts_with("not applied")))
         .count();
     if not_applied > 0 {
-        println!("  {not_applied} fixes not applied (the files changed or became linked); see the dashboard report");
+        println!("  {not_applied} fixes not applied (the files changed or became linked); see `nucleus vault-check --details`");
     }
 }
 
@@ -346,7 +337,6 @@ mod tests {
             cron: "0 20 * * 0".into(),
             notify: true,
             notify_target: Some("5511999999999@s.whatsapp.net".into()),
-            link: None,
             record: true,
         }
     }
