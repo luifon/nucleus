@@ -239,16 +239,49 @@ async fn the_digest_tells_text_from_numbers_and_null_from_empty() {
 
 // ── backups and restore ───────────────────────────────────────────────────
 
-/// A file with a valid SQLite header that states one page of 512 bytes, the
-/// size of the file: a backup copy as far as the backup folder can tell.
+/// A real SQLite database of one page of 512 bytes: a good backup copy as
+/// far as the backup folder can tell (header, size and integrity check).
 fn one_page() -> Vec<u8> {
-    let mut page = b"SQLite format 3\0".to_vec();
-    page.resize(512, 0);
-    page[16..18].copy_from_slice(&512u16.to_be_bytes());
-    page[24..28].copy_from_slice(&1u32.to_be_bytes());
-    page[28..32].copy_from_slice(&1u32.to_be_bytes());
-    page[92..96].copy_from_slice(&1u32.to_be_bytes());
-    page
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA page_size = 512; PRAGMA user_version = 1;").unwrap();
+    drop(conn);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 512);
+    bytes
+}
+
+/// Review 5, finding 12: a copy whose page was damaged after it was
+/// written, with its size unchanged, neither stops the next backup nor
+/// takes a kept place; it is set aside as `.corrupt`.
+#[tokio::test]
+async fn a_backup_with_a_damaged_page_neither_stops_the_next_nor_takes_a_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    for i in 0..200 {
+        add_with(&db, new_item(&format!("Task {i} {}", "x".repeat(200)), "Home"), None, Utc::now()).await.unwrap();
+    }
+    let backups = dir.path().join("backups");
+    let now = at("2026-12-07T03:00:00Z");
+    let older = backup::write_backup(&db, &backups, now - TimeDelta::hours(2)).await.unwrap();
+    let copy = backup::write_backup(&db, &backups, now).await.unwrap();
+    assert!(backup::is_good_copy(&copy));
+    assert!(!backup::due(&backups, now + TimeDelta::minutes(15), TimeDelta::hours(1)).unwrap());
+    let mut bytes = std::fs::read(&copy).unwrap();
+    let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    assert!(bytes.len() >= 4 * page_size, "{} bytes", bytes.len());
+    bytes[2 * page_size..3 * page_size].fill(0xff);
+    let len = bytes.len();
+    std::fs::write(&copy, &bytes).unwrap();
+    assert_eq!(std::fs::metadata(&copy).unwrap().len() as usize, len);
+    assert!(!backup::is_good_copy(&copy));
+    assert!(backup::due(&backups, now + TimeDelta::minutes(15), TimeDelta::hours(1)).unwrap());
+    backup::prune(&backups, 1, 0).unwrap();
+    assert!(older.is_file(), "the good copy keeps its place");
+    assert!(!copy.exists());
+    let aside = copy.with_file_name(format!("{}.corrupt", copy.file_name().unwrap().to_str().unwrap()));
+    assert!(aside.is_file());
 }
 
 #[tokio::test]

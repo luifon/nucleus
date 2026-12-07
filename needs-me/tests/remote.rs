@@ -375,20 +375,23 @@ fn the_filing_job_commands_record_problems_and_never_file_a_note_twice() {
 }
 
 #[test]
-fn a_restore_needs_the_copy_named_twice_and_its_dry_run_never_migrates() {
+fn a_restore_needs_the_sha256_of_its_dry_run_and_its_dry_run_never_migrates() {
     let dir = tempfile::tempdir().unwrap();
     let config = homelab(dir.path());
     let backup = program(&config, &["sync", "backup"], "");
     let copy = backup["written"].as_str().unwrap();
     let run = |args: &[&str]| Command::new(PROGRAM).arg("--config").arg(&config).args(args).output().unwrap();
-    // Without --confirm, and with --confirm naming another file: refused.
+    // Without --confirm, with a file name, and with another digest: refused.
     let refused = run(&["restore", "--from", copy]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("--confirm"));
-    let wrong = run(&["restore", "--from", copy, "--confirm", "/nonexistent.db"]);
-    assert!(!wrong.status.success());
-    // Named twice: restored.
-    let done = run(&["restore", "--from", copy, "--confirm", copy]);
+    assert!(!run(&["restore", "--from", copy, "--confirm", copy]).status.success());
+    assert!(!run(&["restore", "--from", copy, "--confirm", &"0".repeat(64)]).status.success());
+    // The digest the dry run reported: restored.
+    let dry = program(&config, &["restore", "--from", copy, "--dry-run"], "");
+    let sha256 = dry["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sha256.len(), 64);
+    let done = run(&["restore", "--from", copy, "--confirm", &sha256]);
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
     // A list at an older schema version: the dry run refuses and does not
     // migrate it.
@@ -403,6 +406,33 @@ fn a_restore_needs_the_copy_named_twice_and_its_dry_run_never_migrates() {
     assert!(!dry.status.success());
     assert!(String::from_utf8_lossy(&dry.stderr).contains("migration versions"), "{}", String::from_utf8_lossy(&dry.stderr));
     assert_eq!(sql("SELECT count(*) FROM schema_migrations WHERE version = 6"), "0", "not migrated");
+}
+
+/// Review 5, finding 11: the operator dry-runs a copy, the file at that
+/// name is replaced by an older copy, and the confirmation names the
+/// digest of what the dry run checked: refused, the list keeps its rows.
+#[test]
+fn a_copy_replaced_after_the_dry_run_is_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let older = program(&config, &["sync", "backup"], "")["written"].as_str().unwrap().to_owned();
+    program(&config, &["add"], &serde_json::to_string(&item("Keep this task")).unwrap());
+    let named = dir.path().join("copy-to-restore.db");
+    let newer = dir.path().join("data/newer.db");
+    program(&config, &["export", "--to", newer.to_str().unwrap()], "");
+    std::fs::copy(&newer, &named).unwrap();
+    let dry = program(&config, &["restore", "--from", named.to_str().unwrap(), "--dry-run"], "");
+    let sha256 = dry["sha256"].as_str().unwrap().to_owned();
+    std::fs::copy(&older, &named).unwrap();
+    let output = Command::new(PROGRAM)
+        .arg("--config")
+        .arg(&config)
+        .args(["restore", "--from", named.to_str().unwrap(), "--confirm", &sha256])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("changed after the dry run"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(titles(&config), ["Keep this task"]);
 }
 
 /// Found in the way-back rehearsal: a command's writes must be in the

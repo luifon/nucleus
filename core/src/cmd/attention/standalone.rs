@@ -73,9 +73,10 @@ enum Top {
     },
     /// Replace the list with a backup copy, after saving the current state.
     /// Run it with --dry-run first: the dry run does the whole restore and
-    /// rolls it back, and reports the tasks it would remove. The real run
-    /// needs --confirm with the same copy. The records of operations and
-    /// problems are kept.
+    /// rolls it back, and reports the tasks it would remove and the copy's
+    /// SHA-256. The real run needs --confirm with that SHA-256: a copy whose
+    /// bytes changed after the dry run is refused. The records of operations
+    /// and problems are kept.
     Restore {
         /// The copy, usually `backups/attention-<time>.db`.
         #[arg(long)]
@@ -83,10 +84,11 @@ enum Top {
         /// Check everything the restore does, change nothing.
         #[arg(long)]
         dry_run: bool,
-        /// The same copy again, to confirm that every row of the list is
-        /// replaced. Required without --dry-run.
+        /// The SHA-256 the dry run reported for the copy, to confirm that
+        /// every row of the list is replaced with these bytes. Required
+        /// without --dry-run.
         #[arg(long)]
-        confirm: Option<PathBuf>,
+        confirm: Option<String>,
         /// Run although the homelab job is running.
         #[arg(long)]
         while_job_runs: bool,
@@ -317,13 +319,6 @@ async fn digest_file(path: &Path) -> Result<Value> {
     Ok(serde_json::to_value(result?)?)
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
     let (config, base) = load_config(cli.config)?;
     let resolve = |path: PathBuf| if path.is_absolute() { path } else { base.join(path) };
@@ -364,26 +359,26 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
     let max_age = TimeDelta::minutes(config.snapshot_max_age_minutes.unwrap_or(60).max(1));
     let backups = config.backup_dir.clone().map(resolve).unwrap_or_else(|| backup::backup_dir(&db_path));
     if let Top::Restore { from, dry_run, confirm, while_job_runs } = &cli.command {
-        if !dry_run {
-            match confirm {
-                Some(named) if same_file(named, from) => {}
-                Some(named) => bail!(
-                    "--confirm names {} and --from names {}; they must be the same copy",
-                    named.display(),
-                    from.display()
-                ),
-                None => bail!(
-                    "a restore replaces every row of the list. Check it with --dry-run first, then run it with --confirm {}",
-                    from.display()
-                ),
-            }
-        }
+        let confirm = match (dry_run, confirm) {
+            (true, _) => None,
+            (false, Some(sha256)) if sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) => Some(sha256),
+            (false, Some(other)) => bail!(
+                "--confirm takes the SHA-256 that the dry run reported for the copy (64 hex digits), not {other:?}"
+            ),
+            (false, None) => bail!(
+                "a restore replaces every row of the list. Check it with --dry-run --from {} first, then run it again with --confirm <the sha256 the dry run reported>",
+                from.display()
+            ),
+        };
         // A restore never migrates the list; it refuses a list whose
         // versions differ from this program's.
         let db = attention::open_file_unmigrated(&db_path, false)
             .await
             .with_context(|| format!("opening the list {}", db_path.display()))?;
-        let result = backup::restore(&db, &db_path, from, &backups, *dry_run, *while_job_runs).await;
+        let result = match confirm {
+            Some(sha256) => backup::restore_confirmed(&db, &db_path, from, &backups, sha256, *while_job_runs).await,
+            None => backup::restore(&db, &db_path, from, &backups, true, *while_job_runs).await,
+        };
         db.close().await;
         return Ok(serde_json::to_value(result?)?);
     }

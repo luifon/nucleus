@@ -88,8 +88,40 @@ fn is_copy(path: &Path) -> bool {
     page_size >= 512 && pages >= 1 && word(24) == word(92) && meta.len() == page_size * pages
 }
 
+/// Whether the copy at `path` passes [`is_copy`] and SQLite's integrity
+/// check (opened read-only; a copy written by `VACUUM INTO` has no
+/// write-ahead log, so the read creates no file). A copy whose pages were
+/// damaged after it was written fails here even when its size is right.
+pub fn is_good_copy(path: &Path) -> bool {
+    if !is_copy(path) {
+        return false;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(path, flags) else { return false };
+    let checked: rusqlite::Result<Vec<String>> = conn
+        .prepare("PRAGMA integrity_check")
+        .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect());
+    matches!(checked.as_deref(), Ok([only]) if only == "ok")
+}
+
+/// Rename a scheduled copy that fails [`is_good_copy`] to `<name>.corrupt`,
+/// so it neither counts as a backup nor takes a kept place, and stays for
+/// inspection.
+fn set_aside(path: &Path) -> Result<PathBuf> {
+    let aside = path.with_file_name(format!(
+        "{}.corrupt",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    std::fs::rename(path, &aside).with_context(|| format!("setting aside the damaged copy {}", path.display()))?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(aside)
+}
+
 /// Scheduled copies in `dir`, newest first. Only names of scheduled copies
-/// whose file passes [`is_copy`].
+/// whose file passes [`is_copy`] (the integrity check is done where a copy
+/// is counted: [`due`] and [`prune`]).
 pub fn copies(dir: &Path) -> Result<Vec<(DateTime<Utc>, PathBuf)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -132,6 +164,11 @@ async fn write_copy(db: &SqlitePool, dir: &Path, prefix: &str, now: DateTime<Utc
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::File::open(&temp)?.sync_all()?;
+    // A copy gets its name only after the integrity check passes.
+    if !is_good_copy(&temp) {
+        let _ = std::fs::remove_file(&temp);
+        bail!("the new copy fails SQLite's integrity check; no copy was written");
+    }
     std::fs::rename(&temp, &target)?;
     sync_dir(dir)?;
     Ok(target)
@@ -142,20 +179,29 @@ pub async fn write_backup(db: &SqlitePool, dir: &Path, now: DateTime<Utc>) -> Re
     write_copy(db, dir, PREFIX, now).await
 }
 
-/// Whether a scheduled copy is due: no copy was made in the last `every`.
-/// A copy dated in the future (the clock was set back) does not count, so
-/// it cannot stop new copies.
+/// Whether a scheduled copy is due: no good copy ([`is_good_copy`]) was
+/// made in the last `every`. A copy dated in the future (the clock was set
+/// back) does not count, so it cannot stop new copies; neither does a copy
+/// that fails the integrity check.
 pub fn due(dir: &Path, now: DateTime<Utc>, every: TimeDelta) -> Result<bool> {
-    Ok(!copies(dir)?.iter().any(|(time, _)| *time <= now && now - *time < every))
+    Ok(!copies(dir)?.iter().any(|(time, path)| *time <= now && now - *time < every && is_good_copy(path)))
 }
 
-/// Delete scheduled copies beyond the newest `hourly_keep` copies and the
-/// newest copy of each of the newest `daily_keep` days (UTC). The newest
-/// copy is always kept, whatever the settings. Copies made before a
-/// restore, and files that are not copies ([`is_copy`]), are never deleted.
-/// Returns the deleted paths.
+/// Delete scheduled copies beyond the newest `hourly_keep` good copies and
+/// the newest good copy of each of the newest `daily_keep` days (UTC). The
+/// newest good copy is always kept, whatever the settings. A copy that
+/// fails the integrity check is renamed `<name>.corrupt` first and takes no
+/// kept place. Copies made before a restore, and files that are not copies
+/// ([`is_copy`]), are never deleted. Returns the deleted paths.
 pub fn prune(dir: &Path, hourly_keep: usize, daily_keep: usize) -> Result<Vec<PathBuf>> {
-    let all = copies(dir)?;
+    let mut all = Vec::new();
+    for (time, path) in copies(dir)? {
+        if is_good_copy(&path) {
+            all.push((time, path));
+        } else {
+            set_aside(&path)?;
+        }
+    }
     let mut keep: std::collections::HashSet<PathBuf> =
         all.iter().take(hourly_keep.max(1)).map(|(_, p)| p.clone()).collect();
     let mut days: BTreeMap<chrono::NaiveDate, &PathBuf> = BTreeMap::new();
@@ -246,6 +292,9 @@ async fn open_items(db: &SqlitePool) -> Result<i64> {
 #[derive(Serialize, Debug)]
 pub struct RestoreReport {
     pub from: String,
+    /// The SHA-256 of the copy's bytes that were checked (and, in a real
+    /// run, restored). A real run is confirmed with this value.
+    pub sha256: String,
     pub dry_run: bool,
     /// Row counts per table: the ledger now, and the copy.
     pub current: BTreeMap<String, i64>,
@@ -348,6 +397,35 @@ pub async fn restore(
     dry_run: bool,
     while_job_runs: bool,
 ) -> Result<RestoreReport> {
+    restore_checked(db, db_path, from, backups, dry_run, None, while_job_runs).await
+}
+
+/// The restore of `needs-me restore` (review 5, finding 11): a real run
+/// must name, with `confirm_sha256`, the SHA-256 that the dry run reported
+/// for the copy. The digest is computed over the bytes staged for this run,
+/// which are the bytes checked and restored, so a file replaced after the
+/// dry run is refused before anything changes.
+pub async fn restore_confirmed(
+    db: &SqlitePool,
+    db_path: &Path,
+    from: &Path,
+    backups: &Path,
+    confirm_sha256: &str,
+    while_job_runs: bool,
+) -> Result<RestoreReport> {
+    restore_checked(db, db_path, from, backups, false, Some(confirm_sha256), while_job_runs).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_checked(
+    db: &SqlitePool,
+    db_path: &Path,
+    from: &Path,
+    backups: &Path,
+    dry_run: bool,
+    expected: Option<&str>,
+    while_job_runs: bool,
+) -> Result<RestoreReport> {
     ensure!(from.is_file(), "no copy at {}", from.display());
     let lock = try_job_lock(db_path)?;
     if lock.is_none() && !while_job_runs {
@@ -359,10 +437,32 @@ pub async fn restore(
     private_dir(backups)?;
     let staged = backups.join(format!(".restore-source-{}.db", std::process::id()));
     std::fs::copy(from, &staged).with_context(|| format!("copying {}", from.display()))?;
-    let result = restore_staged(db, from, &staged, backups, dry_run).await;
+    let result = async {
+        let sha256 = file_sha256(&staged)?;
+        if let Some(expected) = expected {
+            ensure!(
+                expected.eq_ignore_ascii_case(&sha256),
+                "the copy {} has the SHA-256 {sha256}, not {expected} that was confirmed; it changed after the dry run. Run the dry run again and confirm what it reports",
+                from.display()
+            );
+        }
+        let mut report = restore_staged(db, from, &staged, backups, dry_run).await?;
+        report.sha256 = sha256;
+        Ok(report)
+    }
+    .await;
     let _ = std::fs::remove_file(&staged);
     drop(lock);
     result
+}
+
+/// The SHA-256 of a file's bytes, as hex.
+fn file_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let mut file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &Path, dry_run: bool) -> Result<RestoreReport> {
@@ -374,6 +474,7 @@ async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &P
     let (copy_counts, copy_open_items) = check_copy(db, staged).await?;
     let mut report = RestoreReport {
         from: from.display().to_string(),
+        sha256: String::new(),
         dry_run,
         current: counts(db).await?,
         copy: copy_counts,
