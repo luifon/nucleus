@@ -96,6 +96,7 @@ async fn online_offline_and_back_with_the_real_program() {
     let viewed = online.read(&Read::List { history: true }).await.unwrap();
     assert_eq!(viewed.origin.source, "homelab");
     assert_eq!(viewed.value["items"][0]["status"], "completed");
+    let current_version = &viewed.value["items"][0]["updated_at"];
 
     // The homelab publishes its copy; Syncthing carries it to the Mac.
     program(&config, &["sync", "snapshot"], "");
@@ -106,11 +107,18 @@ async fn online_offline_and_back_with_the_real_program() {
     let viewed = offline.read(&Read::List { history: true }).await.unwrap();
     assert_eq!(viewed.origin.source, "snapshot");
     let Added::Kept(kept, _) = offline.add(item("Offline task")).await.unwrap() else { panic!("not kept") };
-    let refused = offline
-        .write(&["edit".into(), task.id.clone()], &json!({"expected_updated_at": "x", "status": "open"}).to_string())
-        .await
-        .unwrap_err();
-    assert!(refused.to_string().contains("The change was not made"));
+    for body in [
+        json!({"expected_updated_at": current_version, "title": "Offline edit"}),
+        json!({"expected_updated_at": current_version, "status": "completed"}),
+        json!({"expected_updated_at": current_version, "status": "cancelled"}),
+    ] {
+        let refused = offline.write(&["edit".into(), task.id.clone()], &body.to_string()).await.unwrap_err();
+        assert!(refused.to_string().contains("The change was not made"));
+    }
+    let primary = program(&config, &["list", "--history"], "");
+    assert_eq!(primary["items"][0]["updated_at"], *current_version);
+    assert_eq!(primary["items"][0]["status"], "completed");
+    assert_eq!(primary["items"][0]["title"], "Online task, edited");
     let viewed = offline.read(&Read::List { history: false }).await.unwrap();
     assert_eq!(viewed.pending.adds.len(), 1);
     assert!(viewed.value["items"].as_array().unwrap().is_empty(), "the kept add is not merged into the list");
@@ -159,4 +167,102 @@ fn a_missing_database_is_an_error_except_for_init() {
         .unwrap();
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["status"], "error");
+}
+
+#[tokio::test]
+async fn an_online_add_round_trips_shell_punctuation_as_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("needs-me.toml");
+    std::fs::write(&config, "database = 'data/attention.db'\n").unwrap();
+    program(&config, &["init"], "");
+    program(&config, &["category-add", "Home"], "");
+    let online = remote(ssh(dir.path(), &config, false), &dir.path().join("mac"));
+    let title = "- 'quoted' \"text\"\n café $HOME `echo literal`";
+    let Added::Filed(filed) = online.add(item(title)).await.unwrap() else { panic!("not filed") };
+    assert_eq!(filed.title, title);
+    assert_eq!(program(&config, &["list"], "")["items"][0]["title"], title);
+}
+
+#[tokio::test]
+async fn cancellation_while_ssh_is_running_keeps_a_deliverable_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("needs-me.toml");
+    let sync = dir.path().join("sync");
+    std::fs::write(&config, format!("database = 'data/attention.db'\nsync_dir = '{}'\n", sync.display())).unwrap();
+    program(&config, &["init"], "");
+    program(&config, &["category-add", "Home"], "");
+    let script = dir.path().join("ssh-blocked");
+    let started = dir.path().join("started");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexec sleep 10\n", started.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let client = remote(script.display().to_string(), &sync);
+    let command = tokio::spawn(async move { client.add(item("Keep after interruption")).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    command.abort();
+    assert!(command.await.unwrap_err().is_cancelled());
+    program(&config, &["sync", "apply"], "");
+    assert_eq!(program(&config, &["list"], "")["items"][0]["title"], "Keep after interruption");
+}
+
+#[tokio::test]
+async fn an_edit_that_committed_before_the_deadline_is_not_reported_as_unmade() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("needs-me.toml");
+    std::fs::write(&config, "database = 'data/attention.db'\n").unwrap();
+    program(&config, &["init"], "");
+    program(&config, &["category-add", "Home"], "");
+    let task = program(&config, &["add"], &serde_json::to_string(&item("Pay bill")).unwrap());
+    let script = dir.path().join("ssh-slow");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nfor last; do :; done\nNEEDS_ME_CONFIG='{}' sh -c \"$last\" >/dev/null || exit $?\nexec sleep 10\n", config.display()),
+    ).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut slow = remote(script.display().to_string(), &dir.path().join("mac"));
+    slow.call_timeout = std::time::Duration::from_secs(2);
+    let result = slow.write(
+        &["edit".into(), task["id"].as_str().unwrap().into()],
+        &json!({"expected_updated_at":task["updated_at"],"status":"completed"}).to_string(),
+    ).await;
+    let list = program(&config, &["list", "--history"], "");
+    assert_eq!(list["items"][0]["status"], "completed", "the test must commit the edit before losing the reply");
+    if let Err(error) = result {
+        assert!(!error.to_string().contains("The change was not made"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn an_online_add_with_an_unknown_category_survives_until_the_category_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("needs-me.toml");
+    let sync = dir.path().join("sync");
+    std::fs::write(
+        &config,
+        format!("database = 'data/attention.db'\nsync_dir = '{}'\n", sync.display()),
+    ).unwrap();
+    program(&config, &["init"], "");
+    let client = remote(ssh(dir.path(), &config, false), &sync);
+    let result = client.add(item("Water seedlings")).await;
+    program(&config, &["category-add", "Home"], "");
+    program(&config, &["sync", "apply"], "");
+    assert_eq!(program(&config, &["list"], "")["items"][0]["title"], "Water seedlings", "{result:?}");
+}
+
+#[test]
+fn a_restore_without_confirmation_leaves_the_live_rows_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("needs-me.toml");
+    std::fs::write(&config, "database = 'data/attention.db'\n").unwrap();
+    program(&config, &["init"], "");
+    program(&config, &["category-add", "Home"], "");
+    let backup = program(&config, &["sync", "backup"], "");
+    program(&config, &["add"], &serde_json::to_string(&item("Keep this task")).unwrap());
+    let output = Command::new(PROGRAM).arg("--config").arg(&config)
+        .args(["restore", "--from", backup["written"].as_str().unwrap()])
+        .output().unwrap();
+    assert_eq!(program(&config, &["list"], "")["items"][0]["title"], "Keep this task", "{}", String::from_utf8_lossy(&output.stdout));
 }

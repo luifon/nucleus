@@ -77,6 +77,20 @@ async fn the_same_change_id_files_one_task_also_when_delivered_twice() {
 }
 
 #[tokio::test]
+async fn different_payload_with_the_same_change_id_is_preserved_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let now = Utc::now();
+    let mut add = PendingAdd::new(new_item("Pay account A", "Home"), now);
+    add_with(&db, add.input.clone(), Some(&add.change_id), add.made_at().unwrap()).await.unwrap();
+    add.input.title = "Pay account B".into();
+    pending::keep(&sync, &add).unwrap();
+    let pass = pending::apply_pass(&db, &sync, now, &Settings::default()).await.unwrap();
+    assert!(sync.failed().join(add.file_name().unwrap()).is_file(), "{pass:?}");
+}
+
+#[tokio::test]
 async fn the_change_id_and_the_task_commit_together() {
     let dir = tempfile::tempdir().unwrap();
     let db = ledger(dir.path()).await;
@@ -108,6 +122,128 @@ async fn an_add_repeated_by_hand_within_the_rolling_window_files_one_task() {
     let retried = add_with(&db, new_item("Pay rent", "Home"), Some("a"), at("2026-12-06T12:00:00Z")).await.unwrap();
     let by_hand = add_with(&db, new_item("Pay rent", "Home"), Some("b"), at("2026-12-06T12:03:00Z")).await.unwrap();
     assert_eq!(retried.id, by_hand.id);
+}
+
+#[tokio::test]
+async fn a_repeat_after_completion_uses_the_original_filing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let start = at("2026-12-06T09:59:59Z");
+    let input = new_item("Pay rent", "Home");
+    let first = add_with(&db, input.clone(), Some("first"), start).await.unwrap();
+    let fields = serde_json::json!({"expected_updated_at":first.updated_at,"status":"completed"});
+    super::edit(&db, &first.id, super::Edit::parse(&fields).unwrap(), &fields, "cli").await.unwrap();
+    let again = add_with(&db, input, Some("retry"), start + TimeDelta::seconds(2)).await.unwrap();
+    assert_eq!(first.id, again.id);
+}
+
+#[tokio::test]
+async fn a_new_add_is_not_acknowledged_as_an_earlier_task_edited_to_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let start = at("2026-12-06T09:59:59Z");
+    let first = add_with(&db, new_item("Pay account A", "Home"), Some("first"), start).await.unwrap();
+    let fields = serde_json::json!({"expected_updated_at":first.updated_at,"title":"Pay account B"});
+    super::edit(&db, &first.id, super::Edit::parse(&fields).unwrap(), &fields, "cli").await.unwrap();
+    let second = add_with(&db, new_item("Pay account B", "Home"), Some("second"), start + TimeDelta::seconds(2)).await.unwrap();
+    assert_ne!(first.id, second.id);
+}
+
+#[tokio::test]
+async fn a_long_conflict_filename_does_not_block_the_next_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let add = PendingAdd::new(new_item("File this task", "Home"), Utc::now());
+    pending::keep(&sync, &add).unwrap();
+    let name = format!("a.sync-conflict-{}.json", "x".repeat(232));
+    std::fs::write(sync.pending().join(name), "conflict evidence").unwrap();
+    let pass = pending::apply_pass(&db, &sync, Utc::now(), &Settings::default()).await;
+    assert_eq!(listing(&db, false).await.unwrap().items.len(), 1, "{pass:?}");
+}
+
+#[tokio::test]
+async fn an_open_snapshot_stays_consistent_through_atomic_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let now = Utc::now();
+    let max_age = TimeDelta::hours(1);
+    snapshot::publish(&db, &sync, now, max_age).await.unwrap();
+    let (before, original) = snapshot::open(&sync.snapshot()).await.unwrap();
+    add_with(&db, new_item("New since the copy", "Home"), None, now).await.unwrap();
+    snapshot::publish(&db, &sync, now + TimeDelta::seconds(1), max_age).await.unwrap();
+    let (after, replacement) = snapshot::open(&sync.snapshot()).await.unwrap();
+    assert_ne!(original.content_sha256, replacement.content_sha256);
+    assert!(listing(&before, false).await.unwrap().items.is_empty());
+    assert_eq!(listing(&after, false).await.unwrap().items.len(), 1);
+    assert_eq!(names(&sync.snapshot_dir()), ["attention.db"]);
+}
+
+#[tokio::test]
+async fn a_partial_final_file_is_quarantined_and_a_partial_temporary_file_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let sync = SyncDir::new(dir.path().join("sync"));
+    pending::private_dir(&sync.pending()).unwrap();
+    let now = Utc::now();
+    let name = PendingAdd::new(new_item("Partial", "Home"), now).file_name().unwrap();
+    let temporary = format!(".syncthing.{name}.tmp");
+    let partial = b"{\"needs_me_pending\":1,";
+    std::fs::write(sync.pending().join(&name), partial).unwrap();
+    std::fs::write(sync.pending().join(&temporary), partial).unwrap();
+    let pass = pending::apply_pass(&db, &sync, now, &Settings::default()).await.unwrap();
+    assert!(pass.applied.is_empty());
+    assert_eq!(pass.failed.len(), 1);
+    assert_eq!(pass.problems, 1);
+    assert_eq!(names(&sync.pending()), [temporary, "failed".to_owned()]);
+    assert_eq!(std::fs::read(sync.failed().join(&name)).unwrap(), partial);
+    assert!(sync.failed().join(format!("{name}.reason.txt")).is_file());
+}
+
+#[tokio::test]
+async fn simultaneous_agent_writes_and_pending_delivery_share_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attention.db");
+    let job = ledger(dir.path()).await;
+    let agent_one = open_file(&path, false).await.unwrap();
+    let agent_two = open_file(&path, false).await.unwrap();
+    let sync = SyncDir::new(dir.path().join("sync"));
+    let now = Utc::now();
+    let pending_add = PendingAdd::new(new_item("One request on two routes", "Home"), now);
+    pending::keep(&sync, &pending_add).unwrap();
+    let settings = Settings::default();
+    let (one, two, pass) = tokio::join!(
+        add_with(&agent_one, pending_add.input.clone(), Some(&pending_add.change_id), pending_add.made_at().unwrap()),
+        add_with(&agent_two, new_item("Independent request", "Home"), None, now),
+        pending::apply_pass(&job, &sync, now, &settings),
+    );
+    one.unwrap();
+    two.unwrap();
+    assert_eq!(pass.unwrap().applied, [pending_add.file_name().unwrap()]);
+    assert_eq!(listing(&job, false).await.unwrap().items.len(), 2);
+    assert_eq!(sqlx::query_scalar::<_, String>("PRAGMA journal_mode").fetch_one(&job).await.unwrap(), "wal");
+}
+
+#[tokio::test]
+async fn restore_dry_run_checks_unique_indexes_before_approving_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attention.db");
+    let db = ledger(dir.path()).await;
+    let now = Utc::now();
+    for key in ["a", "b"] {
+        let mut input = new_item("Same title", "Home");
+        input.source_key = Some(key.into());
+        add_with(&db, input, None, now).await.unwrap();
+    }
+    let backups = backup::backup_dir(&path);
+    let copy = backup::write_backup(&db, &backups, now).await.unwrap();
+    sqlx::query("UPDATE attention_items SET title = source_key").execute(&db).await.unwrap();
+    sqlx::query("CREATE UNIQUE INDEX unique_title ON attention_items(title)").execute(&db).await.unwrap();
+    let dry_run = backup::restore(&db, &path, &copy, &backups, true, false).await;
+    let real_error = backup::restore(&db, &path, &copy, &backups, false, false).await.unwrap_err();
+    assert!(format!("{real_error:#}").contains("UNIQUE constraint failed"));
+    assert!(dry_run.is_err(), "{dry_run:?}");
 }
 
 // ── section 4, point 3: an unknown category waits, then fails ────────────
