@@ -1479,6 +1479,14 @@ async function dispatchInbound(
     msg.message?.documentWithCaptionMessage?.message?.documentMessage;
   const inboundImg = msg.message?.imageMessage;
   if (inboundDoc || inboundImg) {
+    // 2026-12-06: while the marker `memory/whatsapp-dm-chat.off` exists, a
+    // file sent in a DM is not archived and not answered here. Another
+    // program linked to the same number handles the operator's chat then,
+    // and two answers to one file must not happen.
+    if (role === "dm" && fs.existsSync(path.join(config.workspaceRoot, "memory", "whatsapp-dm-chat.off"))) {
+      log.info({ chatId }, "whatsapp: DM chat session is off; media message left alone");
+      return;
+    }
     await handleInboundMedia(mediaDeps(sock, bot), msg, chatId, role, replyContext);
     return;
   }
