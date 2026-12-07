@@ -19,7 +19,8 @@
 //!
 //! The file route serves regular files inside the folder only: no `..`, no
 //! empty or dot segment, no dotfile, no symlink that resolves outside the
-//! folder, a fixed type table by extension, at most [`MAX_FILE_BYTES`]. Every
+//! folder (opened with directory descriptors, [`open_in_root`]), a fixed
+//! type table by extension, at most [`MAX_FILE_BYTES`]. Every
 //! answer carries [`CSP`], `nosniff` and `no-store`. Nothing in the folder is
 //! run by the dashboard.
 
@@ -34,7 +35,6 @@ use axum::{
 };
 use nucleus_core::config::LocalPageEntry;
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::route_policy::Grants;
@@ -79,6 +79,152 @@ pub fn content_type(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Why a file of a page is not served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Missing, outside the folder, a dot name inside it, or not a regular
+    /// file (404).
+    NotFound,
+    /// A type outside the table (415).
+    Type,
+    /// Larger than [`MAX_FILE_BYTES`] (413).
+    TooLarge,
+}
+
+/// The most symlinks followed while resolving one path.
+const MAX_SYMLINKS: usize = 40;
+
+/// `openat(dir, name)` without following a symlink at `name`, without
+/// blocking on a FIFO and without taking a terminal.
+fn open_at(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // SAFETY: `dir` is an open descriptor and `c` a NUL-terminated string.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// The target of the symlink `name` in `dir`.
+fn read_link_at(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` has `buf.len()` writable bytes.
+    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// Open the file `segs` (plain names, see [`plain_segments`]) of the folder
+/// `root` (an absolute path without symlinks), with descriptors only: every
+/// component of `root` and of the path, and of every symlink target met on
+/// the way, is opened with `openat(O_NOFOLLOW | O_NONBLOCK)` from the
+/// descriptor of the directory before it. A symlink is read with
+/// `readlinkat` and its target resolved the same way; `..` returns to the
+/// descriptor of the directory before. The file is served only when the
+/// chain of names that was actually opened starts with `root`, has no name
+/// inside it that starts with a dot, ends in a name of a served type, and
+/// the opened descriptor is a regular file of at most [`MAX_FILE_BYTES`].
+///
+/// A component replaced between two steps cannot move the result out of
+/// the folder: each step opens exactly one name from a descriptor already
+/// held, never a path, and the final check is on the names of the
+/// descriptors held. A FIFO or other special file is opened without
+/// blocking and refused by its type.
+pub fn open_in_root(root: &FsPath, segs: &[&str]) -> Result<(std::fs::File, &'static str), Refusal> {
+    use std::os::fd::AsFd;
+    use std::path::Component;
+    let mut root_names = Vec::new();
+    for c in root.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => root_names.push(n.to_str().ok_or(Refusal::NotFound)?.to_string()),
+            _ => return Err(Refusal::NotFound),
+        }
+    }
+    let slash: std::os::fd::OwnedFd = std::fs::File::open("/").map_err(|_| Refusal::NotFound)?.into();
+    // The names and descriptors opened so far, below "/".
+    let mut chain: Vec<(String, std::os::fd::OwnedFd)> = Vec::new();
+    let mut pending: std::collections::VecDeque<String> =
+        root_names.iter().cloned().chain(segs.iter().map(|s| s.to_string())).collect();
+    let mut links = 0;
+    while let Some(name) = pending.pop_front() {
+        match name.as_str() {
+            "" | "." => continue,
+            ".." => {
+                chain.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let opened = {
+            let dir = chain.last().map(|(_, fd)| fd.as_fd()).unwrap_or(slash.as_fd());
+            match open_at(dir, &name) {
+                Ok(fd) => Ok(fd),
+                // ELOOP: `name` is a symlink (O_NOFOLLOW).
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(read_link_at(dir, &name).ok()),
+                Err(_) => Err(None),
+            }
+        };
+        match opened {
+            Ok(fd) => chain.push((name, fd)),
+            Err(None) => return Err(Refusal::NotFound),
+            Err(Some(target)) => {
+                links += 1;
+                if links > MAX_SYMLINKS {
+                    return Err(Refusal::NotFound);
+                }
+                let target = String::from_utf8(target).map_err(|_| Refusal::NotFound)?;
+                if target.starts_with('/') {
+                    chain.clear();
+                }
+                for part in target.split('/').rev() {
+                    pending.push_front(part.to_string());
+                }
+            }
+        }
+    }
+    let n = root_names.len();
+    if chain.len() <= n || chain[..n].iter().map(|(name, _)| name).ne(root_names.iter()) {
+        return Err(Refusal::NotFound);
+    }
+    if chain[n..].iter().any(|(name, _)| name.starts_with('.')) {
+        return Err(Refusal::NotFound);
+    }
+    let (name, fd) = chain.pop().ok_or(Refusal::NotFound)?;
+    let ctype = content_type(&name).ok_or(Refusal::Type)?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|_| Refusal::NotFound)?;
+    if !meta.is_file() {
+        return Err(Refusal::NotFound);
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(Refusal::TooLarge);
+    }
+    Ok((file, ctype))
+}
+
+/// Read the file `segs` of `root` ([`open_in_root`]), at most
+/// [`MAX_FILE_BYTES`] even when the file grows while it is read.
+fn read_in_root(root: &FsPath, segs: &[&str]) -> Result<(Vec<u8>, &'static str), Refusal> {
+    use std::io::Read;
+    let (file, ctype) = open_in_root(root, segs)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Refusal::NotFound)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Refusal::TooLarge);
+    }
+    Ok((bytes, ctype))
+}
+
 /// One configured page after the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPage {
@@ -110,8 +256,22 @@ fn check_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the folder `root` has an `index.html` the file route would
+/// serve, checked with the file route's own [`open_in_root`].
+fn check_index(root: &FsPath) -> Result<(), Refusal> {
+    open_in_root(root, &["index.html"]).map(|_| ())
+}
+
+/// The reason for an index that [`check_index`] refused.
+fn index_reason(what: &str, refusal: Refusal, when: &str) -> String {
+    match refusal {
+        Refusal::TooLarge => format!("{what} has an index.html larger than the limit{when}"),
+        _ => format!("{what} has no index.html{when} (a regular file inside the folder)"),
+    }
+}
+
 /// The folder, canonical, when it is an absolute path to a directory that
-/// holds a regular `index.html`.
+/// holds an `index.html` the file route would serve.
 fn check_dir(dir: &str) -> Result<PathBuf, String> {
     let p = FsPath::new(dir);
     if !p.is_absolute() {
@@ -121,10 +281,8 @@ fn check_dir(dir: &str) -> Result<PathBuf, String> {
     if !canonical.is_dir() {
         return Err(format!("dir {dir:?} is not a directory"));
     }
-    match std::fs::metadata(canonical.join("index.html")) {
-        Ok(m) if m.is_file() => Ok(canonical),
-        _ => Err(format!("dir {dir:?} has no index.html")),
-    }
+    check_index(&canonical).map_err(|r| index_reason(&format!("dir {dir:?}"), r, ""))?;
+    Ok(canonical)
 }
 
 /// Check every entry. A wrong entry is kept, not available, with the reason;
@@ -242,8 +400,7 @@ async fn list(State(s): State<Arc<LocalPagesState>>) -> Json<Vec<LocalPageView>>
         .map(|p| {
             // A folder that was available at start may be gone now.
             let now = match &p.dir {
-                Ok(d) if d.join("index.html").is_file() => Ok(()),
-                Ok(d) => Err(format!("{} has no index.html now", d.display())),
+                Ok(d) => check_index(d).map_err(|r| index_reason(&d.display().to_string(), r, " now")),
                 Err(why) => Err(why.clone()),
             };
             match now {
@@ -296,39 +453,20 @@ async fn file(
     if content_type(segs[segs.len() - 1]).is_none() {
         return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "this file type is not served");
     }
-    let requested: PathBuf = segs.iter().fold(root.to_path_buf(), |p, s| p.join(s));
-    // Resolve every symlink and require the result inside the folder, with
-    // no dot segment, of a served type.
-    let Ok(real) = tokio::fs::canonicalize(&requested).await else {
-        return refuse(StatusCode::NOT_FOUND, "no such file");
-    };
-    let Ok(inside) = real.strip_prefix(root) else {
-        tracing::warn!("nucleus-dashboard: local page {slug:?}: {path:?} resolves outside its folder; refused");
-        return refuse(StatusCode::NOT_FOUND, "no such file");
-    };
-    if inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
-        return refuse(StatusCode::NOT_FOUND, "no such file");
+    let root = root.to_path_buf();
+    let segs: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
+    let read = tokio::task::spawn_blocking(move || {
+        let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        read_in_root(&root, &segs)
+    })
+    .await
+    .unwrap_or(Err(Refusal::NotFound));
+    match read {
+        Ok((bytes, ctype)) => ([(header::CONTENT_TYPE, ctype)], bytes).into_response(),
+        Err(Refusal::NotFound) => refuse(StatusCode::NOT_FOUND, "no such file"),
+        Err(Refusal::Type) => refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "this file type is not served"),
+        Err(Refusal::TooLarge) => refuse(StatusCode::PAYLOAD_TOO_LARGE, "the file is larger than the limit"),
     }
-    let Some(ctype) = real.file_name().and_then(|n| content_type(&n.to_string_lossy())) else {
-        return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "this file type is not served");
-    };
-    let Ok(mut f) = tokio::fs::File::open(&real).await else {
-        return refuse(StatusCode::NOT_FOUND, "no such file");
-    };
-    // The opened file's own metadata: a regular file, not too large.
-    match f.metadata().await {
-        Ok(m) if m.is_file() && m.len() <= MAX_FILE_BYTES => {}
-        Ok(m) if m.is_file() => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the file is larger than the limit"),
-        _ => return refuse(StatusCode::NOT_FOUND, "no such file"),
-    }
-    let mut bytes = Vec::new();
-    if (&mut f).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).await.is_err() {
-        return refuse(StatusCode::NOT_FOUND, "no such file");
-    }
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the file is larger than the limit");
-    }
-    ([(header::CONTENT_TYPE, ctype)], bytes).into_response()
 }
 
 #[cfg(test)]
@@ -596,6 +734,113 @@ mod tests {
         let (status, headers, _) = get(&app, &format!("{FILES_PREFIX}/")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_file_headers(&headers);
+    }
+
+    /// A FIFO inside the folder is refused at once (opened without
+    /// blocking, refused by its type), as a file and as a folder.
+    #[tokio::test]
+    async fn a_fifo_does_not_block_the_file_route() {
+        let f = fixture(OperatorGate::open_for_tests());
+        for name in ["pipe.css", "pipedir"] {
+            let c = std::ffi::CString::new(f.root.join(name).to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        }
+        for path in ["pipe.css", "pipedir/x.css"] {
+            let r = tokio::time::timeout(std::time::Duration::from_secs(5), get(&f.app, &url(&f, "site", path))).await;
+            let (status, h, _) = r.unwrap_or_else(|_| panic!("{path}: the request blocked"));
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_file_headers(&h);
+        }
+    }
+
+    /// A parent, the leaf or the folder itself replaced by a symlink that
+    /// leaves the folder is refused: every component is opened with
+    /// O_NOFOLLOW from the descriptor before it.
+    #[tokio::test]
+    async fn a_replaced_parent_leaf_or_folder_cannot_leave_the_folder() {
+        let f = fixture(OperatorGate::open_for_tests());
+        let outside = f._t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("site.css"), "p{}").unwrap();
+        std::fs::write(outside.join("index.html"), "p{}").unwrap();
+        // The parent `css` replaced by a symlink to a folder outside.
+        std::fs::remove_dir_all(f.root.join("css")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("css")).unwrap();
+        // The leaf replaced by a symlink to a file outside.
+        std::fs::remove_file(f.root.join("app.js")).unwrap();
+        std::os::unix::fs::symlink(outside.join("site.css"), f.root.join("app.js")).unwrap();
+        for path in ["css/site.css", "app.js"] {
+            let (status, _, body) = get(&f.app, &url(&f, "site", path)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert!(!String::from_utf8_lossy(&body).contains("p{}"), "{path}");
+        }
+        // The folder itself replaced by a symlink to a folder outside.
+        let moved = f._t.path().join("moved-site");
+        std::fs::rename(&f.root, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &f.root).unwrap();
+        let (status, _, body) = get(&f.app, &url(&f, "site", "index.html")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!String::from_utf8_lossy(&body).contains("p{}"));
+    }
+
+    /// A leaf swapped again and again between a file inside and a symlink
+    /// to a file outside, while it is requested: no answer has the outside
+    /// file's content.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leaf_swapped_during_requests_never_serves_the_outside_file() {
+        let f = fixture(OperatorGate::open_for_tests());
+        let outside = f._t.path().join("secret.css");
+        std::fs::write(&outside, "OUTSIDE").unwrap();
+        let leaf = f.root.join("swap.css");
+        let inside_tmp = f.root.join("swap-inside.tmp");
+        let link_tmp = f.root.join("swap-link.tmp");
+        std::fs::write(&leaf, "inside").unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let (stop, leaf, inside_tmp, link_tmp, outside) =
+                (stop.clone(), leaf.clone(), inside_tmp.clone(), link_tmp.clone(), outside.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&link_tmp);
+                    std::os::unix::fs::symlink(&outside, &link_tmp).unwrap();
+                    std::fs::rename(&link_tmp, &leaf).unwrap();
+                    std::fs::write(&inside_tmp, "inside").unwrap();
+                    std::fs::rename(&inside_tmp, &leaf).unwrap();
+                }
+            })
+        };
+        let mut served = 0;
+        for _ in 0..2000 {
+            let (status, _, body) = get(&f.app, &url(&f, "site", "swap.css")).await;
+            assert!(!String::from_utf8_lossy(&body).contains("OUTSIDE"));
+            if status == StatusCode::OK {
+                served += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(served > 0, "the file inside was never served");
+    }
+
+    /// The routine itself: symlinks inside the folder are followed, `..` in
+    /// a target returns to the directory before, and a loop ends.
+    #[test]
+    fn open_in_root_follows_symlinks_inside_and_ends_loops() {
+        let t = tempfile::tempdir().unwrap();
+        let root = page_dir(t.path(), "r");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/s.css"), "x").unwrap();
+        std::os::unix::fs::symlink("a/b", root.join("ab")).unwrap();
+        std::os::unix::fs::symlink("../b/s.css", root.join("a/b/rel.css")).unwrap();
+        std::os::unix::fs::symlink("loop2.css", root.join("loop1.css")).unwrap();
+        std::os::unix::fs::symlink("loop1.css", root.join("loop2.css")).unwrap();
+        std::os::unix::fs::symlink("../../r/index.html", root.join("a/back.html")).unwrap();
+        assert!(open_in_root(&root, &["ab", "s.css"]).is_ok());
+        assert!(open_in_root(&root, &["a", "b", "rel.css"]).is_ok());
+        assert!(open_in_root(&root, &["a", "back.html"]).is_ok());
+        assert_eq!(open_in_root(&root, &["loop1.css"]).unwrap_err(), Refusal::NotFound);
+        assert_eq!(open_in_root(&root, &["a"]).unwrap_err(), Refusal::Type);
     }
 
     /// Every path under the prefix that is not a file request gets the

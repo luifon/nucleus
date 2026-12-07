@@ -92,12 +92,32 @@ Regular files inside the page's folder only:
 - the requested path is split into segments; an empty segment, `.`, `..`, a
   segment that starts with a dot, a backslash or a NUL is refused
   (percent-encoded forms are decoded first);
-- the file is resolved with every symlink; a result outside the folder, or
-  with a dot segment inside it, is refused;
+- the file is opened with directory descriptors only
+  (`handlers::local_pages::open_in_root`): starting at `/`, every component
+  of the folder's path and of the requested path is opened with
+  `openat(O_NOFOLLOW | O_NONBLOCK)` from the descriptor of the directory
+  before it. A symlink met on the way is read with `readlinkat` and its
+  target resolved the same way (`..` returns to the descriptor before; at
+  most 40 symlinks). The chain of names actually opened must start with the
+  folder's path and have no name inside it that starts with a dot. A leaf,
+  a parent or the folder replaced between two steps therefore cannot move
+  the result out of the folder: no step opens a path, and a component
+  replaced by a symlink is resolved again from descriptors already held;
 - the type comes from a fixed table by extension, for the requested name and
   for the resolved file: `html`, `css`, `js`, `json`, `svg`, `png`,
   `jpg`/`jpeg`, `webp`, `woff2`; any other file is refused (415);
-- the opened file must be a regular file of at most 10 MiB (413 above).
+- the opened descriptor must be a regular file of at most 10 MiB (413
+  above), checked with `fstat`; a FIFO or other special file is opened
+  without blocking and refused by its type. At most 10 MiB is read even when
+  the file grows meanwhile.
+
+The settings check at start and the list at each request check `index.html`
+with the same routine, so a page is listed as available only when the file
+route would serve its `index.html`.
+
+Not detected: a hard link inside the folder to a file elsewhere is a
+regular file inside the folder. Creating one needs write access to the
+folder.
 
 Every answer of the route, refusals included, carries:
 
