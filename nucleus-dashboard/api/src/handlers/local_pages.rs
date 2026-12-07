@@ -1471,7 +1471,7 @@ mod tests {
             .clone()
             .oneshot(
                 axum::http::Request::get(format!("{FILES_PREFIX}/site/0-00/index.html"))
-                    .header("cookie", "nucleus_device=x; nucleus_operator_unlock=y")
+                    .header("cookie", "__Host-nucleus_device=x; __Host-nucleus_operator_unlock=y; nucleus_dev_device=x")
                     .body(Body::empty())
                     .unwrap(),
             )

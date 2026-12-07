@@ -1,7 +1,8 @@
 # ADR-053 — Dashboard local pages
 
 Date: 2026-12-07
-Status: accepted, implemented.
+Status: accepted, implemented. Amended 2026-12-07: the sign-in cookies
+have `__Host-` names over https ("`__Host-` cookie names" below).
 
 ## Context
 
@@ -416,22 +417,65 @@ of the whole app, and `frame_policy_tests` in `lib.rs` checks each kind of
 answer (the page, a deep link, an open and a read API answer, a refusal,
 an unknown API path, an asset, a missing asset, the page's 500).
 
-#### Known and planned: `__Host-` cookie names
+#### `__Host-` cookie names (changed 2026-12-07)
 
-The dashboard's cookies (device, unlock, passkey ceremony) omit `Domain`
-and are `HttpOnly` and `SameSite=Strict`, but they have no `__Host-`
-prefix and are `Secure` only with `[operator_auth] secure_cookie` (default
-false). An app on a sibling or parent host of the dashboard
-(`app.example.test` beside `dash.example.test`) cannot read them, but can
-set cookies with the same names for `example.test`; the cookie parser
-uses the first match, so such a cookie can shadow the dashboard's and
-sign the operator out (a token still has to be valid). This was so
-before live pages. Planned as a separate change: when the dashboard is
-served over `https`, cookie names with the `__Host-` prefix and `Secure`
-always, which a browser accepts only from the exact host, over `https`,
-with `Path=/` and without `Domain`. Changing the names signs the operator
-out of every device and needs a migration (read the old name once, write
-the new one), so it is not part of this change.
+Until 2026-12-07 the dashboard's cookies (device, unlock, passkey
+ceremony) omitted `Domain` and were `HttpOnly` and `SameSite=Strict`, but
+had no `__Host-` prefix and were `Secure` only with `[operator_auth]
+secure_cookie` (default false). An app on a sibling or parent host of the
+dashboard (`app.example.test` beside `dash.example.test`) could not read
+them, but could set cookies with the same names for `example.test`, and
+the parser read the first match, so such a cookie could shadow the
+dashboard's and sign the operator out (a token still had to be valid).
+
+The names now depend on how the browser reached the dashboard
+(`handlers::operator_gate::Transport`). The dashboard listens on loopback
+only, so a request comes from this machine: the browser on it, or the
+tailnet proxy, which sets `X-Forwarded-Proto`.
+
+- **https** (`X-Forwarded-Proto: https`, or `[operator_auth]
+  secure_cookie = true` for a proxy that does not send it):
+  `__Host-nucleus_operator_unlock`, `__Host-nucleus_device` and
+  `__Host-nucleus_passkey_ceremony`, each `Secure; HttpOnly;
+  SameSite=Strict; Path=/` without `Domain`. A browser keeps a `__Host-`
+  cookie only when the exact host set it over https with these
+  attributes, so no sibling or parent host can set or replace one.
+- **plain http with a loopback Host** (`localhost`, `*.localhost`,
+  `127.0.0.0/8`, `::1`; also a request without Host): the development
+  names `nucleus_dev_operator_unlock`, `nucleus_dev_device`,
+  `nucleus_dev_passkey_ceremony`, the same attributes without `Secure`.
+  Development on this machine keeps working without https.
+- **plain http with another Host** (a proxy that forwards plain http):
+  no sign-in cookie is issued; an unlock is refused with "open its https
+  address".
+
+Only the names of the request's transport are read. A name that comes
+more than once (two `Cookie` pairs, or two `Cookie` lines) is not read at
+all: the order of the browser's cookies does not say which one is this
+host's, so reading the first match would let a planted cookie win. An
+empty value (a cleared cookie) is skipped.
+
+The passkey ceremony cookie's path was `/approvals/api/passkey` while the
+passkey routes moved to `/operator/api/passkey`, so the browser did not
+send it back and a passkey unlock failed with "no ceremony cookie"; it is
+now `Path=/`, which `__Host-` requires.
+
+**Transition release (this release only).** The layer
+`operator_gate::migrate_cookies` runs before every route. When a request
+has no cookie under the transport's unlock or device name and exactly one
+valid cookie under the old name (`nucleus_operator_unlock`: a live unlock
+token; `nucleus_device`: a device token that verifies), the request is
+handled under the new name, and the response sets the new name with the
+same value and clears the old one, so the operator is not signed out. An
+old value is accepted from its first use for 60 seconds (the page sends
+several requests before the browser stores the replacement) and refused
+after that. An old cookie that is forged, expired, sent twice or next to
+the new name is not taken over, only cleared. The old ceremony cookie is
+not taken over (a passkey ceremony started before the update starts
+again); it is cleared at its old path. Unlock tokens live in memory, so
+after the dashboard restarts with this release only the device cookie
+can still be taken over. The next release removes the layer and the old
+names.
 
 #### What the other app must do
 
@@ -492,6 +536,12 @@ shown in the dashboard's empty state with the reason.
 
 ## Verification
 
+- `cargo test -p nucleus-dashboard`, `operator_gate::cookie_tests`: the
+  `__Host-` names and attributes over https, the development names over
+  plain http on loopback, no cookie over plain http to another host, a
+  duplicate or planted cookie that cannot shadow the real one, the
+  transition taking over a valid old cookie once and refusing it after its
+  window, and what it does not take over.
 - `cargo test -p nucleus-dashboard`: the settings check (every rule), the list,
   the file route (traversal raw and encoded, symlinks out, dotfiles, types
   outside the table, folders, a file over the limit, unknown and unavailable

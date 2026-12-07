@@ -158,7 +158,7 @@ fn unlocked_response(
     let mut r = ([(header::SET_COOKIE, cookie)], Json(st)).into_response();
     // The READ level (ruled 2026-11-20): an unlock also gives this device
     // its device cookie.
-    if let Some(d) = s.gate.device_cookie() {
+    if let Some(d) = s.gate.device_cookie(headers) {
         r.headers_mut().append(header::SET_COOKIE, d);
     }
     r

@@ -1271,8 +1271,9 @@ pub struct OperatorAuthConfig {
     /// The TOTP secret, written by `nucleus operator-auth totp-setup` (mode
     /// 0600). Outside the workspace by default; `~/` is expanded.
     pub totp_secret_file: String,
-    /// Mark the unlock cookie `Secure` (set it when the dashboard is served
-    /// over HTTPS).
+    /// Treat every request as https: the `__Host-` cookie names with
+    /// `Secure` (ADR-053). Needed only behind a proxy that serves the
+    /// dashboard over https without sending `X-Forwarded-Proto: https`.
     pub secure_cookie: bool,
     /// The registered passkeys (WebAuthn public keys and counters) and the
     /// open enrollment, mode 0600, outside the workspace; `~/` is expanded.

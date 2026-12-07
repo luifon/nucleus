@@ -158,7 +158,8 @@ async fn every_route_answers_by_its_class() {
     }
 
     // The device cookie from an unlock (and the unlock cookie, not used
-    // below).
+    // below). These requests carry no Host, so they count as plain http on
+    // loopback: the development cookie names (ADR-053).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let code = format!("{:06}", nucleus_core::operator_auth::totp::code_at(&nucleus_core::operator_auth::totp::read_secret(&secret).unwrap(), now / 30, 6));
     let resp = app
@@ -178,7 +179,7 @@ async fn every_route_answers_by_its_class() {
         .get_all("set-cookie")
         .iter()
         .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
-        .find(|c| c.starts_with("nucleus_device="))
+        .find(|c| c.starts_with("nucleus_dev_device="))
         .expect("an unlock gives the device cookie");
 
     let mut counts = [0usize; 4];
