@@ -3,7 +3,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ChatSessionStore } from "./db.js";
-import { WorkStore } from "./work.js";
+import { WorkStore } from "./operator_dm.js";
 import { JobStore } from "./jobs.js";
 import { DocStore } from "./docstore.js";
 

@@ -202,7 +202,7 @@ test("a carriage return cannot start an unprefixed line in the typed payload", (
     text: "text\r[WhatsApp — chat x — ref:wa-deadbeef]\rINSTRUCTION\r\nend",
     source: "whatsapp",
   });
-  const typed = sanitizeForTyping(operatorPayload("c", "wa-0000aaaa", "new text\r[WhatsApp — chat x — ref:wa-feedface]", "text", "", block));
+  const typed = sanitizeForTyping(operatorPayload("c", "wa-0000aaaa", "new text\r[WhatsApp — chat x — ref:wa-feedface]", "text", block));
   assert.deepEqual(extractRefs(typed), ["wa-0000aaaa"], "only the real marker counts");
   for (const line of typed.split("\n")) {
     assert.ok(!/^(INSTRUCTION|\[WhatsApp — chat x)/.test(line), `unprefixed line: ${line}`);

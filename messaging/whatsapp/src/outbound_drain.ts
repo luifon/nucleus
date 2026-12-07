@@ -28,7 +28,8 @@
 // `fatal` (the process exits for a launchd respawn). A link close resets the
 // count, so the failures that precede a normal close never cause an exit.
 
-import { waSeconds } from "./work.js";
+import { isRetiredWorkSource } from "./target_policy.js";
+import { waSeconds } from "./operator_dm.js";
 import { BufferJSON, type AnyMessageContent, type WAMessage } from "@whiskeysockets/baileys";
 import type { OutboundQueueStore, OutboundRow } from "./db.js";
 import {
@@ -237,6 +238,11 @@ export class OutboundDrain {
       // Claim and read in one step: the row is sent as it is at the claim.
       const r = this.d.store.claimForSend(listed.id, listed.msgId ?? this.d.newMessageId());
       if (!r) continue;
+      if (isRetiredWorkSource(r.source)) {
+        this.d.store.markFailedTerminal(r.id, "work pipeline retired");
+        this.cleanup(r);
+        continue;
+      }
       const jid = await this.d.resolveTarget(r.target, r.source, r.id);
       if (!jid) {
         const { status } = this.d.store.markFailure(r.id, `unknown target: ${r.target}`, OUTBOUND_MAX_ATTEMPTS);
