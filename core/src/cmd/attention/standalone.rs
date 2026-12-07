@@ -174,18 +174,7 @@ pub async fn run_standalone(args: Vec<OsString>) -> Result<()> {
 
 async fn digest_file(path: &Path) -> Result<Value> {
     anyhow::ensure!(path.is_file(), "no file at {}", path.display());
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let db = if Path::new(&wal).exists() {
-        sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true).create_if_missing(false),
-            )
-            .await?
-    } else {
-        crate::db::open_immutable(path).await?
-    };
+    let db = crate::db::open_for_reading(path).await?;
     let result = snapshot::digest(&db, None).await;
     db.close().await;
     Ok(serde_json::to_value(result?)?)

@@ -290,10 +290,7 @@ async fn a_damaged_or_incomplete_snapshot_is_replaced() {
     snapshot::open(&sync.snapshot()).await.unwrap().0.close().await;
     // Readable metadata, a ledger table missing.
     {
-        let copy = sqlx::sqlite::SqlitePoolOptions::new()
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(sync.snapshot()))
-            .await
-            .unwrap();
+        let copy = crate::db::open_own_copy(&sync.snapshot()).await.unwrap();
         sqlx::query("DROP TABLE holidays").execute(&copy).await.unwrap();
         copy.close().await;
     }
@@ -377,10 +374,7 @@ async fn a_restore_dry_run_refuses_a_copy_with_other_columns() {
     let backups = backup::backup_dir(&path);
     let copy = backup::write_backup(&db, &backups, Utc::now()).await.unwrap();
     {
-        let changed = sqlx::sqlite::SqlitePoolOptions::new()
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&copy))
-            .await
-            .unwrap();
+        let changed = crate::db::open_own_copy(&copy).await.unwrap();
         sqlx::query("ALTER TABLE categories RENAME COLUMN name TO label").execute(&changed).await.unwrap();
         changed.close().await;
     }

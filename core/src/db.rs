@@ -112,6 +112,31 @@ pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
     Ok(gated(path).connect_with(opts).await?)
 }
 
+/// Open a copy of a database that this process made itself (a snapshot
+/// being prepared, a test fixture): outside the restore gate, with a
+/// rollback journal, never created. Not for a store.
+pub async fn open_own_copy(path: &Path) -> Result<SqlitePool> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+    Ok(SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?)
+}
+
+/// Open any database file read-only for a comparison (`needs-me digest`):
+/// immutable when it has no write-ahead log, else an ordinary read-only
+/// connection that sees the log's committed pages. Never created.
+pub async fn open_for_reading(path: &Path) -> Result<SqlitePool> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(!Path::new(&wal).exists());
+    Ok(SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?)
+}
+
 /// Open a published copy of a database that another program replaces by
 /// rename: read-only and immutable, so SQLite creates no `-wal`, `-shm` or
 /// journal file next to it and writes nothing into its folder. Errors if

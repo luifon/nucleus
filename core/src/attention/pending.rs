@@ -145,10 +145,10 @@ pub fn classify(name: &OsStr) -> Kind {
 /// Create `dir` (and parents) and give it mode 0700, also when it existed.
 pub fn private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    set_mode(dir, 0o700)
+    give_mode(dir, 0o700)
 }
 
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+fn give_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -181,7 +181,7 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         options.mode(0o600);
     }
     let mut file = options.open(&temp).with_context(|| format!("writing {}", temp.display()))?;
-    set_mode(&temp, 0o600)?;
+    give_mode(&temp, 0o600)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -488,7 +488,7 @@ fn move_to_failed(dir: &SyncDir, name: &str, reason: &str) -> Result<String> {
             Err(e) => return Err(e).with_context(|| format!("moving {name} to failed/")),
         }
     };
-    set_mode(&failed.join(&target_name), 0o600)?;
+    give_mode(&failed.join(&target_name), 0o600)?;
     sync_dir(&failed)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

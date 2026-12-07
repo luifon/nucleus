@@ -186,15 +186,7 @@ pub async fn publish(db: &SqlitePool, dir: &SyncDir, now: DateTime<Utc>, max_age
     let temp_text = temp.to_str().context("the snapshot folder's path must be UTF-8")?;
     sqlx::query("VACUUM INTO ?").bind(temp_text).execute(db).await.context("copying the ledger")?;
     let info = {
-        let copy = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(&temp)
-                    .create_if_missing(false)
-                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete),
-            )
-            .await?;
+        let copy = crate::db::open_own_copy(&temp).await?;
         let made = async {
             let found = digest(&copy, Some(LEDGER_TABLES)).await?;
             let info = Info {
